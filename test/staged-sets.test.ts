@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import crypto, { createHash } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -12,6 +11,7 @@ import { parseChangeSet, pluginEffects, readHistory } from "../src/plugins.ts";
 import { decideStaged, listStaged, readStaged, stageSet, STAGED_LIMITS, stagedDir } from "../src/staged-sets.ts";
 import { loadProfiles, PackdeckError } from "../src/store.ts";
 import { canLinkFiles } from "./link-swap.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 // Intent: the person's own coding agent writes a change set and runs packdeck plugins stage <file>. The staged set is
 // kept as an agent-made record and shows on the app's change card; only the person's Apply in the app applies it, and
@@ -24,7 +24,7 @@ const DAILY_SET = { title: "Daily with tdd, no Grok Build Send", operations: [{ 
 // Scratch Packdeck and agent homes that the real command line and the engine share, a library pack and a profile.
 // The engine's network asks nothing of the computer's: every lookup is recorded in looked and fails.
 function scratch(t: import("node:test").TestContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-"));
+  const root = plainFolder("packdeck-staged-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
   // HOME too, so no agent folder of the computer running the tests is scanned or written.
   const env = { ...process.env, HOME: root, USERPROFILE: root, PACKDECK_HOME: path.join(root, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(root, "claude"), PACKDECK_CODEX_HOME: path.join(root, "codex"), PACKDECK_GEMINI_HOME: path.join(root, "gemini"), PACKDECK_GROK_HOME: path.join(root, "grok"), PACKDECK_AGENTS_SKILLS: path.join(root, "agents"), PACKDECK_GEMINI_SKILLS: path.join(root, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
@@ -298,7 +298,7 @@ test("bounded: only the person's Apply on a waiting staged set, or Undo of what 
   const grow = (prefix: Event[]) => { if (prefix.length) sequences.push(prefix); if (prefix.length < 4) for (const event of events) grow([...prefix, event]); };
   grow([]);
   assert.equal(sequences.length, 7 + 49 + 343 + 2401);
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-staged-bounded-"));
+  const base = plainFolder("packdeck-staged-bounded-");
   t.after(() => fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 }));
   let applies = 0;
   let undos = 0;

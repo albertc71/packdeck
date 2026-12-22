@@ -7,9 +7,10 @@ import { engineFromEnv, openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { skillsConfigValue } from "../src/toml-edit.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 function setup(t: import("node:test").TestContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-installed-"));
+  const root = plainFolder("packdeck-installed-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.packdeck, { recursive: true });
@@ -390,7 +391,7 @@ test("restore continues past a failed quarantine entry and still resets profiles
 // Restore takes the folders it may write from the settings it reads under its lock (review of the unreadable-settings
 // recovery), so an app opened before another Packdeck process added a skill folder still puts that folder's skills back.
 test("restore in an engine opened before a skill folder was added puts that folder's quarantined skill back", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-installed-"));
+  const root = plainFolder("packdeck-installed-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   t.mock.method(os, "homedir", () => root);
   const env = { PACKDECK_REGISTER_CLI: "0" };
@@ -461,7 +462,7 @@ test("property test: lossless file/link preservation, harness isolation/restore,
   const rng = makeRng(20261206);
   const CASES = 60;
   for (let c = 0; c < CASES; c += 1) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-prop-"));
+    const root = plainFolder("packdeck-prop-");
     try {
       const homes = defaultHomes(root);
       fs.mkdirSync(homes.packdeck, { recursive: true });

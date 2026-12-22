@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { saveApprovals } from "../src/approvals.ts";
@@ -24,9 +23,10 @@ import {
 import { ensureHome, loadProfiles, loadTags, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 function makeTempEnv(prefix = "packdeck-sync-") {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = plainFolder(prefix);
   const userHome = path.join(root, "home");
   const packdeckHome = path.join(root, "packdeck");
   const accountsHome = path.join(root, "accounts");

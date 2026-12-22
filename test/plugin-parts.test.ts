@@ -22,6 +22,7 @@ import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
 import { installStandIns, standInPath, useStandInPath } from "./agent-env.ts";
 import { runInTerminal, terminalSkipReason } from "./terminal-pty.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -64,7 +65,7 @@ function namedText(text: string): string {
 type Part = { id?: string; kind: string; label?: string; command?: string; launch?: string[]; host?: string; hash?: string; status?: string; refused?: string; name?: string; leftOut?: string[]; activeIn?: string[]; writes?: unknown; declaredIn?: string; loadedBy?: string[] };
 
 function setup(t: test.TestContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   for (const dir of [homes.claude, homes.codex, homes.gemini]) fs.mkdirSync(dir, { recursive: true });
@@ -106,7 +107,7 @@ function listFiles(directory: string): string[] {
 // Claude Code reads a quoted comma list of tools as the same names as the unquoted one, and Antigravity skips a
 // subagent whose tools are any one-line string, so the quoted forms are written as the same list too.
 test("a subagent's quoted comma list of tools is written as a list of the same names", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "toolkit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -130,7 +131,7 @@ test("a subagent's quoted comma list of tools is written as a list of the same n
 // A command left out because another pack's command has its name is not in the plugin, so Codex has nothing to make
 // a skill of: only the command Packdeck published gets the Codex note.
 test("a command left out for another pack's of the same name gets no notice about Codex making a skill of it", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const other = path.join(root, "otherkit");
   fs.cpSync(toolkit, other, { recursive: true });
@@ -536,7 +537,7 @@ test("a copy that cannot be told apart from a folder Restore did not finish is n
 // finish. Only a look on disk tells the copy apart from that folder, so making the first looks at it fail places the
 // copy's rows apart from each other.
 function auditTree(t: TestContext) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pd-lines-"));
+  const root = plainFolder("pd-lines-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const copy = path.join(root, "agent", "plugins", "toolkit");
   const generated = path.join(root, "packdeck", "generated", "marketplace", "plugins", "toolkit");
@@ -805,7 +806,7 @@ test("a yes writes Antigravity's own hook and tool server files with its tool na
 // current yes put back in the same file. Claude Code runs only a skill's front matter hooks (it ignores what a plugin's
 // command or subagent declares there), so those two are refused with the reason and only the skill's hook is offered.
 test("hooks and tool servers declared in front matter each wait for their own yes and are written back where they were declared", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // The fixture's skill hook runs a script that is not there; this copy points it at the pack's own notify script.
   const source = path.join(root, "embedded");
@@ -871,7 +872,7 @@ test("hooks and tool servers declared in front matter each wait for their own ye
 // a server whose own name reads like a numbered copy of theirs keeps an id of its own, refused only because Claude Code
 // ignores a plugin subagent's tool servers.
 test("tool servers sharing a name in one front matter list each have their own id and are refused", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "embedded");
   fs.cpSync(embedded, source, { recursive: true });
@@ -911,7 +912,7 @@ test("tool servers sharing a name in one front matter list each have their own i
 test("a declaration nested too deep to read is refused on its own, and listing and the copy audit still finish", (t) => {
   const deep = `${"[".repeat(20000)}${"]".repeat(20000)}`;
   const packs = (edit: boolean) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+    const root = plainFolder("packdeck-plugin-parts-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const source = path.join(root, "embedded");
     fs.cpSync(embedded, source, { recursive: true });
@@ -951,7 +952,7 @@ test("a declaration nested too deep to read is refused on its own, and listing a
 // the address and its host - is still shown as read, so a person sees what it would start; nothing inside it is judged.
 test("a tool server too deep or too wide to read still shows the program or address it names", (t) => {
   const deep = `${"[".repeat(20000)}${"]".repeat(20000)}`;
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "toolkit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -984,7 +985,7 @@ test("a tool server too deep or too wide to read still shows the program or addr
 // write is named as unverified in its place, a matcher is judged once for its whole group, and only a value whose
 // boundaries cannot be told apart is refused as a whole.
 test("the copy audit names a hook group, event or list item it cannot read and still compares the ones beside it", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const folder = (files: Record<string, string>) => {
     const dir = fs.mkdtempSync(path.join(root, "pack-"));
@@ -1019,7 +1020,7 @@ test("the copy audit names a hook group, event or list item it cannot read and s
 // and that hook is still written back where it was declared. A skill is used, since its hooks are the front matter
 // declarations Claude Code runs.
 test("a hook nested too deep in block front matter leaves the yes for the one beside it standing", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "embedded");
   fs.cpSync(embedded, source, { recursive: true });
@@ -1057,7 +1058,7 @@ test("a hook nested too deep in block front matter leaves the yes for the one be
 test("a plugin manifest with deep metadata or one deep route still follows its other routes, and its routes are audited", (t) => {
   const deep = `${"[".repeat(20000)}${"]".repeat(20000)}`;
   const kit = (manifest: (text: string) => string) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+    const root = plainFolder("packdeck-plugin-parts-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const folder = path.join(root, "toolkit");
     fs.cpSync(toolkit, folder, { recursive: true });
@@ -1185,7 +1186,7 @@ test("aliases of one place take one place and a spelling not looked up is named 
 // A folder of commands named by a route in one spelling and by the usual walk in another is one place on a disk that
 // ignores letter case, even when the route has used up every lookup: a declaration in it is read once.
 test("the usual folders are read once when a route names them in another spelling after the lookups are used up", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, "Commands"));
   if (!fs.existsSync(path.join(root, "commands"))) return t.skip("the disk tells letter cases apart, so one spelling cannot alias another");
@@ -1230,7 +1231,7 @@ test("a folder named as skills and again as commands after the limit is read as 
 // Once the lookups the reader allows are used, a name it never looked up is not taken for a place of its own: a file on
 // disk is followed by the spelling the disk gave it, and not by one that was never asked about.
 test("a copy's place named after the lookup limit is named and not followed, and one named before it is", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, "extra"));
   fs.mkdirSync(path.join(root, ".claude-plugin"));
@@ -1321,7 +1322,7 @@ test("the front matter gate checks for a stop while it walks the lines it keeps"
 // labelled: every hook of the group is refused and shown without the matcher, under an id that does not depend on it,
 // while a matcher of exactly the limit still names its hooks as before.
 test("a group whose matcher is longer than Packdeck reads refuses its hooks without carrying the matcher", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const group = (length: number) => `{ "matcher": "${"x".repeat(length)}", "hooks": [{ "type": "command", "command": "node" }, { "type": "command", "command": "node", "timeout": 5 }] }`;
   const listed = (length: number, other = length) => {
@@ -1364,7 +1365,7 @@ test("a list or map wider than the limit is refused after a check for a stop", (
 // null or over-long matcher is unverified rather than taken as no matcher, and a server whose arguments Packdeck
 // extended with the interpreter of a script it runs is still compared.
 test("the copy audit compares a named server reference, a null matcher and a launch with its interpreter words", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const folder = (files: Record<string, string>) => {
     const dir = fs.mkdtempSync(path.join(root, "pack-"));
@@ -1392,7 +1393,7 @@ test("the copy audit compares a named server reference, a null matcher and a lau
 // Fail closed without stopping: a tool server whose type is an object that has no text form is refused like any other
 // type Packdeck does not write, alone or sharing its name, and the listing still shows every part.
 test("a tool server whose type is not text is refused, and listing still finishes", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "embedded");
   fs.cpSync(embedded, source, { recursive: true });
@@ -1452,7 +1453,7 @@ test("front matter Packdeck cannot read is left out rather than written in part"
 
 // Two plugins in one repository can hold the same hooks file; a yes to one is not a yes to the other.
 test("each plugin in a pack has its own parts and yeses", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const market = path.join(root, "market");
   fs.cpSync(toolkit, path.join(market, "plugins", "toolkit"), { recursive: true });
@@ -1483,7 +1484,7 @@ test("each plugin in a pack has its own parts and yeses", (t) => {
 
 // A server name is written as a plain key of the generated config, even one an object would otherwise inherit.
 test("tool server names such as __proto__ and constructor are written as their own keys", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -1722,7 +1723,7 @@ test("adding a pack to a profile that is on names no agreed part as left behind"
 // A hook field Packdeck does not write, such as Codex's commandWindows, could change what runs, so the hook is refused
 // rather than written without it.
 test("a hook that sets a field Packdeck does not write is refused", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -1743,7 +1744,7 @@ test("a hook that sets a field Packdeck does not write is refused", (t) => {
 // A hook's matcher picks the tools it runs for; one that is not text cannot be shown, so the hook is refused rather
 // than read as running for every tool.
 test("a hook whose matcher is not text is refused", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -1763,7 +1764,7 @@ test("a hook whose matcher is not text is refused", (t) => {
 
 // A pack held whole twice in one profile brings each agreed hook once, as one yes covers one hook.
 test("a pack held twice in a profile brings its agreed hook once", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // A pack of parts alone, so holding it twice names no skill twice.
   const source = path.join(root, "toolkit");
@@ -1787,7 +1788,7 @@ test("a pack held twice in a profile brings its agreed hook once", (t) => {
 
 // A first line naming a program this computer does not have cannot start the script, so the part is refused.
 test("a script whose first line names a program that is not installed is refused", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -1807,7 +1808,7 @@ test("a script whose first line names a program that is not installed is refused
 // Windows reads no first line, so Packdeck writes the program it names before the file, with the option it gives; and
 // a file without a first line that is not a program file of its own would start by its file type, so it is refused.
 test("on Windows a first line's program and option are written before the script", { skip: process.platform !== "win32" && "only Windows writes a first line's program" }, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -1840,7 +1841,7 @@ test("on Windows a first line's program and option are written before the script
 // Windows reads no first line, so Packdeck starts the program the line names only when it is a Windows program: a
 // Windows path names that very file, and a batch file or a file with only the first bytes of a program is refused.
 test("on Windows a first line names its program exactly and only a Windows program runs a script", { skip: process.platform !== "win32" && "only Windows writes a first line's program" }, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const tools = path.join(root, "tools");
   fs.mkdirSync(tools);
@@ -1880,7 +1881,7 @@ test("on Windows a first line names its program exactly and only a Windows progr
 // A network path names its program exactly too, and a batch file found on PATH runs through cmd, which reads its words
 // again, so neither is taken for the program a part shows.
 test("on Windows a network path is not looked up by name and a batch file on PATH is refused", { skip: process.platform !== "win32" && "only Windows reads programs this way" }, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const bin = path.join(root, "bin");
   fs.mkdirSync(bin);
@@ -1914,7 +1915,7 @@ test("on Windows a network path is not looked up by name and a batch file on PAT
 // is given it, and a plugin root followed by anything but a path to one file or folder of the pack is refused, so
 // the path Packdeck checks is the path the agent runs.
 test("a launch names a file through the plugin root only as the agent is given it", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -1951,7 +1952,7 @@ test("a launch names a file through the plugin root only as the agent is given i
 // A pack may spell a path through the plugin root in more than one way; the agent is given the one path Packdeck
 // checked and copied, so on macOS and Linux a backslash, which is part of a name there, cannot name another file.
 test("a launch is written with the path through the plugin root that was checked", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -1975,7 +1976,7 @@ test("a launch is written with the path through the plugin root that was checked
 // macOS and Linux decide whether a script run directly can start from its executable mode; the written copy keeps it,
 // and a script not marked executable is refused rather than switched on to fail.
 test("a hook script run directly keeps its executable mode and one without it is refused", { skip: process.platform === "win32" && "Windows has no executable mode" }, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -2008,7 +2009,7 @@ test("a hook script run directly keeps its executable mode and one without it is
 // A script whose first line finds its program through env would find it again on the agent's own PATH, which can reach
 // another program than the one agreed to; the program found when the part was read is written before the script.
 test("a script whose first line finds its program through env runs the program agreed to", { skip: process.platform === "win32" && "Windows reads no first line" }, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -2089,7 +2090,7 @@ test("a program found elsewhere on PATH asks again for the hook and the server t
 // A hook is known by what it declares, not by where it sits: adding hooks around it keeps its yes, and a second hook
 // declared exactly like it is a hook of its own that needs its own yes.
 test("hooks added around a hook keep its yes, and an identical copy of it needs its own", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -2130,7 +2131,7 @@ test("hooks added around a hook keep its yes, and an identical copy of it needs 
 // Codex reads no plugin root in a server's words and takes an SSE address as streamable HTTP, so it gets its own server
 // file, which its manifest names; a server it cannot reach as written is left out for it, and for Antigravity, by name.
 test("Codex gets its own tool server file, and an SSE server is written for Claude Code alone", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -2172,7 +2173,7 @@ test("Codex gets its own tool server file, and an SSE server is written for Clau
 // reach each agent in that agent's own field, and a field Packdeck does not write, or headers given twice, is refused
 // rather than dropped from what runs.
 test("a server's Codex-form headers reach every agent, and a field Packdeck does not write is refused", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "toolkit");
   fs.cpSync(toolkit, source, { recursive: true });
@@ -2215,7 +2216,7 @@ const success = { code: 0, stdout: "", stderr: "" };
 
 function withRunner(t: test.TestContext, run: (homes: ReturnType<typeof defaultHomes>, agent: string, args: string[]) => void) {
   // Packdeck keys what it owns by where a path resolves, so the fixtures are spelled that way from the start.
-  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-")));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   for (const dir of [homes.claude, homes.codex, homes.gemini]) fs.mkdirSync(dir, { recursive: true });
@@ -3075,7 +3076,7 @@ test("an Antigravity copy replaced while the other agents update is left as it i
 // agy changes the Antigravity home under the account's home folder whatever Packdeck looks at, so when Packdeck is
 // pointed at another Antigravity home it does not run agy, rather than change copies it would not check.
 test("agy is not run while Packdeck looks at another Antigravity home", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.gemini, { recursive: true });
@@ -3099,7 +3100,7 @@ test("agy is not run while Packdeck looks at another Antigravity home", (t) => {
 // However often a copy's manifest names a folder again, it is listed and its files read once, so the reading limit
 // bounds the work and not only what is counted.
 test("a folder a copy's manifest names again and again is listed and read once", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, ".claude-plugin"));
   fs.mkdirSync(path.join(root, "commands"));
@@ -3119,7 +3120,7 @@ test("a folder a copy's manifest names again and again is listed and read once",
 // A folder inside one already walked, or the same folder or file under another letter case on a volume that ignores
 // case, is one place: reading it again would repeat work, and a declaration read twice would count twice.
 test("a folder named inside another, or by another letter case, is listed and read once", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, ".claude-plugin"));
   fs.mkdirSync(path.join(root, "commands", "git"), { recursive: true });
@@ -3148,7 +3149,7 @@ test("a folder named inside another, or by another letter case, is listed and re
 });
 
 test("a copy's files count once against the reading limit, and a folder past it is named", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const folder = path.join(root, "parts", "aaaa", "data");
   fs.mkdirSync(folder, { recursive: true });
@@ -3165,7 +3166,7 @@ test("a copy's files count once against the reading limit, and a folder past it 
 // A manifest naming more places than the reading limit, there or not, costs no more than the limit: a place past it is
 // counted before the file system is asked about it, and the route is named once as holding more than Packdeck reads.
 test("a copy's manifest naming more places than the reading limit asks the file system no more than the limit", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, ".claude-plugin"));
   const places = Array.from({ length: SOURCE_LIMITS.files + 100 }, (_item, index) => `commands/c${index}.md`);
@@ -3191,7 +3192,7 @@ test("a copy's manifest naming more places than the reading limit asks the file 
 // A takeover is found by plugin name, and Packdeck's own setting for a generated plugin carries that plugin's name, so
 // a pack whose plugin has a generated plugin's name must not lift the guard on that generated plugin's copy.
 test("a pack whose plugin has a generated plugin's name leaves an Antigravity copy Packdeck did not install as it is", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   for (const dir of [homes.claude, homes.codex, homes.gemini]) fs.mkdirSync(dir, { recursive: true });
@@ -3279,7 +3280,7 @@ const agyInstall = (homes: ReturnType<typeof defaultHomes>, agent: string, args:
 // The agy command and Antigravity's setting are one guard: a copy with a name a generated plugin can have, which
 // Packdeck did not install, is switched by neither, even when a profile takes over a plugin of that name.
 test("agy is not told to switch an Antigravity copy whose setting Packdeck leaves as it is", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const source = path.join(root, "source", "toolkit");
@@ -3313,7 +3314,7 @@ test("agy is not told to switch an Antigravity copy whose setting Packdeck leave
 // One settings file has one record of what it was before Packdeck, however its home is spelled, so restore puts back
 // exactly that after a switch through another spelling.
 test("a switch through another spelling of the Antigravity home is restored to the settings before Packdeck", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.gemini, { recursive: true });
@@ -3364,7 +3365,7 @@ test("an edit made to Antigravity's settings while its copy is checked is kept",
 
 // Restore removes a settings file Packdeck created only while it still holds what restore wrote to it.
 test("restore keeps an edit made to a settings file it is about to remove", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.codex, { recursive: true });
@@ -3420,7 +3421,7 @@ test("a restore retried after a settings edit preserves the existing Antigravity
 
 // A name a manifest spells in another letter case and the file it names are one place against the reading limit.
 test("a place a copy's manifest spells in another letter case counts once against the reading limit", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.mkdirSync(path.join(root, "commands"), { recursive: true });
   if (!fs.existsSync(path.join(root, "COMMANDS"))) return t.skip("this volume tells letter case apart");
@@ -3446,7 +3447,7 @@ test("a place a copy's manifest spells in another letter case counts once agains
 // Restore and the audit go to the settings file and the copies Packdeck wrote to, not to wherever a home link points
 // later.
 test("a home link pointed elsewhere after a switch sends neither restore nor the audit to the other folder", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
@@ -3480,7 +3481,7 @@ test("a home link pointed elsewhere after a switch sends neither restore nor the
 // A settings file whose folder is reached through a link that was not there when Packdeck wrote it is another file:
 // restore writes nothing there and keeps what it needs to restore the file once it is back.
 test("restore writes nothing to a settings file whose folder became a link after the switch, and keeps its record", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.gemini, { recursive: true });
@@ -3538,7 +3539,7 @@ test("a rollback leaves the setting of an Antigravity copy replaced since the wr
 // A copy missing behind a link may be there for the agent: it is named as not checked, and Antigravity's setting for it
 // is left as it is, rather than counted as no copy.
 test("a copy missing behind a linked plugins folder is named as not checked rather than absent", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   for (const [home, target] of [[homes.gemini, "gemini-plugins"], [homes.codex, "codex-plugins"]]) {
@@ -3561,7 +3562,7 @@ test("a copy missing behind a linked plugins folder is named as not checked rath
 // A place a copy's manifest names, missing behind a link inside the copy, is one Packdeck cannot read, not one that is
 // not there.
 test("a manifest place missing behind a link inside a copy is unreadable rather than absent", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const copy = path.join(root, "copy");
   fs.mkdirSync(path.join(copy, ".claude-plugin"), { recursive: true });
@@ -3607,7 +3608,7 @@ test.skip("restore replaces only the Antigravity copy Packdeck installed and che
 // The approved dormant route preserves existing local references rather than reinstalling a copy over them.
 test("restore preserves Antigravity copies with retained or changed server references", (t) => {
   for (const reference of ["github", "other", "moved"]) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-reference-"));
+    const root = plainFolder("packdeck-reference-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const kit = path.join(root, "kit");
     fs.cpSync(toolkit, kit, { recursive: true });
@@ -3647,7 +3648,7 @@ test("restore preserves Antigravity copies with retained or changed server refer
 // Restore sends Antigravity to install only what Packdeck wrote and can read where agy installs from, and checks the copy
 // is still the one Packdeck installed after that read, so a copy replaced during it is left as it is.
 test.skip("restore sends Antigravity nothing when the plugin it would install is not the clean one, and leaves a copy replaced while that is read", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -3795,7 +3796,7 @@ test.skip("restore sends Antigravity nothing when the plugin it would install is
 // that observes it sends no install; the test replays changes up to that look and no further, since a stamp or a walk
 // sees an entry only once and what happens between the last look and the native command cannot be observed from here.
 test.skip("restore sends Antigravity no install when either side changes at any look it takes before the handoff", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -4005,7 +4006,7 @@ test.skip("restore sends Antigravity no install when either side changes at any 
 // The plugin agy would install from is read only on the route the writer wrote it by: with a folder above it made a
 // link to another place, restore reads nothing through it and sends agy no install.
 for (const above of [[], ["plugins"]]) test.skip(`restore sends Antigravity no install from a plugin reached through a link${above.length ? " at the plugins folder" : ""}`, (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -4054,7 +4055,7 @@ for (const above of [[], ["plugins"]]) test.skip(`restore sends Antigravity no i
 // A copy whose install failed is not one Packdeck has recorded as replaced, so restore names it without telling anyone
 // to reinstall the plugin over it.
 test.skip("restore only names a copy that its own install failed to replace", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -4092,7 +4093,7 @@ const releaseSkill = "---\nname: releasing\ndescription: Prepares a release.\nmc
 // A copy is told to be changed through agy only when agy would change the Antigravity home Packdeck checked; with
 // another home, restore names the copy and gives no command.
 test.skip("restore gives no install command when agy would open another Antigravity home", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -4127,7 +4128,7 @@ test.skip("restore gives no install command when agy would open another Antigrav
 // What the copy holds after the install, who it is recorded as and the stamp the advice relies on come from one look:
 // a copy that changes between the two stamps taken around them is not counted as Packdeck's.
 test.skip("restore does not record or advise on a copy that changes while it is checked after its install", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -4181,7 +4182,7 @@ test.skip("restore does not record or advise on a copy that changes while it is 
 // The chunked copy writes the file whole, takes its digest from the bytes it wrote, and past the verification limit
 // still copies the file but gives it a digest no real file has.
 test("a companion file is copied whole with the digest of what was written, and refused over the limit", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const from = path.join(root, "from.md");
   const bytes = Buffer.alloc((1 << 16) * 2 + 7, "ab");
@@ -4250,7 +4251,7 @@ test("a companion file is copied whole with the digest of what was written, and 
 // A copy with a row restore could not read is named factually, so its readable rows are not told to be removed on
 // their own strength.
 test("restore does not tell anyone to remove a copy that has a row it could not read", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -4283,7 +4284,7 @@ test("restore does not tell anyone to remove a copy that has a row it could not 
 // Without the agent command, restore tells you to install the plugin itself, and says so only after its last check of
 // that plugin and of the Antigravity home, not when it first finds the copy.
 test.skip("restore advises installing the plugin only while the plugin is still the clean one at the end", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -4410,7 +4411,7 @@ test.skip("restore advises installing the plugin only while the plugin is still 
 
 // Restore says only that a location it could not check was not checked, and gives removal advice for a plugin copy only.
 test("restore names a location it could not check without telling you to remove it", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -4448,7 +4449,7 @@ test("the copy audit tells a runnable server named like a reference from a refer
 // its written arguments are longer than its source's. The most the source may list is still written, read back from the
 // plugin and found whole by the audit, while one more argument in the source is refused.
 test("an approved direct-script tool server with the most arguments the source allows is written whole and read back by the audit", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   // The interpreter the first line names by its own path: a Windows program on Windows, which reads no first line, and
   // the account's sh elsewhere.
@@ -4519,7 +4520,7 @@ test("a pack is removed and its yes forgotten even when the agents' copies canno
 // The engine allows writes under each agent home as it is spelled; restore writes the place a switch through that
 // spelling recorded, so a home that is a link to another folder is restored under the same allowed homes.
 test("restore under the homes the engine allows puts back a settings file switched through a home link", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(path.join(root, "user"));
   const real = path.join(root, "elsewhere", "gemini");
@@ -4542,7 +4543,7 @@ test("restore under the homes the engine allows puts back a settings file switch
 // A settings file's record belongs to the place it was made for: a folder later replaced by a link to another settings
 // folder lends that folder none of its record, so each is restored to what it held before Packdeck.
 test("a settings folder replaced by a link lends its record to no other settings file", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const other = path.join(root, "other-gemini");
@@ -4568,7 +4569,7 @@ test("a settings folder replaced by a link lends its record to no other settings
 
 // A settings file replaced by a link after Packdeck wrote it leads elsewhere: restore writes nothing through it.
 test("restore writes nothing through a settings file that became a link", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.gemini, { recursive: true });
@@ -4596,7 +4597,7 @@ test("restore writes nothing through a settings file that became a link", (t) =>
 
 // The place a settings write was read from is the place it writes, checked again after the work just before it.
 test("a settings write stops when its home is pointed at another folder just before it", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const text = `${JSON.stringify({ theme: "light" }, null, 2)}\n`;
@@ -4627,7 +4628,7 @@ test("a settings write stops when its home is pointed at another folder just bef
 // Undoing a write checks the written place first, so a home pointed at another folder holding the same bytes is left
 // as it is.
 test("a rollback writes nothing to a folder its settings home was pointed at after the write", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.gemini, { recursive: true });
@@ -4664,7 +4665,7 @@ test("a rollback writes nothing to a folder its settings home was pointed at aft
 // An agent home not made yet is recorded as the place it turns out to be once made, and the audit walks the recorded
 // place rather than the spelling now in use.
 test("the audit walks the place an agent home was made in, not its spelling through a link pointed elsewhere later", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const [first, second] = [path.join(root, "first"), path.join(root, "second")];
@@ -4692,7 +4693,7 @@ test("the audit walks the place an agent home was made in, not its spelling thro
 
 // A missing place counts as nothing there only when the folders above it, up to one that is there, are plain.
 test("a place below a link that leads nowhere is not counted as missing", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const gone = path.join(root, "gone");
   fs.mkdirSync(gone);
@@ -4707,7 +4708,7 @@ test("a place below a link that leads nowhere is not counted as missing", (t) =>
 // A settings file still where Packdeck wrote it, in a home the library is not opened with now, is named with the home
 // restore needs, and restore through that home puts it back.
 test("restore names the agent home it needs for a settings file outside the homes it uses now", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(path.join(root, "user"));
   const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
@@ -4750,7 +4751,7 @@ test("restore takes every yes back when a settings file sits behind a link that 
 // Undoing a write checks the Antigravity copy beside the settings file undone, not the copy the home's spelling leads to
 // by then, so a rollback puts back the setting of the copy Packdeck checked when it wrote it.
 test("a rollback checks the Antigravity copy beside the settings file it undoes", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
@@ -4795,7 +4796,7 @@ test("a rollback checks the Antigravity copy beside the settings file it undoes"
 // Codex's own install runs in the Codex home whose settings Packdeck wrote, as that home resolves, so a spelling that
 // leads elsewhere later cannot send it to another home.
 test("codex plugin add is pointed at the Codex home whose settings Packdeck wrote", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const real = path.join(root, "codex-real");
@@ -4842,7 +4843,7 @@ test("a plugins folder linked to an existing copy does not pass the Antigravity 
 // An agent home Packdeck wrote to before is read as the place it was: once a folder above it is a link, what is there
 // now is named as unchecked rather than read as that home's copies.
 test("an earlier agent home with a folder above it now a link is named rather than read", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const agents = path.join(root, "agents");
@@ -6327,7 +6328,7 @@ test("the aside name earlier versions used is a kept row, never a copy to remove
 // same folder for both; they name different folders when it shows two, or nothing at one; and they are unchecked when a
 // look fails or gives no file identity, so neither answer is taken from a look that cannot tell.
 test("two spellings of a folder are the same, different or unchecked", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-spelling-"));
+  const root = plainFolder("packdeck-spelling-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const one = path.join(root, "one");
   const other = path.join(root, "other");
@@ -6491,7 +6492,7 @@ test("restore keeps its notices beside a failure after the plugins are rewritten
 // route is the one that same look observed, so a different plain folder already there at that look is refused.
 test.skip("restore sends Antigravity nothing when the plugin's closing route look finds a different plain folder than the one read", (t) => {
   const run = (swapAt: number | null) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+    const root = plainFolder("packdeck-plugin-parts-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const kit = path.join(root, "kit");
     fs.cpSync(toolkit, kit, { recursive: true });
@@ -6576,7 +6577,7 @@ test("restore reads nothing from an Antigravity copy it cannot inspect", (t) => 
 // plugin's closing look withholds both the install command and the general reinstall advice.
 test.skip("restore withholds reinstall advice when the plugin's closing look finds a different plain folder", (t) => {
   const run = (swapAt: number | null) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+    const root = plainFolder("packdeck-plugin-parts-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const kit = path.join(root, "kit");
     fs.cpSync(toolkit, kit, { recursive: true });
@@ -6635,7 +6636,7 @@ test.skip("restore withholds reinstall advice when the plugin's closing look fin
 
 // Source: the same review, Restore's reinstall: an install that failed is said beside a copy found missing after it.
 test.skip("restore reports a failed install beside the copy it finds missing afterwards", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -6670,7 +6671,7 @@ test.skip("restore reports a failed install beside the copy it finds missing aft
 
 // Source: review of restore's install notices: the failed install is kept beside a later failure, which stays the reason.
 test.skip("restore keeps a failed install notice beside a later error", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const kit = path.join(root, "kit");
   fs.cpSync(toolkit, kit, { recursive: true });
@@ -6848,7 +6849,7 @@ test("restore still names a skipped generated plugin when a later plugin's rewri
 // Codex's own install runs, as a real process, with CODEX_HOME set to the place Packdeck wrote Codex's settings, even
 // when the Codex home's spelling leads elsewhere by the time the install starts.
 test("codex plugin add runs in the Codex home whose settings were written, though the home's link moves after", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const [first, second] = [path.join(root, "codex-first"), path.join(root, "codex-second")];
@@ -6899,7 +6900,7 @@ test("codex plugin add runs in the Codex home whose settings were written, thoug
 // Antigravity's copy is recorded as Packdeck's only at the place the switch checked: an Antigravity home pointed at
 // another folder during the install leaves the copy found there unclaimed, with a notice.
 test.skip("an Antigravity install is not recorded for a home that leads elsewhere by the time it finishes", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
@@ -6931,7 +6932,7 @@ test.skip("an Antigravity install is not recorded for a home that leads elsewher
 
 // Dormant containment sends no agy command even if the configured home changes during a profile switch.
 test("agy is sent nothing once the Antigravity home leads to another folder than the one checked", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const [first, second] = [path.join(root, "gemini-first"), path.join(root, "gemini-second")];
@@ -6963,7 +6964,7 @@ test("agy is sent nothing once the Antigravity home leads to another folder than
 // Codex's settings are written only where no copy of a profile's plugin is one this library cannot verify it
 // installed, checked at the very place they are about to be written, though the Codex home led elsewhere as the switch began.
 test("codex settings are not written beside a copy Packdeck did not install, though the home moved there during the switch", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const [first, second] = [path.join(root, "codex-first"), path.join(root, "codex-second")];
@@ -7019,7 +7020,7 @@ test("restore does not remove a Codex copy whose cache folder is reached through
 
 // Dormant containment sends no agy command for a taken-over plugin even if its configured home moves.
 test("agy does not switch a taken-over native plugin once the Antigravity home leads elsewhere", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const source = path.join(root, "source", "toolkit");
@@ -7678,7 +7679,7 @@ test("codex settings reached elsewhere are not opened before add or the last che
 // A Codex install restore puts off keeps its settings by the journal's own record, even when the configured Codex home
 // leads elsewhere by the time those settings are put back.
 test("restore keeps a put-off Codex install's settings though the Codex home then leads to another folder", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-plugin-parts-"));
+  const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const homes = defaultHomes(root);
   const [first, second] = [path.join(root, "codex-first"), path.join(root, "codex-second")];
@@ -7730,7 +7731,7 @@ test("restore keeps a put-off Codex install's settings though the Codex home the
 // missing, profiles.json would let Restore finish without checking any plugin. A folder that cannot be searched is one
 // way a file that is there cannot be looked at.
 test("profiles that cannot be read are reported, never read as no profiles", { skip: (process.platform === "win32" && "Windows has no search permission on a folder") || (process.getuid?.() === 0 && "the superuser searches any folder") }, (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-profiles-"));
+  const home = plainFolder("packdeck-profiles-");
   t.after(() => {
     fs.chmodSync(home, 0o700);
     fs.rmSync(home, { recursive: true, force: true });
@@ -7744,7 +7745,7 @@ test("profiles that cannot be read are reported, never read as no profiles", { s
 // where a folder should be, a file that is not JSON, a folder where the file should be, and every error code Node names.
 // Only a file or folder that is not there reads as missing; everything else is reported.
 test("a settings file reads as missing only when it is not there, however its read ends", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-settings-read-"));
+  const root = plainFolder("packdeck-settings-read-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const missing = { version: 1, files: {}, takeovers: [] };
   const saved = { version: 1, files: {}, takeovers: [], agentHomes: { codex: [path.join(root, "codex")] } };
@@ -8050,7 +8051,7 @@ test("Undo of the newest set still works after a recovery rebuilt the generated 
   block.retire = false;
   block.history = false;
   // Any write that takes the library lock finishes the recovery; this one leaves profiles and generated plugins alone.
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+  const other = plainFolder("packdeck-other-kit-");
   t.after(() => fs.rmSync(other, { recursive: true, force: true }));
   fs.cpSync(toolkit, other, { recursive: true });
   fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });
@@ -8717,7 +8718,7 @@ for (const [name, editedPlugin, edit, stopAt, journalEdit] of [
     stop.on = false;
     const handlers = createPanelRequests(engine) as unknown as Record<string, (input?: unknown) => unknown>;
     handlers["packdeck.recoveryNotes"]();
-    const refused = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-refused-"));
+    const refused = plainFolder("packdeck-refused-");
     t.after(() => fs.rmSync(refused, { recursive: true, force: true }));
     if (journalEdit !== undefined) {
       const held = JSON.parse(fs.readFileSync(pending, "utf8"));
@@ -8775,7 +8776,7 @@ test("Undo refuses after a recovery when a file was added to the put-back tree b
   block.retire = false;
   block.history = false;
   block.edit = true;
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+  const other = plainFolder("packdeck-other-kit-");
   t.after(() => fs.rmSync(other, { recursive: true, force: true }));
   fs.cpSync(toolkit, other, { recursive: true });
   fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });
@@ -8912,7 +8913,7 @@ test("assertEachFalls fails on one yes returning behind another that stays, whic
 
 // Intent: an output that cannot be read fails the replay instead of reading as "the part is gone"; only a missing file is absence.
 test("the observer throws when an output cannot be read and reads a missing one as absent", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "pd-observer-"));
+  const root = plainFolder("pd-observer-");
   try {
     const homes = { packdeck: path.join(root, "pd"), grok: path.join(root, "grok") } as unknown as ReturnType<typeof defaultHomes>;
     const plugin = path.join(root, "plugin");
@@ -9132,7 +9133,7 @@ test("each output separately never rises after a withdrawal: a real Undo refused
   watch.sample();
   const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
   // A write that leaves profiles alone finishes the recovery, so the refused set is still the newest.
-  const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+  const other = plainFolder("packdeck-other-kit-");
   t.after(() => fs.rmSync(other, { recursive: true, force: true }));
   fs.cpSync(toolkit, other, { recursive: true });
   fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });
@@ -9193,7 +9194,7 @@ for (const edit of [false, true]) {
     if (edit) fs.writeFileSync(added, "mine\n");
     block.history = false;
     const again = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: true, runner: { run: () => success } });
-    const other = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-other-kit-"));
+    const other = plainFolder("packdeck-other-kit-");
     t.after(() => fs.rmSync(other, { recursive: true, force: true }));
     fs.cpSync(toolkit, other, { recursive: true });
     fs.rmSync(path.join(other, "skills"), { recursive: true, force: true });

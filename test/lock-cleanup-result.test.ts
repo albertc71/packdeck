@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -10,6 +9,7 @@ import { homesFromEnv } from "../src/paths.ts";
 import { loadTags } from "../src/store.ts";
 import { only, scratch } from "./harness-fixture.ts";
 import { id, localPackage } from "./local-view-fixture.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 type Engine = ReturnType<typeof openEngine>;
@@ -19,7 +19,7 @@ type Arranged = { home: string; engine: Engine; act: () => unknown; refusal: Reg
 type Operation = { skip?: boolean; arrange: (t: import("node:test").TestContext, refused: boolean) => Promise<Arranged> };
 
 function library(t: import("node:test").TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-cleanup-"));
+  const dir = plainFolder("packdeck-cleanup-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const home = path.join(dir, "packdeck");
   const homes = homesFromEnv({ PACKDECK_HOME: home }, dir);

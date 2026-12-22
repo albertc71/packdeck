@@ -4,7 +4,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -18,6 +17,7 @@ import { homesFromEnv } from "../src/paths.ts";
 import { getPrompt } from "../src/prompts.ts";
 import { codePackage, guest, standInWorker } from "./code-fixtures.ts";
 import { codexAccess, codexEvents, providerStandIn, replying, type Answer } from "./provider-stand-in.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 const supported = { skip: process.platform !== "linux" || process.arch !== "x64" };
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -31,7 +31,7 @@ const instruction = "Keep the skills for test-first work";
 const byPurpose = guest([["m", JSON.stringify(codex)], ["", JSON.stringify(claude)]]);
 
 async function setup(t: import("node:test").TestContext, module = byPurpose, { choices = [codex, claude], claudeMode = "signed-in" } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "code-route-"));
+  const dir = plainFolder("code-route-");
   const home = path.join(dir, "packdeck");
   const homes = homesFromEnv({ PACKDECK_HOME: home }, dir);
   const accountsHome = path.join(dir, "accounts");

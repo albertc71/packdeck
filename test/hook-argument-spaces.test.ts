@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { saveApprovals, type Approval } from "../src/approvals.ts";
@@ -10,6 +9,7 @@ import { comparableHookIdentity, needsShellExecution } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import type { Homes } from "../src/types.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 // Pinned baseline canonicalHookIdentity("PreToolUse", "Bash", "command", ..., recorderBytes, "report summary --dry-run").
 const PINNED_REPORT_SUMMARY_SHA256 = "017e8a230f76e8b2915aa0f222a9e2b1bfa1e922760d99f72653a2a184afc733";
@@ -59,7 +59,7 @@ const PINNED_BASELINE_LIBRARY_APPROVALS: Record<"affectedArg" | "quotedArg" | "p
 };
 
 function makeScratchHomes(t: test.TestContext): { root: string; homes: Homes } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-hook-nbsp-"));
+  const root = plainFolder("packdeck-hook-nbsp-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const base = defaultHomes(root);
   const grokSystem = path.join(root, "grok-system");

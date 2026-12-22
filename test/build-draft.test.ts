@@ -11,6 +11,7 @@ import { engineFromEnv, type SendRecord } from "../src/engine.ts";
 import { finishRequest } from "../src/draft-requests.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
+import { plainFolder } from "./scratch-folder.ts";
 
 // Intent: the captain asked that people can prompt their own AI subscription to build skills and plugins, review
 // skills from anywhere, and apply them locally with security. The approved plan's AI build and review part sets the
@@ -27,7 +28,7 @@ const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/c
 const SCREENING_DEADLINE_MS = 60_000;
 
 function workspace(t: import("node:test").TestContext) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-build-"));
+  const dir = plainFolder("packdeck-build-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const env = { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_GEMINI_SKILLS: path.join(dir, "gemini-skills"), PACKDECK_CURSOR_SKILLS: path.join(dir, "cursor"), PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, "cursor-system"), PACKDECK_PI_SKILLS: path.join(dir, "pi"), PACKDECK_REGISTER_CLI: "0" };
   return { dir, env, engine: engineFromEnv(env) };
