@@ -324,7 +324,9 @@ async function click(page: Page, name: string | RegExp): Promise<void> {
 async function startProfile(page: Page): Promise<void> {
   if (await page.getByLabel("New profile name").isVisible()) return;
   const create = page.getByRole("button", { name: /^(Create first profile|New profile)$/ });
-  if (!(await create.isVisible())) await page.getByRole("button", { name: "Other ways to start", exact: true }).click();
+  const ways = page.getByRole("button", { name: "Other ways to start", exact: true });
+  await create.or(ways).first().waitFor();
+  if (!(await create.isVisible())) await ways.click();
   await create.click();
 }
 
