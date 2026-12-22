@@ -122,9 +122,11 @@ test("a Send runs the installed agy acp once, unchanged, in an empty scratch fol
   const messages = reads();
   assert.deepEqual(messages.map((message) => message.method), ["initialize", "session/new", "session/prompt"]);
   assert.deepEqual(messages[0].params.clientCapabilities, { fs: { readTextFile: false, writeTextFile: false }, terminal: false });
-  // The program reports its folder's real path. The folder is gone by now, so only its parent can still be resolved.
+  // The two can spell one folder differently: macOS and Linux report a program's folder by its real path, Windows as it
+  // was given, short alias included. The folder is gone by now, so only its parent can still be resolved.
+  const real = (folder: string) => path.join(fs.realpathSync.native(path.dirname(folder)), path.basename(folder));
   const { cwd, ...options } = messages[1].params;
-  assert.equal(path.join(fs.realpathSync.native(path.dirname(cwd)), path.basename(cwd)), started.cwd);
+  assert.equal(real(cwd), real(started.cwd));
   assert.deepEqual(options, { mcpServers: [] }, "no system prompt or option changes the agent");
   assert.deepEqual(messages[2].params, { sessionId: SESSION, prompt: [{ type: "text", text: shown.prompt!.text }, { type: "text", text: getPrompt("send-agent").text }] });
   assert.ok(entries().some((entry) => entry.inputEnded), "Packdeck ends the program's input once the reply is in");
