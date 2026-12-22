@@ -436,9 +436,9 @@ export interface StateFile {
   // Each Antigravity copy of a generated plugin, by its folder's full path, as Packdeck's install left it: the folder's
   // identity and its content hash. A bare hash, as earlier versions kept, proves no ownership.
   antigravityCopies?: Record<string, string | { identity: string; hash: string }>;
-  // Every Codex and Antigravity home Packdeck has written plugins for, so copies there are still checked when the
+  // Every Codex, Antigravity, Grok Build and Claude Code home Packdeck has written plugins for, so copies there are still checked when the
   // library is opened with other homes.
-  agentHomes?: { codex: string[]; gemini: string[]; grok?: string[] };
+  agentHomes?: { codex: string[]; gemini: string[]; grok?: string[]; claude?: string[] };
   // Each Grok Build plugin folder Packdeck published, by its full path, as its publish left it. A folder not recorded
   // here, or one that no longer matches, is not Packdeck's to replace or remove.
   grokPlugins?: Record<string, { identity: string; hash: string }>;
