@@ -657,8 +657,8 @@ test("profile emission dedupe keeps hooks whose POSIX argv differ by U+00A0 whil
   );
   assert.equal(
     readGeneratedClaudeCommands(pluginDir, "MultiEdit").length,
-    0,
-    "native direct #!/usr/bin/env node hook must omit its identical pinned library hook",
+    1,
+    "unpinned native #!/usr/bin/env node hook must not suppress an approved pinned library hook",
   );
 
   assert.equal(

@@ -10,7 +10,7 @@ import { HARNESSES } from "./harness-registry.ts";
 import { isFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
 import { isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
-import { installedAt, packParts, pinnedScriptLauncher, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
@@ -1334,9 +1334,7 @@ function resolveLocalScriptBytesFromTokens(
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
     const bytes = fs.readFileSync(resolved);
     const argv = tokens.slice(scriptIndex + 1);
-    const launcher = hasInterpreter
-      ? normalizeLauncher([tokens[0]])
-      : normalizeLauncher(pinnedScriptLauncher(bytes));
+    const launcher = hasInterpreter ? normalizeLauncher([tokens[0]]) : [];
     return { bytes, args: argv.join(" "), argv, launcher };
   } catch {
     return null;
