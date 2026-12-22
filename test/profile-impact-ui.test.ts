@@ -27,7 +27,11 @@ test('profile switch previews before applying and records the change', async t =
 
 // PACK-550: a switch refused after Confirm switch says why in the open dialog, not only on the page behind it.
 test('a refused profile switch says why in its own dialog until the next press', async t => {
-  const { requests, doc, button, until } = await setup(t);
+  let held: Promise<void> | undefined;
+  let release = () => {};
+  // Registered before setup's own cleanup, which waits for every answer still held.
+  t.after(() => release());
+  const { requests, doc, button, tick, until } = await setup(t, (name, result) => name === 'packdeck.plugins.apply' && held ? held.then(() => result) : result);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
   button('Refresh').click();
@@ -55,7 +59,12 @@ test('a refused profile switch says why in its own dialog until the next press',
   requests['packdeck.profile.remove']({ name: 'Daily', pack: 'matt', skill: 'grill-with-docs' });
   await refuse();
   await checked();
+  held = new Promise(resolve => { release = resolve; });
   button('Confirm switch').click();
-  await until('the second press switches', () => doc.querySelector('#app[aria-busy=false]') && !doc.querySelector('[role="dialog"]'));
+  await tick();
+  assert.ok(doc.querySelector('#app[aria-busy=true]') && doc.querySelector('[role="dialog"]'), 'the next press is still running in the open dialog');
+  assert.equal(reason(), undefined, 'the next press clears the reason');
+  release();
+  await until('the next press switches', () => doc.querySelector('#app[aria-busy=false]') && !doc.querySelector('[role="dialog"]'));
   assert.equal(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on, true);
 });
