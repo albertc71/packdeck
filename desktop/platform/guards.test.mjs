@@ -479,8 +479,8 @@ test('verifyFuses checks all six configured electronFuses and fails on any misma
   }
 });
 
-// The deb has to bring every library the app links to a bare Debian or Ubuntu. These are the readings of the published
-// 0.3.0 package, which installed there without ALSA and GBM, so the app could not start.
+// The deb has to bring every library the app links to a bare Debian or Ubuntu. These are the readings of the 0.3.0
+// package built with electron-builder's default list: it installed there without ALSA and GBM, so the app could not start.
 test('the deb declares every library the app links, and a list without ALSA and GBM is refused', async () => {
   const { undeclaredLibraries } = await import('./packages.mjs');
   const linked = ['ld-linux-x86-64.so.2', 'libX11.so.6', 'libXcomposite.so.1', 'libXdamage.so.1', 'libXext.so.6', 'libXfixes.so.3',
@@ -488,10 +488,10 @@ test('the deb declares every library the app links, and a list without ALSA and 
     'libcups.so.2', 'libdbus-1.so.3', 'libdl.so.2', 'libexpat.so.1', 'libgbm.so.1', 'libgcc_s.so.1', 'libgio-2.0.so.0',
     'libglib-2.0.so.0', 'libgobject-2.0.so.0', 'libgtk-3.so.0', 'libm.so.6', 'libnspr4.so', 'libnss3.so', 'libnssutil3.so',
     'libpango-1.0.so.0', 'libpthread.so.0', 'libsmime3.so', 'libudev.so.1', 'libxcb.so.1', 'libxkbcommon.so.0'];
-  const published = ['libgtk-3-0', 'libnotify4', 'libnss3', 'libxss1', 'libxtst6', 'xdg-utils', 'libatspi2.0-0', 'libuuid1', 'libsecret-1-0'];
-  assert.deepEqual(undeclaredLibraries(linked, published), ['libasound.so.2', 'libgbm.so.1']);
+  const defaults = ['libgtk-3-0', 'libnotify4', 'libnss3', 'libxss1', 'libxtst6', 'xdg-utils', 'libatspi2.0-0', 'libuuid1', 'libsecret-1-0'];
+  assert.deepEqual(undeclaredLibraries(linked, defaults), ['libasound.so.2', 'libgbm.so.1']);
   // On Ubuntu 24.04 this name alone installs another sound library.
-  assert.deepEqual(undeclaredLibraries(linked, [...published, 'libgbm1', 'libasound2']), ['libasound.so.2']);
+  assert.deepEqual(undeclaredLibraries(linked, [...defaults, 'libgbm1', 'libasound2']), ['libasound.so.2']);
   const { depends } = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).build.deb;
   assert.deepEqual(undeclaredLibraries(linked, depends), []);
   assert.deepEqual(undeclaredLibraries([...linked, 'libpipewire-0.3.so.0'], depends), ['libpipewire-0.3.so.0']);
