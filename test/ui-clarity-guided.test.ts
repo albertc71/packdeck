@@ -230,14 +230,15 @@ test('bounded check: direct-switch receipts keep newest-first order, cap at keep
   assert.throws(() => api['packdeck.profile.switch']({ name: 'Missing', enabled: true }));
   assert.equal(api['packdeck.switch.receipts']().receipts.length, 0);
 
-  // An even count ends on off, the opposite of the first switch, so a log that keeps the oldest receipts first fails.
-  for (let i = 0; i < 26; i++) {
+  // The last action has a name of its own, so a log that keeps old receipts and drops new ones fails in either order.
+  for (let i = 0; i < 25; i++) {
     api['packdeck.profile.switch']({ name: 'Daily', enabled: i % 2 === 0 });
   }
+  api['packdeck.profile.allOff']();
   const log = api['packdeck.switch.receipts']();
   assert.equal(log.receipts.length, log.keep);
   assert.equal(log.keep, 20);
-  assert.match(log.receipts[0].action, /Switch profile Daily off/);
+  assert.match(log.receipts[0].action, /Turn off all profiles/);
   assert.match(log.receipts[1].action, /Switch profile Daily on/);
 });
 
