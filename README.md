@@ -2,13 +2,13 @@
 
 ![Packdeck: switch your coding agents' skills on and off in profiles](docs/media/banner.png)
 
-Packdeck manages the skills and plugins of AI coding agents, such as Claude Code, Codex and Antigravity, on your own computer. It gathers skills into profiles you switch on and off together, lists every skill you already have, and puts your agents' settings back with one command.
+Packdeck manages the skills and plugins of AI coding agents such as Claude Code, Codex and Antigravity on your own computer. You group skills into profiles and switch each group on or off in one go. Packdeck also lists every skill you already have, and one command puts your agents' settings back.
 
 ## See it
 
 https://github.com/user-attachments/assets/53f14bc1-fff9-40a3-ae85-5eb54a3e01d2
 
-See the main features in the screenshots under [What it does](#what-it-does).
+There are screenshots of the main features under [What it does](#what-it-does).
 
 ## Requirements
 
@@ -48,9 +48,11 @@ npm install
 npm start
 ```
 
-The app and the command share one library, so a profile you make in one shows in the other. Open **Settings → Advanced → Command line** to install or remove a per-user `packdeck` shim backed by the desktop app's headless `--cli` mode (no Node.js or repository clone needed, with Electron's `runAsNode` fuse kept off). [desktop/README.md](desktop/README.md) says how to build its installers and Windows ZIP.
+The app and the command share one library, so a profile you make in one shows up in the other. If you want the `packdeck` command without Node.js or a clone of this repository, open **Settings → Advanced → Command line** in the app. It installs or removes a small `packdeck` launcher for your user account, which runs the desktop app in its headless `--cli` mode. Electron's `runAsNode` fuse stays off. [desktop/README.md](desktop/README.md) explains how to build the installers and the Windows ZIP.
 
-**Windows x64 downloads.** Use the NSIS installer, or extract the entire `Packdeck-<version>-win.zip` to a folder and open `Packdeck.exe` there without installing. Keep the other files beside the executable. The ZIP shares the installed app's user-profile data, `~/.packdeck` library, and agent settings; it does not carry your data with it. Unsigned builds can trigger SmartScreen warnings and can be blocked by Smart App Control.
+### Windows x64 downloads
+
+Use the NSIS installer, or extract the whole of `Packdeck-<version>-win.zip` to a folder and open `Packdeck.exe` there without installing. Keep the other files beside the executable. The ZIP uses the same user-profile data, `~/.packdeck` library and agent settings as the installed app, so your data does not travel with it. Unsigned builds can trigger SmartScreen warnings, and Smart App Control can block them.
 
 ### Install the app on a Mac
 
@@ -75,31 +77,75 @@ Local code views stay off on macOS. [Local code plugins](docs/plugins.md#local-c
 
 The screenshots show the desktop app with sample skills, profiles and packs in a scratch home folder.
 
-- **Skills, Hooks, Subagents, MCP & Commands hub.** Skills, hooks, subagents, MCP servers, and supported custom commands in one place under a top-level Skills | Hooks | Subagents | MCP | Commands | Third-party plugins | Instructions switcher, sharing card grid and compact list layouts, collapsible Filters popovers, tags, Quick Profile Pills, batch actions, and duplicate-load / shadow warnings with a one-click Deduplicate action. Installed MCP servers are scanned without executing them, redacted on display, and switched reversibly under Packdeck's private ownership record; library MCP servers use hash-bound interactive approval (`packdeck parts allow` or the desktop inspector). Packdeck manages custom Markdown commands for Claude Code, Grok Build, Cursor, and OpenCode, plus Pi prompt templates. It flags duplicates and skill name collisions and switches installed commands reversibly through quarantine. Codex no longer loads its old custom prompt files, so Commands omits them. Packdeck leaves those files alone, and Restore can still recover copies an earlier version quarantined. The read-only Third-party plugins tab lists native plugins across Claude Code, Codex, Grok Build, and Antigravity (on/off state, contributed parts, MCP server names, and Packdeck profile overlaps) without invoking any install CLI, and the read-only Instructions tab inspects global instruction files and modular rules with byte/token weights and side-by-side drift detection.
+### The Skills hub
 
-  <img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
+Skills, hooks, subagents, MCP servers and supported custom commands all live in one place. A switcher at the top moves between Skills, Hooks, Subagents, MCP, Commands, Third-party plugins and Instructions. You can view items as a grid of cards or a compact list, narrow them with the collapsible Filters popovers, tag them, use the Quick Profile Pills and act on several at once. If an agent would load the same item twice, or one copy shadows another, the hub warns you and offers a one-click Deduplicate.
 
-- **Switch a skill for one agent.** On a skill installed for an agent, its agent chip switches it for that agent alone, such as Claude Code. A chip marked with a warning is the exception: its switch moves a shared folder, which also turns the skill off for the other agents that read that folder. A library skill shows each agent's state as a read-only chip. Chips cover only the agents whose folder Packdeck found on this computer. Packdeck then says which agent needs a reload.
+<img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
 
-- **Profiles that stack.** Each profile has its own switch, and several can be on at once. Switching a profile on or off writes settings, registers plugins and names reload steps only for agents whose folder Packdeck found. A profile holds whole packs or individual skills, hooks, agents, MCP servers, and slash commands, and Packdeck names the item when two profiles that are on hold it. Use **Folder bindings** (or `packdeck bind` and `packdeck use`) to map local directories to profiles inside `~/.packdeck/bindings.json` without writing any files into project repositories; `packdeck use` resolves the deepest bound ancestor directory and switches atomically (exclusively by default, or stacked with `--stack`), while keeping exact-byte approvals and `packdeck restore` unchanged. Bindings stay local on this computer (never included in portable profile exports) and update or clear automatically when an off profile is renamed or deleted. Use **Save current setup** (**Save my current setup** on the first screen) to preview supported active items alongside anything kept local (such as installed MCP servers, installed hooks, per-agent overrides, or duplicate names) before creating an off profile. Use **Export** and **Import** (or `packdeck profile export` and `packdeck profile import`) to move deterministic portable JSON profiles—pack sources with pinned commits, memberships, and tags—between computers without syncing `approvals.json`, `plugin-history.json`, `state.json`, `.code-views`, local paths, or accounts. Imports preview missing packs, skill or part differences, a profile's hooks, subagents, MCP servers, and slash commands that this computer's copy of their pack does not hold, parts whose pack files could not be read for comparison or that sit in a pack folder one computer could not list (export, preview and Apply each name such a folder), and executable parts that need fresh local exact-byte approval, and never auto-fetch or auto-approve. Where two packs of an imported profile bring a slash command, subagent, or MCP server by the same name, the preview asks which pack goes first, since a profile uses the one from the pack it reads first; pick it in the dialog, or with `--use <choice>=<pack>` beside `--apply`. A pack whose MCP server has no yes on this computer yet, or that this computer lacks, can still be picked: the preview marks it. Apply then names the pack that loads the part until the server has a yes, or says the profile cannot be turned on until each pack and skill it names is on this computer. A merge keeps the pack that loads each part the preview does not ask about, and Apply refuses picks that would change one or that predate a change to the packs on this computer.
+Some tabs have rules of their own:
 
-  <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
+- **MCP:** Packdeck scans installed MCP servers without running them and redacts what it displays. It can switch them off and on again, and keeps a private record of which entries are its own. MCP servers from your library need your approval first, either in the desktop inspector or with `packdeck parts allow`. The approval is tied to a hash of what you reviewed.
+- **Commands:** Packdeck manages custom Markdown commands for Claude Code, Grok Build, Cursor and OpenCode, plus Pi prompt templates. It flags duplicates and names that collide with a skill. Switching an installed command off moves it to quarantine, and switching it on brings it back. Codex no longer loads its old custom prompt files, so they are not listed here. Packdeck leaves those files alone, and Restore can still recover copies that an earlier version quarantined.
+- **Third-party plugins:** This tab is read-only. It lists native plugins in Claude Code, Codex, Grok Build and Antigravity, showing whether each is on, the parts it contributes, its MCP server names and any overlap with your Packdeck profiles. It never runs an install CLI.
+- **Instructions:** Also read-only. It shows your global instruction files and modular rules with their size in bytes and tokens, and compares them side by side to show where they have drifted apart.
 
-- **Batch switching.** Tick several skills, hooks, or subagents and Enable, Disable, tag, or add them to a profile together from the batch toolbar. Batch Enable never auto-approves library hooks or toggles policy-enforced hooks, and a skill whose folder another agent also reads warns on its shared agent chip tooltip before a switch moves that folder.
+### Switching a skill for one agent
 
-- **Inspector drawer.** Open a skill to read its files rendered beside the hub; open a hook for Hook Overview, a read-only Check trigger preview (Claude Code `PreToolUse`, `PostToolUse`, and `PostToolUseFailure` event and exact literal, list, and wildcard comparisons, leaving unsupported dialects, regex, and other conditions unevaluated without running the hook), hash-bound Approve/Deny controls, and an interactive preview-first Test Run tab (dialect selector, event presets, editable stdin JSON, scrubbed environment list, scratch vs custom folder toggle, Run/Stop, parsed verdict badge, stdout/stderr, and scratch file diff); or open an agent for Agent Overview (frontmatter, model, tools, and raw prompt). Skill and Agent cards and their Inspector drawers also offer a lightweight **Test in terminal** button to pick any detected harness CLI (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) and workspace directory, preview and edit the generated CLI command and pre-filled test prompt, and launch your native OS terminal without embedding a PTY or touching credentials (with one-click **Copy command** fallback when a CLI is absent).
+Each skill installed for an agent has a chip for that agent, and pressing it switches the skill for that agent alone. The exception is a chip marked with a warning. Its switch moves a shared folder, which also turns the skill off for every other agent that reads that folder.
 
-  <img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Skills hub" width="760">
+On a library skill the chips are read-only and show each agent's state. You only see chips for agents whose folder Packdeck found on this computer. After a switch, Packdeck tells you which agent needs a reload.
 
-- **Command palette.** Ctrl+K searches skills, hooks, subagents, packs, profiles, and actions (including Deduplicate and Plugins/History), and jumps to an inspector or runs an action from the results.
+### Profiles
 
-- **Add a pack from a link or folder.** Add link or folder opens a dedicated review dialog with folder browsing, separate from AI Studio. Check choices runs the checks on the chosen skills, and Save to library then adds them.
+Each profile has its own switch, and several can be on at once. A profile can hold whole packs or individual skills, hooks, agents, MCP servers and slash commands. If two profiles that are on hold the same item, Packdeck names it. Switching a profile writes settings, registers plugins and names reload steps only for agents whose folder Packdeck found.
 
-- **AI Studio.** Writes a request for a new skill or plugin, shows it in full for copying into your own AI app, and checks the reply once you paste it. Send is described in [AI routes and Send](#ai-routes-and-send).
+<img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
-- **Plugins and History.** Open from **Settings → Advanced** or Ctrl+K. Lists what Packdeck is made of, its locked core and local views. Switch a view off, press Apply, and Change set history lists the change with Undo alongside Direct switch receipts.
+**Save current setup** (**Save my current setup** on the first screen) turns what you have on now into a new profile, which starts switched off. Before it creates the profile, it shows the active items it can include and anything that stays local, such as installed MCP servers, installed hooks, per-agent overrides or duplicate names.
 
-- **Settings.** Basic settings hold Display, Pack updates, Custom skill folders (with folder browsing), detected Agents with plain-English switching explanations, and Restore settings, which puts Packdeck's settings changes back. Advanced holds Packdeck modules (Plugins and History), Command line, Switching, AI Studio, AI connections, and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
+**Folder bindings** tie a local directory to a profile. You can also set them with `packdeck bind`. They are kept in `~/.packdeck/bindings.json`, so nothing is written into your project repositories. `packdeck use` looks for a binding on the directory you are in, then on each one above it, and switches to the first profile it finds in one step. It turns other profiles off unless you add `--stack`. Exact-byte approvals and `packdeck restore` work as before. Bindings stay on this computer and are never part of a profile export. Renaming or deleting a profile that is off updates or clears its bindings.
+
+**Export** and **Import** move profiles between computers as portable JSON. The commands are `packdeck profile export` and `packdeck profile import`. The same profiles always export to the same file. It holds the pack sources with their pinned commits, the profile members and the tags. It never holds `approvals.json`, `plugin-history.json`, `state.json`, `.code-views`, local paths or accounts.
+
+An import never fetches or approves anything by itself. Its preview shows:
+
+- packs you are missing
+- differences in skills and parts
+- hooks, subagents, MCP servers and slash commands in the profile that this computer's copy of their pack does not hold
+- parts whose pack files could not be read for comparison, or that sit in a pack folder one of the computers could not list (export, preview and Apply each name such a folder)
+- executable parts that need a fresh exact-byte approval on this computer
+
+Two packs in an imported profile may bring a slash command, subagent or MCP server with the same name. A profile uses the one from the pack it reads first, so the preview asks which pack goes first. Pick it in the dialog, or pass `--use <choice>=<pack>` beside `--apply`. You can still pick a pack that this computer lacks, or one whose MCP server has no yes here yet, and the preview marks it. Apply then names the pack that loads the part until the server has a yes, or says the profile cannot be turned on until each pack and skill it names is on this computer.
+
+When you merge an import, parts the preview does not ask about keep loading from the same pack as before. Apply refuses picks that would change one of those, and picks made before the packs on this computer changed.
+
+### Batch switching
+
+Tick several skills, hooks or subagents, then use the batch toolbar to Enable, Disable or tag them, or to add them to a profile. Batch Enable never approves library hooks for you and never toggles hooks enforced by policy. If another agent also reads a skill's folder, the tooltip on its shared agent chip warns you before a switch moves that folder.
+
+### The Inspector
+
+Open a skill to read its files, rendered, in a drawer beside the hub. Open an agent to see its Agent Overview, with its front matter, model, tools and raw prompt.
+
+<img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Skills hub" width="760">
+
+Opening a hook gives you:
+
+- The **Hook Overview**.
+- **Check trigger**, a read-only preview of whether the hook would fire. It covers Claude Code's `PreToolUse`, `PostToolUse` and `PostToolUseFailure` events and compares exact literals, lists and wildcards. It does not run the hook, and it leaves unsupported dialects, regex and other conditions unevaluated.
+- Approve and Deny, tied to the hook's hash.
+- **Test Run**, which shows a preview before it runs anything. You choose the dialect, an event preset and a scratch or custom folder, edit the stdin JSON and see the scrubbed list of environment variables. Run and Stop control the test. Afterwards you get the parsed verdict, stdout and stderr, and a diff of the files changed in the scratch folder.
+
+Skill and agent cards, and their Inspector drawers, also have a **Test in terminal** button. Pick any detected agent CLI (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi` or `opencode`) and a workspace directory, check or edit the command and test prompt it fills in, and launch it in your own terminal app. Packdeck does not embed a PTY or touch credentials. If a CLI is missing, **Copy command** copies the command instead.
+
+### The rest of the app
+
+- **Command palette:** Ctrl+K searches skills, hooks, subagents, packs, profiles and actions, including Deduplicate and Plugins/History. Choose a result to open its inspector or run the action.
+- **Add link or folder:** Adds a pack from a link or a folder in its own review dialog, separate from AI Studio, where you can browse for the folder. Check choices runs the checks on the skills you chose, and Save to library then adds them.
+- **AI Studio:** Writes a request for a new skill or plugin and shows it to you in full, so you can copy it into your own AI app. Paste the reply back and AI Studio checks it. It can also send the request for you, as [AI routes and Send](#ai-routes-and-send) describes.
+- **Plugins and History:** Open it from **Settings → Advanced** or with Ctrl+K. It lists what Packdeck is made of, including its locked core and local views. Switch a view off and press Apply, and Change set history lists the change with an Undo, next to the Direct switch receipts.
+- **Settings:** The basic settings are Display, Pack updates, Custom skill folders (with folder browsing), the detected Agents with a plain explanation of how each is switched, and Restore settings, which puts Packdeck's settings changes back. Advanced holds Packdeck modules (Plugins and History), Command line, Switching, AI Studio, AI connections and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
 
 ## Keys
 
@@ -107,7 +153,7 @@ Ctrl+K opens the command palette from any view, and Esc closes it. Ctrl+F search
 
 ## Reference
 
-The rest of this file is the reference: every command, the built-in checks, the AI routes and the folders Packdeck reads and writes. The longest rules are on their own pages:
+The rest of this file is a reference to the commands, the built-in checks, the AI routes and the folders Packdeck reads and writes. The longest rules have their own pages:
 
 | Page | What it holds |
 | --- | --- |
@@ -139,19 +185,34 @@ The `packdeck` command and the desktop app share the same engine.
 | Cursor | Yes | No |
 | Custom skill folders added in Settings | Yes | No |
 
-Profiles stack: each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
+Profiles stack. Each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
 
-`packdeck harnesses` lists built-in harnesses and the Agents you registered in Plugins. For each harness it reports whether its own folder exists as a folder (Packdeck does not look for the program), which skill folders it reads, and whether it switches each folder's skills through settings or by moving them. A folder several harnesses read, such as `~/.agents/skills`, is marked shared: it holds one copy that each of them loads. When applying profiles, Packdeck inspects configured user roots and omits any identical skill, hook, or agent from a harness's generated profile plugin if that harness already loads it from a root it reads, warning on broken links, unreadable paths, or executable extension folders. Run `packdeck dedupe --check` to inspect cross-harness overlaps (`--verify-grok` also runs read-only `grok inspect --json`), or `packdeck dedupe --fix` to regenerate Packdeck's profile plugins and Grok plugin toggles without modifying user-owned folders. The command also reports the Infinitary crew badge status, with skill and contributing plugin counts when the reader is on.
+`packdeck harnesses` lists the built-in harnesses and any Agents you registered in Plugins. A harness here means a coding agent that Packdeck knows how to read. For each one the command reports:
 
-Grok Build is switched natively. When a profile is on, Packdeck copies the profile's plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`; when it is off, the folder goes and the name moves to `[plugins].disabled`. Any `pd-*` plugin enabled in Claude Code that is not active for Grok is explicitly listed in Grok's `[plugins].disabled` so Grok never falls through to Claude Code's `enabledPlugins`. `packdeck setting grok-dedupe smart-omission` (the default) keeps Grok's Claude and Cursor compatibility on while omitting duplicates from Grok's profile plugins; `packdeck setting grok-dedupe disable-compat` additionally sets `[compat.claude]` and `[compat.cursor]` `skills`, `agents` and `hooks` to `false` in `config.toml` (leaving rules and MCP untouched, and restored byte for byte by `packdeck restore`). A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
+- whether its own folder exists as a folder (Packdeck does not look for the program)
+- which skill folders it reads
+- whether Packdeck switches the skills in each folder through settings or by moving them
 
-- Packdeck takes part in Grok only when its home folder exists.
-- A plugin folder Packdeck did not publish, one that is a link, or a `plugins` folder that links outside Packdeck's folders is left as it is and named; Packdeck does not enable it.
-- A folder Packdeck published is replaced or removed only while it still matches what Packdeck recorded. One edited by hand is left.
-- `config.toml` edits change only the items named, in place: layout, comments, line endings and single-quoted entries stay as they were. A file that writes `[plugins]` or `[skills]` as a dotted key or an inline table is not edited, and the switch stops. Restore puts a list back byte for byte while it is still as Packdeck left it; after a later edit it undoes only Packdeck's own items.
-- Packdeck rereads `config.toml` just before it writes, so an edit landing in that last moment can still be lost.
-- A folder is replaced only after a copy of the new one is complete; the old one is kept aside until the switch's settings are written, and put back if that fails.
-- Packdeck publishes only inside `$GROK_HOME`; a `plugins` link that leads anywhere else, even into another folder Packdeck writes to, is refused. A hook or tool server left in a Grok copy after its yes is taken back is named, as for the other agents.
+A folder that several harnesses read, such as `~/.agents/skills`, is marked shared. It holds one copy that each of them loads. The command also reports the Infinitary crew badge status, with skill and contributing plugin counts when the reader is on.
+
+When Packdeck applies a profile, it looks through your agents' own folders and any skill folders you added. If a harness already loads an identical skill, hook or agent from a folder it reads, Packdeck leaves that item out of the harness's generated profile plugin. It warns about broken links, unreadable paths and executable extension folders. Run `packdeck dedupe --check` to see what overlaps between harnesses, and add `--verify-grok` to also run the read-only `grok inspect --json`. `packdeck dedupe --fix` regenerates Packdeck's profile plugins and Grok plugin toggles without changing folders you own.
+
+Grok Build is switched natively. When a profile is on, Packdeck copies its plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`. When the profile is off, the folder goes and the name moves to `[plugins].disabled`. A `pd-*` plugin that is enabled in Claude Code but not active for Grok is also listed in Grok's `[plugins].disabled`, so Grok never falls through to Claude Code's `enabledPlugins`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
+
+There are two ways to stop Grok loading things twice:
+
+- `packdeck setting grok-dedupe smart-omission` is the default. It keeps Grok's Claude and Cursor compatibility on and leaves duplicates out of Grok's profile plugins.
+- `packdeck setting grok-dedupe disable-compat` also sets `skills`, `agents` and `hooks` to `false` under `[compat.claude]` and `[compat.cursor]` in `config.toml`. Rules and MCP are not touched, and `packdeck restore` puts the settings back byte for byte.
+
+With Grok's files, Packdeck follows these rules:
+
+- It takes part in Grok only when Grok's home folder exists.
+- It does not touch a plugin folder that it did not publish or that is a link, or a `plugins` folder that links outside Packdeck's folders. It names the folder and does not enable it.
+- It replaces or removes a folder it published only while that folder still matches Packdeck's record. A folder you edited by hand is left.
+- In `config.toml` it changes only the items named, in place. Layout, comments, line endings and single-quoted entries stay as they were. If the file writes `[plugins]` or `[skills]` as a dotted key or an inline table, Packdeck does not edit it and the switch stops. Restore puts a list back byte for byte if it is still as Packdeck left it. If the list was edited later, Restore undoes only Packdeck's own items.
+- It rereads `config.toml` just before it writes, but an edit that lands in that last moment can still be lost.
+- It replaces a folder only once the new copy is complete. The old one is kept aside until the switch's settings are written, and put back if that fails.
+- It publishes only inside `$GROK_HOME`. A `plugins` link that leads anywhere else is refused, even if it leads into another folder Packdeck writes to. If a hook or tool server is still in a Grok copy after you take back its yes, Packdeck names it, as it does for the other agents.
 
 ### How a skill is switched
 
@@ -167,43 +228,49 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 | Pi | Adds `-<skill folder>` to `skills` in `~/.pi/agent/settings.json` |
 | Harnesses or folders without a safe config switch: Cursor, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders when switched for a harness that cannot do it by settings | Moves eligible skill folders into `~/.packdeck/disabled` and records the move. For a direct link, records and removes only the link. |
 
-A skill is switched only for the agents whose folder Packdeck found, as `packdeck harnesses` reports them; a file where an agent's folder belongs does not count. Switching one for an agent with no folder, such as `packdeck skill off <skill> --harness grok` without `~/.grok`, is refused and changes nothing: Packdeck neither creates that agent's settings nor moves a folder for it, and names only the found agents' reload steps. A folder that no found agent reads shows no switch, though one Packdeck moved earlier can still be switched back on. Two switches need no found agent:
+A skill is switched only for agents whose folder Packdeck found, as `packdeck harnesses` reports. A file sitting where an agent's folder belongs does not count. If you switch a skill for an agent with no folder, for example with `packdeck skill off <skill> --harness grok` when there is no `~/.grok`, Packdeck refuses and changes nothing. It does not create that agent's settings or move a folder for it, and it names reload steps only for the agents it found. A folder that no found agent reads shows no switch, though you can still switch a folder back on if Packdeck moved it earlier.
+
+Two switches do not need a found agent:
 
 - A skill in a custom folder you added is still switched by moving its folder, since you named that folder yourself.
-- A library skill switched for every agent is accepted even when no agent is found. Its switch is kept for every agent and written only into the found agents' settings, so an agent installed later follows it from the next profile switch. Switching a library skill for one named agent is refused when that agent has no folder, or when it is switched off in Plugins.
+- A library skill can be switched for every agent even when none is found. Packdeck keeps the switch for every agent but writes it only into the settings of the agents it found, so an agent you install later follows it from the next profile switch. Switching a library skill for one named agent is refused if that agent has no folder or is switched off in Plugins.
 
-Before moving a skill or removing its link, Packdeck checks that the skill and its parent folders still match the ones it found during the switch. If a folder was replaced or a parent is a link, the switch stops. Refresh the list and check the folder before trying again. Packdeck still refuses to move a system skill, a folder containing other skills, or the target of an active skill link.
+Before Packdeck moves a skill or removes its link, it checks that the skill and its parent folders still match the ones it found during the switch. If a folder was replaced or a parent is a link, the switch stops. Refresh the list and check the folder before you try again. Packdeck also refuses to move a system skill, a folder that contains other skills, or the target of an active skill link.
 
-Enable Infinitary crew badges in Plugins, then choose a source in Settings → Agents. **Packdeck switch** assumes Infinitary's switch is on without running Infinitary. **Ask Infinitary** reads that one setting using the local `infinitary-axi` command. If it cannot answer, the badge shows that the switch is unknown. Ask Infinitary cannot answer on Windows; use **Packdeck switch** there. The crew ignores individual agents' skill settings. Another copy can take over after a folder moves; start a new Infinitary task to pick up a change. Project skills and organization policy can override this home view.
+To see Infinitary crew badges, enable them in Plugins and choose a source in Settings → Agents. **Packdeck switch** assumes that Infinitary's switch is on and does not run Infinitary. **Ask Infinitary** reads that one setting with the local `infinitary-axi` command. If the command cannot answer, the badge shows that the switch is unknown. Ask Infinitary cannot answer on Windows, so use **Packdeck switch** there. The crew ignores individual agents' skill settings. After a folder moves, another copy of the skill can take over, and you need to start a new Infinitary task to pick up the change. Project skills and organization policy can override this home view.
 
-When Packdeck edits a settings file, it:
-
-1. backs the file up before the first change;
-2. changes only its own entries;
-3. re-reads the file just before writing.
-
-Packdeck keeps Windows line endings when it edits Claude Code and Codex settings.
+When Packdeck edits a settings file, it backs the file up before the first change, changes only its own entries and rereads the file just before writing. It keeps Windows line endings in Claude Code and Codex settings.
 
 ### Restoring your settings
 
-`packdeck restore`:
+`packdeck restore` puts your agents' settings back. It starts by withdrawing every [local code plugin](docs/plugins.md#local-code-plugins) permission. If that fails, it still tries to repair your settings and reports the failure.
 
-- first withdraws every [local code plugin](docs/plugins.md#local-code-plugins) permission; if withdrawal fails, it still attempts settings repair and reports the failure;
-- puts Packdeck's settings entries back, reporting unverified Codex skill entries it leaves in place for a later retry;
-- removes a settings file Packdeck created when nothing but its entries is in it;
-- puts back the exact bytes of a settings file that held nothing, only whitespace or `{}` when nothing else is in it;
-- preserves the original spacing and line endings of empty `enabledPlugins` and `skillOverrides` objects alongside other Claude Code settings when only Packdeck has edited them;
-- restores quarantined folders and links from `~/.packdeck/disabled` (skills, hooks, agents and commands), re-inserts stashed inline hooks from `~/.packdeck/disabled-hooks.json`, and restores stashed or disabled installed MCP server entries recorded in `~/.packdeck/disabled-mcp.json`; unrelated edits elsewhere in the config file are preserved while an unchanged Packdeck-owned entry is restored, and if the owned entry itself was modified, removed, replaced, or its flag changed by hand, Restore reports the conflict and leaves both that entry and its stash in place;
-- turns saved profiles off;
-- releases individual switches that changed agent settings and keeps the local enablement choices for saved AI Studio copies;
-- puts back [settings switches made through a plugin](docs/plugins.md#settings-switches) where the entry still holds what Packdeck wrote, and names the rest;
-- uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins));
-- takes back every yes for hooks and tool servers and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts));
-- removes each MCP server entry that `packdeck mcp translate` wrote, as recorded in `~/.packdeck/translated-mcp.json`: when nothing else changed, it puts back the settings file's earlier bytes or removes the file it created; when you changed something else, it removes only its own entry; and it keeps and names an entry you changed by hand.
+In your settings files, it:
 
-Restore also takes away each Grok plugin folder Packdeck published, while it still matches what Packdeck left there, and puts `config.toml` back.
+- puts Packdeck's entries back, and reports any Codex skill entries it could not verify and left in place for a later retry
+- removes a settings file Packdeck created if nothing but Packdeck's entries is in it
+- puts back the exact bytes of a settings file that held nothing, only whitespace or `{}`, if nothing else is in it now
+- keeps the original spacing and line endings of empty `enabledPlugins` and `skillOverrides` objects beside other Claude Code settings, if only Packdeck has edited them
+- puts back [settings switches made through a plugin](docs/plugins.md#settings-switches) where the entry still holds what Packdeck wrote, and names the rest
 
-If an earlier Packdeck version recorded Grok plugin paths in `config.toml`, restore refuses without changing settings, because those entries cannot be undone safely.
+It brings back what Packdeck moved or stashed:
+
+- folders and links quarantined in `~/.packdeck/disabled` (skills, hooks, agents and commands)
+- inline hooks stashed in `~/.packdeck/disabled-hooks.json`
+- installed MCP server entries stashed or disabled in `~/.packdeck/disabled-mcp.json`
+
+When Restore puts back an MCP server entry, it keeps your unrelated edits elsewhere in the config file. If the entry itself was changed, removed or replaced by hand, or its flag was changed, Restore reports the conflict and leaves both the entry and its stash in place.
+
+Restore also:
+
+- turns saved profiles off
+- releases individual switches that changed agent settings, but keeps your local enablement choices for saved AI Studio copies
+- uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins))
+- takes back every yes for hooks and tool servers, and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts))
+- removes each MCP server entry that `packdeck mcp translate` wrote, as recorded in `~/.packdeck/translated-mcp.json`. If nothing else changed, it puts back the settings file's earlier bytes or removes the file it created. If you changed something else, it removes only its own entry. If you changed the entry by hand, it keeps it and names it.
+- takes away each Grok plugin folder Packdeck published, if it still matches what Packdeck left there, and puts `config.toml` back
+
+If an earlier Packdeck version recorded Grok plugin paths in `config.toml`, Restore refuses and changes no settings, because those entries cannot be undone safely.
 
 ## Windows code signing policy
 
@@ -217,77 +284,80 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 ## Desktop app
 
-The desktop app in `desktop` runs on Windows, macOS and Linux, and follows the system light or dark theme. See [desktop/README.md](desktop/README.md) to run it and build its installers.
+The desktop app in `desktop` runs on Windows, macOS and Linux and follows the system's light or dark theme. [desktop/README.md](desktop/README.md) explains how to run it and build its installers.
 
-Its window has:
+The sidebar has Profiles, Skills, AI Studio and Settings. Plugins and History open from Settings → Advanced or with Ctrl+K. Loadout is hidden until you enable it under Settings → Display → Loadout view.
 
-- a sidebar with Profiles, Skills, AI Studio and Settings (Plugins and History open from Settings → Advanced or Ctrl+K; Loadout is hidden by default; enable it under Settings → Display → Loadout view);
-- a unified Skills hub, By agent / pack or All Skills, with collapsible Filters popovers, overflow actions, and a card grid or compact list;
-- a multi-select batch toolbar;
-- a slide-over Inspector drawer for skill files, agents, security, and tags;
-- Quick Profile Pills;
-- a command palette for finding skills, packs, profiles and actions with Ctrl+K;
-- [Ask Packdeck](#ask-packdeck), opened with Ctrl+J or the top bar's Ask Packdeck button, docked beside every view or, with Settings' **Talk panel** set to **Thread in AI Studio**, as a thread there.
+The Skills hub shows your skills By agent / pack or as All Skills, in a card grid or a compact list, with Filters popovers and overflow actions. The batch toolbar, Quick Profile Pills and command palette work as described under [What it does](#what-it-does). The Inspector drawer slides over the hub to show skill files, agents, security and tags.
 
-Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. **Refresh** in the top bar reloads the library and rescans your agents' skill folders. While a change runs, one status line names it while navigating, search, and the inspector stay usable; only writing actions wait. Turning off all skills or all profiles asks for confirmation, including when you start from the command palette.
+[Ask Packdeck](#ask-packdeck) opens with Ctrl+J or the Ask Packdeck button in the top bar. It docks beside every view, or opens as a thread in AI Studio if you set **Talk panel** to **Thread in AI Studio** in Settings.
 
-A Settings switch, `Batch switch library skills` (`batchLibrarySwitch` in `settings.json`), controls whether batch Enable/Disable also switches library-pack skills.
+Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. **Refresh** in the top bar reloads the library and scans your agents' skill folders again. While a change runs, a status line names it. You can still move around, search and use the inspector, and only actions that write have to wait. Turning off all skills or all profiles asks you to confirm, including from the command palette.
 
-A library skill's switch, and a batch that includes it, reach every copy with that name in its pack: when a pack holds more than one, the switch shows **All 2 copies** (or however many), and the batch toolbar names the copies it also switches that are not selected. Each agent's state follows how that agent switches skills: Claude Code and Grok Build by skill name, so a skill switched off for them is off for every skill with that name; Codex by each copy's `SKILL.md`; Antigravity by folder name.
+`Batch switch library skills` in Settings (`batchLibrarySwitch` in `settings.json`) controls whether batch Enable and Disable also switch skills from library packs.
 
-Because of that, a library skill's switch can also reach other skills: Claude Code and Grok Build every skill with the same name, and Antigravity every skill in a folder with the same name, whatever that skill is called. The switch then shows **Also in 1 other pack** (or however many), its label and the inspector name each skill it reaches, with its pack and agents, and the batch toolbar counts them before Enable or Disable. When another skill's switch holds a skill off for an agent, the inspector names that skill and says that switching this one on leaves that agent off, and the batch toolbar says so before Enable, unless the same Enable also clears that switch.
+#### Library skills that share a name
 
-Packdeck does not switch a library skill off for Grok Build while a folder Grok Build reads holds another skill with that name that Packdeck does not manage, since Grok Build would switch that one off too. Grok Build's own settings then decide that name. While they leave it on, the skill shows **Grok kept on** instead of off, and its main switch shows what you asked for. While they switch it off, the skill shows Grok off: switching it on takes out an entry Packdeck wrote there, and leaves one it did not write.
+Switching a library skill, alone or in a batch, reaches every copy with that name in its pack. If the pack holds more than one, the switch shows **All 2 copies** (or however many), and the batch toolbar names the copies it also switches that you did not select. What an agent sees as the same skill depends on how it switches skills. Claude Code and Grok Build go by skill name, so a skill switched off for them is off for every skill with that name. Codex goes by each copy's `SKILL.md`, and Antigravity by folder name.
 
-The app can add and remove packs, refresh and scan existing agent skills, toggle installed skills per agent, build and switch profiles, tag skills, read skill files, manage installed and library MCP servers (`packdeck mcp`) and slash commands/prompts (`packdeck commands`), add or remove individual hooks, agents, MCP servers, or commands in profiles (`packdeck profile add/remove --hook|--agent|--mcp|--command`), and restore Packdeck's settings changes.
+A switch can therefore reach other skills too. In Claude Code and Grok Build it reaches every skill with the same name. In Antigravity it reaches every skill in a folder with the same name, whatever the skill is called. The switch then shows **Also in 1 other pack** (or however many). Its label and the inspector name each skill it reaches, with its pack and agents, and the batch toolbar counts them before you Enable or Disable.
 
-Before removing a pack:
+Sometimes another skill's switch is what holds a skill off for an agent. The inspector names that other skill and says that switching this one on leaves that agent off. The batch toolbar says so before Enable, unless the same Enable also clears that switch.
 
-- remove its members from profiles;
-- if Packdeck manages an agent settings switch for a skill from that pack, restore settings.
+Grok Build has one more case. If a folder it reads holds another skill with the same name that Packdeck does not manage, switching the library skill off would switch that one off too, so Packdeck does not do it. Grok Build's own settings then decide that name:
+
+- While they leave it on, the skill shows **Grok kept on** instead of off, and its main switch shows what you asked for.
+- While they switch it off, the skill shows Grok off. Switching it on takes out an entry Packdeck wrote there and leaves one it did not write.
+
+#### What you can do in the app
+
+You can add and remove packs, refresh and scan the skills your agents already have, switch installed skills per agent, build and switch profiles, tag skills and read their files. You can manage installed and library MCP servers (`packdeck mcp`) and slash commands and prompts (`packdeck commands`), and add single hooks, agents, MCP servers or commands to profiles or remove them (`packdeck profile add/remove --hook|--agent|--mcp|--command`). You can also restore Packdeck's settings changes.
+
+Before you remove a pack, take its members out of your profiles. If Packdeck manages an agent settings switch for a skill from that pack, also restore settings.
 
 ### AI Studio
 
-AI Studio includes [Ask](#ask), a private conversation, [Ask Packdeck](#ask-packdeck) when Settings puts it there, and the [Library Organizer](#improve-fork-and-the-library-organizer) for reviewing duplicates, drift and suggested tags. From the Inspector, [Improve and Fork](#improve-fork-and-the-library-organizer) start a copy without changing the original.
+AI Studio holds [Ask](#ask), which is a private conversation, and the [Library Organizer](#improve-fork-and-the-library-organizer), where you review duplicates, drift and suggested tags. [Ask Packdeck](#ask-packdeck) is there too if Settings puts it there. [Improve and Fork](#improve-fork-and-the-library-organizer) in the Inspector start a copy of a skill without changing the original.
 
-These actions start draft threads:
-
-- builds a skill or plugin with AI;
-- mixes a profile (Mix with AI, beside New profile).
-
-**Add link or folder** runs the same review flow inside its own modal dialog (separate from AI Studio, with local folder browsing for full paths or paths starting with `~`).
+Building a skill or plugin with AI starts a draft thread, and so does mixing a profile (Mix with AI, beside New profile). **Add link or folder** goes through the same review in its own dialog, separate from AI Studio. There you can browse for a local folder, or type a full path or one that starts with `~`.
 
 Each draft thread:
 
-1. shows the whole request before Copy prompt;
-2. takes the pasted reply;
-3. shows the checks by file and line, with a works-in row per agent;
-4. keeps Save off while a blocker stands;
-5. offers Add to profile after Save.
+1. shows the whole request before Copy prompt
+2. takes the reply you paste
+3. shows the checks by file and line, with a works-in row per agent
+4. keeps Save off while a blocker stands
+5. offers Add to profile after Save
 
-Save keeps only the build on screen: if another reply was checked into the draft after it was shown, Save refuses and saves nothing.
+Save keeps only the build on screen. If another reply was checked into the draft after that build was shown, Save refuses and saves nothing.
 
-A thread stays until you delete it; its draft expires after 24 hours.
+A thread stays until you delete it, but its draft expires after 24 hours.
 
-Beside Copy prompt, Send takes the request on screen to an agent whose route is ready; its button names the most recently used route that this request can take, and its menu lists every route with its state. While it runs it shows the route, model, elapsed time, stage and Cancel, the text the route has written so far shows under the request, or in a Live tab if Settings chooses one (a build reply lists its files, with a Raw reply switch; thinking sits in a folded Thinking section), and the reply is kept on the thread and checked as a pasted one. A Send you cancel, or that stops before the route finished its reply, keeps the text written so far on the thread as a partial reply never checked, and applies nothing. A complete reply that fails the checks is kept as refused, with the reason. Revise can use Claude Code, Codex or Grok Build. Antigravity takes only build, fix and mix requests. When it asks for a permission during a Send, the question shows under the request with Antigravity's own choices, and the Send waits for your press.
+Send, beside Copy prompt, takes the request on screen to an agent whose route is ready. The button names the route you used most recently that can take this request, and its menu lists every route with its state.
+
+While a Send runs, you see the route, model, elapsed time, stage and Cancel. The text written so far shows under the request, or in a Live tab if you choose one in Settings. A build reply lists its files and has a Raw reply switch, and any thinking sits in a folded Thinking section. The finished reply is kept on the thread and checked like a pasted one.
+
+If you cancel a Send, or it stops before the route finishes, the text so far stays on the thread as a partial reply. It is never checked and applies nothing. A complete reply that fails the checks is kept as refused, with the reason.
+
+Revise can use Claude Code, Codex or Grok Build. Antigravity takes only build, fix and mix requests. If it asks for a permission during a Send, the question shows under the request with Antigravity's own choices, and the Send waits for you to press one.
 
 Settings lists each agent's route under AI connections:
 
-- Codex and Grok Build: Connect and Disconnect, showing the sign-in link or device code to open in your own browser;
-- Claude Code: whether the installed program is found and signed in, checked again each time Settings opens;
-- Antigravity: whether the installed `agy` is found. Packdeck has no sign-in for it.
+- Codex and Grok Build have Connect and Disconnect, and show the sign-in link or device code to open in your own browser.
+- Claude Code shows whether the installed program is found and signed in. This is checked again each time Settings opens.
+- Antigravity shows whether the installed `agy` is found. Packdeck has no sign-in for it.
 
 See [AI routes and Send](#ai-routes-and-send).
 
 ### Testing the app
 
-For isolated command, desktop and native package checks, see [Platform checks and result sheet](docs/platform-checks.md).
+For isolated checks of the command, the desktop app and the native packages, see [Platform checks and result sheet](docs/platform-checks.md).
 
-The repository's `npm test` runs `npm run typecheck` first and stops if the engine has type errors. It includes tests of the desktop panel that build it, so run `npm install` in `desktop` as well as in this folder before running it.
+The repository's `npm test` runs `npm run typecheck` first and stops if the engine has type errors. Some of its tests build the desktop panel, so run `npm install` in `desktop` as well as in this folder first.
 
-`npm test` runs four test files at once by default. Set `PACKDECK_TEST_CONCURRENCY` to a positive whole number to change it. This limit counts files: on Linux and macOS, independent commands in the timeout tests can wait out their deadlines together.
+`npm test` runs four test files at once by default. Set `PACKDECK_TEST_CONCURRENCY` to a positive whole number to change that. The limit counts files, so on Linux and macOS independent commands in the timeout tests can still wait out their deadlines together.
 
-On Linux, `npm test` also runs the desktop tests' Xvfb launcher against stand-in displays in throwaway namespaces when `Xvfb`, `xauth`, `setpriv`, `unshare`, `mount` and GNU `timeout` 9.5 or later are installed and unprivileged user namespaces are allowed, and skips that check otherwise.
+On Linux, `npm test` also runs the desktop tests' Xvfb launcher against stand-in displays in throwaway namespaces. That needs `Xvfb`, `xauth`, `setpriv`, `unshare`, `mount`, GNU `timeout` 9.5 or later and permission to create unprivileged user namespaces. Without them, the check is skipped.
 
 To see whether a change makes the desktop app faster or slower, run this on Linux after installing both folders' packages:
 
@@ -295,7 +365,16 @@ To see whether a change makes the desktop app faster or slower, run this on Linu
 npm --prefix desktop run measure
 ```
 
-It builds the commit your branch started from and this checkout with its uncommitted changes, opens the real app at each in turns, and compares the time to start, the time to switch one skill, the memory in use, and the data the window is sent. `--before <commit>` and `--after <commit>` name other versions, `--rounds` takes more readings, `--skills` sets the library's size (200 by default) and `--json <file>` keeps every reading. There is no time limit to pass: a difference is named only when the rounds agree on it, so use more rounds on a busy computer. Both versions use the same made-up library, which is made and opened with no network and with your home folder hidden. Building comes before that and is not isolated: a version runs its own build script as you, and one whose lockfiles differ from this checkout's installs its packages first, so name only versions you trust. It needs Bubblewrap and the programs the Xvfb launcher uses, and takes one to two minutes.
+The command builds the commit your branch started from and this checkout with its uncommitted changes, then opens the real app at each in turns. It compares the time to start, the time to switch one skill, the memory in use and the data the window is sent. There is no time limit to pass. A difference is named only when the rounds agree on it, so use more rounds on a busy computer.
+
+| Option | What it does |
+| --- | --- |
+| `--before <commit>` and `--after <commit>` | Compare other versions |
+| `--rounds` | Takes more readings |
+| `--skills` | Sets the size of the library (200 by default) |
+| `--json <file>` | Keeps every reading |
+
+Both versions use the same made-up library, which is made and opened with no network and with your home folder hidden. Building comes before that and is not isolated. Each version runs its own build script as you, and a version whose lockfiles differ from this checkout's installs its packages first, so name only versions you trust. The check needs Bubblewrap and the programs the Xvfb launcher uses, and takes one to two minutes.
 
 ## Commands
 
@@ -375,7 +454,7 @@ packdeck parts deny <part-id>
 packdeck restore
 ```
 
-For [local code plugins](docs/plugins.md#local-code-plugins), views, skill switches, AI routes and link source parsers written in WebAssembly, only the Linux x64 desktop can approve code. The CLI can inspect, pause, resume or revoke it, and can use an approved route or parser.
+Only the Linux x64 desktop app can approve code for [local code plugins](docs/plugins.md#local-code-plugins): views, skill switches, AI routes and link source parsers written in WebAssembly. The command line can inspect, pause, resume or revoke them, and can use an approved route or parser.
 
 Installed skills and status:
 
@@ -386,7 +465,7 @@ packdeck status
 packdeck fingerprint
 ```
 
-Drafts: importing, mixing and building with AI:
+Drafts, for importing, mixing and building with AI:
 
 ```text
 packdeck stage import <public-link-or-owner/repo> [--entry <name>]
@@ -415,17 +494,42 @@ packdeck account list
 packdeck account disconnect codex|grok
 ```
 
-`packdeck skill on|off` also accepts multiple skill names before flags for bulk toggling, and `--harness all` or `--path <relpath>`.
+`packdeck skill on|off` accepts several skill names before the flags, so you can switch them together. It also takes `--harness all` and `--path <relpath>`.
 
-`packdeck blind-spots` lists skill folders a detected agent does not read, skills past the default description cap, skill lists estimated to run out of room, plugins that ship skills beside an MCP config, and likely competing enabled MCP servers within an agent. Add `--workspace` to include the loadout's supported project overrides or `--json` for the full findings. The audit works before a Packdeck library exists and never starts agents or servers, contacts an endpoint, or changes a file.
+### Finding skills an agent does not see
 
-The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/settings-reference#skilllistingmaxdescchars) (1,536 characters for `description` plus `when_to_use`, 1% listing budget) and [Codex skill catalog defaults](https://github.com/openai/codex/blob/main/codex-rs/ext/skills/src/render.rs) (1,024 characters, 2% listing budget). Pass `--context-window` to use your model's size; otherwise Packdeck assumes 200,000 tokens for Claude Code and uses Codex's 8,000-character fallback. Custom settings, paths, formatting and a running session's state can change the actual listing. Codex's 32 KiB `AGENTS.md` instruction limit is separate. MCP overlap is inferred from recognized launch metadata; skills served only through a live MCP connection are unknown, not counted as absent.
+`packdeck blind-spots` lists:
 
-`packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas across Claude Code, Grok Build, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, Cursor, shared `~/.agents/` and library packs. Toggles use each harness's native config where available (Antigravity `hooks.json` `enabled`, Grok `~/.grok/disabled-hooks` and `[subagents.toggle]`, Pi `settings.json` `extensions`), lossless quarantine in `~/.packdeck/disabled` for standalone files and Antigravity `agents/<name>/` folders, and a reversible stash in `~/.packdeck/disabled-hooks.json` for inline JSON/TOML hook entries. Enforced Grok policy hooks (`requirements.toml` / `managed_config.toml` under `/etc/grok` or signed user requirements) cannot be disabled, and library pack hooks still require explicit SHA-256 hash approval (in the desktop Hook Inspector or via `packdeck parts allow`).
+- skill folders a detected agent does not read
+- skills past the default description cap
+- skill lists estimated to run out of room
+- plugins that ship skills beside an MCP config
+- enabled MCP servers within one agent that probably compete
 
-`packdeck hooks test <hook-id>` previews the resolved command/argv, plugin root expansions, editable harness-dialect stdin JSON payload (Claude Code, Grok Build, Antigravity, Codex, Cursor, or Copilot), scrubbed environment (stripping keys, tokens, secrets, passwords, auth, and cloud/provider variables unless opted in with `--env-opt-in`), and disposable scratch directory (`~/.packdeck/tmp/hook-test-<uuid>`) without executing anything. Passing `--run --preview-hash <sha256>` (matching the exact hash from preview) executes the hook under Packdeck's process-group / Windows Job Object containment with an enforced timeout (default 30s, max 120s), 256 KiB stdout/stderr caps, harness-accurate verdict parsing, and a scratch file-change diff cleaned up afterward; HTTP hooks remain dry-run unless `--allow-http` is passed, and test runs never write `approvals.json`.
+Add `--workspace` to include the project overrides the loadout supports, or `--json` for the full findings. The audit works before a Packdeck library exists. It never starts agents or servers, contacts an endpoint or changes a file.
 
-In the desktop Hook Inspector, **Test Run → Saved guardrails** saves the current example input as **Expect allow** or **Expect deny**. Preview the saved cases, then verify them explicitly. On the command line:
+The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/settings-reference#skilllistingmaxdescchars) (1,536 characters for `description` plus `when_to_use`, 1% listing budget) and the [Codex skill catalog defaults](https://github.com/openai/codex/blob/main/codex-rs/ext/skills/src/render.rs) (1,024 characters, 2% listing budget). Pass `--context-window` to use your model's size. Otherwise Packdeck assumes 200,000 tokens for Claude Code and uses Codex's 8,000-character fallback. Custom settings, paths, formatting and the state of a running session can change the actual listing. Codex's 32 KiB limit on `AGENTS.md` instructions is separate. Packdeck infers MCP overlap from launch metadata it recognizes. Skills served only through a live MCP connection are reported as unknown, not counted as absent.
+
+### Hooks and subagents
+
+`packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas in Claude Code, Grok Build, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, Cursor, the shared `~/.agents/` folder and library packs.
+
+A switch uses the harness's own config where there is one: `enabled` in Antigravity's `hooks.json`, `~/.grok/disabled-hooks` and `[subagents.toggle]` for Grok, and `extensions` in Pi's `settings.json`. Standalone files and Antigravity `agents/<name>/` folders move to quarantine in `~/.packdeck/disabled` with nothing lost. Hook entries written inline in JSON or TOML are stashed in `~/.packdeck/disabled-hooks.json` and can be put back.
+
+You cannot disable Grok hooks enforced by policy (`requirements.toml` or `managed_config.toml` under `/etc/grok`, or signed user requirements). Hooks from library packs still need your approval of their SHA-256 hash, in the desktop Hook Inspector or with `packdeck parts allow`.
+
+#### Testing a hook
+
+`packdeck hooks test <hook-id>` shows what a test would do without running anything. The preview has:
+
+- the resolved command and argv, with plugin root expansions
+- the stdin JSON payload, which you can edit, in the dialect of Claude Code, Grok Build, Antigravity, Codex, Cursor or Copilot
+- the scrubbed environment, without keys, tokens, secrets, passwords, auth or cloud and provider variables unless you opt one in with `--env-opt-in`
+- the disposable scratch directory, `~/.packdeck/tmp/hook-test-<uuid>`
+
+To run the hook, pass `--run --preview-hash <sha256>` with the exact hash from the preview. Packdeck contains it in a process group, or a Job Object on Windows, and stops it after 30 seconds by default (120 at most). It keeps up to 256 KiB each of stdout and stderr, reads the verdict the way that harness would, and shows which files changed in the scratch folder before cleaning it up. HTTP hooks stay a dry run unless you pass `--allow-http`. Test runs never write `approvals.json`.
+
+In the desktop Hook Inspector, **Test Run → Saved guardrails** saves the current example input as **Expect allow** or **Expect deny**. Preview the saved cases, then verify them as a separate step. On the command line:
 
 ```sh
 packdeck hooks test <hook-id> --save-case 'Allow status' --expect allow --stdin-file status.json
@@ -435,7 +539,9 @@ packdeck hooks test <hook-id> --verify --run --preview-hash <guardrail-preview-h
 packdeck hooks test <hook-id> --remove-case <case-id>
 ```
 
-Saved guardrails use local command hooks with a hashable file, a fresh scratch folder per case, and no environment overrides or HTTP opt-in. They stay in the local Packdeck home; use example payloads, not credentials or private transcripts. A scratch folder does not sandbox a script. Changed hook bytes or fixtures require a fresh preview. Verification reports the expected and observed verdict for each case and exits with status 1 on a mismatch. A hook error is not a denial. Saving and verifying cases never change hook approvals.
+Saved guardrails work with local command hooks that have a hashable file. Each case gets a fresh scratch folder, with no environment overrides or HTTP opt-in. The cases stay in the local Packdeck home, so use example payloads, not credentials or private transcripts. A scratch folder does not sandbox a script.
+
+If the hook's bytes or the fixtures change, you need a fresh preview. Verification reports the expected and observed verdict for each case and exits with status 1 on a mismatch. A hook error is not a denial. Saving and verifying cases never change hook approvals.
 
 ### Translate one MCP server for several agents
 
@@ -445,45 +551,73 @@ Save one JSON spec, for example `linear.json`:
 {"name":"linear","transport":"http","url":"https://mcp.linear.app/mcp"}
 ```
 
-1. Run `packdeck mcp translate linear.json`. Read each destination and its added entry, the tools Packdeck would leave alone, and the preview's SHA-256. Add `--json` for machine-readable output.
+1. Run `packdeck mcp translate linear.json`. Read each destination and the entry it would get, the tools Packdeck would leave alone, and the preview's SHA-256. Add `--json` for machine-readable output.
 2. Run `packdeck mcp translate linear.json --apply` in a terminal. Add `--hash <preview-sha256>` to insist on the earlier preview. Read what will be written and type `yes`. Packdeck refuses to apply from a pipe or if the reviewed bytes changed.
-3. Start new agent sessions to load the entries. Use `packdeck mcp list` to inspect them, or `packdeck restore` to remove Packdeck's entries. Restore puts back the original settings bytes when unchanged, preserves other edits, and names any translated entry it cannot match to its journal.
+3. Start new agent sessions to load the entries. Use `packdeck mcp list` to inspect them, or `packdeck restore` to remove Packdeck's entries. Restore puts back the original settings bytes if nothing else changed, keeps your other edits, and names any translated entry it cannot match to its journal.
 
-Translation targets detected Claude Code (`.claude.json`), Codex and Grok Build (`config.toml`), Antigravity (`mcp_config.json`), OpenCode (`opencode.jsonc` or `opencode.json`), and Gemini CLI (`.gemini/settings.json`, distinct from Antigravity). It does not write a missing tool's settings or replace a same-name entry. It never launches a server or signs in to an agent.
+Packdeck can write to these agents when it detects them:
 
-Use `transport: "stdio"` with `command` (an installed native executable), optional `args` and optional `envVars` (an array of variable names). Packdeck refuses shell wrappers and script files; import script-based MCP servers as a pack instead. Native package runners still need the package-runner setting and a pinned invocation. Settings keep a runner's own name, such as `bunx`, and Packdeck writes it only when that name leads to the runner's own program. For Streamable HTTP, use `transport: "http"`, `url`, and optionally `bearerTokenEnvVar` (the name of a variable for a static bearer token). Use HTTPS except for unauthenticated loopback. Do not put keys in a URL, command, argument, or JSON field. Packdeck never reads the named variables' values. If a target has no supported way to reference them, the preview skips it rather than copying values or dropping authentication.
+- Claude Code (`.claude.json`)
+- Codex and Grok Build (`config.toml`)
+- Antigravity (`mcp_config.json`)
+- OpenCode (`opencode.jsonc` or `opencode.json`)
+- Gemini CLI (`.gemini/settings.json`, separate from Antigravity)
 
-To inspect an [Agent Plugins](https://agent-plugins.org/specification) folder, use `packdeck add <folder>` and `packdeck parts`, or import it into the desktop library. Packdeck recognises the 1.0 and 1.1 root `plugin.json`, `mcp.json` and `skills/` layout. It lists servers from `mcp.json` separately for approval and requires a new yes when the declaration file changes, even if the parsed entry is the same. Entries that require unsupported root substitutions, working directories, or unsafe launches stay refused. Packdeck does not install native plugins or implement the standard's hook or plugin data runtime.
+Packdeck does not write settings for a tool you do not have, or replace an entry with the same name. It never launches a server or signs in to an agent.
+
+For a local server, use `transport: "stdio"` with `command` (an installed native executable), optional `args` and optional `envVars` (an array of variable names). Packdeck refuses shell wrappers and script files, so import script-based MCP servers as a pack instead. Native package runners still need the package-runner setting and a pinned invocation. Settings keep a runner's own name, such as `bunx`, and Packdeck writes it only when that name leads to the runner's own program.
+
+For Streamable HTTP, use `transport: "http"`, `url` and, if you need it, `bearerTokenEnvVar` (the name of a variable for a static bearer token). Use HTTPS except for unauthenticated loopback.
+
+Do not put keys in a URL, command, argument or JSON field. Packdeck never reads the values of the variables you name. If an agent has no supported way to refer to them, the preview skips that agent. It does not copy the values or drop the authentication.
+
+To inspect an [Agent Plugins](https://agent-plugins.org/specification) folder, use `packdeck add <folder>` and `packdeck parts`, or import it into the desktop library. Packdeck recognises the 1.0 and 1.1 layout, with `plugin.json`, `mcp.json` and `skills/` at the root. It lists the servers in `mcp.json` separately for approval, and asks for a new yes when that file changes, even if the parsed entry is the same. Entries that need unsupported root substitutions, working directories or unsafe launches stay refused. Packdeck does not install native plugins or implement the standard's hook or plugin data runtime.
 
 ### Test an agent from the terminal
 
-`packdeck launch-cmd` builds a preview-first CLI test command and pre-filled test prompt for any skill or agent across the eight Infinitary harness CLIs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi`, `opencode`) without touching credentials or embedding a PTY. Run `packdeck launch-cmd --list-harnesses` to see which CLIs and native terminals are detected, preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`, and pass `--launch --preview-hash <sha256>` to open your native OS terminal (Windows Terminal/PowerShell, macOS iTerm2/Terminal.app, or Linux default terminal; set `PACKDECK_TERMINAL` on Linux to override the terminal emulator) detached in the chosen workspace directory.
+`packdeck launch-cmd` builds a command that opens an agent with a test prompt for a skill or subagent. It works with the eight agent CLIs that Infinitary runs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi` and `opencode`), and it does not touch credentials or embed a PTY.
 
-`packdeck doctor` audits the agents on this computer in one read-only pass and changes nothing, not even by creating the Packdeck folder. It reports:
+1. Run `packdeck launch-cmd --list-harnesses` to see which CLIs and native terminals are detected.
+2. Preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`.
+3. Add `--launch --preview-hash <sha256>` to open it in your own terminal app, detached, in the workspace directory you chose.
 
-- **Plaintext credentials** anywhere in an MCP server's settings, such as `env`, `headers`, OAuth settings, a password or key in an address, or a key in the arguments, such as after `--api-key` or in `--env=NAME=value`. Each is named by its field only: no value, and no part of one, is ever printed. A reference such as `${NAME}`, `$NAME` or `{env:NAME}` is not flagged, and neither is a key file's path.
-- **Broken links** at any depth in skill, agent, command, prompt and hook folders, and a whole folder that is a broken link: a link to something that is gone, or a link loop.
-- **Drift**: an MCP server defined differently in several agents (command, arguments, address, variable or header names), and a skill whose copies in different folders have different `SKILL.md` text.
-- **Overlapping skill descriptions**: pairs whose descriptions share most of their rarer words, which can make an agent pick the wrong skill. This is a note, not a warning; `--threshold` (default 0.6) sets how close a pair must be.
-- **Front matter other agents may refuse**: `SKILL.md`, subagent and command files whose front matter is not valid YAML 1.2, such as an unquoted `: ` in a description, `argument-hint: [file] [mode]`, a key given twice, or `yes` for `true`. Some agents accept these and others skip the file. This is a note.
-- **Another agent's tool names**: a skill, subagent or command that names tools of Claude Code, Codex or Antigravity, read by another of those three that is on this computer and has no tool of that name. This is a note; other agents' tools are not judged, and text inside code blocks is not read.
+The terminal app is Windows Terminal or PowerShell on Windows, iTerm2 or Terminal.app on macOS, and the default terminal on Linux. On Linux you can set `PACKDECK_TERMINAL` to use another one.
 
-A settings file, skill, subagent or command file, or folder it cannot read or parse, or a file too large to read, is named as not checked, which counts as a warning. `--json` prints the report as JSON. With `--check` the command exits with 2 when it finds an error or warning, for use in CI; notes never fail it.
+### Checking your setup with doctor
 
-`packdeck trigger test "<request>"` shows which skill each agent would probably pick for a request, and changes nothing. It compares the request's words with the names, descriptions and documented trigger phrases, such as Claude Code's `when_to_use`, of the skills that agent loads, giving rarer words more weight. No model is asked, so an agent's model may still choose differently. Skills that are switched off or replaced by another folder's copy are never picked. A skill set to run only when you type its name is picked only when the request calls it the way that agent documents: `/release-notes` in Claude Code, Antigravity, Grok Build, Copilot and Cursor, `$release-notes` in Codex, and `/skill:release-notes` in Pi and Kimi Code. Equal matches are reported as a tie.
+`packdeck doctor` audits the agents on this computer in one pass. It only reads, and does not even create the Packdeck folder. It reports:
 
-With `--expect <skill>` the command exits with 2 unless at least one agent loads that skill and every agent that loads it picks it alone, so a script or CI can check a description after you edit it. `--agent` limits the test to one agent, such as `claude`. If any skill folder of a tested agent cannot be read, the check fails and says so. Skills in a project folder, skills from plugins you installed in the agent itself, and agents added to Packdeck from a manifest are not included. Packdeck does not read the switches in Kimi Code's `config.toml` or OpenCode's skill permissions, so a skill turned off there can still be named.
+- **Plaintext credentials** anywhere in an MCP server's settings. That includes `env`, `headers`, OAuth settings, a password or key in an address, and a key in the arguments, such as after `--api-key` or in `--env=NAME=value`. Each is named by its field only, and no part of a value is ever printed. A reference such as `${NAME}`, `$NAME` or `{env:NAME}` is not flagged, and neither is a key file's path.
+- **Broken links** at any depth in skill, agent, command, prompt and hook folders, or a whole folder that is a broken link. A link is broken if its target is gone or it loops.
+- **Drift**, meaning an MCP server defined differently in several agents (command, arguments, address, variable or header names), or a skill whose copies in different folders have different `SKILL.md` text.
+- **Overlapping skill descriptions**, where a pair shares most of its rarer words and an agent might pick the wrong skill. This is a note, not a warning. `--threshold` (default 0.6) sets how close a pair must be.
+- **Front matter other agents may refuse** in `SKILL.md`, subagent and command files, because it is not valid YAML 1.2. Examples are an unquoted `: ` in a description, `argument-hint: [file] [mode]`, a key given twice, or `yes` for `true`. Some agents accept these and others skip the file. This is a note.
+- **Another agent's tool names**, where a skill, subagent or command names tools of Claude Code, Codex or Antigravity and is read by another of those three that is on this computer and has no tool of that name. This is a note. Other agents' tools are not judged, and text inside code blocks is not read.
 
-Packdeck shows reload or new-session steps only for affected agents when you:
+If doctor cannot read or parse a settings file, skill, subagent file, command file or folder, or a file is too large to read, it lists it as not checked. That counts as a warning. `--json` prints the report as JSON. With `--check`, the command exits with 2 when it finds an error or warning, for use in CI. Notes never fail it.
 
-- turn a profile on or off;
-- add a skill to a profile that is on;
-- remove a profile member;
-- switch a skill;
-- set `single-skill-switch`;
-- restore settings or undo a change in History.
+### Testing which skill an agent picks
 
-The desktop panel keeps one step per affected agent until you dismiss the notice. Later changes add newly affected agents. Refresh, Scan and changes that need no reload leave pending steps in place.
+`packdeck trigger test "<request>"` shows which skill each agent would probably pick for a request, and changes nothing. It compares the words of the request with the skills that agent loads, looking at their names, descriptions and documented trigger phrases, such as Claude Code's `when_to_use`. Rarer words count for more. No model is asked, so an agent's model may still choose differently.
+
+Skills that are switched off or replaced by another folder's copy are never picked. A skill set to run only when you type its name is picked only when the request calls it the way that agent documents: `/release-notes` in Claude Code, Antigravity, Grok Build, Copilot and Cursor, `$release-notes` in Codex, and `/skill:release-notes` in Pi and Kimi Code. Equal matches are reported as a tie.
+
+To check a description from a script or CI after you edit it, add `--expect <skill>`. The command then exits with 2 unless at least one agent loads that skill and every agent that loads it picks it alone. `--agent` limits the test to one agent, such as `claude`. If any skill folder of a tested agent cannot be read, the check fails and says so.
+
+The test does not include skills in a project folder, skills from plugins you installed in the agent itself, or agents added to Packdeck from a manifest. Packdeck does not read the switches in Kimi Code's `config.toml` or OpenCode's skill permissions, so it can still name a skill that is turned off there.
+
+### Reload steps
+
+Packdeck shows reload or new-session steps, only for the agents affected, when you:
+
+- turn a profile on or off
+- add a skill to a profile that is on
+- remove a profile member
+- switch a skill
+- set `single-skill-switch`
+- restore settings or undo a change in History
+
+The desktop panel keeps one step per affected agent until you dismiss the notice, and later changes add any newly affected agents. Refresh, Scan and changes that need no reload leave the pending steps in place.
 
 ### Adding packs
 
@@ -495,27 +629,27 @@ The desktop panel keeps one step per affected agent until you dismiss the notice
 | A skill file | The folder that holds it |
 | A commit or a branch | That version |
 
-- Adding the same pack from a different branch is refused.
-- Adding the same pack again with `--skills` reads those folders from the copy already on this computer, and refuses if a profile still holds a skill those folders drop.
+- You cannot add the same pack from a different branch.
+- Adding the same pack again with `--skills` reads those folders from the copy already on this computer. It is refused if a profile still holds a skill those folders drop.
 - A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
 
 ### Updating a pack
 
-In **Settings → Pack updates**, turn on **Allow pack updates**, choose a pack and press **Update**. From the terminal, run `packdeck setting pack-updates on` and then `packdeck update <pack-id>`. Updates are off by default. Enabling them, adding a pack again and switching profiles never check for updates.
+Updates are off by default. To update a pack, go to **Settings → Pack updates**, turn on **Allow pack updates**, choose a pack and press **Update**. From the terminal, run `packdeck setting pack-updates on` and then `packdeck update <pack-id>`. Turning updates on, adding a pack again and switching profiles never check for updates.
 
-Update reads the original folder or link again, following the selected branch or the source’s default branch. An explicit commit stays pinned. Packdeck reports the old and new commits or content fingerprints, or says the copy is current. For a Git source, Packdeck compares the Git trees of the chosen skills. Changes to unrelated folders do not count as updates, but changes to plugin files the pack uses do. Direct adds keep their `--skills` folders and pick up new skills inside them. Staged imports keep the chosen skills and their retained files, not every new skill in the source.
+An update reads the original folder or link again, following the branch you selected or the source's default branch. An explicit commit stays pinned. Packdeck reports the old and new commits or content fingerprints, or says the copy is current. For a Git source it compares the Git trees of the chosen skills. Changes to unrelated folders do not count as updates, but changes to plugin files the pack uses do. A pack you added directly keeps its `--skills` folders and picks up new skills inside them. A staged import keeps the chosen skills and their retained files, and does not take every new skill in the source.
 
-Turn off profiles using the pack and withdraw its hook and tool server approvals first. Update changes the library, not agent settings. Review the new files before approving parts and turning profiles back on. A missing selected skill, a local edit or a failed fetch leaves the pack alone.
+Before you update, turn off the profiles that use the pack and withdraw its hook and tool server approvals. An update changes the library, not agent settings. Review the new files before you approve parts and turn profiles back on. If a selected skill is missing, a file was edited locally or the fetch fails, the pack is left alone.
 
-Older copies without a saved fingerprint need a matching source or a reproducible Git revision. Packdeck keeps the original direct Git checkout in backups on its first update. If Packdeck cannot verify a copy, keep any local edits separately and import it again. Sources chosen by a code parser need a fresh review through Add link or folder.
+Older copies without a saved fingerprint need a matching source or a reproducible Git revision. If the older copy is a direct Git checkout, Packdeck keeps the original in backups the first time it updates it. If Packdeck cannot verify a copy, keep any local edits separately and import it again. Sources chosen by a code parser need a fresh review through Add link or folder.
 
 ### Importing from a link or folder
 
-`packdeck stage import` fetches a public source without an AI connection, inspects its pinned version and shows its skills, license file and recognised plugin components. Saving keeps the commands, subagents, hooks and tool servers of each plugin that holds a chosen skill, as [Importing skills](docs/importing-skills.md) describes.
+`packdeck stage import` fetches a public source without an AI connection, inspects its pinned version, and shows its skills, license file and the plugin components it recognises. When you save, Packdeck keeps the commands, subagents, hooks and tool servers of each plugin that holds a chosen skill, as [Importing skills](docs/importing-skills.md) describes.
 
-It takes GitHub links and `owner/repo` shorthand, other public https Git repositories, `.zip`, `.tar.gz` and `.tgz` links, `SKILL.md` links, skills.sh pages, sites with an agent skills index, and plugin `marketplace.json` links. Use `stage folder` for a local folder.
+It takes GitHub links and `owner/repo` shorthand, other public https Git repositories, `.zip`, `.tar.gz` and `.tgz` links, `SKILL.md` links, skills.sh pages, sites with an agent skills index, and plugin `marketplace.json` links. For a local folder, use `stage folder`.
 
-In short:
+The main safeguards are:
 
 - It refuses http, ssh, `file` and `git://` links, links with credentials and links that need a sign-in.
 - It refuses an address on a loopback, private, link-local or other non-public network.
@@ -526,28 +660,26 @@ In short:
 
 ### Drafts
 
-An import or a mix is first a draft. Inspect a draft before saving; drafts expire after 24 hours. A build is a draft too, but follows the steps in [Build with AI](#build-with-ai).
+Every import or mix starts as a draft, so you can inspect it before you save. Drafts expire after 24 hours. A build is a draft too, but follows the steps in [Build with AI](#build-with-ai).
 
-1. **Stage it** with `stage import`, `stage folder` or `stage mix`. Staged mixes list the whole packs and single skills available from the chosen profiles.
-2. **Inspect it** with `packdeck inspect <draft-id>`. In the desktop review, **Capability reach** explains clues about hook events, commands, files, private data, content controlled by others, network access, and references that can change. Packdeck warns when private data, outside content, and network access appear together. This static scan does not run code, predict every behavior, or approve any part. The skill, hook and MCP inspectors show clues for the part you opened. The Skill Inspector also shows a declared `context: fork` and `agent` binding.
-3. **Ask your AI.** `request` produces a provider-neutral prompt for copying into your own AI app. Review the request before sharing it. Packdeck sends it only when you run `send` (see [AI routes and Send](#ai-routes-and-send)). An import's own request has no prompt and is for copying.
-4. **Save the response** as a JSON file with a `selection` array of the offered codes. For a mix, an optional `name` changes the new profile name.
-5. **Validate the response** before confirming. Validation rejects unknown choices, conflicts and changed previews.
-6. **Confirm it** with `packdeck confirm <draft-id>`.
+1. Stage it with `stage import`, `stage folder` or `stage mix`. A staged mix lists the whole packs and single skills available from the chosen profiles.
+2. Inspect it with `packdeck inspect <draft-id>`, or in the desktop review, where **Capability reach** shows what the files could do (see below).
+3. Ask your AI. `request` produces a prompt that works with any provider, for you to copy into your own AI app. Review the request before you share it. Packdeck sends it only when you run `send` (see [AI routes and Send](#ai-routes-and-send)). An import's own request has no prompt and is for copying.
+4. Save the response as a JSON file with a `selection` array of the offered codes. For a mix, an optional `name` changes the new profile name.
+5. Validate the response before you confirm. Validation rejects unknown choices, conflicts and changed previews.
+6. Confirm it with `packdeck confirm <draft-id>`.
 
-Mix requests name every pack, including local folders and private repositories. Each single-skill choice shows the skill name and its pack. Review these names before sharing the request.
+**Capability reach** explains clues about hook events, commands, files, private data, content controlled by others, network access and references that can change. Packdeck warns when private data, outside content and network access appear together. This static scan does not run code, predict every behavior or approve any part. The skill, hook and MCP inspectors show clues for the part you opened. The Skill Inspector also shows a declared `context: fork` and `agent` binding.
 
-After confirming:
+A mix request names every pack, including local folders and private repositories, and each single-skill choice shows the skill name and its pack. Review these names before you share the request.
 
-- A confirmed import is not activated.
-- A confirmed mix creates one new off profile and does not change its sources.
-- A plugin with no skills and no commands, subagents, hooks or tool servers is kept in the library and cannot be added to a profile; one with parts can be added whole.
+After you confirm:
 
-Cancelling:
+- An import is saved but not activated.
+- A mix creates one new profile, switched off, and does not change its sources.
+- A plugin with no skills, commands, subagents, hooks or tool servers is kept in the library and cannot be added to a profile. One with parts can be added whole.
 
-- While an import is fetching, its draft ID appears on standard error. Cancel that ID from another command to stop the fetch and remove its scratch.
-- Cancel reports when the fetch is still stopping.
-- Cancel also removes a completed draft.
+While an import is fetching, its draft ID appears on standard error. Run `packdeck cancel` with that ID from another command to stop the fetch and remove its scratch files. Cancel tells you if the fetch is still stopping. It also removes a completed draft.
 
 ## Build with AI
 
@@ -559,35 +691,32 @@ Cancelling:
 | `--for` | The agents it is for: `claude`, `codex`, `antigravity`, `grok`; all of them when left out |
 | `--kind` | `skill` (the default) or `plugin` |
 
-Steps:
+Then:
 
 1. Run `packdeck stage build --text <request>`.
-2. Run `packdeck request <draft-id>`. It prints the whole built-in build prompt with your words and the agents in it, for you to read and copy. On standard error it prints the `packdeck send` command that would send it through a connected AI instead. Packdeck sends it only when you run that command (see [AI routes and Send](#ai-routes-and-send)); the same holds for the fix and review requests below.
+2. Run `packdeck request <draft-id>`. It prints the whole built-in build prompt, with your words and the agents in it, for you to read and copy. On standard error it also prints the `packdeck send` command that would send the prompt through a connected AI instead. Packdeck sends it only when you run that command (see [AI routes and Send](#ai-routes-and-send)). The fix and review requests below work the same way.
 3. Save the AI's reply, unchanged, as a JSON file and run `packdeck validate <draft-id> --draft <json-file>`. Packdeck runs the built-in checks on it.
-4. Run `packdeck request <draft-id> --fix` to print the fix prompt with the current skill files and findings, and validate its reply. You can repeat that until the checks pass.
-5. Save it. Saving writes the checked files, and only those, as new files in a library pack named `built:<name>`. A build draft made through the `packdeck` command counts as agent-made, so you save it as [Build with your own agent](#build-with-your-own-agent) describes. No profile holds it, so it is off until you add it to one.
+4. If there are findings to fix, run `packdeck request <draft-id> --fix`. It prints the fix prompt with the current skill files and findings. Validate its reply, and repeat until the checks pass.
+5. Save it. Saving writes the checked files, and only those, as new files in a library pack named `built:<name>`. A build draft made through the `packdeck` command counts as agent-made, so you save it as [Build with your own agent](#build-with-your-own-agent) describes. No profile holds the pack, so it is off until you add it to one.
 
-The reply is one JSON object with a `name`, a `description` and `files`: at most 40 UTF-8 text files, 128 KB each and 512 KB in total. [Building with AI](docs/building-with-ai.md) gives every rule for replies, fix replies and saving.
+The reply is one JSON object with a `name`, a `description` and `files`. It can hold at most 40 UTF-8 text files, 128 KB each and 512 KB in total. [Building with AI](docs/building-with-ai.md) gives every rule for replies, fix replies and saving.
 
 ### Review requests
 
-`packdeck request <draft-id> --review security` or `--review compatibility` prints a review prompt for an import or a build. In short:
+`packdeck request <draft-id> --review security` or `--review compatibility` prints a review prompt for an import or a build. What it prints is exactly what you copy.
 
-- It holds skill files only, in full, as text.
-- It leaves out files that are not UTF-8 text, are too large, are credential stores, or hold text that looks like a credential, and names each with the reason.
-- It writes your home folder, the Packdeck library folder, the temporary folder and an imported folder as `~`, and other local paths as `<local path>`.
-- The printed prompt is exactly what you copy.
+The prompt holds skill files only, in full, as text. It leaves out files that are not UTF-8 text, are too large, are credential stores or hold text that looks like a credential, and names each one with the reason. Your home folder, the Packdeck library folder, the temporary folder and an imported folder are written as `~`, and other local paths as `<local path>`.
 
 [Review requests](docs/review-requests.md) gives every rule. Pass the review reply to `check --review`, as [Built-in checks](#built-in-checks) describes.
 
 ## Build with your own agent
 
-Packdeck ships a built-in pack, `builtin:packdeck-tools`, with two skills for your own Claude Code or Codex, on your own AI subscription:
+Packdeck comes with a built-in pack, `builtin:packdeck-tools`. It has two skills for your own Claude Code or Codex, on your own AI subscription:
 
-- `packdeck-build` builds a skill or plugin as a Packdeck build draft;
+- `packdeck-build` builds a skill or plugin as a Packdeck build draft.
 - `packdeck-change` turns what you ask for into a change set and stages it for you to apply in the desktop app, as [Change Packdeck from your agent](#change-packdeck-from-your-agent) describes.
 
-Packdeck carries the pack's text in its own code: adding it uses no network and no package manager.
+The text of the pack is part of Packdeck's own code, so adding it uses no network and no package manager.
 
 ```text
 packdeck add builtin:packdeck-tools
@@ -596,104 +725,94 @@ packdeck profile add "Agent tools" --pack builtin:packdeck-tools
 packdeck on "Agent tools"
 ```
 
-The pack is then on like any other profile's, and Claude Code and Codex load both skills once they reload. Packdeck does not deliver them to Antigravity.
+The pack is then on like any other profile's, and Claude Code and Codex load both skills once they reload. Grok Build gets them through a switched-on profile that holds them, like Claude Code does. Packdeck does not deliver them to Antigravity.
 
-- Adding it again leaves an up-to-date copy alone and replaces a copy an older Packdeck added; turn its profile off and on to load the new text.
-- Grok Build gets the skills through a switched-on profile that holds them, like Claude Code does.
+Adding the pack again leaves an up-to-date copy alone and replaces one that an older Packdeck added. Turn its profile off and on to load the new text.
 
 ### What the agent does
 
 Ask your agent for a skill or plugin and it follows `packdeck-build`:
 
-1. it runs `packdeck stage build`;
-2. it reads the built-in build prompt with `packdeck request`;
-3. it writes the files into a folder;
-4. it runs `packdeck validate <draft-id> --folder <folder>` and `packdeck check`;
-5. it fixes the findings and tells you the draft is ready for you to review.
+1. It runs `packdeck stage build`.
+2. It reads the built-in build prompt with `packdeck request`.
+3. It writes the files into a folder.
+4. It runs `packdeck validate <draft-id> --folder <folder>` and `packdeck check`.
+5. It fixes the findings and tells you the draft is ready for you to review.
 
-`packdeck-build` covers building only:
+`packdeck-build` covers building only. The only Packdeck commands it runs are `stage build`, `request`, `validate`, `check` and `inspect`, and it tells the agent never to run any other. So it never adds, stages, confirms, sends or cancels anything else, switches profiles or packs, or reviews skills from a link or a download. It also tells the agent never to install software.
 
-- The only Packdeck commands it runs are `stage build`, `request`, `validate`, `check` and `inspect`.
-- It tells the agent never to run any other, so it never adds, stages, confirms, sends or cancels anything else, switches profiles or packs, or reviews skills from a link or a download.
-- It also tells the agent never to install software.
-
-For a review of downloaded files, copy the review request into an AI chat yourself, or use a connection with tools off, as described above and in [AI routes and Send](#ai-routes-and-send).
+To review downloaded files, copy the review request into an AI chat yourself, or use a connection with tools off, as described above and in [AI routes and Send](#ai-routes-and-send).
 
 ### `validate --folder`
 
-`validate --folder` reads every plain file under the folder as the reply's files, with the same limits and rules as a JSON reply: at most 40 UTF-8 text files, 128 KB each and 512 KB in total.
+`validate --folder` reads every plain file under the folder as the reply's files. The limits and rules are the same as for a JSON reply: at most 40 UTF-8 text files, 128 KB each and 512 KB in total.
 
-- A folder that is a link, or holds a link, a junction or any entry that is not a plain file or folder, is refused, and no file is read through a link.
+- A folder is refused if it is a link, or if it holds a link, a junction or any entry that is not a plain file or folder. No file is read through a link.
 - A skill folder holds one folder, named for the skill, whose `SKILL.md` front matter gives the description.
-- A plugin's name and description come from its `.claude-plugin/plugin.json`, or `plugin.json` at its top.
-- A refusal names a file as `files[N]`, its place among the folder's files sorted by path as text, counting from zero.
+- A plugin's name and description come from its `.claude-plugin/plugin.json`, or from `plugin.json` at its top.
+- A refusal names a file as `files[N]`. N is its place among the folder's files sorted by path as text, counting from zero.
 
 ### Saving an agent-made draft
 
-Every build draft staged or validated through the `packdeck` command, a build or fix reply taken by `packdeck send` included, is marked agent-made, and the mark stays. Packdeck cannot tell an agent from you there: some agents run commands in a terminal, as your editor's agent may.
+Every build draft staged or validated through the `packdeck` command is marked agent-made, and the mark stays. That includes a build or fix reply taken by `packdeck send`. Packdeck cannot tell an agent from you there, because some agents run commands in a terminal, as your editor's agent may.
 
-A person saves an agent-made draft in one of two ways:
+A person can save an agent-made draft in one of two ways:
 
 | Way | When it works |
 | --- | --- |
 | Save in the desktop app | Always; it counts as the person's confirmation |
 | `packdeck confirm <draft-id>` in an interactive terminal | Only when the desktop app's Settings switch `Save agent drafts from your terminal` is on (`agentDraftSave: "typed-name"` in `settings.json`) |
 
-`packdeck confirm` shows the draft's name, description and number of findings and asks you to type its name.
+`packdeck confirm` shows the draft's name, description and number of findings and asks you to type its name. A wrong name, or input that ends, saves nothing. Your yes holds for the files you were shown, so if the agent validates other files in the meantime, nothing is saved.
 
-- A wrong name, or input that ends, saves nothing.
-- Your yes holds for the files you were shown: if the agent validates other files meanwhile, nothing is saved.
-
-The switch:
-
-- is off at first;
-- is changed only by the desktop app: no `packdeck` command changes it, because your agent could run that command too.
-
-While it is off, `packdeck confirm` refuses an agent-made draft without asking and says to save it in the app. From a shell without a terminal it refuses either way. Either refusal leaves the draft as it was.
+The switch is off at first, and only the desktop app can change it. No `packdeck` command does, because your agent could run that command too. While it is off, `packdeck confirm` refuses an agent-made draft without asking and says to save it in the app. From a shell without a terminal it refuses either way. A refusal leaves the draft as it was.
 
 A saved agent-made pack records `agentMade` under `builtWithAi`.
 
-Engine callers pass `{ person: true }`, and optionally the preview `hash` the person saw, to confirm one. A caller that asked for a typed name also passes `via: "typed-name"`, which counts only while the switch is on.
+If you call the engine from code, pass `{ person: true }` to confirm an agent-made draft, and optionally the preview `hash` the person saw. A caller that asked for a typed name also passes `via: "typed-name"`, which counts only while the switch is on.
 
-This mark keeps an agent from saving its own draft as one of its ordinary steps; it is not a sandbox. A program that runs as you, an agent among them, can change your files, Packdeck's `settings.json` included. With the switch on, an agent that runs commands inside a terminal could type the name.
+The mark keeps an agent from saving its own draft as one of its ordinary steps. It is not a sandbox. Any program that runs as you, including an agent, can change your files, Packdeck's `settings.json` among them. With the switch on, an agent that runs commands inside a terminal could type the name.
 
 ### Change Packdeck from your agent
 
 Ask your agent to switch something on or off, or to put a skill in a profile or take it out, and it follows `packdeck-change`:
 
-1. it reads the list with `packdeck plugins list --json` and the library with `packdeck list --json`;
-2. it writes a [change set](docs/plugins.md#change-sets) file with only what you asked for;
-3. it runs `packdeck plugins stage <file>`, and fixes and stages again when Packdeck refuses the set;
-4. it tells you the set's steps and that nothing has changed yet.
+1. It reads the list with `packdeck plugins list --json` and the library with `packdeck list --json`.
+2. It writes a [change set](docs/plugins.md#change-sets) file with only what you asked for.
+3. It runs `packdeck plugins stage <file>`. If Packdeck refuses the set, it fixes the file and stages it again.
+4. It tells you the set's steps and that nothing has changed yet.
 
-Staging checks the set as Apply would and keeps it, marked as made by your coding agent, on the change card in the desktop app's Plugins view. A set that touches the locked core, or that the check refuses for any other reason, is not kept. Until you press Apply on its card, nothing else changes. Discard drops it, Undo on its card takes back the applied set while it is the newest in History, and a set nobody applies is dropped after a day.
+Staging checks the set as Apply would, and keeps it on the change card in the desktop app's Plugins view, marked as made by your coding agent. A set that touches the locked core is not kept, and neither is one the check refuses for any other reason. Nothing else changes until you press Apply on its card. Discard drops the set. Undo on its card takes back the applied set while it is the newest in History. A set nobody applies is dropped after a day.
 
-- Only the desktop app's Apply applies a staged set. No `packdeck` command applies one, because your agent could run that command too.
-- Apply applies the set as its card shows it; if the check reads differently by then, nothing changes and the card shows the new check.
-- `packdeck-change` runs only `plugins list`, `list`, `plugins check` and `plugins stage`, and tells the agent never to apply, switch, undo, restore, add or remove anything itself.
+Only the desktop app's Apply applies a staged set. No `packdeck` command does, because your agent could run that command too. Apply applies the set as its card shows it. If the check reads differently by then, nothing changes and the card shows the new check.
 
-Like the agent-made mark on build drafts, this keeps your agent from applying its own change as one of its ordinary steps; it is not a sandbox. A program that runs as you can still run `packdeck plugins apply` or change Packdeck's files.
+`packdeck-change` runs only `plugins list`, `list`, `plugins check` and `plugins stage`. It tells the agent never to apply, switch, undo, restore, add or remove anything itself.
+
+Like the agent-made mark on build drafts, this keeps your agent from applying its own change as one of its ordinary steps. It is not a sandbox. A program that runs as you can still run `packdeck plugins apply` or change Packdeck's files.
 
 ## Plugins
 
-Packdeck keeps one list of what it is made of: views, agents, link sources, warnings, AI routes, prompts, packs and profiles, and a locked core that cannot be switched off. `packdeck plugins` lists it, and the desktop app's Plugins view shows it with a change card and History. A change is a set of operations that Packdeck checks as a whole, applies in one step and can undo with `packdeck plugins undo`.
+Packdeck keeps one list of what it is made of: views, agents, link sources, warnings, AI routes, prompts, packs and profiles, and a locked core that cannot be switched off. `packdeck plugins` prints the list, and the desktop app's Plugins view shows it with a change card and History. A change is a set of operations that Packdeck checks as a whole and applies in one step. You can undo it with `packdeck plugins undo`.
 
-To add a harness Packdeck does not know, [review an Agent manifest](docs/plugins.md#adding-an-agent). The preview lists its folders and discovered skills. Choose a logo or keep the letter tile, then press Apply.
+To add a harness Packdeck does not know, [review an Agent manifest](docs/plugins.md#adding-an-agent). The preview lists its folders and the skills found there. Choose a logo or keep the letter tile, then press Apply.
 
-[Plugins](docs/plugins.md) gives the list, the operations, what each switch does, what Undo restores and when it cannot.
+[Plugins](docs/plugins.md) covers the list, the operations, what each switch does, what Undo restores and when it cannot.
 
 ## Plugin parts
 
-A profile that holds a pack whole also carries the pack's plugin parts. Packdeck delivers its generated plugin to Claude Code, Codex and Grok Build, but not Antigravity:
+A profile that holds a whole pack also carries the pack's plugin parts. Packdeck delivers its generated plugin to Claude Code, Codex and Grok Build, but not to Antigravity.
 
-- Commands go to Claude Code as commands; Codex gets each command as a skill.
+- Commands go to Claude Code as commands. Codex gets each command as a skill.
 - Subagents go to Claude Code and Grok Build.
-- Hooks and tool servers go to Claude Code, Codex and Grok Build only after their own yes. Approve library hooks by reviewing their full SHA-256 hash in the desktop Hook Inspector or running `packdeck parts allow <part-id>` in a terminal; tool servers require typing a yes in a terminal with `packdeck parts allow <part-id>`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts — plus the parsed arguments when POSIX blank splitting changes a hook's effective arguments from legacy whitespace splitting — so a change to any of them needs a new yes while unaffected hooks keep theirs.
-- Packdeck refuses a part that starts through a package runner unless Allow package runners is turned on in Settings (off by default, permitting only direct, exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations for approval; the yes binds the command and pack files, not the downloaded package or its dependencies, and on Windows `npx` and `pnpm` stay refused as `.cmd` batch files), or runs a program that is neither inside the pack nor installed on this computer. Downloaders and wrappers such as `env` and `cmd` stay refused in all modes.
+- Hooks and tool servers go to Claude Code, Codex and Grok Build, and only after each has its own yes.
+
+To approve a library hook or MCP server, review its full SHA-256 hash in the desktop inspector and press Approve, or run `packdeck parts allow <part-id>` in a terminal and type `yes`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts. It also covers a hook's parsed arguments, if splitting them on blanks as POSIX does gives different arguments from the older whitespace splitting. A change to any of these needs a new yes, and hooks that are not affected keep theirs.
+
+Packdeck refuses a part that runs a program which is neither inside the pack nor installed on this computer. It also refuses a part that starts through a package runner, unless you turn on Allow package runners in Settings. That setting is off by default. With it on, you can approve only direct `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations pinned to an exact version. The yes then covers the command and the pack files, not the downloaded package or its dependencies. On Windows, `npx` and `pnpm` stay refused because they are `.cmd` batch files. Downloaders and wrappers such as `env` and `cmd` are always refused.
 
 A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.
 
-[Plugin parts](docs/plugin-parts.md) gives every rule: what each agent is given, front matter declarations, what is refused, how the agents' copies are checked, and what Restore does.
+[Plugin parts](docs/plugin-parts.md) gives every rule, including what each agent is given, front matter declarations, what is refused, how the agents' copies are checked and what Restore does.
 
 ## Built-in checks
 
@@ -704,11 +823,11 @@ Packdeck scans drafts and stores the findings on the draft. Nothing in the sourc
 | Staged import or mix | It is staged, validated and confirmed |
 | Build draft | Each time a reply is validated, and when it is confirmed |
 
-`packdeck check` scans again and prints them. A finding names its file, line and skill when it has one, and `blocking` says whether it stops saving the current selection.
+`packdeck check` scans again and prints the findings. Each names its file, line and skill when it has one, and `blocking` says whether it stops you saving the current selection.
 
 ### Blockers
 
-Blockers stop `confirm` while they belong to a chosen skill, or to a file `confirm` always keeps, such as the license or the manifests of a source without skills:
+A blocker stops `confirm` while it belongs to a skill you chose, or to a file `confirm` always keeps, such as the license or the manifests of a source without skills. The blockers are:
 
 - links
 - Windows, Linux and macOS programs, including 32- and 64-bit universal macOS programs
@@ -736,7 +855,7 @@ Warnings never block saving:
 - a skill name already in the library
 - hooks and tool servers, each with the exact command it starts, including those a kept command's, subagent's or skill's front matter declares
 
-A tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked` by default, and Packdeck will not switch it on. When you turn on Allow package runners in Settings (`packdeck setting package-runners on`), direct exact-version-pinned `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations can be reviewed for exact-byte approval while wrappers, downloaders, unpinned versions and non-opt-in runners stay blocked. One started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](docs/built-in-checks.md#tool-servers) lists every case.
+By default, a tool server started through a package runner such as `npx` or `uvx` is listed under `switchOnBlocked`, and Packdeck will not switch it on. If you turn on Allow package runners in Settings (`packdeck setting package-runners on`), you can review direct `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations pinned to an exact version for exact-byte approval. Wrappers, downloaders, unpinned versions and other runners stay blocked. A server started in a way Packdeck cannot follow is listed there too and marked `unverified`. [Tool servers](docs/built-in-checks.md#tool-servers) lists every case.
 
 ### More about checks
 
@@ -746,15 +865,13 @@ A tool server started through a package runner such as `npx` or `uvx` is listed 
 
 ### AI review replies
 
-`check --review security --reply <json-file>` or `--review compatibility` adds the findings from an AI reply as advisory findings beside Packdeck's own.
+`check --review security --reply <json-file>` or `--review compatibility` adds the findings from an AI reply beside Packdeck's own, as advice. They never remove, change or downgrade a built-in finding, and never change whether the draft is blocked.
 
-- They never remove, change or downgrade a built-in finding.
-- They never change whether the draft is blocked.
-- A reply must be a single JSON object of at most 256 KB with only the keys its prompt names; anything else is refused and changes nothing.
+A reply must be a single JSON object of at most 256 KB with only the keys its prompt names. Anything else is refused and changes nothing.
 
 ## AI routes and Send
 
-`packdeck send` replaces copying a request into your own AI app and pasting its reply. In the desktop app, Send beside Copy prompt does the same steps for the request on screen, using its sha256, and Settings connects and disconnects the Codex and Grok Build accounts the way `packdeck account connect` does.
+With `packdeck send` you do not have to copy a request into your own AI app and paste the reply back. In the desktop app, Send beside Copy prompt does the same for the request on screen, using its sha256. Settings connects and disconnects the Codex and Grok Build accounts the way `packdeck account connect` does.
 
 | Request | Can be sent |
 | --- | --- |
@@ -770,38 +887,57 @@ A tool server started through a package runner such as `npx` or `uvx` is listed 
 
 ### Ask
 
-Ask is a private conversation that remembers: each request shows the conversation so far (the last 20 messages) and, unless you untick it, a list of your skills (each name, tags and a short description, with paths and credentials screened out); a Send or a pasted reply keeps the question and the answer on this computer until you press Delete conversation, in a folder only your account can open, beside the sign-ins in Packdeck's accounts folder and never in the library. If that folder is a link or other accounts can open it, Ask reads, writes and deletes nothing and says why. Forget history keeps the thread but leaves what was said so far out of every later request. **Attach a skill** includes readable text files from one selected skill for the next question only. The preview lists what is included and what is left out, and shows the whole request. Packdeck leaves out links, non-text files and possible credentials, and reads at most 128 KiB of attachment content. To check which files belong to the skill, it separately reads up to 128 KiB of local declarations, including declarations inside that folder. If the text it would send changes, Packdeck requires a fresh preview. Ask can suggest switching off an installed skill when a Codex setting identifies that exact file. Ask does not offer switches that affect a name or folder shared by other skills or harnesses. The **Switch off** button names the copy whose Codex setting it changes; **Keep as is** dismisses the suggestion. If Packdeck cannot record the final result, it does not offer the same switch again. Check Skills for the current setting.
+Ask is a private conversation that remembers what was said. Each request shows the last 20 messages and a list of your skills, unless you untick the list. The list has each skill's name, tags and a short description, with paths and credentials screened out.
+
+A Send or a pasted reply keeps the question and the answer on this computer until you press Delete conversation. They are stored in a folder only your account can open, beside the sign-ins in Packdeck's accounts folder and never in the library. If that folder is a link, or other accounts can open it, Ask reads, writes and deletes nothing and says why. Forget history keeps the thread but leaves what was said so far out of every later request.
+
+**Attach a skill** includes readable text files from one skill, for the next question only. The preview lists what is included and what is left out, and shows the whole request. Packdeck leaves out links, non-text files and possible credentials, and reads at most 128 KiB of attachment content. To check which files belong to the skill, it separately reads up to 128 KiB of local declarations, including declarations inside that folder. If the text it would send changes, Packdeck asks for a fresh preview.
+
+Ask can suggest switching off an installed skill when a Codex setting identifies that exact file. It does not offer switches that affect a name or folder shared by other skills or harnesses. The **Switch off** button names the copy whose Codex setting it changes, and **Keep as is** dismisses the suggestion. If Packdeck cannot record the final result, it does not offer the same switch again. Check Skills for the current setting.
 
 ### Ask Packdeck
 
-Ask Packdeck changes the [plugin list](#plugins) by talking. Ctrl+J (Command+J on macOS) or the top bar's **Ask Packdeck** button opens it docked beside every view, and closes it again; in a window 1100 px wide or less it floats over the right of the view instead; with Settings' **Talk panel** set to **Thread in AI Studio**, it opens as a thread in AI Studio instead. Its conversations are kept with Ask's, in the same private folder, and each lists only its own.
+In Ask Packdeck you change the [plugin list](#plugins) by talking. Press Ctrl+J (Command+J on macOS) or the **Ask Packdeck** button in the top bar to open or close it. It docks beside every view. In a window 1100 px wide or less it floats over the right of the view, and if **Talk panel** in Settings is set to **Thread in AI Studio**, it opens as a thread there. Its conversations are kept in the same private folder as Ask's, and each lists only its own.
 
-Each message is a request you read whole before Copy prompt or Send. The request, prompt `change-plan` version 1, holds your message, the conversation so far, each plugin's id, kind, state and one-line description, and the change-set format; it holds no skill file, and local paths are screened out and possible credentials refused as in Ask. The reply is an answer in plain text and at most one change set, within 64 KB; any other reply is refused and nothing is kept.
+Each message is a request you can read in full before Copy prompt or Send. The request, prompt `change-plan` version 1, holds your message, the conversation so far, each plugin's id, kind, state and one-line description, and the change-set format. It holds no skill file. As in Ask, local paths are screened out and possible credentials are refused. The reply is an answer in plain text and at most one change set, within 64 KB. Any other reply is refused and nothing is kept.
 
-The change set shows on a change card under the answer: each step of the plugin list's check, with an Agent's folders and the skills found there, and the raw reply folded. **Apply** applies the set exactly as the card shows it, the way the Plugins view does, and **Discard** sets it aside; a refused set names the reason for each refused operation, offers no Apply and changes nothing. After Apply, **Undo** on the card takes the set back while it is still the newest in Plugins' History. Packdeck makes one call with no tools, so the AI never changes anything itself: only your press does. A set may add or remove an [Agent](docs/plugins.md#adding-an-agent) too. Packdeck fetches a logo link in a reply once, when the reply arrives, with the same checks as the Plugins view, and keeps the image with the answer; the card shows it, and a link it could not fetch shows as a letter tile. Later checks and Apply use that kept image and never reach the link again.
+The change set shows on a card under the answer. The card lists each step of the plugin list's check, with an Agent's folders and the skills found there, and has the raw reply folded away. **Apply** applies the set exactly as the card shows it, the way the Plugins view does, and **Discard** sets it aside. If the set is refused, the card gives the reason for each refused operation and offers no Apply, and nothing changes. After Apply, **Undo** on the card takes the set back while it is still the newest in Plugins' History.
+
+Packdeck makes one call with no tools, so the AI never changes anything itself. Only your press does. A set may also add or remove an [Agent](docs/plugins.md#adding-an-agent). If a reply has a logo link, Packdeck fetches it once, when the reply arrives, with the same checks as the Plugins view, and keeps the image with the answer. The card shows the image, or a letter tile if the link could not be fetched. Later checks and Apply use the kept image and never reach the link again.
 
 ### Improve, Fork and the Library Organizer
 
-- **Improve with AI** and **Fork** in the desktop Inspector copy an installed or library skill into a build draft named `<name>-improved` or `<name>-fork`. The original is never written; the thread shows a side-by-side diff against the original's files, naming changed line endings and showing both sides whole, each 500 lines at a time, when a file is too long to line up, and Save adds the result as a new local `built:` pack, switched off without changing any harness settings. Adding the copy to a profile keeps it off until you enable it. Enabling it for one harness makes it available only to that harness in the profile. If the files still match the copy Packdeck prepared, the pack says **Local copy**. If a reply changed them, **Built with AI** credits the reply that produced the saved version, not reviews, earlier versions or byte-identical replies. Packdeck records the verified request digest for a pasted Revise without attributing it to a provider.
-- **Organize library** in AI Studio sends one line per skill (an id local to the request, name, agents, tags, description of at most 160 characters with local paths removed, and a 16-hex fingerprint) for one batch of at most 300 skills and 100 KB; Previous batch and Next batch choose which batch is tagged, and the offline audit below scans the library independently. Packdeck names any installed root it could not scan completely and continues with the other roots. A skill with a link or an unreadable or oversized file gets no fingerprint and is left out of the audit. One scan of the skill's files supplies both the fingerprint and a separate exact local revision, within limits of 8 MiB read, depth 8 and 2,000 entries. A skill left out of the audit can still be tagged when that revision fits. A skill whose revision cannot be read in full is left out of tagging too; the request shows how many were left out. No skill file leaves. Packdeck first shows an offline audit: the same fingerprint is a duplicate, the same name with different fingerprints is drift. Only keys from the reviewed request are accepted. File-heavy skills can make batches smaller so Packdeck can recheck the selected files just before saving a reply or applying tags. A checked reply stays with that exact batch when you change batches or restart. An audit update outside the batch does not invalidate the reply. If Packdeck cannot verify a saved reply, it shows a warning and still shows the audit and the new request. Nothing is tagged until you press Apply for the tags you left ticked.
+**Improve with AI** and **Fork** in the desktop Inspector copy an installed or library skill into a build draft named `<name>-improved` or `<name>-fork`. The original is never written. The thread shows a side-by-side diff against the original's files and names changed line endings. If a file is too long to line up, it shows both sides whole, 500 lines at a time.
+
+Save adds the result as a new local `built:` pack, switched off, without changing any harness settings. Adding the copy to a profile keeps it off until you enable it. Enabling it for one harness makes it available only to that harness in the profile.
+
+If the files still match the copy Packdeck prepared, the pack says **Local copy**. If a reply changed them, **Built with AI** credits the reply that produced the saved version, not reviews, earlier versions or byte-identical replies. For a pasted Revise, Packdeck records the verified request digest without attributing it to a provider.
+
+**Organize library** in AI Studio suggests tags and looks for duplicates. Each request covers one batch of at most 300 skills and 100 KB, with one line per skill. The line has an id local to the request, the name, agents, tags, a description of at most 160 characters with local paths removed, and a 16-hex fingerprint. No skill file leaves your computer. Previous batch and Next batch choose which batch is tagged. Batches can be smaller for skills with many files, so that Packdeck can recheck the selected files just before it saves a reply or applies tags.
+
+Packdeck first shows an audit it makes offline, which scans the library whatever batch you are on. Skills with the same fingerprint are duplicates, and skills with the same name but different fingerprints have drifted. If Packdeck could not scan an installed root completely, it names the root and continues with the others. A skill with a link, or with an unreadable or oversized file, gets no fingerprint and is left out of the audit.
+
+One scan of a skill's files gives both the fingerprint and a separate exact local revision, within limits of 8 MiB read, depth 8 and 2,000 entries. A skill left out of the audit can still be tagged if that revision fits. If the revision cannot be read in full, the skill is left out of tagging too, and the request shows how many were left out.
+
+Packdeck accepts only keys from the request you reviewed. A checked reply stays with that exact batch when you change batches or restart, and an audit update outside the batch does not invalidate it. If Packdeck cannot verify a saved reply, it shows a warning and still shows the audit and the new request. Nothing is tagged until you press Apply for the tags you left ticked.
 
 ### Sending a request
 
-1. **Read the request.** Run `packdeck request <draft-id>` with the options that request takes: `--text <request>` for a mix, none for a build, or `--fix` or `--review security|compatibility`.
+1. Read the request. Run `packdeck request <draft-id>` with the options that request takes: `--text <request>` for a mix, none for a build, or `--fix` or `--review security|compatibility`.
    - A mix's request prints the full request text as `prompt` and its `sha256`.
    - A build, fix or review request prints the prompt itself, followed on standard error by the `packdeck send` command with its sha256.
    - `--json` prints both.
-2. **Send it.** Run `packdeck send <draft-id> --agent codex --request <sha256>` with the same options. Packdeck renders the request again and refuses if its sha256 differs, so it sends only the text you read.
+2. Send it. Run `packdeck send <draft-id> --agent codex --request <sha256>` with the same options. Packdeck renders the request again and refuses if its sha256 differs, so it sends only the text you read.
    - Once a draft has expired, its request is refused before anything is sent.
    - A mix, fix or review request is also refused once the preview it was made from has changed.
-3. **Packdeck sends it and applies the reply.**
+3. Packdeck sends it and applies the reply.
    - On Codex and Grok Build, Packdeck makes one streamed call with no tools, with the built-in Send prompt as its system prompt.
    - On Claude Code, it starts the program you installed once for one prompt, with its tools off.
    - On Antigravity, it starts your `agy` once as `agy acp` for one prompt, as its own agent with its own tools, and asks you about each permission it requests. From a command line, run this Send yourself in a terminal.
    - The reply goes through the same step as a pasted one: `validate` for a mix, build or fix reply and `check --review` for a review reply.
-   - Packdeck first renders the request again, so a reply is applied only while the draft still shows the request it answers; a reply refused there changes nothing.
+   - Packdeck first renders the request again, so a reply is applied only while the draft still shows the request it answers. A reply refused there changes nothing.
 
-A Send is limited to ten minutes, and each reply to the size its paste step takes. Ctrl+C, or `packdeck cancel <draft-id>` from another command, stops a running Send and applies nothing. [AI routes and Send in detail](docs/ai-routes.md) gives the limits and what each applied Send records.
+A Send is limited to ten minutes, and each reply to the size its paste step takes. Press Ctrl+C, or run `packdeck cancel <draft-id>` from another command, to stop a running Send. It then applies nothing. [AI routes and Send in detail](docs/ai-routes.md) gives the limits and what each applied Send records.
 
 ### Routes
 
@@ -814,12 +950,11 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 | Claude Code | Your Claude plan, through the Claude Code program you installed and its own sign-in | `sonnet` |
 | Antigravity | Your Google plan, through the `agy` you installed and its own sign-in | Your `agy` setting |
 
-- `--model` asks for another model on the same route.
-- The Codex and Grok Build routes are off until you connect an account with Packdeck's own sign-in.
-- The Claude Code route uses the sign-in of the program you installed.
-- The Antigravity route is ready when `agy` is found. Sign in by running `agy` yourself; Packdeck never reads that sign-in. [The Antigravity route](docs/ai-routes.md#the-antigravity-route) gives what a Send does and what Google's terms ask.
-- There is no paid fallback.
-- Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
+Use `--model` to ask for another model on the same route.
+
+The Codex and Grok Build routes are off until you connect an account with Packdeck's own sign-in. The Claude Code route uses the sign-in of the program you installed. The Antigravity route is ready when `agy` is found. Sign in by running `agy` yourself, since Packdeck never reads that sign-in. [The Antigravity route](docs/ai-routes.md#the-antigravity-route) explains what a Send does and what Google's terms ask.
+
+There is no paid fallback. Packdeck never reads the Codex or Grok programs' logins, `~/.pi`, or API-key variables such as `OPENAI_API_KEY` or `XAI_API_KEY`.
 
 ### Accounts
 
@@ -830,7 +965,7 @@ A Send is limited to ten minutes, and each reply to the size its paste step take
 | `packdeck account list` | Shows each connected account's email and expiry, never a token |
 | `packdeck account disconnect <id>` | Removes a connected account |
 
-A local code plugin can also [pick the backend and model](docs/ai-routes.md#code-routes) for a Send, and another can [read a link](docs/importing-skills.md#link-source-parsers) for an import; each shows what it chose before anything is sent or fetched.
+A local code plugin can also [pick the backend and model](docs/ai-routes.md#code-routes) for a Send, and another can [read a link](docs/importing-skills.md#link-source-parsers) for an import. Each shows what it chose before anything is sent or fetched.
 
 [AI routes and Send in detail](docs/ai-routes.md) covers each sign-in, where accounts are kept, and exactly how the Claude Code and Antigravity programs are run.
 
@@ -846,43 +981,40 @@ These variables point Packdeck at other folders:
 | Skills folders | `PACKDECK_CLAUDE_SKILLS`, `PACKDECK_AGENTS_SKILLS`, `PACKDECK_GROK_SKILLS`, `PACKDECK_CODEX_SKILLS`, `PACKDECK_GEMINI_SKILLS`, `PACKDECK_CURSOR_SKILLS`, `PACKDECK_CURSOR_SYSTEM_SKILLS`, `PACKDECK_PI_SKILLS`, `PACKDECK_COPILOT_SKILLS`, `PACKDECK_KIMI_SKILLS`, `PACKDECK_KIMI_CODE_SKILLS`, `PACKDECK_OPENCODE_SKILLS` |
 | Accounts | `PACKDECK_ACCOUNTS_HOME` |
 
-- Packdeck changes the home passed to Claude Code commands only when you set `PACKDECK_CLAUDE_HOME`. Codex's plugin install and removal, the only Codex commands Packdeck runs, always run with `CODEX_HOME` set to the Codex home whose settings Packdeck wrote, as that home resolves, whether or not `PACKDECK_CODEX_HOME` is set.
-- `PACKDECK_GEMINI_HOME` redirects Packdeck’s Antigravity settings edits. Packdeck does not run `agy` for plugin changes; existing copies may remain active.
-- `PACKDECK_GEMINI_CLI_HOME` names Gemini CLI's `.gemini` folder itself, whose `settings.json` receives translated MCP servers; without it, Packdeck uses `.gemini` in `GEMINI_CLI_HOME` or your home folder.
-- `PACKDECK_GROK_HOME` (or `GROK_HOME`) selects the Grok home: its `skills` folder is scanned, its `plugins` folder receives the profile plugins and its `config.toml` is edited. `PACKDECK_PI_HOME` (or `PI_CODING_AGENT_DIR`) selects Pi's agent folder.
-- Extra folders added in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders.
-- Use `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
-- The `packdeck` command keeps Node's compiled code in `compile-cache` under the Packdeck home so it starts sooner. You can delete that folder; the next command makes it again.
+Some of these have rules of their own:
+
+- Packdeck changes the home passed to Claude Code commands only when you set `PACKDECK_CLAUDE_HOME`.
+- The only Codex commands Packdeck runs are plugin install and removal. They always run with `CODEX_HOME` set to the Codex home whose settings Packdeck wrote, as that home resolves, whether or not `PACKDECK_CODEX_HOME` is set.
+- `PACKDECK_GEMINI_HOME` redirects Packdeck's Antigravity settings edits. Packdeck does not run `agy` for plugin changes, so existing copies may remain active.
+- `PACKDECK_GEMINI_CLI_HOME` names Gemini CLI's `.gemini` folder itself, whose `settings.json` receives translated MCP servers. Without it, Packdeck uses `.gemini` in `GEMINI_CLI_HOME` or your home folder.
+- `PACKDECK_GROK_HOME` (or `GROK_HOME`) selects the Grok home. Packdeck scans its `skills` folder, puts the profile plugins in its `plugins` folder and edits its `config.toml`.
+- `PACKDECK_PI_HOME` (or `PI_CODING_AGENT_DIR`) selects Pi's agent folder.
+
+Extra folders you add in Settings are stored in `customSkillRoots` and scanned alongside the built-in harness folders. Set `PACKDECK_REGISTER_CLI=0` to apply settings without invoking the agents.
+
+The `packdeck` command keeps Node's compiled code in `compile-cache` under the Packdeck home so it starts sooner. You can delete that folder, and the next command makes it again.
 
 ### Command time limits
 
-Each `git` command Packdeck runs to add a GitHub pack, and each `claude` or `codex` plugin command it runs when it applies or restores settings, is stopped after five minutes and reported as a failure.
+Packdeck stops a command after five minutes and reports it as a failure. This covers each `git` command it runs to add a GitHub pack, and each `claude` or `codex` plugin command it runs when it applies or restores settings.
 
-- `PACKDECK_COMMAND_TIMEOUT_MS` sets another limit as a whole number of milliseconds above zero; any other value stops Packdeck with an error before it does anything.
-- `packdeck stage import` keeps its own two-minute limit for its git commands.
+Set `PACKDECK_COMMAND_TIMEOUT_MS` to a whole number of milliseconds above zero to change the limit. Any other value stops Packdeck with an error before it does anything. `packdeck stage import` keeps its own two-minute limit for its git commands.
 
-[Agent commands and Codex plugins](docs/agent-commands.md) says how Packdeck holds and stops these commands, and when a Codex plugin counts as Packdeck's.
+[Agent commands and Codex plugins](docs/agent-commands.md) explains how Packdeck holds and stops these commands, and when a Codex plugin counts as Packdeck's.
 
 ### Installed plugins
 
-Packdeck switches an installed plugin in Claude Code, Codex, and Antigravity when a profile holds that pack as a whole pack, even beside other members. The installed plugin is on only when a profile that holds only that pack is on, however many times the profile lists it whole.
+You may already have a pack installed as a plugin in Claude Code, Codex or Antigravity. Packdeck switches that installed plugin when a profile holds the pack as a whole, even beside other members. The installed plugin is on only when a profile that holds only that pack is on, however many times the profile lists it whole.
 
-`single-skill-switch` is off by default, so a profile that holds single skills from the pack does not switch the installed plugin.
+`single-skill-switch` is off by default, so a profile that holds single skills from the pack does not switch the installed plugin. If you turn it on with `packdeck setting single-skill-switch on`, an installed plugin stays off once any profile holds a skill from that pack, unless a profile that holds only that pack is on. `status` shows the setting.
 
-- `packdeck setting single-skill-switch on` turns it on: an installed plugin stays off once any profile holds a skill from that pack, unless a profile that holds only that pack is on.
-- `status` shows the setting.
-- Turning it off restores the previous installed-plugin setting in Claude Code, Codex, and Antigravity when no whole-pack profile still manages it.
-- Removing a profile member also restores that setting when no profile still switches the pack; a JSON setting changed since Packdeck wrote it is left alone.
+Turning the setting off restores the previous installed-plugin setting in Claude Code, Codex and Antigravity when no whole-pack profile still manages it. Removing a profile member also restores it when no profile still switches the pack. A JSON setting that changed since Packdeck wrote it is left alone.
 
-These ask Claude Code to enable or disable plugins; Packdeck does not run Antigravity commands: turning a profile on or off, adding a skill to a profile that is on, removing a profile member, switching a skill, and setting `single-skill-switch`.
+Packdeck asks Claude Code to enable or disable plugins when you turn a profile on or off, add a skill to a profile that is on, remove a profile member, switch a skill or set `single-skill-switch`. It does not run Antigravity commands.
 
-For Codex:
+For Codex, Packdeck installs enabled profile plugins from its local marketplace and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed. Restoring Codex installs requires agent commands.
 
-- Packdeck installs enabled profile plugins from its local marketplace and switches them in Codex settings.
-- `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed.
-- Restoring Codex installs requires agent commands.
-
-For Grok: Packdeck publishes each switched-on profile plugin to `$GROK_HOME/plugins/` and enables it in `config.toml` itself (see [Agents and folders](#agents-and-folders)). It does not remove any Grok plugins installed by an earlier version.
+For Grok, Packdeck publishes each switched-on profile plugin to `$GROK_HOME/plugins/` and enables it in `config.toml` itself (see [Agents and folders](#agents-and-folders)). It does not remove any Grok plugins installed by an earlier version.
 
 ## Windows isolation probe
 
@@ -909,7 +1041,11 @@ The child lowers its own process integrity before reading either fixture. Window
 
 ## Files
 
-`src` holds the engine and the `packdeck` command (`cli.ts`). `desktop` holds the Electron app: its panel code is in `desktop/src/panel`, and `desktop/scripts/media` records the release media from a scratch home, and `desktop/scripts/measure` holds the speed check. `runner` holds the sandboxed worker that runs local WebAssembly views, in Rust, with its Linux, macOS and Windows launchers. `docs` holds the pages linked above and the media in `docs/media`; `test` holds the tests that `npm test` runs.
+- `src` holds the engine and the `packdeck` command (`cli.ts`).
+- `desktop` holds the Electron app. Its panel code is in `desktop/src/panel`. `desktop/scripts/media` records the release media from a scratch home, and `desktop/scripts/measure` holds the speed check.
+- `runner` holds the sandboxed worker that runs local WebAssembly views, in Rust, with its Linux, macOS and Windows launchers.
+- `docs` holds the pages linked above and the media in `docs/media`.
+- `test` holds the tests that `npm test` runs.
 
 ## License
 
