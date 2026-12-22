@@ -9,6 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { scanNativePlugins } from "../src/native-plugins.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { canLinkFiles } from "./link-swap.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 const SECRET = "SK_TEST_SECRET_SENTINEL_9f8e7d6c";
@@ -272,22 +273,39 @@ test("scanNativePlugins lists Claude, Codex, Grok Build, and Antigravity plugins
 });
 
 test("scanNativePlugins follows settings symlink into dotfiles inside userHome", (t) => {
-  const root = makeTemp(t);
-  const homes = defaultHomes(root);
-  const dotfiles = path.join(root, "dotfiles");
-  writeJson(path.join(dotfiles, "claude-settings.json"), {
-    enabledPlugins: { "dot@mkt": false },
-  });
-  writeText(path.join(dotfiles, "grok-config.toml"), '[plugins]\ndisabled = ["muted"]\n');
-  fs.mkdirSync(homes.claude, { recursive: true });
-  fs.symlinkSync(path.join(dotfiles, "claude-settings.json"), path.join(homes.claude, "settings.json"));
-  fs.mkdirSync(homes.grok, { recursive: true });
-  fs.symlinkSync(path.join(dotfiles, "grok-config.toml"), path.join(homes.grok, "config.toml"));
-  writeJson(path.join(homes.grok, "plugins", "muted", "plugin.json"), { name: "muted" });
+  for (const kind of ["folder links", "file links"] as const) {
+    const root = makeTemp(t);
+    if (kind === "file links" && !canLinkFiles(t, root)) continue;
+    const homes = defaultHomes(root);
+    const dotfiles = path.join(root, "dotfiles");
+    writeText(path.join(dotfiles, "grok", "config.toml"), '[plugins]\ndisabled = ["muted"]\n');
+    fs.mkdirSync(homes.claude, { recursive: true });
+    if (kind === "folder links") {
+      // Linking ~/.claude/plugins rather than ~/.claude leaves installed_plugins.json outside the resolved ~/.claude,
+      // so the scan may read it only because userHome is allowed too.
+      writeJson(path.join(dotfiles, "claude-plugins", "installed_plugins.json"), {
+        version: 2,
+        plugins: { "dot@mkt": [{ scope: "user", installPath: path.join(homes.claude, "plugins", "cache", "mkt", "dot", "1.2.0"), version: "1.2.0" }] },
+      });
+      fs.symlinkSync(path.join(dotfiles, "claude-plugins"), path.join(homes.claude, "plugins"), "junction");
+      fs.symlinkSync(path.join(dotfiles, "grok"), homes.grok, "junction");
+    } else {
+      writeJson(path.join(dotfiles, "claude-settings.json"), {
+        enabledPlugins: { "dot@mkt": false },
+      });
+      fs.symlinkSync(path.join(dotfiles, "claude-settings.json"), path.join(homes.claude, "settings.json"));
+      fs.mkdirSync(homes.grok, { recursive: true });
+      fs.symlinkSync(path.join(dotfiles, "grok", "config.toml"), path.join(homes.grok, "config.toml"));
+    }
+    writeJson(path.join(homes.grok, "plugins", "muted", "plugin.json"), { name: "muted" });
 
-  const report = scanNativePlugins(homes, homes.packdeck);
-  assert.equal(report.plugins.find((p) => p.id === "claude:dot@mkt")?.state, "off");
-  assert.equal(report.plugins.find((p) => p.id === "grok:muted")?.state, "off");
+    const report = scanNativePlugins(homes, homes.packdeck);
+    const dot = report.plugins.find((p) => p.id === "claude:dot@mkt");
+    if (kind === "folder links") assert.equal(dot?.version, "1.2.0", kind);
+    else assert.equal(dot?.state, "off", kind);
+    assert.equal(report.plugins.find((p) => p.id === "grok:muted")?.state, "off", kind);
+    assert.deepEqual(report.warnings, [], kind);
+  }
 });
 
 test("scanNativePlugins warns on malformed JSON and refuses symlinks escaping plugin root", (t) => {
