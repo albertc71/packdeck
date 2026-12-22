@@ -2678,8 +2678,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       for (const [file, bytes] of overrides?.extraFiles ?? []) grokFiles.set(file, bytes);
       return readPayload(filesSource(grokFiles));
     })();
-    // Claude Code keeps the copy its first install made while the plugin stays on, and loads Packdeck's own folder, so
-    // its copy's manifest falls behind on any change of skills. Only the hooks, tool servers and part files the copy
+    // Claude Code keeps the copy its first install made while the plugin stays on, so that copy's manifest falls behind on
+    // any change of skills. Only the hooks, tool servers and part files the copy
     // holds are compared, those its manifest leads to included.
     const expectedClaude = { ...expected, routes: undefined };
     const folders: { folder: string; moved: boolean; grok?: boolean; claude?: boolean }[] = [];
@@ -2733,11 +2733,21 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   return found;
 }
 
-// Where the audited copies hold one part. Claude Code loads Packdeck's own folder rather than the copy in its cache, so a
-// copy there never makes the part active: it is given apart, as an old copy.
+// Where the audited copies hold one part. Packdeck gives a copy in Claude Code's cache apart, as an old copy, and never
+// counts it as active: Claude Code 2.1.354 ran a hook from Packdeck's own folder and none from that copy once the yes was
+// taken back. Earlier versions, and tool servers, were not checked.
 export function placesOf(audited: { id: string; where: string; claude?: true }[], id: string): { activeIn: string[]; oldCopies: string[] } {
   const held = audited.filter((item) => item.id === id);
   return { activeIn: held.filter((item) => !item.claude).map((item) => item.where), oldCopies: held.filter((item) => item.claude).map((item) => item.where) };
+}
+
+// A row for each thing the copies hold that no listed part accounts for, still active only where a copy other than one in
+// Claude Code's cache holds it.
+export function unlistedParts(audited: { id: string; where: string; claude?: true }[]) {
+  return [...new Set(audited.map((item) => item.id))].map((id) => {
+    const { activeIn, oldCopies } = placesOf(audited, id);
+    return { id, kind: "unknown" as const, ...(activeIn.length > 0 ? { status: "still-active" as const, activeIn } : {}), ...(oldCopies.length > 0 ? { oldCopies } : {}) };
+  });
 }
 
 // Only settings that would actually change need an ownership check. This includes settings absent from one side.

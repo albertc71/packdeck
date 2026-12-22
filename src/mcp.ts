@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeCopies, discoverTakeovers, placesOf, PARTS_RECORD, settingsPlace, type ApplyOptions } from "./apply.ts";
+import { activeCopies, discoverTakeovers, placesOf, unlistedParts, PARTS_RECORD, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
@@ -1180,7 +1180,7 @@ export function scanMcpAndPartSummaries(
           hash: hook.hash,
           ...(hook.inText ? { declaredIn: hook.config } : {}),
           ...(activeIn.length > 0 ? { activeIn } : {}),
-    ...(oldCopies.length > 0 ? { oldCopies } : {}),
+          ...(oldCopies.length > 0 ? { oldCopies } : {}),
           loadedBy: hook.ignored ? [] : hook.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES.hook,
         });
       }
@@ -1212,14 +1212,7 @@ export function scanMcpAndPartSummaries(
   }
 
   if (includeSummaries) {
-    const unknown = new Map<string, string[]>();
-    for (const { id, where } of active) {
-      if (listed.has(id)) continue;
-      unknown.set(id, [...(unknown.get(id) ?? []), where]);
-    }
-    for (const [id, activeIn] of unknown) {
-      partSummaries.push({ id, kind: "unknown", status: "still-active", activeIn });
-    }
+    partSummaries.push(...unlistedParts(active.filter((item) => !listed.has(item.id))));
     for (const item of audit.audited) {
       if (!item.kept) continue;
       partSummaries.push({ id: item.id, kind: "kept", status: "kept", keptIn: [item.where] });

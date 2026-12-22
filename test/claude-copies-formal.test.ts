@@ -24,6 +24,7 @@ const PARTS = [
 ];
 
 type Part = { id: string; label?: string; hash?: string; status?: string; refused?: string; activeIn?: string[]; oldCopies?: string[] };
+type Listed = Pick<Part, "status" | "activeIn" | "oldCopies"> & { kind: string };
 
 // Claude Code 2.1.354 as it answered in an offline scratch home: installing a plugin that is on keeps the copy already in
 // its cache, and installing one that is missing or off copies the marketplace's folder again.
@@ -96,6 +97,12 @@ for (const state of ["on", "off", "removed"]) test(`a hook or tool server whose 
     assert.deepEqual([listed.status, listed.activeIn, listed.oldCopies], [status, active ? [own] : undefined, [copy]], which);
     const record = [...engine.hooks(), ...engine.mcpServers()].find((item) => item.id === listed.id)!;
     assert.deepEqual([record.approvalStatus, record.oldCopies], [status, [copy]], which);
+    // Neither list has a row, for a part or for a file no part accounts for, that counts Claude Code's copy as active.
+    for (const rows of [engine.parts() as Listed[], engine.mcpSnapshot().partSummaries as Listed[]]) {
+      assert.deepEqual(rows.filter((row) => row.activeIn?.some((where) => where.startsWith(cache))), [], which);
+      const old = rows.filter((row) => row.kind === "unknown" && row.oldCopies?.some((where) => where.startsWith(copy)));
+      assert.ok(old.length > 0 && old.every((row) => (row.status === "still-active") === Boolean(row.activeIn)), which);
+    }
     // A part that kept its yes is not named beside it, while its profile still brings it.
     if (way === "deny" && state !== "removed") for (const other of PARTS) if (other !== taken) assert.ok(!says(other), `${which}: ${other.label}`);
   }
