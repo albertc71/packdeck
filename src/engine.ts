@@ -24,6 +24,7 @@ import {
   type BindingView,
 } from "./bindings.ts";
 import { computeSnapshotDrift } from "./doctor.ts";
+import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
@@ -3509,6 +3510,13 @@ export function blindSpotsFromEnv(opts: BlindSpotOptions, env: NodeJS.ProcessEnv
   const homes = configuredAgentRegistry(withCustomSkillRoots(base, customSkillRoots ?? []), base.packdeck).homes;
   const workspaceDir = auditWorkspace(opts.workspaceDir, base.userHome ?? os.homedir());
   return computeBlindSpots(homes, base.packdeck, { workspaceDir, contextWindowTokens: opts.contextWindowTokens });
+}
+
+export function triggerTestFromEnv(request: string, opts: { agent?: string; expect?: string }, env: NodeJS.ProcessEnv = process.env) {
+  const base = homesFromEnv(env);
+  const { customSkillRoots } = loadSettings(base.packdeck);
+  const homes = configuredAgentRegistry(withCustomSkillRoots(base, customSkillRoots ?? []), base.packdeck).homes;
+  return computeTriggerTest(homes, base.packdeck, request, opts);
 }
 
 // worker is where approved code runs; the default is the one npm run build:runner makes in this checkout.
