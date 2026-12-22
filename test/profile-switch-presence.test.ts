@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { HARNESSES, reloadLine } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { canLinkFiles } from "./link-swap.ts";
 
 // Intent (profile switches and absent agents): profile switches and Plugins change sets act only for agents whose
 // folder Packdeck found, ignoring plain files and file-linked routes in absent agents' folder positions, keeping
@@ -257,14 +258,10 @@ test("removing Claude Code home during Codex registration skips Claude registrat
 test("a Grok home linked to a regular file does not cause ENOTDIR across switches, Plugins, dedupe --fix and restore while dangling links stay protected", (t) => {
   const commands: string[] = [];
   const { root, homes, engine, settings, original } = claudeOnly(t, commands);
+  if (!canLinkFiles(t, root)) return t.skip("this account cannot make file links");
   const targetFile = path.join(root, "plain-grok-file");
   fs.writeFileSync(targetFile, "not a folder\n");
-  try {
-    fs.symlinkSync(targetFile, homes.grok);
-  } catch {
-    t.skip("symbolic links cannot be created here");
-    return;
-  }
+  fs.symlinkSync(targetFile, homes.grok);
 
   engine.on("Daily");
   assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).enabledPlugins["pd-daily@packdeck"], true);
@@ -376,12 +373,7 @@ test("a Grok home disappearing during target collection or redirecting before wr
     fs.mkdirSync(grokB, { recursive: true });
     fs.writeFileSync(path.join(grokA, "config.toml"), "# A\n");
     fs.writeFileSync(path.join(grokB, "config.toml"), "# B\n");
-    try {
-      fs.symlinkSync(grokA, homes.grok, process.platform === "win32" ? "junction" : "dir");
-    } catch {
-      t.skip("symbolic links cannot be created here");
-      return;
-    }
+    fs.symlinkSync(grokA, homes.grok, process.platform === "win32" ? "junction" : "dir");
 
     const set = { operations: [{ op: "switch" as const, id: "profile:Daily", enabled: true }] };
     const checked = engine.plugins.check(set);
