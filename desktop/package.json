@@ -18,9 +18,11 @@
     "dist": "node build.mjs && npm run build:runner && electron-builder --publish never",
     "test:e2e": "node build.mjs && node --test test/desktop.e2e.test.ts",
     "test:e2e:xvfb": "sh scripts/with-xvfb.sh npm run test:e2e",
+    "measure": "node scripts/measure/measure.mjs",
     "gallery": "node build.mjs --gallery && electron dist-gallery/gallery-main.mjs",
     "test:ui": "node build.mjs --gallery && node --test test/design-system.e2e.test.ts",
-    "test:icons": "node --test test/icons.test.ts"
+    "test:icons": "node --test test/icons.test.ts",
+    "test:measure": "node --test test/measure-sandbox.test.ts"
   },
   "devDependencies": {
     "@base-ui/react": "^1.9.0",

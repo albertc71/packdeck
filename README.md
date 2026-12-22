@@ -289,6 +289,14 @@ The repository's `npm test` runs `npm run typecheck` first and stops if the engi
 
 On Linux, `npm test` also runs the desktop tests' Xvfb launcher against stand-in displays in throwaway namespaces when `Xvfb`, `xauth`, `setpriv`, `unshare`, `mount` and GNU `timeout` 9.5 or later are installed and unprivileged user namespaces are allowed, and skips that check otherwise.
 
+To see whether a change makes the desktop app faster or slower, run this on Linux after installing both folders' packages:
+
+```sh
+npm --prefix desktop run measure
+```
+
+It builds the commit your branch started from and this checkout with its uncommitted changes, opens the real app at each in turns, and compares the time to start, the time to switch one skill, the memory in use, and the data the window is sent. `--before <commit>` and `--after <commit>` name other versions, `--rounds` takes more readings, `--skills` sets the library's size (200 by default) and `--json <file>` keeps every reading. There is no time limit to pass: a difference is named only when the rounds agree on it, so use more rounds on a busy computer. Both versions use the same made-up library, which is made and opened with no network and with your home folder hidden. Building comes before that and is not isolated: a version runs its own build script as you, and one whose lockfiles differ from this checkout's installs its packages first, so name only versions you trust. It needs Bubblewrap and the programs the Xvfb launcher uses, and takes one to two minutes.
+
 ## Commands
 
 `--json` prints the same result as JSON.
@@ -901,7 +909,7 @@ The child lowers its own process integrity before reading either fixture. Window
 
 ## Files
 
-`src` holds the engine and the `packdeck` command (`cli.ts`). `desktop` holds the Electron app: its panel code is in `desktop/src/panel`, and `desktop/scripts/media` records the release media from a scratch home. `runner` holds the sandboxed worker that runs local WebAssembly views, in Rust, with its Linux, macOS and Windows launchers. `docs` holds the pages linked above and the media in `docs/media`; `test` holds the tests that `npm test` runs.
+`src` holds the engine and the `packdeck` command (`cli.ts`). `desktop` holds the Electron app: its panel code is in `desktop/src/panel`, and `desktop/scripts/media` records the release media from a scratch home, and `desktop/scripts/measure` holds the speed check. `runner` holds the sandboxed worker that runs local WebAssembly views, in Rust, with its Linux, macOS and Windows launchers. `docs` holds the pages linked above and the media in `docs/media`; `test` holds the tests that `npm test` runs.
 
 ## License
 
