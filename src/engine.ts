@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, unlistedParts, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
@@ -3035,16 +3035,11 @@ export function openEngine(options: EngineOptions) {
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin.
       const slug = profileName === undefined ? null : pluginSlug(profileName);
-      const unknown = new Map<string, string[]>();
-      for (const { id, where } of active) {
-        if (listed.has(id)) continue;
-        if (slug !== null && !where.split(/[\\/]/).includes(slug)) continue;
-        unknown.set(id, [...(unknown.get(id) ?? []), where]);
-      }
+      const unknown = unlistedParts(active.filter(({ id, where }) => !listed.has(id) && (slug === null || where.split(/[\\/]/).includes(slug))));
       // What is at a generated plugin's staging name is no copy agents load: it is listed as kept, with the
       // profile whose plugin that name is for.
       const kept = audited.filter((item) => item.kept && (slug === null || item.slug === slug));
-      return [...rows, ...[...unknown].map(([id, activeIn]) => ({ id, kind: "unknown" as const, status: "still-active" as const, activeIn })), ...kept.map(({ id, where, unchecked }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where], ...(unchecked ? { unchecked: true } : {}) }))];
+      return [...rows, ...unknown, ...kept.map(({ id, where, unchecked }) => ({ id, kind: "kept" as const, status: "kept" as const, keptIn: [where], ...(unchecked ? { unchecked: true } : {}) }))];
     },
     // Records a person's yes to one hook or tool server, for the exact hash they were shown.
     allowPart(id: string, hash: string): ApplyReport | { effects: string[] } {
@@ -4028,9 +4023,9 @@ function setProfile(options: EngineOptions, name: string, on: boolean, checkedHo
   return report;
 }
 
-function describePart(part: ExecPart, approvals: Approval[], active: { id: string; where: string }[], native: { agent: string; pluginId: string }[], summary = false) {
+function describePart(part: ExecPart, approvals: Approval[], active: { id: string; where: string; claude?: true }[], native: { agent: string; pluginId: string }[], summary = false) {
   const agreed = approvals.some((approval) => approval.id === part.id);
-  const activeIn = active.filter((item) => item.id === part.id).map((item) => item.where);
+  const { activeIn, oldCopies } = placesOf(active, part.id);
   // A copy an agent still loads outranks every other state: the part can run there whatever else this says.
   const status = activeIn.length > 0 ? "still-active" : part.refused ? "refused" : approvedNow(approvals, part) ? "allowed" : agreed ? "changed" : "needs-yes";
   return {
@@ -4051,6 +4046,7 @@ function describePart(part: ExecPart, approvals: Approval[], active: { id: strin
     status,
     ...(part.refused ? { refused: part.refused } : {}),
     ...(activeIn.length > 0 ? { activeIn } : {}),
+    ...(oldCopies.length > 0 ? { oldCopies } : {}),
     ...(native.length > 0 ? { nativePlugins: native } : {}),
     ...(part.inText ? { declaredIn: part.config } : {}),
     loadedBy: part.ignored ? [] : part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES[part.kind],

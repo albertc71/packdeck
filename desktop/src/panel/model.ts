@@ -35,6 +35,7 @@ export type PartItem = {
   status?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active" | "kept"
   refused?: string
   activeIn?: string[]
+  oldCopies?: string[]
   keptIn?: string[]
   nativePlugins?: Array<{ agent: string; pluginId: string }>
   writes?: Record<string, Record<string, unknown>>
