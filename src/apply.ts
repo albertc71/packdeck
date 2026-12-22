@@ -989,29 +989,41 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished)])];
 }
 
-// Takes this library's marketplace out of the list Claude Code keeps for itself, and returns a line for an entry that
-// stays. Claude Code adds the entry when Packdeck runs `claude plugin marketplace add`, and at a session start that
-// finds the marketplace in settings.json, and never takes it out by itself.
+// Takes this library's marketplace out of the list Claude Code keeps for itself, and returns a line for one that
+// stays or would come back. Claude Code adds the entry when Packdeck runs `claude plugin marketplace add`, and at a
+// session start that finds the marketplace in settings.json, and never takes it out by itself.
 // Edited here rather than with `claude plugin marketplace remove`, which also deletes what the marketplace's plugins
 // saved and changes the settings of the project it runs in, and cannot run while agent commands are off. It runs after
 // the settings are restored and on record, so a list that cannot be changed never undoes them.
 function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: string): string | null {
   const file = path.join(claude, "plugins", "known_marketplaces.json");
+  const settings = path.join(claude, "settings.json");
+  const own = placeKey(path.join(home, "generated", "marketplace"));
   const usual = placeKey(path.join(options.homes.userHome ?? os.homedir(), ".claude")) === claude;
   const remove = `to take it out, run claude plugin marketplace remove packdeck${usual ? "" : ` with CLAUDE_CONFIG_DIR set to ${claude}`}, which also uninstalls that marketplace's plugins and deletes what they saved`;
+  let reading = settings;
+  let declared: string | null;
   let text: string;
-  let entry: unknown;
+  let listed: string | null;
   try {
-    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) return null;
-    text = fs.readFileSync(file, "utf8");
-    entry = jsonValue(text, [], "packdeck");
+    declared = packdeckFolder(readIf(settings), ["extraKnownMarketplaces"]);
+    reading = file;
+    text = readIf(file);
+    listed = packdeckFolder(text, []);
   } catch (error) {
-    return `Packdeck could not read Claude Code's marketplace list ${file} (${errorMessage(error)}), so it may still name Packdeck's folder; repair that file, then run packdeck restore again`;
+    return `Packdeck could not read ${reading} (${errorMessage(error)}), so Claude Code's marketplace list may still name Packdeck's folder; repair that file, then run packdeck restore again`;
   }
-  const source = isRecord(entry) && isRecord(entry.source) ? entry.source : {};
-  if (source.source !== "directory" || typeof source.path !== "string") return null;
-  if (placeKey(source.path) !== placeKey(path.join(home, "generated", "marketplace"))) {
-    return `Packdeck left the packdeck entry in Claude Code's marketplace list ${file}, since it points to ${source.path} and not to this library's folder; ${remove}`;
+  // Settings that named this library's folder before Packdeck's first change name it again after a Restore.
+  const stays = declared !== null && placeKey(declared) === own;
+  if (listed === null) {
+    // Claude Code's command refuses a marketplace its list does not hold yet.
+    return stays ? `Claude Code's settings ${settings} still name this library's folder, so Claude Code will add it to its marketplace list ${file}; to prevent that, take packdeck out of extraKnownMarketplaces in the settings` : null;
+  }
+  if (placeKey(listed) !== own) {
+    return `Packdeck left the packdeck entry in Claude Code's marketplace list ${file}, since it points to ${listed} and not to this library's folder; ${remove}`;
+  }
+  if (stays) {
+    return `Packdeck left its entry in Claude Code's marketplace list ${file}, since Claude Code's settings ${settings} still name this library's folder and would bring it back; ${remove}`;
   }
   try {
     const place = settingsPlace(file, options.allowRoots);
@@ -1024,6 +1036,13 @@ function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: st
   } catch (error) {
     return `Packdeck could not take its entry out of Claude Code's marketplace list ${file} (${errorMessage(error)}); ${remove}`;
   }
+}
+
+// The folder a packdeck marketplace in Claude Code's JSON points to, or null when there is none.
+function packdeckFolder(text: string, keyPath: string[]): string | null {
+  const entry = jsonValue(text, keyPath, "packdeck");
+  const source = isRecord(entry) && isRecord(entry.source) ? entry.source : {};
+  return source.source === "directory" && typeof source.path === "string" ? source.path : null;
 }
 
 // A line saying why a plugin's setting in Grok must stay, or null when the folder at its name is gone or is the one
