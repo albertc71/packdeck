@@ -14,6 +14,7 @@ import {
 } from "../src/instructions-drift.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { canLinkFiles } from "./link-swap.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 
@@ -59,13 +60,20 @@ test("scanInstructionsAndRules reports tool mapping, UTF-8 byte/token weights, a
   const codexDrifted = "# Shared\nKeep tests deterministic.\nUse tea instead.\n";
   const grokCrlf = claudeText.replaceAll("\n", "\r\n");
 
+  const fileLinks = canLinkFiles(t, root);
   const claudeFile = path.join(homes.claude, "CLAUDE.md");
   writeText(claudeFile, claudeText);
   writeText(path.join(homes.codex, "AGENTS.md"), codexDrifted);
   writeText(path.join(homes.grok, "AGENTS.md"), grokCrlf);
-  // Symlink GEMINI.md to CLAUDE.md inside userHome -> shared-symlink
-  fs.mkdirSync(path.join(root, ".gemini"), { recursive: true });
-  fs.symlinkSync(claudeFile, path.join(root, ".gemini", "GEMINI.md"));
+  if (fileLinks) {
+    fs.mkdirSync(path.join(root, ".gemini"), { recursive: true });
+    fs.symlinkSync(claudeFile, path.join(root, ".gemini", "GEMINI.md"));
+  } else {
+    // Standard Windows accounts cannot create file symlinks; an NTFS junction lets
+    // ~/.agents/AGENTS.md and ~/.codex/AGENTS.md resolve to the same canonical file.
+    t.diagnostic("using an NTFS junction (~/.agents -> ~/.codex) to verify shared-symlink detection on this account");
+    fs.symlinkSync(homes.codex, homes.agents!, "junction");
+  }
   // Copilot instructions identical copy
   writeText(path.join(homes.copilot!, "copilot-instructions.md"), claudeText);
 
@@ -108,10 +116,14 @@ test("scanInstructionsAndRules reports tool mapping, UTF-8 byte/token weights, a
   assert.equal(driftEol.endingsOnly, true);
   assert.equal(driftEol.similarity, 100);
 
-  const driftSym = report.drifts.find((d) => d.id === "global:claude:CLAUDE.md::global:gemini:GEMINI.md");
+  const sharedSymId = fileLinks
+    ? "global:claude:CLAUDE.md::global:gemini:GEMINI.md"
+    : "global:agents:AGENTS.md::global:codex:AGENTS.md";
+  const driftSym = report.drifts.find((d) => d.id === sharedSymId);
   assert.ok(driftSym);
   assert.equal(driftSym.status, "shared-symlink");
   assert.equal(driftSym.similarity, 100);
+  assert.equal(report.summary.sharedSymlinkPairs, 1);
 
   const driftIdentical = report.drifts.find((d) => d.id === "global:claude:CLAUDE.md::global:copilot:copilot-instructions.md");
   assert.ok(driftIdentical);
@@ -133,13 +145,21 @@ test("scanInstructionsAndRules handles missing, broken symlink, outside-home sym
   const outside = makeTemp(t);
   const homes = defaultHomes(root);
 
+  const fileLinks = canLinkFiles(t, root);
   const outsideFile = path.join(outside, "outside.md");
   writeText(outsideFile, "MUST NOT BE READ\n");
   fs.mkdirSync(homes.claude, { recursive: true });
-  fs.symlinkSync(outsideFile, path.join(homes.claude, "CLAUDE.md"));
-
   fs.mkdirSync(homes.codex, { recursive: true });
-  fs.symlinkSync(path.join(root, "does-not-exist.md"), path.join(homes.codex, "AGENTS.md"));
+  if (fileLinks) {
+    fs.symlinkSync(outsideFile, path.join(homes.claude, "CLAUDE.md"));
+    fs.symlinkSync(path.join(root, "does-not-exist.md"), path.join(homes.codex, "AGENTS.md"));
+  } else {
+    // Standard Windows accounts cannot create file symlinks; NTFS junctions still exercise
+    // lstatSync().isSymbolicLink(), outside-home canonical rejection, and broken-link warnings.
+    t.diagnostic("using NTFS junctions to verify outside-home and broken symlink handling on this account");
+    fs.symlinkSync(outside, path.join(homes.claude, "CLAUDE.md"), "junction");
+    fs.symlinkSync(path.join(root, "does-not-exist"), path.join(homes.codex, "AGENTS.md"), "junction");
+  }
 
   const bigContent = "a".repeat(MAX_INSTRUCTION_BYTES + 128);
   writeText(path.join(homes.grok, "AGENTS.md"), bigContent);
@@ -148,11 +168,14 @@ test("scanInstructionsAndRules handles missing, broken symlink, outside-home sym
   const claudeRec = report.files.find((f) => f.id === "global:claude:CLAUDE.md");
   assert.ok(claudeRec);
   assert.equal(claudeRec.exists, true);
+  assert.equal(claudeRec.isSymlink, true);
   assert.equal(claudeRec.readable, false);
   assert.ok(claudeRec.warnings.some((w) => /outside configured home/i.test(w)));
 
   const codexRec = report.files.find((f) => f.id === "global:codex:AGENTS.md");
   assert.ok(codexRec);
+  assert.equal(codexRec.exists, true);
+  assert.equal(codexRec.isSymlink, true);
   assert.equal(codexRec.readable, false);
   assert.ok(codexRec.warnings.some((w) => /Broken symlink/i.test(w)));
 
@@ -248,6 +271,7 @@ test("instructions CLI output matches panel IPC", (t) => {
 
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   const ipcReport = createPanelRequests(engine)["packdeck.instructions.list"]();
+  assert.equal(ipcReport.files.find((f) => f.id === "global:claude:CLAUDE.md")?.displayPath, "~/.claude/CLAUDE.md");
 
   const res = spawnSync(process.execPath, ["--experimental-strip-types", bin, "instructions", "--json"], {
     encoding: "utf8",
@@ -264,6 +288,7 @@ test("instructions CLI output matches panel IPC", (t) => {
       PACKDECK_OPENCODE_HOME: homes.opencode,
       PACKDECK_AGENTS_HOME: homes.agents,
       HOME: root,
+      USERPROFILE: root,
     },
   });
   assert.equal(res.status, 0, res.stderr);
