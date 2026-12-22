@@ -94,16 +94,41 @@ export function githubCertificate() {
 // every platform.
 export type FixtureServer = { sent: number; connections?: net.Socket[]; oldProtocol?: boolean; atStart?: (draft: string) => void; hold?: () => boolean; held?: number; heldExpired?: number; beforeTeardown?: () => Promise<void>; beforeTeardownError?: string; openAtTeardown?: number; dials?: { address: ResolvedAddress; port: number; servername: string | undefined }[] };
 
+// http-backend starts upload-pack and pack-objects, which keep the repository open, so a
+// backend is stopped with every program it started.
+export function stopBackend(
+  backend: Pick<ReturnType<typeof spawn>, "pid" | "exitCode" | "signalCode">,
+  platform: NodeJS.Platform = process.platform,
+  kill: (pid: number, signal?: NodeJS.Signals | number) => unknown = (pid, signal) => process.kill(pid, signal),
+): void {
+  if (backend.exitCode !== null || backend.signalCode !== null || !backend.pid || backend.pid <= 1) return;
+  if (platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(backend.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+    return;
+  }
+  try {
+    kill(-backend.pid, "SIGKILL");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return;
+    // On macOS, signaling a process group whose only remaining process is an unreaped zombie
+    // returns EPERM instead of ESRCH. Signaling the leader directly succeeds for an owned
+    // zombie (or live child) and still raises EPERM for a process this user cannot signal.
+    if (platform === "darwin" && code === "EPERM") {
+      try {
+        kill(backend.pid, "SIGKILL");
+      } catch (direct) {
+        if ((direct as NodeJS.ErrnoException).code !== "ESRCH") throw direct;
+      }
+      return;
+    }
+    throw error;
+  }
+}
+
 export function serveRepository(repo: string, seen: FixtureServer): Promise<{ port: number; errors: string[]; close: () => Promise<void> }> {
   const errors: string[] = [];
   const running = new Set<Promise<unknown>>();
-  // http-backend starts upload-pack and pack-objects, which keep the repository open, so a
-  // backend is stopped with every program it started.
-  const stopBackend = (backend: ReturnType<typeof spawn>) => {
-    if (backend.exitCode !== null || backend.signalCode !== null || !backend.pid) return;
-    if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(backend.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-    else try { process.kill(-backend.pid, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-  };
   const backends = new Set<ReturnType<typeof spawn>>();
   const heldOpen = new Set<unknown>();
   const server = https.createServer(githubCertificate(), (request, response) => {
