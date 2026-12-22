@@ -21,6 +21,8 @@ npm run gallery    # open the design system gallery
 npm run test:ui    # check the design system in the gallery
 npm run icons      # regenerate PNG, ICO, and ICNS assets from assets/icon.svg
 npm run test:icons # check deterministic icon generation and build/manifest wiring
+npm run measure    # compare the app's speed at two versions, on Linux (see the main README)
+npm run test:measure # check that the speed check's sandbox hides your home and network
 npm run dist       # build distribution files for this system
 ```
 

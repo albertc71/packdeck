@@ -66,7 +66,7 @@ async function main(signal) {
   const rounds = wholeNumber("rounds", values.rounds, FEWEST_ROUNDS);
   const skills = wholeNumber("skills", values.skills, 1);
   if (process.platform !== "linux") throw new Error("The speed check runs only on Linux, where it can give the app a private display and home");
-  if (!fs.existsSync(path.join(repository, "desktop", "node_modules"))) throw new Error("Run npm ci in the repository and in desktop first");
+  if (!["", "desktop"].every((part) => fs.existsSync(path.join(repository, part, "node_modules")))) throw new Error("Run npm ci in the repository and in desktop first");
   await run("bwrap", ["--version"]).catch(() => { throw new Error("The speed check needs Bubblewrap (bwrap)"); });
   const versions = {
     before: await commit(values.before ?? await branchPoint()),

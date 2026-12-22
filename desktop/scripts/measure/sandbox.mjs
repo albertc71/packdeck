@@ -4,8 +4,8 @@ import os from "node:os";
 export const inside = "/tmp/measure";
 
 // The arguments that make bwrap run a command with no network, no inherited variables and a read-only system. The
-// person's home, temporary and session folders are replaced by empty ones, so no version measured can read or change
-// their Packdeck library or agents. Only what is needed to run is put back, read-only: kept, and node itself. The scratch
+// person's home, temporary and session folders are replaced by empty ones, so making a library and opening the app cannot
+// read or change their Packdeck library or agents. Versions are copied and built before this, outside it. Only what is needed to run is put back, read-only: kept, and node itself. The scratch
 // folder is writable at inside, whose short path also fits a display's socket.
 export function sandbox(scratch, kept) {
   // HOME can name another folder than the account's own.
