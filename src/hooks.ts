@@ -1513,16 +1513,15 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
       for (const hook of parts.hooks) {
         const prior = approvals.find((item) => item.id === hook.id);
         const on = Boolean(prior && prior.hash === hook.hash && !hook.refused);
-        const { activeIn, oldCopies } = placesOf(audited, hook.id);
+        const { activeIn, activeFor, oldCopies } = placesOf(audited, hook.id);
+        const withoutCopies = prior ? "changed" : "needs-yes";
         const approvalStatus: HookRecord["approvalStatus"] = hook.refused
           ? "refused"
           : on
             ? "allowed"
             : activeIn.length > 0
               ? "still-active"
-              : prior
-                ? "changed"
-                : "needs-yes";
+              : withoutCopies;
 
         const claudeTarget = targetEntry(hook, "claude");
         const entry = "reason" in claudeTarget ? null : claudeTarget;
@@ -1537,7 +1536,6 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
         const matcher = entry?.matcher ?? hook.matcher ?? "";
         const identity = buildHookIdentity(hook.event ?? "", matcher, kind, command, url, parts.root, parts.root);
         const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
-        const stateStatus: EntityStateStatus = approvalStatus;
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
         const unsupportedConditions = [
           ...(hook.matcherIssue === "non-string" ? ["non-string matcher"] : []),
@@ -1564,13 +1562,16 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
           relativePath: hook.config,
           pluginRoot: parts.root,
           harnesses,
-          states: harnesses.map((harness) => ({
-            harness,
-            status: stateStatus,
-            ...(hook.refused ? { detail: hook.refused } : approvalStatus === "changed" ? { detail: "Hash changed since last approval; re-approval required" } : {}),
-            canToggle: !hook.refused,
-            mode: "approval",
-          })),
+          states: harnesses.map((harness) => {
+            const status = approvalStatus === "still-active" && !activeFor.includes(harness) ? withoutCopies : approvalStatus;
+            return {
+              harness,
+              status,
+              ...(hook.refused ? { detail: hook.refused } : status === "changed" ? { detail: "Hash changed since last approval; re-approval required" } : {}),
+              canToggle: !hook.refused,
+              mode: "approval",
+            };
+          }),
           approvalHash: hook.hash,
           approvalStatus,
           ...(oldCopies.length > 0 ? { oldCopies } : {}),

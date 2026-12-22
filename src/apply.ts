@@ -2507,8 +2507,9 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true }[] {
-  const found: { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true }[] = [];
+// reader, on a row for a part, is the agent that loads the folder holding it.
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
+  const found: ReturnType<typeof activeCopies> = [];
   const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
     const start = found.length;
     const result = read();
@@ -2682,14 +2683,15 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     // any change of skills. Only the hooks, tool servers and part files the copy
     // holds are compared, those its manifest leads to included.
     const expectedClaude = { ...expected, routes: undefined };
-    const folders: { folder: string; moved: boolean; grok?: boolean; claude?: boolean }[] = [];
-    if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
-    for (const item of caches) for (const folder of cached(item, path.join(item.cache, slug))) folders.push({ folder, moved: false, claude: item.claude });
+    const folders: { folder: string; reader: HarnessId; moved: boolean; grok?: boolean; claude?: boolean }[] = [];
+    // Claude Code 2.1.354 ran a hook straight from Packdeck's own folder; Codex and Grok Build load copies of their own.
+    if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), reader: "claude", moved: false });
+    for (const item of caches) for (const folder of cached(item, path.join(item.cache, slug))) folders.push({ folder, reader: item.claude ? "claude" : "codex", moved: false, claude: item.claude });
     // Antigravity's install turns a Claude Code plugin's commands into skills of its own, moving their text, so its copy's
     // front matter is matched by text alone.
-    for (const geminiHome of geminiHomes) if (mark("antigravity", () => there(path.join(geminiHome, "plugins", slug), geminiHome))) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
+    for (const geminiHome of geminiHomes) if (mark("antigravity", () => there(path.join(geminiHome, "plugins", slug), geminiHome))) folders.push({ folder: path.join(geminiHome, "plugins", slug), reader: "antigravity", moved: true });
     // Grok Build loads a plugin folder of its own plugins folder and runs the hooks and tool servers in it.
-    for (const grokHome of grokHomes) if (there(path.join(grokHome, "plugins", slug), grokHome)) folders.push({ folder: path.join(grokHome, "plugins", slug), moved: false, grok: true });
+    for (const grokHome of grokHomes) if (there(path.join(grokHome, "plugins", slug), grokHome)) folders.push({ folder: path.join(grokHome, "plugins", slug), reader: "grok", moved: false, grok: true });
     // A copy Packdeck recorded is audited where it was put, which a plugins folder reached through an allowed link, or a
     // home no longer in use, makes another place than the ones above.
     for (const recorded of Object.keys(state.grokPlugins ?? {})) {
@@ -2701,9 +2703,9 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         if (!blockedByPlainFile(path.dirname(recorded)) && pathExists(recorded)) found.push({ id: `a Grok Build plugin copy in a home Packdeck cannot verify`, where: recorded, unverified: true });
         continue;
       }
-      if (there(recorded, within)) folders.push({ folder: recorded, moved: false, grok: true });
+      if (there(recorded, within)) folders.push({ folder: recorded, reader: "grok", moved: false, grok: true });
     }
-    for (const { folder, moved, grok: isGrok, claude } of folders) {
+    for (const { folder, reader, moved, grok: isGrok, claude } of folders) {
       const agent = moved ? { antigravity: true as const } : claude ? { claude: true as const } : {};
       // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
       const source = folderSource(folder);
@@ -2726,19 +2728,20 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         // A changed part with a new yes is allowed, though Claude Code's copy still has its old bytes: those are named above
         // by file, since a row under the part's id would say the part itself has no yes until that copy is gone.
         if (eligible.has(`${part.id}\0${part.hash}`) || (claude && agreed.has(part.id))) continue;
-        found.push({ id: part.id, where: folder, copy: folder, ...agent });
+        found.push({ id: part.id, where: folder, copy: folder, reader, ...agent });
       }
     }
   }
   return found;
 }
 
-// Where the audited copies hold one part. Packdeck gives a copy in Claude Code's cache apart, as an old copy, and never
-// counts it as active: Claude Code 2.1.354 ran a hook from Packdeck's own folder and none from that copy once the yes was
-// taken back. Earlier versions, and tool servers, were not checked.
-export function placesOf(audited: { id: string; where: string; claude?: true }[], id: string): { activeIn: string[]; oldCopies: string[] } {
+// Where the audited copies hold one part, and the agents that load the ones it is active in. Packdeck gives a copy in
+// Claude Code's cache apart, as an old copy, and never counts it as active: Claude Code 2.1.354 ran a hook from Packdeck's
+// own folder and none from that copy once the yes was taken back. Earlier versions, and tool servers, were not checked.
+export function placesOf(audited: { id: string; where: string; claude?: true; reader?: HarnessId }[], id: string): { activeIn: string[]; activeFor: HarnessId[]; oldCopies: string[] } {
   const held = audited.filter((item) => item.id === id);
-  return { activeIn: held.filter((item) => !item.claude).map((item) => item.where), oldCopies: held.filter((item) => item.claude).map((item) => item.where) };
+  const active = held.filter((item) => !item.claude);
+  return { activeIn: active.map((item) => item.where), activeFor: active.flatMap((item) => item.reader ?? []), oldCopies: held.filter((item) => item.claude).map((item) => item.where) };
 }
 
 // A row for each thing the copies hold that no listed part accounts for, still active only where a copy other than one in
