@@ -387,13 +387,17 @@ test("bounded check: a late-opening stream loses no change around a re-arm and r
         watcher.refresh();
         if (moment.endsWith("right after")) change();
         for (const [dir, name] of queued.splice(0)) handles.get(dir)?.("rename", name);
-        // Repeats would name the changed entry too and hide a merged event that was dropped.
-        if (moment !== "merged right after") repeatOlder();
         await delay(10);
-        watcher.dispose();
         // A folder replaced or first watched by the re-arm is reported as a whole, with what was already in it.
         const whole = moment === "queued before" && where !== "kept";
         assert.deepEqual([...reported].sort(), [added, removed, replaced, ...(whole ? [] : [path.join(target, edit.name)])].sort(), label);
+
+        // Repeats come last: they name the changed entry and its folder too, which would hide a change lost above.
+        reported.clear();
+        repeatOlder();
+        await delay(10);
+        assert.deepEqual([...reported], [], `${label}: repeats report nothing again`);
+        watcher.dispose();
       }
     }
   }
