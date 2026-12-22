@@ -21,6 +21,7 @@ import { DECLARATION_FILES, declareIn, filesSource, folderSource, gateFrontMatte
 import { beyondLimits, readBlockValue, TOO_DEEP } from "../src/yaml-block.ts";
 import type { CommandRunner } from "../src/types.ts";
 import { installStandIns, standInPath, useStandInPath } from "./agent-env.ts";
+import { runInTerminal, terminalSkipReason } from "./terminal-pty.ts";
 
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -677,42 +678,34 @@ test("parts allow asks a person in a terminal and records nothing from a script"
   assert.ok(!fs.existsSync(path.join(env.PACKDECK_HOME, "approvals.json")));
 });
 
-// The yes for a hook or tool server is typed by a person, so this runs `parts allow` in a pseudo-terminal that script(1)
-// opens. Windows has no such program without an added package, so the test runs where script(1) does.
-const scriptArgs = (argv: string[]): string[] | undefined => {
-  const quoted = argv.map((word) => `'${word.replaceAll("'", `'\\''`)}'`).join(" ");
-  if (process.platform === "linux") return ["-qec", quoted, "/dev/null"];
-  if (process.platform === "darwin") return ["-q", "/dev/null", ...argv];
-  return undefined;
-};
-const hasScript = process.platform !== "win32" && spawnSync("sh", ["-c", "command -v script"], { encoding: "utf8" }).status === 0;
-
-test("parts allow records the yes a person types in a terminal", { skip: !hasScript && "needs script(1) for a terminal" }, (t) => {
+// The yes for a hook or tool server is typed by a person, so this runs `parts allow` in a real pseudo-terminal.
+// Windows has no POSIX pseudo-terminal without an added package, so the test runs on macOS and Linux.
+test("parts allow records the yes a person types in a terminal", { skip: terminalSkipReason }, async (t) => {
   const { root, byLabel } = setup(t);
   const home = path.join(root, "cli");
   const env = { ...process.env, PACKDECK_HOME: path.join(home, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(home, "claude"), PACKDECK_CODEX_HOME: path.join(home, "codex"), PACKDECK_GEMINI_HOME: path.join(home, "gemini"), PACKDECK_GROK_HOME: path.join(home, "grok"), PACKDECK_AGENTS_SKILLS: path.join(home, "agents"), PACKDECK_GEMINI_SKILLS: path.join(home, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
   const cli = (...args: string[]) => [process.execPath, "--experimental-strip-types", path.join(repo, "src", "cli.ts"), ...args];
   assert.equal(spawnSync(cli("add", toolkit)[0], cli("add", toolkit).slice(1), { env, encoding: "utf8" }).status, 0);
   const part = byLabel("tool server notes");
-  const typed = spawnSync("script", scriptArgs(cli("parts", "allow", part.id))!, { env, encoding: "utf8", input: "yes\n" });
-  assert.equal(typed.status, 0, typed.stdout + typed.stderr);
-  assert.match(typed.stdout, /Type yes to switch it on/);
+  const typed = await runInTerminal(cli("parts", "allow", part.id), { env, prompt: "Type yes to switch it on", answer: "yes" });
+  assert.equal(typed.status, 0, typed.text);
+  assert.match(typed.text, /Type yes to switch it on/);
   assert.deepEqual(loadApprovals(env.PACKDECK_HOME).map((item) => [item.id, item.hash]), [[part.id, part.hash]]);
 });
 
 // A yes counts only as a whole line the person finished: here yes is followed by more than the 64 bytes parts allow
 // reads before its newline, so the reader stops before the line ends and nothing is recorded, though the cut text,
 // trimmed, reads yes.
-test("parts allow records nothing from an answer longer than the line it reads", { skip: !hasScript && "needs script(1) for a terminal" }, (t) => {
+test("parts allow records nothing from an answer longer than the line it reads", { skip: terminalSkipReason }, async (t) => {
   const { root, byLabel } = setup(t);
   const home = path.join(root, "cli");
   const env = { ...process.env, PACKDECK_HOME: path.join(home, "packdeck"), PACKDECK_CLAUDE_HOME: path.join(home, "claude"), PACKDECK_CODEX_HOME: path.join(home, "codex"), PACKDECK_GEMINI_HOME: path.join(home, "gemini"), PACKDECK_GROK_HOME: path.join(home, "grok"), PACKDECK_AGENTS_SKILLS: path.join(home, "agents"), PACKDECK_GEMINI_SKILLS: path.join(home, "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
   const cli = (...args: string[]) => [process.execPath, "--experimental-strip-types", path.join(repo, "src", "cli.ts"), ...args];
   assert.equal(spawnSync(cli("add", toolkit)[0], cli("add", toolkit).slice(1), { env, encoding: "utf8" }).status, 0);
   const part = byLabel("tool server notes");
-  const typed = spawnSync("script", scriptArgs(cli("parts", "allow", part.id))!, { env, encoding: "utf8", input: `yes${" ".repeat(80)}\n` });
-  assert.notEqual(typed.status, 0, typed.stdout + typed.stderr);
-  assert.match(typed.stdout, /nothing was switched on/);
+  const typed = await runInTerminal(cli("parts", "allow", part.id), { env, prompt: "Type yes to switch it on", answer: `yes${" ".repeat(80)}` });
+  assert.equal(typed.status, 1, typed.text);
+  assert.match(typed.text, /nothing was switched on/);
   assert.deepEqual(loadApprovals(env.PACKDECK_HOME), []);
 });
 

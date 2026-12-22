@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -7,29 +7,16 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { linearSpec, linearUrl, translationSettings } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+import { runInTerminal, terminalSkipReason } from "./terminal-pty.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 const translate = ["mcp", "translate"];
 
 function terminal(args: string[], env: NodeJS.ProcessEnv, answer: string): Promise<{ status: number | null; text: string }> {
-  const quote = (word: string) => `'${word.replaceAll("'", "'\\''")}'`;
-  const command = [process.execPath, bin, ...args].map(quote).join(" ");
-  const driver = process.platform === "darwin" ? ["-q", "/dev/null", process.execPath, bin, ...args] : ["-qefc", command, "/dev/null"];
-  const child = spawn("script", driver, { env, timeout: 25_000 });
-  return new Promise((resolve, reject) => {
-    let text = "";
-    let replied = false;
-    child.stdout.on("data", (chunk: Buffer) => {
-      text += chunk.toString();
-      if (!replied && text.includes("Type yes to write these exact entries")) {
-        replied = true;
-        child.stdin.end(`${answer}\n`);
-      }
-    });
-    child.stderr.on("data", (chunk: Buffer) => { text += chunk.toString(); });
-    child.on("error", reject);
-    child.stdin.on("error", reject);
-    child.on("close", (status) => resolve({ status, text }));
+  return runInTerminal([process.execPath, bin, ...args], {
+    env,
+    prompt: "Type yes to write these exact entries",
+    answer,
   });
 }
 
@@ -61,13 +48,14 @@ test("CLI previews without changing settings and rejects a noninteractive apply"
 });
 
 // Intent: one confirmation at a real terminal writes all six configured formats, and Restore takes them back.
-test("terminal preview, decline, exact-byte yes, installed inventory and Restore", { skip: process.platform === "win32" && "needs script(1), which Windows does not supply" }, async (t) => {
+test("terminal preview, decline, exact-byte yes, installed inventory and Restore", { skip: terminalSkipReason }, async (t) => {
   const { files, current, env, spec, run } = setup(t);
   const shown = run(...translate, spec, "--json");
   assert.equal(shown.status, 0, shown.stderr);
   const { sha256 } = JSON.parse(shown.stdout);
   const settings = () => Object.values(files).map((file) => fs.readFileSync(file, "utf8"));
   const no = await terminal([...translate, spec, "--apply", "--hash", sha256], env, "no");
+  assert.equal(no.status, 1, no.text);
   assert.match(no.text, /nothing was written/);
   assert.deepEqual(settings(), Object.values(current));
   const yes = await terminal([...translate, spec, "--apply", "--hash", sha256], env, "yes");
