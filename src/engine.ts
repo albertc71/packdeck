@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, unlistedParts, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
@@ -2054,7 +2054,8 @@ export function openEngine(options: EngineOptions) {
     ): { profile: Profile; report: ApplyReport | null } {
       return removeProfileMember(name, packId, skillName, member);
     },
-    // Returns notices for agent copies that still hold one of its hooks or tool servers.
+    // Returns notices for generated plugins it removed or left, and for agent copies that still hold one of its hooks or
+    // tool servers.
     removePack(packId: string): string[] {
       const pack = loadPacks(options.home).find((item) => item.id === packId);
       if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
@@ -2070,10 +2071,14 @@ export function openEngine(options: EngineOptions) {
       if (ownSwitches.length) saveSwitches(options.home, switches.filter((item) => item.packId !== packId));
       const standing = loadApprovals(options.home);
       const approvals = standing.filter((approval) => approval.packId !== packId);
-      if (approvals.length !== standing.length) saveApprovals(options.home, approvals);
+      const effects: string[] = [];
+      if (approvals.length !== standing.length) {
+        saveApprovals(options.home, approvals);
+        effects.push(...removeOrphanPlugins(options.home));
+      }
       if (inventory) retireInventory(options.home, packId);
       else removeCopy(options.home, packId);
-      return stillActive(options.home, options.homes, approvals);
+      return [...effects, ...stillActive(options.home, options.homes, approvals)];
     },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);
@@ -4135,8 +4140,13 @@ function refreshWithdrawnApprovals(
   saveApprovals(options.home, approvals);
   let effects: string[] = [];
   try {
-    effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes);
-    if (holds) return apply(options.home, options, { approvals });
+    const orphans = removeOrphanPlugins(options.home);
+    effects = [...orphans];
+    effects.push(...writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes));
+    if (holds) {
+      const report = apply(options.home, options, { approvals });
+      return { ...report, effects: [...orphans, ...report.effects] };
+    }
   } catch (error) {
     return { effects: [...effects, `${failPrefix}: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
   }

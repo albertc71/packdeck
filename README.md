@@ -269,6 +269,7 @@ Restore also:
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins))
 - takes Packdeck's own marketplace out of the list Claude Code keeps in `plugins/known_marketplaces.json`. It leaves an entry named `packdeck` that points to another folder. It also leaves Packdeck's own entry if `settings.json` named the same folder before Packdeck changed it, because Claude Code would add it again. It names each entry it leaves, with the command that removes it: `claude plugin marketplace remove packdeck`. That command also uninstalls that marketplace's plugins and deletes what they saved. If only `settings.json` names the folder, it tells you which line to take out. If it cannot read one of the files, it names the file for you to repair.
 - takes back every yes for hooks and tool servers, and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts))
+- removes the generated plugin of each profile you deleted or renamed, if it still matches what Packdeck wrote, and names it if it does not
 - removes each MCP server entry that `packdeck mcp translate` wrote, as recorded in `~/.packdeck/translated-mcp.json`. If nothing else changed, it puts back the settings file's earlier bytes or removes the file it created. If you changed something else, it removes only its own entry. If you changed the entry by hand, it keeps it and names it.
 - takes away each Grok plugin folder Packdeck published, if it still matches what Packdeck left there, and puts `config.toml` back
 
@@ -812,7 +813,7 @@ To approve a library hook or MCP server, review its full SHA-256 hash in the des
 
 Packdeck refuses a part that runs a program which is neither inside the pack nor installed on this computer. It also refuses a part that starts through a package runner, unless you turn on Allow package runners in Settings. That setting is off by default. With it on, you can approve only direct `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations pinned to an exact version. The yes then covers the command and the pack files, not the downloaded package or its dependencies. On Windows, `npx` and `pnpm` stay refused because they are `.cmd` batch files. Downloaders and wrappers such as `env` and `cmd` are always refused.
 
-A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.
+A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify. Both also remove the generated plugin of each profile you deleted or renamed.
 
 [Plugin parts](docs/plugin-parts.md) gives every rule, including what each agent is given, front matter declarations, what is refused, how the agents' copies are checked and what Restore does.
 

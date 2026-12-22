@@ -62,7 +62,7 @@ function setup(t: TestContext, installs = true) {
   const allow = (label: string) => engine.allowPart(part(label).id, part(label).hash!);
   const cache = path.join(homes.claude, "plugins", "cache", "packdeck");
   const copy = path.join(cache, "pd-work", "0.0.0");
-  const holds = ({ file, mark }: (typeof PARTS)[number], folder = copy) => fs.existsSync(path.join(folder, file)) && fs.readFileSync(path.join(folder, file), "utf8").includes(mark);
+  const holds = ({ file, mark }: (typeof PARTS)[number]) => fs.existsSync(path.join(copy, file)) && fs.readFileSync(path.join(copy, file), "utf8").includes(mark);
   return { root, homes, open, engine, pack, part, allow, cache, copy, holds };
 }
 
@@ -73,7 +73,7 @@ for (const state of ["on", "off", "removed"]) test(`a hook or tool server whose 
   let named = 0;
   for (const installs of [true, false]) for (const way of ["deny", "restore"]) for (const taken of PARTS) {
     const which = `${taken.label}, profile ${state}, ${way}, ${installs ? "a copy" : "no copy"}`;
-    const { homes, engine, part, allow, cache, copy, holds } = setup(t, installs);
+    const { engine, part, allow, cache, copy, holds } = setup(t, installs);
     for (const { label } of PARTS) allow(label);
     engine.on("Work");
     if (state !== "on") engine.off("Work");
@@ -88,15 +88,11 @@ for (const state of ["on", "off", "removed"]) test(`a hook or tool server whose 
     assert.ok(says(taken), `${which}:\n${lines.join("\n")}`);
     named += 1;
     // Source: the choice made when this change was reviewed: such a part shows its own status, and the old copy is named
-    // apart from it. Only Packdeck's own folder, which a deleted profile leaves behind until a later write, makes it active.
+    // apart from it.
     const listed = part(taken.label);
-    const own = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
-    const active = holds(taken, own);
-    const status = active ? "still-active" : "needs-yes";
-    assert.ok(!active || state === "removed", which);
-    assert.deepEqual([listed.status, listed.activeIn, listed.oldCopies], [status, active ? [own] : undefined, [copy]], which);
+    assert.deepEqual([listed.status, listed.activeIn, listed.oldCopies], ["needs-yes", undefined, [copy]], which);
     const record = [...engine.hooks(), ...engine.mcpServers()].find((item) => item.id === listed.id)!;
-    assert.deepEqual([record.approvalStatus, record.oldCopies], [status, [copy]], which);
+    assert.deepEqual([record.approvalStatus, record.oldCopies], ["needs-yes", [copy]], which);
     // Neither list has a row, for a part or for a file no part accounts for, that counts Claude Code's copy as active.
     for (const rows of [engine.parts() as Listed[], engine.mcpSnapshot().partSummaries as Listed[]]) {
       assert.deepEqual(rows.filter((row) => row.activeIn?.some((where) => where.startsWith(cache))), [], which);
