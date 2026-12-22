@@ -555,7 +555,7 @@ const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: tr
 const unreadSettings = (what: string, error: unknown) =>
   new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
 
-export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; antigravity?: true }) => item.kept ? keptLine(item) : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
+export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; antigravity?: true; claude?: true }) => item.kept ? keptLine(item) : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : item.claude ? `${item.id} is still in ${item.where}; remove that copy, or uninstall the plugin in Claude Code and install it again, to take it out` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
 // from, which the caller holds its own later steps to. optionsFor gives the homes and the places
@@ -2503,16 +2503,16 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // Each copy of a generated plugin an agent may load that holds a hook or tool server beyond what Packdeck writes for
 // its profile now - one without a current yes for the part as the pack holds it today, which also covers a part whose
 // files changed since, or one in another place or more times than Packdeck writes it - or whose list of parts cannot be
-// read: Packdeck's own folder, Codex's cached versions and Antigravity's installed copy. Copies are looked for under
+// read: Packdeck's own folder, Codex's and Claude Code's cached versions and Antigravity's installed copy. Copies are looked for under
 // every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true }[] {
-  const found: { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true }[] = [];
-  const markAntigravity = <T>(read: () => T): T => {
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true }[] {
+  const found: { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true }[] = [];
+  const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
     const start = found.length;
     const result = read();
-    for (const item of found.slice(start)) item.antigravity = true;
+    for (const item of found.slice(start)) item[agent] = true;
     return result;
   };
   // A folder of copies reached through a link from its agent's home is not followed, as no copy in it is, and one
@@ -2591,7 +2591,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const profiles = written ?? loadProfiles(home);
   const state = loadState(home);
-  // Every Codex and Antigravity home a plugin went to, since the library may be opened with other homes later. The
+  // Every Codex, Antigravity, Grok Build and Claude Code home a plugin went to, since the library may be opened with other homes later. The
   // earlier ones are the places they were when written to, taken as they are rather than looked up again.
   const known = (now: string, before: string[] = []) => {
     const kept = new Map<string, string>();
@@ -2613,9 +2613,12 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     return [...kept.values()];
   };
   const codexHomes = known(homes.codex, state.agentHomes?.codex);
-  const geminiHomes = markAntigravity(() => known(homes.gemini, state.agentHomes?.gemini));
+  const geminiHomes = mark("antigravity", () => known(homes.gemini, state.agentHomes?.gemini));
   const grokHomes = known(homes.grok, state.agentHomes?.grok);
-  const caches = codexHomes.map((codexHome) => ({ codexHome, cache: path.join(codexHome, "plugins", "cache", "packdeck") }));
+  const claudeHomes = mark("claude", () => known(homes.claude, state.agentHomes?.claude));
+  const caches = [...codexHomes.map((agentHome) => ({ agentHome, claude: false })), ...claudeHomes.map((agentHome) => ({ agentHome, claude: true }))]
+    .map((item) => ({ ...item, cache: path.join(item.agentHome, "plugins", "cache", "packdeck") }));
+  const cached = ({ agentHome, claude }: (typeof caches)[number], folder: string) => claude ? mark("claude", () => children(folder, agentHome)) : children(folder, agentHome);
   // Only the plain folders the checked listing of the generated plugins gave are read there under a name of the staging
   // form; another place may hold that name, as an agent's cache does, without the generated folder being looked at.
   const listedGenerated = new Set(children(generated, home, true).map((folder) => path.basename(folder)));
@@ -2624,16 +2627,21 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     ...profiles.map((profile) => pluginSlug(profile.name)),
     ...Object.keys(state.antigravityCopies ?? {}).map((copy) => path.basename(copy)),
     ...Object.keys(state.grokPlugins ?? {}).map((copy) => path.basename(copy)),
-    ...caches.flatMap(({ codexHome, cache }) => children(cache, codexHome).map((folder) => path.basename(folder))),
+    ...caches.flatMap((item) => cached(item, item.cache).map((folder) => path.basename(folder))),
   ]);
   const packs = loadPacks(home);
   const switches = loadSwitches(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
   const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode);
   const eligible = new Set<string>();
+  const agreed = new Set<string>();
   for (const pack of packs) {
     for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) })) {
-      for (const part of [...parts.hooks, ...parts.servers]) if (approvedNow(approvals, part)) eligible.add(`${part.id}\0${part.hash}`);
+      for (const part of [...parts.hooks, ...parts.servers]) {
+        if (!approvedNow(approvals, part)) continue;
+        eligible.add(`${part.id}\0${part.hash}`);
+        agreed.add(part.id);
+      }
     }
   }
   for (const slug of [...slugs].sort()) {
@@ -2670,12 +2678,16 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       for (const [file, bytes] of overrides?.extraFiles ?? []) grokFiles.set(file, bytes);
       return readPayload(filesSource(grokFiles));
     })();
-    const folders: { folder: string; moved: boolean; grok?: boolean }[] = [];
+    // Claude Code keeps the copy its first install made while the plugin stays on, so that copy's manifest falls behind on
+    // any change of skills. Only the hooks, tool servers and part files the copy
+    // holds are compared, those its manifest leads to included.
+    const expectedClaude = { ...expected, routes: undefined };
+    const folders: { folder: string; moved: boolean; grok?: boolean; claude?: boolean }[] = [];
     if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), moved: false });
-    for (const { codexHome, cache } of caches) for (const folder of children(path.join(cache, slug), codexHome)) folders.push({ folder, moved: false });
+    for (const item of caches) for (const folder of cached(item, path.join(item.cache, slug))) folders.push({ folder, moved: false, claude: item.claude });
     // Antigravity's install turns a Claude Code plugin's commands into skills of its own, moving their text, so its copy's
     // front matter is matched by text alone.
-    for (const geminiHome of geminiHomes) if (markAntigravity(() => there(path.join(geminiHome, "plugins", slug), geminiHome))) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
+    for (const geminiHome of geminiHomes) if (mark("antigravity", () => there(path.join(geminiHome, "plugins", slug), geminiHome))) folders.push({ folder: path.join(geminiHome, "plugins", slug), moved: true });
     // Grok Build loads a plugin folder of its own plugins folder and runs the hooks and tool servers in it.
     for (const grokHome of grokHomes) if (there(path.join(grokHome, "plugins", slug), grokHome)) folders.push({ folder: path.join(grokHome, "plugins", slug), moved: false, grok: true });
     // A copy Packdeck recorded is audited where it was put, which a plugins folder reached through an allowed link, or a
@@ -2691,12 +2703,13 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       }
       if (there(recorded, within)) folders.push({ folder: recorded, moved: false, grok: true });
     }
-    for (const { folder, moved, grok: isGrok } of folders) {
+    for (const { folder, moved, grok: isGrok, claude } of folders) {
+      const agent = moved ? { antigravity: true as const } : claude ? { claude: true as const } : {};
       // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
       const source = folderSource(folder);
       const copy = readPayload(source);
       const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
-      for (const { what, file } of unexpectedPayload(copy, isGrok ? expectedGrok : expected, moved)) found.push({ id: what, where: path.join(folder, file), copy: folder, ...(moved ? { antigravity: true as const } : {}), ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
+      for (const { what, file } of unexpectedPayload(copy, isGrok ? expectedGrok : claude ? expectedClaude : expected, moved)) found.push({ id: what, where: path.join(folder, file), copy: folder, ...agent, ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
       const record = source.read(PARTS_RECORD);
       if (record === null) continue;
       let parts: unknown;
@@ -2706,13 +2719,35 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         parts = null;
       }
       if (!Array.isArray(parts) || !parts.every((part) => part && typeof part.id === "string" && typeof part.hash === "string")) {
-        found.push({ id: "unreadable list of hooks and tool servers", where: folder, copy: folder, unverified: true, ...(moved ? { antigravity: true as const } : {}) });
+        found.push({ id: "unreadable list of hooks and tool servers", where: folder, copy: folder, unverified: true, ...agent });
         continue;
       }
-      for (const part of parts as { id: string; hash: string }[]) if (!eligible.has(`${part.id}\0${part.hash}`)) found.push({ id: part.id, where: folder, copy: folder, ...(moved ? { antigravity: true as const } : {}) });
+      for (const part of parts as { id: string; hash: string }[]) {
+        // A changed part with a new yes is allowed, though Claude Code's copy still has its old bytes: those are named above
+        // by file, since a row under the part's id would say the part itself has no yes until that copy is gone.
+        if (eligible.has(`${part.id}\0${part.hash}`) || (claude && agreed.has(part.id))) continue;
+        found.push({ id: part.id, where: folder, copy: folder, ...agent });
+      }
     }
   }
   return found;
+}
+
+// Where the audited copies hold one part. Packdeck gives a copy in Claude Code's cache apart, as an old copy, and never
+// counts it as active: Claude Code 2.1.354 ran a hook from Packdeck's own folder and none from that copy once the yes was
+// taken back. Earlier versions, and tool servers, were not checked.
+export function placesOf(audited: { id: string; where: string; claude?: true }[], id: string): { activeIn: string[]; oldCopies: string[] } {
+  const held = audited.filter((item) => item.id === id);
+  return { activeIn: held.filter((item) => !item.claude).map((item) => item.where), oldCopies: held.filter((item) => item.claude).map((item) => item.where) };
+}
+
+// A row for each thing the copies hold that no listed part accounts for, still active only where a copy other than one in
+// Claude Code's cache holds it.
+export function unlistedParts(audited: { id: string; where: string; claude?: true }[]) {
+  return [...new Set(audited.map((item) => item.id))].map((id) => {
+    const { activeIn, oldCopies } = placesOf(audited, id);
+    return { id, kind: "unknown" as const, ...(activeIn.length > 0 ? { status: "still-active" as const, activeIn } : {}), ...(oldCopies.length > 0 ? { oldCopies } : {}) };
+  });
 }
 
 // Only settings that would actually change need an ownership check. This includes settings absent from one side.
@@ -4724,7 +4759,7 @@ const copyKey = (copy: string) => path.join(placeKey(path.dirname(copy)), path.b
 // audited; one not made yet is recorded by a later call, after the writes and commands that make it.
 function rememberHomes(state: StateFile, homes: Homes): void {
   const add = (list: string[] = [], item: string) => (!isFolder(item) || list.includes(placeKey(item)) ? list : [...list, placeKey(item)]);
-  state.agentHomes = { codex: add(state.agentHomes?.codex, homes.codex), gemini: add(state.agentHomes?.gemini, homes.gemini), grok: add(state.agentHomes?.grok, homes.grok) };
+  state.agentHomes = { codex: add(state.agentHomes?.codex, homes.codex), gemini: add(state.agentHomes?.gemini, homes.gemini), grok: add(state.agentHomes?.grok, homes.grok), claude: add(state.agentHomes?.claude, homes.claude) };
 }
 
 // Two spellings of one file, such as a relative and an absolute path, by the identity the file system gives it.
@@ -4923,21 +4958,22 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
     return seen === null || (seen.identity === recorded.identity && seen.hash === recorded.hash);
   }));
   // Native copies outlive Undo. Keep auditing homes where a copy may remain, including ones Packdeck does not own.
-  const mayHoldCopies = (agentHome: string, agent: "codex" | "antigravity") => {
+  const mayHoldCopies = (agentHome: string, agent: "codex" | "claude" | "antigravity") => {
     // An absent cache at a redirected home says nothing about the place Packdeck recorded.
     if (resolvedPlace(agentHome) !== agentHome) return true;
-    const folder = path.join(agentHome, "plugins", ...(agent === "codex" ? ["cache", "packdeck"] : []));
+    const folder = path.join(agentHome, "plugins", ...(agent === "antigravity" ? [] : ["cache", "packdeck"]));
     if (missingPlainly(folder, agentHome)) return false;
     if (reachedThroughLink(folder, agentHome)) return true;
     let remaining = SOURCE_LIMITS.files;
     try {
-      // Codex has a separate cache for Packdeck. Antigravity shares its directory with unrelated plugins.
+      // Codex and Claude Code each have a separate cache for Packdeck. Antigravity shares its directory with unrelated plugins.
       return !eachEntry(folder, (entry) => remaining-- > 0 && agent === "antigravity" && !isPluginSlug(entry.name.toLowerCase()));
     } catch { return true; }
   };
   const codex = (current.agentHomes?.codex ?? []).filter((place) => mayHoldCopies(place, "codex"));
   const gemini = (current.agentHomes?.gemini ?? []).filter((place) => mayHoldCopies(place, "antigravity"));
-  return { files, antigravityCopies, ...(codex.length || gemini.length ? { agentHomes: { codex, gemini } } : {}) };
+  const claude = (current.agentHomes?.claude ?? []).filter((place) => mayHoldCopies(place, "claude"));
+  return { files, antigravityCopies, ...(codex.length || gemini.length || claude.length ? { agentHomes: { codex, gemini, claude } } : {}) };
 }
 
 const CODEX_MARKETPLACE = "[marketplaces.packdeck]";
