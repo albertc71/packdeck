@@ -325,10 +325,17 @@ class Names(unittest.TestCase):
     def test_windows_names(self):
         windows.windows_names(self.staged('desktop/src/main.ts', 'docs/README.md', 'test/fixtures/données.txt',
                                           'test/fixtures/console.log', 'test/fixtures/auxiliary.js'))
-        for names in (['test/aux.js'], ['test/CON'], ['test/com1.txt'], ['test/a:b'], ['test/name.'], ['test/name '],
-                      ['test/a|b'], ['docs/README.md', 'docs/readme.md'], ['Docs/a.md', 'docs/b.md']):
-            with self.subTest(names=names), self.assertRaises(Unsupported):
-                windows.windows_names(self.staged(*names))
+        for name in ('test/aux.js', 'test/CON', 'test/com1.txt', 'test/a:b', 'test/name.', 'test/name ', 'test/a|b'):
+            with self.subTest(name=name), self.assertRaises(Unsupported):
+                windows.windows_names(self.staged(name))
+
+    def test_names_differing_only_in_letter_case(self):
+        # A Mac's disk merges each pair as it is written, so these are the listings a Linux disk gave for them.
+        root = self.staged()
+        for names in (['docs', 'docs/README.md', 'docs/readme.md'], ['Docs', 'docs', 'Docs/a.md', 'docs/b.md']):
+            with self.subTest(names=names), patch.object(Path, 'rglob', return_value=[root / name for name in names]), \
+                 self.assertRaises(Unsupported):
+                windows.windows_names(root)
 
 
 # The control exchange of one headless round on a private copy of the Windows 11 VM, with its folder renamed /vm. The
