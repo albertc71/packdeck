@@ -6,7 +6,8 @@ import { createSnapshotHolder } from "../../../src/snapshot-parts"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, isWholePackMember, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { needsPreview } from "../../../src/profile-preview-rule"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -184,7 +185,7 @@ export type ChangeOperation =
   | { op: "remove-member"; profile: string; pack: string; skill?: string }
 export type ChangeSet = { title?: string; operations: ChangeOperation[] }
 // What the plugin list's check says about a set; digest names exactly what was checked, and Apply binds to it.
-export type Checked = { ok: boolean; prepared?: ChangeSet; steps: Array<{ op: ChangeOperation; text: string; agent?: AgentStep }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; destinations?: Array<{ n: number; agents: string[]; files: string[] }>; digest: string }
+export type Checked = { ok: boolean; prepared?: ChangeSet; steps: Array<{ op: ChangeOperation; text: string; agent?: AgentStep }>; refusals: Array<{ n: number; text: string }>; dependents: Array<{ id: string; heldBy: string[] }>; note?: string; touchesSettings: boolean; destinations?: Array<{ n: number; agents: string[]; files: string[] }>; digest: string; scope?: string }
 export type PlanRecord = {
   set: ChangeSet
   checked: { ok: boolean; steps: string[]; refusals: Array<{ n: number; text: string }>; note?: string; touchesSettings: boolean }
@@ -763,16 +764,8 @@ function usePanelState() {
   }, [dedupe, getCatalog, profiles])
   const clashes = state.data?.clashes ?? []
 
-  const needsProfilePreview = (name: string, profile: Profile | undefined, exclusive = false) => {
-    const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
-    const hasExecParts = Boolean(
-      profile?.members.some((member) => member.kind === "hook" || member.kind === "mcp") ||
-      parts.some((part) => part.packId && wholePacks.has(part.packId)),
-    )
-    const hasClash = !exclusive && clashes.some((clash) => clash.profiles.includes(name))
-    const risky = Boolean(hasClash || hasExecParts || state.data?.singleSkillSwitch === "on" || partsError)
-    return !hasConfirmedProfileScope(name, profile) || risky
-  }
+  const needsProfilePreview = (name: string, profile: Profile | undefined, exclusive = false) =>
+    needsPreview({ confirmed: hasConfirmedProfileScope(name, profile), profile, clashes, parts, partsUnknown: Boolean(partsError), singleSkillSwitch: state.data?.singleSkillSwitch, exclusive })
 
   const actions = {
     go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => {
@@ -788,14 +781,14 @@ function usePanelState() {
       }))
     },
     setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "" }),
-    toggleProfile: (name: string, nextEnabled: boolean) => {
+    toggleProfile: (name: string, nextEnabled: boolean, preview = false) => {
       const profile = profileFor(name)
-      if (needsProfilePreview(name, profile, false)) set({ profileImpact: { name, enabled: nextEnabled } })
+      if (preview || needsProfilePreview(name, profile, false)) set({ profileImpact: { name, enabled: nextEnabled } })
       else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }), profileSwitchLabel(name, nextEnabled, state.data))
     },
-    useProfile: (name: string, exclusive = true) => {
+    useProfile: (name: string, exclusive = true, preview = false) => {
       const profile = profileFor(name)
-      const affectedNeedsPreview = needsProfilePreview(name, profile, exclusive) ||
+      const affectedNeedsPreview = preview || needsProfilePreview(name, profile, exclusive) ||
         (exclusive && profiles.some((other) => other.name !== name && other.on && needsProfilePreview(other.name, other, true)))
       if (affectedNeedsPreview) set({ profileImpact: { name, enabled: true, exclusive } })
       else void run(() => request("packdeck.profile.use", { name, exclusive }), exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data))
@@ -1425,10 +1418,12 @@ function usePanelState() {
   const dispatchTrayCommand = React.useCallback((command: TrayCommand) => {
     if (command.kind === "confirmOff") {
       set({ confirmOff: "profiles" })
+    } else if (command.kind === "failed") {
+      set({ error: command.message })
     } else if (command.kind === "toggle") {
-      latestActions.current.toggleProfile(command.name, command.enabled)
+      latestActions.current.toggleProfile(command.name, command.enabled, command.preview)
     } else {
-      latestActions.current.useProfile(command.name, command.exclusive)
+      latestActions.current.useProfile(command.name, command.exclusive, command.preview)
     }
   }, [set])
   React.useEffect(() => {
