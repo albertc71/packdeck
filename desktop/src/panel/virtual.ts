@@ -1,6 +1,6 @@
 import * as React from "react"
 import {
-  agentStatusText, NO_READER_NOTE, readerless, SHARED_FOLDER_WARNING, sharedSwitchText, skillSwitchText,
+  agentStatusText, followsSwitch, NO_READER_NOTE, readerless, sharedSwitchText, skillSwitchText,
   type CatalogSkill, type DuplicateStatus, type HarnessSkillState,
 } from "./model"
 
@@ -45,7 +45,7 @@ function wrappedHeight(width: number, boxes: Box[], spacing: number) {
   return height + line
 }
 
-function warningHeight(width: number, text: TextWidth, message = SHARED_FOLDER_WARNING) {
+function noteHeight(width: number, text: TextWidth, message: string) {
   // The icon and its gap take 16px on every line of the adjacent text block.
   let line = "", lines = 1
   for (const word of message.split(" ")) {
@@ -64,18 +64,12 @@ function warningHeight(width: number, text: TextWidth, message = SHARED_FOLDER_W
 
 function agentBox(item: CatalogSkill, state: HarnessSkillState, labels: Record<string, string>, text: TextWidth): Box {
   const name = labels[state.harness] ?? state.harness
-  const status = agentStatusText(state.status)
-  if (item.installed && state.canToggle) {
-    // The button's borders, padding, icon and gap add 30px to its medium-weight label, and a warning icon 16px more.
-    const warning = movesSharedFolder(state) ? 16 : 0
-    return [30 + warning + text(state.status === "on" ? name : `${name} ${status}`, 11, 500), 24]
-  }
-  const suffix = item.kept.includes(state.harness) ? "kept on" : state.status === "on" ? "" : status
-  return [26 + text(name, 11) + (state.canToggle ? 0 : 16) + (suffix ? 4 + text(suffix, 11) : 0), 20]
+  const status = item.kept.includes(state.harness) ? "kept on" : agentStatusText(state.status)
+  return [30 + text(name, 11) + (state.canToggle ? 0 : 16) + text(status, 11), 20]
 }
 
-function sourceBoxes(item: CatalogSkill, width: number, text: TextWidth, duplicate?: DuplicateStatus): Box[] {
-  const boxes: Box[] = [[Math.min(width, 20 + text(item.sourceLabel, 12)), 16]]
+function sourceBoxes(item: CatalogSkill, width: number, icon: boolean, labels: Record<string, string>, text: TextWidth, duplicate?: DuplicateStatus): Box[] {
+  const boxes: Box[] = [[Math.min(width, (icon ? 20 : 0) + text(item.sourceLabel, 12)), 20]]
   const badge = (label: string) => boxes.push([18 + text(label, 12, 500), 20])
   if (item.system) badge("System")
   const shared = item.canToggle && sharedSwitchText(item.packId, item.copies, item.reach)
@@ -86,6 +80,11 @@ function sourceBoxes(item: CatalogSkill, width: number, text: TextWidth, duplica
   else if (duplicate?.status === "shadowed") badge("Shadowed")
   else if (duplicate?.status === "symlink-alias") badge("Symlink alias")
   if (item.pack.builtWithAi) badge("Built with AI")
+  for (const state of item.states) if (!followsSwitch(item, state)) boxes.push(agentBox(item, state, labels, text))
+  if (item.crew) {
+    const crew = 26 + text(item.crew.text, 11)
+    boxes.push([Math.min(width, crew), crew > width ? 4 + noteHeight(width - 10, text, item.crew.text) : 20])
+  }
   return boxes
 }
 
@@ -100,41 +99,32 @@ function rowLayout(
   skillDuplicates?: Map<string, DuplicateStatus>,
 ) {
   // Cards have independent switches. The table must reserve the widest one plus the compact Test button, and both 12px cell insets.
-  const compactTestWidth = 28 + text("Test", 12, 500) + 6
+  const testWidth = 28 + text("Test", 12, 500) + 6
   const controlWidth = (item: CatalogSkill) => 32 + 6 + text(skillSwitchText(item), 12, 500)
-  const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item) + compactTestWidth), 0))
-  const agentWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.4 - 16))
-  const infoWidth = Math.max(1, Math.floor(grid ? width - 28 : width * 0.6 - selectionWidth - switchWidth - 16))
+  const switchWidth = grid ? 0 : 24 + Math.ceil(catalog.reduce((max, item) => Math.max(max, controlWidth(item) + testWidth), 0))
+  const infoWidth = Math.max(1, Math.floor(grid ? width - 28 : width - selectionWidth - switchWidth - 16))
+  // A card's source and badges wrap beside its Test button.
+  const sourceWidth = grid ? Math.max(1, infoWidth - testWidth) : infoWidth
   let height = 1
   for (const item of catalog) {
-    const badges = item.states.map((state) => agentBox(item, state, labels, text))
-    if (item.crew) {
-      const width = 26 + text(item.crew.text, 11)
-      badges.push([Math.min(agentWidth, width), width > agentWidth ? 4 + warningHeight(agentWidth - 10, text, item.crew.text) : 20])
-    }
-    if (grid) {
-      badges.push([28 + text("Test in terminal", 11, 500), 24])
-    }
-    let agents = wrappedHeight(agentWidth, badges, 4)
-    if (item.crew?.warning) agents += 4 + warningHeight(agentWidth, text, item.crew.warning)
-    if (item.installed && readerless(item)) agents += 4 + warningHeight(agentWidth, text, NO_READER_NOTE)
-    const info = sourceBoxes(item, infoWidth, text, skillDuplicates?.get(item.key))
+    const messages = [item.installed && readerless(item) ? NO_READER_NOTE : "", item.crew?.warning ?? ""].filter(Boolean)
+    const notes = messages.reduce((sum, message) => sum + noteHeight(infoWidth, text, message), 4 * Math.max(0, messages.length - 1))
+    const info = sourceBoxes(item, sourceWidth, !grid, labels, text, skillDuplicates?.get(item.key))
     const title = text(item.name, 14, 600)
     const tags = item.tags.map<Box>((tag) => [14 + text(tag, 11, 500), 20])
     const tagHeight = wrappedHeight(infoWidth, tags, 4)
     // Reserve descriptions before their reads finish. Only the complete height of one skill can set the maximum.
     if (grid) {
       const header = title > infoWidth - 16 - 2 * 8 - controlWidth(item) ? 40 : 20
-      info.push([26 + text(item.tags.length ? "Edit tags" : "Tag", 12, 500), 24])
-      const metadata = wrappedHeight(infoWidth, info, 6)
-      height = Math.max(height, 28 + header + 36 + 3 * 6 + 9 + metadata + (tagHeight ? tagHeight + 6 : 0) + agents)
+      const metadata = wrappedHeight(sourceWidth, info, 6)
+      height = Math.max(height, 28 + header + 36 + 2 * 6 + metadata + (tagHeight ? tagHeight + 6 : 0) + (notes ? notes + 6 : 0))
     } else {
       info.unshift([Math.min(infoWidth, title), title > infoWidth ? 40 : 20])
       if (tags.length) {
         const tagWidth = tags.reduce((sum, [width]) => sum + width, 4 * (tags.length - 1))
         info.push([Math.min(infoWidth, tagWidth), tagHeight])
       }
-      height = Math.max(height, 18 + Math.max(wrappedHeight(infoWidth, info, 6) + 18, agents))
+      height = Math.max(height, 18 + wrappedHeight(infoWidth, info, 6) + 18 + notes)
     }
   }
   return { height, switchWidth }

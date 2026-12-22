@@ -420,6 +420,18 @@ async function select(page: Page, name: string): Promise<void> {
   await page.locator(".list .row-main", { has: page.locator("b", { hasText: new RegExp(`^${name.replace(/[/.]/g, "\\$&")}$`) }) }).click();
 }
 
+// The switches for each agent are in a skill's inspector, which "Close inspector" ends.
+async function agentSwitch(page: Page, skill: Locator, agent: string): Promise<Locator> {
+  await skill.locator('[data-focus-key^="skill-inspect:"]').click();
+  await page.locator(".inspector-drawer").getByRole("tab", { name: "Agents & Security" }).click();
+  return page.locator(".inspector-drawer").getByRole("switch", { name: new RegExp(` for ${agent}(\\.|$)`) });
+}
+
+async function closeInspector(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Close inspector" }).click();
+  await page.locator(".inspector-drawer").waitFor({ state: "detached" });
+}
+
 function plugins(settings: string): Record<string, boolean> {
   const enabled: Record<string, boolean> = JSON.parse(fs.readFileSync(settings, "utf8")).enabledPlugins ?? {};
   return Object.fromEntries(Object.entries(enabled).filter(([id]) => id.endsWith("@packdeck")));
@@ -486,12 +498,13 @@ journey("desktop window drives every panel action through the shared engine", { 
   assert.equal(await page.locator('#nav [data-focus-key="nav:skills"] .count').innerText(), "4");
   await tab(page, "Installed");
   assert.match(await page.locator("#content").innerText(), /ub-mode/);
-  await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude on" }).click();
+  const ubMode = page.locator('.skill-card[data-skill-key="installed:claude:ub-mode"]').getByRole("switch");
+  await ubMode.click();
   await page.waitForFunction(() => !document.getElementById("app")?.getAttribute("aria-busy") || document.getElementById("app")?.getAttribute("aria-busy") === "false");
-  assert.ok(await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude off" }).isVisible());
-  await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude off" }).click();
+  assert.equal(await ubMode.getAttribute("aria-checked"), "false");
+  await ubMode.click();
   await page.waitForFunction(() => !document.getElementById("app")?.getAttribute("aria-busy") || document.getElementById("app")?.getAttribute("aria-busy") === "false");
-  assert.ok(await page.getByRole("button", { name: "Toggle ub-mode for Claude: currently Claude on" }).isVisible());
+  assert.equal(await ubMode.getAttribute("aria-checked"), "true");
   await tab(page, "Library");
   if (!windows) assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/, "the engine found git on the login shell's PATH");
 
@@ -1790,11 +1803,13 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   assert.equal(await claude.getByTestId("crew-badge").innerText(), "Infinitary crew: reads the copy in ~/.agents/skills");
   assert.equal(await copy("agents").getByTestId("crew-badge").innerText(), "Infinitary crew: reads this copy");
   assert.equal(await claude.getByRole("button", { name: /Infinitary crew/ }).count(), 0, "there is no crew skill switch");
-  const move = (item: Locator) => item.getByRole("button", { name: /Kimi.*Moves shared folder/ });
-  assert.equal(await move(copy("agents", "tdd")).getAttribute("title"), null);
-  assert.match((await move(copy("agents", "tdd")).getAttribute("aria-label"))!, /also turns off .*Infinitary crew/);
-  assert.doesNotMatch((await move(copy("agents")).getAttribute("aria-label"))!, /Infinitary crew/);
-  await claude.getByRole("button", { name: /Toggle ub-mode for Claude/ }).click();
+  assert.match((await (await agentSwitch(page, copy("agents", "tdd"), "Kimi")).getAttribute("aria-label"))!, /also turns off .*Infinitary crew/);
+  await closeInspector(page);
+  assert.match((await (await agentSwitch(page, copy("agents"), "Kimi")).getAttribute("aria-label"))!, /also turns off (?!.*Infinitary crew)/);
+  await closeInspector(page);
+  await (await agentSwitch(page, claude, "Claude")).click();
+  await idle(page);
+  await closeInspector(page);
   await claude.getByText("Off for Claude Code, but Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: true }).waitFor();
   await page.locator("#messages").getByText("Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: false }).waitFor();
   await page.locator("#messages").getByText("Infinitary crew: start a new task", { exact: false }).waitFor();
@@ -1803,7 +1818,9 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   await claude.getByTestId("crew-badge").waitFor();
   assert.equal(await claude.evaluate((node) => [...node.querySelectorAll(".overflow-auto")].every((cell) => cell.scrollHeight <= cell.clientHeight)), true, "the compact row fits the crew chip and warning");
   await shot(page, "crew-compact-warning");
-  await move(copy("agents")).click();
+  await (await agentSwitch(page, copy("agents"), "Kimi")).click();
+  await idle(page);
+  await closeInspector(page);
   await claude.getByText("Infinitary crew: reads this copy", { exact: true }).waitFor();
   await page.locator("#messages").getByText("Infinitary's crew now reads the copy of ub-mode in ~/.claude/skills.", { exact: false }).waitFor();
   await shot(page, "crew-folder-fallback");
@@ -1861,10 +1878,94 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
 });
 
 // approved plan: faster lists. The compact list draws only the rows on screen, and every skill stays reachable.
+// User request (fewer controls on Skills): a skill shows its name, description and one switch. The tick box and Test show
+// when someone points at the skill or reaches it by keyboard, in space kept for them; the rest is in its inspector.
+journey("a skill shows its tick box and Test only when pointed at or reached by keyboard, and nothing moves", { timeout: 120_000 + 2 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-quiet-");
+  const env = scratch(root);
+  for (const name of ["commit-message", "release-notes"]) {
+    fs.mkdirSync(path.join(env.PACKDECK_CLAUDE_SKILLS!, name), { recursive: true });
+    fs.writeFileSync(path.join(env.PACKDECK_CLAUDE_SKILLS!, name, "SKILL.md"), `---\nname: ${name}\ndescription: Writes the ${name.replace("-", " ")} from the staged changes.\n---\n`);
+  }
+  const app = await launch(root, env);
+  const { page } = app;
+  await page.setViewportSize({ width: 1180, height: 760 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await click(page, "Refresh");
+  await tab(page, "Installed");
+  await idle(page);
+  const skill = (name: string) => page.locator(`[data-skill-key="installed:claude:${name}"]`);
+  const tick = (name: string) => skill(name).getByRole("checkbox", { name: `Select ${name}` });
+  const test = (name: string) => skill(name).getByRole("button", { name: `Test ${name} in terminal` });
+  // Playwright calls a see-through element visible, so this reads the opacity a person sees.
+  const seen = (item: Locator) => item.evaluate((node) => {
+    let opacity = 1;
+    for (let at: Element | null = node; at; at = at.parentElement) opacity *= Number(getComputedStyle(at).opacity);
+    return opacity > 0.4;
+  });
+  const shows = async (name: string, expected: boolean) => {
+    for (const item of [tick(name), test(name)]) await page.waitForFunction(([node, want]) => {
+      let opacity = 1;
+      for (let at: Element | null = node as Element; at; at = at.parentElement) opacity *= Number(getComputedStyle(at).opacity);
+      return want ? opacity === 1 : opacity === 0;
+    }, [await item.elementHandle(), expected] as const);
+  };
+  const places = () => page.locator("[data-skill-key], [data-skill-key] *").evaluateAll((nodes) => nodes.map((node) => {
+    const { x, y, width, height } = node.getBoundingClientRect();
+    return `${node.tagName} ${x} ${y} ${width} ${height}`;
+  }));
+  const away = async () => { await page.mouse.move(600, 4); await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur()); };
+
+  for (const layout of ["Card Grid", "Compact List"]) {
+    await page.getByRole("button", { name: layout }).click();
+    await away();
+    await shows("commit-message", false);
+    assert.equal(await seen(skill("commit-message").getByRole("switch")), true);
+    assert.equal(await skill("commit-message").getByRole("button").count(), 2, "only the name and Test are buttons");
+    // A screen reader is told of both while they are see-through.
+    const tree = await skill("commit-message").ariaSnapshot();
+    assert.match(tree, /checkbox "Select commit-message"/);
+    assert.match(tree, /button "Test commit-message in terminal"/);
+
+    const before = await places();
+    await skill("commit-message").getByText("Writes the commit message").hover();
+    await shows("commit-message", true);
+    assert.equal(await seen(test("release-notes")), false, "only the skill pointed at shows them");
+    assert.deepEqual(await places(), before);
+    await shot(page, `skills-pointed-${layout === "Card Grid" ? "grid" : "list"}`);
+    await tick("commit-message").click();
+    await page.locator(".batch-toolbar").waitFor();
+    // Once one skill is ticked, every tick box shows, so the selection can go on.
+    await page.waitForFunction((node) => getComputedStyle(node!).opacity === "1", await tick("release-notes").elementHandle());
+    await page.locator(".batch-toolbar").getByRole("button", { name: "Clear" }).click();
+    await away();
+    await shows("commit-message", false);
+
+    // Tab reaches each control in order, from the last one before the first skill.
+    const first = page.locator("[data-skill-key]").first();
+    const name = (await first.getAttribute("data-skill-key"))!.split(":").at(-1)!;
+    await first.locator('[data-focus-key^="skill-inspect:"]').focus();
+    await page.keyboard.press("Shift+Tab");
+    await shows(name, true);
+    assert.equal(await tick(name).evaluate((node) => node === document.activeElement), true);
+    await page.keyboard.press("Space");
+    assert.equal(await tick(name).getAttribute("aria-checked"), "true");
+    await page.keyboard.press("Space");
+    // Test comes after the switch on a card and before it in a row.
+    for (let i = 0; i < (layout === "Card Grid" ? 3 : 2); i++) await page.keyboard.press("Tab");
+    assert.equal(await test(name).evaluate((node) => node === document.activeElement), true);
+    await page.keyboard.press("Enter");
+    await page.locator('[data-testid="terminal-launch-dialog"]').waitFor();
+    await page.keyboard.press("Escape");
+    await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+  }
+  await quit(t, app);
+});
+
 journey("the compact list scrolls to its last skill in a narrow window", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-rows-");
   const env = scratch(root);
-  // Skills in the shared folder give every row a switch for each agent that reads it, and the shared-folder warning.
+  // The shared folder gives every row the agents that read it.
   const names = Array.from({ length: 410 }, (_, i) => `review-step-${String(i).padStart(3, "0")}`);
   for (const name of names) {
     fs.mkdirSync(path.join(env.PACKDECK_AGENTS_SKILLS!, name), { recursive: true });
@@ -1978,14 +2079,14 @@ journey("unified Skills hub persists tags across restart, renders Inspector draw
   assert.equal(await page.locator("#messages .error").count(), 0, "batch Add to profile succeeds");
   await page.locator(".batch-toolbar").getByRole("button", { name: "Clear" }).click();
 
-  // Toggle per-agent badge directly on card & test Escape in Inspector + Ctrl+K over open drawer
-  const claudeBadge = page.locator('.skill-card button[aria-label^="Toggle ub-mode for Claude"]').first();
-  await claudeBadge.click();
-  await idle(page);
-  assert.match((await claudeBadge.getAttribute("aria-label")) ?? "", /Claude off/);
-  await claudeBadge.click();
-  await idle(page);
-  assert.match((await claudeBadge.getAttribute("aria-label")) ?? "", /Claude on/);
+  // Switch one agent in the Inspector & test Escape in Inspector + Ctrl+K over open drawer
+  const claudeSwitch = await agentSwitch(page, page.locator('.skill-card[data-skill-key="installed:claude:ub-mode"]'), "Claude");
+  for (const checked of ["false", "true"]) {
+    await claudeSwitch.click();
+    await idle(page);
+    assert.equal(await claudeSwitch.getAttribute("aria-checked"), checked);
+  }
+  await closeInspector(page);
 
   await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
   await idle(page);

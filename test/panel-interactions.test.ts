@@ -10,7 +10,7 @@ import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
 import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
-import { chooseFilter, confirmProfileImpact, fixtures, markProfileConfirmed, panel, panelWindow, root, setup, tick, type Answer, waitForResults } from './panel-setup.ts';
+import { chooseFilter, confirmProfileImpact, fixtures, markProfileConfirmed, panel, panelWindow, root, setup, tick, type Answer, waitForResults, openAgentSwitches } from './panel-setup.ts';
 
 test('first profile is a single keyboard-cancellable form and Add skills offers inline picking plus full library access', async t => {
   const { requests, doc, nav, button, row, type, tick, until } = await setup(t);
@@ -190,6 +190,12 @@ test('restore shows the reload guidance', async t => {
   const restore = async () => {
     nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
   };
+  const switchForClaude = async () => {
+    const { find } = await openAgentSwitches(doc, doc.querySelector('.skill-card[data-skill-key="installed:claude:ub-mode"]')!);
+    assert.equal(find('Claude')!.getAttribute('aria-checked'), 'true');
+    find('Claude')!.click(); await tick();
+    button('Close inspector').click();
+  };
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
   button('Refresh').click(); await tick();
@@ -197,7 +203,7 @@ test('restore shows the reload guidance', async t => {
   await confirmProfileImpact(doc, until);
   assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT]);
   nav('installed');
-  button('Toggle ub-mode for Claude: currently Claude on').click(); await tick();
+  await switchForClaude();
   assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT], 'a Claude-only switch keeps the other pending steps');
   button('Dismiss reload notice').click();
   await restore();
@@ -208,8 +214,12 @@ test('restore shows the reload guidance', async t => {
   assert.ok(!doc.querySelector('#messages .info'), 'dismissed reload notice');
   requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
   nav('installed');
-  button('Toggle ub-mode for Claude: currently Claude on').click(); await tick();
+  await switchForClaude();
   assert.deepEqual(chips(), [EFFECTS[0]]);
+  // User request (fewer controls on Skills): the reload advice shows once, in the notice, and the sidebar does not repeat it.
+  const step = '/reload-plugins';
+  assert.equal(doc.body.textContent!.split(step).length - 1, 1);
+  assert.equal([...doc.querySelectorAll('[title]')].filter(node => node.getAttribute('title')!.includes(step)).length, 1);
   // Pending steps accumulate by agent until dismissal, even across overlapping or empty reports.
   await restore();
   assert.deepEqual(chips(), [...EFFECTS, GROK_EFFECT]);
@@ -728,7 +738,7 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
 // A folder several agents read moves away for all of them when one agent's switch quarantines it, so with one agent
 // filtered the batch toolbar names the shared folder instead of saying that agent only.
 test('the batch toolbar names a shared folder instead of one agent when switching would move it', async t => {
-  const { doc, button, nav, until, tick } = await setup(t, undefined, dir => {
+  const { dir, doc, button, nav, until, tick } = await setup(t, undefined, dir => {
     const root = path.join(dir, 'claude', 'skills');
     fs.mkdirSync(path.join(root, 'commit-message'), { recursive: true });
     fs.writeFileSync(path.join(root, 'commit-message', 'SKILL.md'), '---\nname: commit-message\ndescription: Writes a clear commit message from the staged changes.\n---\n');
@@ -754,11 +764,14 @@ test('the batch toolbar names a shared folder instead of one agent when switchin
   assert.doesNotMatch(toolbar(), /Kimi only/);
   assert.ok(toolbar().includes(warning));
   [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Disable')!.click();
-  await until('the folder is quarantined', () => /quarantined/.test(card().textContent!));
-  assert.match(card().textContent!, /Claude quarantined/);
+  const mainSwitch = () => card().querySelector('button[role="switch"]')!.getAttribute('aria-checked');
+  const folder = path.join(dir, 'claude', 'skills', 'commit-message');
+  await until('the skill shows off', () => mainSwitch() === 'false');
+  assert.equal(fs.existsSync(folder), false, 'the folder moved away for Claude too');
   assert.ok(toolbar().includes(warning), 'Enable would move the folder back for Claude too');
   [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Enable')!.click();
-  await until('the folder is back', () => !/quarantined/.test(card().textContent!));
+  await until('the skill shows on', () => mainSwitch() === 'true');
+  assert.ok(fs.existsSync(folder));
   await tick();
 });
 
@@ -2551,12 +2564,14 @@ test('Agent manifest preview and skill cards show the selected name and image', 
   await until('the Agent is in Plugins', () => doc.querySelector('[data-plugin="agent:deepseek"] img'));
   nav('installed');
   await until('the skill cards are drawn', () => doc.querySelector('.skill-card'));
-  const control = doc.querySelector('button[aria-label^="Toggle tdd for DeepSeek Harness:"]');
-  assert.ok(control);
-  assert.equal(control.querySelector('img')?.getAttribute('src'), logo);
-  const source = control.closest('.skill-card')?.querySelector('[title="DeepSeek Harness"]');
+  const source = doc.querySelector('.skill-card [title="DeepSeek Harness"]');
   assert.equal(source?.textContent, 'DeepSeek Harness');
-  assert.equal(source?.querySelector('img')?.getAttribute('src'), logo);
+  const card = source!.closest('.skill-card')!;
+  assert.equal(card.querySelector('img')?.getAttribute('src'), logo);
+  const control = (await openAgentSwitches(doc, card)).find('DeepSeek Harness');
+  assert.ok(control);
+  assert.equal(control.parentElement!.querySelector('img')?.getAttribute('src'), logo);
+  button('Close inspector').click();
   await nav('plugins');
   await until('the saved Agent can be removed', () => doc.querySelector('[data-plugin="agent:deepseek"] img'));
   button('Remove DeepSeek Harness').click();
@@ -2582,10 +2597,11 @@ test('Agent shared-folder identity follows the reader after Grok is removed', as
   await until('the surviving Agent is active', () => doc.querySelector('[data-sidebar=footer] [data-sidebar-agent="orbit"]'));
   assert.match(doc.querySelector('[data-sidebar-agent="orbit"]')!.getAttribute('title') ?? '', /^Orbit:/);
   nav('installed');
-  const control = 'button[aria-label^="Toggle tdd for Orbit:"]';
-  await until('the shared skill is drawn', () => doc.querySelector(control));
-  const card = doc.querySelector(control)!.closest('.skill-card')!;
-  assert.equal(card.querySelector('[title="Orbit"] img')?.getAttribute('src'), logo);
+  await until('the shared skill is drawn', () => doc.querySelector('.skill-card [title="Orbit"]'));
+  const card = doc.querySelector('.skill-card [title="Orbit"]')!.closest('.skill-card')!;
+  assert.equal(card.querySelector('img')?.getAttribute('src'), logo);
+  assert.deepEqual((await openAgentSwitches(doc, card)).switches().map(node => node.getAttribute('aria-label')!.split('. ')[0]), ['Toggle tdd for Orbit']);
+  button('Close inspector').click();
   nav('library');
   await until('the surviving reader labels the folder', () => doc.querySelector('[data-focus-key="pack:installed:grok"]'));
   const row = doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:installed:grok"]')!;
@@ -2850,7 +2866,7 @@ test('Improve and Fork save off, and only explicit enablement publishes them to 
   button('Refresh').click();
   await until('Skills shows only Codex on for the copy', () => {
     const card = skillCard(improved);
-    return card?.querySelector('[title="Codex on"]') && card.querySelector('[title="Claude off"]') && card.querySelector('[title="Antigravity off"]');
+    return card?.querySelector('button[role="switch"]')?.getAttribute('aria-checked') === 'true' && !/Codex (on|off)/.test(card.textContent!) && card.querySelector('[title="Claude off"]') && card.querySelector('[title="Antigravity off"]');
   }, 5000);
   requests['packdeck.skill.switch']({ pack: improved, name: saved(improved).name, enabled: true });
   requests['packdeck.pack.switch']({ pack: forked, enabled: true });
