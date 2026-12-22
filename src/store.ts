@@ -1046,14 +1046,12 @@ function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string)
   throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);
 }
 
-// The scan marks an installed skill it could not read. A library pack's record never says so, so its file is tried here.
+// The scan marks an installed skill it could not read. A library pack's record never says so, so its file is tried here,
+// except for a staged mix (boundary given), which must not open a linked, oversized or non-regular file at all.
 function unreadableCopy(skill: SkillRecord, boundary?: string): boolean {
-  if (skill.unreadable) return true;
-  const file = path.join(skill.directory, "SKILL.md");
+  if (skill.unreadable || boundary !== undefined) return Boolean(skill.unreadable);
   try {
-    // Within a boundary, sameSkillText refuses a link or anything but a file without opening it, so neither is opened here.
-    if (boundary !== undefined && (!boundary.trim() || reachedThroughLink(file, boundary) || !fs.lstatSync(file).isFile())) return false;
-    fs.closeSync(fs.openSync(file, "r"));
+    fs.closeSync(fs.openSync(path.join(skill.directory, "SKILL.md"), "r"));
     return false;
   } catch (error) {
     return !isGone(error);
