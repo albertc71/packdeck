@@ -1238,6 +1238,7 @@ function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwners
       ...state.agentHomes,
       codex: [...new Set([...(state.agentHomes?.codex ?? []), ...native.agentHomes.codex])],
       gemini: [...new Set([...(state.agentHomes?.gemini ?? []), ...native.agentHomes.gemini])],
+      ...(native.agentHomes.claude?.length ? { claude: [...new Set([...(state.agentHomes?.claude ?? []), ...native.agentHomes.claude])] } : {}),
     };
   }
   return JSON.stringify(state) === before ? undefined : JSON.stringify(state, null, 2) + "\n";
