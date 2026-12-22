@@ -11,7 +11,7 @@ import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
 import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
-import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, loadSwitches, profileSkills, rootSkills } from "./store.ts";
+import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, loadSwitches, profileSkills, recordedName, rootSkills } from "./store.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch } from "./types.ts";
 
 export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
@@ -1502,6 +1502,7 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
   for (const root of homes.skillRoots) {
     try {
       installedSkills.push(...rootSkills(root, quarantine, {
+        knownName: recordedName(home, root),
         // The walk passes over a folder it cannot open, so it is named here.
         observeDirectory: (directory) => {
           try {
@@ -1516,7 +1517,7 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     }
   }
   const installedInventory = buildInstalledInventory(homes, home, installedSkills);
-  // The hook scan also reads every SKILL.md, so one that cannot be read, named above, stops it too.
+  // An agent's own folder that cannot be opened still stops the hook scan.
   let hooks: ReturnType<typeof scanHooks> = [];
   try {
     hooks = scanHooks(homes, home);

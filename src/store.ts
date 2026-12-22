@@ -906,13 +906,24 @@ export function scanInstalled(homes: Homes, home: string, observeDirectory?: Dis
   return found;
 }
 
-export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory">): SkillRecord[] {
+// Profiles and switches hold a skill by name, so one that cannot be read keeps the name its last scan recorded. The
+// record is read only when such a skill is met.
+export function recordedName(home: string, root: Homes["skillRoots"][number]): NonNullable<DiscoverOptions["knownName"]> {
+  let names: Map<string | undefined, string> | undefined;
+  return (relativePath) => {
+    names ??= new Map(loadPacks(home).find((pack) => pack.id === `installed:${root.id}`)?.skills.map((skill) => [skill.relativePath, skill.name]));
+    return names.get(relativePath);
+  };
+}
+
+export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "knownName">): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const harnesses = root.harnesses ?? harnessesForRoot(root.id);
   const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
     rootId: root.id,
     systemRoot: root.system,
     harnesses,
+    keepUnreadable: true,
     ...scan,
   });
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
@@ -937,7 +948,7 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
 
 export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory">): SkillRecord[] {
   const packId = `installed:${root.id}`;
-  const skills = rootSkills(root, quarantine, scan);
+  const skills = rootSkills(root, quarantine, { ...scan, knownName: recordedName(home, root) });
   const retire = skills.length === 0 && !referenced.has(packId);
   // A retired built-in slot can still hold the user's source, without any metadata to remove.
   if (retire && missingPlainly(path.join(packDir(home, packId), "pack.json"), libraryRoot(home))) return [];
@@ -1023,8 +1034,11 @@ export function profileSkills(profile: Profile, packs: PackRecord[], within?: (p
 }
 
 function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string) => string, relativePath?: string): SkillRecord[] {
-  const matches = pack.skills.filter((skill) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath));
-  if (matches.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
+  const named = pack.skills.filter((skill) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath));
+  if (named.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
+  // An unreadable copy cannot be compared, so a readable one is meant. With none, publishing refuses the first by its path.
+  const matches = named.filter((skill) => !skill.unreadable);
+  if (matches.length === 0) return [named[0]];
   if (matches.length === 1 || sameSkillText(matches, within?.(pack.id))) return [matches[0]];
   const folders = matches.map((skill) => skill.directory.split(path.sep).slice(-3).join("/"));
   throw new PackdeckError(`${skillName} is in ${folders.join(" and ")}; name the folder with --skills`);

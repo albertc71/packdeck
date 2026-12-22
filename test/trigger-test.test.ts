@@ -149,7 +149,11 @@ test("a skill Codex may not pick by itself is not its route, though typing its n
 test("an unreadable SKILL.md or skill folder is named, and --expect fails for the agent that reads it instead of passing on another", {
   skip: (process.platform === "win32" && "POSIX access bits to deny reads") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
 }, (t) => {
-  for (const locked of ["release-notes/SKILL.md", "release-notes", "."]) {
+  for (const [locked, unread, warning] of [
+    ["release-notes/SKILL.md", "claude/release-notes", /^warning: \S+release-notes\/SKILL\.md: Could not read SKILL\.md: EACCES/m],
+    ["release-notes", "the claude skill folder", /^warning: \S+skills\/release-notes: Could not open a folder in claude skills: EACCES/m],
+    [".", "the claude skill folder", /^warning: \S+\.claude\/skills: Could not open a folder in claude skills: EACCES/m],
+  ] as const) {
     const home = scratch(t);
     fs.mkdirSync(path.join(home, ".codex"));
     skill(home, ".agents", "release-notes", RELEASE_NOTES);
@@ -160,9 +164,9 @@ test("an unreadable SKILL.md or skill folder is named, and --expect fails for th
     fs.chmodSync(target, 0o700);
     assert.equal(result.status, 2, `${locked}: ${result.stderr}`);
     assert.match(result.stdout, /^Codex: release-notes /m, locked);
-    assert.match(result.stdout, /^Claude Code: .*\n  not compared, because it could not be read: the claude skill folder$/m, locked);
-    assert.match(result.stdout, /^Expected release-notes: no; Claude Code could not be checked, because the claude skill folder could not be read$/m, locked);
-    assert.match(result.stdout, /^warning: Could not (?:scan|open a folder in) claude skills: EACCES/m, locked);
+    assert.match(result.stdout, new RegExp(`^Claude Code: .*\\n  not compared, because it could not be read: ${unread}$`, "m"), locked);
+    assert.match(result.stdout, new RegExp(`^Expected release-notes: no; Claude Code could not be checked, because ${unread} could not be read$`, "m"), locked);
+    assert.match(result.stdout, warning, locked);
   }
 });
 
