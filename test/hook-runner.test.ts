@@ -493,6 +493,8 @@ if (mode === "claude-deny") {
     assert.equal(rExit2AgyOpen.verdict.kind, "fail-open");
     assert.equal(rExit2AgyOpen.verdict.blocksAction, false);
     const rExit2AgyClosed = await runCase(closedHook.id, "antigravity", "PreToolUse", "exit-2-block");
+    // The exit code shows the program ran: a hook that cannot start is fail-closed too.
+    assert.equal(rExit2AgyClosed.exitCode, 2);
     assert.equal(rExit2AgyClosed.verdict.kind, "fail-closed");
     assert.equal(rExit2AgyClosed.verdict.blocksAction, true);
 
@@ -502,6 +504,7 @@ if (mode === "claude-deny") {
     assert.equal(rFailOpen.verdict.blocksAction, false);
 
     const rFailClosed = await runCase(closedHook.id, "claude", "PreToolUse", "exit-1-error");
+    assert.equal(rFailClosed.exitCode, 1);
     assert.equal(rFailClosed.verdict.kind, "fail-closed");
     assert.equal(rFailClosed.verdict.blocksAction, true);
 
