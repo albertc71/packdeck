@@ -1501,13 +1501,28 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
   const installedSkills: SkillRecord[] = [];
   for (const root of homes.skillRoots) {
     try {
-      installedSkills.push(...rootSkills(root, quarantine));
+      installedSkills.push(...rootSkills(root, quarantine, {
+        // The walk passes over a folder it cannot open, so it is named here.
+        observeDirectory: (directory) => {
+          try {
+            fs.opendirSync(directory).closeSync();
+          } catch (error) {
+            warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
+          }
+        },
+      }));
     } catch (error) {
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
     }
   }
   const installedInventory = buildInstalledInventory(homes, home, installedSkills);
-  const hooks = scanHooks(homes, home);
+  // The hook scan also reads every SKILL.md, so one that cannot be read, named above, stops it too.
+  let hooks: ReturnType<typeof scanHooks> = [];
+  try {
+    hooks = scanHooks(homes, home);
+  } catch (error) {
+    warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
+  }
   const subagents = scanAgents(homes, home);
 
   const workspace = options.workspaceDir ? scanWorkspaceOverrides(options.workspaceDir, readSkillCost) : null;
