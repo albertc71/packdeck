@@ -9,7 +9,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createWorker } from "../desktop/src/engine-worker.ts";
 import { createRequests, shellLimit, type Answer, type EngineRequest, type FsChangeEvent } from "../desktop/src/requests.ts";
-import { defaultHomes } from "../src/paths.ts";
+import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 
 test("the login shell has five seconds unless its deadline is set to 1 through 60000 milliseconds", () => {
   assert.equal(shellLimit({}), 5000);
@@ -183,10 +183,11 @@ test("the first list starts watching before it is read, fsChanged events are for
 // the item as soon as it has read the folder, which is the moment nothing used to report.
 test("an item added as soon as a list has read its folder is reported, for the first list and for a folder a later list is the first to find", async (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-list-gap-")));
-  const homes = defaultHomes(root);
+  // Nothing watches the folder that holds this one, so only the refresh after a list can report it.
+  const later = path.join(root, "own-skills");
+  const homes = withCustomSkillRoots(defaultHomes(root), [{ id: "own", path: later }]);
   const present = path.join(homes.claude, "skills");
-  const later = path.join(homes.codex, "skills");
-  for (const dir of [homes.packdeck, present, homes.codex]) fs.mkdirSync(dir, { recursive: true });
+  for (const dir of [homes.packdeck, present]) fs.mkdirSync(dir, { recursive: true });
   const reported: string[] = [];
   let addAfterList = "";
   let dispose = () => {};
@@ -225,21 +226,18 @@ test("an item added as soon as a list has read its folder is reported, for the f
     assert.ok(answer.ok);
     assert.deepEqual(answer.value, [], "the list was read before the item was added");
   };
-  const arrives = async (what: string[]) => {
-    for (let i = 0; i < 100 && !what.some((file) => reported.includes(file)); i++) await delay(20);
-    assert.ok(what.some((file) => reported.includes(file)), `expected one of ${what} in ${JSON.stringify(reported)}`);
+  const arrives = async (file: string) => {
+    for (let i = 0; i < 100 && !reported.includes(file); i++) await delay(20);
+    assert.ok(reported.includes(file), `expected ${file} in ${JSON.stringify(reported)}`);
   };
 
   await list(path.join(present, "beside-first-list"));
-  await arrives([path.join(present, "beside-first-list")]);
+  await arrives(path.join(present, "beside-first-list"));
   fs.rmdirSync(path.join(present, "beside-first-list"));
 
-  // The new folder's own arrival is reported by its parent, and that is what makes the panel ask again.
   fs.mkdirSync(later);
-  await arrives([later]);
-  reported.length = 0;
   await list(path.join(later, "beside-later-list"));
-  await arrives([later, path.join(later, "beside-later-list")]);
+  await arrives(later);
 });
 
 test("createWorker starts, reconciles on scan/customRoot, and disposes its watcher cleanly", () => {
