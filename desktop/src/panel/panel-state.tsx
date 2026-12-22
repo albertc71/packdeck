@@ -126,6 +126,9 @@ export type State = {
   // A draft's files, a hook, or an agent opens in the same slide-over inspector drawer.
   reader: ReaderTarget | null
   readerError: string
+  // Why the last change made while the inspector was open was refused. Each opening of the inspector makes a new reader
+  // object, so keeping it here stops the reason from showing on an item opened later.
+  refusedChange: { reader: ReaderTarget; reason: string } | null
   inspectorTab: InspectorTab
   files: string[]
   file: string
@@ -217,7 +220,7 @@ const initial: State = {
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false,
-  fingerprints: null, reader: null, readerError: "", inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
+  fingerprints: null, reader: null, readerError: "", refusedChange: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
@@ -431,7 +434,8 @@ function usePanelState() {
     watchSeq.current++
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
-    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "" })
+    const reader = currentReader.current
+    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false, activity: "" }
     try {
@@ -456,6 +460,7 @@ function usePanelState() {
       Object.assign(done, await readOpenInspectorPatch(done.data, () => true))
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
+      if (reader) done.refusedChange = { reader, reason: done.error }
     } finally {
       // Show plugin recovery notes and lock-release warnings beside the action's own notice.
       const said = window.packdeckNotes?.() ?? []
