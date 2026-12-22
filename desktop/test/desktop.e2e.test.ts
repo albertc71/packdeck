@@ -991,6 +991,16 @@ journey("the window's bridge builds, reviews and saves a pack built with AI", { 
   const root = scratchRoot(t);
   const env = scratch(root);
   const { page } = await launch(root, env);
+  // The panel refreshes itself after a file change and holds the library's write lock while it reads. A stale lock
+  // placed below during such a refresh lands inside the live lock and is removed with it, so only the bridge stays.
+  let stopped = 0;
+  await page.route("**/*", (route) => {
+    if (route.request().resourceType() !== "script") return route.continue();
+    stopped++;
+    return route.abort();
+  });
+  await page.reload();
+  assert.ok(stopped > 0, "the window reloaded without the panel's script");
   const reply = JSON.stringify({
     name: "release-notes",
     description: "Writes release notes from the git log.",
