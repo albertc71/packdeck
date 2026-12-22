@@ -219,6 +219,8 @@ test("tray bridge drains queued commands after load, previews risky exclusive ta
       taken += 1;
       return queuedAtLaunch.splice(0);
     },
+    keep: async () => ({ on: true, available: true }),
+    setKeep: async (on) => ({ on, available: true }),
   };
 
   let releaseSnapshot: (() => void) | undefined;
@@ -277,4 +279,10 @@ test("tray bridge drains queued commands after load, previews risky exclusive ta
     /Turn on WithExec\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
     /executable part/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
   );
+
+  // PACK-586: a switch that failed with no window opens it, and the reason is on it.
+  [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Cancel")!.click();
+  await until("the preview closes", () => !doc.querySelector('[role="dialog"]'));
+  send?.({ kind: "failed", message: "Daily was not switched: another Packdeck is writing" });
+  await until("the failure shows", () => /Daily was not switched: another Packdeck is writing/.test(doc.querySelector("#messages")?.textContent ?? ""));
 });

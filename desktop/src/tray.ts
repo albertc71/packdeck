@@ -25,10 +25,18 @@ export interface TraySnapshot {
   clashes?: TrayClash[];
 }
 
-export type TrayCommand =
+export type TraySwitch =
   | { kind: "toggle"; name: string; enabled: boolean }
-  | { kind: "use"; name: string; exclusive: true }
-  | { kind: "confirmOff" };
+  | { kind: "use"; name: string; exclusive: true };
+
+// preview asks the window to show the switch's preview even where its own memory would skip it: the engine has found
+// that the profile is unconfirmed or changed. failed carries the reason a switch without the window did not happen.
+export type TrayCommand =
+  | (TraySwitch & { preview?: true })
+  | { kind: "confirmOff" }
+  | { kind: "failed"; message: string };
+
+export type QuietAnswer = { switched: true } | { switched: false } | { failed: string };
 
 export interface TrayMenuItem {
   label?: string;
@@ -140,10 +148,14 @@ export interface TrayControllerHost {
   sendIfReady: (command: TrayCommand) => boolean;
   onMenuChange: () => void;
   quit: () => void;
+  // Whether Packdeck rests in the tray with no window, so a switch asks the engine before it opens one.
+  resting: () => boolean;
+  switchQuietly: (command: TraySwitch) => Promise<QuietAnswer>;
 }
 
-// Routes every tray switch through the window's own profile-switching handlers so preview rules,
-// ConfirmOff, error reporting, reload notices, and write serialization live in one place.
+// While a window is open every tray switch goes through its own profile-switching handlers, so preview rules,
+// ConfirmOff, error reporting, reload notices, and write serialization live in one place. With no window the engine
+// applies the same preview rule and makes the switch only when no preview is due; anything else opens the window.
 export function createTrayController(host: TrayControllerHost) {
   let snapshot: TraySnapshot | null = null;
   const held = createSnapshotHolder<Partial<TraySnapshot>>();
@@ -160,11 +172,24 @@ export function createTrayController(host: TrayControllerHost) {
     return true;
   };
 
-  const dispatch = (command: TrayCommand) => {
+  const open = (command: TrayCommand) => {
     host.showWindow();
     if (!host.sendIfReady(command)) {
       pending.push(command);
     }
+  };
+
+  // One quiet switch at a time, in the order they were pressed.
+  let quiet: Promise<void> = Promise.resolve();
+  const dispatch = (command: TraySwitch) => {
+    if (!host.resting()) return open(command);
+    quiet = quiet.then(async () => {
+      // An earlier press may have opened the window by now.
+      if (!host.resting()) return open(command);
+      const answer = await host.switchQuietly(command);
+      if ("failed" in answer) open({ kind: "failed", message: answer.failed });
+      else if (!answer.switched) open({ ...command, preview: true });
+    }).catch((error: unknown) => open({ kind: "failed", message: error instanceof Error ? error.message : String(error) }));
   };
 
   const actions: TrayActions = {
@@ -177,7 +202,7 @@ export function createTrayController(host: TrayControllerHost) {
       dispatch({ kind: "use", name: profileName, exclusive: true });
     },
     allProfilesOff: () => {
-      dispatch({ kind: "confirmOff" });
+      open({ kind: "confirmOff" });
     },
     showWindow: () => host.showWindow(),
     quit: () => host.quit(),

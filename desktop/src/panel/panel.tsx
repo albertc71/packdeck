@@ -215,7 +215,7 @@ function ProfileImpact() {
       { op: "switch" as const, id: `profile:${impact.name}`, enabled: impact.enabled },
     ],
   }
-  const { fresh, checking, checkError } = useFreshCheck(true, "packdeck.plugins.check", { set: change })
+  const { fresh, checking, checkError } = useFreshCheck(true, "packdeck.plugins.check", { set: change, profile: impact.name })
   const profileClashes = impact.exclusive ? [] : clashes.filter((clash) => clash.profiles.includes(impact.name))
   const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
   const profileParts = parts.filter((part) => (part.packId && wholePacks.has(part.packId)) || profile?.members.some((member) => (member.kind === "hook" || member.kind === "mcp") && member.memberId === part.id))
@@ -249,6 +249,8 @@ function ProfileImpact() {
             throw error
           })
           markProfileImpactSeen(impact.name, profile)
+          // The switch itself is done. Without this record the tray only shows the preview once more.
+          if (fresh!.scope) await request("packdeck.profile.previewed", { name: impact.name, scope: fresh!.scope }).catch(() => undefined)
           set({ profileImpact: null })
           return result
         }, `Switching ${impact.name}`)}>Confirm switch</Button>

@@ -177,6 +177,23 @@ export function createRequests(options: {
       quitting = true;
       return pending.size > 0;
     },
+    // Stops an engine nobody uses, to free its memory; the next request starts another. unused is asked again after
+    // the engine's own answer, since a request, a program or a window can arrive while it is on its way. Answers
+    // whether no engine is left running.
+    async release(unused: () => boolean): Promise<boolean> {
+      const engine = worker;
+      if (!engine) return true;
+      const busy = () => quitting || pending.size > 0 || mayRun(engine) || !unused();
+      if (busy()) return false;
+      if (engine.used) {
+        const idle = await this.request("packdeck.idle", {});
+        if (!worker) return true;
+        if (worker !== engine || busy() || !idle.ok || idle.value !== true) return false;
+      }
+      worker = null;
+      engine.process.kill();
+      return true;
+    },
     stop(): void {
       worker?.process.kill();
     },
