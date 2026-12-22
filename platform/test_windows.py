@@ -534,8 +534,8 @@ class GuestAgent:
 
 
 class GuestRounds(unittest.TestCase):
-    """Intent: docs/platform-checks.md lists the modes that run in the Windows guest. check.py once read two values only
-    the Mac adapter had, so every guest round stopped before it staged anything while each part's own tests passed.
+    """Intent: docs/platform-checks.md lists the modes that run in the Windows guest. The launcher and the adapter run
+    together here because neither one's own tests notice a value the launcher reads and the adapter lacks.
     Rule: in every one of those modes, check.py finds each value it reads from the Windows adapter, hands the guest the
     committed tree and any candidate, starts that mode, and reports the round complete.
     Only the VM is a stand-in: its launcher script, its control socket and its agent. test_mac.py runs check.py with the
