@@ -1287,6 +1287,8 @@ setInterval(() => {}, 1000);
       );
       const raceHook = engine.hooks({ harness: "cursor" })[0];
       const racePreview = engine.previewHookTest(raceHook.id, { timeoutSec: 30 });
+      // A command split at a space would start nothing, and the abort below would still report cancelled.
+      assert.deepEqual(racePreview.argv, [process.execPath, raceScript]);
       const ac = new AbortController();
       const runP = engine.runHookTest(raceHook.id, {
         confirmed: true,
