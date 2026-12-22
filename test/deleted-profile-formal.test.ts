@@ -139,7 +139,7 @@ for (const way of WAYS) test(`a deleted or renamed profile's generated plugin go
 });
 
 // Source: docs/plugins.md, "Undo puts every file and folder the set changed back" and "A withdrawn yes is never given
-// again". A set that deleted a profile could be undone after a yes was taken back, before Packdeck removed its plugin then.
+// again".
 test("a set that deleted a profile can still be undone after its plugin was removed, without the hook taken back", (t) => {
   for (const later of ["a deny", "a set that removes the pack"]) {
     const { engine, pack, part, work, holds, allow, profile } = setup(t);
@@ -195,24 +195,102 @@ test("a yes taken back while a profile's deletion is stuck half done leaves no h
   }
 });
 
-// Source: docs/plugin-parts.md, "Yes records": a yes taken back is withdrawn first, and when the plugins cannot be written
-// the copies still holding the part are named.
-test("a plugin that cannot be removed whole is named, and the yes stays taken back", { skip: process.platform === "win32" || process.getuid?.() === 0 ? "needs a folder its owner cannot write to" : false }, (t) => {
+// Source: the ask names Restore, and docs/plugin-parts.md, "Restore": a file it cannot read does not stop it withdrawing.
+test("Restore removes a deleted profile's plugin even when it cannot rewrite the plugin of a profile still there", (t) => {
+  const { root, engine, pack, work, holds, allow, profile } = setup(t);
+  allow(HOOK, SERVER);
+  const other = engine.add(MATT).id;
+  profile("Daily", other);
+  profile("Work", pack);
+  for (const name of ["Daily", "Work"]) engine.on(name);
+  engine.off("Work");
+  engine.deleteProfile("Work");
+  assert.ok(holds(HOOK) && holds(SERVER), "the case needs a plugin that holds both parts");
+  fs.writeFileSync(path.join(defaultHomes(root).packdeck, "library", other, "pack.json"), "{");
+  assert.throws(() => engine.restore(), (error: Error) => {
+    assert.match(error.message, /^every yes for hooks and tool servers was taken back, but Restore stopped before it finished: /);
+    assert.ok(error.message.includes(`Packdeck removed ${work}, the plugin it generated for a profile that was deleted or renamed`), error.message);
+    return true;
+  });
+  assert.ok(!fs.existsSync(work));
+});
+
+// Source: VISION.md, "A file or folder that someone edited by hand is left as it is and named, never overwritten or removed."
+test("a file added to the plugin while Packdeck checks it is kept, with the plugin", (t) => {
   const { engine, pack, part, work, allow, profile } = setup(t);
   allow(HOOK);
   profile("Work", pack);
   engine.on("Work");
   engine.off("Work");
   engine.deleteProfile("Work");
-  const hooks = path.join(work, "hooks");
   const hook = part(HOOK.label).id;
+  const before = snapshot(work);
+  // The check lists the whole folder first and then opens each file to read it, so the first open after a listing of the
+  // folder comes when a file added there is no longer listed.
+  const [list, open] = [fs.opendirSync, fs.openSync];
+  let listed = false;
+  const listing = t.mock.method(fs, "opendirSync", (...args: Parameters<typeof fs.opendirSync>) => {
+    if (String(args[0]) === work) listed = true;
+    return list(...args);
+  });
+  const reading = t.mock.method(fs, "openSync", (...args: Parameters<typeof fs.openSync>) => {
+    if (listed && String(args[0]).startsWith(work + path.sep) && !fs.existsSync(path.join(work, "notes.md"))) fs.writeFileSync(path.join(work, "notes.md"), "mine\n");
+    return open(...args);
+  });
+  const { effects } = engine.denyPart(hook);
+  listing.mock.restore();
+  reading.mock.restore();
+  assert.ok(effects.includes(`Packdeck left ${work} as it is: no profile uses it any more, but ${FOREIGN}, so it may still hold hooks or tool servers`), effects.join("\n"));
+  assert.deepEqual(snapshot(work).filter(([name]) => name !== "notes.md"), before);
+  assert.equal(fs.readFileSync(path.join(work, "notes.md"), "utf8"), "mine\n");
+});
+
+const UNWRITABLE = process.platform === "win32" || process.getuid?.() === 0 ? "needs a folder its owner cannot write to" : false;
+
+// Source: docs/plugin-parts.md, "Yes records": a yes taken back is withdrawn first, and when the plugins cannot be written
+// the copies still holding the part are named. The ask holds for the next try too, so a failed one must not spoil it.
+test("a plugin that cannot be taken out of the marketplace stays whole and named, and the next try removes it", { skip: UNWRITABLE }, (t) => {
+  const { engine, pack, part, plugins, work, allow, profile } = setup(t);
+  allow(HOOK, SERVER);
+  profile("Work", pack);
+  engine.on("Work");
+  engine.off("Work");
+  engine.deleteProfile("Work");
+  const before = snapshot(work);
+  const [hook, server] = [part(HOOK.label).id, part(SERVER.label).id];
   let effects: string[];
-  fs.chmodSync(hooks, 0o555);
+  fs.chmodSync(plugins, 0o555);
   try {
     ({ effects } = engine.denyPart(hook));
   } finally {
-    fs.chmodSync(hooks, 0o755);
+    fs.chmodSync(plugins, 0o755);
   }
-  assert.ok(effects.some((line) => line.startsWith(`Packdeck could not finish removing ${work}, which no profile uses any more (EACCES`)), effects.join("\n"));
-  assert.ok(effects.some((line) => line.startsWith(`hook on PostToolUse without a current yes is still in ${path.join(hooks, "hooks.json")}; `)), effects.join("\n"));
+  assert.ok(effects.some((line) => line.startsWith(`Packdeck could not remove ${work}, which no profile uses any more (EACCES`)), effects.join("\n"));
+  assert.ok(effects.some((line) => line.startsWith(`hook on PostToolUse without a current yes is still in ${path.join(work, "hooks", "hooks.json")}; `)), effects.join("\n"));
+  assert.deepEqual(snapshot(work), before);
+  assert.ok(engine.denyPart(server).effects.includes(`Packdeck removed ${work}, the plugin it generated for a profile that was deleted or renamed`));
+  assert.ok(!fs.existsSync(work));
+});
+
+// Source: VISION.md: what Packdeck leaves, it names.
+test("a plugin taken out of the marketplace that cannot be deleted whole is named where the rest is", { skip: UNWRITABLE }, (t) => {
+  const { root, engine, pack, part, work, allow, profile } = setup(t);
+  allow(HOOK);
+  profile("Work", pack);
+  engine.on("Work");
+  engine.off("Work");
+  engine.deleteProfile("Work");
+  const generated = path.join(defaultHomes(root).packdeck, "generated");
+  const rest = () => fs.readdirSync(generated).filter((name) => name.startsWith(".pd-work.removed-")).map((name) => path.join(generated, name));
+  const hook = part(HOOK.label).id;
+  fs.chmodSync(path.join(work, "hooks"), 0o555);
+  try {
+    const { effects } = engine.denyPart(hook);
+    assert.equal(rest().length, 1);
+    assert.ok(effects.some((line) => line.startsWith(`Packdeck took ${work}, which no profile uses any more, out of its marketplace but could not delete all of it (EACCES`) && line.endsWith(`; what is left is in ${rest()[0]}, where no agent looks for plugins`)), effects.join("\n"));
+    assert.ok(!fs.existsSync(work));
+    assert.equal(part(HOOK.label).status, "needs-yes");
+  } finally {
+    for (const folder of [work, ...rest()]) if (fs.existsSync(path.join(folder, "hooks"))) fs.chmodSync(path.join(folder, "hooks"), 0o755);
+  }
 });
