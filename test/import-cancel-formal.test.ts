@@ -52,6 +52,47 @@ async function within<T>(promise: Promise<T>, ms: number, what: string): Promise
   }
 }
 
+// Joins every sibling worker before returning or throwing so one failure never starts test
+// teardown while sibling stages or fixtures are still active.
+async function runWorkerPool(total: number, workers: number, runItem: (index: number) => Promise<void>, label: string): Promise<void> {
+  let next = 0;
+  let stop = false;
+  const outcomes = await Promise.allSettled(Array.from({ length: workers }, async () => {
+    while (!stop) {
+      const index = next++;
+      if (index >= total) return;
+      try {
+        await runItem(index);
+      } catch (error) {
+        stop = true;
+        throw error;
+      }
+    }
+  }));
+  const failures = outcomes
+    .filter((item): item is PromiseRejectedResult => item.status === "rejected")
+    .map((item) => item.reason);
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, `${failures.length} ${label} workers failed`);
+}
+
+async function drainStage(staging: Promise<unknown> | undefined, settled: boolean, release: () => void, ms: number, label: string): Promise<unknown> {
+  if (settled || !staging) return undefined;
+  release();
+  try {
+    await within(Promise.allSettled([staging]), ms, label);
+    return undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
+function combineErrors(primary: unknown, drain: unknown, label: string): void {
+  if (primary !== undefined && drain !== undefined) throw new AggregateError([primary, drain], `${label} and teardown drain failed`);
+  if (drain !== undefined) throw drain;
+  if (primary !== undefined) throw primary;
+}
+
 type WatcherMode = "real" | "silent" | "async-error" | "sync-throw";
 type CancelPhase = "in-started" | "after-start-async" | "during-dns" | "during-http-headers" | "during-http-body";
 type CancelSource = "cancelImport" | "external-marker";
@@ -140,6 +181,8 @@ test("bounded check (44 cases): staged import cancellation and healthy completio
         let asyncTimer: NodeJS.Timeout | undefined;
         let releasePending: (() => void) | undefined;
         let staging: Promise<unknown> | undefined;
+        let settled = false;
+        let primaryError: unknown;
         try {
           let id = "";
           const looked: string[] = [];
@@ -212,7 +255,7 @@ test("bounded check (44 cases): staged import cancellation and healthy completio
             },
             { network },
           );
-          staging.catch(() => {});
+          staging.then(() => { settled = true; }, () => { settled = true; });
 
           await within(assert.rejects(staging, /import cancelled/, label), 5000, label);
           assert.ok(id, `${label}: started callback must supply id`);
@@ -230,13 +273,15 @@ test("bounded check (44 cases): staged import cancellation and healthy completio
             assert.equal(bodyClosed, true, `${label}: response.close() not called on body cancel`);
           }
           cases++;
+        } catch (error) {
+          primaryError = error;
         } finally {
           if (asyncTimer !== undefined) clearTimeout(asyncTimer);
-          releasePending?.();
-          if (staging) await Promise.allSettled([staging]);
+          const drainError = await drainStage(staging, settled, () => releasePending?.(), 5000, `bounded stage teardown (${label})`);
           intervals.restore();
           watcherStub.restore();
-          fs.rmSync(dir, { recursive: true, force: true });
+          if (drainError === undefined) fs.rmSync(dir, { recursive: true, force: true });
+          combineErrors(primaryError, drainError, label);
         }
       }
     }
@@ -293,6 +338,7 @@ test("Git staging aborts cleanly when cancelled while waiting on the host even i
     };
     let staging: Promise<unknown> | undefined;
     let settled = false;
+    let primaryError: unknown;
     try {
       const repo = localGithubFixture(dir);
       let draftDir = "";
@@ -315,15 +361,20 @@ test("Git staging aborts cleanly when cancelled while waiting on the host even i
       assert.deepEqual(fs.readdirSync(draftsDir), [], `${source}: drafts scratch must be empty`);
       assert.equal(intervals.activeCount(), 0, `${source}: interval leaked after Git cancel`);
       for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${source}: watcher not closed`);
+    } catch (error) {
+      primaryError = error;
     } finally {
-      if (!settled) {
-        // Release the held socket before cleanup so Git and the fixture server drain cleanly on timeout.
-        for (const socket of seen.connections ?? []) socket.destroy();
-        if (staging) await within(Promise.allSettled([staging]), 10000, `Git stage teardown (${source})`).catch(() => {});
-      }
+      const drainError = await drainStage(
+        staging,
+        settled,
+        () => { for (const socket of seen.connections ?? []) socket.destroy(); },
+        10000,
+        `Git stage teardown (${source})`,
+      );
       intervals.restore();
       watcherStub.restore();
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (drainError === undefined) fs.rmSync(dir, { recursive: true, force: true });
+      combineErrors(primaryError, drainError, `Git cancel (${source})`);
     }
   }
 });
@@ -334,6 +385,7 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
     home: string;
     id: string;
     source: CancelSource;
+    request?: http.ClientRequest;
     response?: http.ServerResponse;
     resolveClosed: () => void;
     closed: Promise<void>;
@@ -377,6 +429,8 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
       body: res,
       close: () => res.destroy(),
     }));
+    const entry = active.get(url.pathname + url.search);
+    if (entry) entry.request = req;
     req.on("error", reject);
     req.end();
   });
@@ -392,6 +446,7 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
     active.set(key, entry);
     let staging: Promise<unknown> | undefined;
     let settled = false;
+    let primaryError: unknown;
     try {
       const network: NetworkOptions = {
         lookup: async () => [PUBLIC_IP],
@@ -410,30 +465,32 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
       assert.deepEqual(fs.readdirSync(draftsDir), [], `${mode} ${key}: drafts scratch must be empty`);
       if (intervals) assert.equal(intervals.activeCount(), 0, `${mode} ${key}: interval leaked`);
       for (const handle of watcherStub.opened) assert.equal(handle.closed, true, `${mode} ${key}: watcher not closed`);
+    } catch (error) {
+      primaryError = error;
     } finally {
-      if (!settled) {
-        entry.response?.destroy();
-        if (staging) await within(Promise.allSettled([staging]), 5000, `HTTPS stage teardown (${mode} ${key})`).catch(() => {});
-      }
+      const drainError = await drainStage(
+        staging,
+        settled,
+        () => {
+          entry.request?.destroy();
+          entry.response?.destroy();
+        },
+        5000,
+        `HTTPS stage teardown (${mode} ${key})`,
+      );
       active.delete(key);
       intervals?.restore();
       watcherStub.restore();
-      fs.rmSync(dir, { recursive: true, force: true });
+      if (drainError === undefined) fs.rmSync(dir, { recursive: true, force: true });
+      combineErrors(primaryError, drainError, `HTTPS cancel (${mode} ${key})`);
     }
   };
 
   // Real OS watcher under 8-worker concurrent HTTPS load (16 held response sockets).
-  const total = 16;
-  const workers = 8;
-  let next = 0;
-  await Promise.all(Array.from({ length: workers }, async () => {
-    while (true) {
-      const index = next++;
-      if (index >= total) return;
-      const source: CancelSource = index % 2 === 0 ? "cancelImport" : "external-marker";
-      await runCase(`/skills/load-${index}/SKILL.md`, source, "real");
-    }
-  }));
+  await runWorkerPool(16, 8, async (index) => {
+    const source: CancelSource = index % 2 === 0 ? "cancelImport" : "external-marker";
+    await runCase(`/skills/load-${index}/SKILL.md`, source, "real");
+  }, "concurrent HTTPS cancel");
 
   // Deterministic dropped-event watcher on the same real HTTPS socket fixture.
   for (const source of ["cancelImport", "external-marker"] as CancelSource[]) {
@@ -443,47 +500,42 @@ test("real HTTPS fixture closes stalled response sockets and rejects stages afte
 
 test("real OS cancel aborts 64 concurrent fresh-directory DNS waits across 8 workers", { timeout: 60000 }, async () => {
   // Reproduces the 8-worker fresh-TMPDIR load that intermittently missed FSEvents on macOS.
-  const total = 64;
-  const workers = 8;
-  let next = 0;
-  const runWorker = async () => {
-    while (true) {
-      const index = next++;
-      if (index >= total) return;
-      const { dir, env } = workspace();
-      let releaseLookup: (() => void) | undefined;
-      let staging: Promise<unknown> | undefined;
-      try {
-        let id = "";
-        const network: NetworkOptions = {
-          lookup: () => {
-            cancelImport(env.PACKDECK_HOME, id);
-            return new Promise((_resolve, reject) => { releaseLookup = () => reject(new Error("test teardown")); });
-          },
-        };
-        staging = stageImport(env.PACKDECK_HOME, "https://example.com/skills.zip", (started) => { id = started; }, { network });
-        staging.catch(() => {});
-        await within(
-          assert.rejects(staging, /import cancelled/, `concurrent run ${index}`),
-          5000,
-          `concurrent DNS cancel ${index}`,
-        );
-        assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
-      } finally {
-        releaseLookup?.();
-        if (staging) await Promise.allSettled([staging]);
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
+  await runWorkerPool(64, 8, async (index) => {
+    const { dir, env } = workspace();
+    let releaseLookup: (() => void) | undefined;
+    let staging: Promise<unknown> | undefined;
+    let settled = false;
+    let primaryError: unknown;
+    try {
+      let id = "";
+      const network: NetworkOptions = {
+        lookup: () => {
+          cancelImport(env.PACKDECK_HOME, id);
+          return new Promise((_resolve, reject) => { releaseLookup = () => reject(new Error("test teardown")); });
+        },
+      };
+      staging = stageImport(env.PACKDECK_HOME, "https://example.com/skills.zip", (started) => { id = started; }, { network });
+      staging.then(() => { settled = true; }, () => { settled = true; });
+      await within(
+        assert.rejects(staging, /import cancelled/, `concurrent run ${index}`),
+        5000,
+        `concurrent DNS cancel ${index}`,
+      );
+      assert.deepEqual(fs.readdirSync(path.join(env.PACKDECK_HOME, "drafts")), []);
+    } catch (error) {
+      primaryError = error;
+    } finally {
+      const drainError = await drainStage(staging, settled, () => releaseLookup?.(), 5000, `concurrent DNS teardown ${index}`);
+      if (drainError === undefined) fs.rmSync(dir, { recursive: true, force: true });
+      combineErrors(primaryError, drainError, `concurrent DNS cancel ${index}`);
     }
-  };
-  await Promise.all(Array.from({ length: workers }, () => runWorker()));
+  }, "concurrent DNS cancel");
 });
 
 test("real OS cross-process cancel aborts a child stage waiting on DNS and removes its scratch", { timeout: 60000 }, async (t) => {
   // Emit the id from inside lookup so the child is already blocked on DNS
   // (past started and the initial synchronous cancel check) when the parent writes dir/cancel.
   const { dir, env } = workspace();
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const moduleUrl = new URL("../src/import-draft.ts", import.meta.url).href;
   const script = [
     `import { stageImport } from ${JSON.stringify(moduleUrl)};`,
@@ -513,10 +565,11 @@ test("real OS cross-process cancel aborts a child stage waiting on DNS and remov
   });
   childClosed.catch(() => {});
   t.after(async () => {
-    if (!closed && child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGKILL");
-      await within(childClosed, 5000, "child kill teardown").catch(() => {});
+    if (!closed) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await within(childClosed, 5000, "child kill teardown");
     }
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   let stdout = "";
