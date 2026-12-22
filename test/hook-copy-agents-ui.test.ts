@@ -1,0 +1,35 @@
+// What the Hooks view draws beside each agent after a yes is taken back while Codex keeps an old copy. The ask: "The Hooks
+// view marks a withdrawn hook as still active only for the agent whose old copy holds it".
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fixtures, setup, waitForDom } from "./panel-setup.ts";
+
+test("the Hooks view says Still active only beside the agent whose copy holds the hook", async (t) => {
+  const { dir, service, doc, button, nav } = await setup(t);
+  const pack = service.add(path.join(fixtures, "toolkit"));
+  service.createProfile("Work");
+  service.addToProfile("Work", pack.id);
+  const hook = service.hooks({ sourceKind: "library" }).find((item) => item.name === "hook on PostToolUse matching Edit|Write")!;
+  service.allowPart(hook.id, hook.approvalHash!);
+  service.on("Work");
+  fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "codex", "plugins", "cache", "packdeck", "pd-work", "0.0.0"), { recursive: true });
+  service.denyPart(hook.id);
+
+  const find = (selector: string) => doc.querySelector<HTMLElement>(selector);
+  const expected = ["Claude Needs approval", "Codex Still active", "Antigravity Needs approval", "Grok Needs approval"];
+  nav("skills");
+  button("Refresh").click();
+  await waitForDom(doc, "the Hooks tab", () => find('[data-focus-key="hub-tab:hooks"]'));
+  find('[data-focus-key="hub-tab:hooks"]')!.click();
+  await waitForDom(doc, "the hook's card", () => find(`.hook-card[data-hook-id="${hook.id}"]`));
+  const card = find(`.hook-card[data-hook-id="${hook.id}"]`)!;
+  const labels = [...card.querySelectorAll('[data-slot="badge"]')].map((badge) => [...badge.querySelectorAll("span")].map((part) => part.textContent).join(" "));
+  assert.deepEqual(labels.filter((text) => /^(Claude|Codex|Antigravity|Grok) /.test(text)), expected);
+
+  find(`[data-focus-key="hook-inspect:${hook.id}"]`)!.click();
+  await waitForDom(doc, "the hook's page", () => find('[data-testid="hook-overview"]'));
+  const page = find('[data-testid="hook-overview"]')!.textContent!;
+  assert.deepEqual([...page.matchAll(/(Claude|Codex|Antigravity|Grok)(Still active|Needs approval) · approval/g)].map(([, agent, label]) => `${agent} ${label}`), expected);
+});
