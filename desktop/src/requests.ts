@@ -57,6 +57,7 @@ export function createRequests(options: {
   let quitting = false;
   let nextId = 1;
   const pending = new Map<number, (answer: Answer) => void>();
+  let finishing: Promise<unknown> = Promise.resolve();
   // From an engine that stopped while a program its AI work started may still run, kept for the quit: the engine that
   // answers the quit's stop may be a later one, or none.
   let lost: string | null = null;
@@ -151,13 +152,16 @@ export function createRequests(options: {
       return answer;
     },
     // For work the main process does itself, such as the packdeck command's PATH entry: a quit waits for it as for a
-    // request, since stopping halfway could leave the command in place without its PATH entry or Packdeck's record of it.
+    // request, since stopping halfway could leave the command in place without its PATH entry. One at a time: a Remove
+    // that overtook an install would delete the record of the PATH entry the install is still adding.
     async finish<T>(work: () => Promise<T>): Promise<T> {
       if (quitting) throw new Error("Packdeck is closing.");
       const id = nextId++;
       pending.set(id, () => {});
+      const done = finishing.then(work);
+      finishing = done.catch(() => {});
       try {
-        return await work();
+        return await done;
       } finally {
         settle(id, { ok: true, value: null });
       }
