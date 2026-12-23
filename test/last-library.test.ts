@@ -118,3 +118,54 @@ test("a kept library is handed back unchanged to the same engine and folders, an
     }
   }
 });
+
+// Intent: the same lesson, for every section the panel opens: no switch works before the check has answered. Keeping
+// Packdeck in the tray is the app's own setting, which no request to the engine carries, so its bridge is watched too.
+test("every section's switches stay locked until the check ends, the tray setting's too", async (t) => {
+  let endCheck!: () => void;
+  const checked = new Promise<void>((resolve) => { endCheck = resolve; });
+  t.after(() => endCheck());
+  const { dir, dom, mount } = panelWindow(t);
+  const homes = { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [] };
+  const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }));
+  requests["packdeck.add"]({ source: path.join(fixtures, "pstack"), folders: [] });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  const text = JSON.stringify(requests["packdeck.snapshot"]());
+  const kept: boolean[] = [];
+  (dom.window as any).packdeckLastLibrary = async () => text;
+  (dom.window as any).packdeckTray = {
+    onCommand: () => () => {},
+    takePending: async () => [],
+    keep: async () => ({ on: true, available: true }),
+    setKeep: async (on: boolean) => { kept.push(on); return { on, available: true }; },
+  };
+  mount(async (name, input) => {
+    if (name === "packdeck.snapshot") await checked;
+    return structuredClone(requests[name](input));
+  });
+  const doc = dom.window.document;
+  const switches = () => [...doc.querySelectorAll<HTMLButtonElement>('[role="switch"]')];
+  const tray = () => doc.querySelector<HTMLButtonElement>('[role="switch"][aria-label="Keep Packdeck in the tray"]');
+  await waitForDom(doc, "the last library", () => doc.querySelector('[data-focus-key="nav:settings"]') && doc.body.textContent!.includes("Checking…"));
+  const seen: Record<string, number> = {};
+  for (const section of doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="nav:"]')) {
+    const name = section.getAttribute("aria-label")!;
+    section.click();
+    // Each section is loaded the first time it opens.
+    await waitForDom(doc, `${name} opens`, () => section.getAttribute("aria-current") === "page" && doc.querySelector("#content button"));
+    // On, as the bridge says, so what keeps it disabled from here is the check alone.
+    if (name === "Settings") await waitForDom(doc, "the tray setting", () => tray()?.getAttribute("aria-checked") === "true");
+    const unlocked = switches().filter((control) => !control.disabled).map((control) => control.getAttribute("aria-label"));
+    assert.deepEqual(unlocked, [], `${name} has no working switch`);
+    seen[name] = switches().length;
+    for (const control of switches()) control.click();
+  }
+  assert.ok(seen.Profiles > 0 && seen.Skills > 0 && seen.Settings > 1, JSON.stringify(seen));
+  assert.deepEqual(kept, []);
+  endCheck();
+  await waitForDom(doc, "the check ends", () => doc.querySelector("#app[aria-busy=false]"));
+  await waitForDom(doc, "the tray setting unlocks", () => tray()?.disabled === false);
+  tray()!.click();
+  await tick();
+  assert.deepEqual(kept, [false]);
+});
