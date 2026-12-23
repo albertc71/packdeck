@@ -45,12 +45,13 @@ function tagOptionValue(tag: string) {
 function matchesHookStatus(hook: HookRecord, harness: string, status: HookStatusFilter): boolean {
   if (status === "all") return true
   if (status === "enforced") return Boolean(hook.enforced)
-  if (status === "needs-approval") {
-    return hook.sourceKind === "library" && (hook.approvalStatus === "needs-yes" || hook.approvalStatus === "changed")
-  }
+  const relevant = harness === "all" ? hook.states : hook.states.filter((s) => s.harness === harness)
+  // A copy one agent loads keeps a library hook still active for that agent alone, so a picked agent answers for itself.
+  const approval = harness === "all" ? hook.approvalStatus : relevant[0]?.status
+  if (status === "needs-approval") return hook.sourceKind === "library" && (approval === "needs-yes" || approval === "changed")
   if (status === "quarantined-or-stashed") return Boolean(hook.quarantined || hook.stashed)
   if (status === "duplicate") return hook.duplicateStatus.status !== "unique"
-  const relevant = harness === "all" ? hook.states : hook.states.filter((s) => s.harness === harness)
+  if (hook.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")
   if (status === "on") return hookIsOn(hook) && (harness === "all" || relevant.some((s) => s.status === "on" || s.status === "allowed" || s.status === "enforced"))
   return !hookIsOn(hook) || relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined" || s.status === "stashed")
 }
