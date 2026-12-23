@@ -22,9 +22,12 @@ export interface SkillRecord {
   // Where a switched-off skill's SKILL.md led while the skill was on. Set only by rootSkills, and only when it is a link
   // in a folder the switch moved, or one that leads nowhere since the switch removed the link to its folder.
   textFile?: string;
-  // An installed skill's own folder holds or links to another skill, though the scan may list that one only under a path
-  // outside the folder. Packdeck then does not move the folder.
+  // Another skill lies in an installed skill's own folder, though the scan may list that one only under a path outside the
+  // folder. Packdeck then never moves the folder.
   holdsSkill?: boolean;
+  // Set when none lies there but a link in the folder leads to another skill: that one's folder, as the scan lists it.
+  // Packdeck then moves the folder only when the person asks for that skill anyway.
+  linksToSkill?: string;
 }
 
 // A folder Packdeck could not look inside, with the system's error code.
@@ -119,6 +122,8 @@ export interface HarnessSkillState {
   detail?: string;
   canToggle: boolean;
   mode?: "config" | "quarantine";
+  // Set when Packdeck leaves the skill on but the person may switch it off anyway: what that does, to show them first.
+  offAnyway?: string;
 }
 
 export type EntityToggleMode = "config" | "disabled-hooks" | "quarantine" | "stash" | "approval" | "read-only";

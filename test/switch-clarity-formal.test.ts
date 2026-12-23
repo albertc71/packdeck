@@ -78,7 +78,7 @@ test("bounded check: skillSwitchText obeys user-facing clarity rules across ever
               assert.equal(label, isOn ? "No agent" : "Off", ctx);
               continue;
             }
-            // Rule 2: A locked skill cannot be switched and always reads "Locked".
+            // Rule 2: A locked skill always reads "Locked".
             if (!canToggle) {
               assert.equal(label, "Locked", ctx);
               continue;

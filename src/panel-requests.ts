@@ -378,8 +378,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       reads.forget();
       return engine.scan();
     },
-    "packdeck.installed.toggle": ({ pack, path, harness, enabled }: { pack: string; path: string; harness?: HarnessId | "all"; enabled: boolean }) =>
-      engine.toggleInstalledSkill({ packId: pack, relativePath: path, harness, enabled }),
+    "packdeck.installed.toggle": ({ pack, path, harness, enabled, anyway }: { pack: string; path: string; harness?: HarnessId | "all"; enabled: boolean; anyway?: boolean }) =>
+      engine.toggleInstalledSkill({ packId: pack, relativePath: path, harness, enabled, anyway }),
     "packdeck.installed.toggleMany": ({ items, enabled }: { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }) =>
       engine.toggleInstalledMany({ items, enabled }),
     "packdeck.customRoot.add": ({ path }: { path: string }) => engine.addCustomSkillRoot(path),

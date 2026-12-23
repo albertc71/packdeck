@@ -17,6 +17,9 @@ export class PackdeckError extends Error {
   }
 }
 
+// Refused only because the skill's folder links to another skill: the person may ask for the same switch anyway.
+export class LinkedSkillKept extends PackdeckError {}
+
 // A file system error's message holds the path it failed on. A draft step names what it was doing and the system's
 // error code instead, since a draft's paths may hold names a request never shows.
 export function fileStep<T>(operation: string, run: () => T): T {
