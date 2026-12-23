@@ -443,7 +443,6 @@ function usePanelState() {
   const run = React.useCallback(async (action: () => unknown, activity = "Working…") => {
     if (busy.current) return
     busy.current = true
-    watchPending.current = false
     writeEpoch.current++
     refreshSeq.current++
     watchSeq.current++
@@ -458,7 +457,19 @@ function usePanelState() {
       const result = report(value, state.data?.agents)
       done.notice = result.notice
       done.reload = result.reload
-      done.data = await requestSnapshot()
+      // The snapshot asked for next is read after every change heard of so far, so it covers them.
+      const heard = watchPending.current
+      watchPending.current = false
+      try {
+        done.data = await requestSnapshot()
+      } catch (error) {
+        watchPending.current ||= heard
+        throw error
+      }
+      if (heard && watchNeedsDescForget.current) {
+        watchNeedsDescForget.current = false
+        forgetDescriptions()
+      }
       if (done.data?.partSummaries) {
         done.parts = done.data.partSummaries
         done.partsError = ""
@@ -499,7 +510,13 @@ function usePanelState() {
         scheduleWatchRefreshRef.current()
       }
     }
-  }, [set, state.data, readOpenInspectorPatch, requestSnapshot])
+  }, [set, state.data, readOpenInspectorPatch, requestSnapshot, forgetDescriptions])
+  // The engine takes every snapshot it answers as shown and stays quiet about changes that one holds, so a snapshot
+  // dropped unshown is asked for again.
+  const readAgain = React.useCallback(() => {
+    watchPending.current = true
+    if (!busy.current && !watchInFlight.current) scheduleWatchRefreshRef.current()
+  }, [])
   // The library from the last launch, drawn while the first check runs. Busy keeps its switches locked, and it is never
   // given to the snapshot holder, so the check asks for the whole library.
   const showLastLibrary = React.useCallback(async () => {
@@ -536,9 +553,9 @@ function usePanelState() {
         if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
         try {
           const data = await requestSnapshot()
-          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
+          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return readAgain()
           const drafts = await request("packdeck.draft.list")
-          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
+          if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return readAgain()
           set({ data, ...(data.partSummaries ? { parts: data.partSummaries, partsError: "" } : {}), drafts, readerRefreshing: false })
         } catch (error) {
           if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
@@ -559,7 +576,7 @@ function usePanelState() {
         })
       },
     )
-  }, [set, requestSnapshot])
+  }, [set, requestSnapshot, readAgain])
   React.useLayoutEffect(() => {
     if (state.busy || !focus.current) return
     const { node, key } = focus.current
@@ -574,6 +591,11 @@ function usePanelState() {
       if (hasSnapshot.current && (busy.current || watchInFlight.current)) watchPending.current = true
       return
     }
+    // Nobody sees a hidden window, so its changes wait for one refresh when it shows.
+    if (document.hidden) {
+      watchPending.current = true
+      return
+    }
     watchInFlight.current = true
     watchPending.current = false
     const wSeq = ++watchSeq.current
@@ -582,11 +604,11 @@ function usePanelState() {
     try {
       const shouldForget = watchNeedsDescForget.current
       const data = await requestSnapshot()
-      if (!stillValid()) return
+      if (!stillValid()) return readAgain()
       const drafts = await request("packdeck.draft.list") as DraftSummary[]
-      if (!stillValid()) return
+      if (!stillValid()) return readAgain()
       const inspectorPatch = await readOpenInspectorPatch(data, stillValid)
-      if (!stillValid()) return
+      if (!stillValid()) return readAgain()
       if (shouldForget) {
         watchNeedsDescForget.current = false
         forgetDescriptions()
@@ -606,7 +628,7 @@ function usePanelState() {
         scheduleWatchRefreshRef.current()
       }
     }
-  }, [forgetDescriptions, readOpenInspectorPatch, requestSnapshot])
+  }, [forgetDescriptions, readOpenInspectorPatch, requestSnapshot, readAgain])
   const scheduleWatchRefresh = React.useCallback(() => {
     if (watchTimer.current !== null) clearTimeout(watchTimer.current)
     watchTimer.current = setTimeout(() => {
@@ -634,8 +656,13 @@ function usePanelState() {
       }
       scheduleWatchRefresh()
     })
+    const onShown = () => {
+      if (!document.hidden && watchPending.current && !busy.current) void runWatchRefresh()
+    }
+    document.addEventListener("visibilitychange", onShown)
     const cleanup = () => {
       unsubscribe()
+      document.removeEventListener("visibilitychange", onShown)
       if (watchTimer.current !== null) {
         clearTimeout(watchTimer.current)
         watchTimer.current = null
@@ -646,7 +673,7 @@ function usePanelState() {
       window.removeEventListener("beforeunload", cleanup)
       cleanup()
     }
-  }, [keep, scheduleWatchRefresh])
+  }, [keep, runWatchRefresh, scheduleWatchRefresh])
 
   React.useEffect(() => { if (!state.busy) void readDescription() }, [state.busy, readDescription])
 
