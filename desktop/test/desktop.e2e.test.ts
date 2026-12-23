@@ -877,7 +877,7 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
   const reopen = denyRead(closed);
   try {
-    await click(page, "Refresh");
+    await rescan(page);
     assert.match(await folderNotice.innerText(), /1 skill folder could not be opened/);
     assert.ok((await folderNotice.innerText()).includes(closed), "the notice names the folder");
     assert.deepEqual(await skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).sort()), ["installed:claude:release-notes", "installed:claude:ub-mode"]);
@@ -886,7 +886,7 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   } finally {
     reopen();
   }
-  await click(page, "Refresh");
+  await rescan(page);
   await skills.filter({ hasText: "deploy-checks" }).waitFor();
   assert.equal(await folderNotice.count(), 0, "a folder that opens again is no longer named");
 
@@ -1036,8 +1036,7 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   await toggle.click();
   await leftOut("switching another skill on");
   assert.equal(await toggle.getAttribute("aria-checked"), "true");
-  await page.getByRole("button", { name: "Skill actions" }).click();
-  await page.getByRole("menuitem", { name: "Turn off all skills" }).click();
+  await view(page, "Turn off all skills");
   await click(page, "Turn off skills");
   // Beside Kimi Code, turning a skill off moves its folder away; release-notes, whose SKILL.md Packdeck cannot read, and
   // house-style, which holds a closed folder, stay.
@@ -1318,7 +1317,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
 
     await page.locator('[data-focus-key="hub-tab:mcp"]').click();
     await page.locator("#content").getByText("docs-server").first().waitFor();
-    assert.ok((await notice.innerText()).includes(closed), "the other tabs name the folder too");
+    assert.ok((await notice.innerText()).includes(closed), "the other types name the folder too");
     await page.locator('[data-focus-key="hub-tab:skills"]').click();
 
     await tab(page, "Home");
@@ -3340,7 +3339,7 @@ journey("the Library's list scrolls to its last skill in a narrow window", { tim
   await quit(t, app);
 });
 
-journey("the Library keeps its tags after a restart, and its layouts, panel, several picked skills and Ctrl+K work", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
+test("the Library keeps its tags after a restart, and its layouts, panel, several picked skills and Ctrl+K work", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -6470,7 +6469,7 @@ test("crew badges, Loadout, Codex states and servers switched together show what
   await addPack(page, pack);
   await page.evaluate(() => (window as any).packdeckRequest("packdeck.setting.loadoutView", { enabled: true }));
   await tab(page, "Installed");
-  await click(page, "Refresh");
+  await rescan(page);
   await idle(page);
   const read = snapshotReader(t, page, env);
   const same = async (what: string) => {
@@ -6519,15 +6518,15 @@ test("crew badges, Loadout, Codex states and servers switched together show what
   await page.locator('[data-focus-key="nav:skills"]').click();
   await page.locator('[data-focus-key="hub-tab:mcp"]').click();
   const listed = () => Object.keys(JSON.parse(fs.readFileSync(claudeJson, "utf8")).mcpServers).sort();
-  const choose = async () => { for (const name of servers) await page.getByRole("checkbox", { name: `Select MCP server ${name}`, exact: true }).check(); };
+  const choose = async () => { for (const name of servers) await page.getByRole("checkbox", { name: `Select ${name}`, exact: true }).check(); };
   await choose();
-  await page.getByRole("button", { name: "Disable (4)", exact: true }).click();
-  for (const name of servers) await page.locator(`[role="switch"][aria-label="Switch MCP server ${name}"][aria-checked="false"]`).waitFor();
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Turn off", exact: true }).click();
+  for (const name of servers) await page.locator(`[role="switch"][aria-label="Toggle tool server ${name}"][aria-checked="false"]`).waitFor();
   await same("four servers off");
   assert.deepEqual(listed(), []);
   await shot(page, "rare-servers-off");
-  await page.getByRole("button", { name: "Enable (4)", exact: true }).click();
-  for (const name of servers) await page.locator(`[role="switch"][aria-label="Switch MCP server ${name}"][aria-checked="true"]`).waitFor();
+  await page.locator(".batch-toolbar").getByRole("button", { name: "Turn on", exact: true }).click();
+  for (const name of servers) await page.locator(`[role="switch"][aria-label="Toggle tool server ${name}"][aria-checked="true"]`).waitFor();
   const back = await same("four servers on");
   assert.deepEqual(listed(), [...servers].sort());
 

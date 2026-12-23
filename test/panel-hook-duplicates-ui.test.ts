@@ -1,4 +1,4 @@
-// Intent: the Hooks list and the Inspector mark a pack's hook that an agent's own settings already run, where they used to
+// Intent: the Library and a hook's panel mark a pack's hook that an agent's own settings already run, where the app used to
 // call it unique, and offer Deduplicate only where it changes something. That holds too where the settings name the
 // script through the home folder, which gives the pair two fingerprints, where Antigravity's settings give a tool
 // Antigravity's own name (while an event Antigravity lacks is never marked as active in Antigravity), and where both
@@ -8,13 +8,13 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { installStandIns } from "./agent-env.ts";
-import { setup, waitForDom } from "./panel-setup.ts";
+import { closePanel, openItem, setup, showDetails, waitForDom } from "./panel-setup.ts";
 
 installStandIns("sh", "echo");
 const echo = process.env.PATH!.split(path.delimiter).map((folder) => path.join(folder, process.platform === "win32" ? "echo.exe" : "echo")).find((file) => fs.existsSync(file));
 
 test("pack hooks show Duplicate, not loaded until their plugin runs them beside the same settings hooks, however those name the program or every tool, then Duplicate load, with Deduplicate only where it clears that, and Duplicate, on standby once it has the pack's hook stand by", async (t) => {
-  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+  const { dir, requests, doc, refresh, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
   }));
   const declared = (commands: Record<string, string>) => JSON.stringify({ hooks: { PreToolUse: Object.entries(commands).map(([matcher, command]) => ({ matcher, hooks: [{ type: "command", command }] })) } });
@@ -37,25 +37,23 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   const packHooks = requests["packdeck.hooks.list"]({ sourceKind: "library" });
   for (const { id, approvalHash } of packHooks) requests["packdeck.part.allow"]({ id, hash: approvalHash! });
   addSettings();
+  await showDetails(doc);
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
-  const known = ["Duplicate load", "Duplicate, not loaded", "Duplicate, on standby"];
-  const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((badge) => badge.textContent!.trim()).filter((text) => known.includes(text));
-  const shows = async (id: string, label: string, offersDeduplicate: boolean) => {
-    const card = `.hook-card[data-hook-id="${id}"]`;
-    await until(`the list shows ${label}`, () => badges(card).includes(label));
-    assert.deepEqual(badges(card), [label]);
-    doc.querySelector<HTMLButtonElement>(`${card} [data-focus-key="hook-inspect:${id}"]`)!.click();
-    const section = () => [...doc.querySelectorAll(".inspector-drawer section")].find((item) => item.textContent!.includes("Duplicate / shadow status"));
-    await waitForDom(doc, "the Inspector's duplicate section", section);
-    assert.deepEqual(badges(".inspector-drawer"), [label]);
-    assert.equal([...section()!.querySelectorAll("button")].some((item) => item.textContent!.trim() === "Deduplicate"), offersDeduplicate, `${id}: ${label}`);
-    button("Close inspector").click();
-    await waitForDom(doc, "the Inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  const known = ["Loads twice", "Another copy runs instead", "Duplicate, on standby"];
+  const row = (id: string) => doc.querySelector<HTMLElement>(`[data-hook-id="${id}"]`);
+  const says = (part: HTMLElement | null) => known.filter((words) => part?.textContent?.includes(words));
+  const shows = async (id: string, words: string, offersDeduplicate: boolean) => {
+    await until(`the row says ${words}`, () => says(row(id)).includes(words));
+    assert.deepEqual(says(row(id)), [words]);
+    const panel = await openItem(doc, row(id));
+    assert.deepEqual(says(panel), [words]);
+    assert.equal(Boolean(panel.querySelector('[data-focus-key="panel-deduplicate"]')), offersDeduplicate, `${id}: ${words}`);
+    await closePanel(doc);
   };
-  button("Refresh").click();
-  for (const { id } of packHooks) await shows(id, "Duplicate, not loaded", false);
+  await refresh();
+  for (const { id } of packHooks) await shows(id, "Another copy runs instead", false);
   write(claude, declared(before));
   for (const file of [codex, antigravity]) fs.rmSync(file);
   requests["packdeck.profile.create"]({ name: "Work" });
@@ -63,7 +61,7 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
   fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "gemini", "plugins", "pd-work"), { recursive: true });
   addSettings();
-  button("Refresh").click();
+  await refresh();
   // The settings start the pack's script directly in Claude Code for Bash, for Grep and for every tool, which the pack writes
   // as *, and in Codex for Write, which the switch left out for Claude Code alone. On Windows the agent's shell picks the
   // program for them, so Deduplicate keeps both there. It never changes Antigravity's copy.
@@ -71,19 +69,19 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   const offers: Record<string, boolean> = { "*": direct, Bash: direct, Edit: true, Glob: true, Grep: direct, Read: false, Write: direct };
   const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
   assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${kind === "installed" && matcher === "Read" ? agyRead : matcher}`)).sort());
-  for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher === agyRead ? "Read" : matcher || "*"]);
+  for (const { id, matcher } of twice) await shows(id, "Loads twice", offers[matcher === agyRead ? "Read" : matcher || "*"]);
   requests["packdeck.dedupe"]({ fix: true });
-  button("Refresh").click();
-  const after = (matcher: string) => matcher === "Read" || !offers[matcher] ? "Duplicate load" : ["Edit", "Glob"].includes(matcher) ? "Duplicate, not loaded" : "Duplicate, on standby";
+  await refresh();
+  const after = (matcher: string) => matcher === "Read" || !offers[matcher] ? "Loads twice" : ["Edit", "Glob"].includes(matcher) ? "Another copy runs instead" : "Duplicate, on standby";
   for (const { id, matcher } of packHooks) await shows(id, after(matcher || "*"), false);
 
   // Even after deleting the pack, its old Antigravity copy still runs the hook and Deduplicate cannot remove it.
   requests["packdeck.profile.remove"]({ name: "Work", pack: "guard" });
   requests["packdeck.pack.remove"]({ pack: "guard" });
-  button("Refresh").click();
+  await refresh();
   const personal = twice.find((hook) => hook.matcher === agyRead)!;
   await until("the pack is gone from Hooks", () => !doc.querySelector(`[data-hook-id="${packHooks[0].id}"]`) && doc.querySelector(`[data-hook-id="${personal.id}"]`));
-  await shows(personal.id, "Duplicate load", false);
+  await shows(personal.id, "Loads twice", false);
 });
 
 // Intent source: the report that Codex runs a hook twice after it could not install a profile again. Deduplicate must then
@@ -116,7 +114,7 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   assert.match(said(), /Deduplication applied\. 1 duplicate load and 0 shadowed items remain\. Open Home to see why\./);
 });
 test("the Hooks list and Inspector never mark a pack hook as active in Antigravity for an event Antigravity lacks", async (t) => {
-  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+  const { dir, requests, doc, refresh, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
   }));
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };
@@ -181,7 +179,7 @@ test("the Hooks list and Inspector never mark a pack hook as active in Antigravi
 // the Hooks page and Inspector flag a personal hook running that old hook and offer Deduplicate, do not flag a personal
 // hook running the edited library script instead, and clear the warning once Deduplicate rebuilds the plugin.
 test("Hooks page and Inspector mark a personal hook beside a changed pack's old Claude Code and Grok Build copies, omit false matches, and clear after Deduplicate", async (t) => {
-  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+  const { dir, requests, doc, refresh, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
   }));
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };

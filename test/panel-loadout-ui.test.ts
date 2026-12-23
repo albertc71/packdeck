@@ -5,7 +5,7 @@ import test from "node:test";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
-import { setup, waitForDom } from "./panel-setup.ts";
+import { chooseMenu, setup, waitForDom } from "./panel-setup.ts";
 
 test("Loadout view stays hidden behind a default-off Settings switch and renders per-agent cost, profile deltas, and workspace badges when enabled", async (t) => {
   const { dir, doc, dom, nav, requests } = await setup(t);
@@ -117,7 +117,7 @@ test("Loadout view stays hidden behind a default-off Settings switch and renders
 test("the matrix and the Loadout keep an agent whose folder cannot be opened and say so, instead of calling it not found or counting what it loads", {
   skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
 }, async (t) => {
-  const { dir, doc, button, nav } = await setup(t);
+  const { dir, doc, nav } = await setup(t);
   nav("settings");
   await waitForDom(doc, "the Loadout switch", () => doc.querySelector('[aria-label="Loadout view"]'));
   doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
@@ -127,20 +127,20 @@ test("the matrix and the Loadout keep an agent whose folder cannot be opened and
   const reopen = denyRead(path.join(dir, "claude"));
   try {
     nav("skills");
-    await waitForDom(doc, "the layouts", () => doc.querySelector('[data-focus-key="skills-layout:matrix"]'));
-    doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
-    button("Refresh").click();
+    await waitForDom(doc, "the View menu's button", () => doc.querySelector("#library-view"));
+    await chooseMenu(doc, "View", "Who has what");
+    await chooseMenu(doc, "View", "Refresh");
     const column = (id: string) => doc.querySelector(`[data-testid="coverage-matrix"] th[data-matrix-harness="${id}"]`);
     await waitForDom(doc, "the closed agent's column", () => column("claude")?.textContent?.includes("Can't open"));
     assert.equal(column("claude")!.getAttribute("title"), "Claude Code (Packdeck cannot open its folder)");
-    assert.equal(column("codex")!.getAttribute("title"), "Codex (detected)");
+    assert.equal(column("codex")!.getAttribute("title"), "Codex");
     assert.deepEqual([...new Set([...doc.querySelectorAll('[data-matrix-cell$="::claude"]')].map((cell) => cell.getAttribute("title")))], ["Unknown: Packdeck can't open Claude Code's folder"]);
     doc.querySelector<HTMLButtonElement>('[data-testid="matrix-show-all-agents"]')!.click();
     await waitForDom(doc, "an agent that is not here", () => column("cursor"));
     const absent = [...doc.querySelectorAll('th[data-matrix-harness]')].filter((head) => head.textContent?.includes("Not found")).length;
     doc.querySelector<HTMLButtonElement>('[data-testid="matrix-show-all-agents"]')!.click();
     await waitForDom(doc, "only the agents here", () => !column("cursor"));
-    assert.equal(doc.querySelector('[data-testid="matrix-show-all-agents"]')!.textContent, `Show all agents (+${absent})`);
+    assert.equal(doc.querySelector('[data-testid="matrix-show-all-agents"]')!.textContent, `Agents not found (${absent})`);
 
     nav("loadout");
     const tab = () => doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:claude"]');
