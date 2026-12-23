@@ -521,6 +521,8 @@ A switch uses the harness's own config where there is one: `enabled` in Antigrav
 
 You cannot disable Grok hooks enforced by policy (`requirements.toml` or `managed_config.toml` under `/etc/grok`, or signed user requirements). Hooks from library packs still need your approval of their SHA-256 hash, in the desktop Hook Inspector or with `packdeck parts allow`.
 
+`packdeck hooks` marks an approved pack hook that runs the same script as an active hook in an agent's own settings, on the same event and matcher. `active-duplicate` means that the agent loads both, so the script runs twice. `inactive-duplicate` means that no plugin loads the pack's copy for that agent, for example because Packdeck left it out of the profile.
+
 #### Testing a hook
 
 `packdeck hooks test <hook-id>` shows what a test would do without running anything. The preview has:

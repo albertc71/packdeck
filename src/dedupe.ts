@@ -1329,8 +1329,8 @@ function extractHooksFromObject(
     const expandRoot = (value: string): string =>
       pluginRoot
         ? value
-            .replaceAll("${CLAUDE_PLUGIN_ROOT}", pluginRoot)
-            .replaceAll("${PLUGIN_ROOT}", pluginRoot)
+            .replaceAll("${CLAUDE_PLUGIN_ROOT}", () => pluginRoot)
+            .replaceAll("${PLUGIN_ROOT}", () => pluginRoot)
             .replace(/\$PLUGIN_ROOT(?![A-Za-z0-9_])/g, () => pluginRoot)
         : value;
     const expandedTarget = expandRoot(rawTarget);
@@ -1383,16 +1383,18 @@ function extractHooksFromObject(
   }
 }
 
-function resolveLocalScriptBytesFromTokens(
+// baseDir is null for words that start only an installed program or a full path, where a bare name is never a file.
+export function resolveLocalScriptBytesFromTokens(
   tokens: readonly string[],
-  baseDir: string,
+  baseDir: string | null,
 ): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
   if (tokens.length === 0) return null;
   const hasInterpreter = tokens.length >= 2 && isInterpreterName(tokens[0]);
   const scriptIndex = hasInterpreter ? 1 : 0;
   const candidate = tokens[scriptIndex];
   if (!candidate || candidate.startsWith("-") || candidate.includes("${")) return null;
-  const resolved = path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
+  if (baseDir === null && !path.isAbsolute(candidate)) return null;
+  const resolved = baseDir === null || path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
   try {
     const stat = fs.statSync(resolved);
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
@@ -2453,6 +2455,41 @@ export function verifyGrokInspect(
   }
 }
 
+// The plugin folders each agent loads for the profiles. Claude Code and Codex are given Packdeck's own, and Grok Build
+// loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
+// it writes for Antigravity runs nowhere: only a copy installed there earlier counts, whose setting Packdeck may have to
+// leave as it is, so Antigravity's config and not the profile's switch says whether that copy runs.
+export function loadedPlugins(
+  home: string,
+  homes: Homes,
+  profiles: readonly Profile[],
+  warnings?: DedupeWarning[],
+): { plugins: { harness: CopyHarness; profile: Profile; slug: string; folder: string }[]; grokFallbacks: GrokFallbackStatus[] } {
+  const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
+  const recordedGrokSlugs = Object.keys(loadState(home).grokPlugins ?? {})
+    .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
+    .map((dest) => path.basename(dest));
+  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
+  const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
+  const agySettings = (readJsonSafe(path.join(homes.gemini, "config.json"), [], "antigravity", homes.userHome ?? "")?.plugins ?? {}) as Record<string, unknown>;
+  const agyDisabled = (slug: string) => agySettings[slug] === false || (agySettings[slug] as { enabled?: unknown } | undefined)?.enabled === false;
+  const generated = path.join(home, "generated", "marketplace", "plugins");
+  const places: Record<CopyHarness, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
+    claude: { root: generated, loads: (_, on) => on },
+    codex: { root: generated, loads: (_, on) => on },
+    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !agyDisabled(slug) },
+    grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
+  };
+  const plugins = COPY_HARNESSES
+    .filter((harness) => !homes.inactiveAgents?.includes(harness))
+    .flatMap((harness) => profiles.flatMap((profile) => {
+      const slug = pluginSlug(profile.name);
+      const folder = path.join(places[harness].root, slug);
+      return places[harness].loads(slug, profile.on) && fs.existsSync(folder) ? [{ harness, profile, slug, folder }] : [];
+    }));
+  return { plugins, grokFallbacks };
+}
+
 function scanPublishedPluginForHarness(
   pluginDir: string,
   profile: Profile,
@@ -2597,16 +2634,7 @@ export function runDedupeCheck(
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode);
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes);
 
-  const grokPluginsResolved = resolveGrokPluginsDir(homes.grok);
-  const grokPluginsDir = normalizePath(grokPluginsResolved);
-  const recordedGrokSlugs = Object.keys(state.grokPlugins ?? {})
-    .filter((dest) => normalizePath(path.dirname(dest)) === grokPluginsDir)
-    .map((dest) => path.basename(dest));
-  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
-
-  const grokEnabledSet = new Set(grokFallbacks.filter((item) => item.inGrokEnabled).map((item) => item.slug));
-  const grokDisabledSet = new Set(grokFallbacks.filter((item) => item.inGrokDisabled).map((item) => item.slug));
-  const generatedPluginsDir = path.join(home, "generated", "marketplace", "plugins");
+  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings);
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
@@ -2621,23 +2649,9 @@ export function runDedupeCheck(
     // Inspect actually-published plugin folders on disk so stale pre-apply duplicates are surfaced before --fix.
     if ((COPY_HARNESSES as readonly string[]).includes(spec.id)) {
       const copyHarness = spec.id as CopyHarness;
-      const publishedItems: DedupeItem[] = [];
-      for (const profile of profiles) {
-        if (!profile.on) continue;
-        const slug = pluginSlug(profile.name);
-        if (copyHarness === "grok") {
-          if (!isFolder(homes.grok) || grokDisabledSet.has(slug)) continue;
-          const grokDir = path.join(grokPluginsResolved, slug);
-          if (fs.existsSync(grokDir) && (grokEnabledSet.has(slug) || recordedGrokSlugs.includes(slug))) {
-            publishedItems.push(...scanPublishedPluginForHarness(grokDir, profile, slug, copyHarness, warnings));
-          }
-        } else {
-          const marketDir = path.join(generatedPluginsDir, slug);
-          if (fs.existsSync(marketDir)) {
-            publishedItems.push(...scanPublishedPluginForHarness(marketDir, profile, slug, copyHarness, warnings));
-          }
-        }
-      }
+      const publishedItems = plugins
+        .filter(({ harness }) => harness === copyHarness)
+        .flatMap(({ folder, profile, slug }) => scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings));
       for (const pub of publishedItems) {
         const rootMatch = selection.activeItems.find(
           (active) =>
@@ -2654,7 +2668,9 @@ export function runDedupeCheck(
             items: [rootMatch, pub],
             sameContent: rootMatch.identity.sha256 === pub.identity.sha256,
             sameRealPath: sameReal,
-            detail: `Published plugin ${pub.slug} still carries ${pub.kind} ${pub.name} for ${copyHarness} while ${copyHarness} also loads it from ${rootMatch.root}; run packdeck dedupe --fix to regenerate`,
+            detail: copyHarness === "antigravity"
+              ? `The copy of ${pub.slug} installed in Antigravity still carries ${pub.kind} ${pub.name} while Antigravity also loads it from ${rootMatch.root}; Packdeck leaves that copy in place`
+              : `Published plugin ${pub.slug} still carries ${pub.kind} ${pub.name} for ${copyHarness} while ${copyHarness} also loads it from ${rootMatch.root}; run packdeck dedupe --fix to regenerate`,
           });
         }
       }
