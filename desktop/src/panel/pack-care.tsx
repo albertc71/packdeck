@@ -98,15 +98,15 @@ export function PackCare({ packId, skills }: { packId: string; skills: boolean }
   if (!pack || !care) return <p>{packName({ packId })}</p>
   const info = installedPackInfo(pack)
   return (
-    <div className="grid gap-3">
-      <div className="flex items-center gap-2.5">
-        <div className="min-w-0 flex-1">
-          <b className="block truncate font-semibold text-foreground" title={care.title}>{care.title}</b>
-          {skills || !info ? <span className="block [overflow-wrap:anywhere]" title={pack.source}>{info ? info.compactPath : `${pack.author} · ${pack.source}`}</span> : null}
-          {skills && care.sw.total ? <span className="block">{care.sw.statusText}{care.sw.systemCount ? ` · ${care.sw.systemCount} system kept on` : ""}</span> : null}
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-3">
+      <div>
+        <div className="flex min-h-8 items-center gap-2.5">
+          <b className="min-w-0 flex-1 truncate font-semibold text-foreground" title={care.title}>{care.title}</b>
+          <PackBadge pack={pack} />
+          {skills ? <PackSwitch pack={pack} /> : null}
         </div>
-        <PackBadge pack={pack} />
-        {skills ? <PackSwitch pack={pack} /> : null}
+        {skills || !info ? <span className="block [overflow-wrap:anywhere]" title={pack.source}>{info ? info.compactPath : `${pack.author} · ${pack.source}`}</span> : null}
+        {skills && care.sw.total ? <span className="block">{care.sw.statusText}{care.sw.systemCount ? ` · ${care.sw.systemCount} system kept on` : ""}</span> : null}
       </div>
       {skills && grokOnly(pack) ? <p>These are Grok Build's own skills. Packdeck turns them off in Grok's config.toml.</p> : null}
       {pack.libraryOnly ? <p>This pack stays in the library. No profile can hold it.</p> : null}
