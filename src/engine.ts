@@ -2679,6 +2679,8 @@ export function openEngine(options: EngineOptions) {
       const staysOn = new Map<string, { name: string; why: string; readers: HarnessId[] }>();
       let leftOn: string[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
+      // Settings cannot be written without this file, so a damaged one stops the switch before any folder is moved.
+      if (configOps.length > 0) loadState(options.home);
       let rescanned = false;
       // Restore outer skills before skills inside them using their live originalPath (not quarantinePath or symlinkTarget)
       // so each folder moves back whole, and rollback re-quarantines inner skills first.
