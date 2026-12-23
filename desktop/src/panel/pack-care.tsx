@@ -11,7 +11,7 @@ import { ContentsSummary } from "./contents-summary"
 import { MENU, MENU_ITEM, MEDIUM, Refusal, Sheet, SheetEnd, SMALL } from "./home-parts"
 import { isUpdatablePack } from "./hub-shared"
 import { TYPES, type LibraryKind } from "./library-model"
-import { count, grokOnly, installedPackInfo, isWholePackMember, packSwitchState, packTitle, request, type Pack, type Profile } from "./model"
+import { count, grokOnly, installedPackInfo, isWholePackMember, packName, packSwitchState, packTitle, request, type Pack, type Profile } from "./model"
 import { usePanel, type State } from "./panel-state"
 import { PackBadge, PanelSwitch } from "./parts"
 
@@ -30,7 +30,8 @@ function usePackCare(p: Pack | undefined) {
     update: () => updates ? void run(() => request("packdeck.update", { id: p.id }), `Updating ${title}`) : actions.go("settings"),
     addTo: (profile: Profile) => void run(() => request("packdeck.profile.add", { name: profile.name, pack: p.id }), `Adding ${title} to ${profile.name}`),
     holds: (profile: Profile) => profile.members.some((m) => isWholePackMember(m) && m.packId === p.id),
-    remove: () => set({ confirmPack: p.id }),
+    // The next scan lists an agent's own folder again, so removing it would change nothing.
+    remove: p.origin === "installed" ? null : () => set({ confirmPack: p.id }),
   }
 }
 
@@ -47,61 +48,67 @@ export function PackHeading({ packId, size, kind }: { packId: string; size: numb
   const pack = packFor(packId)
   const care = usePackCare(pack)
   const info = pack ? installedPackInfo(pack) : null
+  const joining = care?.joins ? profiles : []
+  const title = packName({ packId, pack })
   const noun = TYPES.find(([id]) => id === kind)![1].toLowerCase()
+  // A pack's switch and count, and an agent's folder, are about skills alone, so no other type shows them.
+  const skills = kind === "skills"
   const sub = [
-    info ? info.compactPath : pack?.author,
+    info ? (skills ? info.compactPath : "") : pack?.author,
     pack?.commit ? `@${pack.commit.slice(0, 7)}` : "",
     pack?.libraryOnly ? "In the library only" : "",
     count(size, noun.replace(/s$/, "")),
-    care?.sw.total ? care.sw.statusText : "",
-    care?.sw.systemCount ? `${care.sw.systemCount} system kept on` : "",
+    skills && care?.sw.total ? care.sw.statusText : "",
+    skills && care?.sw.systemCount ? `${care.sw.systemCount} system kept on` : "",
   ].filter(Boolean).join(" · ")
   return (
     <div className="flex h-full items-center gap-2.5 border-b px-1 pt-3">
-      {info ? <HarnessIcon packId={packId} className="size-[18px] shrink-0" /> : <LibraryIcon className="size-[18px] shrink-0 text-muted-foreground" />}
+      {packId.startsWith("installed:") ? <HarnessIcon packId={packId} className="size-[18px] shrink-0" /> : <LibraryIcon className="size-[18px] shrink-0 text-muted-foreground" />}
       <div className="min-w-0 flex-1">
-        <h2 tabIndex={-1} data-pack-heading={packId} title={care?.title ?? packId} className="truncate text-sm leading-5 font-[650] outline-none">{care?.title ?? packId}</h2>
-        <p title={pack ? `${sub} · ${pack.source}` : sub} className="truncate text-[13px] leading-[18px] text-muted-foreground">{sub}</p>
+        <h2 tabIndex={-1} data-pack-heading={packId} title={title} className="truncate text-sm leading-5 font-[650] outline-none">{title}</h2>
+        <p title={pack && (skills || !info) ? `${sub} · ${pack.source}` : sub} className="truncate text-[13px] leading-[18px] text-muted-foreground">{sub}</p>
       </div>
       {pack && care ? (
         <>
-          <DropdownMenu>
-            <DropdownMenuTrigger render={<Button variant="ghost" size="icon" className="size-8 rounded-lg" aria-label={`More for ${care.title}`} title={`More for ${care.title}`} data-focus-key={`pack-menu:${packId}`} />}><EllipsisIcon /></DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className={MENU}>
-              {care.updatable ? <DropdownMenuItem className={MENU_ITEM} disabled={care.busy} title={care.updates ? undefined : UPDATES_OFF} onClick={care.update}>{care.updates ? "Update pack" : "Enable pack updates"}</DropdownMenuItem> : null}
-              {care.joins ? profiles.map((profile) => care.holds(profile)
-                ? <DropdownMenuItem key={profile.name} disabled className={MENU_ITEM}><span className="truncate">{`All of it is in ${profile.name}`}</span></DropdownMenuItem>
-                : <DropdownMenuItem key={profile.name} className={MENU_ITEM} disabled={care.busy} onClick={() => care.addTo(profile)}><span className="truncate">{`Add whole pack to ${profile.name}`}</span></DropdownMenuItem>) : null}
-              {care.updatable || (care.joins && profiles.length) ? <DropdownMenuSeparator /> : null}
-              <DropdownMenuItem className={MENU_ITEM} variant="destructive" disabled={care.busy} onClick={care.remove}>Remove pack</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <PackSwitch pack={pack} />
+          {care.updatable || care.remove || joining.length ? (
+            <DropdownMenu>
+              <DropdownMenuTrigger render={<Button variant="ghost" size="icon" className="size-8 rounded-lg" aria-label={`More for ${care.title}`} title={`More for ${care.title}`} data-focus-key={`pack-menu:${packId}`} />}><EllipsisIcon /></DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className={MENU}>
+                {care.updatable ? <DropdownMenuItem className={MENU_ITEM} disabled={care.busy} title={care.updates ? undefined : UPDATES_OFF} onClick={care.update}>{care.updates ? "Update pack" : "Enable pack updates"}</DropdownMenuItem> : null}
+                {joining.map((profile) => care.holds(profile)
+                  ? <DropdownMenuItem key={profile.name} disabled className={MENU_ITEM}><span className="truncate">{`All of it is in ${profile.name}`}</span></DropdownMenuItem>
+                  : <DropdownMenuItem key={profile.name} className={MENU_ITEM} disabled={care.busy} onClick={() => care.addTo(profile)}><span className="truncate">{`Add whole pack to ${profile.name}`}</span></DropdownMenuItem>)}
+                {care.remove && (care.updatable || joining.length) ? <DropdownMenuSeparator /> : null}
+                {care.remove ? <DropdownMenuItem className={MENU_ITEM} variant="destructive" disabled={care.busy} onClick={care.remove}>Remove pack</DropdownMenuItem> : null}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
+          {skills ? <PackSwitch pack={pack} /> : null}
         </>
       ) : null}
     </div>
   )
 }
 
-// The Pack part of an item's panel.
-export function PackCare({ packId }: { packId: string }) {
+// The pack in an item's panel. Its switch turns its skills on or off and nothing else, so only a skill's panel has it.
+export function PackCare({ packId, skills }: { packId: string; skills: boolean }) {
   const { packFor, hooks, subagents, mcpServers, commands, parts, partsError, actions } = usePanel()
   const pack = packFor(packId)
   const care = usePackCare(pack)
-  if (!pack || !care) return <p>{packId}</p>
+  if (!pack || !care) return <p>{packName({ packId })}</p>
   const info = installedPackInfo(pack)
   return (
     <div className="grid gap-3">
       <div className="flex items-center gap-2.5">
         <div className="min-w-0 flex-1">
           <b className="block truncate font-semibold text-foreground" title={care.title}>{care.title}</b>
-          <span className="block [overflow-wrap:anywhere]" title={pack.source}>{info ? info.compactPath : `${pack.author} · ${pack.source}`}</span>
-          {care.sw.total ? <span className="block">{care.sw.statusText}{care.sw.systemCount ? ` · ${care.sw.systemCount} system kept on` : ""}</span> : null}
+          {skills || !info ? <span className="block [overflow-wrap:anywhere]" title={pack.source}>{info ? info.compactPath : `${pack.author} · ${pack.source}`}</span> : null}
+          {skills && care.sw.total ? <span className="block">{care.sw.statusText}{care.sw.systemCount ? ` · ${care.sw.systemCount} system kept on` : ""}</span> : null}
         </div>
         <PackBadge pack={pack} />
-        <PackSwitch pack={pack} />
+        {skills ? <PackSwitch pack={pack} /> : null}
       </div>
-      {grokOnly(pack) ? <p>These are Grok Build's own skills. Packdeck turns them off in Grok's config.toml.</p> : null}
+      {skills && grokOnly(pack) ? <p>These are Grok Build's own skills. Packdeck turns them off in Grok's config.toml.</p> : null}
       {pack.libraryOnly ? <p>This pack stays in the library. No profile can hold it.</p> : null}
       <ContentsSummary
         label="Contents"
@@ -117,7 +124,7 @@ export function PackCare({ packId }: { packId: string }) {
       <div className="flex flex-wrap gap-2">
         <Button variant="outline" className={SMALL} data-focus-key={`pack-open:${packId}`} onClick={() => actions.showPack(packId)}>See the whole pack</Button>
         {care.updatable ? <Button variant="outline" className={SMALL} disabled={care.busy} title={care.updates ? "Fetch an update from this pack's source" : UPDATES_OFF} data-focus-key={`pack-update:${packId}`} onClick={care.update}>{care.updates ? "Update pack" : "Enable pack updates"}</Button> : null}
-        <Button variant="destructive" className={SMALL} disabled={care.busy} data-focus-key={`pack-remove:${packId}`} onClick={care.remove}>Remove pack</Button>
+        {care.remove ? <Button variant="destructive" className={SMALL} disabled={care.busy} data-focus-key={`pack-remove:${packId}`} onClick={care.remove}>Remove pack</Button> : null}
       </div>
     </div>
   )

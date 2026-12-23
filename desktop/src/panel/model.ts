@@ -86,6 +86,8 @@ export type Pack = {
   id: string; author: string; source: string; commit?: string; libraryOnly?: boolean; disabledOnSave?: string[]; skills: Skill[]
   refresh?: { kind: "add" | "import" | "parser" }
   manifestHome?: string
+  // An agent's own skills folder, not a copy in the library.
+  origin?: "installed"
   builtWithAi?: {
     kind: "skill" | "plugin"; agents: string[]; prompt: string; promptVersion: number; rounds: number; built: string
     localCopy?: boolean

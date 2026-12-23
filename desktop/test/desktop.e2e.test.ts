@@ -487,14 +487,15 @@ async function reveal(page: Page, row: Locator): Promise<void> {
   const list = page.locator(".library-list");
   await list.or(panelOf(page)).first().waitFor();
   if (await row.count()) return;
-  await list.evaluate((node) => { node.scrollTop = 0; });
+  // The rows at a new place are drawn a frame after the scroll, so each step, the one to the top too, waits for them.
+  const scrollTo = (step: "top" | "down") => list.evaluate((node, step) => new Promise<boolean>((done) => {
+    const from = node.scrollTop;
+    node.scrollTop = step === "top" ? 0 : from + node.clientHeight / 2;
+    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => done(node.scrollTop > from))));
+  }), step);
+  await scrollTo("top");
   while (!(await row.count())) {
-    const moved = await list.evaluate((node) => new Promise<boolean>((done) => {
-      const from = node.scrollTop;
-      node.scrollTop += node.clientHeight / 2;
-      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => done(node.scrollTop > from))));
-    }));
-    if (!moved) return row.waitFor({ timeout: 5000 });
+    if (!(await scrollTo("down"))) return row.waitFor({ timeout: 5000 });
   }
 }
 

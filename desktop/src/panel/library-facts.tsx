@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge"
 
 import { agentStatusLabel, commandStatusLabel, hookStatusLabel, mcpStatusLabel } from "./hub-shared"
 import type { LibraryEntry } from "./library-model"
-import { agentStatusText, followsSwitch, NO_READER_NOTE, packTitle, readerless, skillSwitchText, tagBadgeClass, type HarnessSkillState } from "./model"
+import { agentStatusText, followsSwitch, NO_READER_NOTE, packName, readerless, skillSwitchText, tagBadgeClass, type HarnessSkillState } from "./model"
 import { usePanel } from "./panel-state"
 import { builtLabel, builtTitle, SharedSwitchBadge } from "./parts"
 
@@ -33,7 +33,7 @@ function AgentFact({ state, name, status }: { state: HarnessSkillState; name: st
 export function EntryFacts({ entry, labels }: { entry: LibraryEntry; labels: Record<string, string> }) {
   const { packFor } = usePanel()
   const pack = packFor(entry.packId)
-  const source = entry.kind === "skills" ? entry.record.sourceLabel : pack ? packTitle(pack) : entry.packId
+  const source = entry.kind === "skills" ? entry.record.sourceLabel : packName({ packId: entry.packId, pack })
   const { duplicate, record } = entry
   const status = statusText(entry)
   const moved = entry.kind !== "skills" ? Boolean(("stashed" in record && record.stashed) || ("quarantined" in record && record.quarantined)) : entry.record.quarantined
