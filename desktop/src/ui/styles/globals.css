@@ -60,7 +60,7 @@
   --secondary: #ececef;
   --secondary-foreground: #18181b;
   --muted: #f1f1f3;
-  --muted-foreground: #6b6b75;
+  --muted-foreground: #5f5f69;
   --accent: #f1f1f3;
   --accent-foreground: #18181b;
   --destructive: #dc2626;
@@ -72,7 +72,7 @@
   --chart-2: #16a34a;
   --chart-3: #d97706;
   --chart-4: #dc2626;
-  --chart-5: #6b6b75;
+  --chart-5: #5f5f69;
   --sidebar: #f6f6f7;
   --sidebar-foreground: #52525b;
   --sidebar-primary: #4f46e5;
@@ -82,6 +82,8 @@
   --sidebar-border: #e4e4e7;
   --sidebar-ring: #4f46e5;
   --brand: #4f46e5;
+  --brand-button: #4f46e5;
+  --brand-button-hover: #4338ca;
   --brand-soft: rgba(79, 70, 229, 0.09);
   --brand-border: rgba(79, 70, 229, 0.3);
   --brand-foreground: #4338ca;
@@ -94,9 +96,9 @@
   --warning-border: rgba(217, 119, 6, 0.35);
   --warning-foreground: #92400e;
   --switch: #16a34a;
-  --switch-off: #ececef;
+  --switch-off: #dcdce1;
   --switch-thumb: #ffffff;
-  --switch-thumb-off: #52525b;
+  --switch-thumb-off: #ffffff;
 
   @variant dark {
     color-scheme: dark;
@@ -112,26 +114,26 @@
     --secondary: #26262d;
     --secondary-foreground: #ededef;
     --muted: #212126;
-    --muted-foreground: #8a8a96;
+    --muted-foreground: #a0a0ab;
     --accent: #212126;
     --accent-foreground: #ededef;
     --destructive: #ef4444;
     --destructive-foreground: #fca5a5;
-    --border: #28282f;
+    --border: #2b2b32;
     --input: #373742;
     --ring: #6366f1;
     --chart-1: #6366f1;
     --chart-2: #22c55e;
     --chart-3: #f59e0b;
     --chart-4: #ef4444;
-    --chart-5: #8a8a96;
+    --chart-5: #a0a0ab;
     --sidebar: #0c0c0e;
     --sidebar-foreground: #b4b4bd;
     --sidebar-primary: #6366f1;
     --sidebar-primary-foreground: #ffffff;
     --sidebar-accent: #1b1b1f;
     --sidebar-accent-foreground: #ededef;
-    --sidebar-border: #28282f;
+    --sidebar-border: #2b2b32;
     --sidebar-ring: #6366f1;
     --brand: #6366f1;
     --brand-soft: rgba(99, 102, 241, 0.16);
@@ -146,9 +148,9 @@
     --warning-border: rgba(245, 158, 11, 0.38);
     --warning-foreground: #fcd34d;
     --switch: #22c55e;
-    --switch-off: #26262d;
+    --switch-off: #3a3a43;
     --switch-thumb: #ffffff;
-    --switch-thumb-off: #b4b4bd;
+    --switch-thumb-off: #ededef;
   }
 }
 
@@ -189,6 +191,8 @@
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-brand: var(--brand);
+  --color-brand-button: var(--brand-button);
+  --color-brand-button-hover: var(--brand-button-hover);
   --color-brand-soft: var(--brand-soft);
   --color-brand-border: var(--brand-border);
   --color-brand-foreground: var(--brand-foreground);
@@ -226,6 +230,50 @@
     @apply bg-background font-sans text-foreground antialiased;
     font-size: 13px;
     line-height: 1.45;
+  }
+}
+
+/* A profile on Home is a small deck of cards: two more edges show behind it, and they rise in the profile's own colour
+   when it is on. */
+@layer components {
+  .deck {
+    position: relative;
+  }
+  .deck-card {
+    position: relative;
+    z-index: 1;
+    height: 156px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--card);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+    transition: border-color 180ms;
+  }
+  .deck::before,
+  .deck::after {
+    content: "";
+    position: absolute;
+    height: 24px;
+    border-radius: 12px 12px 0 0;
+    background: var(--switch-off);
+    transition: transform 180ms ease-out, background-color 180ms;
+  }
+  .deck::before {
+    inset: -12px 26px auto;
+    opacity: 0.55;
+    transform: translateY(6px);
+  }
+  .deck::after {
+    inset: -6px 13px auto;
+    transform: translateY(3px);
+  }
+  .deck[data-on]::before,
+  .deck[data-on]::after {
+    background: var(--deck);
+    transform: none;
+  }
+  .deck[data-on] > .deck-card {
+    border-color: color-mix(in srgb, var(--deck) 40%, var(--border));
   }
 }
 

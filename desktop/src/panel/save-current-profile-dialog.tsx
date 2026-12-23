@@ -33,7 +33,7 @@ const OMISSION_LABELS: Record<CurrentStateOmittedItem["reason"], string> = {
   "lost-pack": "Missing",
 }
 
-function defaultCaptureName(existing: string[]): string {
+export function defaultCaptureName(existing: string[]): string {
   const taken = new Set(existing.map((name) => name.toLowerCase()))
   if (!taken.has("current setup")) return "Current setup"
   for (let i = 2; i < 100; i++) {
@@ -83,7 +83,7 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
     void run(async () => {
       try {
         await request("packdeck.profile.capture.save", { name: trimmed, digest: preview.digest })
-        set({ view: "profiles", selected: trimmed, target: trimmed, create: false })
+        set({ view: "profiles", profileOpen: "", selected: trimmed, target: trimmed, create: false })
         onClose()
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))

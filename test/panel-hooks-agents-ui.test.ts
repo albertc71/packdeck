@@ -11,7 +11,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadProfiles, loadTags } from "../src/store.ts";
-import { panelWindow, tick, waitForDom, waitForResults } from "./panel-setup.ts";
+import { openProfile, panelWindow, tick, waitForDom, waitForResults } from "./panel-setup.ts";
 
 function writeSkill(dir: string, name: string, description: string) {
   fs.mkdirSync(dir, { recursive: true });
@@ -219,22 +219,14 @@ if (payload.includes("rm -rf")) {
 test("Sidebar and Settings render offline SVG icons for Copilot, Kimi, OpenCode, live detection, plain-English switching explanations, .agents sharing, and Grok dedupe setting", async (t) => {
   const { doc, nav, selectOption, idle, requests } = await setupHub(t);
 
-  // Sidebar footer shows inline SVG icons (not letter tiles), plain-English hover titles, and detected agents first without Native/Quarantine badge clutter
-  for (const id of ["copilot", "kimi", "opencode", "pi", "grok", "claude"]) {
-    const row = doc.querySelector(`[data-sidebar-agent="${id}"]`);
-    assert.ok(row, `Sidebar lists detected harness ${id}`);
-    assert.equal(row.querySelectorAll("svg").length, 1, `Sidebar renders offline inline SVG icon for ${id}`);
-  }
-  assert.doesNotMatch(doc.querySelector('[data-sidebar-agent="claude"]')!.textContent!, /Native|Quarantine/);
-  assert.match(doc.querySelector('[data-sidebar-agent="claude"]')!.getAttribute("title") ?? "", /settings/i);
-  assert.doesNotMatch(doc.querySelector('[data-sidebar-agent="copilot"]')!.textContent!, /Native|Quarantine/);
-  assert.match(doc.querySelector('[data-sidebar-agent="copilot"]')!.getAttribute("title") ?? "", /moves skill folders/i);
-  assert.match(doc.querySelector('[data-sidebar-agent="copilot"]')!.textContent!, /\.agents/);
-  assert.match(doc.querySelector('[data-sidebar-agent="kimi"]')!.textContent!, /\.agents/);
-  assert.match(doc.querySelector('[data-sidebar-agent="opencode"]')!.textContent!, /\.agents/);
+  // The sidebar's one agents button shows four offline icons and how many agents are ready; Settings has the full list
+  const ready = [...doc.querySelectorAll<HTMLButtonElement>("button")].find((node) => /agents ready$/.test(node.getAttribute("aria-label") ?? ""))!;
+  assert.ok(ready, "the sidebar says how many agents are ready");
+  assert.equal(ready.querySelectorAll("svg").length, 4);
 
   // Settings Agents panel shows Detected vs Not detected (the Grok Build desktop app absent), plain-English switching explanations, .agents shared, and hides Infinitary badges while crew plugin is off
-  nav("settings");
+  ready.click();
+  await waitForDom(doc, "the agents in Settings", () => doc.querySelector('[data-testid="settings-agents-panel"]'));
   const agentsPanel = doc.querySelector('[data-testid="settings-agents-panel"]')!;
   assert.ok(agentsPanel);
   for (const id of ["copilot", "kimi", "opencode"]) {
@@ -263,24 +255,21 @@ test("Sidebar and Settings render offline SVG icons for Copilot, Kimi, OpenCode,
   assert.equal(grokSelect.value, "disable-compat");
 });
 
-test("Skills | Hooks | Agents top-level switcher shares Grid/List, Quick Profile Pills, tags, batch toolbar, Deduplicate banner, and Ctrl+K", async (t) => {
+test("Skills | Hooks | Agents top-level switcher shares Grid/List, tags, batch toolbar and Ctrl+K, and Home offers Deduplicate", async (t) => {
   const { doc, dom, packdeckHome, nav, type, idle } = await setupHub(t);
 
-  nav("skills");
-  // Duplicate/shadow banner appears for shadowed shared-review (grok vs .agents)
-  const banner = doc.querySelector('[data-testid="dedupe-banner"]')!;
-  assert.ok(banner, "dedupe warning banner is visible");
-  assert.match(banner.textContent!, /shadowed item/);
+  // Home names the shadowed shared-review (Grok's own copy against .agents) once, in Needs you
+  const duplicates = await waitForDom(doc, "the duplicates row", () => doc.querySelector('[data-need="duplicates"]')).then(() => doc.querySelector('[data-need="duplicates"]')!);
+  assert.match(duplicates.textContent!, /hidden by another/);
 
   // Expand details and click Deduplicate
   doc.querySelector<HTMLButtonElement>('[data-focus-key="dedupe-details-toggle"]')!.click();
   await waitForDom(doc, "dedupe details open", () => doc.querySelector('[data-testid="dedupe-details"]'));
-  const details = doc.querySelector('[data-testid="dedupe-details"]')!;
-  assert.ok(details);
-  assert.match(details.textContent!, /shared-review/);
+  assert.match(doc.querySelector('[data-testid="dedupe-details"]')!.textContent!, /shared-review/);
   doc.querySelector<HTMLButtonElement>('[data-focus-key="dedupe-fix"]')!.click();
   await idle();
   assert.match(doc.querySelector("#messages")!.textContent!, /Deduplication/);
+  nav("skills");
 
   // Switch to Hooks tab
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
@@ -323,11 +312,11 @@ test("Skills | Hooks | Agents top-level switcher shares Grid/List, Quick Profile
   await idle();
   assert.ok(loadProfiles(packdeckHome)[0].members.some((m) => m.kind === "agent"));
 
-  // Profiles view renders added hook and subagent members cleanly
-  nav("profiles");
-  const profileDetail = doc.querySelector(".detail")!;
-  assert.match(profileDetail.textContent!, /Hooks/);
-  assert.match(profileDetail.textContent!, /Subagents/);
+  // The profile's own page lists the added hook and subagent beside its skills
+  await openProfile(doc, "Daily");
+  const inDaily = doc.querySelector('ul[aria-label="In Daily"]')!.textContent!;
+  assert.match(inDaily, /Hook, runs on/);
+  assert.match(inDaily, /Subagent/);
 
   // Ctrl+K Command Palette finds hooks, agents, and Deduplicate
   doc.defaultView!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));

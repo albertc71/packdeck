@@ -1,0 +1,155 @@
+// What Home decides from the snapshot, with no drawing in it: what a switch undoes to, what needs the person,
+// which agent has which skill, and how a clash is settled.
+import type { AgentIdentity } from "@/components/harness-icons"
+
+// Named with its extension so Node can load this file for the bounded checks.
+import { count, dedupeIssueCounts, harnessCapabilities, isSkillMember } from "./hub-shared.ts"
+import type { Clash, HarnessId, InstalledSkill, Pack, PartItem, Profile, Reload, Snapshot } from "./model"
+import type { ChangeOperation } from "./panel-state"
+
+export type ProfileSwitch = { name: string; enabled: boolean }
+// A switch waiting in the preview. back lists every profile it moves when it moves more than its own, as the Undo of
+// "Use only this profile" does.
+export type ProfileImpactRequest = { name: string; enabled: boolean; exclusive?: boolean; back?: ProfileSwitch[]; notes?: string[] }
+
+// Every profile a preview's switch moves, the ones going off first, as the engine applies them.
+export function impactSwitches(impact: ProfileImpactRequest, profiles: Profile[]): ProfileSwitch[] {
+  if (impact.back) return [...impact.back].sort((a, b) => Number(a.enabled) - Number(b.enabled))
+  const others = impact.exclusive ? profiles.filter((item) => item.name !== impact.name && item.on).map((item) => ({ name: item.name, enabled: false })) : []
+  return [...others, { name: impact.name, enabled: impact.enabled }]
+}
+
+// The opposite switches, for the profiles the switches really move.
+export function undoSwitches(switches: ProfileSwitch[], profiles: Profile[]): ProfileSwitch[] {
+  return switches.flatMap(({ name, enabled }) => {
+    const before = profiles.find((item) => item.name === name)
+    return before && before.on !== enabled ? [{ name, enabled: before.on }] : []
+  })
+}
+
+export type Need =
+  | { id: string; kind: "clash"; title: string; detail: string; clash: Clash }
+  | { id: string; kind: "approval"; title: string; detail: string; parts: PartItem[] }
+  | { id: string; kind: "duplicates"; title: string; detail: string }
+  | { id: string; kind: "reload"; title: string; detail: string; steps: Reload[] }
+
+const list = (names: string[]) => (names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0] ?? "")
+export { list as nameList }
+
+const CLASH_NOUN = { skill: "", hook: "hook ", agent: "subagent ", mcp: "tool server ", command: "command " } as const
+const NUMBER = ["No", "One", "Two", "Three", "Four", "Five"]
+
+// Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
+// Reload steps are left out while the first minute's last screen is showing them.
+export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; reloadShown?: boolean }): Need[] {
+  const needs: Need[] = []
+  const clashes = new Map<string, Clash>()
+  for (const clash of input.clashes) {
+    const key = `${clash.kind ?? "skill"}:${clash.name.toLowerCase()}`
+    const seen = clashes.get(key)
+    clashes.set(key, seen ? { ...seen, profiles: [...new Set([...seen.profiles, ...clash.profiles])] } : clash)
+  }
+  for (const [key, clash] of clashes) {
+    const n = clash.profiles.length
+    needs.push({
+      id: `clash:${key}`, kind: "clash", clash,
+      title: `${NUMBER[n] ?? n} versions of ${CLASH_NOUN[clash.kind ?? "skill"]}${clash.name}`,
+      detail: `${list(clash.profiles)} each have one. Agents use only one.`,
+    })
+  }
+  const waiting = new Map<string, PartItem[]>()
+  for (const part of input.parts) {
+    if (part.status !== "needs-yes" && part.status !== "changed") continue
+    const key = part.packId ?? part.root ?? part.id ?? part.name ?? ""
+    const group = waiting.get(key) ?? []
+    if (!group.some((other) => other.id !== undefined && other.id === part.id)) waiting.set(key, [...group, part])
+  }
+  for (const [key, parts] of waiting) {
+    const title = parts[0].packId ? input.packTitle(parts[0].packId) : undefined
+    const hooks = parts.filter((part) => part.kind === "hook").length
+    const servers = parts.filter((part) => part.kind === "server").length
+    const others = parts.length - hooks - servers
+    needs.push({
+      id: `approval:${key}`, kind: "approval", parts,
+      title: `${title ?? parts[0].packId ?? parts[0].name ?? key} wants to run code`,
+      detail: `${list([hooks && count(hooks, "hook"), servers && count(servers, "tool server"), others && count(others, "other part")].filter(Boolean) as string[])}, off until you say yes`,
+    })
+  }
+  const issues = dedupeIssueCounts(input.dedupe)
+  if (issues.hasIssues) {
+    const active = issues.activeDuplicates + issues.leakedFallbacks
+    needs.push({
+      id: "duplicates", kind: "duplicates",
+      title: active ? `${count(active, "thing")} may load twice` : issues.shadowed ? `${count(issues.shadowed, "copy", "copies")} hidden by another` : count(issues.warnings, "duplicate warning"),
+      detail: active ? "An agent can read the same item from two places." : "An agent reads only the first copy it finds.",
+    })
+  }
+  if (input.reload.length && !input.reloadShown) {
+    needs.push({
+      id: "reload", kind: "reload", steps: input.reload, detail: "",
+      title: `Tell ${input.reload.length === 1 ? input.reload[0].agent : `${input.reload.length} open agents`} about the change`,
+    })
+  }
+  return needs
+}
+
+// The agents on this computer, split by whether a profile can write to them.
+export function agentReach(agents: AgentIdentity[]): { reached: AgentIdentity[]; unreached: AgentIdentity[] } {
+  const here = agents.filter((agent) => !agent.paused && harnessCapabilities(agent).detected)
+  return { reached: here.filter((agent) => agent.profile !== "none"), unreached: here.filter((agent) => agent.profile === "none") }
+}
+
+export type CoverageRow = { name: string; have: Set<string> }
+
+// The skills already on in some agent, one row a name, with the agents that have it.
+export function installedCoverage(installed: InstalledSkill[]): CoverageRow[] {
+  const rows = new Map<string, CoverageRow>()
+  for (const item of installed) {
+    if (item.system || item.quarantined) continue
+    const on = item.states.filter((state) => state.status === "on" || state.status === "custom-external")
+    if (!on.length) continue
+    const row = rows.get(item.name) ?? { name: item.name, have: new Set<string>() }
+    for (const state of on) row.have.add(state.harness)
+    rows.set(item.name, row)
+  }
+  return [...rows.values()].sort((a, b) => a.name.localeCompare(b.name))
+}
+
+// What each agent reads now, from the engine's own account of its folders and of what profiles wrote.
+export function loadedCoverage(names: string[], dedupe: Snapshot["dedupe"], installed: InstalledSkill[]): CoverageRow[] {
+  const found = new Map(installedCoverage(installed).map((row) => [row.name, row.have]))
+  return names.map((name) => {
+    const have = new Set(found.get(name))
+    for (const agent of dedupe?.harnesses ?? []) {
+      if ([...agent.activeItems, ...agent.emittedProfileItems].some((item) => item.kind === "skill" && item.name === name)) have.add(agent.harness as HarnessId)
+    }
+    return { name, have }
+  })
+}
+
+// The set that leaves only the kept profile's version of a skill: every other profile that has one lets go of it, and
+// a profile holding the skill through its whole pack keeps the pack's other skills one by one. A pack that also brings
+// hooks, tool servers, subagents or commands cannot be split that way, so that profile is opened instead.
+export function clashChoice(keep: string, clash: Clash, profiles: Profile[], packFor: (id: string) => Pack | undefined, holdsOtherParts: (packId: string) => boolean): { operations: ChangeOperation[]; open: string | null } {
+  const operations: ChangeOperation[] = []
+  if ((clash.kind ?? "skill") !== "skill") return { operations, open: clash.profiles[0] ?? null }
+  const same = (name: string) => name.toLowerCase() === clash.name.toLowerCase()
+  for (const name of clash.profiles) {
+    if (name === keep) continue
+    const profile = profiles.find((item) => item.name === name)
+    for (const member of profile?.members ?? []) {
+      if (!isSkillMember(member)) continue
+      const id = `profile:${name}`, pack = `pack:${member.packId}`
+      if (member.skillName) {
+        if (same(member.skillName)) operations.push({ op: "remove-member", profile: id, pack, skill: member.skillName })
+        continue
+      }
+      const skills = packFor(member.packId)?.skills ?? []
+      if (!skills.some((skill) => same(skill.name))) continue
+      if (holdsOtherParts(member.packId)) return { operations: [], open: name }
+      operations.push({ op: "remove-member", profile: id, pack })
+      for (const skill of skills) if (!same(skill.name)) operations.push({ op: "add-member", profile: id, pack, skill: skill.name, ...(skill.relativePath ? { relativePath: skill.relativePath } : {}) })
+    }
+  }
+  return { operations, open: operations.length ? null : clash.profiles.find((name) => name !== keep) ?? null }
+}

@@ -76,14 +76,12 @@ function sidebar() {
   return page.evaluate(() => {
     const container = document.querySelector("[data-slot=sidebar-container]")!;
     const rect = container.getBoundingClientRect();
-    const badge = document.querySelector("[data-slot=packdeck-brand] [data-slot=badge]")!;
     const brandName = document.querySelector("[data-slot=packdeck-brand] b")!;
     const logo = document.querySelector("[data-slot=packdeck-brand] svg")!.getBoundingClientRect();
     return {
       state: document.querySelector<HTMLElement>("[data-slot=sidebar]")!.dataset.state,
       shown: getComputedStyle(container).display !== "none" && rect.left === 0 && rect.width > 0,
       width: rect.width,
-      badgeShown: getComputedStyle(badge).display !== "none",
       nameClipped: brandName.scrollWidth > brandName.clientWidth,
       logo: [logo.width, logo.height],
       // The page, the gallery's scrolling pane and each table must not scroll sideways.
@@ -95,11 +93,11 @@ function sidebar() {
 
 test("at the 760 px minimum the sidebar stays in the window, and collapses to a rail with only the logo", async () => {
   const open = await sidebar();
-  assert.deepEqual(open, { state: "expanded", shown: true, width: 212, badgeShown: true, nameClipped: false, logo: [18, 18], sideways: 0 });
+  assert.deepEqual(open, { state: "expanded", shown: true, width: 208, nameClipped: false, logo: [26, 26], sideways: 0 });
   await page.locator("[data-slot=sidebar-trigger]").click();
-  await page.waitForFunction(() => document.querySelector("[data-slot=sidebar-container]")!.getBoundingClientRect().width === 48);
+  await page.waitForFunction(() => document.querySelector("[data-slot=sidebar-container]")!.getBoundingClientRect().width === 60);
   const rail = await sidebar();
-  assert.deepEqual(rail, { state: "collapsed", shown: true, width: 48, badgeShown: false, nameClipped: false, logo: [18, 18], sideways: 0 });
+  assert.deepEqual(rail, { state: "collapsed", shown: true, width: 60, nameClipped: false, logo: [26, 26], sideways: 0 });
   await page.locator("[data-slot=sidebar-trigger]").click();
 });
 
