@@ -236,11 +236,12 @@ test("a switch shows Undo for 6 seconds, and Undo is the opposite switch", async
   await waitForDom(doc, "the message leaves", () => !message());
 });
 
-async function skillCard(t: TestContext, key: string) {
+async function skillCard(t: TestContext, key: string, root = "claude") {
   const panel = await setup(t, undefined, (dir) => {
-    writeSkill(path.join(dir, "claude", "skills"), "commit-message");
-    return { homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"),
-      skillRoots: [{ id: "claude", path: path.join(dir, "claude", "skills"), harnesses: ["claude"], configHarnesses: ["claude"] }] } };
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    for (const home of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(home, { recursive: true });
+    writeSkill(homes.skillRoots.find((item) => item.id === root)!.path, "commit-message");
+    return { homes };
   });
   const sixSeconds = holdUndoTimer(panel.dom.window as unknown as Window & typeof globalThis);
   panel.refresh();
@@ -276,15 +277,56 @@ test("Undo of an installed skill's switch puts it back", async (t) => {
   const { doc, requests, sixSeconds, card } = await skillCard(t, "installed:claude:commit-message");
   const status = () => requests["packdeck.snapshot"]().installed.find((item) => item.name === "commit-message")!.states.map((state) => state.status);
   const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
-  assert.deepEqual(status(), ["on"]);
+  // Claude Code and Grok Build both read Claude Code's folder.
+  assert.deepEqual(status(), ["on", "on"]);
   card().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
   await waitForDom(doc, "Undo", () => message() === "commit-message is offUndo");
-  assert.deepEqual(status(), ["off-packdeck"]);
+  assert.deepEqual(status(), ["off-packdeck", "off-packdeck"]);
   doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
   await waitForDom(doc, "the undone switch", () => message() === "commit-message is onUndo");
-  assert.deepEqual(status(), ["on"]);
+  assert.deepEqual(status(), ["on", "on"]);
   sixSeconds();
   await waitForDom(doc, "the message leaves", () => !doc.querySelector('[data-testid="undo-message"]'));
+});
+
+// The bug behind these two: the message called a skill off while agents still had it, from a second folder or because,
+// as README.md says, a profile that is on gives its copy in the step that switches the person's own one off.
+test("switching off one of two copies of a skill says which agents still have the other", async (t) => {
+  const { dir, doc, requests, refresh, card } = await skillCard(t, "installed:claude:commit-message");
+  writeSkill(path.join(dir, "home", ".codex", "skills"), "commit-message");
+  refresh();
+  await waitForDom(doc, "both copies", () => doc.querySelector('#app[aria-busy=false] .skill-card[data-skill-key="installed:codex:commit-message"]'));
+  card().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  await waitForDom(doc, "Undo", () => doc.querySelector('#app[aria-busy=false] [data-testid="undo-message"]'));
+  assert.deepEqual(requests["packdeck.snapshot"]().skillsLoaded.codex, ["commit-message"]);
+  assert.equal(doc.querySelector('[data-testid="undo-message"]')!.textContent, "commit-message is off here, but Codex still has itUndo");
+});
+
+// Grok Build's own setting goes by the skill's name and Antigravity's by its folder's name, so each holds off the
+// profile's copy too, and only for the agent whose setting the switch changed.
+for (const [root, keeps, said] of [
+  ["claude", ["claude", "codex", "antigravity"], "Claude Code, Codex and Antigravity keep it"],
+  ["gemini", ["claude", "codex", "grok"], "Claude Code, Codex and Grok Build keep it"],
+] as const) test(`switching off your own copy in the ${root} folder names the profile that still gives the skill and the agents that keep it`, async (t) => {
+  const { doc, requests, refresh, card } = await skillCard(t, `installed:${root}:commit-message`, root);
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: `installed:${root}`, skill: "commit-message" });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  refresh();
+  await waitForDom(doc, "the card", () => card()?.querySelector('button[role="switch"]:not([disabled])'));
+  card().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
+  await waitForDom(doc, "Undo", message);
+  const { installed, skillsLoaded } = requests["packdeck.snapshot"]();
+  assert.deepEqual(new Set(installed.find((item) => item.name === "commit-message")!.states.map((state) => state.status)), new Set(["off-packdeck"]));
+  assert.deepEqual((["claude", "codex", "antigravity", "grok"] as const).filter((agent) => skillsLoaded[agent]?.includes("commit-message")), keeps);
+  assert.equal(message(), `Your own copy of commit-message is off. Daily still gives it, so ${said}.Undo`);
+
+  await openProfile(doc, "Daily");
+  const marks = () => doc.querySelector('[aria-label="In Daily"] li [role="img"]')!;
+  await waitForDom(doc, "the agents beside the skill", marks);
+  assert.equal(marks().getAttribute("aria-label"), said.replace(" keep it", "").replace(" and ", ", "));
+  assert.doesNotMatch(marks().className, /opacity-35|grayscale/, "marks of agents that have the skill are not dimmed");
 });
 
 test("Undo of Use only this profile turns the others back on together", async (t) => {
