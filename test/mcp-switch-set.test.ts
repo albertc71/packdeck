@@ -29,7 +29,7 @@ function setUp(root: string) {
     postgres: { command: "postgres-mcp", args: ["--read-only"] },
     sentry: { type: "http", url: "https://mcp.sentry.dev/mcp" },
   } }, null, 2)}\n`);
-  write(path.join(homes.codex, "config.toml"), '# my servers\n[mcp_servers.docs]\ncommand = "docs-server"\n\n[mcp_servers.search]\ncommand = "search-server"\nenabled = false\n');
+  write(path.join(homes.codex, "config.toml"), '# my servers\n[mcp_servers.docs]\ncommand = "docs-server"\n\n[mcp_servers.search]\ncommand = "search-server"\nenabled = false\n\n[mcp_servers.logs]\ncommand = "logs-server"\n');
   const pack = path.join(homes.packdeck, "library", "release-kit");
   const files = path.join(pack, "files");
   write(path.join(files, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "release-kit" }));
@@ -77,6 +77,9 @@ test("bounded check: a set of servers switched together leaves what switching th
   const reset = (root: string) => {
     fs.rmSync(root, { recursive: true, force: true });
     fs.cpSync(start, root, { recursive: true });
+    // The ownership record names each settings file by its full path.
+    const record = path.join(defaultHomes(root).packdeck, "disabled-mcp.json");
+    fs.writeFileSync(record, fs.readFileSync(record, "utf8").replaceAll(JSON.stringify(start).slice(1, -1), () => JSON.stringify(root).slice(1, -1)));
   };
   setUp(start);
   const seed = open(start);
@@ -84,12 +87,15 @@ test("bounded check: a set of servers switched together leaves what switching th
   const hash = seed.mcpServers().find((server) => server.name === "changelog")!.approvalHash!;
   const runner = seed.mcpServers().find((server) => server.name === "runner")!;
   assert.equal(runner.approvalStatus, "refused");
-  const [github, postgres, docs, search, changelog] = ["github", "postgres", "docs", "search", "changelog"].map(idOf);
+  const [github, postgres, docs, search, changelog, sentry, logs] = ["github", "postgres", "docs", "search", "changelog", "sentry", "logs"].map(idOf);
+  // Two servers are already off through Packdeck when a set starts.
+  for (const id of [sentry, logs]) assert.ok(seed.toggleMcpServer(id, false).changed);
   const actions: Item[] = [
     { id: github, enabled: false }, { id: github, enabled: true }, { id: postgres, enabled: false },
     { id: docs, enabled: false }, { id: docs, enabled: true }, { id: search, enabled: true },
     { id: changelog, enabled: true, approvalHash: hash }, { id: changelog, enabled: true, approvalHash: "0".repeat(64) }, { id: changelog, enabled: false },
     { id: runner.id, enabled: true, approvalHash: runner.approvalHash! }, { id: "claude-json:mcp:gone", enabled: false },
+    { id: sentry, enabled: true }, { id: sentry, enabled: false }, { id: logs, enabled: true }, { id: logs, enabled: false },
   ];
   // Every set of up to two actions, and every set of three from the five where one switch can change what the next finds.
   const again = [0, 1, 6, 8, 9].map((index) => actions[index]);
@@ -98,7 +104,7 @@ test("bounded check: a set of servers switched together leaves what switching th
     ...actions.flatMap((a) => actions.map((b) => [a, b])),
     ...again.flatMap((a) => again.flatMap((b) => again.map((c) => [a, b, c]))),
   ];
-  assert.equal(sets.length, 11 + 121 + 125);
+  assert.equal(sets.length, 15 + 225 + 125);
   for (const items of sets) {
     roots.forEach(reset);
     const one = oneAtATime(open(roots[0]), items);
