@@ -143,7 +143,8 @@ export function packAuthor(root: string, fallback: string): { author: string; pl
 }
 
 // The list passes over links, since one can lead to a file outside the skill's folder. links, when given, receives each
-// one passed over, so that a caller who copies the skill can say what it left out.
+// one passed over, so that a caller who copies the skill can say what it left out. A name in SKIP is in neither, linked
+// or not.
 export function listSkillFiles(directory: string, links?: string[]): string[] {
   const inSkill = (file: string) => path.relative(directory, file).replaceAll("\\", "/");
   return walk(directory, false, undefined, links && { passedOver: (link) => links.push(inSkill(link)) }).map(inSkill).sort();
