@@ -5,6 +5,7 @@
 // guessed": no screen calls a pack's part inactive or asks for a first profile while the profiles are only unread.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { hookedLibrary } from "./hooked-library.ts";
 import { panelWindow, waitForDom } from "./panel-setup.ts";
@@ -93,3 +94,45 @@ for (const [name, notice, what] of [["profiles.json", "profiles-error", "a list 
     }
   });
 }
+
+// VISION.md: "A switch that fails part way is undone, or its error names each copy that still holds the change." The
+// window asks for the agents' own skills first and the library's second, and a Cursor skill only needs its folder moved.
+test("Disable or Enable that a damaged state.json stops half way names the skill already switched and keeps its reload step", async (t) => {
+  const { dom, mount } = panelWindow(t);
+  const doc = dom.window.document;
+  const { engine, requests, homes, at } = hookedLibrary(t);
+  fs.rmSync(homes.grok, { recursive: true });
+  const cursorSkills = path.join(homes.cursor, "skills");
+  fs.mkdirSync(path.join(cursorSkills, "incident-report"), { recursive: true });
+  fs.writeFileSync(path.join(cursorSkills, "incident-report", "SKILL.md"), "---\nname: incident-report\ndescription: Writes up an incident from its timeline\n---\n\nRead the project's instructions first.\n");
+  engine.scan();
+  const file = at("state.json"), saved = fs.readFileSync(file, "utf8");
+  const own = "installed:cursor:incident-report", library = "team:skills/test-first";
+  const card = (key: string) => doc.querySelector(`.skill-card[data-skill-key="${key}"]`);
+  const on = (key: string) => card(key)?.querySelector('[role="switch"]')?.getAttribute("aria-checked") === "true";
+  const press = async (action: string) => {
+    [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((node) => node.textContent?.trim() === action)!.click();
+    await waitForDom(doc, `${action} ends`, () => doc.querySelector("#app[aria-busy=false]"));
+    return doc.querySelector("#messages .error")?.textContent ?? "";
+  };
+  const reload = () => [...doc.querySelectorAll("#messages .chip")].map((node) => node.textContent);
+
+  fs.writeFileSync(file, "{}\n");
+  mount(async (request, input) => requests[request](input));
+  await waitForDom(doc, "the window", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="nav:skills"]'));
+  doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
+  await waitForDom(doc, "both skills", () => card(own) && card(library));
+  for (const key of [own, library]) card(key)!.querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  await waitForDom(doc, "the batch bar", () => doc.querySelector(".batch-toolbar"));
+  for (const [action, now, there] of [["Disable", "off", []], ["Enable", "on", ["incident-report"]]] as const) {
+    assert.equal(await press(action), `incident-report is now ${now}, but the selected library skills did not switch: state.json is not a record of changed agent settings; fix it or put back a working copy in the Packdeck folder`);
+    assert.deepEqual(fs.readdirSync(cursorSkills), there);
+    assert.deepEqual([on(own), on(library)], [now === "on", true], "each card shows what its skill is now");
+    assert.deepEqual(reload(), ["Cursor new session"]);
+    doc.querySelector<HTMLElement>('[aria-label="Dismiss reload notice"]')!.click();
+    await waitForDom(doc, "no reload step", () => !reload().length);
+  }
+  fs.writeFileSync(file, saved);
+  assert.equal(await press("Disable"), "");
+  assert.deepEqual([on(own), on(library)], [false, false]);
+});
