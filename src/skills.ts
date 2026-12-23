@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES, type FrontMatter } from "./front-matter.ts";
-import type { HarnessId, SkillRecord } from "./types.ts";
+import type { HarnessId, QuarantineEntry, SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
 
@@ -138,19 +138,28 @@ export function listSkillFiles(directory: string): string[] {
   return walk(directory).map((file) => path.relative(directory, file).replaceAll("\\", "/")).sort();
 }
 
-// movedFrom answers where the skill's folder was before a switch moved it, asked only for a link that leads nowhere: a
-// relative link that leads out of the folder still leads to its file from there.
-export function readSkillFile(directory: string, relative: string, movedFrom?: () => string | undefined): string {
+// switchedOff answers the record of a skill that is switched off, asked only when the file is not found. A switch moves
+// the skill's folder, or removes the link to it, so links are then followed as they led before: a path into the old
+// place leads into this folder, and a relative link in a moved folder starts from the old place.
+export function readSkillFile(directory: string, relative: string, switchedOff?: () => QuarantineEntry | undefined): string {
   let target = path.resolve(directory, relative);
   const root = path.resolve(directory);
   if (target !== root && !target.startsWith(root + path.sep)) {
     throw new Error("that file is outside the skill");
   }
   let found = fs.statSync(target, { throwIfNoEntry: false });
-  if (!found && fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
-    const before = movedFrom?.();
-    if (before) {
-      target = path.resolve(before, path.dirname(relative), fs.readlinkSync(target));
+  const record = found ? undefined : switchedOff?.();
+  if (record) {
+    const before = path.resolve(record.originalPath);
+    const swap = (file: string, from: string, to: string) => file.startsWith(from + path.sep) ? to + file.slice(from.length) : file;
+    // Links can lead in a circle, so no more are followed than Linux itself follows.
+    for (let links = 0; !found && links < 40; links++) {
+      // The deepest part that is there: a link that leads nowhere, or else the folder that lacks the file.
+      let link = target;
+      while (!fs.lstatSync(link, { throwIfNoEntry: false }) && link !== path.dirname(link)) link = path.dirname(link);
+      if (!fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) break;
+      const from = path.dirname(record.isSymlink ? link : swap(link, root, before));
+      target = swap(path.resolve(from, fs.readlinkSync(link), path.relative(link, target)), before, root);
       found = fs.statSync(target, { throwIfNoEntry: false });
     }
   }
