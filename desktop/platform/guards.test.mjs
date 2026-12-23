@@ -41,8 +41,10 @@ const suites = [
   { target: 'package', suite: 'e2e', exe: 'linux-unpacked/packdeck', pass: 'ok 6 - the packaged app carries every configured fuse' },
 ];
 
-test('Linux accepts only the matching OS and source-only skips, never missing tools', () => {
+// PACK-586: the offline boundary has no session bus, so the tray test alone may skip there for want of its tools.
+test('Linux accepts only the matching OS and source-only skips, and missing tools only for the tray test', () => {
   const records = {
+    any: ['ok 41 - PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine # SKIP needs dbus-daemon and python3 with PyGObject'],
     root: [
       'ok 587 - Ask can open the same private store during another Windows first-use setup # SKIP',
       'ok 588 - Ask history and capacity scans survive Windows first-use candidate cleanup # SKIP',
@@ -56,8 +58,12 @@ test('Linux accepts only the matching OS and source-only skips, never missing to
       "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
       'ok 4 - Escape dismisses the inspector while its file is still loading # SKIP holds a built file of the unpacked app',
       'ok 5 - a screen whose file cannot load says so and leaves the panel usable # SKIP breaks built files of the unpacked app',
+      "ok 7 - a switch and each file change reach a large library's panel as changes alone, equal to a fresh read # SKIP records in a built file of the unpacked app",
+      "ok 8 - after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk # SKIP records in a built file of the unpacked app, and finds the engine's process in /proc",
+      'ok 9 - crew badges, Loadout, Codex states and servers switched together show what a fresh read of the files gives # SKIP records in a built file of the unpacked app',
     ],
     never: [
+      'ok 42 - another desktop journey # SKIP needs dbus-daemon and python3 with PyGObject',
       "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
       'ok 847 - the CLI shows the destination without fetching and refuses any other one # SKIP the isolated worker is not built',
       'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP this computer refuses unprivileged user namespaces',
@@ -71,7 +77,7 @@ test('Linux accepts only the matching OS and source-only skips, never missing to
   for (const { target, suite, pass, exe } of suites) {
     for (const [allowed, rows] of Object.entries(records)) for (const row of rows) {
       const check = skip => report([pass, clipboard, skip, '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, exe, undefined, 'linux');
-      if (target === allowed) assert.doesNotThrow(() => check(row), row);
+      if (target === allowed || (allowed === 'any' && suite === 'e2e')) assert.doesNotThrow(() => check(row), row);
       else assert.throws(() => check(row), /unexpected skip/, row);
       assert.throws(() => check(row + ' (unexpected reason)'), /unexpected skip/, row);
     }
@@ -90,6 +96,7 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
       "ok 433 - a plugins folder that is a dangling link keeps the copy's settings and record on restore # SKIP links cannot be made here",
     ],
     any: [
+      'ok 41 - PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine # SKIP the tray test runs only on Linux',
       'ok 502 - a command record holding a file Packdeck did not write outlasts its command # SKIP the watcher runs only on macOS and Linux',
       "ok 274 - packdeck send exits with the unconfirmed-stop error when claude's process group cannot be ended # SKIP needs macOS or Linux",
       'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',
@@ -388,6 +395,41 @@ test('a stage that outlives its limit fails even if it exits 0, and one with no 
   // The same command with time left does write its marker, so the missing marker above means it never started.
   const control = runStage(1_800_000, process.execPath, write, { encoding: 'utf8' }, Date.now() + 60_000);
   assert.deepEqual([control.timedOut, control.failed, control.status, fs.readFileSync(marker, 'utf8')], [false, false, 0, 'started']);
+});
+
+// A Windows round failed with EBUSY on the installed app's second start: the journey read the port file as soon as it
+// existed, while it was still open. The rule: whatever part of the file is written so far, and while Windows refuses to
+// share it, the journey keeps waiting, and it connects only to the address the app wrote in full.
+test('the journey takes the debugging address only once the port file is whole and can be read', async t => {
+  const { debuggerEndpoint } = await import('./endpoint.mjs');
+  const { tmpdir } = await import('node:os');
+  const folder = fs.mkdtempSync(`${tmpdir()}/endpoint-`);
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  const win = process.platform === 'win32';
+  // Chromium 156 opens the file with no sharing on Windows. libuv's UV_FS_O_EXLOCK does the same there, and Node has no
+  // name for it.
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (win ? 0x10000000 : 0);
+  const written = '43481\n/devtools/browser/f3ae8531-8c80-4380-8eb4-3d3d677dbcd1'; // as Electron 45.6.1 wrote it
+  for (let cut = 0; cut <= written.length; cut++) {
+    const file = path.join(folder, `${cut}`);
+    let held;
+    const steps = [
+      () => {
+        held = fs.openSync(file, flags);
+        fs.writeSync(held, written.slice(0, cut));
+        if (win) assert.throws(() => fs.readFileSync(file), { code: 'EBUSY' });
+      },
+      () => {
+        fs.writeSync(held, written.slice(cut));
+        fs.closeSync(held);
+        held = undefined;
+      },
+    ];
+    // The wait asks whether the app still runs after each look that found no address, so the writer moves on exactly then.
+    const endpoint = await debuggerEndpoint(file, () => { steps.shift()(); return true; }, 1)
+      .finally(() => { if (held !== undefined) fs.closeSync(held); });
+    assert.equal(endpoint, 'ws://127.0.0.1:43481/devtools/browser/f3ae8531-8c80-4380-8eb4-3d3d677dbcd1', `cut at ${cut}`);
+  }
 });
 
 test('staged reads optional upgradeFrom only for Windows exe manifests', async t => {
