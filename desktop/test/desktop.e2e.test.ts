@@ -817,7 +817,7 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   assert.match(await locked.innerText(), /Locked[\s\S]*Unreadable/);
   assert.equal(await locked.getByRole("switch", { name: "Toggle release-notes" }).isDisabled(), true);
   assert.equal(await skills.filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).isEnabled(), true);
-  assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the file is not named a second time as a duplicate check's warning");
+  assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the file a second time as a duplicate check's warning");
   await shot(page, "unreadable-skill-skills");
 
   // A whole agent's skills folder, because the duplicate check warns about that one too.
@@ -832,7 +832,7 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
     assert.match(await folderNotice.innerText(), /1 skill folder could not be opened/);
     assert.ok((await folderNotice.innerText()).includes(closed), "the notice names the folder");
     assert.deepEqual(await skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).sort()), ["installed:claude:release-notes", "installed:claude:ub-mode"]);
-    assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
+    assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "the folder is not named a second time as a duplicate check's warning");
     await shot(page, "unopened-folder-skills");
   } finally {
     reopen();
@@ -1429,7 +1429,9 @@ journey("the first minute shares installed skills by keyboard alone, and the fir
       assert.ok(sizes[0] >= 12 && sizes.length <= 6, `text sizes at ${width} px: ${sizes}`);
       assert.equal(wide, false, `nothing is cut off at ${width} px`);
     }
+    // The check for motion further on must not meet the sidebar still sliding from this change of width.
     await page.setViewportSize({ width: 1180, height: 760 });
+    await settled(page);
   };
   // Reaches a control as a person at the keyboard does, one Tab at a time.
   const tabTo = async (key: string) => {
@@ -3942,22 +3944,26 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
   await named.waitFor();
   assert.match(await named.innerText(), /Fetch from catalog\.example\.org[\s\S]*code:catalog v1\.0\.0[\s\S]*Nothing has been fetched[\s\S]*https:\/\/catalog\.example\.org\/skills\.zip/);
   await capture("parser-choice", named);
+  // The dialog says why it refused, and nothing says it a second time behind it.
+  const refusal = async (words: RegExp) => {
+    await page.getByRole("dialog").getByRole("alert").filter({ hasText: words }).waitFor();
+    assert.equal(await page.locator("#messages .error").count(), 0);
+  };
   const drafts = async () => (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).length;
   const before = await drafts();
   cli("deny", "code:catalog");
   await named.getByRole("button", { name: "Fetch and review" }).click();
-  await idle(page);
-  assert.match(await errorText(page), /Review this installation/);
+  await refusal(/Review this installation/);
   assert.equal(await drafts(), before);
   // The withdrawn parser stays chosen: neither the link nor a folder goes to Packdeck until the person says so.
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await form.getByRole("option", { name: "code:catalog (not available)" }).waitFor({ state: "attached" });
   assert.equal(await form.getByRole("combobox").inputValue(), "code:catalog");
   await click(page, "Show destination");
-  assert.match(await errorText(page), /code:catalog is not available/);
+  await refusal(/code:catalog is not available/);
   await form.getByLabel("Link or folder").fill(path.join(root, "matt"));
   await click(page, "Show destination");
-  assert.match(await errorText(page), /A parser reads links only/);
+  await refusal(/A parser reads links only/);
   assert.equal(await drafts(), before);
   await form.getByRole("combobox").selectOption("");
   await form.getByRole("button", { name: "Stage for review" }).waitFor();
