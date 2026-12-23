@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input"
 import { MENU, MENU_ITEM, SMALL } from "./home-parts"
 import { canAddAgentToProfile, canAddCommandToProfile, canAddHookToProfile, canAddMcpToProfile, firstToggleableAgentHarness, selectBatchHookTargets, switchesSharedFolder } from "./hub-shared"
 import type { LibraryEntry, LibraryKind } from "./library-model"
-import { agentList, count, grokOnly, restorable, type HarnessId, type Profile, type ProfileMemberKind } from "./model"
+import { agentList, count, grokOnly, keptInPlace, restorable, type HarnessId, type Profile, type ProfileMemberKind } from "./model"
 import { NOT_PICKING, usePanel, type Panel } from "./panel-state"
 import type { Holder } from "./skill-switches"
 
@@ -28,9 +28,11 @@ function skillBatch(items: Picked<"skills">, all: LibraryEntry[], selected: Set<
   const installedTargets = installedItems.map(target)
   // A folder no found agent reads that Packdeck moved can only be put back, which Turn on does for every agent at once.
   const restoreTargets = only ? [] : items.filter((item) => item.installed && !item.system && restorable(item)).map(target)
-  // Nothing switches these; they are sent along so the report names each one it left out.
-  const unreadTargets = items
-    .filter((item) => item.installed?.unreadable && !item.system && item.states.some((s) => !only || s.harness === only)).map(target)
+  // Nothing switches these; they are sent along so the report names each one it left out. A skill that a closed folder
+  // keeps in place is named by Turn off alone, since Turn on moves nothing.
+  const leftOutTargets = items
+    .filter((item) => item.installed && !item.system && !installedItems.includes(item) &&
+      (keptInPlace(item.installed, only) || (item.installed.unreadable && item.states.some((s) => !only || s.harness === only)))).map(target)
   const libraryItems = items.filter((item) => !item.installed && !item.pack.libraryOnly && !item.system && (!only || item.harnesses.includes(only)))
   const switchable = state.data?.batchLibrarySwitch !== "off" ? libraryItems : []
   const libraryTargets = switchable.map((item) => ({ name: item.name, packId: item.packId, ...(only ? { harness: only } : {}) }))
@@ -83,8 +85,8 @@ function skillBatch(items: Picked<"skills">, all: LibraryEntry[], selected: Set<
   if (skipped > 0) notes.push({ quiet: true, text: `${count(skipped, "library skill")} skipped. Allow this in Settings, Batch switch library skills.` })
   const some = installedTargets.length > 0 || libraryTargets.length > 0
   return {
-    on: some || restoreTargets.length ? () => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets, ...unreadTargets], libraryTargets, true) : null,
-    off: some ? () => actions.toggleSkillsBatch([...installedTargets, ...unreadTargets], libraryTargets, false) : null,
+    on: some || restoreTargets.length ? () => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets, ...leftOutTargets], libraryTargets, true) : null,
+    off: some ? () => actions.toggleSkillsBatch([...installedTargets, ...leftOutTargets], libraryTargets, false) : null,
     notes,
     everyAgent: shared > 0,
     members: () => items.filter((item) => !grokOnly(item.pack) && !item.pack.libraryOnly && !item.system)
