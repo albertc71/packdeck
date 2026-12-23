@@ -553,6 +553,27 @@ export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile
 export const readerless = (item: Pick<InstalledSkill, "states">) => !item.states.length
 export const restorable = (item: Pick<InstalledSkill, "states" | "quarantined">) => readerless(item) && item.quarantined
 
+// Whether an installed skill's one switch is drawn as on, in the list and in the inspector.
+export const installedOn = (item: Pick<InstalledSkill, "states" | "quarantined">) => {
+  if (readerless(item)) return !item.quarantined
+  const toggleable = item.states.filter((s) => s.canToggle)
+  return toggleable.length > 0
+    ? toggleable.some((s) => s.status === "on" || s.status === "custom-external")
+    : item.states.some((s) => s.status === "on")
+}
+
+// Why no switch reaches an installed skill, one line for each reason, naming its agents when the reasons differ. Empty
+// for a skill with a switch to press, which includes one that only a link to another skill keeps in place.
+export function lockReasons(item: Pick<InstalledSkill, "states">, labels: Record<string, string>): string[] {
+  if (item.states.some((s) => s.canToggle) || keptByLink(item)) return []
+  const agents = new Map<string, string[]>()
+  for (const s of item.states) {
+    const reason = s.detail ?? "Read-only"
+    agents.set(reason, [...(agents.get(reason) ?? []), labels[s.harness] ?? s.harness])
+  }
+  return [...agents].map(([reason, names]) => agents.size > 1 ? `${names.join(", ")}: ${reason}` : reason)
+}
+
 export function packSwitchState(
   p: Pack,
   installed: InstalledSkill[],

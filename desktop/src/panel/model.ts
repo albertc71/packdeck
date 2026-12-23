@@ -11,8 +11,8 @@ import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
-import { followsSwitch, hubTabShown, inProfile, isSkillMember, isWholePackMember, keptByLink, keptInPlace, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
-export { followsSwitch, hubTabShown, inProfile, isSkillMember, isWholePackMember, keptByLink, keptInPlace, packSwitchState, readerless, restorable, skillSwitchText }
+import { followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
+export { followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText }
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
@@ -434,9 +434,6 @@ export function buildCatalogSkills(
     }
     const info = installedPackInfo(pack)
     const toggleable = item.states.filter((s) => s.canToggle)
-    const isOn = toggleable.length > 0
-      ? toggleable.some((s) => s.status === "on" || s.status === "custom-external")
-      : readerless(item) ? !item.quarantined : item.states.some((s) => s.status === "on")
     add({
       key: item.key,
       name: item.name,
@@ -454,7 +451,7 @@ export function buildCatalogSkills(
       quarantined: item.quarantined,
       isSymlink: Boolean(item.isSymlink),
       canToggle: toggleable.length > 0 || restorable(item),
-      isOn,
+      isOn: installedOn(item),
       hasExternalOff: item.states.some((s) => s.status === "off-external"),
       tags: tagsMap[item.key] ?? [],
       copies: 1,
