@@ -1,4 +1,4 @@
-"""Keep public logs to fixed status records. Only the summary may also carry an encrypted root report for the owner."""
+"""Keep public logs to fixed status records. Only the summary may also carry an encrypted test report for the owner."""
 import json
 import os
 from pathlib import Path
@@ -11,6 +11,9 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).parent))
 from prepare import prepare
 from output import checked
+
+# The stages whose failed tests the check names privately.
+SUITES = ('guards', 'worker', 'portable-release', 'root', 'icons', 'ui', 'e2e')
 
 
 def target():
@@ -82,8 +85,8 @@ def publish(result, out, failures, tree):
             record = checked(line)
             print(record, flush=True)
             print('    ' + record, file=out)
-    if result.returncode and 'CHECK failed root' in result.stdout.splitlines():
-        print('\nRoot failure assigned to the repository owner.', file=out)
+    if result.returncode and any('CHECK failed ' + suite in result.stdout.splitlines() for suite in SUITES):
+        print('\nTest failure assigned to the repository owner.', file=out)
         try:
             failures.seek(0)
             report = assignment(failures, tree)
@@ -91,7 +94,7 @@ def publish(result, out, failures, tree):
                 print('No failed test identity available.', file=out)
             else:
                 encrypted = seal(report)
-                print('\n<details><summary>Encrypted root test report</summary>\n\n```', file=out)
+                print('\n<details><summary>Encrypted test report</summary>\n\n```', file=out)
                 print(encrypted, end='', file=out)
                 print('```\n\n</details>', file=out)
         except (KeyError, OSError, ValueError, subprocess.CalledProcessError):
