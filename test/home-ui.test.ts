@@ -185,7 +185,7 @@ test("a profile that brings a hook and a tool server names both as waiting, on e
 test("Hooks and approvals and Restore agent settings are in the sidebar on every screen and open what they name", async (t) => {
   const { doc, button, nav, requests, refresh } = await setup(t);
   const both = (where: string) => {
-    for (const name of ["Hooks and approvals", "Restore agent settings"]) assert.ok(button(name).closest('[role="complementary"]'), `${name} is in the sidebar on ${where}`);
+    for (const name of ["Hooks and approvals", "Restore agent settings"]) assert.ok(button(name).closest('[role="complementary"]') && !button(name).closest("[hidden]"), `${name} is in the sidebar on ${where}`);
   };
   both("the first screen");
   requests["packdeck.profile.create"]({ name: "Daily" });
