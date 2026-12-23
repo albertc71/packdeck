@@ -28,7 +28,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 
 import { agentName, HARNESSES, oldAgentNames } from "../../../src/harness-registry"
-import { agentStatusLabel, agentTagKey, omissionLabel, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStateBadgeText, mcpStatusLabel, mcpTagKey } from "./hub-shared"
+import { agentStatusLabel, agentTagKey, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, hookTitle, mcpStateBadgeText, mcpStatusLabel, mcpTagKey, omissionLabel } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, installedPackInfo, packTitle, skillSwitchText, type Snapshot } from "./model"
 import { usePanel, viewOn, type Panel } from "./panel-state"
 
@@ -39,6 +39,8 @@ type PaletteItem = {
   subtitle: string
   // Found by a search but not shown: the names an agent had before.
   words?: string
+  // A name the title shortens, so a search still finds the item by the part left out.
+  fullName?: string
   badge?: string
   badgeTitle?: string
   icon?: React.ReactNode
@@ -384,7 +386,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     allItems.push({
       id: `hook:${hook.id}`,
       kind: "hook",
-      title: hook.name,
+      title: hookTitle(hook),
+      fullName: hook.name,
       subtitle: `Hook · ${hook.event} · ${hook.kind} · ${harnessNames}${hookTags.length ? ` · #${hookTags.join(" #")}` : ""}`,
       words: oldAgentNames(hook.harnesses).join(" "),
       badge: `Hook · ${hookStatusLabel(hook)}`,
@@ -480,7 +483,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
   return offered.map((item) => ({
     ...item,
     lowerTitle: item.title.toLowerCase(),
-    lowerText: `${item.title} ${item.subtitle} ${item.words ?? ""}`.toLowerCase(),
+    lowerText: `${item.title} ${item.subtitle} ${item.words ?? ""} ${item.fullName ?? ""}`.toLowerCase(),
     lowerWords: item.words?.toLowerCase() ?? "",
   }))
 }

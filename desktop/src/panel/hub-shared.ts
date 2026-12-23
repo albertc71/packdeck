@@ -303,6 +303,22 @@ export function dedupeIssueCounts(dedupe: Omit<DedupeReport, "harnesses"> | unde
 
 const SHA256_RE = /^[0-9a-f]{64}$/
 
+const ROOTED = /^(?:~|\$\{?\w+\}?|%\w+%|[A-Za-z]:)?[\\/]/
+
+// The engine calls an agent's hook that has no name of its own by its event, matcher and whole command, which a row cuts
+// off before the file that tells it apart. Its line says when it runs and its panel shows the exact command, so its title
+// keeps the command alone, with "…/" where a long path to a file is left out. A pack's hook is "hook on" its event and
+// matcher, and goes by those alone here as it does before a profile turns on.
+export function hookTitle(hook: Pick<HookRecord, "id" | "name" | "event" | "matcher">): string {
+  const name = hook.name ?? hook.id, when = `${hook.event}:${(hook.matcher ?? "").trim() || "*"}:`
+  if (hook.event && name.startsWith(`hook on ${hook.event}`)) return name.slice("hook on ".length)
+  if (!name.startsWith(when)) return name
+  return name.slice(when.length).trim().replace(/"([^"]*)"|'([^']*)'|\S+/g, (part, double?: string, single?: string) => {
+    const word = double ?? single ?? part, folders = word.split(/[\\/]/)
+    return ROOTED.test(word) && folders.length > 2 && folders.at(-1) ? `…/${folders.at(-1)}` : part
+  }) || name
+}
+
 // Library hook approval requires an exact 64-character SHA-256 hash shown to the user, and is
 // refused whenever safety policy rejects the hook or the hook is already approved at that hash.
 export function canApproveHook(hook: HookRecord | null | undefined, busy: boolean): boolean {
@@ -545,6 +561,7 @@ export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile
 // A folder no agent Packdeck found reads has nothing to switch off; one Packdeck moved can still be put back, which needs
 // no agent. Every view of an installed skill asks these, so they all offer the same action.
 export const readerless = (item: Pick<InstalledSkill, "states">) => !item.states.length
+export const NO_READER_NOTE = "No agent found on this computer reads this folder."
 export const restorable = (item: Pick<InstalledSkill, "states" | "quarantined">) => readerless(item) && item.quarantined
 
 // Whether an installed skill counts as on for its switch in the list, for its folder's switch, and for the inspector's
@@ -662,7 +679,7 @@ export function librarySkillText({ isOn, activeInProfile, missingFor }: Pick<Cat
   return activeInProfile ? "Active in profile" : "In library"
 }
 
-// Row sizing and rendering must agree on the exact labels that take up space.
+// Library rows and the Command Palette show the same words for the same switch.
 export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" | "canToggle" | "isOn" | "activeInProfile" | "missingFor">) {
   if (item.installed && readerless(item)) return item.isOn ? "No agent" : "Off"
   if (!item.canToggle) return "Locked"

@@ -5,7 +5,7 @@ import { BotIcon, ChevronDownIcon, ChevronRightIcon, CommandIcon, ServerIcon, Sh
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
-import { summarizeContents } from "./hub-shared"
+import { hookTitle, summarizeContents } from "./hub-shared"
 import { count, type AgentRecord, type HookRecord, type McpServerRecord, type PartItem, type SlashCommandRecord } from "./model"
 import { usePanel } from "./panel-state"
 
@@ -93,11 +93,11 @@ export function ContentsSummary({
                     <ServerIcon className="size-3 text-muted-foreground" />
                     <span>{m.name}</span>
                     {m.refused || m.approvalStatus === "refused" ? (
-                      <Badge variant="destructive" >Refused</Badge>
+                      <Badge variant="destructive">Refused</Badge>
                     ) : m.approvalStatus === "allowed" ? (
-                      <Badge variant="success" >Allowed</Badge>
+                      <Badge variant="success">Allowed</Badge>
                     ) : m.sourceKind === "library" ? (
-                      <Badge variant="warning" >Needs your yes</Badge>
+                      <Badge variant="warning">Needs your yes</Badge>
                     ) : null}
                   </Button>
                 ))}
@@ -140,13 +140,13 @@ export function ContentsSummary({
                     onClick={() => actions.openHookInspector(h.id)}
                   >
                     <WebhookIcon className="size-3 text-muted-foreground" />
-                    <span>{h.name}</span>
+                    <span>{hookTitle(h)}</span>
                     {h.refused || h.approvalStatus === "refused" ? (
-                      <Badge variant="destructive" >Refused</Badge>
+                      <Badge variant="destructive">Refused</Badge>
                     ) : h.approvalStatus === "allowed" ? (
-                      <Badge variant="success" >Allowed</Badge>
+                      <Badge variant="success">Allowed</Badge>
                     ) : h.sourceKind === "library" ? (
-                      <Badge variant="warning" >Needs your yes</Badge>
+                      <Badge variant="warning">Needs your yes</Badge>
                     ) : null}
                   </Button>
                 ))}

@@ -11,6 +11,7 @@ import type {
   SlashCommandRecord,
   SnapshotDrift,
 } from "../../../src/types.ts"
+import { hookTitle } from "./hub-shared.ts"
 import type { CatalogSkill, HarnessSkillState } from "./model.ts"
 import { omissionLabel } from "./hub-shared.ts"
 
@@ -524,7 +525,7 @@ function hookRow(hook: HookRecord, labels: Record<string, string>): MatrixRow {
   return {
     id: hook.id,
     kind: "hook",
-    name: hook.name,
+    name: hookTitle(hook),
     subtitle: `${hook.event} · ${hook.sourceKind}`,
     sourceKind: hook.sourceKind,
     searchText: [hook.name, hook.event, hook.matcher, hook.kind, hook.packId, hook.relativePath, "hook", ...hook.harnesses, ...oldAgentNames(hook.harnesses), ...hook.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),

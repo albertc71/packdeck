@@ -9,7 +9,7 @@ import { flushSync } from "react-dom"
 
 import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
 import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HealthReport, type HookRecord, type HookSourceRead, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
-import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
+import { buildSkillDuplicateMap, dedupeIssueCounts, hookTitle } from "./hub-shared"
 import { NO_FILTERS, type LibraryFilters } from "./library-model"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { covers, type Health } from "./health-needs"
@@ -1112,6 +1112,14 @@ function usePanelState() {
         filters: NO_FILTERS, filtersOpen: false, onlyOn: false, packAim: pack, confirmPack: "", reader: null, ...also,
       }))
     },
+    // Opens the Library to pick skills for one profile, from all there are.
+    pickFor: (profile: string) => {
+      librarySearch.set("")
+      set((s) => ({
+        view: "skills", ...openType(s, "skills"), skillsMode: "packs", skillsLayout: s.skillsLayout === "matrix" ? "list" : s.skillsLayout,
+        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, target: profile, addTo: profile, picking: true, confirmPack: "", reader: null,
+      }))
+    },
     setShowDetails: (showDetails: boolean) => {
       try { localStorage.setItem(SHOW_DETAILS_KEY, showDetails ? "on" : "off") } catch { /* It lasts until the window closes. */ }
       set({ showDetails })
@@ -1172,7 +1180,7 @@ function usePanelState() {
       ),
     toggleHook: (id: string, nextEnabled: boolean, harness?: HarnessId) => {
       const hook = hooks.find((item) => item.id === id)
-      const what = hook?.name ?? id
+      const what = hook ? hookTitle(hook) : id
       const forAgent = harness ? ` for ${labels[harness] ?? harness}` : ""
       void run(
         () => request("packdeck.hooks.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
@@ -1451,12 +1459,13 @@ function usePanelState() {
         return
       }
       rememberTrigger()
+      const seq = ++readSeq.current
       const cached = (state.data?.mcpServers ?? []).find((m) => m.id === mcpId)
       if (cached) {
         const mcpRead = mcpPreviewFromRecord(cached)
         set({
           reader: { kind: "mcp", mcpId, key: `mcp:${mcpId}`, from: state.view },
-            files: [],
+          files: [],
           file: cached.relativePath || cached.sourceFile,
           text: mcpRead.content,
           hookRead: null,
@@ -1467,7 +1476,6 @@ function usePanelState() {
         })
         return
       }
-      const seq = ++readSeq.current
       set({
         reader: { kind: "mcp", mcpId, key: `mcp:${mcpId}`, from: state.view },
         files: [],

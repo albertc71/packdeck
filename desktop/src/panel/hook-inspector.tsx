@@ -44,6 +44,7 @@ import {
   hookIsOn,
   hookTagKey,
   hookTestInputKey,
+  hookTitle,
   isAlwaysBlockedHookEnv,
   type HookTestInputState,
 } from "./hub-shared"
@@ -100,7 +101,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const hook = state.data ? findOpenHook(hooks, hookId, state.openHook) : state.openHook
   if (!hook) return <Missing name="Hook not found" what="hook" />
 
-  const read = state.hookRead
+  const read = state.hookRead, title = hookTitle(hook)
   const isOn = hookIsOn(hook)
   const library = hook.sourceKind === "library"
   const holds = (profile: Profile) => holdsMember(profile, hook.packId, (m) => m.kind === "hook" && (m.memberId === hook.id || (m.packId === hook.packId && m.memberName === hook.name)))
@@ -108,14 +109,14 @@ export function HookInspector({ hookId }: { hookId: string }) {
     : hook.command ? <RunsExactly what="It runs exactly this" text={hook.command} />
     : <Said>Packdeck found no command in this hook. Read the file below to see all of it.</Said>
   return (
-    <PanelShell name={hook.name}>
+    <PanelShell name={title}>
       <Said>{hookLine(hook)}.</Said>
       {library ? <HookApproval hook={hook} activeIn={profiles.filter((profile) => profile.on && holds(profile)).map((profile) => profile.name)}>{runs}</HookApproval> : (
         <StateBox tone={hook.enforced ? "warn" : "plain"} title={hook.enforced ? "Always on" : isOn ? "On" : "Off"} testId="hook-state"
           detail={hook.enforced ? hook.policyReason ?? "This hook is enforced by system policy and cannot be disabled by Packdeck."
             : hook.stashed || hook.quarantined ? "Packdeck moved its files aside. Its switch puts them back."
             : hookCanDirectToggle(hook) ? undefined : hook.states.find((s) => s.detail)?.detail ?? "Packdeck cannot switch this hook."}>
-          {hook.enforced ? null : <PanelSwitch size="md" checked={isOn} focusKey="panel-switch" label={`Switch hook ${hook.name}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
+          {hook.enforced ? null : <PanelSwitch size="md" checked={isOn} focusKey="panel-switch" label={`Switch hook ${title}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
         </StateBox>
       )}
       <DuplicateBox duplicate={hook.duplicateStatus} />
@@ -124,7 +125,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
         const on = s.status === "on" || s.status === "allowed" || s.status === "enforced"
         return {
           harness: s.harness, on, text: [entityStateLabel(s.status), s.detail].filter(Boolean).join(" · "),
-          label: `Toggle ${hook.name} for ${labels[s.harness] ?? s.harness}`,
+          label: `Toggle ${title} for ${labels[s.harness] ?? s.harness}`,
           onToggle: s.canToggle && !library && !hook.enforced ? () => actions.toggleHook(hook.id, !on, s.harness) : null,
           ...(library ? { fixed: "Runs with your profiles once you allow it" } : {}),
         }
@@ -178,8 +179,8 @@ function HookApproval({ hook, activeIn, children }: { hook: HookRecord; activeIn
   return (
     <Approval
       kind="hook" part={hook} activeIn={activeIn} canAllow={canApproveHook(hook, false)} canTakeBack={canDenyHook(hook, false)}
-      onAllow={() => { if (canApproveHook(hook, state.busy)) actions.approveHookPart(id, hook.approvalHash!, hook.name) }}
-      onTakeBack={() => { if (canDenyHook(hook, state.busy)) actions.denyHookPart(id, hook.name) }}
+      onAllow={() => { if (canApproveHook(hook, state.busy)) actions.approveHookPart(id, hook.approvalHash!, hookTitle(hook)) }}
+      onTakeBack={() => { if (canDenyHook(hook, state.busy)) actions.denyHookPart(id, hookTitle(hook)) }}
     >{children}</Approval>
   )
 }
@@ -560,6 +561,24 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         </div>
 
         <div className="flex flex-col gap-1">
+          <label htmlFor="hook-timeout-select" className="text-[13px] text-muted-foreground">
+            Timeout
+          </label>
+          <NativeSelect
+            id="hook-timeout-select"
+            size="sm"
+            aria-label="Timeout seconds"
+            value={String(timeoutSec)}
+            disabled={running}
+            onChange={(e) => setTimeoutSec(Number(e.target.value))}
+          >
+            {[5, 15, 30, 60, 120].map((sec) => (
+              <NativeSelectOption key={sec} value={String(sec)}>{sec} seconds</NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </div>
+
+        <div className="col-span-2 flex flex-col gap-1">
           <label htmlFor="hook-preset-select" className="text-[13px] text-muted-foreground">
             Event preset
           </label>
@@ -579,24 +598,6 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                 <NativeSelectOption key={p.event} value={p.event}>{p.label}</NativeSelectOption>
               ))
               : <NativeSelectOption value={activeEvent}>{activeEvent}</NativeSelectOption>}
-          </NativeSelect>
-        </div>
-
-        <div className="flex flex-col gap-1">
-          <label htmlFor="hook-timeout-select" className="text-[13px] text-muted-foreground">
-            Timeout
-          </label>
-          <NativeSelect
-            id="hook-timeout-select"
-            size="sm"
-            aria-label="Timeout seconds"
-            value={String(timeoutSec)}
-            disabled={running}
-            onChange={(e) => setTimeoutSec(Number(e.target.value))}
-          >
-            {[5, 15, 30, 60, 120].map((sec) => (
-              <NativeSelectOption key={sec} value={String(sec)}>{sec} seconds</NativeSelectOption>
-            ))}
           </NativeSelect>
         </div>
       </section>
@@ -700,7 +701,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       </section>
 
       <section data-testid="hook-env-list" className="flex flex-col gap-2">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h4 className="text-[13px] font-medium text-foreground">Scrubbed environment</h4>
           <div className="flex items-center gap-1.5">
             <Badge variant="secondary" className="font-mono text-xs">

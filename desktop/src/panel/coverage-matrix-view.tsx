@@ -254,23 +254,25 @@ export function CoverageMatrixView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="coverage-matrix-view">
-      <div className="mx-auto flex w-full max-w-[900px] shrink-0 flex-wrap items-center gap-2 px-8 pb-3 max-[700px]:pr-4">
-        <FilterSelect<MatrixStatusFilter>
-          label="Filter by state"
-          focusKey="matrix-status"
-          value={statusFilter}
-          options={STATUS_OPTIONS}
-          onChange={(value) => { setStatusFilter(value); setLimit(PAGE_SIZE) }}
-        />
-        <Toggle size="sm" pressed={everyType} data-matrix-kind="all" onPressedChange={(pressed) => { setEveryType(pressed); setLimit(PAGE_SIZE) }} className={chip}>Every type</Toggle>
-        {undetectedCount > 0 ? (
-          <Toggle size="sm" pressed={showAllAgents} data-testid="matrix-show-all-agents" onPressedChange={setShowAllAgents} className={chip}>
-            {`Agents not found (${undetectedCount})`}
-          </Toggle>
-        ) : null}
-        <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
-          <span role="status" className="tabular-nums">{`${filtered.length} ${everyType ? "of every type" : typeLabel(kind).toLowerCase()} · ${count(columns.length, "agent")}`}</span>
-          {activeFilters ? <ClearFilters onClear={clearFilters} /> : null}
+      <div className="shrink-0 overflow-hidden [scrollbar-gutter:stable]">
+        <div className="mx-auto flex w-full max-w-[900px] flex-wrap items-center gap-2 px-8 pb-3 max-[700px]:pr-4">
+          <FilterSelect<MatrixStatusFilter>
+            label="Filter by state"
+            focusKey="matrix-status"
+            value={statusFilter}
+            options={STATUS_OPTIONS}
+            onChange={(value) => { setStatusFilter(value); setLimit(PAGE_SIZE) }}
+          />
+          <Toggle size="sm" pressed={everyType} data-matrix-kind="all" onPressedChange={(pressed) => { setEveryType(pressed); setLimit(PAGE_SIZE) }} className={chip}>Every type</Toggle>
+          {undetectedCount > 0 ? (
+            <Toggle size="sm" pressed={showAllAgents} data-testid="matrix-show-all-agents" onPressedChange={setShowAllAgents} className={chip}>
+              {`Agents not found (${undetectedCount})`}
+            </Toggle>
+          ) : null}
+          <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
+            <span role="status" className="tabular-nums">{`${filtered.length} ${everyType ? "of every type" : typeLabel(kind).toLowerCase()} · ${count(columns.length, "agent")}`}</span>
+            {activeFilters ? <ClearFilters onClear={clearFilters} /> : null}
+          </div>
         </div>
       </div>
 
@@ -296,8 +298,8 @@ export function CoverageMatrixView({
           <span className="font-medium">{activeFilters ? "Nothing matches your search or filter." : "Nothing here yet."}</span>
         </div>
       ) : (
-        <div className="flex min-h-36 flex-1 flex-col px-8 pb-4 max-[700px]:px-4">
-          <div className="min-h-0 overflow-auto rounded-xl border bg-card">
+        <div className="flex min-h-36 flex-1 justify-center overflow-hidden px-8 pb-4 [scrollbar-gutter:stable] max-[700px]:pr-4">
+          <div className="max-h-full max-w-full min-w-[min(100%,836px)] self-start overflow-auto rounded-xl border bg-card">
             <table data-testid="coverage-matrix" className="w-full min-w-max border-separate border-spacing-0 text-left text-xs">
               <thead className="sticky top-0 z-20 bg-surface">
                 <tr>
