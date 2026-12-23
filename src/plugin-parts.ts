@@ -1794,24 +1794,42 @@ const SKILL_FOLDERS: Record<LayoutSet, Record<string, string[][]>> = (() => {
   return { plugin, grok: { ...plugin, ".claude-plugin/plugin.json": [[], grok], "plugin.json": [[], ["./command-skills/"], grok] } };
 })();
 
-// Whether a manifest is one Packdeck could have written there itself with the hooks, tool servers and commands it writes
-// now. A plugin leaves out each skill and subagent an agent already loads from its own folders, so a manifest's skills and
-// agents routes follow the agents' settings. A switch lays the plugins out before it changes those settings, and Restore
-// puts them back after it cleaned the plugins, so a manifest Packdeck wrote can hold the layout from before. The files
-// these routes lead to are audited all the same.
-function ownLayout(manifest: string, route: string, expected: string | undefined, layouts: LayoutSet): boolean {
+// How a copy may differ from what Packdeck writes now and still be Packdeck's own. whole is what Packdeck would write were
+// no hook left out because an agent already loads it from its own settings. idle marks a copy no agent runs, one of a
+// profile that is off or in Claude Code's cache, which can stay behind what Packdeck writes.
+export type OwnLayouts = { layouts: LayoutSet; whole: Payload; idle: boolean };
+
+const CODEX_MANIFEST = ".codex-plugin/plugin.json";
+
+// Whether a manifest is one Packdeck could have written there itself with the tool servers and commands it writes now. A
+// plugin leaves out each skill, subagent and hook an agent already loads from its own folders and settings, so a
+// manifest's skills and agents routes, and whether Codex's names a hooks file, follow the agents' settings. A switch lays
+// the plugins out before it changes those settings, Restore puts them back after it cleaned the plugins, and Codex keeps
+// its copy of a profile that is off, so a manifest Packdeck wrote can hold the layout from before. The files these routes
+// lead to are audited all the same.
+function ownLayout(manifest: string, route: string, expected: string | undefined, own: OwnLayouts): boolean {
   if (expected === undefined) return false;
+  if (route === expected) return true;
   const split = (routes: string) => {
-    const { skills, agents, ...rest } = JSON.parse(routes) as Record<string, unknown>;
-    return { skills: canonical(skills), agents, rest: canonical(rest) };
+    const { skills, agents, hooks, ...rest } = JSON.parse(routes) as Record<string, unknown>;
+    return { skills: canonical(skills), agents, hooks: canonical(hooks), rest: canonical(rest) };
   };
-  const held = split(route);
-  if (held.rest !== split(expected).rest) return false;
-  if (!SKILL_FOLDERS[layouts][manifest]?.some((folders) => held.skills === canonical(folders.length === 0 ? "./skills/" : ["./skills/", ...folders]))) return false;
+  const held = split(route), now = split(expected), whole = split(own.whole.routes?.get(manifest) ?? expected);
+  if (held.rest !== now.rest) return false;
+  if (held.hooks !== now.hooks && held.hooks !== whole.hooks && !(manifest === CODEX_MANIFEST && held.hooks === "null")) return false;
+  if (!SKILL_FOLDERS[own.layouts][manifest]?.some((folders) => held.skills === canonical(folders.length === 0 ? "./skills/" : ["./skills/", ...folders]))) return false;
   if (held.agents === null) return true;
   // Packdeck lists no subagents for Codex, which loads none from a plugin, or in Grok Build's copy, which holds only its own.
-  if (manifest === ".codex-plugin/plugin.json" || layouts === "grok") return false;
+  if (manifest === CODEX_MANIFEST || own.layouts === "grok") return false;
   return Array.isArray(held.agents) && held.agents.every((item) => typeof item === "string" && /^\.\/agents\/.+\.md$/i.test(item) && item === `./${underRoot(item)}`);
+}
+
+// Whether a copy's Codex manifest names no hooks file while the copy holds one. Codex then reads hooks/hooks.json, which is
+// Claude Code's, instead of its own. Packdeck leaves the name out only of a plugin with neither file, except in Grok
+// Build's copy, which Codex does not read.
+function leavesOutCodexHooks(manifest: string, route: string, copy: Payload, layouts: LayoutSet): boolean {
+  if (manifest !== CODEX_MANIFEST || layouts !== "plugin" || (JSON.parse(route) as { hooks: unknown }).hooks !== null) return false;
+  return [...copy.declarations, ...copy.unreadable].some(({ file }) => /^hooks\/(?:codex-)?hooks\.json$/i.test(file));
 }
 
 // Each hook, tool server or part file in a copy of a generated plugin beyond what Packdeck writes for that profile now,
@@ -1819,9 +1837,10 @@ function ownLayout(manifest: string, route: string, expected: string | undefined
 // Packdeck writes in the same file, so a part agreed to in one place, or once, is not taken as agreed to in another or
 // twice. textAnywhere matches front matter declarations by their text alone, for a copy whose installer moved its
 // command and skill files; they still count once each. This reads what the copy holds, not its own list of parts, so a
-// copy whose list is missing or wrong is still checked. ownLayouts accepts a manifest that differs from the expected one
-// only by another of Packdeck's own layouts; see ownLayout.
-export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere = false, ownLayouts?: LayoutSet): { what: string; file: string }[] {
+// copy whose list is missing or wrong is still checked. own accepts a manifest that differs from the expected one only by
+// another of Packdeck's own layouts, see ownLayout, and in an idle copy a hook with a yes that is left out now only for an
+// agent that loads it itself. In a copy an agent runs, that hook runs twice, so it is named.
+export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere = false, own?: OwnLayouts): { what: string; file: string }[] {
   const found = [...copy.unreadable];
   // A manifest can send an agent to another file than Packdeck's for the same parts, such as another agent's form, and
   // one taken away lets an agent fall back to another manifest or its usual places, so a copy's manifests must be the
@@ -1833,15 +1852,15 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
       const route = copy.routes?.get(manifest);
       if (route === undefined) {
         if (!copy.unreadable.some((item) => item.file === manifest)) found.push({ what: "a missing plugin manifest, so an agent looks elsewhere than Packdeck writes", file: manifest });
-      } else if (expected.routes.get(manifest) !== route && !(ownLayouts && ownLayout(manifest, route, expected.routes.get(manifest), ownLayouts))) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
+      } else if (own ? !ownLayout(manifest, route, expected.routes.get(manifest), own) || leavesOutCodexHooks(manifest, route, copy, own.layouts) : expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
     }
   }
   // A reference decides which server a command or subagent starts, so it is matched in the file that declares it even
   // where front matter declarations are otherwise matched by their text alone.
   const place = (item: Payload["declarations"][number]) => (textAnywhere && item.inText && !item.reference ? item.text : `${item.file}\0${item.text}`);
   const left = new Map<string, number>();
-  for (const item of expected.declarations) left.set(place(item), (left.get(place(item)) ?? 0) + 1);
-  const known = new Set(expected.declarations.map((item) => item.text));
+  for (const item of (own?.idle ? own.whole : expected).declarations) left.set(place(item), (left.get(place(item)) ?? 0) + 1);
+  const known = new Set((own?.whole ?? expected).declarations.map((item) => item.text));
   for (const item of copy.declarations) {
     const count = left.get(place(item)) ?? 0;
     if (count > 0) left.set(place(item), count - 1);
