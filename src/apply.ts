@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
-import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
+import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
@@ -265,11 +265,10 @@ export function apply(
   const settings = loadSettings(home);
   const singleSkillSwitch = settings.singleSkillSwitch === "on";
   const grokDedupeMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
-  const nextGrokCompat = projectedGrokCompatState(options, state, grokDedupeMode);
   // The plugins are written before the settings, and leave a skill out only for an agent that loads it itself once both are.
   const nextSettings = settingsAfterSwitches(home, options, state, packs, switches, grokDedupeMode);
   const reads = createSwitchReads();
-  const dedupePlan = reads.plan(() => buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokDedupeMode, nextGrokCompat, nextSettings));
+  const dedupePlan = reads.plan(() => buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokDedupeMode, nextSettings));
   const grokOverrides = new Map<string, GrokPluginOverrides>();
   const reloads = new Set<string>();
   const changedPlugins = new Set<string>();
@@ -4210,36 +4209,6 @@ export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name
 function hasJournaledGrokCompat(state: StateFile, file: string): boolean {
   const book = Object.values(state.files).find((item) => sameFile(item.path, file));
   return Boolean(book?.entries.some((entry) => /^toml-(?:present|key):\[compat\.(?:claude|cursor)\]/.test(entry.pointer)));
-}
-
-// Predicts Grok's effective [compat.claude]/[compat.cursor] flags AFTER this apply's config.toml edit runs,
-// including respecting any user hand-edits, so generated plugins match the post-apply mode on the first switch.
-function projectedGrokCompatState(options: ApplyOptions, state: StateFile, mode: GrokDedupeMode): GrokCompatState {
-  const file = grokConfigFile(options);
-  let text = "";
-  try {
-    text = fs.existsSync(file) && fs.statSync(file).isFile() ? readIf(file) : "";
-  } catch {
-    return readGrokCompatStateFromText("");
-  }
-  if (hasDottedGrokCompat(text)) return readGrokCompatStateFromText(text);
-  const book = Object.values(state.files).find((item) => sameFile(item.path, file));
-  const compatEntries = book?.entries.filter((entry) => /^toml-(?:present|key):\[compat\.(?:claude|cursor)\]/.test(entry.pointer)) ?? [];
-  if (mode === "disable-compat" && !options.homes.inactiveAgents?.includes("grok") && isFolder(options.homes.grok)) {
-    const key = bookKey(file);
-    const scratchState: StateFile = {
-      version: 1,
-      files: { [key]: { path: key, backup: "", created: false, entries: compatEntries.map((entry) => ({ ...entry })) } },
-      takeovers: [],
-    };
-    const simulated = applyGrokCompatMode(scratchState, file, text, mode);
-    return readGrokCompatStateFromText(simulated);
-  }
-  let effective = text;
-  for (const entry of [...compatEntries].reverse()) {
-    effective = undoEntry(effective, entry.pointer, entry.before, entry.wrote);
-  }
-  return readGrokCompatStateFromText(effective);
 }
 
 function applyGrokCompatMode(state: StateFile, place: string, text: string, mode: GrokDedupeMode): string {

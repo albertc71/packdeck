@@ -1,6 +1,6 @@
-// Intent: README.md says a profile leaves out what an agent already loads from its own folders. After a person switches a
-// skill of their own on or off, every profile that is on must follow at once: the report behind this had the profile one
-// switch behind, so an agent lost a skill, or was given it twice, until the next switch.
+// Intent: README.md says a profile leaves out what an agent already loads from its own folders, and that switching one of
+// the person's own skills updates every profile that is on in the same step. A profile left one switch behind takes a
+// skill from an agent, or gives it twice.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -53,7 +53,8 @@ const switchedOffInCodex = (home: string) => {
   return fs.existsSync(file) ? [...fs.readFileSync(file, "utf8").matchAll(/^path = '(.*)'\nenabled = false$/gm)].map((match) => match[1]).sort() : [];
 };
 
-// Bounded check of one rule on the real engine: right after any skill switch, a profile that is on gives an agent a skill
+// Bounded check of one rule on the real engine: right after a switch of an installed skill through the engine call that the
+// Skills page and packdeck skill share (Ask's Switch off is another call), a profile that is on gives an agent a skill
 // exactly when that agent does not load the person's own identical copy under the settings that switch wrote, and the
 // switch names exactly the agents it was left out for. Every way the agents reading one folder can have the skill on or
 // off, its folder moved or not, is followed by every switch of one agent and by all of them at once.
@@ -156,8 +157,8 @@ for (const [what, root, harness, moves] of [
   });
 }
 
-// Found by the review of an earlier change: a switch of the person's own copy told them to remove it, because the plugin
-// still led to a file whose hook has no yes.
+// A plugin that still holds a skill the agent now loads itself has that skill's hook where Packdeck no longer writes one,
+// and the switch would tell the person to remove that copy.
 test("switching an own copy with a hook on again asks nobody to remove it", (t) => {
   const { engine, own, team, write } = setup(t, "claude");
   const guarded = "---\nname: sql\ndescription: Checks a query\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: echo guard\n---\n\nRead the schema first.\n";
@@ -191,8 +192,8 @@ test("All off leaves a profile that is on with the skill whose folder it moved",
   assert.deepEqual(effects.filter((line) => /could not be read|ENOENT/.test(line)), []);
 });
 
-// Found while building this: a switch of another skill, made while one was moved away, also wrote settings for Packdeck's
-// own folder, and switching the skill on again left them there.
+// A setting that names Packdeck's own folder for moved skills switches nothing off once the skill is back, and stays in the
+// agent's file.
 test("agents that switch by path keep a moved skill under the folder they read it from", (t) => {
   const { homes, engine, own, write } = setup(t, "agents");
   fs.mkdirSync(homes.pi!, { recursive: true });
