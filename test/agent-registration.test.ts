@@ -25,25 +25,26 @@ function prepare(t: TestContext, runner: CommandRunner) {
   return { open };
 }
 
-test("profile switches report only genuine Claude Code failures", (t) => {
-  const id = '"pd-matt-pocock@packdeck"';
-  const denied = `✘ Failed to enable plugin ${id}: permission denied`;
-  let permissionDenied = false;
-  let marker = "×";
+// Intent: the approved rule that a profile is turned on and off through Claude Code's settings alone, and that a switch
+// names each command that did fail.
+test("profile switches send Claude Code no enable or disable and report an install it refused", (t) => {
+  const denied = "✘ Failed to install plugin: permission denied";
+  const actions: string[] = [];
+  let refuse = false;
   const { open } = prepare(t, {
-    run(agent, [resource, action]) {
-      if (agent !== "claude" || resource !== "plugin" || (action !== "enable" && action !== "disable")) return success;
-      const stderr = permissionDenied ? denied : `${marker} Failed to ${action} plugin ${id}: Plugin ${id} is already ${action}d\n`;
-      return { code: 1, stdout: "", stderr };
+    run(agent, [, action]) {
+      if (agent !== "claude") return success;
+      actions.push(action);
+      return refuse && action === "install" ? { code: 1, stdout: "", stderr: denied } : success;
     },
   });
   assert.deepEqual(failures(open().on("Matt Pocock")), []);
   assert.deepEqual(failures(open().off("Matt Pocock")), []);
-  marker = "✘";
-  assert.deepEqual(failures(open().on("Matt Pocock")), []);
-  assert.deepEqual(failures(open().off("Matt Pocock")), []);
-  permissionDenied = true;
-  assert.deepEqual(failures(open().on("Matt Pocock")), [{ command: "claude plugin enable pd-matt-pocock@packdeck", code: 1, stdout: "", stderr: denied }]);
+  refuse = true;
+  const [failed, ...others] = failures(open().on("Matt Pocock"));
+  assert.match(failed.command, /^claude plugin install pd-matt-pocock /);
+  assert.deepEqual({ code: failed.code, stderr: failed.stderr, others }, { code: 1, stderr: denied, others: [] });
+  assert.deepEqual([...new Set(actions)].sort(), ["install", "marketplace"]);
 });
 
 test("Grok settings protection invokes no Grok plugin commands", (t) => {

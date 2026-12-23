@@ -62,7 +62,7 @@ for (const mode of ["default", "native", "override"] as const) {
     engine.on("Matt Pocock");
     engine.off("Matt Pocock");
 
-    assert.deepEqual(launches.filter(({ agent }) => agent === "claude").map(({ action }) => action), ["marketplace", "install", "enable", "marketplace", "install", "disable"]);
+    assert.deepEqual(launches.filter(({ agent }) => agent === "claude").map(({ action }) => action), ["marketplace", "install", "marketplace", "install"]);
     const files = agents.map(({ file }, index) => path.join(selected[index], file));
     assert.deepEqual(agents.map(({ name, native }, index) => ({
       agent: name,
