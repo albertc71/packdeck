@@ -5076,7 +5076,9 @@ test("crew badges, Loadout, Codex states and servers switched together show what
   assert.ok(report.summary.totalLoadedItems > 80);
   // The page's text joins the two counts without a space.
   assert.ok((await page.getByTestId("loadout-summary-loaded").innerText()).startsWith(`${report.summary.totalLoadedItems}${report.summary.totalShadowed} shadowed`));
-  assert.ok((await page.getByTestId("loadout-summary-tokens").innerText()).startsWith(`~${report.summary.totalDescriptionTokens.toLocaleString("en-US")} tok`));
+  // The page groups digits as the computer's language does.
+  const tokens = await page.evaluate((count) => count.toLocaleString(), report.summary.totalDescriptionTokens as number);
+  assert.ok((await page.getByTestId("loadout-summary-tokens").innerText()).startsWith(`~${tokens} tok`));
   const { generatedAt: _shown, ...inApp } = await page.evaluate(() => (window as any).packdeckRequest("packdeck.loadout", {}));
   const { generatedAt: _fresh, ...onDisk } = report;
   assert.deepEqual(inApp, onDisk);

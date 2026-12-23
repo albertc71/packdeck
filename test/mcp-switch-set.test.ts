@@ -114,11 +114,9 @@ test("bounded check: a set of servers switched together leaves what switching th
     const plain = (value: unknown) => JSON.stringify(value).replaceAll(JSON.stringify(roots[0]).slice(1, -1), "ROOT").replaceAll(JSON.stringify(roots[1]).slice(1, -1), "ROOT");
     assert.equal(plain({ ...set, results: set.results.map(({ mcp, changed }) => ({ id: mcp.id, changed })) }), plain(one), what);
     assert.deepEqual(files(roots[1]), files(roots[0]), what);
-    // The last answer for a server is what the library lists now.
+    // Every changed server is described as the library lists it after the set.
     const now = engine.mcpServers();
-    for (const { mcp } of set.results.filter((result, at) => result.changed && !set.results.slice(at + 1).some((later) => later.mcp.id === result.mcp.id))) {
-      assert.deepEqual(mcp, now.find((server) => server.id === mcp.id) ?? mcp, what);
-    }
+    for (const { mcp, changed } of set.results) if (changed) assert.deepEqual(mcp, now.find((server) => server.id === mcp.id) ?? mcp, what);
   }
 });
 
@@ -164,4 +162,26 @@ test("a set of servers takes one look before it and one after it, however many i
     assert.equal(during(() => { changed = engine.toggleMcpServersMany(ids.map((id) => ({ id, enabled }))).results.filter((result) => result.changed).length; }), 2 * look);
     assert.equal(changed, 4);
   }
+});
+
+test("servers already switched are reported as switched when the look after the set fails", (t) => {
+  const root = scratchFolder(t, "packdeck-mcp-set-");
+  setUp(root);
+  const engine = open(root);
+  const id = (name: string) => engine.mcpServers().find((server) => server.name === name)!.id;
+  const items = [{ id: id("github"), enabled: false }, { id: id("docs"), enabled: false }];
+  const { packdeck } = defaultHomes(root);
+  const library = path.join(packdeck, "library");
+  const list = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", ((dir: never, ...rest: never[]) => {
+    // Both servers are off by now, so only the look after the set gets here.
+    if (String(dir) === library && loadStashedMcp(packdeck).length === 2) throw new Error("the library folder went away");
+    return list(dir, ...rest);
+  }) as typeof fs.readdirSync);
+  const set = engine.toggleMcpServersMany(items);
+  assert.throws(() => engine.mcpServers(), /went away/);
+  assert.deepEqual(set.errors, []);
+  assert.deepEqual(set.results.map(({ mcp, changed }) => [mcp.id, changed]), items.map((item) => [item.id, true]));
+  assert.deepEqual(set.effects, ["Claude Code: run /reload-plugins", "Codex: start a new session"]);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(root, ".claude.json"), "utf8")).mcpServers), ["postgres", "sentry"]);
 });
