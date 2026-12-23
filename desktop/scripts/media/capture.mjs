@@ -410,6 +410,7 @@ async function record(page) {
     await steps.click();
     await page.locator('[data-need="reload"]').getByRole("button", { name: "Done", exact: true }).click();
   }
+  await page.getByTestId("undo-message").waitFor({ state: "detached" });
   await wait(500);
   await page.screenshot({ path: path.join(stills, "profiles.png") });
   await skillsView("All Skills");
