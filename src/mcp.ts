@@ -2276,50 +2276,34 @@ export function toggleMcpServersMany(
     denyPart?: (partId: string) => { effects: string[] };
   },
 ): { results: McpToggleResult[]; effects: string[]; errors: Array<{ id: string; error: string }> } {
-  type Outcome = { id: string; result: McpToggleResult } | { id: string; error: string };
-  const failed = (id: string, error: unknown): Outcome => ({ id, error: error instanceof Error ? error.message : String(error) });
-  const outcomes: Outcome[] = [];
-  // Servers switched since the last look, by their place in outcomes.
-  const unseen = new Map<string, number>();
+  const results: McpToggleResult[] = [];
+  const errors: Array<{ id: string; error: string }> = [];
   const asked = new Set<string>();
   let servers: McpServerRecord[] | undefined;
-  const look = (): McpServerRecord[] => servers = scanMcpServers(options.homes, home);
-  const showSwitched = (): void => {
-    if (unseen.size === 0) return;
-    servers = undefined;
-    for (const [id, at] of unseen) {
-      const outcome = outcomes[at];
-      if (!("result" in outcome)) continue;
-      try {
-        outcomes[at] = { id, result: asNowListed(outcome.result, id, servers ?? look()) };
-      } catch (error) {
-        outcomes[at] = failed(id, error);
-      }
-    }
-    unseen.clear();
-  };
   for (const { id, enabled, approvalHash } of items) {
     // A server named twice is looked at again: its first switch changed what the last look says, or found it out of date.
     if (asked.has(id)) {
       servers = undefined;
-      showSwitched();
       asked.clear();
     }
     asked.add(id);
     try {
-      const result = switchMcpServer(home, options, servers ?? look(), id, enabled, { ...partActions, ...(approvalHash ? { approvalHash } : {}) });
-      if (result.changed) unseen.set(id, outcomes.length);
-      outcomes.push({ id, result });
+      servers ??= scanMcpServers(options.homes, home);
+      results.push(switchMcpServer(home, options, servers, id, enabled, { ...partActions, ...(approvalHash ? { approvalHash } : {}) }));
     } catch (error) {
-      outcomes.push(failed(id, error));
+      errors.push({ id, error: error instanceof Error ? error.message : String(error) });
     }
   }
-  showSwitched();
-  const results = outcomes.flatMap((outcome) => "result" in outcome ? [outcome.result] : []);
+  let listed: McpServerRecord[] = [];
+  try {
+    if (results.some(({ changed }) => changed)) listed = scanMcpServers(options.homes, home);
+  } catch {
+    // The files are already written, so a failed look must not report a switch as failed: each result keeps the record it holds.
+  }
   return {
-    results,
-    effects: [...new Set(results.flatMap((result) => result.effects))],
-    errors: outcomes.flatMap((outcome) => "error" in outcome ? [outcome] : []),
+    results: results.map((done) => done.changed ? asNowListed(done, done.mcp.id, listed) : done),
+    effects: [...new Set(results.flatMap(({ effects }) => effects))],
+    errors,
   };
 }
 
