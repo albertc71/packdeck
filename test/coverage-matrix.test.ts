@@ -146,12 +146,15 @@ test("property test: resolveMatrixCell is strictly invariant to input state perm
   }
 });
 
-test("matrixColumns shows detected harnesses by default, reveals absent ones on request, and keeps custom only when used", () => {
+// A closed agent folder: a report that the app showed only an error when it could not open an agent's own folder. The
+// agent must stay in view and be named as closed.
+test("matrixColumns shows detected harnesses and those whose folder is closed by default, reveals absent ones on request, and keeps custom only when used", () => {
   const agents = [
     { id: "codex", short: "Codex", display: "Codex", folderFound: true, roots: [{ id: "agents" }] },
     { id: "claude", short: "Claude", display: "Claude Code", folderFound: true, roots: [{ id: "claude" }] },
     { id: "cursor", short: "Cursor", display: "Cursor", folderFound: false, roots: [{ id: "cursor" }] },
     { id: "pi", short: "Pi", display: "Pi", folderFound: false, paused: true, roots: [{ id: "pi" }] },
+    { id: "grok", short: "Grok", display: "Grok Build", folderFound: false, folderClosed: true as const, roots: [{ id: "grok" }] },
   ];
   const rows = buildMatrixRows({
     catalog: [],
@@ -162,8 +165,8 @@ test("matrixColumns shows detected harnesses by default, reveals absent ones on 
     skillDuplicates: new Map(),
     labels: { claude: "Claude", codex: "Codex", cursor: "Cursor", custom: "Custom" },
   });
-  assert.deepEqual(matrixColumns(agents, rows, false).map((c) => c.id), ["claude", "codex"]);
-  assert.deepEqual(matrixColumns(agents, rows, true).map((c) => c.id), ["claude", "codex", "cursor"]);
+  assert.deepEqual(matrixColumns(agents, rows, false).map((c) => c.id), ["claude", "codex", "grok"]);
+  assert.deepEqual(matrixColumns(agents, rows, true).map((c) => c.id), ["claude", "codex", "grok", "cursor"]);
   assert.deepEqual(matrixColumns([{ id: "cursor", short: "Cursor", display: "Cursor", folderFound: false }], rows, false), []);
 
   const rowWithCustom = [{
@@ -177,7 +180,7 @@ test("matrixColumns shows detected harnesses by default, reveals absent ones on 
     cells: { custom: classifyMatrixCell({ harness: "custom", rawStatus: "on", canToggle: false }) },
     hasIssue: false,
   }];
-  assert.deepEqual(matrixColumns(agents, rowWithCustom, false).map((c) => c.id), ["claude", "codex", "custom"]);
+  assert.deepEqual(matrixColumns(agents, rowWithCustom, false).map((c) => c.id), ["claude", "codex", "grok", "custom"]);
 });
 
 test("computeSnapshotDrift reuses doctor's raw MCP comparison (including Codex auth names) and detects SKILL.md drift", (t) => {

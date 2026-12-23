@@ -65,7 +65,7 @@ test("Third-party plugins and Instructions tabs render read-only data, drift dif
   assert.match(pluginsText, /helper-mcp/);
   assert.match(pluginsText, /never shows or returns/i);
   assert.equal(pluginsText.includes(secret), false, "UI must never render secret values");
-  assert.equal(doc.querySelector('[data-native-plugin="claude:pd-demo@packdeck"]'), null, "Packdeck-generated plugins hidden by default");
+  assert.ok(!doc.querySelector('[data-native-plugin="claude:pd-demo@packdeck"]'), "Packdeck-generated plugins hidden by default");
 
   const showPdBtn = [...doc.querySelectorAll("button")].find((b) => /Show Packdeck-generated/.test(b.textContent ?? ""));
   assert.ok(showPdBtn, "Toggle for Packdeck-generated plugins should be present");

@@ -18,6 +18,7 @@ import { programKind } from "./checks.ts";
 import {
   canonicalHookIdentity,
   isGrokHookDisabled,
+  isInterpreterName,
   loadedPlugins,
   normalizeHookEvent,
   readGrokCompatState,
@@ -28,8 +29,9 @@ import {
 } from "./dedupe.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
+import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { entityAllowRoots, insideRoot, isDirectory, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
+import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
@@ -1825,7 +1827,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
   const grokDisabled = readGrokDisabledHookNames(homes.grok, homeScope);
   const grokCompat = readGrokCompatState(path.join(homes.grok, "config.toml"), undefined, homeScope);
   const allowManagedOnly = readAllowManagedHooksOnly(homes);
-  const grokExists = isDirectory(homes.grok);
+  const grokExists = isOpenFolder(homes.grok);
 
   const claudeHarnesses: HarnessId[] = grokExists && grokCompat.claude.hooks && !allowManagedOnly
     ? ["claude", "grok"]
@@ -2061,7 +2063,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     records,
   });
 
-  const sharedHarnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
+  const sharedHarnesses = sharedFolderAgents(homes);
   scanStandardJsonHookFile(path.join(resolved.agents, "hooks.json"), {
     rootId: "agents",
     packId: "installed:agents",
@@ -2403,9 +2405,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
           .replaceAll("${PLUGIN_ROOT}", hook.pluginRoot)
       : hook.command;
     const tokens = splitShellWords(expanded, { posixBlanks: process.platform !== "win32" });
-    const candidate = tokens.length >= 2 && /^(?:sh|bash|zsh|node|python3?|pwsh|powershell)$/i.test(path.basename(tokens[0]))
-      ? tokens[1]
-      : tokens[0];
+    const candidate = tokens.length >= 2 && isInterpreterName(tokens[0]) ? tokens[1] : tokens[0];
     if (candidate && !candidate.startsWith("-")) {
       const baseDir = process.platform === "win32"
         ? path.dirname(resolved)
