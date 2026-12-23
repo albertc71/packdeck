@@ -1584,6 +1584,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       // All agents can scan the conventional skills/ folder. A scoped copy must live outside it.
       const roots = harnesses.length === COPY_HARNESSES.length ? ["skills"] : harnesses.map(scopedSkillRoot);
       const files = dry ? [] : listSkillFiles(skill.directory);
+      // The list passes over links, and a SKILL.md can be one. Its text was read above, through the link, and is what is written.
+      if (text && !files.includes("SKILL.md")) files.push("SKILL.md");
       for (const root of roots) {
         const folder = `${root}/${skillLinkName(skill.name)}`;
         if (dry) {
