@@ -1332,7 +1332,7 @@ export function readClaudePdPlugins(claudeHome: string): { enabled: Set<string>;
 
 const HOOK_INTERPRETERS = new Set(["sh", "bash", "zsh", "node", "python", "python3", "pwsh", "powershell"]);
 
-function isInterpreterName(token: string): boolean {
+export function isInterpreterName(token: string): boolean {
   const base = path.basename(token).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
   return HOOK_INTERPRETERS.has(base);
 }

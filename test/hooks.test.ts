@@ -934,3 +934,28 @@ test("native toggle scan/edit parity for Grok stem exclusions, Pi folder exclusi
     cleanup();
   }
 });
+
+test("PACK-520: reading a hook returns its script when the command names the interpreter's Windows program file", () => {
+  const { homes, cleanup } = makeTempEnv();
+  try {
+    const script = path.join(homes.claude, "hooks", "guard.mjs");
+    const source = 'import fs from "node:fs";\nprocess.exit(JSON.parse(fs.readFileSync(0, "utf8")).tool_input.command === "git push --force" ? 2 : 0);\n';
+    fs.mkdirSync(path.dirname(script), { recursive: true });
+    fs.writeFileSync(script, source);
+    // Forward slashes, which Windows also reads, let Linux and macOS split off the file name too.
+    const commands = ['"C:/Program Files/nodejs/node.exe"', "node.exe"].map((program) => `${program} ${JSON.stringify(script)}`);
+    fs.writeFileSync(
+      path.join(homes.claude, "settings.json"),
+      JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: commands.map((command) => ({ type: "command", command })) }] } }),
+    );
+
+    const engine = openTestEngine(homes);
+    for (const command of commands) {
+      const read = engine.readHook(engine.hooks().find((hook) => hook.command === command)!.id);
+      assert.equal(read.scriptPath, fs.realpathSync(script), command);
+      assert.equal(read.scriptContent, source, command);
+    }
+  } finally {
+    cleanup();
+  }
+});

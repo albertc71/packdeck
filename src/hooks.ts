@@ -18,6 +18,7 @@ import { programKind } from "./checks.ts";
 import {
   canonicalHookIdentity,
   isGrokHookDisabled,
+  isInterpreterName,
   loadedPlugins,
   normalizeHookEvent,
   readGrokCompatState,
@@ -2403,9 +2404,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
           .replaceAll("${PLUGIN_ROOT}", hook.pluginRoot)
       : hook.command;
     const tokens = splitShellWords(expanded, { posixBlanks: process.platform !== "win32" });
-    const candidate = tokens.length >= 2 && /^(?:sh|bash|zsh|node|python3?|pwsh|powershell)$/i.test(path.basename(tokens[0]))
-      ? tokens[1]
-      : tokens[0];
+    const candidate = tokens.length >= 2 && isInterpreterName(tokens[0]) ? tokens[1] : tokens[0];
     if (candidate && !candidate.startsWith("-")) {
       const baseDir = process.platform === "win32"
         ? path.dirname(resolved)
