@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, session, Tray, utilityProcess } from "electron";
+import { createLastLibrary, libraryKey } from "./last-library.ts";
 import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
 import { createTrayController, switchNotice } from "./tray.ts";
 import { readUiPrefs, writeUiPref } from "./ui-prefs.ts";
@@ -293,6 +294,7 @@ function createTray(): void {
 
 if (!locked) app.quit();
 else {
+  const lastLibrary = createLastLibrary(path.join(app.getPath("userData"), "last-library.json"), libraryKey(path.join(import.meta.dirname, "engine-worker.mjs"), homesFromEnv(process.env)));
   app.on("second-instance", () => {
     if (app.isReady()) showMainWindow();
   });
@@ -303,12 +305,18 @@ else {
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
     // The reader's Copy button is the panel's only use of a permission.
     session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === "clipboard-sanitized-write"));
+    const takeSnapshot = (value: unknown): boolean => {
+      const fits = trayController.updateSnapshot(value);
+      if (fits && trayController.snapshot) lastLibrary.keep(trayController.snapshot);
+      return fits;
+    };
+    ipcMain.handle("packdeck:last-library", (event) => (isFromPanel(event) ? lastLibrary.read() : null));
     ipcMain.handle("packdeck:request", async (event, name: unknown, input: unknown) => {
       if (!isFromPanel(event)) return { ok: false, message: "Unknown sender" };
       const answer = await requests.request(name, input);
-      if (name === "packdeck.snapshot" && answer.ok && !trayController.updateSnapshot(answer.value)) {
+      if (name === "packdeck.snapshot" && answer.ok) {
         // Not awaited, so the panel's own answer never waits for the tray's.
-        void requests.request(name, { since: null }).then((full) => { if (full.ok) trayController.updateSnapshot(full.value); });
+        if (!takeSnapshot(answer.value)) void requests.request(name, { since: null }).then((full) => { if (full.ok) takeSnapshot(full.value); });
       }
       return answer;
     });
@@ -411,6 +419,7 @@ else {
     tray = null;
     lookup?.kill("SIGKILL");
     requests.stop();
+    lastLibrary.flush();
   });
 }
 }
