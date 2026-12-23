@@ -95,7 +95,9 @@ const READERS: Record<string, (word: string, interpreter: string, at: number) =>
 
 // Which word of a command names the file it runs: its program, or the script an interpreter runs after its own
 // options. It is -1 when no word does, and when that is not certain: the file is shown to someone deciding on the hook,
-// so an option's value, such as node's --env-file .env, must never pass for the script.
+// so an option's value, such as node's --env-file .env, must not pass for the script. For Node that holds for the
+// options of versions 22 to 26 listed above; the value of an option a later version adds would be taken for the script.
+// An interpreter is known by its name alone, so a caller first rules out a script of its own with such a name.
 export function scriptWordIndex(words: readonly string[]): number {
   const interpreter = words.length > 0 ? interpreterName(words[0]) : null;
   if (!interpreter) return words.length > 0 ? 0 : -1;

@@ -2481,8 +2481,8 @@ function packScript(hook: HookRecord): { file: string; root: string; startsItsel
   const root = hook.sourceKind === "library" && hook.pluginRoot ? safeRealPath(hook.pluginRoot) : null;
   const words = hook.argv ?? [];
   const inPack = (at: number) => words[at]?.startsWith(`${ROOT_WORD}/`) ?? false;
-  const named = scriptWordIndex(words);
-  const at = named === 0 && !inPack(0) ? 1 : named;
+  // The pack's own file is what runs, also when the pack names it like an interpreter, as in bin/python.
+  const at = inPack(0) ? 0 : scriptWordIndex(words) || 1;
   return root && inPack(at) ? { file: path.join(root, words[at].slice(ROOT_WORD.length)), root, startsItself: at === 0 } : null;
 }
 
@@ -2568,11 +2568,12 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
     const words = hook.explicitArgv && hook.argv
       ? hook.argv.map(expand)
       : splitShellWords(expand(hook.command), { posixBlanks: process.platform !== "win32" });
-    const candidate = words[scriptWordIndex(words)];
-    if (candidate) {
-      const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(shownScriptBase(hook, () => resolved), candidate);
-      script = readScript(fullScript, allowRoots);
-    }
+    const baseDir = shownScriptBase(hook, () => resolved);
+    const read = (word: string | undefined, startsItself = false) => word ? readScript(path.resolve(baseDir, word), allowRoots, startsItself) : null;
+    // A script the command starts by its path is what runs, also when it is named like an interpreter. A compiled
+    // program there, as in a Python environment, is the interpreter itself, and a bare name is looked up on PATH.
+    const own = /[\\/]/.test(words[0] ?? "") ? read(words[0], true) : null;
+    script = own ?? read(words[scriptWordIndex(words)]);
   }
 
   return { hook, content, ...(script ?? {}) };
