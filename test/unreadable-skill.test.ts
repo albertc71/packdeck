@@ -261,6 +261,10 @@ type Held = { profile: "Daily" | "Release"; file: string; copy: string; what: st
 // profiles being on, it takes each action and holds it to one rule: the action goes through, every profile's plugin holds
 // exactly its readable files (after Restore, no other), and what is left out is named once per profile with its file. The
 // steps between the actions are held to the same rule. Returns how many cases it tried.
+//
+// The rule is for skills switched in the agents' settings, as those here are. It is known not to hold where Packdeck also
+// moves a skill's folder away, as for Kimi Code: the profile is then written without the moved skills, and a file in one
+// that cannot be read is not named, or is named where the folder was moved to.
 function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<typeof setup>, held: Held[], deny = [...new Set(held.map((item) => item.file))]): number {
   skill(path.join(rootPath("claude"), "code-review"), "code-review", "Reviews a pull request for regressions");
   engine.scan();
@@ -431,6 +435,40 @@ test("two files of one skill that cannot be read are both named, once, by Restor
     for (const file of unreadable) assert.equal(line.split(`${file} (`).length, 2, `${action}, ${file}: ${line}`);
     assert.deepEqual(published(), [["SKILL.md", "templates"], ["minor.md"]], action);
   }
+});
+
+// Intent: "other switches, All off and Restore still work and name what was left out", also where Packdeck switches a skill
+// off by moving its folder, as for Kimi Code. The rule above says what is known to go unnamed there.
+test("beside an agent whose skills are switched by moving their folders, All off and Restore go through, name the skill and the subagent that cannot be read, and put the folders back", { skip: readsEverything }, (t) => {
+  const { homes, engine, rootPath, skill } = setup(t);
+  fs.mkdirSync(homes.kimi!);
+  const skills = rootPath("claude");
+  const notes = skill(path.join(skills, "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
+  skill(path.join(skills, "changelog"), "changelog", "Keeps CHANGELOG.md in order after each merge");
+  const template = path.join(skills, "changelog", "template.md");
+  fs.writeFileSync(template, "## Added\n\n## Fixed\n");
+  skill(path.join(skills, "code-review"), "code-review", "Reviews a pull request for regressions");
+  const reviewer = path.join(homes.claude, "agents", "reviewer.md");
+  fs.mkdirSync(path.dirname(reviewer));
+  fs.writeFileSync(reviewer, "---\nname: reviewer\ndescription: Reviews a pull request before it is merged\n---\n\nList each problem.\n");
+  engine.scan();
+  engine.createProfile("Daily");
+  for (const name of ["release-notes", "changelog", "code-review"]) engine.addToProfile("Daily", "installed:claude", name);
+  engine.addToProfile("Daily", "installed:claude", undefined, undefined, { kind: "agent", memberName: "reviewer" });
+  engine.on("Daily");
+  for (const file of [notes, template, reviewer]) denyRead(file);
+
+  for (const [action, run, inPlace] of [
+    ["All off", () => engine.allPacksOff().effects, ["release-notes"]],
+    ["Restore", () => engine.restore(), ["changelog", "code-review", "release-notes"]],
+  ] as const) {
+    const said = run();
+    assert.deepEqual(fs.readdirSync(skills).sort(), inPlace, action);
+    for (const [what, file] of [["the skill release-notes", notes], ["the subagent reviewer", reviewer]]) {
+      assert.equal(said.filter((line) => line.startsWith(`Daily: left out ${what} from installed:claude; Packdeck could not read ${file} (`)).length, 1, `${action}, ${what}:\n${said.join("\n")}`);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(path.dirname(template)).sort(), ["SKILL.md", "template.md"]);
 });
 
 test("a skill left out of a saved profile is shown as not loaded, stays in the profile, and is published again once it can be read", { skip: readsEverything }, (t) => {
