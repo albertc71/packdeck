@@ -323,12 +323,17 @@ function filesSignature(files: ReadonlyArray<{ rel: string; real: string }>): st
 
 // A file a hook starts directly may be a copy of a pack's script, which its bytes tell, or an installed program, which
 // its path tells: one file can be many programs, and Packdeck writes a program by the path it found.
-function sameContent(left: CanonicalIdentity, right: CanonicalIdentity): boolean {
+export function sameContent(left: CanonicalIdentity, right: CanonicalIdentity): boolean {
   return left.sha256 === right.sha256 || (left.asWritten ?? left.sha256) === (right.asWritten ?? right.sha256);
 }
 
 export function normalizeHookEvent(event: string): string {
   return event.trim().replace(/[_-]/g, "").toLowerCase();
+}
+
+// Agents read "*" and no matcher alike, as every tool. A persisted id keeps the two apart, since saved tags hold it.
+export function comparableMatcher(matcher: string): string {
+  return matcher.trim() === "*" ? "" : matcher.trim();
 }
 
 // Splits a POSIX-style command line into words while joining adjacent quoted/unquoted segments
@@ -569,8 +574,7 @@ function hookIdentity(
   scriptLauncher?: readonly string[] | null,
 ): CanonicalIdentity {
   const normEvent = normalizeHookEvent(event);
-  // Agents read "*" and no matcher alike, as every tool. The persisted spelling keeps them apart, since saved ids hold it.
-  const normMatcher = comparable && matcher.trim() === "*" ? "" : matcher.trim();
+  const normMatcher = comparable ? comparableMatcher(matcher) : matcher.trim();
   const normType = (hookType || "command").trim().toLowerCase();
   const normTarget = normalizeHookTarget(normType, target);
   const words =
@@ -1421,23 +1425,7 @@ function extractHooksFromObject(
       ? [expandRoot(command), ...explicitArgs.map(expandRoot)]
       : null;
     const within = fromPlugin ? pluginRoot : undefined;
-    const script = hookType === "command"
-      ? explicitArgv
-        ? resolveLocalScriptBytesFromTokens(explicitArgv, baseDir, within)
-        : resolveLocalScriptBytes(expandedTarget, baseDir, { posixBlanks: process.platform !== "win32", within })
-      : null;
-    const identity = comparableHookIdentity(
-      event,
-      matcher,
-      hookType,
-      expandedTarget,
-      null,
-      script?.bytes ?? null,
-      script?.args ?? "",
-      script?.argv ?? null,
-      explicitArgv,
-      script?.launcher ?? null,
-    );
+    const identity = writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within });
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
@@ -1498,12 +1486,38 @@ export function resolveLocalScriptBytesFromTokens(
 // read its bytes and preserve trailing arguments so copied plugin scripts match without conflating different flags.
 export function resolveLocalScriptBytes(
   command: string,
-  baseDir: string,
+  baseDir: string | null,
   options?: { posixBlanks?: boolean; within?: string },
 ): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
   // In POSIX mode, avoid .trim() so leading or trailing non-blank spaces such as U+00A0 stay part of their argument.
   const input = options?.posixBlanks ? command : command.trim();
   return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
+}
+
+// What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report
+// agree; anyLauncher is for the list alone, which counts one script as one hook whichever program starts it.
+export function writtenHookIdentity(
+  hook: { event: string; matcher: string; hookType: string; target: string; argv: readonly string[] | null },
+  baseDir: string | null,
+  options?: { within?: string; anyLauncher?: boolean },
+): CanonicalIdentity {
+  const script = hook.hookType !== "command"
+    ? null
+    : hook.argv
+      ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
+      : resolveLocalScriptBytes(hook.target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within });
+  return comparableHookIdentity(
+    hook.event,
+    hook.matcher,
+    hook.hookType,
+    hook.target,
+    null,
+    script?.bytes ?? null,
+    script?.args ?? "",
+    script?.argv ?? null,
+    hook.argv,
+    options?.anyLauncher ? null : script?.launcher ?? null,
+  );
 }
 
 function scanAgentDirectory(
@@ -1705,23 +1719,7 @@ function extractTomlHooks(
     const explicitArgv = parsed.type === "command" && parsed.command && parsed.args !== undefined
       ? [parsed.command, ...parsed.args]
       : null;
-    const script = parsed.type === "command"
-      ? explicitArgv
-        ? resolveLocalScriptBytesFromTokens(explicitArgv, baseDir)
-        : resolveLocalScriptBytes(rawTarget, baseDir, { posixBlanks: process.platform !== "win32" })
-      : null;
-    const identity = comparableHookIdentity(
-      parsed.event,
-      parsed.matcher,
-      parsed.type,
-      rawTarget,
-      null,
-      script?.bytes ?? null,
-      script?.args ?? "",
-      script?.argv ?? null,
-      explicitArgv,
-      script?.launcher ?? null,
-    );
+    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir);
     const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:toml:${idx++}:${identity.sha256.slice(0, 12)}`,
@@ -2461,19 +2459,7 @@ export function verifyGrokInspect(
         const label = hook.source?.plugin_name ? `plugin:${hook.source.plugin_name}` : `${hook.source?.type ?? "user"}:${hook.source?.path ?? ""}`;
         const hookType = (hook.hookType ?? "command").trim().toLowerCase();
         const baseDir = hook.source?.path ? (fs.existsSync(hook.source.path) && fs.statSync(hook.source.path).isDirectory() ? hook.source.path : path.dirname(hook.source.path)) : userHome;
-        const script = hookType === "command" ? resolveLocalScriptBytes(hook.target, baseDir, { posixBlanks: process.platform !== "win32" }) : null;
-        const identity = comparableHookIdentity(
-          hook.event ?? "",
-          hook.matcher ?? "",
-          hookType,
-          hook.target,
-          null,
-          script?.bytes ?? null,
-          script?.args ?? "",
-          script?.argv ?? null,
-          null,
-          script?.launcher ?? null,
-        );
+        const identity = writtenHookIdentity({ event: hook.event ?? "", matcher: hook.matcher ?? "", hookType, target: hook.target, argv: null }, baseDir);
         expandedHooks.push({
           event: normalizeHookEvent(hook.event ?? ""),
           matcher: (hook.matcher ?? "").trim(),

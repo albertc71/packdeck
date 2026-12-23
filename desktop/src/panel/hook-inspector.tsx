@@ -138,7 +138,8 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const denyAllowed = canDenyHook(hook, busy)
   // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers. It leaves alone two starts of one script by
   // different programs, which this list still counts as one hook, and any copy installed in Antigravity.
-  const packCopies = hooks.filter((item) => item.storage === "library-part" && item.sha256 === hook.sha256 && item.duplicateStatus.status === "active-duplicate")
+  const same = [hook.id, ...(hook.duplicateStatus.hookIds ?? [])]
+  const packCopies = hooks.filter((item) => item.storage === "library-part" && same.includes(item.id) && item.duplicateStatus.status === "active-duplicate")
   const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && (packCopies.length === 0 || packCopies.some(({ id, duplicateStatus }) =>
     dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness))))
 
