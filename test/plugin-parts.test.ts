@@ -2326,25 +2326,31 @@ test("a yes is on record when Codex copies its part, and is withdrawn only once 
   assert.equal(approvals().includes(id), true);
 });
 
+// A disk with no room for another file under Packdeck's generated folder, or where it builds a plugin before publishing
+// it there, while Packdeck's other records, such as each yes, are still written. Returns how to make room again.
+function fillDisk(t: test.TestContext, homes: ReturnType<typeof defaultHomes>): () => void {
+  const open = fs.openSync;
+  const full = t.mock.method(fs, "openSync", (place: fs.PathLike, flags: unknown, ...rest: unknown[]) => {
+    const [folder] = path.relative(homes.packdeck, String(place)).split(path.sep);
+    if ((folder === "generated" || folder.startsWith(".publish-")) && typeof flags === "number" && (flags & fs.constants.O_CREAT) !== 0) throw Object.assign(new Error(`ENOSPC: no space left on device, open '${place}'`), { code: "ENOSPC" });
+    return (open as (...args: unknown[]) => number)(place, flags, ...rest);
+  });
+  return () => full.mock.restore();
+}
+
 // A yes taken back is withdrawn on record before any plugin leaves it, so a deny that cannot write the plugins still
 // keeps the part from coming back with a later switch, and names the copy that still holds it.
 test("taking a yes back is on record even when the plugins cannot be written, and a later switch leaves the part out", (t) => {
-  const { homes, engine, plugin, notes, pack } = withRunner(t, () => {});
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
   const id = notes().id;
   engine.allowPart(id, notes().hash);
   assert.ok(fs.existsSync(path.join(plugin, ".mcp.json")));
-  // A skill file that is now a folder stops every write of the profile's plugin.
-  const skill = path.join(pack.skills[0].directory, "SKILL.md");
-  assert.ok(skill.startsWith(homes.packdeck), "the library's own copy of the skill");
-  const kept = path.join(path.dirname(skill), "kept.md");
-  fs.renameSync(skill, kept);
-  fs.mkdirSync(skill);
+  const makeRoom = fillDisk(t, homes);
   const { effects } = engine.denyPart(id);
   assert.equal(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8").includes(id), false);
   assert.ok(effects.some((line) => line.startsWith("Packdeck took the yes back, but could not refresh the agents' copies: pd-work was not written")), effects.join("\n"));
   assert.ok(effects.includes(`${id} is still in ${plugin}; remove that copy or reinstall the plugin there to take it out`), effects.join("\n"));
-  fs.rmdirSync(skill);
-  fs.renameSync(kept, skill);
+  makeRoom();
   engine.on("Work");
   assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));
   assert.equal(notes().status, "needs-yes");
@@ -2353,21 +2359,16 @@ test("taking a yes back is on record even when the plugins cannot be written, an
 // Restore withdraws every yes on record before it takes the parts out, so a restore that fails on the way leaves no yes
 // a later switch could bring a part back with.
 test("restore forgets every yes even when it cannot write the plugins", (t) => {
-  const { homes, engine, plugin, notes, pack } = withRunner(t, () => {});
+  const { homes, engine, plugin, notes } = withRunner(t, () => {});
   engine.allowPart(notes().id, notes().hash);
-  const skill = path.join(pack.skills[0].directory, "SKILL.md");
-  assert.ok(skill.startsWith(homes.packdeck), "the library's own copy of the skill");
-  const kept = path.join(path.dirname(skill), "kept.md");
-  fs.renameSync(skill, kept);
-  fs.mkdirSync(skill);
+  const makeRoom = fillDisk(t, homes);
   assert.throws(() => engine.restore(), (error: Error) => {
-    assert.match(error.message, /pd-work was not written/);
+    assert.match(error.message, /Restore stopped before it finished: ENOSPC/);
     assert.ok(error.message.includes(`tool server notes without a current yes is still in ${path.join(plugin, ".mcp.json")}`), error.message);
     return true;
   });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8")).approvals, []);
-  fs.rmdirSync(skill);
-  fs.renameSync(kept, skill);
+  makeRoom();
   engine.on("Work");
   assert.ok(!fs.existsSync(path.join(plugin, ".mcp.json")));
 });
