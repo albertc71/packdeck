@@ -16,8 +16,7 @@ import {
 import { PanelLeftIcon } from "lucide-react"
 
 // Packdeck is a desktop window with a 760 px minimum width, so the sidebar never becomes a phone
-// sheet: it stays in the page at every width and collapses to an icon rail instead. 212 px is
-// the panel's sidebar width.
+// sheet: it stays in the page at every width and collapses to an icon rail instead.
 const SIDEBAR_WIDTH = "13rem"
 const SIDEBAR_WIDTH_ICON = "3.75rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
