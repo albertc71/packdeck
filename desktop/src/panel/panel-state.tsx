@@ -453,11 +453,18 @@ function usePanelState() {
     set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null, clipboardFailed: null })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false, activity: "" }
+    const failed = (reason: string) => {
+      done.error = [done.error, reason].filter(Boolean).join("\n")
+      if (reader) done.refusedChange = { reader, reason: done.error }
+    }
     try {
       const value = await action()
       const result = report(value, state.data?.agents)
       done.notice = result.notice
       done.reload = result.reload
+      // Set by an action of two requests whose second was refused: the first stands, so its report counts too.
+      const refusal = (value as { refusal?: string } | undefined)?.refusal
+      if (refusal) failed(refusal)
       // The snapshot asked for next is read after every change heard of so far, so it covers them.
       const heard = watchPending.current
       watchPending.current = false
@@ -486,8 +493,7 @@ function usePanelState() {
       done.drafts = await request("packdeck.draft.list")
       Object.assign(done, await readOpenInspectorPatch(done.data, () => true))
     } catch (error) {
-      done.error = (error as Error)?.message || String(error)
-      if (reader) done.refusedChange = { reader, reason: done.error }
+      failed((error as Error)?.message || String(error))
     } finally {
       // Show plugin recovery notes and lock-release warnings beside the action's own notice.
       const said = window.packdeckNotes?.() ?? []
@@ -999,7 +1005,8 @@ function usePanelState() {
       )
     },
     toggleSkillsBatch: (
-      installedItems: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>,
+      switchedItems: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId }>,
+      leftOutItems: Array<{ packId: string; relativePath: string; harness?: HarnessId }>,
       libraryItems: Array<{ name: string; packId: string; harness?: HarnessId }>,
       nextEnabled: boolean,
     ) => void run(async () => {
@@ -1014,16 +1021,27 @@ function usePanelState() {
           commands.push(c)
         }
       }
+      const installedItems = [...switchedItems.map(({ name: _name, ...item }) => item), ...leftOutItems]
       if (installedItems.length) {
         collect(await request("packdeck.installed.toggleMany", { items: installedItems, enabled: nextEnabled }))
       }
       if (libraryItems.length) {
-        collect(await request("packdeck.skill.switchMany", {
-          items: libraryItems.map((item) => ({ ...item, enabled: nextEnabled })),
-        }))
+        try {
+          collect(await request("packdeck.skill.switchMany", {
+            items: libraryItems.map((item) => ({ ...item, enabled: nextEnabled })),
+          }))
+        } catch (error) {
+          if (!installedItems.length) throw error
+          const names = [...new Set(switchedItems.map((item) => item.name))]
+          const agent = switchedItems[0]?.harness
+          const switched = names.length
+            ? `${names.join(", ")} ${names.length === 1 ? "is" : "are"} now ${nextEnabled ? "on" : "off"}${agent ? ` for ${labels[agent] ?? agent}` : ""}, but the selected library skills did not switch: `
+            : ""
+          return { effects, commands, refusal: `${switched}${(error as Error)?.message || String(error)}` }
+        }
       }
       return { effects, commands }
-    }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(installedItems.length + libraryItems.length, "skill")}`),
+    }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(switchedItems.length + leftOutItems.length + libraryItems.length, "skill")}`),
     readFile: (file: string) => {
       const r = state.reader
       if (!r || (r.kind && r.kind !== "skill")) return

@@ -426,11 +426,11 @@ function BatchToolbar({
   const installedItems = selectedItems
     .filter((item) => item.installed && !item.system && item.states.some((s) => s.canToggle && (!activeHarness || s.harness === activeHarness)))
   const installedTargets = installedItems
-    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
+    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, name: item.name, ...(activeHarness ? { harness: activeHarness } : {}) }))
   // A folder no found agent reads that Packdeck moved can only be put back, which Enable does for every agent at once.
   const restoreTargets = activeHarness ? [] : selectedItems
     .filter((item) => item.installed && !item.system && restorable(item))
-    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath }))
+    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, name: item.name }))
   // Nothing switches these; they are sent along so the report names each one it left out. A skill that a closed folder or
   // a link to another skill keeps in place is named by Disable alone, since Enable moves nothing.
   const leftOutTargets = selectedItems
@@ -512,7 +512,7 @@ function BatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || (installedTargets.length === 0 && restoreTargets.length === 0 && activeLibraryTargets.length === 0)}
-          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets, ...leftOutTargets], activeLibraryTargets, true)}
+          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets], leftOutTargets, activeLibraryTargets, true)}
         >
           Enable
         </Button>
@@ -521,7 +521,7 @@ function BatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || (installedTargets.length === 0 && activeLibraryTargets.length === 0)}
-          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...leftOutTargets], activeLibraryTargets, false)}
+          onClick={() => actions.toggleSkillsBatch(installedTargets, leftOutTargets, activeLibraryTargets, false)}
         >
           Disable
         </Button>
