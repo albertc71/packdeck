@@ -12,7 +12,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
@@ -22,16 +22,17 @@ function setup(t: TestContext) {
   const homes = defaultHomes(root);
   for (const home of [homes.packdeck, homes.claude, homes.codex, homes.cursor!]) fs.mkdirSync(home, { recursive: true });
   const rootPath = (id: string) => homes.skillRoots.find((item) => item.id === id)!.path;
-  // Writes a skill and returns its SKILL.md.
-  const skill = (folder: string, name: string, description: string) => {
-    const file = path.join(folder, "SKILL.md");
-    fs.mkdirSync(folder, { recursive: true });
-    fs.writeFileSync(file, `---\nname: ${name}\ndescription: ${description}\n---\n\nRead the project's instructions first.\n`);
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
     return file;
   };
+  // Writes a skill and returns its SKILL.md.
+  const skill = (folder: string, name: string, description: string) =>
+    write(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\nRead the project's instructions first.\n`);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   const snapshot = () => createPanelRequests(engine)["packdeck.snapshot"]();
-  return { root, homes, engine, snapshot, rootPath, skill };
+  return { root, homes, engine, snapshot, rootPath, write, skill };
 }
 
 test("the desktop's snapshot lists everything else beside a SKILL.md it cannot read, and names, locks and later frees that skill", { skip: readsEverything }, (t) => {
@@ -266,15 +267,15 @@ test("whichever of six SKILL.md files cannot be read, every readable skill keeps
   assert.equal(denied.size, 1, "the last combination leaves one file unreadable");
 });
 
-// One file a saved profile publishes: its copy's place in the plugin, whichever agents' skill folder that is in, and the
-// words a message uses when the profile is written without it.
+// One file or folder a saved profile publishes: the place in the plugin of its copy, or of the one file the folder holds,
+// whichever agents' skill folder that is in, and the words a message uses when the profile is written without it.
 type Held = { profile: "Daily" | "Release"; file: string; copy: string; what: string };
 
-// Tries every combination of the files in deny, each held by a profile, being unreadable. From each combination of the two
-// profiles being on, it takes each action and holds it to one rule: the action goes through, every profile's plugin holds
-// exactly its readable files (after Restore, no other), and what is left out is named once per profile with its file, by
-// the place the file has when the action ends. The steps between the actions are held to the same rule. Returns how many
-// cases it tried.
+// Tries every combination of the files and folders in deny, each held by a profile, being unreadable. From each combination
+// of the two profiles being on, it takes each action and holds it to one rule: the action goes through, every profile's
+// plugin holds exactly its readable files (after Restore, no other), and what is left out is named once per profile with
+// its file or folder, by the place that has when the action ends. The steps between the actions are held to the same rule.
+// Returns how many cases it tried.
 //
 // Packdeck switches a skill off in the agents' settings and, for an agent that has no such setting, by moving its folder
 // away. With Kimi Code's folder there, both happen, and the skill named in switched is also switched for Kimi Code alone,
@@ -345,12 +346,12 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
       now = actions[what].next(now);
       assert.deepEqual(state(), now, label);
       const count = (start: string) => said.filter((line) => line.startsWith(start)).length;
+      // Restore looks for no duplicates, and a switch looks for none among slash commands.
+      const warned = what === "restore" ? [] : unreadable.filter((file) => !held.some((item) => item.file === file && item.what.startsWith("the command ")));
       for (const file of deny) {
-        // Restore looks for no duplicates.
-        const warned = what !== "restore" && unreadable.includes(file);
-        assert.equal(count(`Dedupe warning: ${place(file, now)} could not be read (`), warned ? 1 : 0, `${file}, ${label}:\n${said.join("\n")}`);
+        assert.equal(count(`Dedupe warning: ${place(file, now)} could not be read (`) + count(`Dedupe warning: ${place(file, now)} could not be listed (`), warned.includes(file) ? 1 : 0, `${file}, ${label}:\n${said.join("\n")}`);
       }
-      assert.equal(count("Dedupe warning: "), what === "restore" ? 0 : unreadable.length, `${label}:\n${said.join("\n")}`);
+      assert.equal(count("Dedupe warning: "), warned.length, `${label}:\n${said.join("\n")}`);
       for (const profile of profiles) {
         const items = held.filter((item) => item.profile === profile);
         const readable = items.filter((item) => !unreadable.includes(item.file)).map((item) => item.copy).sort();
@@ -453,6 +454,114 @@ for (const { where, kimi } of waysToSwitch) test(`${where}whichever of a skill's
   // the one that holds the template.
   const deny = [template, reviewer, path.join(tuning, "queries", "slowest.md")];
   assert.equal(switchBesideUnreadable(scratch, held, { deny, ...(kimi ? { switched: "release-notes" } : {}) }), 8 * 4 * (kimi ? 8 : 6));
+});
+
+// Intent: when a profile is written without the files of a folder Packdeck cannot open inside a skill, or without a slash
+// command it cannot read, each switch and Restore must name what the profile lacks. Both kinds are tried installed for an
+// agent and in a library pack, and the folders at both depths: straight in the skill's folder and one further down.
+for (const { where, kimi } of waysToSwitch) test(`${where}whichever folders of two skills and slash commands cannot be read, every switch goes through, publishes the readable files and names the rest`, { skip: readsEverything }, (t) => {
+  const scratch = setup(t);
+  const { root, homes, engine, rootPath, write, skill } = scratch;
+  if (kimi) fs.mkdirSync(homes.kimi!);
+  const notes = path.join(rootPath("claude"), "release-notes");
+  const main = skill(notes, "release-notes", "Drafts release notes from merged pull requests");
+  const assets = path.dirname(write(path.join(notes, "assets", "tone.md"), "Plain words, one line for each change.\n"));
+  const ship = write(path.join(homes.claude, "commands", "ship.md"), "---\ndescription: Ships the release once its checks pass\n---\n\nShip the release.\n");
+  const source = path.join(root, "team-pack");
+  skill(path.join(source, "skills", "sql-tuning"), "sql-tuning", "Finds slow queries");
+  write(path.join(source, "skills", "sql-tuning", "queries", "slowest.md"), "Order the statements by total time.\n");
+  write(path.join(source, "skills", "sql-tuning", "queries", "locks", "waiting.md"), "List the sessions that wait for a lock.\n");
+  write(path.join(source, "commands", "deploy.md"), "---\ndescription: Deploys the branch to staging\n---\n\nDeploy the branch.\n");
+  write(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "team-pack" }));
+  engine.scan();
+  const pack = engine.add(source);
+  const tuning = pack.skills[0].directory;
+  const locks = path.join(tuning, "queries", "locks");
+  const deploy = path.join(tuning, "..", "..", "commands", "deploy.md");
+  const held = (["Daily", "Release"] as const).flatMap((profile): Held[] => {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, "installed:claude", "release-notes");
+    engine.addToProfile(profile, "installed:claude", undefined, undefined, { kind: "command", memberName: "ship" });
+    // Codex gets a command as a skill, so each command has two copies.
+    const command = { profile, file: ship, what: "the command ship from installed:claude" };
+    return [
+      { profile, file: main, copy: "release-notes/SKILL.md", what: "the skill release-notes from installed:claude" },
+      { profile, file: assets, copy: "release-notes/assets/tone.md", what: "a folder of the skill release-notes from installed:claude" },
+      { ...command, copy: "commands/ship.md" },
+      { ...command, copy: "ship/SKILL.md" },
+    ];
+  });
+  engine.addToProfile("Release", pack.id);
+  const command = { profile: "Release", file: deploy, what: `the command deploy.md from ${pack.id}` } as const;
+  held.push(
+    { profile: "Release", file: path.join(tuning, "SKILL.md"), copy: "sql-tuning/SKILL.md", what: `the skill sql-tuning from ${pack.id}` },
+    { profile: "Release", file: path.join(tuning, "queries", "slowest.md"), copy: "sql-tuning/queries/slowest.md", what: `a file of the skill sql-tuning from ${pack.id}` },
+    { profile: "Release", file: locks, copy: "sql-tuning/queries/locks/waiting.md", what: `a folder of the skill sql-tuning from ${pack.id}` },
+    { ...command, copy: "commands/deploy.md" },
+    { ...command, copy: "deploy/SKILL.md" },
+  );
+  // Where folders move, the skill switched alone is the one that holds the assets folder.
+  assert.equal(switchBesideUnreadable(scratch, held, { deny: [assets, ship, locks, deploy], ...(kimi ? { switched: "release-notes" } : {}) }), 16 * 4 * (kimi ? 8 : 6));
+});
+
+// Intent: the same ask, "each switch and Restore name what the profile lacks", in the shapes the check above leaves out.
+test("a file beside a closed folder, a skill's own folder, folders of commands or subagents and a pack's subagent that cannot be read are each named once by Restore and by a switch", { skip: readsEverything }, (t) => {
+  const { root, homes, engine, rootPath, write, skill } = setup(t);
+  const source = path.join(root, "team-pack");
+  skill(path.join(source, "skills", "sql-tuning"), "sql-tuning", "Finds slow queries");
+  for (const file of ["order.md", "queries/slowest.md", "examples/join.md"]) write(path.join(source, "skills", "sql-tuning", file), "Order the statements by total time.\n");
+  write(path.join(source, "commands", "deploy.md"), "---\ndescription: Deploys the branch to staging\n---\n\nDeploy the branch.\n");
+  write(path.join(source, "agents", "tester.md"), "---\nname: tester\ndescription: Runs the tests a change needs\n---\n\nRun the tests.\n");
+  write(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "team-pack" }));
+  const tidy = write(path.join(homes.claude, "commands", "git", "tidy.md"), "---\ndescription: Deletes merged branches\n---\n\nDelete the merged branches.\n");
+  const reviewer = write(path.join(homes.claude, "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Reviews a pull request before it is merged\n---\n\nList each problem.\n");
+  skill(path.join(rootPath("claude"), "code-review"), "code-review", "Reviews a pull request for regressions");
+  engine.scan();
+  const pack = engine.add(source);
+  const files = path.join(pack.skills[0].directory, "..", "..");
+  const tuning = pack.skills[0].directory;
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id);
+  engine.addToProfile("Daily", "installed:claude", undefined, undefined, { kind: "agent", memberName: "reviewer" });
+  engine.addToProfile("Daily", "installed:claude", undefined, undefined, { kind: "command", memberName: "git/tidy" });
+  engine.createProfile("Empty");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  const published = () => (fs.readdirSync(plugin, { recursive: true }) as string[]).map((file) => file.replaceAll("\\", "/")).filter((file) => file.endsWith(".md")).sort();
+  const leftOut = (said: string[]) => said.filter((line) => /^Daily: .*\bleft out\b/.test(line));
+  engine.on("Daily");
+  const whole = published();
+  assert.deepEqual(whole, ["agents/reviewer.md", "agents/tester.md", "command-skills/deploy/SKILL.md", "command-skills/git-tidy/SKILL.md", "commands/deploy.md", "commands/git/tidy.md", "skills/sql-tuning/SKILL.md", "skills/sql-tuning/examples/join.md", "skills/sql-tuning/order.md", "skills/sql-tuning/queries/slowest.md"]);
+
+  const inSkill = (name: string) => path.join(tuning, name);
+  const cannotRead = (what: string, from: string, ...files: string[]) => ({ start: `Daily: left out ${what} from ${from}; Packdeck could not read `, files });
+  // notOnWindows: denying a folder's listing there still lets each file in it be opened, so nothing is left out.
+  const shapes: { close: [(file: string) => () => void, string][]; lacks: string[]; says: { start: string; files: string[] }[]; notOnWindows?: true }[] = [
+    { close: [[denyRead, inSkill("order.md")], [denyRead, inSkill("queries")], [denyRead, inSkill("examples")]], lacks: ["skills/sql-tuning/examples/join.md", "skills/sql-tuning/order.md", "skills/sql-tuning/queries/slowest.md"],
+      says: [cannotRead("a file of the skill sql-tuning", pack.id, inSkill("order.md")), cannotRead("2 folders of the skill sql-tuning", pack.id, inSkill("examples"), inSkill("queries"))] },
+    { close: [[denyList, tuning]], lacks: ["skills/sql-tuning/examples/join.md", "skills/sql-tuning/order.md", "skills/sql-tuning/queries/slowest.md"], says: [cannotRead("the files beside SKILL.md of the skill sql-tuning", pack.id, tuning)] },
+    { close: [[denyRead, path.join(files, "agents", "tester.md")]], lacks: ["agents/tester.md"], says: [cannotRead("the subagent tester.md", pack.id, path.join(files, "agents", "tester.md"))] },
+    { close: [[denyRead, path.join(files, "commands")]], lacks: ["command-skills/deploy/SKILL.md", "commands/deploy.md"], says: [{ start: `Daily: a plugin or part in ${pack.id} may be left out; Packdeck could not list commands `, files: [] }] },
+    { close: [[denyRead, path.dirname(tidy)]], lacks: ["command-skills/git-tidy/SKILL.md", "commands/git/tidy.md"], says: [cannotRead("the command git/tidy", "installed:claude", tidy)], notOnWindows: true },
+    { close: [[denyRead, path.dirname(reviewer)]], lacks: ["agents/reviewer.md"], says: [cannotRead("the subagent reviewer", "installed:claude", reviewer)], notOnWindows: true },
+  ];
+  for (const { close, lacks, says } of shapes.filter((shape) => process.platform !== "win32" || !shape.notOnWindows)) {
+    const reopen = close.map(([deny, file]) => deny(file));
+    // Restore goes first, while the earlier copies are still published.
+    for (const [action, run] of [["Restore", () => engine.restore()], ["a switch", () => engine.on("Empty").effects]] as const) {
+      const label = `${action} without ${lacks.join(", ")}`;
+      const said = leftOut(run());
+      assert.equal(said.length, says.length, `${label}:\n${said.join("\n")}`);
+      for (const { start, files } of says) {
+        const line = said.find((item) => item.startsWith(start)) ?? "";
+        assert.ok(line, `${label}: ${start}\n${said.join("\n")}`);
+        for (const file of files) assert.equal(line.split(`${file} (`).length, 2, `${label}, ${file}: ${line}`);
+      }
+      assert.deepEqual(published(), whole.filter((file) => !lacks.includes(file)), label);
+    }
+    for (const allow of reopen) allow();
+    assert.deepEqual(leftOut(engine.on("Daily").effects), [], `once ${lacks.join(", ")} can be read`);
+    assert.deepEqual(published(), whole, `once ${lacks.join(", ")} can be read`);
+  }
 });
 
 // Intent: "name what was left out", for each file when one skill has several that cannot be read.

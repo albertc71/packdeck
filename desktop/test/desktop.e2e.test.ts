@@ -843,11 +843,11 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not read ${notes} (`), "the report names the file of the skill it left out");
 });
 
-// Intent: beside a saved profile holding a skill whose SKILL.md cannot be read, a skill with another file that cannot be
-// read, and a subagent whose file cannot be read, every switch, All off and Restore must go through and say on screen what
-// was left out. A later report: a profile that is on and holds a skill whose folder was deleted still stopped every other
-// switch.
-journey("a saved profile holding a skill, a skill's file and a subagent that cannot be read, or a skill whose folder was deleted, stops no switch, All off or Restore, and each says what was left out", { skip: readsEverything, timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
+// Intent: beside a saved profile holding a skill whose SKILL.md cannot be read, a skill with another file and a folder that
+// cannot be read, and a subagent and a slash command whose files cannot be read, every switch, All off and Restore must go
+// through and say on screen what was left out. A later report: a profile that is on and holds a skill whose folder was
+// deleted still stopped every other switch.
+journey("a saved profile holding a skill, a skill's file and folder, a subagent and a slash command that cannot be read, or a skill whose folder was deleted, stops no switch, All off or Restore, and each says what was left out", { skip: readsEverything, timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
@@ -857,6 +857,12 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   fs.mkdirSync(path.dirname(template));
   fs.writeFileSync(path.join(path.dirname(template), "SKILL.md"), "---\nname: changelog\ndescription: Keeps CHANGELOG.md in order after each merge\n---\n\nStart from template.md.\n");
   fs.writeFileSync(template, "## Added\n\n## Fixed\n");
+  const assets = path.join(path.dirname(template), "assets");
+  fs.mkdirSync(assets);
+  fs.writeFileSync(path.join(assets, "tone.md"), "Plain words, one line for each change.\n");
+  const ship = path.join(root, "claude", "commands", "ship.md");
+  fs.mkdirSync(path.dirname(ship), { recursive: true });
+  fs.writeFileSync(ship, "---\ndescription: Ships the release once its checks pass\n---\n\nShip the release.\n");
   const reviewer = path.join(root, "claude", "agents", "reviewer.md");
   fs.mkdirSync(path.dirname(reviewer), { recursive: true });
   fs.writeFileSync(reviewer, "---\nname: reviewer\ndescription: Reviews a pull request before it is merged\n---\n\nList each problem.\n");
@@ -864,14 +870,14 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   const original = fs.readFileSync(settings, "utf8");
   fs.mkdirSync(env.PACKDECK_HOME!);
   const member = (skillName: string) => ({ packId: "installed:claude", skillName, relativePath: skillName });
-  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [member("release-notes"), member("changelog"), member("ub-mode"), { packId: "installed:claude", kind: "agent", memberId: "claude:agent:agents/reviewer.md", memberName: "reviewer", relativePath: "agents/reviewer.md" }] }, { name: "Review", on: false, members: [member("ub-mode")] }], null, 2)}\n`);
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [member("release-notes"), member("changelog"), member("ub-mode"), { packId: "installed:claude", kind: "agent", memberId: "claude:agent:agents/reviewer.md", memberName: "reviewer", relativePath: "agents/reviewer.md" }, { packId: "installed:claude", kind: "command", memberId: "claude:command:commands/ship.md", memberName: "ship", relativePath: "commands/ship.md" }] }, { name: "Review", on: false, members: [member("ub-mode")] }], null, 2)}\n`);
 
   const { page } = await launch(root, env);
   await tab(page, "Profiles");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
-  for (const file of [notes, template, reviewer]) denyRead(file);
+  for (const file of [notes, template, assets, reviewer, ship]) denyRead(file);
   // The app rescans when a file changes, and refuses a switch whose preview is older than what that rescan recorded. So the
   // first switch waits until the app shows the skill it can no longer read.
   await tab(page, "Installed");
@@ -879,7 +885,7 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   await tab(page, "Profiles");
 
   const messages = page.locator("#messages");
-  const missing = new Map([["the skill release-notes", notes], ["a file of the skill changelog", template], ["the subagent reviewer", reviewer]].map(([what, file]) => [what, `Packdeck could not read ${file} (`]));
+  const missing = new Map([["the skill release-notes", notes], ["a file of the skill changelog", template], ["a folder of the skill changelog", assets], ["the subagent reviewer", reviewer], ["the command ship", ship]].map(([what, file]) => [what, `Packdeck could not read ${file} (`]));
   const leftOut = async (step: string) => {
     await idle(page);
     assert.equal(await messages.locator(".error").count(), 0, `${step}: ${await messages.innerText()}`);
@@ -915,6 +921,7 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   await click(page, "Turn off skills");
   // Beside Kimi Code, turning a skill off moves its folder away; release-notes, which Packdeck cannot read, stays.
   missing.set("a file of the skill changelog", `Packdeck could not read ${path.join(env.PACKDECK_HOME!, "disabled", "claude", "changelog", "template.md")} (`);
+  missing.set("a folder of the skill changelog", `Packdeck could not read ${path.join(env.PACKDECK_HOME!, "disabled", "claude", "changelog", "assets")} (`);
   await leftOut("turning all skills off");
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
 
@@ -923,6 +930,7 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   await click(page, "Confirm restore");
   await shot(page, "left-out-files-restore");
   missing.set("a file of the skill changelog", `Packdeck could not read ${template} (`);
+  missing.set("a folder of the skill changelog", `Packdeck could not read ${assets} (`);
   await leftOut("restoring the settings");
   assert.equal(fs.readFileSync(settings, "utf8"), original, "restore puts Claude Code's settings back");
 
