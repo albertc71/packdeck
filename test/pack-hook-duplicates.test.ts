@@ -161,7 +161,7 @@ test("bounded check: a pack's hook reads as running twice only for the agents gi
 // Intent: a settings hook that names its script through the home folder runs beside the pack's copy just as one naming the
 // full path does, so all three places treat the two as one hook. Rule: they are one hook exactly when a shell given the
 // settings' command starts that script with those arguments. sh itself is asked, not the reader under test.
-test("bounded check: a settings hook that names its script through the home folder is the pack's hook exactly when sh would start that script (2 homes, 6 settings files, 49 commands)", { skip: process.platform === "win32" && "a command naming the home folder is compared as written on Windows" }, (t) => {
+test("bounded check: a settings hook that names its script through the home folder is the pack's hook exactly when sh would start that script (2 homes, 6 settings files, 49 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, where a shell reads the home folder in a command" }, (t) => {
   type Entry = { command: string; args?: string[] };
   const at = ".claude/hooks/check.sh", ends = " --strict";
   const words = [
