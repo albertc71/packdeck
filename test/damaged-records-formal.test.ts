@@ -9,9 +9,9 @@
 // Rule 2 (bounded check): while either file is damaged, a change that needs it stops naming it with every file as it was,
 //   and a change that does not need it goes through and leaves the damaged file as it is.
 // Rule 3 (bounded check): whatever the two files hold, a yes taken back leaves approvals.json, and every generated plugin
-//   and agent's copy that still holds the part is named. docs/plugin-parts.md: "A yes taken back is withdrawn from
-//   approvals.json first and then leaves every generated plugin; when writing them or refreshing the agents' own copies
-//   fails, the copies still holding the part are named."
+//   and agent's copy that still holds the part is named, and no other copy or part is blamed. docs/plugin-parts.md: "A
+//   yes taken back is withdrawn from approvals.json first and then leaves every generated plugin; when writing them or
+//   refreshing the agents' own copies fails, the copies still holding the part are named."
 // Bound: a file with every field Packdeck saves, with each value swapped for every other kind of JSON value and each
 //   field left out, and texts that are no JSON. The error and a refused switch are checked on every damage. A damaged file
 //   reads the same whatever is wrong inside it, so every view and change is checked on each damage of the file as a whole.
@@ -364,6 +364,31 @@ for (const { name, field, damaged, readable } of both) {
     assert.deepEqual([fs.existsSync(plugin), runs("pd-daily")], [true, []]);
   });
 }
+
+// VISION.md: "Failures are named, never guessed." A copy Packdeck cannot check is said not to be checked: an approved part
+// in it is not called one without a yes, nor is the person told to remove a plugin that never held the withdrawn part.
+test("bounded check: without the profiles, a yes taken back names the copies holding that part and only says the others were not checked", (t) => {
+  const { engine, homes, pack, part, at } = hookedLibrary(t);
+  const server = engine.mcpServers().find((item) => item.packId === pack.id)!;
+  engine.allowPart(server.id, server.approvalHash!);
+  engine.createProfile("Tools");
+  engine.addToProfile("Tools", pack.id, undefined, undefined, { kind: "mcp", memberId: server.id });
+  engine.on("Tools");
+  const own = (slug: string) => at("generated", "marketplace", "plugins", slug), grok = (slug: string) => path.join(homes.grok, "plugins", slug);
+  // Review is off, so only Packdeck's own folder has a copy of its plugin.
+  const hook = part("Stop"), held = [own("pd-daily"), grok("pd-daily")], others = [own("pd-review"), own("pd-tools"), grok("pd-tools")];
+  const saved = fs.readFileSync(at("profiles.json"), "utf8"), ledger = fs.readFileSync(at("approvals.json"), "utf8");
+  for (const [what, text, error] of both[0].damaged.filter(whole)) {
+    fs.writeFileSync(at("profiles.json"), text);
+    assert.deepEqual(engine.denyPart(hook.id).effects, [
+      `Packdeck took the yes back, but could not refresh the agents' copies: ${error}`,
+      ...held.map((folder) => `${hook.id} is still in ${folder}; remove that copy or reinstall the plugin there to take it out`),
+      `Packdeck could not fully check ${[...held, ...others].join(", ")}: ${error}`,
+    ], what);
+    fs.writeFileSync(at("profiles.json"), saved);
+    fs.writeFileSync(at("approvals.json"), ledger);
+  }
+});
 
 test("no saved pack is dropped while the profiles that may hold it cannot be read", (t) => {
   const { engine, requests, homes, at } = hookedLibrary(t);
