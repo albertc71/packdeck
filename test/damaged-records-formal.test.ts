@@ -208,6 +208,16 @@ for (const { name, field, damaged, readable } of both) {
     fs.mkdirSync(path.join(extra, "skills", "changelog"), { recursive: true });
     fs.writeFileSync(path.join(extra, "skills", "changelog", "SKILL.md"), "---\nname: changelog\ndescription: Keeps the changelog\n---\n\nOne line for each change.\n");
     const setup = requests["packdeck.profile.export"]({});
+    // Cursor has no setting for a skill, so a switch moves the skill's folder; Grok Build reads the folder too and has one.
+    const cursorSkills = path.join(homes.cursor, "skills");
+    for (const [skill, use] of [["incident-report", "Writes up an incident from its timeline"], ["api-changelog", "Lists the API changes since the last release"]]) {
+      fs.mkdirSync(path.join(cursorSkills, skill), { recursive: true });
+      fs.writeFileSync(path.join(cursorSkills, skill, "SKILL.md"), `---\nname: ${skill}\ndescription: ${use}\n---\n\nRead the project's instructions first.\n`);
+    }
+    engine.scan();
+    const moved = (skill: string, enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: skill, enabled });
+    moved("api-changelog", false);
+    assert.deepEqual(fs.readdirSync(cursorSkills), ["incident-report"]);
     const settings: Record<string, () => unknown> = {
       "a library skill off": () => engine.skillSwitch("test-first", false, pack.id),
       "a library skill on": () => engine.skillSwitch("sql-review", true, pack.id),
@@ -215,6 +225,8 @@ for (const { name, field, damaged, readable } of both) {
       "every pack off": () => engine.allPacksOff(),
       "an agent's skill off": () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false }),
       "an agent's skill on": () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "release-notes", enabled: true }),
+      "a skill off whose folder moves away": () => moved("incident-report", false),
+      "a skill on whose folder moves back": () => moved("api-changelog", true),
       "a profile off": () => engine.off("Daily"),
       "a profile on": () => engine.on("Review"),
       "one profile in place of the others": () => engine.useProfile("Review", { exclusive: true }),
@@ -289,6 +301,13 @@ for (const { name, field, damaged, readable } of both) {
       "an agent's tool server": () => { engine.toggleMcpServer(server.id, false); assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /enabled = false/); engine.toggleMcpServer(server.id, true); },
       "an agent's subagent": () => { engine.toggleAgent(agent.id, false); assert.ok(!fs.existsSync(path.join(homes.claude, "agents", "reviewer.md"))); engine.toggleAgent(agent.id, true); },
       "an agent's command": () => { engine.toggleCommand(command.id, false); assert.ok(!fs.existsSync(path.join(homes.claude, "commands", "ship.md"))); engine.toggleCommand(command.id, true); },
+      // For Kimi Code alone only the folder moves, so the switch stands; it says the profiles' plugins were not written again.
+      ...(name === "state.json" ? { "a skill off for an agent that only has its folder": () => {
+        fs.mkdirSync(homes.kimi!, { recursive: true });
+        const { effects } = engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", harness: "kimi", enabled: false });
+        assert.ok(!fs.existsSync(path.join(homes.claude, "skills", "code-review")));
+        assert.ok(effects.includes(`The switch went through, but Packdeck could not write the saved profiles again: ${damaged.at(-1)![2]}`), effects.join("\n"));
+      } } : {}),
       "a tag": () => engine.setTags("team/test-first", ["tests"]),
       "a setting": () => engine.setAskPanel("studio"),
       ...(name === "state.json" ? packs : {}),
