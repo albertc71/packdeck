@@ -17,6 +17,8 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
   const [review, setReview] = React.useState<{ baseVersion: string; previewVersion: string; value: HookGuardrailReview } | null>(null)
   const [results, setResults] = React.useState<HookGuardrailResult[] | null>(null)
   const [error, setError] = React.useState("")
+  // Kept apart from error: a later load clears it, and must not clear the refusal of something the person pressed.
+  const [loadError, setLoadError] = React.useState("")
   const [busy, setBusy] = React.useState(false)
   const [running, setRunning] = React.useState(false)
   const active = React.useRef<string | null>(null)
@@ -44,8 +46,12 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
   React.useEffect(() => {
     let stale = false
     void request("packdeck.hook.guardrails", { id: hookId }).then(
-      (cases: HookGuardrail[]) => { if (mounted.current && !stale) setFixtures(cases) },
-      (err: Error) => { if (mounted.current && !stale) setError(err.message) },
+      (cases: HookGuardrail[]) => {
+        if (!mounted.current || stale) return
+        setFixtures(cases)
+        setLoadError("")
+      },
+      (err: Error) => { if (mounted.current && !stale) setLoadError(err.message) },
     )
     return () => { stale = true }
   }, [hookId])
@@ -59,7 +65,9 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
   }
   const reload = async () => {
     const cases: HookGuardrail[] = await request("packdeck.hook.guardrails", { id: hookId })
-    if (mounted.current) setFixtures(cases)
+    if (!mounted.current) return
+    setFixtures(cases)
+    setLoadError("")
   }
   const revise = (action: () => Promise<unknown>) => work(async () => {
     setReview(null)
@@ -127,7 +135,7 @@ export function HookGuardrails({ hookId, hookVersion, input, canSave, unsupporte
         <Button size="sm" variant="outline" disabled={disabled || unsupported || !fixtures?.length} onClick={() => void preview()}>Preview saved cases</Button>
         {running ? <Button size="sm" variant="outline" onClick={() => { if (active.current) void request("packdeck.hook.cancel", { runId: active.current }).catch((err: Error) => { if (mounted.current) setError(err.message) }) }}>Stop verification</Button> : null}
       </div>
-      {error ? <p role="alert" className="text-destructive-foreground">{error}</p> : null}
+      {error || loadError ? <p role="alert" className="text-destructive-foreground">{error || loadError}</p> : null}
       {current ? (
         <section aria-label="Guardrail preview" className="flex flex-col gap-2 rounded-md border bg-surface p-2.5">
           <p>Review what will run. Each case uses a fresh scratch folder. A scratch folder does not prevent a script from reaching other files or the network.</p>
