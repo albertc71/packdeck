@@ -2591,26 +2591,81 @@ test('Agent manifest preview and skill cards show the selected name and image', 
 test('searching for an old name of a Grok Build app finds the skills it loads and its folder', async t => {
   const { doc, nav, type, until } = await setup(t, undefined, (dir) => {
     const homes = defaultHomes(dir);
-    for (const skill of ['.cursor/skills/release-notes', '.codex/skills/review-pr', '.pi/agent/skills/lint-docs']) {
+    for (const skill of ['.cursor/skills/release-notes', '.codex/skills/review-pr', '.agents/skills/deploy-checks', '.pi/agent/skills/lint-docs']) {
       fs.mkdirSync(path.join(dir, skill), { recursive: true });
       fs.writeFileSync(path.join(dir, skill, 'SKILL.md'), `---\nname: ${path.basename(skill)}\ndescription: Helps with ${path.basename(skill)}.\n---\n`);
     }
-    fs.mkdirSync(homes.grok, { recursive: true });
+    for (const home of [homes.grok, homes.copilot!]) fs.mkdirSync(home, { recursive: true });
     return { homes };
   });
   const search = (words: string) => type(doc.querySelector<HTMLInputElement>('#skills-search, #input-search')!, words);
   nav('installed');
   const installed = () => [...doc.querySelectorAll('.skill-card[data-skill-key^="installed:"]')].map(card => card.getAttribute('data-skill-key')!).sort().join();
   const left = (keys: string[]) => until(`${keys.join(' and ')} are left, not ${installed()}`, () => installed() === keys.join());
-  await left(['installed:codex:review-pr', 'installed:cursor:release-notes', 'installed:pi:lint-docs']);
+  await left(['installed:agents:deploy-checks', 'installed:codex:review-pr', 'installed:cursor:release-notes', 'installed:pi:lint-docs']);
   search('cursor');
-  await left(['installed:codex:review-pr', 'installed:cursor:release-notes']);
+  await left(['installed:agents:deploy-checks', 'installed:codex:review-pr', 'installed:cursor:release-notes']);
   search('grok build cli');
-  await left(['installed:cursor:release-notes']);
+  await left(['installed:agents:deploy-checks', 'installed:cursor:release-notes']);
+  // GitHub Copilot loads the shared skill, but its row names it Copilot: only the old names widen a search.
+  search('github');
+  await left([]);
   nav('library');
   search('cursor');
   await until('one folder is left', () => doc.querySelectorAll('.list .row-main').length === 1);
   assert.equal(doc.querySelector('.list .row-main b')!.textContent, agentName('cursor'));
+});
+
+// The ask: a skill never shows as off for the desktop app while another folder it reads still holds that skill.
+test('a moved copy the desktop app still loads from another folder is listed as on for it, and the inspector puts it back', async t => {
+  const { dir, service, doc, nav, button, until } = await setup(t, undefined, (dir) => {
+    for (const folder of ['.cursor', '.codex']) {
+      fs.mkdirSync(path.join(dir, folder, 'skills/review-pr'), { recursive: true });
+      fs.writeFileSync(path.join(dir, folder, 'skills/review-pr/SKILL.md'), '---\nname: review-pr\ndescription: Reviews a pull request.\n---\n');
+    }
+    return { homes: defaultHomes(dir) };
+  });
+  const copy = path.join(dir, '.cursor/skills/review-pr/SKILL.md');
+  service.toggleInstalledMany({ items: [{ packId: 'installed:cursor', relativePath: 'review-pr', harness: 'all' }], enabled: false });
+  assert.equal(fs.existsSync(copy), false, 'the copy is moved away');
+  button('Refresh').click();
+  await until('Refresh finished', () => doc.querySelector('#app[aria-busy=false]'));
+  nav('installed');
+  const listed = () => [...doc.querySelectorAll('.skill-card[data-skill-key^="installed:"]')].map(card => card.getAttribute('data-skill-key')!).sort().join();
+  await chooseFilter(doc, 'Filter by agent', 'cursor');
+  await chooseFilter(doc, 'Filter by status', 'off');
+  await until(`no skill is off for the desktop app, not ${listed()}`, () => listed() === '');
+  await chooseFilter(doc, 'Filter by status', 'on');
+  await until(`both copies are on for the desktop app, not ${listed()}`, () => listed() === 'installed:codex:review-pr,installed:cursor:review-pr');
+  await openAgentSwitches(doc, doc.querySelector('.skill-card[data-skill-key="installed:cursor:review-pr"]')!);
+  assert.match(doc.querySelector('.inspector-drawer')!.textContent!, /Still on.*Still loads the copy in ~\/\.codex\/skills; this one is moved away/);
+  button('Put this copy of review-pr back').click();
+  await until('the copy is back', () => fs.existsSync(copy));
+  await until('nothing is left to put back', () => doc.querySelector('#app[aria-busy=false]') && !doc.querySelector('[aria-label="Put this copy of review-pr back"]'));
+});
+
+test("switching off a skill in the terminal's own folder also stops the desktop app, which reads that folder, and on again puts it back", async t => {
+  const { dir, service, doc, nav, row, until } = await setup(t, undefined, (dir) => {
+    fs.mkdirSync(path.join(dir, '.cursor'), { recursive: true });
+    fs.mkdirSync(path.join(dir, '.grok/skills/review-pr'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.grok/skills/review-pr/SKILL.md'), '---\nname: review-pr\ndescription: Reviews a pull request.\n---\n');
+    return { homes: defaultHomes(dir) };
+  });
+  const skill = path.join(dir, '.grok/skills/review-pr/SKILL.md');
+  const states = () => Object.fromEntries(service.installed().find(item => item.name === 'review-pr')!.states.map(state => [state.harness, state.status.startsWith('on') ? 'on' : 'off']));
+  nav('library');
+  row(GROK).click();
+  const flip = async (on: boolean) => {
+    await until('the switch is drawn', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[role="switch"][aria-label^="Switch review-pr"]'));
+    doc.querySelector<HTMLButtonElement>('[role="switch"][aria-label^="Switch review-pr"]')!.click();
+    await until(`the folder is ${on ? 'back' : 'moved away'}`, () => fs.existsSync(skill) === on);
+    await until('the switch is done', () => doc.querySelector('#app[aria-busy=false]'));
+  };
+  assert.deepEqual(states(), { grok: 'on', cursor: 'on' });
+  await flip(false);
+  assert.deepEqual(states(), { grok: 'off', cursor: 'off' });
+  await flip(true);
+  assert.deepEqual(states(), { grok: 'on', cursor: 'on' });
 });
 
 // A shared folder's surviving reader supplies both the source identity and the working Library switch.

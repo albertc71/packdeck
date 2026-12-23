@@ -24,7 +24,7 @@ import {
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
-import { agentName, harnessSpec } from "../../../src/harness-registry"
+import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import { agentStatusLabel, agentTagKey, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStateBadgeText, mcpStatusLabel, mcpTagKey } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, installedPackInfo, packTitle, skillSwitchText, type Snapshot } from "./model"
 import { usePanel, viewOn, type Panel } from "./panel-state"
@@ -53,8 +53,6 @@ export type PaletteResultsProps = {
   keys: React.RefObject<((event: React.KeyboardEvent<HTMLInputElement>) => void) | null>
   onActive: (id: string | undefined) => void
 }
-
-const oldNames = (agents: string[]) => agents.flatMap((id) => harnessSpec(id)?.oldNames ?? []).join(" ")
 
 // Kept for each snapshot, so opening the palette again does not index a large library again.
 const built = new WeakMap<Snapshot, ReturnType<typeof buildItems>>()
@@ -336,7 +334,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "skill",
       title: skill.name,
       subtitle: `${skill.sourceLabel} · ${skill.compactPath}${skill.tags.length ? ` · #${skill.tags.join(" #")}` : ""}`,
-      words: skill.sourceHarness ? oldNames([skill.sourceHarness]) : undefined,
+      words: skill.sourceHarness ? oldAgentNames([skill.sourceHarness]).join(" ") : undefined,
       // The main switch shows Packdeck's own switch; an agent the engine kept on still runs the skill.
       badge: skill.isOn ? skillSwitchText(skill) : skill.kept.length ? `${agentList(skill.kept)} kept on` : skillSwitchText(skill),
       icon: skill.sourceHarness
@@ -354,7 +352,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "hook",
       title: hook.name,
       subtitle: `Hook · ${hook.event} · ${hook.kind} · ${harnessNames}${hookTags.length ? ` · #${hookTags.join(" #")}` : ""}`,
-      words: oldNames(hook.harnesses),
+      words: oldAgentNames(hook.harnesses).join(" "),
       badge: `Hook · ${hookStatusLabel(hook)}`,
       icon: <WebhookIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openHookInspector(hook.id, "overview") },
@@ -369,7 +367,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "agent",
       title: agent.name,
       subtitle: `${agent.agentKind === "persona" ? "Persona" : "Subagent"}${agent.model ? ` · ${agent.model}` : ""} · ${harnessNames}${agentTags.length ? ` · #${agentTags.join(" #")}` : ""}`,
-      words: oldNames(agent.harnesses),
+      words: oldAgentNames(agent.harnesses).join(" "),
       badge: `Subagent · ${agentStatusLabel(agent)}`,
       icon: <BotIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openAgentInspector(agent.id, "overview") },
@@ -405,7 +403,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "mcp",
       title: mcp.name,
       subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames} · ${uniqueFlags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
-      words: oldNames(mcp.harnesses),
+      words: oldAgentNames(mcp.harnesses).join(" "),
       badge: `MCP · ${stateBadge ?? status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openMcpInspector(mcp.id, "overview") },
@@ -429,7 +427,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "command",
       title: cmd.slashName,
       subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames} · ${[...new Set(flags)].join(" · ")}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
-      words: oldNames(cmd.harnesses),
+      words: oldAgentNames(cmd.harnesses).join(" "),
       badge: `Cmd · ${status}`,
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openCommandInspector(cmd.id, "overview") },

@@ -27,7 +27,7 @@ import {
   mcpStatusLabel,
   mcpTagKey,
 } from "./hub-shared"
-import { agentName, agentSearchWords } from "../../../src/harness-registry"
+import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type McpServerRecord } from "./model"
 import { usePanel, type McpSourceFilter, type McpStatusFilter, type McpTransportFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
@@ -111,7 +111,8 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
       mcp.refused ?? "",
       ...(mcp.envKeys ?? []),
       ...(mcp.headerKeys ?? []),
-      ...mcp.harnesses.flatMap(agentSearchWords),
+      ...mcp.harnesses,
+      ...oldAgentNames(mcp.harnesses),
       ...mcp.harnesses.map((h) => labels[h] ?? h),
       ...mcpTags,
     ].join(" ").toLowerCase()

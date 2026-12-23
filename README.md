@@ -253,7 +253,7 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 | Antigravity's own folder | Updates `skills.json` |
 | Grok Build terminal | Adds the skill's name to `[skills].disabled` in `config.toml` |
 | Pi | Adds `-<skill folder>` to `skills` in `~/.pi/agent/settings.json` |
-| Harnesses or folders without a safe config switch: Grok Build desktop app, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders when switched for a harness that cannot do it by settings | Moves eligible skill folders into `~/.packdeck/disabled` and records the move. For a direct link, records and removes only the link. |
+| Harnesses or folders without a safe config switch: Grok Build desktop app, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.cursor/skills` and `~/.grok/skills` folders when switched for a harness that cannot do it by settings | Moves eligible skill folders into `~/.packdeck/disabled` and records the move. For a direct link, records and removes only the link. |
 
 Moving a folder switches a skill off for an agent only when no other folder that agent reads holds a skill with the same name. While one does, Packdeck shows the skill as **still on** for that agent and names the folder. Switching the skill back on returns the moved copy.
 

@@ -85,3 +85,18 @@ test("copies of one name in two folders are reported as loading twice in the des
   const loads = (name: string) => entries.filter((entry) => entry.name === name && entry.activeOnSession).length;
   assert.deepEqual([loads("tdd"), loads("lint")], [2, 1]);
 });
+
+test("a moved copy of a skill the desktop app still loads is listed as on for it, never off, and switching its folder on puts the copy back", (t) => {
+  const { root, engine } = setup(t);
+  // Without the terminal the desktop app is the only reader of the moved copy, so nothing else asks for it back.
+  fs.rmSync(path.join(root, ".grok"), { recursive: true });
+  for (const folder of [".cursor/skills/review-pr", ".codex/skills/review-pr"]) skill(root, folder);
+  engine.scan();
+  const copy = path.join(root, ".cursor/skills/review-pr/SKILL.md");
+  const listed = (status: string) => engine.installed({ harness: "cursor", status }).map((item) => item.packId).sort();
+  engine.toggleInstalledMany({ items: [{ packId: "installed:cursor", relativePath: "review-pr", harness: "all" }], enabled: false });
+  assert.equal(fs.existsSync(copy), false, "the copy is moved away");
+  assert.deepEqual({ on: listed("on"), off: listed("off") }, { on: ["installed:codex", "installed:cursor"], off: [] });
+  engine.packSwitch("installed:cursor", true);
+  assert.equal(fs.existsSync(copy), true, "the copy is back");
+});
