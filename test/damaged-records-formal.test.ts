@@ -1,0 +1,331 @@
+// Intent: the ask that a profiles.json or state.json that is valid JSON of the wrong kind shows an error naming the file
+// while the rest of the window stays usable. VISION.md: "When a file cannot be read or matched to Packdeck's record,
+// Packdeck leaves it alone and says so."
+// Rule 1 (bounded check): whatever the two files hold, the window gets profiles it can draw - the file's own when it is a
+//   list of profiles, otherwise none - with an error naming each file that is not what Packdeck saves there, and the rest
+//   of the library as the whole file shows it. Drawing it writes nothing.
+// Rule 2 (bounded check): while either file is damaged, a change that needs it stops naming it with every file as it was,
+//   and a change that does not need it goes through and leaves the damaged file as it is.
+// Rule 3 (bounded check): whatever the two files hold, a yes taken back leaves approvals.json, and every generated plugin
+//   and agent's copy that still holds the part is named. docs/plugin-parts.md: "A yes taken back is withdrawn from
+//   approvals.json first and then leaves every generated plugin; when writing them or refreshing the agents' own copies
+//   fails, the copies still holding the part are named."
+// Bound: a file with every field Packdeck saves, with each value swapped for every other kind of JSON value and each
+//   field left out, and texts that are no JSON. The error and a refused switch are checked on every damage. A damaged file
+//   reads the same whatever is wrong inside it, so every view and change is checked on each damage of the file as a whole.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { promisify } from "node:util";
+import test, { type TestContext } from "node:test";
+import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
+import type { Profile, StateFile } from "../src/types.ts";
+import { except, hookedLibrary, KINDS } from "./hooked-library.ts";
+
+const ADVICE = "fix it or put back a working copy in the Packdeck folder";
+type Name = "profiles.json" | "state.json";
+type Damage = [what: string, text: string, error: string];
+// Damaged as a whole, not in one value inside it.
+const whole = ([what]: Damage) => /^(?:not JSON|the file is)/.test(what);
+
+// One saved file with every field Packdeck has ever saved there.
+const profiles: Profile[] = [{
+  name: "Daily", on: true, members: [
+    { packId: "team" },
+    { packId: "team", skillName: "test-first", relativePath: "skills/test-first" },
+    { packId: "team", kind: "hook", memberId: "team:.:hook:Stop:0:0", memberName: "check.sh" },
+  ],
+}];
+const digest = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+const state: StateFile = {
+  version: 1,
+  files: {
+    "/home/dev/.codex/config.toml": {
+      path: "/home/dev/.codex/config.toml", backup: "backups/codex-config.toml", created: false, emptyOriginal: "\n",
+      entries: [{ pointer: "plugins.pd-daily@packdeck.enabled", before: "", wrote: "true", undoHeld: true, restoreIfUnchanged: true }],
+      codexInstalls: ["pd-daily@packdeck"], codexCopies: { "pd-daily@packdeck": "66306:1441" },
+    },
+  },
+  takeovers: [{ agent: "claude", pluginId: "team@team", packId: "team" }],
+  antigravityCopies: { "/home/dev/.gemini/plugins/pd-old": digest, "/home/dev/.gemini/plugins/pd-daily": { identity: "66306:1442", hash: digest } },
+  agentHomes: { codex: ["/home/dev/.codex"], gemini: ["/home/dev/.gemini"], grok: ["/home/dev/.grok"], claude: ["/home/dev/.claude"] },
+  grokPlugins: { "/home/dev/.grok/plugins/pd-daily": { identity: "66306:1443", hash: digest } },
+};
+
+// The fields a file may leave out: those added after the first version. Every other field is needed.
+const later: Record<Name, string[]> = {
+  "profiles.json": ["skillName", "relativePath", "kind", "memberId", "memberName"],
+  "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "codexInstalls", "codexCopies", "antigravityCopies", "agentHomes", "grok", "claude", "grokPlugins"],
+};
+// Kinds a value may also be: the version is not read, a backup is null for a file Packdeck made, a flag may be off, and an
+// Antigravity copy was once a bare hash.
+const alsoRead = (at: string[], kind: string) => at.join() === "version" || (at.at(-1) === "backup" && kind === "null") || (at.length === 2 && at[0] === "antigravityCopies" && kind === "text");
+
+const kindOf = (value: unknown) => value === null ? "null" : Array.isArray(value) ? "a list" : { object: "an object", boolean: "true", number: "a number", string: "text" }[typeof value as string]!;
+type Node = [at: string[], value: unknown];
+const nodes = (value: unknown, at: string[] = []): Node[] => [[at, value], ...(typeof value === "object" && value !== null ? Object.entries(value).flatMap(([key, item]) => nodes(item, [...at, key])) : [])];
+const changed = (file: unknown, at: string[], change: (parent: Record<string, unknown>, key: string) => void) => {
+  const copy = structuredClone(file) as Record<string, unknown>;
+  change(at.slice(0, -1).reduce((parent, key) => parent[key] as Record<string, unknown>, copy), at.at(-1)!);
+  return JSON.stringify(copy);
+};
+
+// Every value in the file swapped for each other kind of JSON value, and every field left out, split by whether the file
+// still reads; and texts that are no JSON.
+function cases(name: Name, file: unknown, what: string): { damaged: Damage[]; readable: Array<[string, string]> } {
+  const damaged: Damage[] = ["", "{", JSON.stringify(file).slice(0, -1), `<<<<<<< HEAD\n${JSON.stringify(file)}\n=======\n[]\n>>>>>>> laptop\n`]
+    .map((text) => [`not JSON: ${text.slice(0, 20)}`, text, `${name} is not valid JSON; ${ADVICE}`]);
+  const readable: Array<[string, string]> = [["as saved", JSON.stringify(file)]];
+  const add = (reads: boolean, label: string, text: string) => reads ? readable.push([label, text]) : damaged.push([label, text, `${name} is not ${what}; ${ADVICE}`]);
+  for (const [at, value] of nodes(file)) {
+    const field = at.at(-1), optional = field !== undefined && later[name].includes(field);
+    for (const [kind, other] of except(kindOf(value))) {
+      if (field === undefined) add(false, `the file is ${kind}`, JSON.stringify(other));
+      else add(alsoRead(at, kind), `${at.join(".")} is ${kind}`, changed(file, at, (parent, key) => { parent[key] = other; }));
+    }
+    // A list's or a record's own items are no fields: leaving one out is another good file.
+    const item = field === undefined || /^\d+$/.test(field) || ["files", "codexCopies", "antigravityCopies", "grokPlugins"].includes(at.at(-2) ?? "");
+    if (!item) add(optional || field === "version", `no ${at.join(".")}`, changed(file, at, (parent, key) => { delete parent[key]; }));
+  }
+  return { damaged, readable };
+}
+const both: Array<{ name: Name; field: "profilesError" | "stateError"; damaged: Damage[]; readable: Array<[string, string]> }> = [
+  { name: "profiles.json", field: "profilesError", ...cases("profiles.json", profiles, "a list of profiles") },
+  { name: "state.json", field: "stateError", ...cases("state.json", state, "a record of changed agent settings") },
+];
+both[0].damaged.push(["the file is an object holding the list", JSON.stringify({ profiles }), `profiles.json is not a list of profiles; ${ADVICE}`]);
+both[1].damaged.push(["the file is an empty object", "{}", `state.json is not a record of changed agent settings; ${ADVICE}`]);
+
+function library(t: TestContext) {
+  const made = hookedLibrary(t);
+  const { homes, engine } = made;
+  fs.mkdirSync(path.join(homes.claude, "agents"));
+  fs.writeFileSync(path.join(homes.claude, "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nRead the whole diff first.\n");
+  fs.mkdirSync(path.join(homes.claude, "commands"));
+  fs.writeFileSync(path.join(homes.claude, "commands", "ship.md"), "---\ndescription: Prepares a release\n---\n\nRun the checks, then tag the release.\n");
+  engine.setAskPanel("dock");
+  return made;
+}
+
+for (const { name, field, damaged, readable } of both) {
+  test(`bounded check: whatever ${name} holds, the window gets the rest of the library, and a damaged one is named`, (t) => {
+    const { engine, requests, at, files } = library(t);
+    const file = at(name), other = field === "profilesError" ? "stateError" : "profilesError";
+    // rest is the library itself: everything besides the profiles, the errors, the two checks of the agents' copies, which
+    // then have nothing to compare a copy with and say so, and who switched a skill off in Grok Build's settings, which
+    // only state.json tells.
+    const read = () => {
+      const { profiles: list, profilesError, stateError, bindings, bindingsError, dedupe, grokSkillsOff, ...rest } = requests["packdeck.snapshot"]();
+      const { warnings, clean, grokFallbacks, ...duplicates } = dedupe;
+      const parts = rest.partSummaries.filter((item) => item.kind !== "unknown"), unchecked = rest.partSummaries.filter((item) => item.kind === "unknown").map((item) => item.id);
+      return { list, profilesError, stateError, bindings, bindingsError, warnings, clean, grokFallbacks, unchecked, rest: { ...rest, partSummaries: parts, duplicates, grokSkillsOff: grokSkillsOff.map((item) => item.name) } };
+    };
+    const saved = read();
+    assert.deepEqual([saved.list.map((profile) => profile.name), saved.profilesError, saved.stateError, saved.warnings], [["Daily", "Review"], undefined, undefined, []]);
+    assert.deepEqual([saved.rest.installed.map((item) => item.name), saved.rest.hooks.length, saved.rest.mcpServers.length, saved.rest.subagents.length], [["code-review", "release-notes"], 3, 1, 1]);
+
+    for (const [what, text] of readable) {
+      fs.writeFileSync(file, text);
+      const shown = read();
+      assert.deepEqual([shown.profilesError, shown.stateError, shown.warnings.filter((warning) => warning.path === file)], [undefined, undefined, []], what);
+      if (name === "profiles.json") assert.deepEqual(shown.list, JSON.parse(text), what);
+    }
+
+    for (const [what, text, error] of damaged) {
+      fs.writeFileSync(file, text);
+      const status = engine.status();
+      assert.deepEqual([status[field], status[other], status.profiles.length], [error, undefined, name === "profiles.json" ? 0 : 2], what);
+    }
+    for (const [what, text, error] of damaged.filter(whole)) {
+      fs.writeFileSync(file, text);
+      const before = files();
+      const shown = read();
+      assert.deepEqual([shown[field], shown[other], shown.clean], [error, undefined, false], what);
+      assert.deepEqual(shown.warnings, [{ code: "unreadable-path", path: file, message: error }], what);
+      assert.deepEqual(shown.list.map((profile) => profile.name), name === "profiles.json" ? [] : ["Daily", "Review"], what);
+      assert.equal(shown.bindingsError, name === "profiles.json" ? error : undefined, what);
+      assert.deepEqual(shown.rest, saved.rest, what);
+      assert.deepEqual(shown.grokFallbacks, [], what);
+      assert.ok(shown.unchecked.some((id) => id.includes(`cannot ${name === "profiles.json" ? "work out" : "look for"} (${error})`)), what);
+      const tray = requests["packdeck.tray.state"]();
+      assert.deepEqual([tray.profiles.length, tray.profilesError], name === "profiles.json" ? [0, error] : [2, undefined], what);
+      assert.deepEqual(engine.loadout().warnings.filter((warning) => warning.path === file), [{ path: file, scope: "library", message: error }], what);
+      assert.ok(requests["packdeck.plugins.list"]().some((item) => item.id === "pack:team"), what);
+      assert.deepEqual(files(), before, `${what}: drawing the window writes nothing`);
+    }
+
+    fs.rmSync(file);
+    fs.mkdirSync(file);
+    assert.match(read()[field]!, new RegExp(`^${name.replace(".", "\\.")} could not be read \\(E[A-Z]+\\); ${ADVICE}$`));
+  });
+
+  test(`bounded check: no change replaces a damaged ${name}, each that needs it names it, and a yes taken back is off the record`, (t) => {
+    const { root, engine, requests, homes, pack, part, at, runs, files } = library(t);
+    const allowed = part("Stop"), asked = part("PreToolUse");
+    const extra = path.join(root, "work", "extra");
+    fs.mkdirSync(path.join(extra, "skills", "changelog"), { recursive: true });
+    fs.writeFileSync(path.join(extra, "skills", "changelog", "SKILL.md"), "---\nname: changelog\ndescription: Keeps the changelog\n---\n\nOne line for each change.\n");
+    const setup = requests["packdeck.profile.export"]({});
+    const settings: Record<string, () => unknown> = {
+      "a library skill off": () => engine.skillSwitch("test-first", false, pack.id),
+      "a library skill on": () => engine.skillSwitch("sql-review", true, pack.id),
+      "a library pack off": () => engine.packSwitch(pack.id, false),
+      "every pack off": () => engine.allPacksOff(),
+      "an agent's skill off": () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false }),
+      "an agent's skill on": () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "release-notes", enabled: true }),
+      "a profile off": () => engine.off("Daily"),
+      "a profile on": () => engine.on("Review"),
+      "one profile in place of the others": () => engine.useProfile("Review", { exclusive: true }),
+      "every profile off": () => engine.allProfilesOff(),
+      "a skill added to a profile that is on": () => engine.addToProfile("Daily", "installed:claude", "code-review"),
+      "a skill taken out of a profile": () => engine.removeFromProfile("Review", pack.id, "test-first"),
+      "a yes for a hook": () => engine.allowPart(asked.id, asked.hash),
+      "a hook switched on with a yes": () => engine.toggleHook(asked.id, true, undefined, asked.hash),
+      "a profile switched by a change set": () => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: false }] }),
+      "one switch for skills with the same name": () => engine.setSingleSkillSwitch(true),
+      "how Grok Build is kept from loading a skill twice": () => engine.setGrokDedupeMode("disable-compat"),
+      "duplicates fixed": () => engine.dedupe({ fix: true }),
+    };
+    const packs: Record<string, () => unknown> = {
+      "a new profile": () => engine.createProfile("Writing"),
+      "a profile copied": () => engine.duplicateProfile("Review", "Checks"),
+      "a skill added to a profile that is off": () => engine.addToProfile("Checks", pack.id, "sql-review"),
+      "a profile renamed": () => engine.renameProfile("Checks", "Reading"),
+      "a profile deleted": () => engine.deleteProfile("Reading"),
+      "the current setup looked at for a profile": () => engine.previewCurrentStateProfile(),
+      "profiles exported": () => requests["packdeck.profile.export"]({}),
+      "profiles imported": () => requests["packdeck.profile.import.preview"]({ json: JSON.stringify(setup.bundle) }),
+      "a folder bound to a profile": () => engine.bindFolder(path.join(root, "work"), "Daily"),
+      "a pack added": () => engine.add(extra),
+    };
+    const stops = { ...settings, ...(name === "profiles.json" ? { ...packs, "a pack removed": () => engine.removePack(pack.id) } : {}) };
+    const file = at(name), saved = fs.readFileSync(file, "utf8"), ledger = fs.readFileSync(at("approvals.json"), "utf8");
+    const yeses = () => (JSON.parse(fs.readFileSync(at("approvals.json"), "utf8")) as { approvals: unknown[] }).approvals.length;
+    // What taking a yes back may write besides the ledger: the generated plugins and Packdeck's record of them.
+    const written = [at("approvals.json"), at("switch-receipts.json"), `${at("generated")}${path.sep}`, `${at("published")}${path.sep}`];
+    const outside = (found: Map<string, string>) => new Map([...found].filter(([item]) => !written.some((place) => item.startsWith(place))));
+    const copies = [at("generated", "marketplace", "plugins", "pd-daily"), path.join(homes.grok, "plugins", "pd-daily")];
+    const holding = () => copies.map((folder) => path.join(folder, ".packdeck-parts.json")).filter((list) => fs.existsSync(list) && fs.readFileSync(list, "utf8").includes(allowed.id)).map((list) => path.dirname(list));
+
+    const working = files();
+    for (const [what, text, error] of damaged) {
+      fs.writeFileSync(file, text);
+      assert.throws(() => engine.off("Daily"), { message: error }, what);
+      assert.deepEqual(files(), new Map([...working, [file, Buffer.from(text).toString("base64")]]), what);
+    }
+    for (const [what, text, error] of damaged.filter(whole)) {
+      fs.writeFileSync(file, saved);
+      if (yeses() === 0) engine.allowPart(allowed.id, allowed.hash);
+      assert.deepEqual([yeses(), runs("pd-daily"), holding()], [1, ["Stop"], copies], what);
+      fs.writeFileSync(file, text);
+      const before = files();
+      for (const [change, run] of Object.entries(stops)) {
+        assert.throws(run, (thrown: Error) => thrown.message.includes(error), `${what}: ${change}`);
+        assert.deepEqual(files(), before, `${what}: ${change} leaves every file as it was`);
+      }
+
+      const { effects } = engine.denyPart(allowed.id);
+      assert.equal(yeses(), 0, what);
+      assert.ok(effects.some((line) => line.includes(error)), what);
+      assert.deepEqual(holding(), name === "profiles.json" ? copies : [copies[1]], what);
+      for (const folder of holding()) assert.ok(effects.some((line) => line.startsWith(`${allowed.id} is still in ${folder};`)), `${what}: ${folder} is named`);
+      assert.deepEqual(outside(files()), outside(before), `${what}: taking a yes back leaves every other file as it was`);
+
+      fs.writeFileSync(at("approvals.json"), ledger);
+      const denied = files();
+      assert.throws(() => engine.restore(), (thrown: Error) => thrown.message.startsWith("every yes for hooks and tool servers was taken back, but Packdeck could not read its ") && thrown.message.includes(error), what);
+      assert.equal(yeses(), 0, what);
+      fs.writeFileSync(at("approvals.json"), ledger);
+      assert.deepEqual(files(), denied, `${what}: Restore changes nothing besides the yes`);
+      fs.writeFileSync(at("approvals.json"), JSON.stringify({ version: 1, approvals: [] }));
+    }
+
+    // The agents' own hooks, tool servers, subagents and commands, and Packdeck's own settings, need neither file.
+    const hook = engine.hooks().find((item) => item.packId !== pack.id)!, server = engine.mcpServers()[0], agent = engine.agents().find((item) => item.name === "reviewer")!, command = engine.commands().find((item) => item.name === "ship")!;
+    const goes: Record<string, () => unknown> = {
+      "an agent's hook": () => { engine.toggleHook(hook.id, false); assert.ok(!fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8").includes("npm run lint")); engine.toggleHook(hook.id, true); },
+      "an agent's tool server": () => { engine.toggleMcpServer(server.id, false); assert.match(fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8"), /enabled = false/); engine.toggleMcpServer(server.id, true); },
+      "an agent's subagent": () => { engine.toggleAgent(agent.id, false); assert.ok(!fs.existsSync(path.join(homes.claude, "agents", "reviewer.md"))); engine.toggleAgent(agent.id, true); },
+      "an agent's command": () => { engine.toggleCommand(command.id, false); assert.ok(!fs.existsSync(path.join(homes.claude, "commands", "ship.md"))); engine.toggleCommand(command.id, true); },
+      "a tag": () => engine.setTags("team/test-first", ["tests"]),
+      "a setting": () => engine.setAskPanel("studio"),
+      ...(name === "state.json" ? packs : {}),
+    };
+    const [what, text] = damaged.at(-1)!;
+    for (const [change, run] of Object.entries(goes)) {
+      run();
+      assert.equal(fs.readFileSync(file, "utf8"), text, `${what}: ${change} leaves ${name} as it is`);
+    }
+
+    // The change waits only for the file.
+    fs.writeFileSync(file, saved);
+    engine.off("Daily");
+    assert.deepEqual(engine.status().profiles.filter((profile) => profile.on), []);
+  });
+
+  // VISION.md: "Failures are named, never guessed".
+  test(`the command-line lists that need ${name} name a damaged one on the error output and keep their JSON`, async (t) => {
+    const { homes, at } = library(t);
+    const env = { ...process.env, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_AGENTS_SKILLS: at("..", "agents"), PACKDECK_GEMINI_SKILLS: at("..", "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
+    const [, text, error] = damaged.at(-1)!;
+    const needs = { "profiles.json": ["plugins list", "hooks list", "mcp list", "commands list", "parts"], "state.json": ["hooks list", "mcp list", "agents list", "parts"] }[name];
+    const saved = fs.readFileSync(at(name), "utf8");
+    for (const [content, said] of [[saved, ""], [text, `${error}\n`]]) {
+      fs.writeFileSync(at(name), content);
+      await Promise.all(needs.map(async (command) => {
+        const { stdout, stderr } = await promisify(execFile)(process.execPath, [path.join(import.meta.dirname, "..", "src", "cli.ts"), ...command.split(" "), "--json"], { env });
+        assert.deepEqual([stderr, Array.isArray(JSON.parse(stdout))], [said, true], `${command} on ${content.slice(0, 40)}`);
+      }));
+    }
+  });
+
+  test(`an interrupted write whose yes was taken back is finished on a damaged ${name}`, (t) => {
+    const { engine, requests, homes, part, at, runs } = hookedLibrary(t);
+    const plugin = at("generated", "marketplace", "plugins", "pd-daily"), ledger = at("approvals.json"), file = at(name);
+    const blocked = { on: true };
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+      return rename(from, to);
+    });
+    assert.throws(() => withPluginWrites(homes.packdeck, () => {
+      const next = at("next-plugin"), empty = at("next-ledger.json");
+      fs.cpSync(plugin, next, { recursive: true });
+      replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
+      fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }));
+      replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+      throw new Error("a later step failed");
+    }), /could not put back approvals\.json/);
+    engine.denyPart(part("Stop").id);
+    blocked.on = false;
+    const saved = fs.readFileSync(file, "utf8"), [, text, error] = damaged.at(-1)!;
+    fs.writeFileSync(file, text);
+    const shown = requests["packdeck.snapshot"]();
+    assert.deepEqual([shown[field], shown.installed.length], [error, 2]);
+    assert.equal(fs.existsSync(at(".plugin-write.json")), false, "the interrupted write is finished");
+    // Without the profiles Packdeck cannot tell what the plugin should hold, so it leaves the plugin out and says so.
+    const out = name === "profiles.json";
+    assert.deepEqual([fs.existsSync(plugin), runs("pd-daily")], [!out, []]);
+    assert.equal(engine.recoveryNotices().some((line) => line.includes(`Packdeck left ${plugin} out: ${error}, and the next switch writes it again`)), out);
+    assert.equal(fs.readFileSync(file, "utf8"), text);
+    fs.writeFileSync(file, saved);
+    engine.on("Review");
+    assert.deepEqual([fs.existsSync(plugin), runs("pd-daily")], [true, []]);
+  });
+}
+
+test("no saved pack is dropped while the profiles that may hold it cannot be read", (t) => {
+  const { engine, requests, homes, at } = hookedLibrary(t);
+  engine.addToProfile("Review", "installed:claude", "code-review");
+  const record = at("library", "installed--claude", "pack.json");
+  assert.ok(fs.existsSync(record));
+  fs.renameSync(path.join(homes.claude, "skills"), path.join(homes.claude, "skills-away"));
+  fs.writeFileSync(at("profiles.json"), "[null]\n");
+  requests["packdeck.snapshot"]();
+  assert.ok(fs.existsSync(record));
+});
+
+test("the kinds each value is swapped for are all six JSON has", () => {
+  assert.deepEqual(Object.values(KINDS).map(kindOf), Object.keys(KINDS));
+});

@@ -76,6 +76,19 @@ export function Unread() {
   )
 }
 
+// In place of the first-run screen, which would say there are no profiles. The notice above the view names the file.
+export function UnreadProfiles() {
+  return (
+    <div className={page} data-testid="profiles-unread">
+      <div className={column}>
+        <ScreenHeading className="text-[28px]">Your profiles cannot be shown</ScreenHeading>
+        <p className={sub}>Packdeck could not read profiles.json and left it as it is. Your profiles show here again as soon as the file is fixed.</p>
+        <div className="mt-7 empty:hidden"><NeedsYou /></div>
+      </div>
+    </div>
+  )
+}
+
 export function FirstRun({ onImport }: { onImport: () => void }) {
   const { state, installed, skillsLoaded, packs, hooks, subagents, mcpServers, commands, agents, actions } = usePanel()
   const [step, setStep] = React.useState<"found" | "check">("found")

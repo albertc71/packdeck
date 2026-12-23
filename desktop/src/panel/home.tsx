@@ -5,7 +5,7 @@ import { CheckIcon, LinkIcon, PlusIcon, ShuffleIcon, UploadIcon } from "@/compon
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 
-import { FirstDone, FirstRun, StayedAsItWas, Unread } from "./first-run"
+import { FirstDone, FirstRun, StayedAsItWas, Unread, UnreadProfiles } from "./first-run"
 import { agentReach } from "./home-model"
 import { AgentStack, MEDIUM, MENU, MENU_ITEM, ScreenHeading, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { count, type Profile } from "./model"
@@ -19,7 +19,7 @@ import { SaveCurrentProfileDialog } from "./save-current-profile-dialog"
 const DECK_COLOURS = ["#4f46e5", "#0d9488", "#c2571a", "#7c3aed", "#be185d", "#0369a1"]
 
 export function Home() {
-  const { state, set, profiles, profileFor } = usePanel()
+  const { state, set, profiles, profilesError, profileFor } = usePanel()
   const [sync, setSync] = React.useState<{ mode: ProfileSyncMode; first?: string } | null>(null)
   const open = profileFor(state.profileOpen)
   const came = React.useRef("")
@@ -35,6 +35,7 @@ export function Home() {
       {open ? <ProfilePage key={open.name} profile={open} onExport={() => setSync({ mode: "export", first: open.name })} />
         : done ? <FirstDone done={done} />
         : !state.data ? <Unread />
+        : profilesError ? <UnreadProfiles />
         : profiles.length ? <Decks onImport={() => setSync({ mode: "import" })} />
         : <FirstRun onImport={() => setSync({ mode: "import" })} />}
       {sync ? <ProfileSyncDialog mode={sync.mode} first={sync.first} onClose={() => setSync(null)} /> : null}

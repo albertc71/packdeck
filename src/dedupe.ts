@@ -17,7 +17,7 @@ import { ANTIGRAVITY_EVENTS, askedProgram, CODEX_EVENTS, COMMANDS_RECORD, firstL
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHookLayout, readTomlTableBooleans, tomlStatements, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 
@@ -3271,7 +3271,7 @@ export function loadedPlugins(
   warnings?: DedupeWarning[],
 ): { plugins: { harness: CopyHarness; profile: Profile; slug: string; folder: string; installedInCodex: boolean }[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
-  const recordedGrokSlugs = Object.keys(loadState(home).grokPlugins ?? {})
+  const recordedGrokSlugs = Object.keys(readState(home).state.grokPlugins ?? {})
     .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
     .map((dest) => path.basename(dest));
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
@@ -3416,21 +3416,27 @@ export function runDedupeCheck(
   const homes = whileShowing(() => withPresentAgents(registered));
   const settings = loadSettings(home);
   const grokMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
-  const profiles = loadProfiles(home);
+  const { profiles, error: profilesError } = readProfiles(home);
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
   const { switches, error: switchesError } = readSwitches(home);
-  const state = loadState(home);
+  const { state, error: stateError } = readState(home);
   const inventory: Inventory = new Map();
 
   // The scan takes every agent, as the panel's hook and server checks do: they share one scan only while they ask for it
   // with the same homes, and an absent agent has no settings that could change what it finds.
   const { items: rootItems, warnings, grokCompat } = scanRootItems(registered, home, grokMode);
-  if (switchesError) warnings.push({ code: "unreadable-path", path: path.join(home, SWITCHES_FILE), message: switchesError });
+  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, stateError]] as const) {
+    if (error) warnings.push({ code: "unreadable-path", path: path.join(home, file), message: error });
+  }
   const skillHooks: DedupeItem[] = [];
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes, pluginSkills, skillHooks);
 
-  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings);
+  const loaded = loadedPlugins(home, homes, profiles, warnings);
+  const { plugins } = loaded;
+  // The profiles say which Grok Build folders should be on and state.json which are Packdeck's. Without either, a folder of
+  // Packdeck's would be called someone else's, or one that should be on a leak.
+  const grokFallbacks = profilesError || stateError ? [] : loaded.grokFallbacks;
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
@@ -3563,7 +3569,7 @@ export function runDedupeCheck(
 
   // Surface un-applied disable-compat drift in Grok config.toml while respecting deliberate user hand-edits.
   const grokConfig = path.join(homes.grok, "config.toml");
-  if (grokMode === "disable-compat" && isOpenFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict && !unreadInLibrary(grokConfig)) {
+  if (!stateError && grokMode === "disable-compat" && isOpenFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict && !unreadInLibrary(grokConfig)) {
     const configText = readGrokConfigText(grokConfig);
     const resolveRealPath = (target: string): string => {
       try {
