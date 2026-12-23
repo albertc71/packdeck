@@ -218,12 +218,14 @@ test("of two packs with the same hook in one profile, only the one the plugin le
 });
 
 test("the Hooks list and the report tell hooks apart by the arguments and the script each one gets, also where both command lines are written alike", (t) => {
-  const { homes, add, allowAll, profileOn, list, reported } = open(t);
+  const { homes, bin, add, allowAll, profileOn, list, reported } = open(t);
   const pairs: { pack: string; own: { command: string; args?: string[] }; same: boolean }[] = [
     { pack: "echo 'a  b'", own: { command: "echo 'a b'" }, same: false },
     { pack: "echo 'one two'", own: { command: "echo", args: ["one two"] }, same: true },
     { pack: "echo three four", own: { command: "echo", args: ["three four"] }, same: false },
     { pack: "echo ~/notes", own: { command: "echo ~/notes" }, same: false },
+    // Two installed programs with the same bytes, as the programs of a multi-call package are.
+    { pack: `"${installed(bin, "echo")}" hi`, own: { command: `"${installed(bin, "true")}" hi` }, same: false },
   ];
   add("guard", pairs.map(({ pack }, index) => ({ matcher: `Tool${index}`, command: pack })));
   allowAll();
