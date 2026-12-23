@@ -236,7 +236,9 @@ function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desk
 }
 
 // waitMs is how long the launch waits for the app's debugging port before it reports the app as stalled.
-async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop, waitMs = 30_000): Promise<App> {
+// opened is what the window shows once the test may start: by default the checked library, since a relaunch first draws
+// the last one with its switches locked.
+async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop, waitMs = 30_000, opened = '#app[aria-busy="false"] #content button'): Promise<App> {
   const stops = launched.get(root);
   if (!stops) throw new Error("launch the app only on a folder scratchRoot made, whose cleanup stops it");
   // Fail before Electron can fall through to an installed program if the fixture is missing or shadowed.
@@ -272,7 +274,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop,
   // The debugger can answer before the window has created or loaded its page.
   const page = context.pages()[0] ?? (await context.waitForEvent("page"));
   await page.waitForURL(/panel\.html$/);
-  await page.waitForSelector("#content button");
+  await page.waitForSelector(opened);
   return { page, process: child, userData, main };
 }
 
@@ -5401,6 +5403,107 @@ test("crew badges, Loadout, Codex states and servers switched together show what
   assert.match(mixed.errors[0].error, /refused/);
   assert.deepEqual(listed(), ["postgres", "sentry"]);
   await quit(t, app);
+});
+
+// PACK-575 lesson 5: show the last known library at launch, with its switches locked until the files are checked.
+// While hold-check exists the copy's engine answers nothing, and while fail-check exists it stops instead of answering.
+function gateFirstCheck(folder: string, root: string): { hold: string; fail: string } {
+  const file = path.join(folder, "dist", "engine-worker.mjs");
+  const gates = { hold: path.join(root, "hold-check"), fail: path.join(root, "fail-check") };
+  fs.writeFileSync(file, `import { existsSync as gateExists } from "node:fs";
+  while (gateExists(${JSON.stringify(gates.hold)})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  if (gateExists(${JSON.stringify(gates.fail)})) process.exit(3);
+  ${fs.readFileSync(file, "utf8")}`);
+  return gates;
+}
+
+const checking = (page: Page) => page.getByRole("status").filter({ hasText: "Checking…" });
+
+test("a relaunch shows the last library locked, then the library as it is on disk with its switches working", { skip: packaged && "holds a built file of the unpacked app", timeout: 120_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  const gates = gateFirstCheck(folder, root);
+  const place = (name: string) => path.join(root, "skills", "claude", name);
+  for (const name of ["changelog", "code-review", "release-notes"]) helperSkill(place(name), name, 1);
+  const first = await launch(root, env, folder);
+  await quit(t, first);
+  const file = path.join(first.userData, "last-library.json");
+  if (!windows) assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+
+  fs.rmSync(place("changelog"), { recursive: true });
+  helperSkill(place("written-while-closed"), "written-while-closed", 1);
+  fs.writeFileSync(gates.hold, "");
+  const { page, ...app } = await launch(root, env, folder, undefined, "#content button");
+  await checking(page).waitFor();
+  await tab(page, "Installed");
+  const row = (name: string) => page.locator(`[data-skill-key="installed:claude:${name}"]`);
+  await row("changelog").waitFor();
+  assert.equal(await row("written-while-closed").count(), 0);
+  const switches = page.getByRole("switch");
+  assert.ok(await switches.count() >= 3, "the last library's switches are drawn");
+  for (const each of await switches.all()) assert.equal(await each.isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "Refresh", exact: true }).isDisabled(), true);
+  await row("code-review").getByRole("switch").first().click({ force: true });
+  await shot(page, "last-library-checking");
+
+  fs.rmSync(gates.hold);
+  await row("written-while-closed").waitFor();
+  await idle(page);
+  assert.equal(await row("changelog").count(), 0);
+  assert.equal(await checking(page).count(), 0);
+  const control = row("code-review").getByRole("switch").first();
+  assert.equal(await control.getAttribute("aria-checked"), "true", "the press during the check changed nothing");
+  await shot(page, "last-library-checked");
+  await control.click();
+  await page.waitForFunction(() => document.querySelector('[data-skill-key="installed:claude:code-review"] [role="switch"]')?.getAttribute("aria-checked") === "false");
+  await quit(t, { page, ...app });
+});
+
+test("a failed check takes the last library away, and a damaged copy or another home's is never shown", { skip: packaged && "holds a built file of the unpacked app", timeout: 180_000 + 4 * QUIT_ROOM_MS + SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const folder = appCopy(root);
+  const gates = gateFirstCheck(folder, root);
+  helperSkill(path.join(root, "skills", "claude", "code-review"), "code-review", 1);
+  const first = await launch(root, env, folder);
+  await quit(t, first);
+  const file = path.join(first.userData, "last-library.json");
+  const saved = fs.readFileSync(file, "utf8");
+
+  fs.writeFileSync(gates.hold, "");
+  fs.writeFileSync(gates.fail, "");
+  const failing = await launch(root, env, folder, undefined, "#content button");
+  await tab(failing.page, "Installed");
+  const row = failing.page.locator('[data-skill-key="installed:claude:code-review"]');
+  await row.waitFor();
+  fs.rmSync(gates.hold);
+  await failing.page.getByText("The Packdeck engine stopped (exit code 3).").waitFor();
+  await idle(failing.page);
+  assert.equal(await row.count(), 0);
+  assert.equal(await failing.page.getByRole("switch").count(), 0);
+  await shot(failing.page, "last-library-failed-check");
+  await quit(t, failing);
+  fs.rmSync(gates.fail);
+
+  for (const [what, text, changed] of [
+    ["a copy cut short", saved.slice(0, saved.length / 2), {}],
+    ["another home's copy", saved, { PACKDECK_HOME: path.join(root, "other-packdeck") }],
+  ] as const) {
+    fs.writeFileSync(file, text);
+    fs.writeFileSync(gates.hold, "");
+    const app = await launch(root, { ...env, ...changed }, folder, undefined, "#content");
+    // Its own answer has arrived once a request sent after the panel's has been answered.
+    await app.page.evaluate(() => (window as any).packdeckLastLibrary());
+    await app.page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve))));
+    assert.equal(await app.page.getByText("Loading library…").count(), 1, what);
+    assert.equal(await app.page.locator("#content button").count(), 0, what);
+    fs.rmSync(gates.hold);
+    await app.page.waitForSelector('#app[aria-busy="false"] #content button');
+    await tab(app.page, "Installed");
+    await app.page.locator('[data-skill-key="installed:claude:code-review"]').waitFor();
+    await quit(t, app);
+  }
 });
 
 // Every process under this one, read from /proc: Chromium starts its helpers through processes of its own.

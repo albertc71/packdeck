@@ -306,6 +306,10 @@ The sidebar has Profiles, Skills, AI Studio and Settings. Plugins and History op
 
 The Skills hub shows your skills By agent / pack or as All Skills, in a card grid or a compact list, with Filters popovers and overflow actions. The batch toolbar, Quick Profile Pills and command palette work as described under [What it does](#what-it-does). The Inspector drawer slides over the hub to show skill files, agents, security and tags.
 
+When the app opens, it shows your library as you last saw it, with **Checking…** in the top bar, while it reads the files again. Until that ends you can look around and search, but every switch is locked, and skill cards show their folder in place of their description. The checked library then replaces the saved one. If the check fails, the saved one is taken away and the error is shown. The first time the app opens, and after an update, it shows a loading screen instead.
+
+The app keeps that copy in `last-library.json` in its own settings folder, which only your account can read. It holds what the app's lists show, such as skill names, folder paths and hook commands. The environment values, headers and secret arguments of MCP servers are hidden in it, as they are in the app, but a hook command is kept as you wrote it, with any secret typed into it. Delete the file while the app is closed to start without it.
+
 [Ask Packdeck](#ask-packdeck) opens with Ctrl+J or the Ask Packdeck button in the top bar. It docks beside every view, or opens as a thread in AI Studio if you set **Talk panel** to **Thread in AI Studio** in Settings.
 
 Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. **Refresh** in the top bar reloads the library and scans your agents' skill folders again. While a change runs, a status line names it. You can still move around, search and use the inspector, and only actions that write have to wait. Turning off all skills or all profiles asks you to confirm, including from the command palette.
@@ -381,7 +385,7 @@ To see whether a change makes the desktop app faster or slower, run this on Linu
 npm --prefix desktop run measure
 ```
 
-The command builds the commit your branch started from and this checkout with its uncommitted changes, then opens the real app at each in turns. It compares the time to start, the time to switch one skill, the memory in use and the data the window is sent. There is no time limit to pass. A difference is named only when the rounds agree on it, so use more rounds on a busy computer.
+The command builds the commit your branch started from and this checkout with its uncommitted changes, then opens the real app at each in turns. It compares the time to start, both until the library is shown and until it is ready to use, the time to switch one skill, the memory in use and the data the window is sent. There is no time limit to pass. A difference is named only when the rounds agree on it, so use more rounds on a busy computer.
 
 | Option | What it does |
 | --- | --- |
