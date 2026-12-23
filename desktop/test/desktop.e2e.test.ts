@@ -2046,6 +2046,7 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
   await app2.page.getByRole("button", { name: "Reset zoom" }).click();
   await waitZoom(1, app2.page);
   await app2.page.getByRole("button", { name: "Zoom out" }).click();
+  await waitZoom(0.9, app2.page);
   await app2.page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "90%");
   await quit(t, app2);
 });
