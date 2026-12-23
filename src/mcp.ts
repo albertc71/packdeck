@@ -812,23 +812,15 @@ function libraryServerRecord(
   generatedIndex: GeneratedMcpIndex,
   part: ExecPart,
   approvals: ReturnType<typeof loadApprovals>,
-  active: { id: string; where: string; claude?: true }[],
+  active: { id: string; where: string; claude?: true; reader?: HarnessId }[],
   native: { agent: string; pluginId: string }[],
   profiles: ReturnType<typeof loadProfiles>,
 ): McpServerRecord {
   const agreed = approvals.some((approval) => approval.id === part.id);
-  const { activeIn, oldCopies } = placesOf(active, part.id);
+  const { activeIn, activeFor, oldCopies } = placesOf(active, part.id);
   const isApproved = approvedNow(approvals, part);
-  const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> =
-    activeIn.length > 0
-      ? "still-active"
-      : part.refused
-        ? "refused"
-        : isApproved
-          ? "allowed"
-          : agreed
-            ? "changed"
-            : "needs-yes";
+  const withoutCopies = part.refused ? "refused" : isApproved ? "allowed" : agreed ? "changed" : "needs-yes";
+  const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> = activeIn.length > 0 ? "still-active" : withoutCopies;
   const emitted = isApproved && !part.refused ? generatedProfilesForServer(generatedIndex, profiles, part) : { activeProfiles: [], compatibleHarnesses: [] };
   const activeInProfiles = emitted.activeProfiles;
   const effectiveActive = activeIn.length > 0 || activeInProfiles.length > 0;
@@ -852,14 +844,17 @@ function libraryServerRecord(
   const envInfo = redactMcpMap(part.entry.env);
   const headerInfo = redactMcpMap(part.entry.headers ?? part.entry.http_headers);
   const transport = detectTransport(part.entry, urlInfo.url, command);
-  const harnesses: HarnessId[] = emitted.compatibleHarnesses.length > 0 ? emitted.compatibleHarnesses : ["claude", "codex", "grok"];
+  const written: HarnessId[] = emitted.compatibleHarnesses.length > 0 ? emitted.compatibleHarnesses : ["claude", "codex", "grok"];
+  // Packdeck writes no pack's tool server for Antigravity, so Antigravity is listed only while a copy from an earlier
+  // version of Packdeck still holds this one there.
+  const harnesses = [...new Set([...written, ...activeFor])];
   const rawWrites = part.refused ? undefined : shownEntries(part);
   const redactedWrites = rawWrites
     ? Object.fromEntries(Object.entries(rawWrites).map(([agent, entry]) => [agent, redactShownEntry(entry)]))
     : undefined;
   const states: HarnessEntityState[] = harnesses.map((harness) => ({
     harness,
-    status: approvalStatus,
+    status: activeFor.includes(harness) ? "still-active" : withoutCopies,
     canToggle: false,
     mode: "approval",
     ...(part.refused ? { detail: part.refused } : {}),
@@ -902,6 +897,14 @@ function libraryServerRecord(
   };
 }
 
+// The agents that load a record's server now: one held only by a copy without a current yes loads in the agents whose copy
+// holds it, not in every agent listed beside it.
+function loadingAgents(record: McpServerRecord): HarnessId[] {
+  if (!record.effectiveActive) return [];
+  if (record.approvalStatus !== "still-active" || record.activeInProfiles?.length) return record.harnesses;
+  return record.states.filter((state) => state.status === "still-active").map((state) => state.harness);
+}
+
 function assignDuplicateStatuses(records: McpServerRecord[]): void {
   const byName = new Map<string, McpServerRecord[]>();
   for (const rec of records) {
@@ -920,24 +923,25 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
       const overlappingHarnesses = [...new Set(
         others.flatMap((other) => other.harnesses.filter((h) => current.harnesses.includes(h))),
       )];
-      // Only count copies an overlapping agent can actually load (installed enabled, or library actively deployed).
-      const currentLive = current.effectiveActive === true;
-      const otherLive = others.some((other) => other.effectiveActive === true && other.harnesses.some((h) => current.harnesses.includes(h)));
+      const loading = loadingAgents(current);
+      const loadedToo = others
+        .map((other) => ({ file: other.relativePath, agents: loadingAgents(other).filter((h) => loading.includes(h)) }))
+        .filter(({ agents }) => agents.length > 0);
       if (sameReal) {
         current.duplicateStatus = {
           status: "symlink-alias",
           harnesses: overlappingHarnesses,
           detail: `Also reached through a linked config file (${others.map((o) => o.relativePath).join(", ")})`,
         };
-      } else if (currentLive && otherLive && overlappingHarnesses.length > 0) {
+      } else if (loadedToo.length > 0) {
         current.duplicateStatus = {
           status: "active-duplicate",
-          harnesses: overlappingHarnesses,
-          detail: `Active in ${group.filter((g) => g.effectiveActive).length} sources for overlapping agents (${others.filter((o) => o.effectiveActive).map((o) => `${o.harnesses.join("/")}: ${o.relativePath}`).join("; ")})`,
+          harnesses: [...new Set(loadedToo.flatMap(({ agents }) => agents))],
+          detail: `Active in ${loadedToo.length + 1} sources for overlapping agents (${loadedToo.map(({ agents, file }) => `${agents.join("/")}: ${file}`).join("; ")})`,
         };
       } else {
         const otherHarnesses = [...new Set(others.flatMap((o) => o.harnesses))];
-        const approvedInactive = current.sourceKind === "library" && current.approvalStatus === "allowed" && !currentLive;
+        const approvedInactive = current.sourceKind === "library" && current.approvalStatus === "allowed" && !current.effectiveActive;
         current.duplicateStatus = {
           status: "shadowed",
           harnesses: overlappingHarnesses.length ? overlappingHarnesses : otherHarnesses,
