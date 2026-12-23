@@ -8,7 +8,7 @@ import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDiges
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
-import type { EntityQuarantineEntry, GrokDedupeMode, Homes, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { EntityQuarantineEntry, GrokDedupeMode, Homes, PackRecord, Profile, ProfileMember, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 export class PackdeckError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -1021,6 +1021,49 @@ export function withoutGoneSkills(profile: Profile, packs: PackRecord[], onGone?
   return { ...profile, members };
 }
 
+export type LeaveOut = (what: string, pack: PackRecord, them: string, folder: string) => void;
+
+// A saved profile without its installed skills that are gone, those of an added Agent's folder that cannot be used among
+// them, and the packs to read the rest from. Each one left out is told to leaveOut.
+export function presentSkills(profile: Profile, packs: PackRecord[], leaveOut: LeaveOut = () => {}): { profile: Profile; packs: PackRecord[] } {
+  const usable = packs.map((pack) => {
+    if (!pack.manifestHome || !pack.libraryOnly) return pack;
+    if (profile.members.some((member) => member.packId === pack.id && isWholePackMember(member))) leaveOut("one or more skills", pack, "them", pack.source);
+    return { ...pack, libraryOnly: false };
+  });
+  return { profile: withoutGoneSkills(profile, usable, (name, pack, folder) => leaveOut(`the skill ${name}`, pack, "it", folder)), packs: usable };
+}
+
+// A skill the profile already holds takes its name even while it is gone: one added under that name would clash with it
+// once it is back. What is added has to be there.
+export function assertCanAdd(profile: Profile, added: ProfileMember[], packs: PackRecord[]): void {
+  const held = presentSkills(profile, packs);
+  const gone = profile.members.flatMap((member) => (held.profile.members.includes(member) ? [] : [{ packId: member.packId, name: member.skillName! }]));
+  const whole = new Set(added.filter(isWholePackMember).map((member) => member.packId));
+  assertUniqueNames([
+    ...profileSkills(held.profile, held.packs), ...gone,
+    ...profileSkills({ ...profile, members: added }, packs), ...gone.filter((skill) => whole.has(skill.packId)),
+  ], profile.name);
+}
+
+// Writing a profile's plugin names each skill it leaves out. Adding to a profile that is off writes none, so this names
+// them, those that went since the last scan too.
+export function goneSkills(profile: Profile, packs: PackRecord[]): string[] {
+  const lines: string[] = [];
+  const say = (what: string, packId: string, them: string, why: string) =>
+    lines.push(`${profile.name} holds ${what} from ${packId}, but Packdeck could not ${why}. The profile keeps ${them}, but goes without ${them} until Packdeck can read ${them} there again`);
+  const present = presentSkills(profile, packs, (what, pack, them, folder) => say(what, pack.id, them, `find or open ${them} in ${folder}`));
+  for (const skill of profileSkills(present.profile, present.packs)) {
+    const file = path.join(skill.directory, "SKILL.md");
+    try {
+      fs.closeSync(fs.openSync(file, "r"));
+    } catch (error) {
+      say(`the skill ${skill.name}`, skill.packId, "it", `read ${file} (${(error as NodeJS.ErrnoException).code})`);
+    }
+  }
+  return lines;
+}
+
 export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord): void {
   const packs = [...loadPacks(home).filter((item) => item.id !== pack.id), pack];
   for (const profile of loadProfiles(home)) {
@@ -1102,7 +1145,7 @@ function sameSkillText(skills: SkillRecord[], boundary?: string): boolean {
   return files.every((file) => fs.readFileSync(file, "utf8") === text);
 }
 
-export function assertUniqueNames(skills: SkillRecord[], profileName: string): void {
+export function assertUniqueNames(skills: Pick<SkillRecord, "name">[], profileName: string): void {
   const seen = new Map<string, string>();
   for (const skill of skills) {
     const link = skillLinkName(skill.name);
