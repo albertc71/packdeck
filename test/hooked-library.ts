@@ -53,6 +53,14 @@ export function hookedLibrary(t: TestContext) {
   engine.allowPart(part("Stop").id, part("Stop").hash);
   engine.skillSwitch("release-notes", false, "installed:claude");
   engine.skillSwitch("sql-review", false, pack.id);
+  // Claude Code's own settings, which Grok Build reads too, run the script the pack's hook on Stop runs.
+  const settingsRunStop = () => {
+    const own = path.join(homes.claude, "hooks", "check.sh");
+    fs.mkdirSync(path.dirname(own));
+    fs.copyFileSync(path.join(source, "hooks", "check.sh"), own);
+    const settings = JSON.parse(fs.readFileSync(claudeSettings, "utf8")) as { hooks: object };
+    fs.writeFileSync(claudeSettings, JSON.stringify({ ...settings, hooks: { ...settings.hooks, Stop: [{ hooks: [{ type: "command", command: own }] }] } }));
+  };
   const switches = path.join(homes.packdeck, "switches.json");
   const at = (...names: string[]) => path.join(homes.packdeck, ...names);
   // The events the generated plugin an agent loads for this profile runs a hook on.
@@ -75,5 +83,5 @@ export function hookedLibrary(t: TestContext) {
     }
     return found;
   };
-  return { root, engine, requests: createPanelRequests(engine), pack, homes, part, hook, switches, at, runs, saveCopy, files, claudeSettings };
+  return { root, engine, requests: createPanelRequests(engine), pack, homes, part, hook, switches, at, runs, saveCopy, files, claudeSettings, settingsRunStop };
 }

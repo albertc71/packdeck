@@ -142,8 +142,9 @@ const DUPLICATE_RANK: Record<DuplicateStatus["status"], number> = {
   unique: 0,
   "symlink-alias": 1,
   "inactive-duplicate": 2,
-  shadowed: 3,
-  "active-duplicate": 4,
+  "possible-duplicate": 3,
+  shadowed: 4,
+  "active-duplicate": 5,
 }
 
 export function firstToggleableHookHarness(hook: HookRecord, harness?: HarnessId): HarnessId | undefined {
