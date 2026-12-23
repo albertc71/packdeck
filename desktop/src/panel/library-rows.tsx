@@ -80,7 +80,7 @@ function EntryControl({ entry, tile, latestActions }: { entry: LibraryEntry; til
   if (control.type === "waits") {
     return (
       <>
-        {tile ? null : <Pill tone="warn">{control.text}</Pill>}
+        {tile ? null : <Pill tone="warn" className="@max-[400px]/list:sr-only">{control.text}</Pill>}
         <Button variant="outline" size="sm" className={`${above} h-8 rounded-lg px-3 text-[13px] font-[550]`} aria-label={`Review ${entry.name}`} data-focus-key={`${PREFIX[entry.kind]}-review:${entry.key}`} onClick={() => openEntry(latestActions.current, entry)}>Review</Button>
       </>
     )
