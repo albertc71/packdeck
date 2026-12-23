@@ -437,6 +437,14 @@ export const DIALECT_LABELS: Record<HookDialect, string> = {
   copilot: "GitHub Copilot CLI",
 }
 
+// A server as one agent has it, or the whole record for "all". A copy one agent loads keeps a library server still active
+// for that agent alone. effectiveActive is also true for another agent's copy, so any other agent answers from the profiles.
+export function mcpForAgent(mcp: McpServerRecord, harness: string): McpServerRecord {
+  const own = mcp.sourceKind === "library" ? mcp.states.find((s) => s.harness === harness)?.status : undefined
+  if (own === undefined || own === mcp.approvalStatus) return mcp
+  return { ...mcp, approvalStatus: own as McpServerRecord["approvalStatus"], effectiveActive: Boolean(mcp.activeInProfiles?.length) }
+}
+
 export function mcpIsOn(mcp: McpServerRecord): boolean {
   if (mcp.sourceKind === "library") {
     return mcp.approvalStatus === "allowed" || mcp.approvalStatus === "still-active"
