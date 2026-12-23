@@ -55,7 +55,7 @@ async function open(t: import('node:test').TestContext, answer?: Parameters<type
     writeText: () => new Promise<void>((resolve, reject) => { writes.push({ finish: resolve, fail: () => reject(new Error('Document is not focused.')) }); }),
   } });
   const end = async (copy: number, how: 'finish' | 'fail') => { writes[copy]![how](); for (let i = 0; i < 3; i++) await panel.tick(); };
-  return { ...panel, files: { agent, command, config, script: path.join(dir, 'packdeck', 'library', 'guard-pack', 'files', 'scripts', 'check.mjs') }, inspect, press, alerts, end };
+  return { ...panel, files: { agent, command, config, script: path.join(dir, 'packdeck', 'library', 'guard-pack', 'files', 'scripts', 'check.mjs') }, inspect, press, control, alerts, end };
 }
 
 test('the inspector says why a change made in it was refused', async t => {
@@ -189,4 +189,22 @@ test('a failed copy is named only for the latest copy in its own inspector, and 
   button('Close inspector').click();
   await inspect('agents', '[data-focus-key^="agent-inspect:"][title="code-reviewer"]');
   assert.equal(alerts(), '', 'another item opens without the earlier failure');
+});
+
+// The defect: the button beside a hook's approval hash held only an icon, so a screen reader announced just a button, and
+// the one over an MCP server's config went on reading Copy after a copy that worked.
+test('the hook inspector names its approval hash button, and the MCP server inspector says when its config was copied', async t => {
+  const { doc, inspect, press, control, end } = await open(t);
+
+  await inspect('hooks', '[data-focus-key^="hook-review:"]');
+  const hash = doc.querySelector('[data-testid="hook-approval-hash"]')!;
+  assert.equal(hash.parentElement!.querySelector('button')!.getAttribute('aria-label'), 'Copy SHA-256 hash');
+  control('Close inspector')!.click();
+
+  await inspect('mcp', '[data-mcp-id="codex:mcp:docs"]');
+  doc.querySelector<HTMLElement>('.inspector-drawer [data-focus-key="mcp-tab:config"]')!.click();
+  await press('Copy');
+  const copy = control('Copy')!;
+  await end(0, 'finish');
+  assert.equal(copy.textContent, 'Copied');
 });
