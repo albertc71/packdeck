@@ -851,6 +851,8 @@ function discardAdded(home: string, id: string, error: unknown): unknown {
 }
 
 export function addPackAtomic(home: string, source: string, skillFolders: string[] = []): PackRecord {
+  // The library can be deleted while Packdeck is open, and the rename into it needs it there.
+  ensureHome(home);
   const parsed = parseSource(source);
   const packs = loadPacks(home);
   if (packs.some((pack) => pack.source === source)) return addPack(home, source, skillFolders);
@@ -973,6 +975,21 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
   );
 }
 
+export function inventoryOf(root: Homes["skillRoots"][number], skills: SkillRecord[]): PackRecord {
+  return {
+    id: `installed:${root.id}`,
+    source: root.path,
+    manifestHome: root.manifestHome,
+    author: INSTALLED_AUTHOR,
+    commit: null,
+    branch: null,
+    defaultBranch: null,
+    skills,
+    installedPluginNames: [],
+    origin: "installed",
+  };
+}
+
 export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "unopened">): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const skills = rootSkills(root, quarantine, { ...scan, knownName: recordedName(home, root) });
@@ -984,18 +1001,7 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
     retireInventory(home, packId);
     return [];
   }
-  const pack: PackRecord = {
-    id: packId,
-    source: root.path,
-    manifestHome: root.manifestHome,
-    author: INSTALLED_AUTHOR,
-    commit: null,
-    branch: null,
-    defaultBranch: null,
-    skills,
-    installedPluginNames: [],
-    origin: "installed",
-  };
+  const pack = inventoryOf(root, skills);
   if (pluginWriteActive()) ensurePluginDirectory(packDir(home, packId));
   // Every snapshot scans, so an unchanged record is left as it is.
   if (!alreadySaved(home, pack)) savePack(home, pack);
@@ -1098,8 +1104,13 @@ export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord)
   const packs = [...loadPacks(home).filter((item) => item.id !== pack.id), pack];
   for (const profile of loadProfiles(home)) {
     if (!profile.members.some((member) => member.packId === pack.id)) continue;
-    const { present, gone } = heldSkills(profile, packs, !profile.on);
-    assertUniqueNames([...present, ...gone], profile.name);
+    // Lost packs are added again one at a time, so the others of a profile that is on may still be missing. A skill held by
+    // name from one of those keeps its name, as a gone one does; what a whole pack brought is not known until that pack is
+    // back. A profile that is off may name packs this computer never had, so what it lacks from the library takes no name.
+    const lost = profile.on ? lostMembers(profile, packs) : [];
+    const { present, gone } = heldSkills({ ...profile, members: profile.members.filter((member) => !lost.includes(member)) }, packs, !profile.on);
+    const kept = lost.flatMap((member) => (member.skillName === undefined ? [] : [{ name: member.skillName }]));
+    assertUniqueNames([...present, ...gone, ...kept], profile.name);
   }
 }
 
@@ -1111,9 +1122,18 @@ export function isWholePackMember(member: Profile["members"][number]): boolean {
   return isSkillMember(member) && member.skillName === undefined;
 }
 
-// The skills a profile takes from library packs, whatever has become of the installed ones it holds.
+// What a profile holds from packs that have no record in the library, as after their folders there were deleted. An
+// installed subagent or command never has such a record, so it is not one of them.
+export function lostMembers(profile: Profile, packs: PackRecord[]): ProfileMember[] {
+  return profile.members.filter((member) =>
+    !packs.some((pack) => pack.id === member.packId) && (isSkillMember(member) || !member.packId.startsWith("installed:")));
+}
+
+// The skills a profile takes from the library packs that are there, whatever has become of the installed skills and the
+// other packs it holds.
 export function librarySkills(profile: Profile, packs: PackRecord[]): SkillRecord[] {
-  return profileSkills({ ...profile, members: profile.members.filter((member) => !member.packId.startsWith("installed:")) }, packs);
+  const there = new Set(packs.filter((pack) => !pack.id.startsWith("installed:")).map((pack) => pack.id));
+  return profileSkills({ ...profile, members: profile.members.filter((member) => there.has(member.packId)) }, packs);
 }
 
 // With within, a copy reached through a link from its pack's boundary is never read to compare duplicates; it

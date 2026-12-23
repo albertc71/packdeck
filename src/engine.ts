@@ -83,6 +83,7 @@ import {
   ensureHome,
   fileStep,
   goneSkills,
+  inventoryOf,
   isSkillMember,
   isWholePackMember,
   librarySkills,
@@ -98,6 +99,7 @@ import {
   loadSwitchReceipts,
   appendSwitchReceipt,
   loadTags,
+  lostMembers,
   normalizeTags,
   packageRunnersAllowed,
   saveSettings,
@@ -206,7 +208,8 @@ export type CurrentStateOmissionReason =
   | "unsupported-command"
   | "unapproved-part"
   | "unreadable-skill"
-  | "gone-skill";
+  | "gone-skill"
+  | "lost-pack";
 
 export interface CurrentStateIncludedItem {
   kind: ProfileMemberKind;
@@ -1704,8 +1707,13 @@ export function openEngine(options: EngineOptions) {
       // A pack's record is as old as the last scan, so this one tells which skills went since. It reads no custom folder
       // taken off the list, whose record stands, nor an added Agent's folder that cannot be used, whose record then lists none.
       const scannedIds = new Set(homes.skillRoots.map((root) => `installed:${root.id}`));
-      const scannedPacks = packs.map((pack) =>
-        scannedIds.has(pack.id) ? { ...pack, skills: installedRaw.filter((skill) => skill.packId === pack.id) } : pack);
+      // A record lost with the library is written again by the next scan, so the skills found now stand in for it.
+      const scannedPacks = [
+        ...packs.map((pack) =>
+          scannedIds.has(pack.id) ? { ...pack, skills: installedRaw.filter((skill) => skill.packId === pack.id) } : pack),
+        ...homes.skillRoots.filter((root) => !packs.some((pack) => pack.id === `installed:${root.id}`))
+          .map((root) => inventoryOf(root, installedRaw.filter((skill) => skill.packId === `installed:${root.id}`))),
+      ];
       const activeWholePackIds = new Set<string>();
       const activeHookIds = new Set<string>();
       const activeMcpIds = new Set<string>();
@@ -1738,6 +1746,17 @@ export function openEngine(options: EngineOptions) {
         }
         presentSkills(profile, scannedPacks, (what, _pack, them, folder, name = what) =>
           omitted.push({ reason: "gone-skill", kind: "skill", name, detail: `${profile.name} holds ${them}, but Packdeck could not find or open ${them} in ${folder}.` }));
+        for (const member of lostMembers(profile, scannedPacks)) {
+          const name = member.skillName ?? member.memberName ?? member.memberId;
+          omitted.push({
+            reason: "lost-pack",
+            kind: member.kind ?? "skill",
+            name: name ?? member.packId,
+            detail: name === undefined
+              ? `${profile.name} holds this pack, but Packdeck could not find or open it in the library.`
+              : `${profile.name} holds it from ${member.packId}, but Packdeck could not find or open that pack in the library.`,
+          });
+        }
       }
 
       activeLibrarySkills.sort((a, b) =>
