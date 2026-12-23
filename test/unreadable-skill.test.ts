@@ -100,6 +100,19 @@ test("a published copy that cannot be read is named and the desktop's snapshot s
   assert.ok(dedupe.warnings.some((warning) => warning.path === published));
 });
 
+test("a published SKILL.md that is a link to itself is named, and packdeck dedupe still reports", { skip: process.platform === "win32" && "Links to files need a right that Windows accounts lack by default." }, (t) => {
+  const { root, homes, engine, skill } = setup(t);
+  skill(path.join(root, "team-pack", "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
+  const pack = engine.add(path.join(root, "team-pack"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id);
+  engine.on("Daily");
+  const published = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "skills", "release-notes", "SKILL.md");
+  fs.rmSync(published);
+  fs.symlinkSync("SKILL.md", published);
+  assert.ok(engine.dedupe({}).warnings.some((warning) => warning.path === published));
+});
+
 test("other skills, profiles and All off still switch beside a SKILL.md that cannot be read, and a switch of several names the one left out", { skip: readsEverything }, (t) => {
   const { root, homes, engine, rootPath, skill } = setup(t);
   // Grok Build switches by name, so switching a library skill off for it reads its skill folders once more.
