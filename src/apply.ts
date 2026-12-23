@@ -1061,12 +1061,18 @@ function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: str
     const listed = claudePluginEntries(file);
     const left = [...listed].filter(([id]) => isClaudeProfilePlugin(id));
     if (left.length > 0) {
-      const commands = left.flatMap(([id, entries]) => entries.map((entry) => {
-        const { scope, projectPath } = isRecord(entry) ? entry : {};
-        const own = scope === "project" || scope === "local" ? scope : "user";
-        return `claude plugin uninstall ${id} --scope ${own} --keep-data${own !== "user" && typeof projectPath === "string" ? ` in ${projectPath}` : ""}`;
-      }));
-      return [`Claude Code still lists ${left.map(([id]) => id).join(", ")}${failure}; to take ${left.length === 1 ? "it" : "them"} out${withClaudeHome(options, claude)}, run ${[...new Set(commands)].join("; ")}`];
+      // Claude Code finds a project's install only when it runs in that project's folder.
+      const commands = new Map<string, Set<string>>([["", new Set()]]);
+      for (const [id, entries] of left) {
+        for (const entry of entries) {
+          const { scope, projectPath } = isRecord(entry) ? entry : {};
+          const own = scope === "project" || scope === "local" ? scope : "user";
+          const folder = own === "user" ? "" : typeof projectPath === "string" ? projectPath : "the project's folder";
+          commands.set(folder, (commands.get(folder) ?? new Set()).add(`claude plugin uninstall ${id} --scope ${own} --keep-data`));
+        }
+      }
+      const steps = [...commands].filter(([, run]) => run.size > 0).map(([folder, run]) => `${folder ? `in ${folder}, ` : ""}run ${[...run].join("; ")}`);
+      return [`Claude Code still lists ${left.map(([id]) => id).join(", ")}${failure}; to take ${left.length === 1 ? "it" : "them"} out${withClaudeHome(options, claude)}, ${steps.join(", then ")}`];
     }
     const copies = path.join(claude, "plugins", "cache", "packdeck");
     if (listed.size > 0 || !isFolder(copies) || fs.readdirSync(copies).length === 0) return [];

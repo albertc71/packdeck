@@ -108,9 +108,12 @@ for (const way of Object.keys(ways) as (keyof typeof ways)[]) {
                 assert.equal(lines.length, left.length > 0 || copiesStay ? 1 : 0, `${seen}: ${notices.join("\n")}`);
                 if (copiesStay) assert.ok(lines[0].includes(`${files.copies}; you can delete that folder`), `${seen}: ${lines[0]}`);
                 if (left.length > 0) {
-                  const [named, commands] = lines[0].split(" out, run ");
+                  const [named, commands] = lines[0].split(" out, ");
                   assert.deepEqual([...new Set(named.split(", since ")[0].match(/[\w-]+@[\w-]+/g))].sort(), left.map(([id]) => id).sort(), `${seen}: ${lines[0]}`);
-                  assert.deepEqual(commands.split("; ").sort(), left.flatMap(([id, at]) => at.map((scope) => uninstall(id, scope) + (scope === "project" ? ` in ${project}` : ""))).sort(), seen);
+                  // A command that is not run in the project's folder does not find that project's install.
+                  const inFolder = left.some(([, at]) => at.includes("project")) ? [`in ${project}, run ${uninstall(DAILY, "project")}`] : [];
+                  const anywhere = left.filter(([, at]) => at.includes("user")).map(([id]) => uninstall(id));
+                  assert.equal(commands, [...(anywhere.length > 0 ? [`run ${anywhere.join("; ")}`] : []), ...inFolder].join(", then "), seen);
                   const failed = way !== "work" && tried.length > 0 ? `, since uninstalling ${tried[0]} failed` : "";
                   assert.equal(lines[0].includes(", since "), failed !== "", `${seen}: ${lines[0]}`);
                   assert.ok(lines[0].includes(failed), `${seen}: ${lines[0]}`);
