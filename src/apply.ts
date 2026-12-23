@@ -2,6 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
@@ -15,10 +16,11 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
+import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 const active = (homes: Homes, spec: HarnessSpec) => !homes.inactiveAgents?.includes(spec.id);
 
@@ -268,7 +270,6 @@ export function apply(
   const grokOverrides = new Map<string, GrokPluginOverrides>();
   const reloads = new Set<string>();
   const changedPlugins = new Set<string>();
-  let released: ReturnType<typeof releasePlugins>;
   let codexPlace = "";
   let claudePlace = "";
   let marketplace: string;
@@ -298,19 +299,18 @@ export function apply(
       ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides, options.homes, options.allowRoots)),
       ...dedupePlan.notices,
     ];
-    released = settingsTransaction(home, options, (writeOptions) => {
+    settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs);
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => editOwned(home, state, file, writeOptions, mutate, confirm, agent);
-      const released = pending?.previousProfiles || pending?.previousSingleSkillSwitch
-        ? releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange)
-        : [];
-      ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides));
+      if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
+        releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
+      }
+      ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings)));
       assertCheckedAgents();
       rememberHomes(state, options.homes);
       saveState(home, state);
       if (pending?.keepSwitches) saveSwitches(home, pending.keepSwitches);
       for (const line of settingsReloads(options.homes, writeOptions[writes]!.map(({ file }) => file))) reloads.add(line);
-      return released;
     });
   } catch (error) {
     // A folder this switch published, replaced or took away goes back as it was; one changed since is left alone.
@@ -393,11 +393,11 @@ export function apply(
       for (const spec of [...writtenFor].reverse()) {
         if (spec.profile === "codex-marketplace") {
           if (!codexReady()) continue;
-          report.commands.push(...registerCodex(codexPlace, state, runner, ready, singleSkillSwitch, notices, options.allowRoots, marketplace, save));
+          report.commands.push(...registerCodex(home, codexPlace, state, runner, ready, singleSkillSwitch, notices, options.allowRoots, marketplace, save));
         }
         if (spec.profile === "claude-marketplace") {
           if (!claudeReady()) continue;
-          report.commands.push(...registerWithAgents(runner, marketplace, ready, state.takeovers, singleSkillSwitch, claudeReady));
+          report.commands.push(...registerClaude(home, claudePlace, state.takeovers, runner, ready, singleSkillSwitch, notices, options, marketplace, claudeReady));
         }
       }
       rememberHomes(state, withPresentAgents(rawOptions.homes));
@@ -412,16 +412,6 @@ export function apply(
       finally { report.effects.push(...notices.slice(firstNotice), ...foreignNotices.slice(firstForeign)); }
     };
     if (!afterPluginCommit("register agents", () => { runRegistration(); audit(true); })) runRegistration();
-    for (const { command, id, enabled } of released) {
-      // Antigravity is never launched; its copies stay where they are and the audit names them.
-      if (command === "agy") continue;
-      const run = () => {
-        if (command === "claude" ? !claudeReady() : withPresentAgents(rawOptions.homes).inactiveAgents?.includes(command)) return;
-        if (deferred && desiredPlugins("claude", loadProfiles(home), loadState(home).takeovers, singleSkillSwitch).has(id)) return;
-        report.commands.push(runAgentCommand(runner, command, ["plugin", enabled ? "enable" : "disable", id]));
-      };
-      if (!afterPluginCommit(`release ${command} ${id}`, run)) run();
-    }
     if (!deferred) audit();
   } else audit();
   return report;
@@ -604,6 +594,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   // and others never checked, so the folder is named as not finished, never with advice to remove what is in it.
   let rewritten = false;
   try {
+    forgetInstalls(home);
     // Each plugin folder, and each place in it or in Packdeck's record that Restore reads or changes, checked where it is
     // used. null when the route is plain; otherwise the cause restore names: a moved home, or a link or an unreadable route.
     // seen receives, for every place a walk that accepted the route passed, what it found there or that it found it missing.
@@ -1823,16 +1814,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     const codexText = JSON.stringify(codexManifest, null, 2) + "\n";
     write(CODEX_MANIFEST, codexText);
     if (dry) return notices;
-    // An enabled marketplace plugin can gain skills without changing either agent's settings.
-    if (profile.on && changedPlugins) {
-      let previous: Published | null;
-      try { previous = loadPublished(output, name, plainUnder(output)); }
-      catch { previous = null; } // A missing comparison must not block publication or hide its reload step.
-      const files = previous?.files;
-      if (!files || files.size !== staged.files.size || [...staged.files].some(([file, entry]) => files.get(file)?.find(isWrote)?.sum !== entry.sum)) {
-        changedPlugins.add(name);
-      }
-    }
+    // A marketplace plugin can gain skills without changing either agent's settings, and one that is off is still installed
+    // in Claude Code, so both kinds are compared.
+    let previous: Published | null;
+    try { previous = loadPublished(output, name, plainUnder(output)); }
+    catch { previous = null; } // A missing comparison must not block publication or hide its reload step.
+    const files = previous?.files;
+    const differs = !files || files.size !== staged.files.size || [...staged.files].some(([file, entry]) => files.get(file)?.find(isWrote)?.sum !== entry.sum) || !sameModes(staging, directory, staged.files.keys());
+    if (differs) changedPlugins?.add(name);
+    // Before the new files are live, so a stop right after they are leaves every install of them still to be asked for.
+    if (differs && output === home) forgetInstall(home, `${name}@packdeck`);
     if (!pluginWriteActive()) removeTree(directory, true);
     replacePluginPath(directory, staging, replacing === undefined ? {} : { expected: replacing.digest, expectedNode: replacing.node });
     // A record is kept only for what is shown to be published: the name now leads to the very folder held since just after
@@ -1875,6 +1866,19 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (held !== null) fs.closeSync(held);
   }
   return notices;
+}
+
+// The record of a published plugin holds no file modes, and an agent's copy keeps the ones it was installed with.
+function sameModes(one: string, other: string, files: Iterable<string>): boolean {
+  try {
+    for (const file of files) {
+      const parts = file.split("/");
+      if (fs.lstatSync(path.join(one, ...parts)).mode !== fs.lstatSync(path.join(other, ...parts)).mode) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 const CODEX_MANIFEST = ".codex-plugin/plugin.json";
@@ -3480,8 +3484,7 @@ function releasePlugins(
   previousSingleSkillSwitch: boolean,
   singleSkillSwitch: boolean,
   mayChange: (slug: string) => boolean,
-): { command: string; id: string; enabled: boolean }[] {
-  const commands: { command: string; id: string; enabled: boolean }[] = [];
+): void {
   for (const taken of takeovers) {
     if (homes.inactiveAgents?.includes(taken.agent)) continue;
     const before = desiredPlugins(taken.agent, previousProfiles, takeovers, previousSingleSkillSwitch);
@@ -3519,13 +3522,7 @@ function releasePlugins(
         book.entries = book.entries.filter((item) => item !== table);
       }
     }
-    if (taken.agent !== "codex" && entry.before !== "absent") {
-      const value = JSON.parse(entry.before) as boolean | { enabled?: boolean };
-      const enabled = typeof value === "boolean" ? value : value.enabled;
-      if (typeof enabled === "boolean") commands.push({ command: taken.agent === "claude" ? "claude" : "agy", id, enabled });
-    }
   }
-  return commands;
 }
 
 // Grok Build. Packdeck publishes each profile's plugin to $GROK_HOME/plugins/<slug>/ itself and edits
@@ -4231,6 +4228,7 @@ function writeAgentSettings(
   grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission",
   claudePdSlugs?: ReadonlySet<string>,
   grokOverrides?: ReadonlyMap<string, GrokPluginOverrides>,
+  switched?: (settings: string, id: string) => void,
 ): { codexPlace: string; claudePlace: string } {
   const routed = routeSwitches(home, switches, packs, options.homes);
   grok?.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
@@ -4243,6 +4241,7 @@ function writeAgentSettings(
       claudePlace = edit(file, (text, place) => {
         let next = rememberClaudeMarketplace(state, place, text, marketplace);
         for (const [id, enabled] of desiredPlugins("claude", profiles, takeovers, singleSkillSwitch)) {
+          if (jsonBefore(text, ["enabledPlugins"], id) !== String(enabled)) switched?.(place, id);
           next = rememberJsonKey(state, place, next, ["enabledPlugins"], id, enabled);
         }
         for (const name of routed.claude.off) next = rememberJsonKey(state, place, next, ["skillOverrides"], name, "off");
@@ -4254,6 +4253,7 @@ function writeAgentSettings(
       codexPlace = edit(file, (text, place) => {
         let next = rememberTomlTable(state, place, text, CODEX_MARKETPLACE, codexMarketplace(marketplace));
         for (const [id, enabled] of desiredPlugins("codex", profiles, takeovers, singleSkillSwitch)) {
+          if (assignmentValue(text, `[plugins."${id}"]`, "enabled") !== String(enabled)) switched?.(place, id);
           next = rememberTomlTable(state, place, next, `[plugins."${id}"]`, { enabled: enabled ? "true" : "false" });
         }
         for (const { skillMd, enabled } of routed.codex) {
@@ -5225,9 +5225,24 @@ function readCodexSettings(place: string, roots: string[]): CodexSettings {
   }
 }
 
+// Codex's cache holds one version of the plugin, the one Packdeck generates now, in the very copy its install left. Codex
+// runs that copy, not the generated plugin, so another version or a second one beside it needs the install.
+function holdsCodexVersion(book: FileJournal, codex: string, id: string, marketplace: string): boolean {
+  const slug = id.split("@")[0];
+  const copy = codexVersions(codex, slug);
+  if (typeof copy !== "string" || copy === "" || copy.includes(",") || !book.codexInstalls?.includes(id) || book.codexCopies?.[id] !== copy) return false;
+  try {
+    const { version } = JSON.parse(fs.readFileSync(path.join(marketplace, "plugins", slug, ...CODEX_MANIFEST.split("/")), "utf8")) as { version?: unknown };
+    return typeof version === "string" && copy.startsWith(`${version}/`);
+  } catch {
+    return false;
+  }
+}
+
 // place is where this switch wrote Codex's settings: Codex runs there, and its copies there are checked and recorded,
 // however the Codex home is spelled or leads by now.
 function registerCodex(
+  home: string,
   place: string,
   state: StateFile,
   runner: CommandRunner,
@@ -5262,6 +5277,7 @@ function registerCodex(
     };
     const first = reading();
     const asWritten = first !== null && marketplaceAsWritten(first.text, marketplace);
+    if (asWritten && installsDone(home, place).has(id) && holdsCodexVersion(book, verified, id, marketplace)) continue;
     if (foreignCodexCopy(book, verified, id)) {
       notices.push(`Codex plugin ${id} is installed, but this Packdeck library cannot verify it installed that copy, so Packdeck did not install over it; ${codexChoices(verified, id)}`);
       continue;
@@ -5290,6 +5306,8 @@ function registerCodex(
       continue;
     }
     const args = ["plugin", "add", id];
+    // Before the command, so one that fails or is cut short is asked for again whatever the records then show.
+    forgetInstall(home, id, place);
     const result = runner.run("codex", args, verified);
     commands.push({ command: ["codex", ...args].join(" "), ...result });
     // An install is Packdeck's only once Codex reports it succeeded. One whose outcome Packdeck did not see, because
@@ -5302,6 +5320,7 @@ function registerCodex(
         if (!book.codexInstalls?.includes(id)) book.codexInstalls = [...(book.codexInstalls ?? []), id];
         book.codexCopies = { ...book.codexCopies, [id]: copy };
         save();
+        rememberInstall(home, place, id);
       } else {
         if (copy !== UNCHECKED && book.codexInstalls?.includes(id)) {
           forgetCodexInstall(book, id);
@@ -5409,44 +5428,53 @@ function retireCodexInstall(home: string, state: StateFile, book: FileJournal, i
   saveState(home, state);
 }
 
-function registerWithAgents(
-  runner: CommandRunner,
-  marketplace: string,
-  profiles: Profile[],
+// place is where this switch wrote Claude Code's settings. Those settings alone turn a plugin on and off, so the only
+// commands are the ones that install a profile's plugin, on or off, when this switch or Claude Code's records call for it.
+function registerClaude(
+  home: string,
+  place: string,
   takeovers: StateFile["takeovers"],
+  runner: CommandRunner,
+  profiles: Profile[],
   singleSkillSwitch: boolean,
-  stillPresent?: () => boolean,
-): Array<CommandResult & { command: string }> {
-  const calls: Array<{ command: string; args: string[] }> = [{ command: "claude", args: ["plugin", "marketplace", "add", marketplace, "--scope", "user"] }];
-  for (const profile of profiles) {
-    const name = pluginSlug(profile.name);
-    calls.push({ command: "claude", args: ["plugin", "install", name, "--marketplace", marketplace, "--scope", "user", "-y"] });
-  }
-  const commands: Array<[string, AgentId]> = [["claude", "claude"]];
-  for (const [command, agent] of commands) {
-    for (const [id, enabled] of desiredPlugins(agent, profiles, takeovers, singleSkillSwitch)) {
-      calls.push({ command, args: ["plugin", enabled ? "enable" : "disable", id] });
+  notices: string[],
+  options: ApplyOptions,
+  marketplace: string,
+  stillPresent: () => boolean,
+): ApplyReport["commands"] {
+  const installed = claudeInstalls(options.homes.claude, marketplace);
+  const done = installsDone(home, place);
+  const slugs = profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => !done.has(`${slug}@packdeck`) || !installed(slug));
+  if (slugs.length === 0) return [];
+  const desired = desiredPlugins("claude", profiles, takeovers, singleSkillSwitch);
+  const commands: ApplyReport["commands"] = [];
+  const run = (args: string[]) => {
+    const result = runner.run("claude", args);
+    commands.push({ command: ["claude", ...args].join(" "), ...result });
+    return result.code === 0;
+  };
+  let written: string | null = null;
+  try { written = fs.readFileSync(place, "utf8"); } catch { /* Then only the on or off setting is put back below. */ }
+  // Before the first command: adding the marketplace alone can put right the record that called for these installs.
+  for (const slug of slugs) forgetInstall(home, `${slug}@packdeck`, place);
+  run(["plugin", "marketplace", "add", marketplace, "--scope", "user"]);
+  for (const slug of slugs) {
+    if (!stillPresent()) break;
+    const id = `${slug}@packdeck`;
+    const succeeded = run(["plugin", "install", slug, "--marketplace", marketplace, "--scope", "user", "-y"]);
+    // Claude Code turns a plugin on as it installs it, and lays the whole file out anew. When that is all it changed, the
+    // text this switch wrote goes back, since Undo refuses a settings file with any other bytes.
+    const wanted = desired.get(id) === true;
+    try {
+      const text = fs.readFileSync(place, "utf8");
+      const next = jsonBefore(text, ["enabledPlugins"], id) === String(wanted) ? text : setJsonKey(text, ["enabledPlugins"], id, wanted);
+      commitWrite(place, place, written !== null && isDeepStrictEqual(JSON.parse(next), JSON.parse(written)) ? written : next, options, text, undefined, undefined, false);
+    } catch (error) {
+      notices.push(`Claude Code: ${id} may be ${wanted ? "off" : "on"}, though its profile is ${wanted ? "on" : "off"}, since Packdeck could not set it again after the install (${errorMessage(error)}); switch any skill or profile to write it anew`);
     }
+    if (succeeded) rememberInstall(home, place, id);
   }
-  const results: Array<CommandResult & { command: string }> = [];
-  for (const { command, args } of calls) {
-    if (stillPresent && !stillPresent()) break;
-    results.push(runAgentCommand(runner, command, args));
-  }
-  return results;
-}
-
-function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): ApplyReport["commands"][number] {
-  const result = { command: [agent, ...args].join(" "), ...(agent === "agy" ? { code: 1, stdout: "", stderr: "Packdeck did not run agy: Antigravity launches are disabled; installed copies may remain active" } : runner.run(agent, args)) };
-  const [resource, action, id] = args;
-  if (agent === "claude" && resource === "plugin" && result.code === 1 && (action === "enable" || action === "disable")) {
-    const message = `Plugin ${JSON.stringify(id)} is already ${action}d`;
-    const detailed = `Failed to ${action} plugin ${JSON.stringify(id)}: ${message}`;
-    const diagnostic = (result.stderr || result.stdout).trim().replace(/^[^\p{L}\p{N}]*/u, "");
-    // Claude exits 1 when the settings write immediately before this command already set the requested state.
-    if (diagnostic === message || diagnostic === detailed) result.code = 0;
-  }
-  return result;
+  return commands;
 }
 
 // A skill of that name in a folder Grok Build reads that Packdeck does not manage: Grok's switch is by name, so it would
