@@ -204,6 +204,37 @@ test('a failed stage gives back every line of its output, and no kept line reads
   }
 });
 
+// docs/platform-checks.md, Failed journeys: the public log names the step that stopped a journey, never its private output.
+// Every order of up to five of these lines, then every way the last line can be cut off.
+test('whatever a failed journey prints, the public log can name only the step it stopped at, or none', async () => {
+  const { STEPS, stoppedStep } = await import('./steps.mjs');
+  const lines = [['STEP link\n', 'link'], ['STEP first-close\r\n', 'first-close'], ['STEP second-close\r', 'second-close'],
+    ['STEP /home/private\n', undefined], ['STEP link private\n', undefined], ['STEP \n', undefined],
+    ['private\n'], [' STEP results\n'], ['CHECK stopped source-journey results\n'], ['Error: STEP results\n']];
+  const ends = [[''], ['STEP second-exit', 'second-exit'], ['STEP second-', undefined], ['STEP Link', undefined], ['private']];
+  let outputs = [['', undefined]];
+  for (let length = 0; length <= 5; length++) {
+    for (const [text, reached] of outputs) for (const [end, ...mark] of ends) {
+      assert.equal(stoppedStep(text + end), mark.length ? mark[0] : reached, JSON.stringify(text + end));
+    }
+    outputs = length < 5 ? outputs.flatMap(([text, reached]) => lines.map(([line, ...mark]) => [text + line, mark.length ? mark[0] : reached])) : [];
+  }
+  assert.equal(stoppedStep(null), undefined);
+  // The controller's own filter decides what a public log shows. Only Linux has Python inside its boundary.
+  if (process.platform !== 'linux') return;
+  const { execFileSync } = await import('node:child_process');
+  const refused = lines.concat(ends).map(([line]) => line.trim().replace(/^STEP ?/, '')).filter(word => !STEPS.includes(word));
+  const accepted = execFileSync('python3', ['-I', '-B', '-c', `import json, sys
+sys.path.insert(0, sys.argv[1])
+from output import checked
+def accepts(step):
+    try: return checked('CHECK stopped source-journey ' + step).endswith(' ' + step)
+    except ValueError: return False
+print(json.dumps([step for step in json.load(sys.stdin) if accepts(step)]))`, path.resolve(import.meta.dirname, '../../platform')],
+    { input: JSON.stringify([...STEPS, ...refused]), encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(accepted), STEPS);
+});
+
 test('the reporter names bare skips only of the Linux x64 tests, so another bare skip cannot borrow that exception', async t => {
   const { spawnSync } = await import('node:child_process');
   const { tmpdir } = await import('node:os');
