@@ -133,8 +133,9 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
   }
 });
 
-// Intent: a Windows round on a Node.js older than 26.1, which has no node:ffi, may leave out the launcher that needs it;
-// a newer Node.js without node:ffi, or another system, is a gap the check refuses.
+// Intent: a Windows round on a Node.js older than 26.1, which has no node:ffi, may leave out the job
+// launcher and the registry read that need it; a newer Node.js without node:ffi, or another system, is a gap the check
+// refuses.
 test('only Windows with a Node.js older than 26.1 may skip the launcher that needs node:ffi', () => {
   const check = (platform, node, suite = 'root') => report(['ok 1 - passing', 'ok 2 - the Node.js launcher waits # SKIP this Node.js has no node:ffi', '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, undefined, undefined, platform, node);
   for (const node of ['22.18.0', '24.24.0', '26.0.9']) assert.doesNotThrow(() => check('win32', node), node);
