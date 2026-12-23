@@ -279,8 +279,8 @@ type Held = { profile: "Daily" | "Release"; file: string; copy: string; what: st
 //
 // Packdeck switches a skill off in the agents' settings and, for an agent that has no such setting, by moving its folder
 // away. With Kimi Code's folder there, both happen, and the skill named in switched is also switched for Kimi Code alone,
-// which only moves its folder. Whether a skill's folder moves while a folder in it is closed is another rule's, so what such
-// a skill lacks is looked for where its folder is, and it is not switched for Kimi Code alone.
+// which only moves its folder. A skill's folder stays in place while a folder in it is closed, so such a skill is not
+// switched for Kimi Code alone.
 function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<typeof setup>, held: Held[], { deny = [...new Set(held.map((item) => item.file))], switched = "code-review" } = {}): number {
   const skills = rootPath("claude");
   skill(path.join(skills, "code-review"), "code-review", "Reviews a pull request for regressions");
@@ -311,20 +311,21 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
   });
   const folders = deny.filter((file) => fs.statSync(file).isDirectory());
   const holdsClosed = (name: string) => unreadable.some((file) => folders.includes(file) && file.startsWith(path.join(skills, name) + path.sep));
+  const movable = (names: string[]) => names.filter((name) => !holdsClosed(name));
   const without = (names: string[]) => names.filter((name) => name !== switched);
   const flipSkill = (harness?: "kimi") => ({
     run: (was: State) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: switched, harness, enabled: (harness ? was.away : was.off).includes(switched) }).effects,
     next: (was: State): State => {
       const enabled = (harness ? was.away : was.off).includes(switched);
       const flipped = (names: string[]) => enabled ? without(names) : [...without(names), switched].sort();
-      return { ...was, off: harness ? was.off : flipped(was.off), away: moves ? flipped(was.away) : [] };
+      return { ...was, off: harness ? was.off : flipped(was.off), away: moves ? movable(flipped(was.away)) : [] };
     },
   });
   let unreadable: string[] = [];
   const switchable = () => installed.filter((name) => !unreadable.includes(path.join(skills, name, "SKILL.md")));
   const actions: Record<string, { run: (was: State) => string[]; next: (was: State) => State }> = {
     // First, while every skill is still on: with nothing left to switch off, no profile is written.
-    "turn all skills off": { run: () => engine.allPacksOff().effects, next: (was) => ({ ...was, off: switchable(), away: moves ? switchable() : [] }) },
+    "turn all skills off": { run: () => engine.allPacksOff().effects, next: (was) => ({ ...was, off: switchable(), away: moves ? movable(switchable()) : [] }) },
     ...(moves ? { [`switch ${switched} back for Kimi Code alone`]: flipSkill("kimi") } : {}),
     [`switch ${switched}`]: flipSkill(),
     ...(moves ? { [`switch ${switched} off for Kimi Code alone`]: flipSkill("kimi") } : {}),
@@ -346,10 +347,8 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
       } catch (error) {
         throw new Error(`${label}: ${(error as Error).message}`);
       }
-      const { away, ...rest } = actions[what].next(now);
-      now = state();
-      const settled = (names: string[]) => what === "restore" ? names : names.filter((name) => !holdsClosed(name));
-      assert.deepEqual({ ...now, away: settled(now.away) }, { ...rest, away: settled(away) }, label);
+      now = actions[what].next(now);
+      assert.deepEqual(state(), now, label);
       const count = (start: string) => said.filter((line) => line.startsWith(start)).length;
       // Restore looks for no duplicates, and a switch looks for none among slash commands.
       const warned = what === "restore" ? [] : unreadable.filter((file) => !held.some((item) => item.file === file && item.what.startsWith("the command ")));
@@ -680,8 +679,8 @@ test("folders closed inside moved skills, or a moved skill's own, are named wher
   const away = path.join(homes.packdeck, "disabled", "claude");
   skill(path.join(skills, "changelog"), "changelog", "Keeps CHANGELOG.md in order after each merge");
   write(path.join(skills, "changelog", "template.md"), "## Added\n\n## Fixed\n");
-  skill(path.join(skills, "changelog (copy)"), "changelog-draft", "Drafts the next CHANGELOG.md entry");
-  write(path.join(skills, "changelog (copy)", "assets", "tone.md"), "Plain words, one line for each change.\n");
+  skill(path.join(skills, "changelog (EN)"), "changelog-draft", "Drafts the next CHANGELOG.md entry");
+  write(path.join(skills, "changelog (EN)", "assets", "tone.md"), "Plain words, one line for each change.\n");
   skill(path.join(skills, "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
   write(path.join(skills, "release-notes", "examples", "minor.md"), "Two lines for each change.\n");
   engine.scan();
@@ -690,11 +689,11 @@ test("folders closed inside moved skills, or a moved skill's own, are named wher
   engine.on("Daily");
   engine.allPacksOff();
   const places = (root: string) => [["the files beside SKILL.md of the skill changelog", path.join(root, "changelog")], ["a folder of the skill release-notes", path.join(root, "release-notes", "examples")]];
-  const stayed = ["a folder of the skill changelog-draft", path.join(away, "changelog (copy)", "assets")];
+  const stayed = ["a folder of the skill changelog-draft", path.join(away, "changelog (EN)", "assets")];
   const [[, changelog], [, examples]] = places(away);
   const reopen = [denyList(changelog), denyRead(examples), denyRead(stayed[1])];
   const switched = engine.off("Daily").effects.join("\n");
-  skill(path.join(skills, "changelog (copy)"), "changelog-draft", "A new skill installed where the moved one was");
+  skill(path.join(skills, "changelog (EN)"), "changelog-draft", "A new skill installed where the moved one was");
 
   let restored = "";
   try {
