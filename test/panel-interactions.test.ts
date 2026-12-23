@@ -3118,6 +3118,38 @@ test('an Ask suggestion button identifies and changes exactly one of two same-na
   assert.deepEqual([after[0], ...after.slice(2)], [before[0], ...before.slice(2)]);
 });
 
+// Intent: VISION.md says a switch that fails part way is undone or named. Codex installs its own copy of a profile's
+// plugin, so a press that changes the plugin can leave Codex without the skill when that install fails.
+test('Ask names the Codex command that failed after its Switch off changed a profile that is on', async t => {
+  let refused = false;
+  const { requests, doc, button, nav, until, type } = await studioWith(t, undefined, (dir) => {
+    const skills = path.join(dir, 'codex', 'skills');
+    fs.cpSync(path.join(fixtures, 'matt', 'skills', 'tdd'), path.join(skills, 'tdd'), { recursive: true });
+    const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'codex', path: skills }] };
+    const run = (command: string) => command === 'codex' && refused ? { code: 1, stdout: '', stderr: 'Error: failed to install plugin: disk quota exceeded' } : { code: 0, stdout: '', stderr: '' };
+    return { homes, agy: () => null, registerWithCli: true, runner: { run } };
+  });
+  const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
+  requests['packdeck.profile.create']({ name: 'Testing' });
+  requests['packdeck.profile.add']({ name: 'Testing', pack: 'installed:codex', skill: 'tdd' });
+  requests['packdeck.profile.switch']({ name: 'Testing', enabled: true });
+  refused = true;
+  const text = 'Can I turn off tdd?';
+  nav('studio');
+  button('Ask').click();
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label="Your question"]')!, text);
+  button('Show request').click();
+  await wait('the reviewed request is ready', () => doc.querySelector('[aria-label="Request text"]') && !button('Keep reply').disabled);
+  const [, skill] = /\[can switch off: (s-[0-9a-f]{24})\]/.exec(doc.querySelector('[aria-label="Request text"]')!.textContent!)!;
+  type(doc.querySelector<HTMLTextAreaElement>('[aria-label=Request] textarea')!, JSON.stringify({ answer: 'Yes.', suggestions: [{ action: 'switch-off', skill }] }));
+  button('Keep reply').click();
+  const press = 'Switch off tdd in Codex (codex: tdd)';
+  await wait('the switch button is ready', () => [...doc.querySelectorAll('button')].some((node) => node.textContent === press && !node.disabled));
+  button(press).click();
+  await wait('the press ends with the skill switched off', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd · switched off'));
+  assert.match(doc.querySelector('#messages')?.textContent ?? '', /codex plugin add pd-testing@packdeck.*disk quota exceeded/);
+});
+
 test('Ask says why when it may not read conversations (the documented storage boundary)', async t => {
   const { doc, dir, button, nav, until } = await studioWith(t, undefined, withReplyFile);
   // On POSIX, chmodSync bypasses restrictive umasks (such as 077) so the pre-existing folder has mode 0755;

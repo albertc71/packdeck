@@ -27,6 +27,9 @@ export interface InstalledSkillView extends SkillRecord {
   hasNested?: boolean;
 }
 
+// The text of an agent's settings file, empty when there is none.
+export type SettingsReader = (file: string) => string;
+
 const HARNESS_DISPLAY = new Map(HARNESSES.map((spec) => [spec.id, spec.short]));
 
 export function skillKey(packId: string, relativePath: string): string {
@@ -76,16 +79,17 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
 }
 
 // absent names agents whose folder Packdeck did not find: a skill lists, and can be switched for, only the agents found.
-export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set()): InstalledSkillView[] {
+// read is given by a switch that has yet to write the agents' settings, to list each skill as those settings will leave it.
+export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set(), read: SettingsReader = readIf): InstalledSkillView[] {
   const blocked = blockedSettingsAgents(homes);
   const paused = new Set([...(homes.inactiveAgents ?? []), ...blocked]);
   const unavailable = new Set([...absent, ...blocked]);
-  const claudeOverrides = paused.has("claude") ? {} : readClaudeOverrides(path.join(homes.claude, "settings.json"));
-  const codexText = paused.has("codex") ? "" : readIf(path.join(homes.codex, "config.toml"));
-  const geminiExcludes = paused.has("antigravity") ? [] : readGeminiExcludes(path.join(homes.gemini, "skills.json"));
-  const grokDisabled = paused.has("grok") ? { disabled: new Set<string>(), ignored: new Set<string>() } : readGrokDisabled(path.join(homes.grok, "config.toml"));
+  const claudeOverrides = paused.has("claude") ? {} : readClaudeOverrides(path.join(homes.claude, "settings.json"), read);
+  const codexText = paused.has("codex") ? "" : read(path.join(homes.codex, "config.toml"));
+  const geminiExcludes = paused.has("antigravity") ? [] : readGeminiExcludes(path.join(homes.gemini, "skills.json"), read);
+  const grokDisabled = paused.has("grok") ? { disabled: new Set<string>(), ignored: new Set<string>() } : readGrokDisabled(path.join(homes.grok, "config.toml"), read);
   const codexHasArrayTables = codexText.includes("[[");
-  const piExcluded = readPiExcluded(homes.pi && !paused.has("pi") ? path.join(homes.pi, "settings.json") : "");
+  const piExcluded = readPiExcluded(homes.pi && !paused.has("pi") ? path.join(homes.pi, "settings.json") : "", read);
   const switches = loadSwitches(home);
   const quarantine = loadQuarantine(home);
   const quarantineByKey = new Map(quarantine.map((entry) => [skillKey(entry.packId, entry.relativePath), entry]));
@@ -341,8 +345,8 @@ function quarantineState(
   };
 }
 
-export function readClaudeOverrides(file: string): Record<string, unknown> {
-  const text = readIf(file);
+export function readClaudeOverrides(file: string, read: SettingsReader = readIf): Record<string, unknown> {
+  const text = read(file);
   if (!text.trim()) return {};
   try {
     const parsed = JSON.parse(text) as { skillOverrides?: Record<string, unknown> };
@@ -352,8 +356,8 @@ export function readClaudeOverrides(file: string): Record<string, unknown> {
   }
 }
 
-function readGeminiExcludes(file: string): string[] {
-  const text = readIf(file);
+function readGeminiExcludes(file: string, read: SettingsReader): string[] {
+  const text = read(file);
   if (!text.trim()) return [];
   try {
     const parsed = JSON.parse(text) as { exclude?: unknown };
@@ -363,8 +367,8 @@ function readGeminiExcludes(file: string): string[] {
   }
 }
 
-function readGrokDisabled(file: string): { disabled: Set<string>; ignored: Set<string> } {
-  const text = readIf(file);
+function readGrokDisabled(file: string, read: SettingsReader): { disabled: Set<string>; ignored: Set<string> } {
+  const text = read(file);
   const out = { disabled: new Set<string>(), ignored: new Set<string>() };
   if (!text.trim()) return out;
   for (const [key, set] of [["disabled", out.disabled], ["ignore", out.ignored]] as const) {
@@ -374,8 +378,8 @@ function readGrokDisabled(file: string): { disabled: Set<string>; ignored: Set<s
 }
 
 // Pi's settings.json skills list switches a skill off with a "-<folder>" entry.
-function readPiExcluded(file: string): Set<string> {
-  const text = file ? readIf(file) : "";
+function readPiExcluded(file: string, read: SettingsReader): Set<string> {
+  const text = file ? read(file) : "";
   if (!text.trim()) return new Set();
   try {
     const parsed = JSON.parse(text) as { skills?: unknown };
