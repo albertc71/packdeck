@@ -6,6 +6,9 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { chooseFilter, fixtures, setup, waitForDom } from "./panel-setup.ts";
+import { agentName } from "../src/harness-registry.ts";
+
+const GROK = agentName("grok");
 
 test("the Hooks view says Still active only beside the agent whose copy holds the hook, and its filters agree", async (t) => {
   const { dir, service, doc, button, nav } = await setup(t);
@@ -19,7 +22,7 @@ test("the Hooks view says Still active only beside the agent whose copy holds th
   service.denyPart(hook.id);
 
   const find = (selector: string) => doc.querySelector<HTMLElement>(selector);
-  const expected = ["Claude Needs approval", "Codex Still active", "Antigravity Needs approval", "Grok Needs approval"];
+  const expected = ["Claude Needs approval", "Codex Still active", "Antigravity Needs approval", `${GROK} Needs approval`];
   nav("skills");
   button("Refresh").click();
   await waitForDom(doc, "the Hooks tab", () => find('[data-focus-key="hub-tab:hooks"]'));
@@ -27,7 +30,7 @@ test("the Hooks view says Still active only beside the agent whose copy holds th
   await waitForDom(doc, "the hook's card", () => find(`.hook-card[data-hook-id="${hook.id}"]`));
   const card = find(`.hook-card[data-hook-id="${hook.id}"]`)!;
   const labels = [...card.querySelectorAll('[data-slot="badge"]')].map((badge) => [...badge.querySelectorAll("span")].map((part) => part.textContent).join(" "));
-  assert.deepEqual(labels.filter((text) => /^(Claude|Codex|Antigravity|Grok) /.test(text)), expected);
+  assert.deepEqual(labels.filter((text) => new RegExp(`^(Claude|Codex|Antigravity|${GROK}) `).test(text)), expected);
 
   const shown = [];
   for (const agent of ["all", "claude", "codex", "antigravity", "grok"]) {
@@ -44,5 +47,5 @@ test("the Hooks view says Still active only beside the agent whose copy holds th
   find(`[data-focus-key="hook-inspect:${hook.id}"]`)!.click();
   await waitForDom(doc, "the hook's page", () => find('[data-testid="hook-overview"]'));
   const page = find('[data-testid="hook-overview"]')!.textContent!;
-  assert.deepEqual([...page.matchAll(/(Claude|Codex|Antigravity|Grok)(Still active|Needs approval) · approval/g)].map(([, agent, label]) => `${agent} ${label}`), expected);
+  assert.deepEqual([...page.matchAll(new RegExp(`(Claude|Codex|Antigravity|${GROK})(Still active|Needs approval) · approval`, "g"))].map(([, agent, label]) => `${agent} ${label}`), expected);
 });
