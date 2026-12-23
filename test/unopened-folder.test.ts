@@ -327,9 +327,11 @@ test("with an agent's own folder closed, the app still shows a profile that hold
 // Intent: a report that Cursor's skill suite, which holds the skill suite/lint, could be switched off once suite/lint was
 // closed. The scan then no longer sees the inner skill, so the whole folder was moved and a link to suite/lint in Claude
 // Code's skills folder led nowhere. Switching a skill off must never move a folder that holds a closed one, and must name
-// the folder that stopped it.
-// Bounded check of that rule on the real engine: every combination of five folders inside the skills below, with one
-// beside them, and all six open, by every way Packdeck has to switch a skill off, for each skill alone and for all at once.
+// the folder that stopped it. The maintainer's ruling on two skills that link to one closed folder: both stay until it
+// opens, whichever is scanned first.
+// Bounded check of that rule on the real engine: every combination of five folders inside the skills below or linked from
+// them, with one beside them, and all six open, by every way Packdeck has to switch a skill off, for each skill alone and
+// for all at once.
 test("whichever folders inside a skill are closed, no way of switching a skill off moves a folder that holds a closed one, and each names it", { skip: readsEverything }, (t) => {
   const { homes, engine, shared, root, skill, link } = setup(t);
   const [claude, cursor] = ["claude", "cursor"].map(root);
@@ -346,16 +348,19 @@ test("whichever folders inside a skill are closed, no way of switching a skill o
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, "example.md"), "Read this before you start.\n");
   }
-  const template = link(templates, path.join(notes, "templates"));
+  // Both skills link to one folder outside them, and each to a folder inside the other.
+  const [notesTemplates, reviewTemplates] = [notes, review].map((folder) => link(templates, path.join(folder, "templates")));
+  const [notesApi, reviewExamples] = [link(api, path.join(notes, "api")), link(examples, path.join(review, "examples"))];
   link(api, path.join(cursor, "z-last"));
   engine.scan();
 
   const folders = [lint, scripts, api, examples, templates];
-  // Each skill with the folders inside it, as closed and as the message must name them. No skill holds drafts.
+  // Each skill with the folders inside it or linked from it, as closed and as the message must name them. No skill holds
+  // drafts.
   const skills = [
     { name: "suite", directory: suite, holds: [[lint, lint]] },
-    { name: "code-review", directory: review, holds: [[scripts, scripts], [api, api]] },
-    { name: "release-notes", directory: notes, holds: [[examples, examples], [templates, template]] },
+    { name: "code-review", directory: review, holds: [[scripts, scripts], [api, api], [examples, reviewExamples], [templates, reviewTemplates]] },
+    { name: "release-notes", directory: notes, holds: [[examples, examples], [api, notesApi], [templates, notesTemplates]] },
   ];
   const pack = "installed:cursor";
   type Asked = typeof skills;

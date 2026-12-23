@@ -23,8 +23,8 @@ export interface DiscoverOptions {
   // The name last read from a SKILL.md, by relativePath, for one that cannot be read now.
   knownName?: (relativePath: string) => string | undefined;
   // Told of each folder the scan met but could not look inside, the root included. A skill in one is not listed, so
-  // whoever shows the list names the folder. real is where the folder lies when a link led to it.
-  unopened?: (directory: string, error: NodeJS.ErrnoException, real: string) => void;
+  // whoever shows the list names the folder.
+  unopened?: (directory: string, error: NodeJS.ErrnoException) => void;
 }
 
 // check runs before each folder entry and each file is looked at; staging passes its time limit.
@@ -40,23 +40,17 @@ export function discoverSkills(
   try {
     fs.statSync(root);
   } catch (error) {
-    if (!isGone(error)) options?.unopened?.(root, error as NodeJS.ErrnoException, root);
+    if (!isGone(error)) options?.unopened?.(root, error as NodeJS.ErrnoException);
     return skills;
   }
-  const closed: Array<UnopenedFolder & { real: string }> = [];
+  let metClosed = false;
   const files = walk(root, followLinks, check, {
     ...options,
-    unopened: (directory, error, real) => {
-      closed.push({ path: directory, code: error.code ?? "error", real });
-      options?.unopened?.(directory, error, real);
+    unopened: (directory, error) => {
+      metClosed = true;
+      options?.unopened?.(directory, error);
     },
   });
-  let realRoot = root;
-  try {
-    if (closed.length) realRoot = fs.realpathSync(root);
-  } catch {
-    // Gone or closed since the walk. No file listed above can be read then, and the paths as spelled are still compared.
-  }
   for (const file of files) {
     check?.();
     if (file !== "SKILL.md" && !file.endsWith(`${path.sep}SKILL.md`)) continue;
@@ -84,7 +78,11 @@ export function discoverSkills(
     const link = linkInfo(root, directory);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
     // Only a skill installed in a root is ever moved, and switching a linked one off takes away its link alone.
-    const unopenedInside = options?.rootId && !link.isSymlink ? closedInside(directory, path.join(realRoot, relativePath), closed) : [];
+    // Its folder is walked by itself, because the walk above reports a folder that two skills reach under only one of them.
+    const unopenedInside: UnopenedFolder[] = [];
+    if (metClosed && options?.rootId && !link.isSymlink) {
+      walk(directory, followLinks, check, { unopened: (folder, error) => unopenedInside.push({ path: folder, code: error.code ?? "error" }) });
+    }
     skills.push({
       packId,
       name,
@@ -120,21 +118,6 @@ export function unopenedInsideDetail(skill: { unopenedInside?: UnopenedFolder[] 
   const folders = skill.unopenedInside;
   if (!folders?.length) return undefined;
   return `Packdeck could not open ${folders.map((folder) => `${folder.path} (${folder.code})`).join(" or ")}, so it does not move the folder that holds ${folders.length === 1 ? "it" : "them"}`;
-}
-
-// Each closed folder inside a skill's folder, by its path there. The scan visits a folder once, so it can have met this
-// one through a link elsewhere in the root; where the folder lies is therefore compared as well.
-function closedInside(directory: string, realDirectory: string, closed: Array<UnopenedFolder & { real: string }>): UnopenedFolder[] {
-  return closed.flatMap((folder) => {
-    const rest = below(folder.path, directory) ?? below(folder.real, realDirectory);
-    return rest === undefined ? [] : [{ path: path.join(directory, rest), code: folder.code }];
-  }).sort((left, right) => left.path.localeCompare(right.path));
-}
-
-// What follows parent in target's path, or undefined when target is not inside it.
-function below(target: string, parent: string): string | undefined {
-  const prefix = parent.endsWith(path.sep) ? parent : parent + path.sep;
-  return target.startsWith(prefix) ? target.slice(prefix.length) : undefined;
 }
 
 // Looked at afresh for every skill: a switch moves the folder by what this says, and a parent can become a link
@@ -279,7 +262,7 @@ function walk(
     try {
       real = knownReal ?? fs.realpathSync(directory);
     } catch (error) {
-      if (!isGone(error)) unopened?.(directory, error as NodeJS.ErrnoException, directory);
+      if (!isGone(error)) unopened?.(directory, error as NodeJS.ErrnoException);
       return;
     }
     if (visited.has(real)) return;
@@ -290,7 +273,7 @@ function walk(
       entries = fs.readdirSync(directory, { withFileTypes: true });
     } catch (error) {
       // Only ENOENT, a folder removed since it was listed, is passed over: ENOTDIR here is a file in a skills folder's place.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") unopened?.(directory, error as NodeJS.ErrnoException, real);
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") unopened?.(directory, error as NodeJS.ErrnoException);
       return;
     }
     // Joined once per folder: an entry's name needs no normalizing of its own.
@@ -312,7 +295,7 @@ function walk(
           if (entry.name === "SKILL.md") {
             if (keepUnreadable) files.push(full);
           } else if ((error as NodeJS.ErrnoException).code !== "ELOOP") {
-            unopened?.(full, error as NodeJS.ErrnoException, path.join(real, entry.name));
+            unopened?.(full, error as NodeJS.ErrnoException);
           }
           continue;
         }
