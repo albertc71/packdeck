@@ -66,6 +66,19 @@ test("a hidden window reads nothing for changes made meanwhile, and reads once w
   assert.equal(panel.snapshots, before + 1, "nothing changed while it was hidden this time");
 });
 
+test("a window shown just after a change still reads once", async (t) => {
+  const { panel, show, makeOutside, shows } = await open(t);
+  show(false);
+  makeOutside("Review");
+  await delay(QUIET_MS);
+  const before = panel.snapshots;
+  makeOutside("Writing");
+  show(true);
+  await shows("Writing");
+  await delay(QUIET_MS);
+  assert.equal(panel.snapshots, before + 1);
+});
+
 test("a change that waits while an action fails is still shown", async (t) => {
   const { panel, show, makeOutside, shows } = await open(t);
   show(false);

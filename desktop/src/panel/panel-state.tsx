@@ -657,7 +657,8 @@ function usePanelState() {
       scheduleWatchRefresh()
     })
     const onShown = () => {
-      if (!document.hidden && watchPending.current && !busy.current) void runWatchRefresh()
+      // A refresh already on its way covers what waited too.
+      if (!document.hidden && watchPending.current && !busy.current && watchTimer.current === null) void runWatchRefresh()
     }
     document.addEventListener("visibilitychange", onShown)
     const cleanup = () => {
