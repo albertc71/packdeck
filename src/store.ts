@@ -68,10 +68,11 @@ export function ensureHome(home: string): void {
 
 // A cached scan outlives its folder. Never let a replacement link turn a profile, file read or
 // duplicate comparison into access to a different tree. Keep members and the quarantine ledger intact.
-// A pack whose own folder is missing or a link, or with a skill now reached through one, is marked library-only, so no
-// profile holding it can be turned on; it lists only its other skills, which a profile already on is still written with.
-// A skill whose folder or SKILL.md is only missing or closed stays listed, as a built-in agent's does: there is nothing
-// to read there, and a profile is written without it and names it.
+// A pack whose own folder is missing or a link, or with a skill reached through one until the next scan drops that skill,
+// is marked library-only, so no profile holding it can be turned on; it lists only its other skills, which a profile
+// already on is still written with. A skill whose folder or SKILL.md is only missing or closed stays listed, as a
+// built-in agent's does: there is nothing to read there, and a profile is written without it and names it. A lookup of
+// one skill (requested) is about to read it, so it finds none then.
 function checkedSource(home: string, pack: PackRecord, requested?: (skill: SkillRecord) => boolean): PackRecord {
   if (!pack.manifestHome) return pack;
   const plain = routeLeaf(pack.source, pack.manifestHome)?.isDirectory() && !pathsOverlap(pack.source, home);
