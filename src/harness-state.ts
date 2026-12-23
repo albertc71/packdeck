@@ -3,7 +3,7 @@ import path from "node:path";
 import { HARNESSES } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { skillRootMeta } from "./paths.ts";
-import { unopenedInsideDetail, unreadableDetail } from "./skills.ts";
+import { linkedInsideDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, loadSwitches } from "./store.ts";
 import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
 import type {
@@ -48,6 +48,14 @@ export function activeLinkTargets(skills: SkillRecord[]): Map<string, string[]> 
   return targets;
 }
 
+// Whether other's folder lies in skill's own, by their paths. A path can lead through a link, so where the scan of their
+// skills folder found only links from skill to others, it goes by that.
+export function liesInside(skill: SkillRecord, other: SkillRecord): boolean {
+  if (skill.linksToSkill !== undefined && other.rootId === skill.rootId) return false;
+  const outer = normalizePath(skill.directory), inner = normalizePath(other.directory);
+  return inner !== outer && inner.startsWith(outer.endsWith(path.sep) ? outer : outer + path.sep);
+}
+
 export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
   const parents = new Set<string>();
   const normalized = skills.map((skill) => ({
@@ -71,7 +79,7 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
       if (directories[mid] < prefix || directories[mid] === parent.dir) low = mid + 1;
       else high = mid;
     }
-    if (directories[low]?.startsWith(prefix)) {
+    if (directories[low]?.startsWith(prefix) && (parent.skill.linksToSkill === undefined || skills.some((other) => liesInside(parent.skill, other)))) {
       parents.add(skillKey(parent.skill.packId, parent.rel));
     }
   }
@@ -336,6 +344,17 @@ function quarantineState(
     };
   }
   const others = harnesses.filter((h) => h !== harness).map((h) => names.get(h) ?? h);
+  const linked = linkedInsideDetail(skill);
+  if (linked) {
+    return {
+      harness,
+      status: "on",
+      detail: linked,
+      canToggle: false,
+      mode: "quarantine",
+      offAnyway: `Switching ${skill.name} off anyway moves its folder until you switch it on again. Until then, links in that folder and links that lead through it may not work, and agents do not load a skill they find only that way.${others.length ? ` It goes off for every agent that reads the folder: ${harnesses.map((h) => names.get(h) ?? h).join(", ")}.` : ""}`,
+    };
+  }
   const detail = others.length > 0
     ? `Moves shared folder; also turns off ${others.join(", ")}`
     : "Uses safe quarantine";

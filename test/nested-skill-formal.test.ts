@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { discoverSkills } from "../src/skills.ts";
@@ -11,8 +11,9 @@ import { switchOffWays } from "./switch-off-ways.ts";
 
 // Intent: a report that Cursor's skill suite, which holds the skill suite/lint, could be switched off when a link beside it
 // led to suite/lint. The scan lists a folder only under the first path it meets, and it met the link first, so nothing said
-// that suite held another skill. The whole folder was moved and the link led nowhere. README.md: Packdeck refuses to move
-// a folder that contains or links to another skill.
+// that suite held another skill. The whole folder was moved and the link led nowhere. README.md: Packdeck never moves a
+// folder that contains another skill, and moves one that only links to another skill when the person, told what that does,
+// switches that skill off anyway.
 
 const linkType = process.platform === "win32" ? "junction" : "dir";
 const link = (target: string, at: string) => {
@@ -38,60 +39,68 @@ function tree(root: string, at = ""): string[] {
   });
 }
 
-// What suite's folder can hold: made there, and the place in it that a link outside it leads to. The skills beside suite
-// sort before and after it, because the scan meets folders in the order of their names.
-const contents: Array<{ what: string; holds: boolean; at: string; make: (suite: string, team: string) => void }> = [
-  { what: "a skill", holds: true, at: "lint", make: (suite) => lintIn(path.join(suite, "lint")) },
-  { what: "a plain folder with a skill in it", holds: true, at: "tools", make: (suite) => lintIn(path.join(suite, "tools", "lint")) },
-  { what: "a link to a skill elsewhere", holds: true, at: "lint", make: (suite, team) => { lintIn(path.join(team, "lint")); link(path.join(team, "lint"), path.join(suite, "lint")); } },
-  { what: "a link to a plain folder elsewhere with a skill in it", holds: true, at: "tools", make: (suite, team) => { lintIn(path.join(team, "tools", "lint")); link(path.join(team, "tools"), path.join(suite, "tools")); } },
+// What suite's folder can have in it: another skill, a link that leads to one, or neither. Each is made there, and at is
+// the place in it that a link outside it leads to. The skills beside suite sort before and after it, because the scan
+// meets folders in the order of their names.
+const contents: Array<{ what: string; other: "held" | "linked" | "none"; at: string; make: (suite: string, team: string) => void }> = [
+  { what: "a skill", other: "held", at: "lint", make: (suite) => lintIn(path.join(suite, "lint")) },
+  { what: "a plain folder with a skill in it", other: "held", at: "tools", make: (suite) => lintIn(path.join(suite, "tools", "lint")) },
+  { what: "a link to a skill elsewhere", other: "linked", at: "lint", make: (suite, team) => { lintIn(path.join(team, "lint")); link(path.join(team, "lint"), path.join(suite, "lint")); } },
+  { what: "a link to a plain folder elsewhere with a skill in it", other: "linked", at: "tools", make: (suite, team) => { lintIn(path.join(team, "tools", "lint")); link(path.join(team, "tools"), path.join(suite, "tools")); } },
   ...["code-review", "typecheck"].map((name) => ({
-    what: `a link to the skill ${name} beside it`, holds: true, at: "related",
+    what: `a link to the skill ${name} beside it`, other: "linked" as const, at: "related",
     make: (suite: string) => { const beside = path.join(path.dirname(suite), name); skill(beside, name, "Checks a pull request"); link(beside, path.join(suite, "related")); },
   })),
-  { what: "a plain folder", holds: false, at: "scripts", make: (suite) => plain(path.join(suite, "scripts")) },
-  { what: "a link to a plain folder elsewhere", holds: false, at: "templates", make: (suite, team) => { plain(path.join(team, "templates")); link(path.join(team, "templates"), path.join(suite, "templates")); } },
+  { what: "a plain folder", other: "none", at: "scripts", make: (suite) => plain(path.join(suite, "scripts")) },
+  { what: "a link to a plain folder elsewhere", other: "none", at: "templates", make: (suite, team) => { plain(path.join(team, "templates")); link(path.join(team, "templates"), path.join(suite, "templates")); } },
 ];
 
-// Bounded check of that rule on the real engine: everything suite's folder can hold above, with each of two links beside
-// it, one sorting before suite and one after, left out, leading there through suite, or leading straight to where the
-// folder really lies, by every way Packdeck has to switch a skill off.
-test("whatever links lead to what a skill's folder holds, no way of switching it off moves a folder that holds or links to another skill, and one that holds none is still moved", (t) => {
+// Every case of the two bounded checks below, set up for the real engine: everything suite's folder can have in it above,
+// with each of two links beside it, one sorting before suite and one after, left out, leading there through suite, or
+// leading straight to where the folder really lies.
+function* cases(t: TestContext) {
   const leads = ["left out", "through suite", "straight there"];
-  let tried = 0;
-  for (const { what, holds, at, make } of contents) for (const first of leads) for (const last of leads) {
+  for (const { what, other, at, make } of contents) for (const first of leads) for (const last of leads) {
     const home = scratchFolder(t, "packdeck-nested-");
     const homes = defaultHomes(home);
     for (const folder of [homes.packdeck, homes.claude, homes.cursor!]) fs.mkdirSync(folder, { recursive: true });
     const [claude, cursor] = ["claude", "cursor"].map((id) => homes.skillRoots.find((root) => root.id === id)!.path);
-    const suite = path.join(cursor, "suite"), inner = path.join(suite, at);
+    const suite = path.join(cursor, "suite"), inner = path.join(suite, at), team = path.join(home, "team");
     skill(suite, "suite", "Runs every check the project has");
     skill(path.join(cursor, "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
-    make(suite, path.join(home, "team"));
+    make(suite, team);
     const links = [path.join(claude, "lint")];
     link(inner, links[0]);
     for (const [name, lead] of [["a-first", first], ["z-last", last]]) if (lead !== "left out") {
       links.push(path.join(cursor, name));
       link(lead === "through suite" ? inner : fs.realpathSync(inner), path.join(cursor, name));
     }
-
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [homes.userHome!], registerWithCli: false });
     engine.scan();
-    const before = [tree(claude), tree(cursor)];
+    const files = () => ({ claude: tree(claude), cursor: tree(cursor), team: fs.existsSync(team) ? tree(team) : [] });
+    yield { engine, cursor, suite, links, files, at, other, moved: path.join(homes.packdeck, "disabled", "cursor", "suite"), label: `suite's folder has ${what} in it; a-first ${first}, z-last ${last}` };
+  }
+}
+
+test("whatever links lead to what a skill's folder has in it, no way of switching it off by itself or with others moves a folder that holds or links to another skill, and one that does neither is still moved", (t) => {
+  let tried = 0;
+  for (const { engine, cursor, suite, links, files, at, other, label: setup } of cases(t)) {
+    const stays = other !== "none", before = files();
     const attempt = (way: string, asked: string[], everything: boolean, switchOff: () => { effects: string[] }) => {
-      const label = `${way}, suite holds ${what}; a-first ${first}, z-last ${last}`;
-      let refused = "";
-      try { switchOff(); } catch (error) { refused = (error as Error).message; }
-      assert.equal(fs.existsSync(path.join(suite, "SKILL.md")), holds, `suite's folder ${holds ? "stays" : "is moved"} by ${label}: ${refused}`);
+      const label = `${way}, ${setup}`;
+      let refused = "", said: string[] = [];
+      try { said = switchOff().effects; } catch (error) { refused = (error as Error).message; }
+      assert.equal(fs.existsSync(path.join(suite, "SKILL.md")), stays, `suite's folder ${stays ? "stays" : "is moved"} by ${label}: ${refused}`);
       // A switch of every skill stops at one reached through a linked folder, as README.md says of a parent that is a link.
-      if (asked.length === 1) assert.match(refused, holds ? /contains nested skills/i : /^$/, label);
-      else assert.match(refused, everything && holds && at === "tools" ? /^$|a parent changed/ : /^$/, label);
+      if (asked.length === 1) assert.match(refused, { held: /contains nested skills/i, linked: /^suite links to another skill \(/, none: /^$/ }[other], label);
+      else assert.match(refused, everything && stays && at === "tools" ? /^$|a parent changed/ : /^$/, label);
+      if (asked.length > 1 && !refused) assert.equal(said.some((line) => line.startsWith("suite links to another skill (")), other === "linked", `says why suite stays on, ${label}`);
       assert.equal(fs.existsSync(path.join(cursor, "release-notes")), asked.length === 1 || refused !== "", `release-notes by ${label}`);
       // A switch of every skill also takes the links away, because each is a skill of its own.
-      if (holds && !everything) for (const leading of links) assert.ok(fs.existsSync(leading), `${leading} still leads there after ${label}`);
+      if (stays && !everything) for (const leading of links) assert.ok(fs.existsSync(leading), `${leading} still leads there after ${label}`);
       if (!refused && everything) engine.restore();
       else if (!refused) engine.toggleInstalledMany({ names: asked, pack: "installed:cursor", enabled: true });
-      assert.deepEqual([tree(claude), tree(cursor)], before, `put back after ${label}`);
+      assert.deepEqual(files(), before, `put back after ${label}`);
       tried += 1;
     };
     const { alone, together } = switchOffWays(engine, "installed:cursor", "cursor");
@@ -99,6 +108,33 @@ test("whatever links lead to what a skill's folder holds, no way of switching it
     for (const [way, switchOff] of Object.entries(together)) attempt(way, ["suite", "release-notes"], way === "pack off" || way === "Turn off all skills", () => switchOff(["suite", "release-notes"]));
   }
   assert.equal(tried, 8 * 3 * 3 * 10);
+});
+
+// The maintainer's ruling on a skill whose folder only links to another skill: it stays on, and a person who is told what
+// switching it off does may still do it.
+test("a skill switched off anyway has its own folder moved whole and put back whole when it only links to another skill, and stays where it is when it holds one", (t) => {
+  let tried = 0;
+  for (const { engine, files, other, moved, suite, label: setup } of cases(t)) {
+    const before = files();
+    const state = engine.installed().find((item) => item.directory === suite)!.states[0];
+    assert.equal(state.canToggle, other === "none", setup);
+    assert.equal(Boolean(state.offAnyway), other === "linked", setup);
+    const own = (line: string) => /^suite(\W|$)/.test(line);
+    for (const [way, switchOff] of Object.entries(switchOffWays(engine, "installed:cursor", "cursor").alone)) {
+      const label = `${way} anyway, ${setup}`;
+      if (other === "held") {
+        assert.throws(() => switchOff("suite", true), /contains nested skills/i, label);
+      } else {
+        switchOff("suite", true);
+        assert.deepEqual(files(), { ...before, cursor: before.cursor.filter((line) => !own(line)) }, `nothing else changes, ${label}`);
+        assert.deepEqual(tree(moved).map((line) => path.join("suite", line)), before.cursor.filter((line) => own(line) && line !== "suite"), `moved whole, ${label}`);
+        engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "suite", enabled: true });
+      }
+      assert.deepEqual(files(), before, `as it was after ${label}`);
+      tried += 1;
+    }
+  }
+  assert.equal(tried, 8 * 3 * 3 * 6);
 });
 
 test("a skill whose SKILL.md is a link that cannot be followed still keeps the folder it lies in from being moved", {
@@ -124,9 +160,9 @@ test("a skill whose SKILL.md is a link that cannot be followed still keeps the f
   }
 });
 
-// Bounded check of the mark that rule rests on: every way to link three folders to each other and back to themselves, with
+// Bounded check of the marks those rules rest on: every way to link three folders to each other and back to themselves, with
 // each of the two others a skill or not, and a link met before them all left out or leading to one of the three.
-test("a skill's folder is marked exactly when its folders and links lead to another skill, in every arrangement of three folders", (t) => {
+test("a skill is marked as holding another exactly when one lies in its folder, and otherwise as linking to one exactly when links from there lead to it, in every arrangement of three folders", (t) => {
   const root = path.join(scratchFolder(t, "packdeck-nested-"), "skills");
   const names = ["suite", path.join("suite", "lint"), "typecheck"];
   const [suite, lint, typecheck] = names.map((name) => path.join(root, name));
@@ -134,7 +170,8 @@ test("a skill's folder is marked exactly when its folders and links lead to anot
   skill(suite, "suite", "Runs every check the project has");
   for (const folder of [lint, typecheck]) fs.mkdirSync(folder);
   const pairs = folders.flatMap((from) => folders.map((to, index) => ({ from, to, at: path.join(from, `to-${index}`) })));
-  let arranged = 0, marked = 0, unmarked = 0;
+  let arranged = 0;
+  const marks = { held: 0, linked: 0, none: 0 };
   for (const skills of [[suite], [suite, lint], [suite, typecheck], folders]) {
     for (const folder of [lint, typecheck]) {
       if (skills.includes(folder)) skill(folder, path.basename(folder), "Checks a pull request");
@@ -154,9 +191,13 @@ test("a skill's folder is marked exactly when its folders and links lead to anot
           if (found.isSymlink) continue;
           const reached = new Set([found.directory]);
           for (const folder of reached) for (const { from, to } of leads) if (from === folder) reached.add(to);
-          const holds = skills.some((folder) => folder !== found.directory && reached.has(folder));
-          assert.equal(Boolean(found.holdsSkill), holds, `${path.relative(root, found.directory)}, skills ${skills.map((folder) => path.basename(folder))}, a-first to ${first && path.basename(first)}, links ${[...links].map(({ at, to }) => `${path.relative(root, at)} to ${path.basename(to)}`)}`);
-          if (holds) marked += 1; else unmarked += 1;
+          const others = skills.filter((folder) => folder !== found.directory && reached.has(folder));
+          const mark = found.directory === suite && skills.includes(lint) ? "held" : others.length ? "linked" : "none";
+          const label = `${path.relative(root, found.directory)}, skills ${skills.map((folder) => path.basename(folder))}, a-first to ${first && path.basename(first)}, links ${[...links].map(({ at, to }) => `${path.relative(root, at)} to ${path.basename(to)}`)}`;
+          assert.equal(Boolean(found.holdsSkill), mark === "held", label);
+          assert.equal(found.linksToSkill !== undefined, mark === "linked", label);
+          if (found.linksToSkill !== undefined) assert.ok(others.includes(fs.realpathSync(path.join(root, found.linksToSkill))), `${label}: names ${found.linksToSkill}`);
+          marks[mark] += 1;
         }
       }
       assert.equal(links.size, 0);
@@ -164,7 +205,7 @@ test("a skill's folder is marked exactly when its folders and links lead to anot
     }
   }
   assert.equal(arranged, 4 * 4 * 2 ** 9);
-  assert.ok(marked && unmarked, `${marked} marked, ${unmarked} not`);
+  assert.ok(marks.held && marks.linked && marks.none, JSON.stringify(marks));
 });
 
 // A review found that a scan read a folder again for every skill that links to it. Approved plan: the Skills list loads in

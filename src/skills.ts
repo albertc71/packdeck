@@ -53,7 +53,9 @@ export function discoverSkills(
     },
     folders,
   }).filter((file) => path.basename(file) === "SKILL.md");
-  noteSkillsInside(files.map((file) => folders.get(path.dirname(file))!));
+  const skillFolders = files.map((file) => folders.get(path.dirname(file))!);
+  noteSkillsInside(skillFolders, "holds");
+  noteSkillsInside(skillFolders, "reaches");
   for (const file of files) {
     check?.();
     const directory = path.dirname(file);
@@ -85,7 +87,9 @@ export function discoverSkills(
     if (metClosed && options?.rootId && !link.isSymlink) {
       walk(directory, followLinks, check, { unopened: (folder, error) => unopenedInside.push({ path: folder, code: error.code ?? "error" }) });
     }
-    const holdsSkill = Boolean(options?.rootId) && !link.isSymlink && folders.get(directory)!.skills.length > 1;
+    const met = options?.rootId && !link.isSymlink ? folders.get(directory)! : undefined;
+    const holdsSkill = met?.holds.some((other) => other !== met);
+    const linked = holdsSkill ? undefined : met?.reaches.find((other) => other !== met);
     skills.push({
       packId,
       name,
@@ -101,6 +105,7 @@ export function discoverSkills(
       ...(unreadable ? { unreadable } : {}),
       ...(unopenedInside.length ? { unopenedInside } : {}),
       ...(holdsSkill ? { holdsSkill } : {}),
+      ...(linked ? { linksToSkill: path.relative(root, linked.path).split(path.sep).join("/") } : {}),
     });
   }
   skills.sort((left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory));
@@ -110,18 +115,21 @@ export function discoverSkills(
 // A folder the scan walked, with each folder that holds or links to it. Those are kept for every path that leads to it,
 // though the scan lists it only under the first.
 interface MetFolder {
-  outer: MetFolder[];
-  // Skill folders reached from here, itself included. Two are enough to say that a skill's folder leads to another skill.
-  skills: MetFolder[];
+  path: string;
+  outer: Array<{ folder: MetFolder; byLink: boolean }>;
+  // Skill folders that lie in this one, and those its links lead to as well, itself included. Two in a list are enough
+  // to say that a skill's folder leads to another skill.
+  holds: MetFolder[];
+  reaches: MetFolder[];
 }
 
-function noteSkillsInside(skillFolders: MetFolder[]): void {
+function noteSkillsInside(skillFolders: MetFolder[], list: "holds" | "reaches"): void {
   const reached = skillFolders.map((folder) => ({ folder, skill: folder }));
   // Grows while it runs. A folder passes on at most two skills, so links that lead back to where they are end too.
   for (const { folder, skill } of reached) {
-    if (folder.skills.length > 1 || folder.skills.includes(skill)) continue;
-    folder.skills.push(skill);
-    for (const outer of folder.outer) reached.push({ folder: outer, skill });
+    if (folder[list].length > 1 || folder[list].includes(skill)) continue;
+    folder[list].push(skill);
+    for (const outer of folder.outer) if (list === "reaches" || !outer.byLink) reached.push({ folder: outer.folder, skill });
   }
 }
 
@@ -140,6 +148,12 @@ export function unopenedInsideDetail(skill: { unopenedInside?: UnopenedFolder[] 
   const folders = skill.unopenedInside;
   if (!folders?.length) return undefined;
   return `Packdeck could not open ${folders.map((folder) => `${folder.path} (${folder.code})`).join(" or ")}, so it does not move the folder that holds ${folders.length === 1 ? "it" : "them"}`;
+}
+
+// Why Packdeck leaves a skill's folder where it is while the folder only links to another skill, or undefined when it does
+// not. A person may still switch such a skill off.
+export function linkedInsideDetail(skill: { name: string; linksToSkill?: string }): string | undefined {
+  return skill.linksToSkill === undefined ? undefined : `${skill.name} links to another skill (${skill.linksToSkill}), so Packdeck leaves its folder in place`;
 }
 
 // Looked at afresh for every skill: a switch moves the folder by what this says, and a parent can become a link
@@ -322,7 +336,7 @@ function walk(
 ): string[] {
   const files: string[] = [];
   const visited = new Map<string, MetFolder>();
-  const visit = (directory: string, outer?: MetFolder, knownReal?: string) => {
+  const visit = (directory: string, outer?: MetFolder["outer"][number], knownReal?: string) => {
     let real: string;
     try {
       real = knownReal ?? fs.realpathSync(directory);
@@ -335,7 +349,7 @@ function walk(
       if (outer) known.outer.push(outer);
       return;
     }
-    const met: MetFolder = { outer: outer ? [outer] : [], skills: [] };
+    const met: MetFolder = { path: directory, outer: outer ? [outer] : [], holds: [], reaches: [] };
     visited.set(real, met);
     observeDirectory?.(directory);
     let entries: fs.Dirent[];
@@ -353,7 +367,7 @@ function walk(
       check?.();
       if (SKIP.has(entry.name)) continue;
       const full = prefix + entry.name;
-      if (entry.isDirectory()) visit(full, met, path.join(real, entry.name));
+      if (entry.isDirectory()) visit(full, { folder: met, byLink: false }, path.join(real, entry.name));
       else if (entry.isFile()) files.push(full);
       else if (followLinks && entry.isSymbolicLink()) {
         let stat: fs.Stats;
@@ -370,7 +384,7 @@ function walk(
           }
           continue;
         }
-        if (stat.isDirectory()) visit(full, met);
+        if (stat.isDirectory()) visit(full, { folder: met, byLink: true });
         else if (stat.isFile()) files.push(full);
       } else if (entry.isSymbolicLink()) passedOver?.(full);
     }

@@ -7,7 +7,7 @@ import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { needsPreview } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -66,6 +66,7 @@ export type ReaderTarget =
   | { kind: "agent"; agentId: string; from: View; key?: string }
   | { kind: "mcp"; mcpId: string; from: View; key?: string }
   | { kind: "command"; commandId: string; from: View; key?: string }
+export type LinkedSkillOff = { pack: string; path: string; name: string; harness?: HarnessId | "all"; reason: string; warning: string }
 export type State = {
   data: Snapshot | null
   // data is the library from the last launch, whose files this one has not checked yet.
@@ -122,7 +123,7 @@ export type State = {
   activity: string
   readerRefreshing: boolean
   confirmPack: string
-  confirmOff: "skills" | "profiles" | null
+  confirmOff: "skills" | "profiles" | LinkedSkillOff | null
   profileImpact: { name: string; enabled: boolean; exclusive?: boolean; notes?: string[] } | null
   confirmRestore: boolean
   focusConnections: boolean
@@ -781,6 +782,11 @@ function usePanelState() {
   const needsProfilePreview = (name: string, profile: Profile | undefined, exclusive = false) =>
     needsPreview({ confirmed: hasConfirmedProfileScope(name, profile), profile, clashes, parts, partsUnknown: Boolean(partsError), singleSkillSwitch: state.data?.singleSkillSwitch, exclusive })
 
+  const askBeforeOff = (item: InstalledSkill, harness?: HarnessId | "all") => {
+    const kept = keptByLink(item, harness)
+    if (kept) set({ confirmOff: { pack: item.packId, path: item.relativePath, name: item.name, harness, reason: kept.detail!, warning: kept.offAnyway! } })
+    return Boolean(kept)
+  }
   const actions = {
     go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => {
       const nextHubTab = hubTab ?? (view === "skills" && mode ? "skills" : undefined)
@@ -939,6 +945,7 @@ function usePanelState() {
         return
       }
       const nextEnabled = !enabled(pack, name, undefined, relativePath)
+      if (folder && !nextEnabled && askBeforeOff(folder)) return
       void run(
         () => request("packdeck.skill.switch", { name, pack, enabled: nextEnabled }),
         `Switching ${name} ${nextEnabled ? "on" : "off"}`,
@@ -953,6 +960,7 @@ function usePanelState() {
     allProfilesOff: () => set({ confirmOff: "profiles" }),
     toggleInstalled: (pack: string, path: string, nextEnabled: boolean, harness?: HarnessId | "all") => {
       const match = installed.find((item) => item.packId === pack && item.relativePath === path)
+      if (match && !nextEnabled && askBeforeOff(match, harness)) return
       const what = match?.name ?? path
       const forAgent = harness && harness !== "all" ? ` for ${labels[harness] ?? harness}` : ""
       void run(
