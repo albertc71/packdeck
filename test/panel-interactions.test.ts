@@ -2312,7 +2312,7 @@ test('the Plugins view stages a view off, applies it, hides it, and Undo brings 
   button('Apply').click();
   await until('AI Studio leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:studio"]'));
   await until('History shows the set', () => doc.querySelector('[data-testid=plugin-history] [data-set]'));
-  assert.equal(doc.querySelector('#nav [data-focus-key="nav:plugins"]'), null, 'Plugins lives under Settings Advanced and Ctrl+K');
+  assert.ok(!doc.querySelector('#nav [data-focus-key="nav:plugins"]'), 'Plugins lives under Settings Advanced and Ctrl+K');
 
   button('Undo').click();
   await until('AI Studio is back', () => doc.querySelector('#nav [data-focus-key="nav:studio"]'));
@@ -2499,7 +2499,7 @@ test('a pasted row that is no operation is refused before staging, and a prompt 
   assert.match(doc.querySelector('[data-testid=change-card] [role=alert]')!.textContent!, /not a change set/);
   assert.equal([...doc.querySelectorAll('[data-testid=change-card] button')].some(node => node.textContent === 'Apply'), false);
   const row = doc.querySelector('[data-plugin="prompt:send"]')!;
-  assert.equal(row.querySelector('button[role=switch]'), null);
+  assert.ok(!row.querySelector('button[role=switch]'));
   (row.querySelector('button') as HTMLButtonElement).click();
   await until('the copy box opens with the prompt in use', () => /BEGIN DATA/.test(doc.querySelector<HTMLTextAreaElement>('[data-plugin="prompt:send"] textarea')?.value ?? ''));
 });
@@ -3011,7 +3011,7 @@ test('the Organizer drops a vanished batch and lets the person show the remainin
   type(paste()!, old.reply);
   button('Check reply').click();
   await until('submitting the old reply is refused against the fresh request', () => doc.querySelector('#messages .error')?.textContent?.includes('not in the request'));
-  assert.equal(doc.querySelector('[aria-label="Suggested tags"]'), null);
+  assert.ok(!doc.querySelector('[aria-label="Suggested tags"]'));
   assert.deepEqual(requests['packdeck.snapshot']().tags ?? {}, {});
 });
 
@@ -3039,7 +3039,7 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   fs.writeFileSync(path.join(dir, 'reply.txt'), JSON.stringify({ answer: 'Open it in the Inspector.' }));
   button('Send to Claude Code').click();
   nav('skills');
-  assert.equal(doc.querySelector('[aria-label=Ask]'), null, 'the Ask view actually unmounted');
+  assert.ok(!doc.querySelector('[aria-label=Ask]'), 'the Ask view actually unmounted');
   nav('studio');
   assert.equal(doc.querySelector('[aria-label="Request text"]')?.textContent, shown, 'returning during Send keeps the exact reviewed request');
   assert.ok(doc.querySelector('[aria-label="Send progress"]'), 'progress and Cancel are still available');
@@ -3521,7 +3521,7 @@ test('late reader error after navigation and late fingerprint reply after Hide a
     gateRead = false;
     for (const release of releaseReads.splice(0)) release();
     for (let i = 0; i < 4; i++) await tick();
-    assert.equal(doc.querySelector('.inspector-drawer'), null, 'inspector remains closed after navigation');
+    assert.ok(!doc.querySelector('.inspector-drawer'), 'inspector remains closed after navigation');
     assert.equal(doc.querySelector('#messages .error')?.textContent?.includes('late read failure') ?? false, false, 'late reader error dropped after navigation');
 
     // In Settings, start fingerprint inspection and click Hide before it replies; late reply must not reopen it.
