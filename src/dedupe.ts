@@ -9,7 +9,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES } from "./harness-registry.ts";
 import { isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
-import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
+import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
 import { gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
@@ -901,7 +901,7 @@ function readNestedInlineCompat(raw: string): { claude?: Record<string, boolean>
 
 // Grok Build enables Claude and Cursor compatibility by default unless config.toml sets a flag to false
 // (via [compat.claude]/[compat.cursor] tables, dotted keys, or inline tables).
-export function readGrokCompatStateFromText(text: string): GrokCompatState {
+function readGrokCompatStateFromText(text: string): GrokCompatState {
   const base: GrokCompatState = {
     claude: { skills: true, agents: true, hooks: true },
     cursor: { skills: true, agents: true, hooks: true },
@@ -980,16 +980,16 @@ function lstatIf(target: string): fs.Stats | undefined {
   }
 }
 
-function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], _within?: string): string {
+function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], _within?: string, readSettings?: SettingsReader): string {
   const lstat = lstatIf(grokConfigPath);
-  if (!lstat) return "";
+  if (!lstat) return readSettings?.(grokConfigPath) ?? "";
   try {
     const stat = fs.statSync(grokConfigPath);
     if (!stat.isFile()) {
       pushWarningOnce(warnings, { code: "unreadable-path", harness: "grok", path: grokConfigPath, message: `${grokConfigPath} is not a regular file` });
       return "";
     }
-    return fs.readFileSync(grokConfigPath, "utf8");
+    return readSettings ? readSettings(grokConfigPath) : fs.readFileSync(grokConfigPath, "utf8");
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
     pushWarningOnce(warnings, {
@@ -1002,8 +1002,8 @@ function readGrokConfigText(grokConfigPath: string, warnings?: DedupeWarning[], 
   }
 }
 
-export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWarning[], within?: string): GrokCompatState {
-  return readGrokCompatStateFromText(readGrokConfigText(grokConfigPath, warnings, within));
+export function readGrokCompatState(grokConfigPath: string, warnings?: DedupeWarning[], within?: string, readSettings?: SettingsReader): GrokCompatState {
+  return readGrokCompatStateFromText(readGrokConfigText(grokConfigPath, warnings, within, readSettings));
 }
 
 // A dotted key (claude.skills = false under [compat]), inline table ([compat] claude = { ... } or compat = { ... }),
@@ -1736,22 +1736,22 @@ function extractTomlHooks(
   }
 }
 
-export function scanRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, grokCompatOverride?: GrokCompatState): RootScan {
-  if (!sharedReads) return readRootItems(homes, home, grokMode, grokCompatOverride);
-  const key = JSON.stringify([homes, home, grokMode, grokCompatOverride]);
+// readSettings is given by apply before it writes the agents' settings, and gives what they will hold.
+export function scanRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, readSettings?: SettingsReader): RootScan {
+  if (!sharedReads || readSettings) return readRootItems(homes, home, grokMode, readSettings);
+  const key = JSON.stringify([homes, home, grokMode]);
   let scan = sharedReads.scans.get(key);
-  if (!scan) sharedReads.scans.set(key, scan = readRootItems(homes, home, grokMode, grokCompatOverride));
+  if (!scan) sharedReads.scans.set(key, scan = readRootItems(homes, home, grokMode));
   // Callers add their own warnings to the list they get.
   return { ...scan, items: [...scan.items], warnings: [...scan.warnings] };
 }
 
-function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, grokCompatOverride?: GrokCompatState): RootScan {
+function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, readSettings?: SettingsReader): RootScan {
   const items: DedupeItem[] = [];
   const warnings: DedupeWarning[] = [];
   const homeScope = homes.userHome ?? "";
   const grokConfig = path.join(homes.grok, "config.toml");
-  const diskCompat = readGrokCompatState(grokConfig, warnings, homeScope);
-  const grokCompat = grokCompatOverride ?? diskCompat;
+  const grokCompat = readGrokCompatState(grokConfig, warnings, homeScope, readSettings);
   if (grokCompat.dottedConflict) {
     warnings.push({
       code: "toml-dotted-compat",
@@ -1774,7 +1774,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, gro
   });
   if (discoveredSkills.length > 0) {
     try {
-      const inventory = buildInstalledInventory(homes, home, discoveredSkills);
+      const inventory = buildInstalledInventory(homes, home, discoveredSkills, undefined, readSettings);
       for (const view of inventory) {
         if (view.quarantined) continue;
         if (view.unreadable) {
@@ -2188,9 +2188,9 @@ export function buildApplyDedupePlan(
   inventory: Inventory,
   switches: readonly SkillSwitch[],
   grokMode: GrokDedupeMode,
-  grokCompatOverride?: GrokCompatState,
+  readSettings?: SettingsReader,
 ): ApplyDedupePlan {
-  const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode, grokCompatOverride);
+  const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode, readSettings);
   // Deduplicate inactive profiles too so generated plugin layouts stay consistent across off(), restore(), and activeCopies().
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes);
   const activeSlugs = new Set(profiles.filter((profile) => profile.on).map((profile) => pluginSlug(profile.name)));
