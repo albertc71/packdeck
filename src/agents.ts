@@ -14,7 +14,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, readState } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
@@ -476,7 +476,7 @@ function annotateAgentDuplicates(records: AgentRecord[]): void {
 export function scanAgents(homes: Homes, home: string): AgentRecord[] {
   const records: AgentRecord[] = [];
   const resolved = resolveHarnessHomes(homes);
-  const state = loadState(home);
+  const { state } = readState(home);
   const grokConfigFile = path.join(homes.grok, "config.toml");
   const homeScope = homes.userHome ?? "";
   const grokToggles = readGrokSubagentTogglesFromFile(grokConfigFile, undefined, homeScope);

@@ -59,7 +59,7 @@ function formatFrontmatterValue(value: unknown): React.ReactNode {
 }
 
 export function AgentInspector({ agentId }: { agentId: string }) {
-  const { state, set, subagents, tags, profiles, target, labels, actions } = usePanel()
+  const { state, set, subagents, tags, profiles, profilesError, target, labels, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const { copiedKey, copyText } = useInspectorCopy()
 
@@ -321,7 +321,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
               <div className="flex flex-wrap gap-1.5">
                 {holders.length
                   ? holders.map((q) => <Badge key={q.name} variant={q.on ? "success" : "secondary"}>{`${q.name} · ${q.on ? "on" : "off"}`}</Badge>)
-                  : <span className="text-xs text-muted-foreground">None yet</span>}
+                  : <span className="text-xs text-muted-foreground">{profilesError ? "Your profiles could not be read" : "None yet"}</span>}
               </div>
               {target && !inTarget && canAddAgentToProfile(agent) ? (
                 <Button

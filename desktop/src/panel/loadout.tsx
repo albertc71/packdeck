@@ -93,7 +93,7 @@ function matchesStatusFilter(entry: LoadoutEntry, filter: StatusFilter): boolean
 }
 
 export function Loadout() {
-  const { state, set } = usePanel()
+  const { state, set, profilesError } = usePanel()
   const [report, setReport] = React.useState<LoadoutReport | null>(null)
   const [loading, setLoading] = React.useState(true)
   const [loadError, setLoadError] = React.useState("")
@@ -469,9 +469,11 @@ export function Loadout() {
             </div>
             {activeAgent.profileImpacts.length === 0 ? (
               <p className="text-xs text-muted-foreground">
-                {report.profiles.length === 0
-                  ? "No profiles created yet. Create a profile in Profiles to preview context cost savings."
-                  : `${activeAgent.display} does not apply Packdeck profiles directly.`}
+                {profilesError
+                  ? "Your profiles could not be read, so there is no change to preview."
+                  : report.profiles.length === 0
+                    ? "No profiles created yet. Create a profile in Profiles to preview context cost savings."
+                    : `${activeAgent.display} does not apply Packdeck profiles directly.`}
               </p>
             ) : (
               <div className="overflow-x-auto">

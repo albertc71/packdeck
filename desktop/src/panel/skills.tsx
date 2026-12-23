@@ -67,7 +67,7 @@ import type { Holder } from "./skill-switches"
 import { movesSharedFolder, selectionWidth, useVirtualRows } from "./virtual"
 
 const QuickProfileBar = React.memo(function QuickProfileBar() {
-  const { state, profiles, clashes, actions } = usePanel()
+  const { state, profiles, profilesError, clashes, actions } = usePanel()
   const busy = state.busy
   const anyProfileOn = profiles.some((p) => p.on)
   return (
@@ -100,6 +100,8 @@ const QuickProfileBar = React.memo(function QuickProfileBar() {
             <span className="ml-auto"><SwitchActions label="Profile actions" action="Turn off all profiles" disabled={busy} onAction={actions.allProfilesOff} /></span>
           ) : null}
         </>
+      ) : profilesError ? (
+        <span className="text-xs text-muted-foreground">Could not be read</span>
       ) : (
         <Button type="button" variant="outline" size="xs" onClick={actions.startCreate} className="h-6 px-2 text-[11px]">
           <PlusIcon data-icon="inline-start" />New profile

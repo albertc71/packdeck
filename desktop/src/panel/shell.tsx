@@ -27,7 +27,7 @@ import { Cap } from "./parts"
 const searchShortcut = navigator.platform.startsWith("Mac") ? "⌘K" : "Ctrl+K"
 
 export function PanelSidebar() {
-  const { state, set, profiles, packs, actions, agents } = usePanel()
+  const { state, set, profiles, profilesError, packs, actions, agents } = usePanel()
   const view = state.reader ? state.reader.from : shownView(state)
   const running = draftSending(state)
   // A Send stops at a permission question until it is answered, so the sidebar says so from every view.
@@ -36,7 +36,7 @@ export function PanelSidebar() {
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
   const off = new Set(state.data?.pluginsOff ?? [])
   const sections = [
-    ["profiles", "Profiles", LayersIcon, profiles.length],
+    ["profiles", "Profiles", LayersIcon, profilesError ? "" : profiles.length],
     ["skills", "Skills", LibraryIcon, totalSkills],
     ["loadout", "Loadout", CpuIcon, ""],
     // AI Studio counts the drafts still open, whichever route staged them.
@@ -47,7 +47,7 @@ export function PanelSidebar() {
   return (
     <Sidebar role="complementary">
       <SidebarHeader className="gap-3 pt-3">
-        <PackdeckBrand className="group-data-[collapsible=icon]:px-1 [&>svg]:size-6 [&>b]:text-base" active={profiles.filter((p) => p.on).length} />
+        <PackdeckBrand className="group-data-[collapsible=icon]:px-1 [&>svg]:size-6 [&>b]:text-base" active={profilesError ? null : profiles.filter((p) => p.on).length} />
         {viewOn(state.data, "command-palette") ? <Button
           variant="outline"
           aria-label="Open command palette"

@@ -18,7 +18,12 @@ const text = "text min-w-0 whitespace-pre-wrap text-[12.5px] [overflow-wrap:anyw
 
 export function Notices() {
   const { state, set, clashes } = usePanel()
-  const switchesError = state.data?.switchesError
+  // Each saved file Packdeck could not read, with what it cannot do until the file is put right.
+  const unread = [
+    { file: "switches", error: state.data?.switchesError, until: "Packdeck cannot tell which skills it switched off, and it will not switch a skill or a profile." },
+    { file: "profiles", error: state.data?.profilesError, until: "Packdeck cannot show your profiles or tell which are on, and it will not change a profile, a pack or a skill's switch." },
+    { file: "state", error: state.data?.stateError, until: "Packdeck cannot tell the agent settings it changed from your own, so it will not switch a skill or a profile, and Restore settings cannot put them back." },
+  ].filter(({ error }) => error)
   const dismiss = (label: string, patch: Parameters<typeof set>[0]) => (
     <AlertAction className="top-1.5 right-1.5">
       <IconButton label={label} size="icon-xs" variant="ghost" onClick={() => set(patch)}><XIcon /></IconButton>
@@ -50,15 +55,15 @@ export function Notices() {
           {dismiss("Dismiss error", { error: "" })}
         </Alert>
       ) : null}
-      {switchesError ? (
-        <Alert key="switches" role={undefined} variant="destructive" data-testid="switches-error" className={`${notice} border-destructive/30 bg-destructive/10`}>
+      {unread.map(({ file, error, until }) => (
+        <Alert key={file} role={undefined} variant="destructive" data-testid={`${file}-error`} className={`${notice} border-destructive/30 bg-destructive/10`}>
           <TriangleAlertIcon />
           <AlertDescription className={text}>
-            <b>{`${switchesError}.`}</b>
-            {" Until then Packdeck cannot tell which skills it switched off, and it will not switch a skill or a profile."}
+            <b>{`${error}.`}</b>
+            {` Until then ${until}`}
           </AlertDescription>
         </Alert>
-      ) : null}
+      ))}
       {[...groups].map(([key, group]) => {
         const names = group.map((c) => c.name).join(", "), where = group[0].profiles
         const kind = group[0].kind ?? "skill"

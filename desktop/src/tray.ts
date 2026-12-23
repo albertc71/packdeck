@@ -22,6 +22,8 @@ export interface TrayClash {
 
 export interface TraySnapshot {
   profiles: TrayProfile[];
+  // Why profiles is empty although profiles.json is there. The window says it whole; the menu only names the file.
+  profilesError?: string;
   bindings?: TrayBinding[];
   clashes?: TrayClash[];
 }
@@ -75,7 +77,9 @@ export function escapeMenuLabel(text: string): string {
   return text.replace(/&/g, "&&");
 }
 
-function activeLabel(count: number): string {
+function activeLabel({ profiles, profilesError }: TraySnapshot): string {
+  if (profilesError) return "Cannot read profiles.json";
+  const count = profiles.filter((profile) => profile.on).length;
   if (count === 0) return "No profiles on";
   return count === 1 ? "1 profile on" : `${count} profiles on`;
 }
@@ -87,8 +91,7 @@ export function changesTrayMenu(paths: string[]): boolean {
 
 export function trayTooltip(snapshot: TraySnapshot | null): string {
   if (!snapshot) return "Packdeck";
-  const count = snapshot.profiles.filter((profile) => profile.on).length;
-  return `Packdeck — ${activeLabel(count)}`;
+  return `Packdeck — ${activeLabel(snapshot)}`;
 }
 
 export function buildTrayMenuTemplate(
@@ -100,12 +103,12 @@ export function buildTrayMenuTemplate(
   const clashes = snapshot?.clashes ?? [];
   const activeCount = profiles.filter((profile) => profile.on).length;
   const items: TrayMenuItem[] = [
-    { label: snapshot ? activeLabel(activeCount) : "Loading Packdeck…", enabled: false },
+    { label: snapshot ? activeLabel(snapshot) : "Loading Packdeck…", enabled: false },
     { type: "separator" },
   ];
 
   if (!profiles.length) {
-    items.push({ label: snapshot ? "No profiles yet" : "Loading profiles…", enabled: false });
+    items.push({ label: snapshot?.profilesError ? "Profiles show here once it is fixed" : snapshot ? "No profiles yet" : "Loading profiles…", enabled: false });
   } else {
     for (const profile of profiles) {
       const hasClash = clashes.some((clash) => clash.profiles.includes(profile.name));

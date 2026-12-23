@@ -98,7 +98,7 @@ function verdictStyle(kind: HookTestResult["verdict"]["kind"]): {
 }
 
 export function HookInspector({ hookId }: { hookId: string }) {
-  const { state, set, hooks, tags, profiles, target, labels, actions, dedupe } = usePanel()
+  const { state, set, hooks, tags, profiles, profilesError, target, labels, actions, dedupe } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const { copiedKey, copyText } = useInspectorCopy()
 
@@ -409,7 +409,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
               <div className="flex flex-wrap gap-1.5">
                 {holders.length
                   ? holders.map((q) => <Badge key={q.name} variant={q.on ? "success" : "secondary"}>{`${q.name} · ${q.on ? "on" : "off"}`}</Badge>)
-                  : <span className="text-xs text-muted-foreground">None yet</span>}
+                  : <span className="text-xs text-muted-foreground">{profilesError ? "Your profiles could not be read" : "None yet"}</span>}
               </div>
               {target && !inTarget && canAddHookToProfile(hook) ? (
                 <Button

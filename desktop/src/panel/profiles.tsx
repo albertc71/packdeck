@@ -152,8 +152,25 @@ function FirstProfile({ onImport }: { onImport: () => void }) {
   )
 }
 
+// In place of the first-run screen, which would say there are no profiles. The notice above the view names the file.
+function UnreadProfiles() {
+  return (
+    <div className="flex w-full overflow-auto" data-testid="profiles-unread">
+      <Empty className="m-auto max-w-md flex-none gap-5">
+        <EmptyHeader>
+          <EmptyMedia variant="icon" className="size-14 rounded-2xl">
+            <LayersIcon className="size-7" />
+          </EmptyMedia>
+          <EmptyTitle>Your profiles cannot be shown</EmptyTitle>
+          <EmptyDescription>Packdeck could not read profiles.json and left it as it is. Your profiles show here again as soon as the file is fixed.</EmptyDescription>
+        </EmptyHeader>
+      </Empty>
+    </div>
+  )
+}
+
 export function Profiles() {
-  const { state, set, run, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
+  const { state, set, run, profiles, profilesError, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, packFor, profileFor, memberSkills, enabled, clashes, actions } = usePanel()
   const [syncMode, setSyncMode] = React.useState<ProfileSyncMode | null>(null)
   const [profileAction, setProfileAction] = React.useState<"rename" | "duplicate" | "delete" | null>(null)
   const [actionName, setActionName] = React.useState("")
@@ -185,7 +202,7 @@ export function Profiles() {
   if (!profiles.length) {
     return (
       <>
-        <FirstProfile onImport={() => setSyncMode("import")} />
+        {profilesError ? <UnreadProfiles /> : <FirstProfile onImport={() => setSyncMode("import")} />}
         {syncMode ? <ProfileSyncDialog mode={syncMode} onClose={() => setSyncMode(null)} /> : null}
         {state.captureProfileOpen ? <SaveCurrentProfileDialog onClose={() => set({ captureProfileOpen: false })} /> : null}
       </>

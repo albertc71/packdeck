@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
-import { loadPacks, loadProfiles, loadState } from "./store.ts";
+import { loadPacks, readProfiles, readState } from "./store.ts";
 import { assignmentValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type { AgentId, Homes, PackRecord, Profile, StateFile } from "./types.ts";
 
@@ -1007,12 +1007,12 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
   const resolved = resolveHarnessHomes(homes);
   const warnings: string[] = [];
 
-  let profiles: Profile[] = [];
   let packs: PackRecord[] = [];
-  let state: StateFile = { version: 1, files: {}, takeovers: [] };
-  try { profiles = loadProfiles(packdeckHome); } catch { warnings.push("Could not load Packdeck profiles for overlap checks"); }
+  const { profiles, error: profilesError } = readProfiles(packdeckHome);
+  if (profilesError) warnings.push(`Could not load Packdeck profiles for overlap checks: ${profilesError}`);
   try { packs = loadPacks(packdeckHome); } catch { warnings.push("Could not load Packdeck library packs for overlap checks"); }
-  try { state = loadState(packdeckHome); } catch { warnings.push("Could not load Packdeck state journal for ownership checks"); }
+  const { state, error: stateError } = readState(packdeckHome);
+  if (stateError) warnings.push(`Could not load Packdeck state journal for ownership checks: ${stateError}`);
 
   const rawPlugins = [
     ...scanClaudePlugins(resolved.claude, resolved.userHome, warnings),
