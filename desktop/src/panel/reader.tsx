@@ -31,8 +31,10 @@ import {
   switchedCopies,
   tagBadgeClass,
   type HarnessId,
+  SHARED_FOLDER_WARNING,
 } from "./model"
 import { usePanel, viewOn, type InspectorTab, type ReaderTarget } from "./panel-state"
+import { movesSharedFolder } from "./virtual"
 import { builtLabel, builtTitle, Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.
@@ -421,19 +423,21 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                     {installedMatch.states.map((st) => {
                       const label = labels[st.harness] ?? st.harness
                       const isOn = st.status === "on" || st.status === "custom-external"
+                      const shared = movesSharedFolder(st)
                       return (
                         <div key={st.harness} className="flex items-center gap-2.5 rounded-lg border bg-card px-3 py-2">
                           <HarnessIcon harness={st.harness} className="size-4 text-foreground" />
                           <div className="min-w-0 flex-1">
                             <div className="text-xs font-semibold">{label}</div>
-                            <div className="text-[11px] text-muted-foreground">
+                            <div className={`text-[11px] ${shared ? "text-warning-foreground" : "text-muted-foreground"}`}>
+                              {shared ? <TriangleAlertIcon className="mr-1 inline size-3 align-[-2px]" /> : null}
                               {stateLabel(st.status)}{st.mode ? ` · ${st.mode}` : ""}{st.detail ? ` · ${st.detail}` : ""}
                             </div>
                           </div>
                           {st.canToggle ? (
                             <PanelSwitch
                               checked={isOn}
-                              label={`Toggle ${r.skill} for ${label}`}
+                              label={`Toggle ${r.skill} for ${label}${shared ? `. ${SHARED_FOLDER_WARNING} ${st.detail ?? ""}` : ""}`}
                               disabled={busy}
                               onChange={() => actions.toggleInstalled(r.pack, installedMatch.relativePath, !isOn, st.harness as HarnessId)}
                             />

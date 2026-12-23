@@ -169,6 +169,17 @@ export function markProfileConfirmed(dom: JSDOM, requests: ReturnType<typeof cre
   dom.window.localStorage.setItem('packdeck-profile-impact-scopes', JSON.stringify(scopes));
 }
 
+// The switches for each agent are in a skill's inspector. Opens them for one card or row; "Close inspector" ends it.
+export async function openAgentSwitches(doc: Document, skill: Element) {
+  skill.querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+  const agentsTab = () => [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer [role="tab"]')].find(node => node.textContent?.trim() === 'Agents & Security');
+  await waitForDom(doc, 'the inspector opens', () => doc.querySelector('#app[aria-busy=false]') && agentsTab());
+  agentsTab()!.click();
+  await waitForDom(doc, 'the agent switches are drawn', () => doc.querySelector('.inspector-drawer')?.textContent?.includes('Per-agent status'));
+  const switches = () => [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button[role="switch"][aria-label*=" for "]')];
+  return { switches, find: (agent: string) => switches().find(node => node.getAttribute('aria-label')!.split('. ')[0]!.endsWith(` for ${agent}`)) };
+}
+
 export async function chooseFilter(doc: Document, label: string, value: string) {
   let select = doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
   if (!select) {
