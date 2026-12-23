@@ -111,7 +111,7 @@ function SkillReader({ r }: { r: SkillReaderTarget }) {
         {item?.system ? <p>System skill: protected from bulk disable.</p> : null}
       </Part>
       <TagsPart tagKey={key} />
-      <SourcePart packId={r.pack} title="Files and source" note={state.files.length ? count(state.files.length, "file") : undefined}>
+      <SourcePart packId={r.pack} skills title="Files and source" note={state.files.length ? count(state.files.length, "file") : undefined}>
         <SkillFiles r={r} />
         {canImprove ? <div><Button variant="outline" className={SMALL} data-focus-key="fork" disabled={busy} title="Copies this skill under a new name. Your skill stays as it is." onClick={() => copy("fork")}>Fork</Button></div> : null}
         <Facts rows={[

@@ -301,8 +301,8 @@ export function TagsPart({ tagKey }: { tagKey: string }) {
 }
 
 // Where an item came from: its pack, with what a person can do to all of it, then the item's own file.
-export function SourcePart({ packId, title = "Where it came from", note, children }: { packId: string; title?: string; note?: string; children: React.ReactNode }) {
-  return <Part id="files" title={title} note={note}><div className="border-b pb-3"><PackCare packId={packId} /></div>{children}</Part>
+export function SourcePart({ packId, skills = false, title = "Where it came from", note, children }: { packId: string; skills?: boolean; title?: string; note?: string; children: React.ReactNode }) {
+  return <Part id="files" title={title} note={note}><div className="border-b pb-3"><PackCare packId={packId} skills={skills} /></div>{children}</Part>
 }
 
 const DUPLICATE = { "active-duplicate": "Loads twice", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "symlink-alias": "Same folder as another" }
