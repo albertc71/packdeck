@@ -21,6 +21,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import {
   mcpCanDirectToggle,
+  mcpForAgent,
   mcpIsOn,
   mcpStateBadgeText,
   mcpStatusLabel,
@@ -36,17 +37,16 @@ function tagOptionValue(tag: string) {
   return id === "all" || id === "__untagged__" || id.startsWith("#") ? `#${id}` : id
 }
 
-function matchesMcpStatus(mcp: McpServerRecord, harness: string, status: McpStatusFilter): boolean {
+function matchesMcpStatus(mcp: McpServerRecord, status: McpStatusFilter): boolean {
   if (status === "all") return true
-  // A copy one agent loads keeps a library server still active for that agent alone, so a picked agent answers for itself.
-  const approval = harness === "all" ? mcp.approvalStatus : mcp.states.find((s) => s.harness === harness)?.status
-  if (status === "needs-approval") return mcp.sourceKind === "library" && (approval === "needs-yes" || approval === "changed")
+  if (status === "needs-approval") {
+    return mcp.sourceKind === "library" && (mcp.approvalStatus === "needs-yes" || mcp.approvalStatus === "changed")
+  }
   if (status === "refused") {
     return Boolean(mcp.refused) || mcp.approvalStatus === "refused"
   }
   if (status === "stashed") return Boolean(mcp.stashed)
   if (status === "duplicate") return mcp.duplicateStatus.status !== "unique"
-  if (mcp.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")
   if (status === "on") return mcpIsOn(mcp)
   return !mcpIsOn(mcp)
 }
@@ -82,8 +82,9 @@ function McpStatusBadge({ mcp }: { mcp: McpServerRecord }) {
 }
 
 export function McpView({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {
-  const { state, set, mcpServers, tags, labels, actions } = usePanel()
+  const { state, set, mcpServers: everyServer, tags, labels, actions } = usePanel()
   const { mcpHarness, mcpSource, mcpTransport, mcpStatus, mcpTag } = state
+  const mcpServers = React.useMemo(() => everyServer.map((mcp) => mcpForAgent(mcp, mcpHarness)), [everyServer, mcpHarness])
   const grid = state.skillsLayout === "grid"
   const query = search.trim().toLowerCase()
   const selected = React.useMemo(() => new Set(state.selectedKeys), [state.selectedKeys])
@@ -93,7 +94,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
     if (mcpHarness !== "all" && !mcp.harnesses.includes(mcpHarness)) return false
     if (mcpSource !== "all" && mcp.sourceKind !== mcpSource) return false
     if (mcpTransport !== "all" && mcp.transport !== mcpTransport) return false
-    if (!matchesMcpStatus(mcp, mcpHarness, mcpStatus)) return false
+    if (!matchesMcpStatus(mcp, mcpStatus)) return false
     if (mcpTag === "__untagged__" && mcpTags.length > 0) return false
     if (mcpTag !== "all" && mcpTag !== "__untagged__" && !mcpTags.some((t) => tagOptionValue(t) === mcpTag)) return false
     if (!query) return true
@@ -127,7 +128,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
     for (const mcp of mcpServers) {
       sourceCounts[mcp.sourceKind]++
       for (const h of mcp.harnesses) harnessCounts.set(h, (harnessCounts.get(h) ?? 0) + 1)
-      if (mcp.sourceKind === "library") {
+      if (mcp.sourceKind === "library" && (mcpHarness === "all" || mcp.harnesses.includes(mcpHarness))) {
         if (mcp.refused || mcp.approvalStatus === "refused") refusedCount++
         else if (mcp.approvalStatus === "needs-yes" || mcp.approvalStatus === "changed") needsApproval++
       }
@@ -150,7 +151,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
       refusedCount,
       duplicateCount,
     }
-  }, [mcpServers, tags])
+  }, [mcpServers, mcpHarness, tags])
 
   const activeFilters = [mcpHarness, mcpSource, mcpTransport, mcpStatus, mcpTag].filter((value) => value !== "all").length
   const active = Boolean(query || activeFilters > 0)
