@@ -4895,9 +4895,10 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   await review.scrollIntoViewIfNeeded();
   await shot(page, "after-guardrail-preview");
   fs.writeFileSync(hookScript, guard + "\n");
-  await verify.click();
-  await guardrails.getByRole("alert").filter({ hasText: "changed since preview" }).waitFor();
-  assert.equal(fs.existsSync(marker), false, "changed local bytes do not run from an old preview");
+  // The live refresh removes the outdated preview, so a click here would race it. test/hook-inspector-refresh.test.ts
+  // owns the refusal of a click that lands before the refresh.
+  await verify.waitFor({ state: "detached" });
+  assert.equal(fs.existsSync(marker), false, "neither previewing the cases nor refreshing after an edit runs the hook");
   await preview.click();
   await verify.click();
   const results = guardrails.getByLabel("Guardrail results");

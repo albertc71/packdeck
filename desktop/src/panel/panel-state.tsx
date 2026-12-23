@@ -139,6 +139,9 @@ export type State = {
   text: string | null
   skillDetails: SkillDetails | null
   hookRead: HookSourceRead | null
+  // The open hook as last seen, in a hook list or a source read. It outlives a refused read, because a script edit
+  // rotates the hook's ID and this record is then all that ties the open hook to its new one.
+  openHook: HookRecord | null
   agentRead: AgentSourceRead | null
   mcpRead: McpSourceRead | null
   commandRead: CommandSourceRead | null
@@ -224,7 +227,7 @@ const initial: State = {
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false,
-  fingerprints: null, reader: null, readerError: "", refusedChange: null, clipboardFailed: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
+  fingerprints: null, reader: null, readerError: "", refusedChange: null, clipboardFailed: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
@@ -359,10 +362,8 @@ function usePanelState() {
   const readerTrigger = React.useRef<typeof focus.current>(null)
   const currentReader = React.useRef<State["reader"]>(state.reader)
   currentReader.current = state.reader
-  const currentHookRead = React.useRef<State["hookRead"]>(state.hookRead)
-  currentHookRead.current = state.hookRead
-  const currentData = React.useRef<State["data"]>(state.data)
-  currentData.current = state.data
+  const currentOpenHook = React.useRef<State["openHook"]>(state.openHook)
+  currentOpenHook.current = state.openHook
   const held = React.useRef(createSnapshotHolder<Snapshot>())
   // Every answer is taken in, even one a caller then drops, so the next is asked for from the newest version held.
   const requestSnapshot = React.useCallback(async (): Promise<Snapshot> => {
@@ -385,14 +386,13 @@ function usePanelState() {
     const open = currentReader.current
     if (!open || !data) return {}
     if (open.kind === "hook") {
-      const previous = currentHookRead.current?.hook ?? currentData.current?.hooks?.find((h) => h.id === open.hookId)
-      const matched = findOpenHook(data.hooks ?? [], open.hookId, previous)
+      const matched = findOpenHook(data.hooks ?? [], open.hookId, currentOpenHook.current)
       if (!matched) return isCurrent() && currentReader.current?.kind === "hook" && currentReader.current.hookId === open.hookId ? { hookRead: null, text: "" } : {}
       const hookRead = await request("packdeck.hooks.read", { id: matched.id }).catch(() => null) as HookSourceRead | null
       if (!isCurrent() || currentReader.current?.kind !== "hook" || currentReader.current.hookId !== open.hookId) return {}
       return hookRead
-        ? { hookRead, text: hookRead.content, file: hookRead.hook.relativePath || hookRead.hook.sourceFile, readerError: "" }
-        : { hookRead }
+        ? { hookRead, openHook: hookRead.hook, text: hookRead.content, file: hookRead.hook.relativePath || hookRead.hook.sourceFile, readerError: "" }
+        : { hookRead, openHook: matched }
     }
     if (open.kind === "agent") {
       const stillThere = (data.subagents ?? []).some((a) => a.id === open.agentId)
@@ -1048,6 +1048,7 @@ function usePanelState() {
         file: "",
         text: null,
         hookRead: null,
+        openHook: state.data?.hooks?.find((item) => item.id === hookId) ?? null,
         agentRead: null,
         mcpRead: null,
         commandRead: null,
@@ -1056,7 +1057,7 @@ function usePanelState() {
       void request("packdeck.hooks.read", { id: hookId }).then(
         (hookRead: HookSourceRead) => {
           if (readSeq.current !== seq) return
-          set({ hookRead, text: hookRead.content, file: hookRead.hook.relativePath || hookRead.hook.sourceFile, readerError: "" })
+          set({ hookRead, openHook: hookRead.hook, text: hookRead.content, file: hookRead.hook.relativePath || hookRead.hook.sourceFile, readerError: "" })
         },
         (error: unknown) => {
           if (readSeq.current !== seq) return
@@ -1196,7 +1197,7 @@ function usePanelState() {
       readSeq.current++
       if (state.reader?.key && readerTrigger.current) focus.current = readerTrigger.current
       readerTrigger.current = null
-      set({ reader: null, hookRead: null, agentRead: null, mcpRead: null, commandRead: null })
+      set({ reader: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null })
     },
     openTerminalTest: (target: TerminalTestTarget) => {
       set({ terminalTarget: target })
