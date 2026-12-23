@@ -22,6 +22,9 @@ export interface DiscoverOptions {
   keepUnreadable?: boolean;
   // The name last read from a SKILL.md, by relativePath, for one that cannot be read now.
   knownName?: (relativePath: string) => string | undefined;
+  // Told of each folder the scan met but could not look inside, the root included. A skill in one is not listed, so
+  // whoever shows the list names the folder.
+  unopened?: (directory: string, error: NodeJS.ErrnoException) => void;
 }
 
 // check runs before each folder entry and each file is looked at; staging passes its time limit.
@@ -34,8 +37,13 @@ export function discoverSkills(
   options?: DiscoverOptions,
 ): SkillRecord[] {
   const skills: SkillRecord[] = [];
-  if (!fs.existsSync(root)) return skills;
-  for (const file of walk(root, followLinks, check, options?.observeDirectory, options?.keepUnreadable)) {
+  try {
+    fs.statSync(root);
+  } catch (error) {
+    if (!isGone(error)) options?.unopened?.(root, error as NodeJS.ErrnoException);
+    return skills;
+  }
+  for (const file of walk(root, followLinks, check, options)) {
     check?.();
     if (file !== "SKILL.md" && !file.endsWith(`${path.sep}SKILL.md`)) continue;
     const directory = path.dirname(file);
@@ -196,14 +204,20 @@ function readHead(file: string, maxBytes: number): string {
   }
 }
 
-function walk(root: string, followLinks = false, check?: () => void, observeDirectory?: DiscoverOptions["observeDirectory"], keepUnreadable = false): string[] {
+function walk(
+  root: string,
+  followLinks = false,
+  check?: () => void,
+  { observeDirectory, keepUnreadable, unopened }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened"> = {},
+): string[] {
   const files: string[] = [];
   const visited = new Set<string>();
   const visit = (directory: string, knownReal?: string) => {
     let real: string;
     try {
       real = knownReal ?? fs.realpathSync(directory);
-    } catch {
+    } catch (error) {
+      if (!isGone(error)) unopened?.(directory, error as NodeJS.ErrnoException);
       return;
     }
     if (visited.has(real)) return;
@@ -212,7 +226,9 @@ function walk(root: string, followLinks = false, check?: () => void, observeDire
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(directory, { withFileTypes: true });
-    } catch {
+    } catch (error) {
+      // Only ENOENT, a folder removed since it was listed, is passed over: ENOTDIR here is a file in a skills folder's place.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") unopened?.(directory, error as NodeJS.ErrnoException);
       return;
     }
     // Joined once per folder: an entry's name needs no normalizing of its own.
@@ -228,8 +244,14 @@ function walk(root: string, followLinks = false, check?: () => void, observeDire
         try {
           stat = fs.statSync(full);
         } catch (error) {
-          // A SKILL.md link into a folder that cannot be entered is still that skill's file; one to nowhere is not.
-          if (keepUnreadable && entry.name === "SKILL.md" && !isGone(error)) files.push(full);
+          if (isGone(error)) continue;
+          // A SKILL.md link into a folder that cannot be entered is still that skill's file. Any other link there may lead
+          // to a skill's folder, so it is named as one; a link that only leads back to itself holds nothing.
+          if (entry.name === "SKILL.md") {
+            if (keepUnreadable) files.push(full);
+          } else if ((error as NodeJS.ErrnoException).code !== "ELOOP") {
+            unopened?.(full, error as NodeJS.ErrnoException);
+          }
           continue;
         }
         if (stat.isDirectory()) visit(full);

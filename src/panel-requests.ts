@@ -13,7 +13,7 @@ import { hookReach, mcpReach, skillDetails } from "./checks.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
 import { createSharedReads } from "./dedupe.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
-import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
+import type { HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from "./types.ts";
 
 type Engine = ReturnType<typeof engineFromEnv>;
 
@@ -296,8 +296,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   };
   const { reads, snapshots } = options.memory ?? createSnapshotMemory();
   const readSnapshot = () => {
+    // Two skill roots can hold the same folder, which is named once.
+    const unopened = new Map<string, UnopenedFolder>();
     // Outside the shared reads, because taking the write lock can first finish an interrupted write.
-    const installed = engine.installed();
+    const installed = engine.installed(undefined, (folder, { code }) => unopened.set(folder, { path: folder, code: code ?? "error" }));
     return reads.during(() => {
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
@@ -312,6 +314,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return {
         packs,
         installed,
+        unopenedFolders: [...unopened.values()],
         hooks: engine.hooks(),
         subagents: engine.agents(),
         mcpServers: mcpServers.map((server) => ({ ...server, reach: mcpReach(server) })),

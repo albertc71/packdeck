@@ -1491,7 +1491,12 @@ function readAgentName(filePath: string, fallback: string): string {
 }
 
 function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harness?: HarnessId, _within?: string): void {
-  const rootLstat = lstatIf(rootPath);
+  let rootLstat: fs.Stats | undefined;
+  try {
+    rootLstat = lstatIf(rootPath);
+  } catch (error) {
+    warnings.push({ code: "unreadable-path", harness, path: rootPath, message: `${rootPath} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+  }
   if (!rootLstat) return;
   if (rootLstat.isSymbolicLink()) {
     try {

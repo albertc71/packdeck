@@ -1507,14 +1507,9 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     try {
       installedSkills.push(...rootSkills(root, quarantine, {
         knownName: recordedName(home, root),
-        // The walk passes over a folder it cannot open, so it is named here.
-        observeDirectory: (directory) => {
-          try {
-            fs.opendirSync(directory).closeSync();
-          } catch (error) {
-            warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
-          }
-        },
+        // The part of Node's message that holds the path is cut: blind-spots and the loadout print the warning's path first
+        // and would show it twice, and the trigger test leaves its own path out when the message already holds it.
+        unopened: (directory, error) => warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error.message.split(", ")[0]}` }),
       }));
     } catch (error) {
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });

@@ -664,8 +664,9 @@ journey("desktop window drives every panel action through the shared engine", { 
 });
 
 // Intent: a report that one SKILL.md without read permission left the app showing only the error, with a setting switched
-// on in Settings never taking effect on screen. The app must show everything else and name the file it could not read.
-journey("one SKILL.md the app cannot read is named and locked while everything else shows and settings still take effect", { skip: readsEverything, timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
+// on in Settings never taking effect on screen. The app must show everything else and name the file it could not read. A
+// later report: a skill folder it could not open was missing from the list and named nowhere.
+journey("one SKILL.md the app cannot read is named and locked and a skill folder it cannot open is named while everything else shows and settings still take effect", { skip: readsEverything, timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
@@ -691,6 +692,28 @@ journey("one SKILL.md the app cannot read is named and locked while everything e
   assert.equal(await skills.filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).isEnabled(), true);
   assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the file is not named a second time as a duplicate check's warning");
   await shot(page, "unreadable-skill-skills");
+
+  // A whole agent's skills folder, because the duplicate check warns about that one too.
+  const closed = env.PACKDECK_CODEX_SKILLS!;
+  fs.mkdirSync(path.join(closed, "deploy-checks"));
+  fs.writeFileSync(path.join(closed, "deploy-checks", "SKILL.md"), "---\nname: deploy-checks\ndescription: Runs the checks a deploy needs\n---\n\nRun the smoke tests first.\n");
+  const folderNotice = page.getByRole("region", { name: "Skill folders Packdeck could not open" });
+  // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
+  const reopen = denyRead(closed);
+  try {
+    await click(page, "Refresh");
+    assert.match(await folderNotice.innerText(), /1 skill folder could not be opened/);
+    assert.ok((await folderNotice.innerText()).includes(closed), "the notice names the folder");
+    assert.deepEqual(await skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).sort()), ["installed:claude:release-notes", "installed:claude:ub-mode"]);
+    assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
+    await shot(page, "unopened-folder-skills");
+  } finally {
+    reopen();
+  }
+  await click(page, "Refresh");
+  await skills.filter({ hasText: "deploy-checks" }).waitFor();
+  assert.equal(await folderNotice.count(), 0, "a folder that opens again is no longer named");
+
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
   await page.locator("#content").getByText("npm run lint").first().waitFor();
   await page.locator('[data-focus-key="hub-tab:mcp"]').click();
