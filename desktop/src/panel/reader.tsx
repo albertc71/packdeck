@@ -186,11 +186,11 @@ function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) 
   const { enabled, labels, packFor, actions } = usePanel()
   const pack = packFor(r.pack)
   const { installed } = item
-  if (installed && readerless(installed)) return <AgentsPart lines={[]}><p>{NO_READER_NOTE}{installed.quarantined ? " Packdeck moved it; its switch puts it back." : ""}</p></AgentsPart>
-  if (pack?.libraryOnly) return <AgentsPart lines={[]}><p>Library-only manifest pack: cannot be switched on in agents.</p></AgentsPart>
+  if (installed && readerless(installed)) return <AgentsPart everyAgent lines={[]}><p>{NO_READER_NOTE}{installed.quarantined ? " Packdeck moved it; its switch puts it back." : ""}</p></AgentsPart>
+  if (pack?.libraryOnly) return <AgentsPart everyAgent lines={[]}><p>Library-only manifest pack: cannot be switched on in agents.</p></AgentsPart>
   const idle = !installed && item.isOn && !item.activeInProfile
   return (
-    <AgentsPart lines={item.states.map((s) => {
+    <AgentsPart everyAgent lines={item.states.map((s) => {
       const on = isUsing(s.status), agent = labels[s.harness] ?? s.harness, shared = movesSharedFolder(s)
       const words = idle && on ? "On once a profile uses it" : STATUS_WORDS[s.status] ?? s.status
       return {
@@ -204,6 +204,8 @@ function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) 
       }
     })}>
       {installed ? null : <SwitchReason r={r} />}
+      {item.crew ? <p title={item.crew.detail}>{item.crew.text}</p> : null}
+      {item.crew?.warning ? <p className="text-warning-foreground">{item.crew.warning}</p> : null}
     </AgentsPart>
   )
 }
