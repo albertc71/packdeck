@@ -15,7 +15,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -226,6 +226,10 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
   const switches = [...loadSwitches(home).filter((other) => other.packId !== entry.packId || other.relativePath !== entry.relativePath || other.name !== entry.name || other.harness !== "codex"), entry];
   if (loadProfiles(home).some((profile) => profile.on)) {
     if (!codexSkillAvailability(options)(skillMd)) throw new PackdeckError("the suggested skill is off or its Codex setting could not be checked");
+    // Ask names a skill as its file does now, and apply() writes a setting only for a skill recorded under that name.
+    if (!scanInstalled(options.homes, home).some((skill) => skill.packId === entry.packId && skill.relativePath === entry.relativePath && skill.name === entry.name)) {
+      throw new PackdeckError(`no skill ${entry.name} is recorded at ${entry.relativePath} in ${entry.packId}, so Ask cannot switch it off; use its switch in Skills`);
+    }
     // The plugins are written in between, so the skill is checked again right before its setting is.
     const beforeWrite = (written: string) => {
       options.beforeWrite?.(written);
