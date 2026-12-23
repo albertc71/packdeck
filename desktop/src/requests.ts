@@ -151,7 +151,7 @@ export function createRequests(options: {
       return answer;
     },
     // For work the main process does itself, such as the packdeck command's PATH entry: a quit waits for it as for a
-    // request, since stopping halfway could leave a copy of the user's variables in the temporary folder.
+    // request, since stopping halfway could leave the command in place without its PATH entry or Packdeck's record of it.
     async finish<T>(work: () => Promise<T>): Promise<T> {
       if (quitting) throw new Error("Packdeck is closing.");
       const id = nextId++;

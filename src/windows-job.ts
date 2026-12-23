@@ -212,7 +212,7 @@ const gone = () => {
 process.exit((!session || session === ownSession()) && gone() && gone() && gone() ? 0 : 1);
 `;
 
-const nodeArgs = (script: string) => ["--experimental-ffi", "--disable-warning=ExperimentalWarning", "--input-type=commonjs", "-e", script];
+export const nodeArgs = (script: string) => ["--experimental-ffi", "--disable-warning=ExperimentalWarning", "--input-type=commonjs", "-e", script];
 
 // Variables that change how Node.js itself starts, such as NODE_OPTIONS, or that can stop it.
 const changesNode = (name: string) => /^(NODE_|OPENSSL_)/i.test(name);

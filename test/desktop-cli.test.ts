@@ -3,6 +3,7 @@
 // Electron, scratch Windows PATH file adapter, and intact electronFuses.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -17,14 +18,15 @@ import {
   isDirInPath,
   POSIX_SHIM_MARKER,
   posixPathHint,
+  readWithNode,
   removeCliShim,
   removeDirFromPathValue,
   sha256Hex,
   WIN_SHIM_MARKER,
-  winPathFromExport,
   type CliShimRecord,
   type WinUserPathAdapter,
 } from "../desktop/src/cli-shim.ts";
+import { candidateNode, nodeArgs } from "../src/windows-job.ts";
 import { resolveStandaloneScriptArgv, standaloneJsRuntime } from "../src/hook-runner.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -491,57 +493,51 @@ test("defaultWinPathAdapter uses PACKDECK_WIN_PATH_FILE when set", async (t) => 
   assert.equal(await adapter.read(), "C:\\a;;C:\\b;");
 });
 
-// Intent: a code review of the reg.exe reader: where an administrator blocks registry editing tools, reg.exe refuses to
-// run, and the packdeck command could no longer be installed or removed there.
-test("the Windows PATH is read and written with its kind kept where registry editing tools are blocked", async () => {
+// Intent: the packdeck command can be installed and removed on a PC that limits PowerShell, and the user's variables never
+// reach the disk, where a copy would stay if the app were ended.
+test("the Windows PATH is read by PowerShell, or by the app's own Node.js where PowerShell is limited, and written with its kind kept", async () => {
+  const powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", node = "C:\\App\\node.exe";
   const before = '%USERPROFILE%\\bin;C:\\Städte\\名前;C:\\one "two"';
-  for (const kind of ["String", "ExpandString"]) {
+  for (const limited of [false, true]) for (const kind of ["String", "ExpandString"]) {
+    const ran: string[] = [];
     const written: Array<[string, string | undefined]> = [];
-    const adapter = defaultWinPathAdapter({ SystemRoot: "C:\\Windows", PSModulePath: "C:\\7" }, async (file, args, { env }) => {
-      if (file.endsWith("reg.exe")) throw new Error("ERROR: Registry editing has been disabled by your administrator.");
-      assert.deepEqual([file, env?.PSModulePath], ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", undefined]);
+    const adapter = defaultWinPathAdapter({ SystemRoot: "C:\\Windows", PSModulePath: "C:\\7", NODE_OPTIONS: "--x", API_KEY: "secret" }, async (file, args, { env }) => {
+      ran.push(file);
       const type = /Set-ItemProperty .* -Type (\w+) /.exec(args.at(-1)!)?.[1];
+      assert.deepEqual(env, { SystemRoot: "C:\\Windows", ...(type ? { PACKDECK_NEXT_USER_PATH: `${before};C:\\new` } : {}) });
       if (type) written.push([type, env?.PACKDECK_NEXT_USER_PATH]);
+      else if (limited && file === powershell) throw new Error("Method invocation is supported only on core types in this language mode.");
       return { stdout: type ? "" : `${kind} ${Buffer.from(before, "utf16le").toString("base64")}` };
-    });
+    }, node);
     assert.equal(await adapter.read(), before);
+    assert.deepEqual(ran, limited ? [powershell, node] : [powershell]);
     await adapter.write(`${before};C:\\new`);
     assert.deepEqual(written, [[kind, `${before};C:\\new`]]);
   }
-  const refused = defaultWinPathAdapter({}, async () => { throw new Error("refused"); });
-  await assert.rejects(refused.write("C:\\new"), /could not read your user PATH/);
+  for (const without of [node, null]) {
+    const refused = defaultWinPathAdapter({}, async () => { throw new Error("refused"); }, without);
+    await assert.rejects(refused.write("C:\\new"), /could not read your user PATH/);
+  }
 });
 
 // Intent: installing or removing the packdeck command rewrites the user's Windows PATH, so what is read first must be
-// exactly what the registry holds, whatever other variables sit beside it, or be refused.
-test("the Windows PATH read from a registry export is exactly the one written there, and a cut export is never taken for a shorter one", () => {
-  // A fixed seed, so every run tries the same exports.
-  let seed = 592;
-  const below = (count: number) => {
-    seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
-    return (seed >>> 8) % count;
-  };
-  const pieces = ["C:\\", ";", "%USERPROFILE%", "\\", '"', "名前", "ü", "😀", " ", "\r\n", "[HKEY_CURRENT_USER\\Environment]", "=", "hex(2):00", "bin"];
-  const text = () => Array.from({ length: below(9) }, () => pieces[below(pieces.length)]).join("");
-  const quoted = (value: string) => `"${value.replace(/[\\"]/g, "\\$&")}"`;
-  // As reg.exe writes it: UTF-16 bytes ending in a zero, cut into lines of up to 80 characters.
-  const hex = (kind: string, bytes: Buffer) => `hex${kind}:${[...bytes].map((byte, index) => byte.toString(16).padStart(2, "0") + (index + 1 === bytes.length ? "" : index % 25 === 24 ? ",\\\r\n  " : ",")).join("")}`;
-  const expanding = (value: string) => hex("(2)", Buffer.from(`${value}\0`, "utf16le"));
-  const others = [() => quoted(text()), () => expanding(text()), () => "dword:0000002a", () => hex("", Buffer.from(text())), () => hex("(7)", Buffer.from(`${text()}\0\0`, "utf16le"))];
-  let cuts = 0;
-  for (let round = 0; round < 2_000; round++) {
-    const kind = ["none", "text", "expanding"][round % 3];
-    const value = text();
-    const lines = Array.from({ length: below(4) }, (_, index) => `${quoted(`VAR${index}${text()}`)}=${others[below(others.length)]()}`);
-    if (kind !== "none") lines.splice(below(lines.length + 1), 0, `"${["Path", "PATH", "path"][below(3)]}"=${kind === "text" ? quoted(value) : expanding(value)}`);
-    const inside = below(4) === 0 ? '[HKEY_CURRENT_USER\\Environment\\Other]\r\n"Path"="C:\\\\other"\r\n\r\n' : "";
-    const whole = `\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Environment]\r\n${lines.map((line) => `${line}\r\n`).join("")}\r\n`;
-    const expected = kind === "none" ? undefined : { value, expand: kind === "expanding" };
-    assert.deepEqual(winPathFromExport(whole + inside), expected, whole);
-    for (let tried = 0; tried < 5; tried++, cuts++) assert.throws(() => winPathFromExport(whole.slice(0, below(whole.length))), /could not read your user PATH/, whole);
+// exactly what the registry holds, or be refused. The values sit in a key of this test's own.
+const ownNode = candidateNode(process.versions, process.execPath, undefined);
+test("the app's Node.js reads a Path from the Windows registry exactly as it is there", { skip: (process.platform !== "win32" && "only Windows has a registry") || (!ownNode && "this Node.js has no node:ffi") }, (t) => {
+  const key = `Software\\packdeck-test-${randomUUID()}`;
+  const reg = (...args: string[]) => assert.equal(spawnSync("reg.exe", args, { windowsHide: true }).status, 0, args.join(" "));
+  const read = () => spawnSync(ownNode!, nodeArgs(readWithNode(key)), { encoding: "utf8", windowsHide: true });
+  t.after(() => reg("delete", `HKCU\\${key}`, "/f"));
+  assert.equal(read().stdout, "none");
+  for (const [type, kind] of [["REG_SZ", "String"], ["REG_EXPAND_SZ", "ExpandString"]]) {
+    for (const value of ["C:\\bin", "%USERPROFILE%\\bin;C:\\Städte\\名前 😀;;", 'C:\\one "two";\\\\server\\x\\', "x".repeat(30_000)]) {
+      reg("add", `HKCU\\${key}`, "/v", "PATH", "/t", type, "/d", value, "/f");
+      const { stdout } = read();
+      assert.deepEqual([stdout.split(" ")[0], Buffer.from(stdout.split(" ")[1], "base64").toString("utf16le")], [kind, value]);
+    }
   }
-  assert.equal(cuts, 10_000);
-  assert.throws(() => winPathFromExport('Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Environment]\r\n"Path"=dword:00000001\r\n\r\n'), /could not read/);
+  reg("add", `HKCU\\${key}`, "/v", "Path", "/t", "REG_DWORD", "/d", "1", "/f");
+  assert.notEqual(read().status, 0);
 });
 
 // Intent: the Windows app carries Node.js's own signed node.exe, unchanged, or is not built.

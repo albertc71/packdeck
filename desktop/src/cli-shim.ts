@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { candidateNode, nodeArgs } from "../../src/windows-job.ts";
 import type { DesktopTarget } from "./cli-mode.ts";
 
 const execFileAsync = promisify(execFile);
@@ -271,48 +271,7 @@ export interface WinUserPath {
 
 const unread = () => new Error("Packdeck could not read your user PATH from the Windows registry");
 
-// Reads Path from what reg.exe exports of HKCU\Environment; undefined when the user has none. The whole key is read
-// entry by entry, and one this does not know, or a Path that is not text, is an error: a Path taken for missing or
-// read in part would be written back without the rest.
-export function winPathFromExport(text: string): WinUserPath | undefined {
-  const start = /^\uFEFF?Windows Registry Editor Version 5\.00\r\n\r\n\[HKEY_CURRENT_USER\\Environment\]\r\n/i.exec(text);
-  if (!start) throw unread();
-  const entry = /(?:@|"((?:[^"\\]|\\[^])*)")=(?:"((?:[^"\\]|\\[^])*)"|dword:[0-9a-f]{8}|hex(?:\(([0-9a-f]+)\))?:((?:[0-9a-f]{2}|,|\\\r\n *)*))\r\n/iy;
-  const plain = (value: string) => value.replace(/\\([^])/g, "$1");
-  let found: WinUserPath | undefined;
-  let end = entry.lastIndex = start[0].length;
-  for (let item = entry.exec(text); item; item = entry.exec(text)) {
-    end = entry.lastIndex;
-    if (item[1] === undefined || plain(item[1]).toLowerCase() !== "path") continue;
-    if (item[2] !== undefined) found = { value: plain(item[2]), expand: false };
-    // hex(2) is REG_EXPAND_SZ: UTF-16 with the zero that ends it.
-    else if (item[3] === "2") found = { value: Buffer.from(item[4].replace(/[^0-9a-f]/gi, ""), "hex").toString("utf16le").replace(/\0+$/, ""), expand: true };
-    else throw unread();
-  }
-  // Keys inside this one follow it after an empty line.
-  if (!/^\r\n(?:$|\r\n|\[)/.test(text.slice(end))) throw unread();
-  return found;
-}
-
 const system32 = (env: NodeJS.ProcessEnv, name: string) => path.win32.join(env.SystemRoot ?? "C:\\Windows", "System32", name);
-
-// reg.exe prints in the PC's own code page, which loses characters, and PowerShell cmdlets give Path with its variables
-// already filled in; the exported file has the exact text and kind. It also holds the user's other variables, so it is
-// kept in a folder of its own and removed at once.
-async function readWinUserPath(env: NodeJS.ProcessEnv, run: RunProgram): Promise<WinUserPath | undefined> {
-  const folder = await fs.promises.mkdtemp(path.join(os.tmpdir(), "packdeck-path-"));
-  try {
-    const file = path.join(folder, "environment.reg");
-    try {
-      await run(system32(env, "reg.exe"), ["export", "HKCU\\Environment", file, "/y"], {});
-    } catch {
-      return await readWinUserPathWithPowerShell(env, run);
-    }
-    return winPathFromExport(await fs.promises.readFile(file, "utf16le"));
-  } finally {
-    await fs.promises.rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  }
-}
 
 // No variable but the given ones goes to PowerShell: a PSModulePath from PowerShell 7 can keep Windows PowerShell from
 // loading its own cmdlets.
@@ -321,21 +280,39 @@ const runPowerShell = (env: NodeJS.ProcessEnv, run: RunProgram, script: string, 
     env: { SystemRoot: env.SystemRoot ?? "C:\\Windows", ...variables },
   });
 
-// reg.exe refuses to run where an administrator blocks registry editing tools; the .NET calls here still work there,
-// unless PowerShell is limited too. The text comes as base64, since PowerShell prints in the PC's own code page.
-async function readWinUserPathWithPowerShell(env: NodeJS.ProcessEnv, run: RunProgram): Promise<WinUserPath | undefined> {
-  const script = "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment'); if ($null -eq $key -or $key.GetValueNames() -notcontains 'Path') { [Console]::Write('none') } else { [Console]::Write([string]$key.GetValueKind('Path') + ' ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)))) }";
-  const { stdout } = await runPowerShell(env, run, script).catch(() => { throw unread(); });
+// The value goes from the registry to Packdeck through a pipe, as base64 since PowerShell prints in the PC's own code
+// page. No file is written: an export would leave the user's other variables on the disk if the app were ended.
+const readWithPowerShell = "$key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment'); if ($null -eq $key -or $key.GetValueNames() -notcontains 'Path') { [Console]::Write('none') } else { [Console]::Write([string]$key.GetValueKind('Path') + ' ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes([string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)))) }";
+
+// The same answer from Node.js, for a PC that limits PowerShell: cmdlets the limit allows give Path with its variables
+// already filled in.
+export const readWithNode = (key: string) => `const { functions } = require("node:ffi").dlopen("advapi32.dll", { RegGetValueW: { return: "uint32", arguments: ["pointer", "pointer", "pointer", "uint32", "pointer", "pointer", "pointer"] } });
+const wide = (text) => Buffer.from(text + String.fromCharCode(0), "utf16le"), kind = Buffer.alloc(4), size = Buffer.alloc(4), data = Buffer.alloc(1 << 20);
+size.writeUInt32LE(data.length);
+// HKEY_CURRENT_USER; text of either kind, its variables not filled in, always ending in one zero.
+const code = functions.RegGetValueW(0xffffffff80000001n, wide(${JSON.stringify(key)}), wide("Path"), 0x10000006, kind, data, size);
+// ERROR_FILE_NOT_FOUND
+if (code !== 0 && code !== 2) throw new Error("Windows error " + code);
+process.stdout.write(code ? "none" : (kind.readUInt32LE(0) === 2 ? "ExpandString " : "String ") + data.toString("base64", 0, size.readUInt32LE(0) - 2));
+`;
+
+const carriedNode = () => candidateNode(process.versions, process.execPath, (process as { resourcesPath?: string }).resourcesPath);
+
+async function readWinUserPath(env: NodeJS.ProcessEnv, run: RunProgram, node: string | null): Promise<WinUserPath | undefined> {
+  const { stdout } = await runPowerShell(env, run, readWithPowerShell).catch((error) => {
+    if (!node) throw error;
+    return run(node, nodeArgs(readWithNode("Environment")), { env: { SystemRoot: env.SystemRoot ?? "C:\\Windows" } });
+  }).catch(() => { throw unread(); });
   const found = /^(?:none|(String|ExpandString) ([A-Za-z0-9+/]*={0,2}))$/.exec(stdout);
   if (!found) throw unread();
   return found[1] ? { value: Buffer.from(found[2], "base64").toString("utf16le"), expand: found[1] === "ExpandString" } : undefined;
 }
 
-// Reads and changes only HKCU\Environment\Path, with Windows' own commands: PowerShell under Constrained Language Mode
-// refuses .NET calls. Nothing can then tell open programs about the change, so only programs started after the next
+// Reads and changes only HKCU\Environment\Path. The change uses a cmdlet, since PowerShell under Constrained Language Mode
+// refuses .NET calls; nothing can then tell open programs about the change, so only programs started after the next
 // sign-in are sure to see it.
 // PACKDECK_WIN_PATH_FILE directs reads/writes to a scratch file so automated tests never touch the runner's registry.
-export function defaultWinPathAdapter(env: NodeJS.ProcessEnv = process.env, run = runProgram): WinUserPathAdapter {
+export function defaultWinPathAdapter(env: NodeJS.ProcessEnv = process.env, run = runProgram, node = carriedNode()): WinUserPathAdapter {
   const file = env.PACKDECK_WIN_PATH_FILE?.trim();
   if (file) {
     return {
@@ -357,10 +334,10 @@ export function defaultWinPathAdapter(env: NodeJS.ProcessEnv = process.env, run 
   }
   return {
     async read(): Promise<string> {
-      return (await readWinUserPath(env, run))?.value ?? "";
+      return (await readWinUserPath(env, run, node))?.value ?? "";
     },
     async write(next: string): Promise<void> {
-      const type = (await readWinUserPath(env, run))?.expand === false ? "String" : "ExpandString";
+      const type = (await readWinUserPath(env, run, node))?.expand === false ? "String" : "ExpandString";
       // The value goes through the environment, never the command line, so it cannot be read as PowerShell.
       await runPowerShell(env, run, `Set-ItemProperty -LiteralPath 'HKCU:\\Environment' -Name Path -Type ${type} -Value ([string]$env:PACKDECK_NEXT_USER_PATH)`, { PACKDECK_NEXT_USER_PATH: next });
     },
