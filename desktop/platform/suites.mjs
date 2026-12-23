@@ -8,6 +8,8 @@ const sourceOnly = new Map([
   ["a switch and each file change reach a large library's panel as changes alone, equal to a fresh read", 'records in a built file of the unpacked app'],
   ['after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk', "records in a built file of the unpacked app, and finds the engine's process in /proc"],
   ['crew badges, Loadout, Codex states and servers switched together show what a fresh read of the files gives', 'records in a built file of the unpacked app'],
+  ['a relaunch shows the last library locked, then the library as it is on disk with its switches working', 'holds a built file of the unpacked app'],
+  ["a failed check takes the last library away, and a damaged copy or another home's is never shown", 'holds a built file of the unpacked app'],
 ]);
 const windowsOnly = new Map([
   ['Ask can open the same private store during another Windows first-use setup', ''],

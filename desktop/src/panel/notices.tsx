@@ -31,7 +31,7 @@ export function Notices() {
   }
   return (
     <div id="messages" aria-live="polite" className="flex max-h-[35vh] shrink-0 flex-col gap-1.5 overflow-auto px-[18px] pb-2.5 empty:p-0">
-      {state.busy && state.data && state.activity ? (
+      {state.busy && state.data && !state.unchecked && state.activity ? (
         <div
           key="activity"
           role="status"

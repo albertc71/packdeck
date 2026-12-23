@@ -27,14 +27,21 @@ ipcMain.handle = (channel, answer) => handle(channel, async (event, ...args) => 
   }
 });
 
-// Runs in the window: ready means the first library is drawn and the window is no longer busy.
+// Runs in the window: shown means the first library is drawn, and ready that the window is also no longer busy.
 const ready = `new Promise((resolve) => {
-  const isReady = () => document.querySelector('#app[aria-busy="false"]') && document.querySelector("#content button");
+  let shown;
+  const now = () => performance.timeOrigin + performance.now();
+  const isReady = () => {
+    if (!document.querySelector("#content button")) return false;
+    // The same two steps as for ready below, so the two compare: the drawing is on screen once they have run.
+    if (!shown) shown = new Promise((drawn) => requestAnimationFrame(() => setTimeout(() => drawn(now()))));
+    return document.querySelector('#app[aria-busy="false"]');
+  };
   const painted = () => requestAnimationFrame(() => setTimeout(() => {
-    const ready = performance.timeOrigin + performance.now();
+    const ready = now();
     new PerformanceObserver((list) => {
       const first = list.getEntriesByName("first-paint")[0];
-      if (first) resolve({ ready, paint: performance.timeOrigin + first.startTime });
+      if (first) void shown.then((at) => resolve({ ready, shown: Math.min(at, ready), paint: performance.timeOrigin + first.startTime }));
     }).observe({ type: "paint", buffered: true });
   }));
   if (isReady()) return painted();
@@ -50,7 +57,7 @@ app.on("web-contents-created", (_event, contents) => {
   };
   contents.once("dom-ready", () => {
     contents.executeJavaScript(ready).then(
-      (at) => { start = { ready: at.ready - startedAt, paint: at.paint - startedAt }; },
+      (at) => { start = { ready: at.ready - startedAt, shown: at.shown - startedAt, paint: at.paint - startedAt }; },
       (error) => { failure = error.message; },
     );
   });
