@@ -12,7 +12,7 @@ import { packDir } from "../src/paths.ts";
 import { discoverSkills } from "../src/skills.ts";
 import { INSTALLED_AUTHOR, loadPack, savePack } from "../src/store.ts";
 import type { SkillRecord } from "../src/types.ts";
-import { chooseFilter, setup, waitForDom, waitForResults } from "./panel-setup.ts";
+import { chooseFilter, setup, waitForDom, waitForResults, openAgentSwitches } from "./panel-setup.ts";
 
 // A standard Windows account cannot make file links; the linked pack.json cases then go and the rest still run.
 function canLinkFiles(t: TestContext, root: string): boolean {
@@ -429,9 +429,7 @@ function verifyRows(panel: LargePanel, expected: ExpectedSkill[], grid: boolean,
       assert.equal(copy?.name, skill.name, context);
       assert.equal(copy?.relativePath, skill.folder, context);
       assert.equal(copy?.states[0].status, skill.on ? "on" : "off-packdeck", context);
-      const agent = row.querySelector('button[aria-pressed]')!;
-      assert.equal(agent.getAttribute("aria-pressed"), String(skill.on), context);
-      assert.equal(agent.getAttribute("aria-label"), `Toggle ${skill.name} for Codex: currently Codex ${skill.on ? "on" : "off"}`, context);
+      assert.doesNotMatch([...row.querySelectorAll('[data-slot="badge"]')].map((node) => node.textContent).join(" "), /Codex/, `${context}: Codex follows the switch`);
     } else {
       const pack = engine.packs.find((entry) => entry.id === skill.pack);
       assert.equal(pack?.skills.find((entry) => entry.relativePath === skill.folder)?.name, skill.name, context);
@@ -448,7 +446,15 @@ async function clickSwitch(panel: LargePanel, row: HTMLElement, agent: boolean) 
     ? { name: "packdeck.installed.toggle", input: { pack: skill.pack, path: skill.folder, enabled, ...(agent ? { harness: "codex" } : {}) } }
     : { name: "packdeck.skill.switch", input: { pack: skill.pack, name: skill.name, enabled } };
   const start = panel.calls.length;
-  row.querySelector<HTMLButtonElement>(agent ? 'button[aria-pressed]' : 'button[role="switch"]')!.click();
+  if (agent) {
+    const control = (await openAgentSwitches(panel.doc, row)).find("Codex")!;
+    assert.equal(control.getAttribute("aria-label"), `Toggle ${skill.name} for Codex`);
+    assert.equal(control.getAttribute("aria-checked"), String(skill.on));
+    control.click();
+    await panel.idle();
+    panel.button("Close inspector").click();
+    await waitForDom(panel.doc, "the inspector to close", () => !panel.doc.querySelector(".inspector-drawer"));
+  } else row.querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
   await panel.idle();
   const writes = panel.calls.slice(start).filter(({ name }) => !["packdeck.read", "packdeck.snapshot", "packdeck.parts", "packdeck.draft.list"].includes(name));
   assert.deepEqual(writes, [expected], skill.key);
@@ -522,6 +528,7 @@ test("seeded browsing and sorting send each switch request for the displayed ski
     verify(key);
   }
 
+  const installedRow = (row: HTMLElement) => row.dataset.skillKey!.startsWith("installed:");
   const pick = (values: string[]) => values[random(values.length)]!;
   for (let sequence = 0; sequence < 12; sequence++) {
     await clear();
@@ -532,7 +539,7 @@ test("seeded browsing and sorting send each switch request for the displayed ski
         : pick(["search", "scroll", "layout", "master", "individual", "clear", "status"]);
       const message = `sequence ${sequence}, step ${step}, ${op}`;
       if ((!expected().length && ["scroll", "master", "individual"].includes(op)) ||
-          (op === "individual" && !rows().some((row) => row.querySelector("button[aria-pressed]")))) {
+          (op === "individual" && !rows().some(installedRow))) {
         await clear();
         verify(`${message} after clear`);
       }
@@ -547,8 +554,8 @@ test("seeded browsing and sorting send each switch request for the displayed ski
         case "scroll": await scroll(1 + random(Math.ceil(expected().length / (grid ? 2 : 1)))); break;
         default: {
           const perAgent = op === "individual";
-          if (perAgent && !rows().some((row) => row.querySelector("button[aria-pressed]"))) await scroll(1);
-          const choices = rows().filter((row) => !perAgent || row.querySelector("button[aria-pressed]"));
+          if (perAgent && !rows().some(installedRow)) await scroll(1);
+          const choices = rows().filter((row) => !perAgent || installedRow(row));
           assert.ok(choices.length, message);
           await clickSwitch(panel, choices[random(choices.length)]!, perAgent);
         }
@@ -588,7 +595,7 @@ test("both layouts mount a window, expose visual row numbers and reach every ski
     else {
       assert.equal(table()?.tagName, "TABLE");
       assert.equal(table()?.style.tableLayout, "fixed");
-      assert.equal(table()?.querySelectorAll("colgroup col").length, 4);
+      assert.equal(table()?.querySelectorAll("colgroup col").length, 3);
       assert.ok(table()?.querySelector("tr[aria-hidden=true]"));
     }
     const seen = new Set<string>();
@@ -642,12 +649,12 @@ test("a second width during scroll correction keeps the focused card at its orig
   resize(960);
   nav("skills");
   await scroll(12, 23);
-  const agent = () => results().querySelector<HTMLButtonElement>('[data-focus-key="skill-agent:codex:installed:codex:audit-033"]')!;
-  agent().focus();
+  const control = () => results().querySelector<HTMLButtonElement>('[data-focus-key="skill-terminal:installed:codex:audit-033"]')!;
+  control().focus();
   resize(650, 520);
   await waitForDom(doc, "the final single-column layout", () => table()?.getAttribute("aria-rowcount") === "64");
-  const row = agent().closest<HTMLElement>("[aria-rowindex]")!;
-  assert.ok(doc.activeElement === agent());
+  const row = control().closest<HTMLElement>("[aria-rowindex]")!;
+  assert.ok(doc.activeElement === control());
   assert.equal(row.getAttribute("aria-rowindex"), "34");
   assert.equal(results().scrollTop - 14 - parseFloat(row.style.top), 23);
 });
@@ -657,17 +664,17 @@ test("grid reflow keeps the exact focused control and anchors the focused or ins
   const { doc, nav, scroll, results, resize, table, button, type, idle } = await largePanel(t);
   nav("skills");
   await scroll(17, 23);
-  const key = "skill-agent:codex:installed:codex:audit-033";
-  const agent = () => results().querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!;
-  assert.equal(agent().closest("[aria-rowindex]")?.getAttribute("aria-rowindex"), "17");
-  agent().focus();
+  const key = "skill-terminal:installed:codex:audit-033";
+  const control = () => results().querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!;
+  assert.equal(control().closest("[aria-rowindex]")?.getAttribute("aria-rowindex"), "17");
+  control().focus();
   // A shrinking scroll range can change the DOM position before ResizeObserver reports the new width.
   results().scrollTop = 0;
   resize(960);
   await waitForDom(doc, "three columns after reflow", () => table()?.getAttribute("aria-rowcount") === "22");
-  const row = agent().closest<HTMLElement>("[aria-rowindex]")!;
+  const row = control().closest<HTMLElement>("[aria-rowindex]")!;
   assert.equal(row.getAttribute("aria-rowindex"), "12");
-  assert.ok(doc.activeElement === agent(), "the exact Codex button regains focus");
+  assert.ok(doc.activeElement === control(), "the exact Test button regains focus");
   assert.equal(results().scrollTop - 14 - parseFloat(row.style.top), 23);
 
   // Opening from the palette leaves no list control focused. On returning to two columns, 034 splits from 033.
@@ -686,7 +693,7 @@ test("grid reflow keeps the exact focused control and anchors the focused or ins
   assert.equal(results().scrollTop - 14 - parseFloat(inspected.style.top), 23);
 });
 
-// approved plan: faster lists. At these widths each badge takes a separate 20px line with a 4px gap.
+// approved plan: faster lists. At these widths a card gives each badge a 20px line, and a row fits them on two, 4px apart.
 test("narrow cards and compact cells wrap all tags and reserve their full height", async (t) => {
   const { nav, rows, requests, button, idle, table } = await largePanel(t);
   const tags = ["documentation-review", "cross-platform-tests", "backward-compatibility", "deployment-readiness"];
@@ -702,7 +709,7 @@ test("narrow cards and compact cells wrap all tags and reserve their full height
     assert.ok(badges[0].parentElement!.classList.contains("flex-wrap"));
     const height = grid ? rows()[0].closest<HTMLElement>('[role="row"]')!.style.height
       : table()!.style.getPropertyValue("--skill-height");
-    assert.equal(parseFloat(height), grid ? 159 + 6 + wrapped : 18 + 20 + 6 + 16 + 6 + wrapped + 18);
+    assert.equal(parseFloat(height), grid ? 28 + 20 + 6 + 20 + 6 + 36 + 6 + wrapped : 18 + 20 + 6 + 2 * 20 + 4 + 18);
   }
 });
 
@@ -822,8 +829,8 @@ test("an independent switch renders one row and inspecting it leaves other rows 
     if (!grid) button("Compact List").click();
     const before = rows();
     await waitForDom(doc, "the mounted descriptions", () => before.every((row) => row.querySelector('[title^="Review changes in "]')));
-    const writeControls = before.flatMap((row) => [...row.querySelectorAll<HTMLElement>('[data-focus-key^="skill-switch:"], [data-focus-key^="skill-agent:"]')]);
-    const readControls = before.flatMap((row) => [...row.querySelectorAll<HTMLElement>('[data-focus-key^="skill-select:"], [data-focus-key^="skill-inspect:"], [data-focus-key^="skill-tags:"]')]);
+    const writeControls = before.flatMap((row) => [...row.querySelectorAll<HTMLElement>('[data-focus-key^="skill-switch:"]')]);
+    const readControls = before.flatMap((row) => [...row.querySelectorAll<HTMLElement>('[data-focus-key^="skill-select:"], [data-focus-key^="skill-inspect:"], [data-focus-key^="skill-terminal:"]')]);
     const controls = [...writeControls, ...readControls];
     const props = before.map(rowProps);
     const rendered = () => rows().filter((row, i) => rowProps(row) !== props[i]).map((row) => row.dataset.skillKey);
@@ -1147,10 +1154,10 @@ test("after any seeded run of skill and record changes, a scan shows and saves w
 });
 
 // approved plan: faster lists. Filtering out the tallest skill must not change the row geometry.
-test("a seven-agent folder reserves space for every switch in both layouts", async (t) => {
-  const { doc, nav, button } = await setup(t, undefined, (dir) => {
+test("a seven-agent folder reserves space for every agent it names in both layouts", async (t) => {
+  const { doc, nav, button, requests } = await setup(t, undefined, (dir) => {
     const root = path.join(dir, "shared");
-    writeSkill(path.join(root, "check-api"), "check-api");
+    writeSkill(path.join(root, "check-api-compatibility-before-release"), "check-api-compatibility-before-release");
     for (const agent of ["pi", "copilot", "kimi", "opencode"]) fs.mkdirSync(path.join(dir, agent));
     return { homes: {
       packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"),
@@ -1160,36 +1167,38 @@ test("a seven-agent folder reserves space for every switch in both layouts", asy
         configHarnesses: ["codex", "grok", "pi"] }],
     } };
   });
+  // User request (fewer controls on Skills): only agents that do not follow the skill's main switch are named on it.
+  const off = ["codex", "grok", "pi"];
+  for (const harness of off) requests["packdeck.installed.toggle"]({ pack: "installed:agents", path: "check-api-compatibility-before-release", enabled: false, harness });
+  button("Refresh").click();
   nav("skills");
   const results = doc.querySelector<HTMLElement>(".skill-results")!;
   Object.defineProperties(results, {
-    clientWidth: { value: 520 }, clientHeight: { value: 260 }, scrollTop: { value: 0, writable: true },
+    clientWidth: { value: 250 }, clientHeight: { value: 260 }, scrollTop: { value: 0, writable: true },
   });
   results.dispatchEvent(new doc.defaultView!.Event("scroll"));
   await waitForDom(doc, "the measured five-row window", () =>
     results.querySelector('[aria-rowcount="5"]') && results.querySelectorAll("[data-skill-key]").length < 5);
   for (const grid of [true, false]) {
     if (!grid) button("Compact List").click();
-    const shared = results.querySelector<HTMLElement>('[data-skill-key="installed:agents:check-api"]')!;
-    assert.deepEqual([...shared.querySelectorAll("button[aria-pressed]")].map((node) => node.querySelector(".truncate")?.textContent), [
-      "Codex", "Antigravity", "Grok", "Pi", "Copilot", "Kimi", "OpenCode",
-    ]);
-    assert.doesNotMatch(shared.textContent!, /Disabling marked agents moves a shared folder\./);
-    for (const label of ["Antigravity", "Copilot", "Kimi", "OpenCode"]) {
-      const chip = [...shared.querySelectorAll<HTMLButtonElement>("button[aria-pressed]")].find((node) => node.querySelector(".truncate")?.textContent === label)!;
-      assert.equal(chip.getAttribute("title"), null);
-      assert.match(chip.getAttribute("aria-label") ?? "", /Disabling marked agents moves a shared folder\./);
-    }
+    const shared = results.querySelector<HTMLElement>('[data-skill-key="installed:agents:check-api-compatibility-before-release"]')!;
+    assert.deepEqual([...shared.querySelectorAll('[data-slot="badge"]')].map((node) => node.textContent), ["Codex off", "Grok off", "Pi off"]);
+    assert.match(shared.textContent!, /4\/7 on/);
     const height = () => grid ? results.querySelector<HTMLElement>('[role="row"]')!.style.height
       : results.querySelector("table")!.style.getPropertyValue("--skill-height");
     const before = height();
-    // A warning icon widens four of the seven switches, so the list's agent column needs five 24px lines of them
-    // with 4px between, inside the row's 18px of padding, while the grid card reserves two 24px agent lines
-    // without the removed per-card warning line (187px at 520px container width).
-    assert.ok(parseFloat(before) >= (grid ? 185 : 5 * 24 + 4 * 4 + 18));
+    // The source and three badges take at least three 20px lines, 6px apart: beside the Test button on a card, and
+    // under the long name in a row. Any other skill here needs two.
+    assert.ok(parseFloat(before) >= (grid ? 28 + 20 + 6 + 3 * 20 + 2 * 6 + 6 + 36 : 18 + 3 * 20 + 2 * 6 + 18), before);
     await chooseFilter(doc, "Filter by source", "local");
     assert.ok(!shared.isConnected);
     assert.equal(height(), before);
     await chooseFilter(doc, "Filter by source", "all");
   }
+  const { switches } = await openAgentSwitches(doc, results.querySelector('[data-skill-key="installed:agents:check-api-compatibility-before-release"]')!);
+  assert.deepEqual(switches().map((node) => node.getAttribute("aria-label")!.split(". ")[0]!.split(" for ")[1]), [
+    "Codex", "Antigravity", "Grok", "Pi", "Copilot", "Kimi", "OpenCode",
+  ]);
+  assert.deepEqual(switches().filter((node) => /moves a shared folder\. Moves shared folder; also turns off /.test(node.getAttribute("aria-label")!)).map((node) => node.getAttribute("aria-label")!.split(". ")[0]!.split(" for ")[1]),
+    ["Antigravity", "Copilot", "Kimi", "OpenCode"], "a switch that moves the folder names the agents it reaches");
 });

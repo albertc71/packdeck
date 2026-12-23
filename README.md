@@ -79,7 +79,7 @@ The screenshots show the desktop app with sample skills, profiles and packs in a
 
 ### The Skills hub
 
-Skills, hooks, subagents, MCP servers and supported custom commands all live in one place. A switcher at the top moves between Skills, Hooks, Subagents, MCP, Commands, Third-party plugins and Instructions. You can view items as a grid of cards or a compact list, narrow them with the collapsible Filters popovers, tag them, use the Quick Profile Pills and act on several at once. If an agent would load the same item twice, or one copy shadows another, the hub warns you and offers a one-click Deduplicate.
+Skills, hooks, subagents, MCP servers and supported custom commands all live in one place. A switcher at the top moves between Skills, Hooks, Subagents, MCP, Commands, Third-party plugins and Instructions. Subagents, MCP and Commands appear once you have one. MCP also stays while Packdeck cannot read its record of the servers it switched off. You can view items as a grid of cards or a compact list, narrow them with the collapsible Filters popovers, tag them, use the Quick Profile Pills and act on several at once. If an agent would load the same item twice, or one copy shadows another, the hub warns you and offers a one-click Deduplicate.
 
 <img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
 
@@ -92,9 +92,9 @@ Some tabs have rules of their own:
 
 ### Switching a skill for one agent
 
-Each skill installed for an agent has a chip for that agent, and pressing it switches the skill for that agent alone. The exception is a chip marked with a warning. Its switch moves a shared folder, which also turns the skill off for every other agent that reads that folder.
+Open a skill installed for an agent and choose **Agents & Security**. Each agent has its own switch there, which switches the skill for that agent alone. The exception is a switch marked with a warning. It moves a shared folder, which also turns the skill off for every other agent that reads that folder.
 
-On a library skill the chips are read-only and show each agent's state. You only see chips for agents whose folder Packdeck found on this computer. After a switch, Packdeck tells you which agent needs a reload.
+You only see agents whose folder Packdeck found on this computer. In the hub, a skill names an agent only when that agent does not follow the skill's main switch. After a switch, a notice above the page tells you which agent needs a reload.
 
 ### Profiles
 
@@ -122,7 +122,7 @@ When you merge an import, parts the preview does not ask about keep loading from
 
 ### Batch switching
 
-Tick several skills, hooks or subagents, then use the batch toolbar to Enable, Disable or tag them, or to add them to a profile. Batch Enable never approves library hooks for you and never toggles hooks enforced by policy. If another agent also reads a skill's folder, the tooltip on its shared agent chip warns you before a switch moves that folder.
+Point at a skill, or reach it with Tab, to show its tick box. Tick several skills, hooks or subagents, then use the batch toolbar to Enable, Disable or tag them, or to add them to a profile. Batch Enable never approves library hooks for you and never toggles hooks enforced by policy. If another agent also reads a skill's folder, a warning beside that agent's switch tells you when you open the skill, before a switch moves that folder.
 
 ### The Inspector
 
@@ -137,7 +137,7 @@ Opening a hook gives you:
 - Approve and Deny, tied to the hook's hash.
 - **Test Run**, which shows a preview before it runs anything. You choose the dialect, an event preset and a scratch or custom folder, edit the stdin JSON and see the scrubbed list of environment variables. Run and Stop control the test. Afterwards you get the parsed verdict, stdout and stderr, and a diff of the files changed in the scratch folder.
 
-Skill and agent cards, and their Inspector drawers, also have a **Test in terminal** button. Pick any detected agent CLI (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi` or `opencode`) and a workspace directory, check or edit the command and test prompt it fills in, and launch it in your own terminal app. Packdeck does not embed a PTY or touch credentials. If a CLI is missing, **Copy command** copies the command instead.
+Agent cards, and the Inspector drawers of skills and agents, also have a **Test in terminal** button. A skill in the hub has a **Test** button that does the same, shown when you point at the skill or reach it with Tab. Pick any detected agent CLI (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi` or `opencode`) and a workspace directory, check or edit the command and test prompt it fills in, and launch it in your own terminal app. Packdeck does not embed a PTY or touch credentials. If a CLI is missing, **Copy command** copies the command instead.
 
 ### The rest of the app
 
@@ -308,7 +308,7 @@ Sometimes another skill's switch is what holds a skill off for an agent. The ins
 Grok Build has one more case. If a folder it reads holds another skill with the same name that Packdeck does not manage, switching the library skill off would switch that one off too, so Packdeck does not do it. Grok Build's own settings then decide that name:
 
 - While they leave it on, the skill shows **Grok kept on** instead of off, and its main switch shows what you asked for.
-- While they switch it off, the skill shows Grok off. Switching it on takes out an entry Packdeck wrote there and leaves one it did not write.
+- While they switch it off, the skill shows Grok off, unless its main switch is off too and Packdeck wrote that entry. Switching it on takes out an entry Packdeck wrote there and leaves one it did not write.
 
 #### What you can do in the app
 

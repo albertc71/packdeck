@@ -16,7 +16,6 @@ import {
   SearchIcon,
   ServerIcon,
   Table2Icon,
-  TagIcon,
   TerminalIcon,
   TriangleAlertIcon,
   WebhookIcon,
@@ -31,7 +30,6 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 import { Toggle } from "@/components/ui/toggle"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
 import { AgentsView } from "./agents-view"
 import { CommandsView } from "./commands-view"
@@ -47,11 +45,12 @@ import {
   grokOnly,
   agentStatusText,
   count,
+  followsSwitch,
+  hubTabShown,
   packSwitchState,
   NO_READER_NOTE,
   readerless,
   restorable,
-  SHARED_FOLDER_WARNING,
   skillSwitchText,
   tagBadgeClass,
   type CatalogSkill,
@@ -170,7 +169,7 @@ export function Skills() {
         aria-label="Catalog sections"
         className="hub-switcher flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-background px-[18px] py-2"
       >
-        {hubTabs.map(([id, label, Icon, n, attention]) => {
+        {hubTabs.filter(([id, , , n]) => hubTabShown(id, n, hubTab, id === "mcp" && Boolean(state.data?.mcpStashError))).map(([id, label, Icon, n, attention]) => {
           const active = hubTab === id
           return (
             <Button
@@ -321,6 +320,11 @@ const AllSkills = React.memo(function AllSkills({ search, setSearch }: { search:
   )
 })
 
+// Hidden by opacity alone, so the space stays, Tab still reaches the control and a screen reader still names it.
+// Without a pointer that hovers, such as a touch screen, there is no way to ask, so it always shows.
+const onRequest = "opacity-0 transition-opacity duration-100 group-hover/skill:opacity-100 group-has-focus-visible/skill:opacity-100 [@media(hover:none)]:opacity-100"
+const untilRequest = "transition-opacity duration-100 group-hover/skill:opacity-0 group-has-focus-visible/skill:opacity-0 group-data-selecting/results:opacity-0 [@media(hover:none)]:opacity-0"
+
 // Only the controls subscribe so a request can lock every visible skill without redrawing its row.
 const SkillBusy = React.createContext(false)
 
@@ -357,7 +361,7 @@ const SkillResults = React.memo(function SkillResults({
     let next = 0
     const spaceTo = (row: number) => {
       if (row > next) body.push(
-        <tr key={`gap-${next}-${row}`} aria-hidden="true"><td colSpan={4} className="p-0" style={{ height: (row - next) * height }} /></tr>
+        <tr key={`gap-${next}-${row}`} aria-hidden="true"><td colSpan={3} className="p-0" style={{ height: (row - next) * height }} /></tr>
       )
     }
     for (const row of rows) {
@@ -369,7 +373,7 @@ const SkillResults = React.memo(function SkillResults({
   }
 
   return (
-    <div ref={ref} onScroll={measure} className="skill-results min-h-36 flex-1 overflow-auto bg-surface px-[18px] py-3.5 [overflow-anchor:none]">
+    <div ref={ref} onScroll={measure} data-selecting={selected.size ? "" : undefined} className="skill-results group/results min-h-36 flex-1 overflow-auto bg-surface px-[18px] py-3.5 [overflow-anchor:none]">
       {!items.length ? children : grid ? (
         <div role="table" aria-rowcount={count} className="relative" style={{ height: total }}>
           {rows.map((row) => (
@@ -385,8 +389,7 @@ const SkillResults = React.memo(function SkillResults({
           <Table aria-rowcount={count} style={{ tableLayout: "fixed", "--skill-height": `${height}px` } as React.CSSProperties}>
             <colgroup>
               <col style={{ width: selectionWidth }} />
-              <col style={{ width: `calc(60% - ${selectionWidth + switchWidth}px)` }} />
-              <col style={{ width: "40%" }} />
+              <col />
               <col style={{ width: switchWidth }} />
             </colgroup>
             <TableBody>{body}</TableBody>
@@ -613,7 +616,7 @@ function SkillSelection({ item, selected, set }: SkillProps) {
           ? s.selectedKeys.filter((k) => k !== item.key)
           : [...s.selectedKeys, item.key],
       }))}
-      className="data-checked:border-brand data-checked:bg-brand data-checked:text-background dark:data-checked:bg-brand"
+      className={`${onRequest} group-data-selecting/results:opacity-100 data-checked:border-brand data-checked:bg-brand data-checked:text-background dark:data-checked:bg-brand`}
     />
   )
 }
@@ -654,11 +657,15 @@ function SkillSwitch({ item, latestActions }: SkillProps) {
   )
 }
 
-function SkillSource({ item, duplicate }: { item: CatalogSkill; duplicate?: DuplicateStatus }) {
+function SourceIcon({ item, className }: { item: CatalogSkill; className: string }) {
+  return item.sourceHarness ? <HarnessIcon harness={item.sourceHarness} className={className} /> : <LibraryIcon className={className} />
+}
+
+function SkillSource({ item, duplicate, labels, icon }: Pick<SkillProps, "item" | "duplicate" | "labels"> & { icon?: boolean }) {
   return (
     <>
-      <span title={item.packTitle} className="inline-flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-        {item.sourceHarness ? <HarnessIcon harness={item.sourceHarness} className="size-3.5 shrink-0" /> : <LibraryIcon className="size-3.5 shrink-0" />}
+      <span title={item.packTitle} className="inline-flex h-5 min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+        {icon ? <SourceIcon item={item} className="size-3.5 shrink-0" /> : null}
         <span className="truncate">{item.sourceLabel}</span>
       </span>
       {item.system ? <Badge variant="secondary">System</Badge> : null}
@@ -669,6 +676,23 @@ function SkillSource({ item, duplicate }: { item: CatalogSkill; duplicate?: Dupl
       {duplicate && duplicate.status === "shadowed" ? <Badge variant="warning" title={duplicate.detail}>Shadowed</Badge> : null}
       {duplicate && duplicate.status === "symlink-alias" ? <Badge variant="secondary" title={duplicate.detail}>Symlink alias</Badge> : null}
       {item.pack.builtWithAi ? <Badge variant="brand" title={builtTitle(item.pack.builtWithAi)}>{builtLabel(item.pack.builtWithAi)}</Badge> : null}
+      {item.states.filter((state) => !followsSwitch(item, state)).map((state) => {
+        const name = labels[state.harness] ?? state.harness
+        const status = item.kept.includes(state.harness) ? "kept on" : agentStatusText(state.status)
+        return (
+          <Badge key={state.harness} variant="secondary" title={state.detail ?? `${name} ${status}`} className="max-w-full gap-1 px-1 text-[11px] font-normal text-muted-foreground">
+            <HarnessIcon harness={state.harness} className="size-3" />
+            {!state.canToggle ? <LockIcon className="size-3" /> : null}
+            <span className="truncate">{name}</span><span> {status}</span>
+          </Badge>
+        )
+      })}
+      {item.crew ? (
+        <Badge variant="secondary" data-testid="crew-badge" title={item.crew.detail} className="h-auto max-w-full gap-1 whitespace-normal px-1 text-[11px] leading-[14px] font-normal text-muted-foreground">
+          <LockIcon className="size-3 shrink-0" />
+          <span className="[overflow-wrap:anywhere]">{item.crew.text}</span>
+        </Badge>
+      ) : null}
     </>
   )
 }
@@ -696,7 +720,7 @@ function SkillDescription({ item, compact }: { item: CatalogSkill; compact?: boo
   )
 }
 
-function SkillTerminalButton({ item, latestActions, compact }: SkillProps & { compact?: boolean }) {
+function SkillTerminalButton({ item, latestActions }: SkillProps) {
   return (
     <Button
       type="button"
@@ -713,26 +737,25 @@ function SkillTerminalButton({ item, latestActions, compact }: SkillProps & { co
         ...(item.installed?.relativePath ?? item.relativePath ? { relativePath: item.installed?.relativePath ?? item.relativePath } : {}),
         ...(item.skill.studioKey ? { studioKey: item.skill.studioKey } : {}),
       })}
-      className={compact ? "px-1.5 text-muted-foreground hover:text-foreground" : "ml-auto h-6 px-1.5 text-[11px] text-muted-foreground hover:text-foreground"}
+      className="px-1.5 text-muted-foreground hover:text-foreground"
     >
-      <TerminalIcon />{compact ? "Test" : "Test in terminal"}
+      <TerminalIcon />Test
     </Button>
   )
 }
 
-function SkillTagButton({ item, latestActions }: SkillProps) {
+function SkillNotes({ item }: { item: CatalogSkill }) {
+  const unread = item.installed && readerless(item)
+  if (!unread && !item.crew?.warning) return null
   return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="xs"
-      aria-label={`Tag ${item.name}`}
-      data-focus-key={`skill-tags:${item.key}`}
-      onClick={() => latestActions.current.openReader(item.packId, item.name, item.relativePath, "tags", item.key, item.skill.studioKey)}
-      className="ml-auto px-1 text-muted-foreground"
-    >
-      <TagIcon />{item.tags.length ? "Edit tags" : "Tag"}
-    </Button>
+    <div className="flex flex-col gap-1 text-[11px] leading-4">
+      {unread ? <span className="flex items-start gap-1 text-muted-foreground"><InfoIcon className="mt-0.5 size-3 shrink-0" />{NO_READER_NOTE}</span> : null}
+      {item.crew?.warning ? (
+        <span className="flex items-start gap-1 text-warning-foreground">
+          <TriangleAlertIcon className="mt-0.5 size-3 shrink-0" /><span className="[overflow-wrap:anywhere]">{item.crew.warning}</span>
+        </span>
+      ) : null}
+    </div>
   )
 }
 
@@ -742,22 +765,25 @@ function SkillCard(props: SkillProps) {
     <Card
       size="sm"
       data-skill-key={item.key}
-      className={`skill-card h-full gap-1.5 overflow-auto p-3.5 *:shrink-0 ${selected ? "bg-brand-soft ring-2 ring-brand-border" : ""}`}
+      className={`skill-card group/skill h-full gap-1.5 overflow-auto p-3.5 *:shrink-0 ${selected ? "bg-brand-soft ring-2 ring-brand-border" : ""}`}
     >
       <div className="flex items-center gap-2">
-        <SkillSelection {...props} />
+        {/* The tick box takes the source icon's place, so a hidden one leaves no gap before the name. */}
+        <span className="relative flex size-4 shrink-0">
+          <span aria-hidden="true" className={`pointer-events-none absolute inset-0 flex items-center justify-center text-muted-foreground ${untilRequest}`}><SourceIcon item={item} className="size-4" /></span>
+          <SkillSelection {...props} />
+        </span>
         <SkillTitle {...props} />
         <SkillSwitch {...props} />
       </div>
-      <div className="flex flex-wrap items-center gap-1.5">
-        <SkillSource item={item} duplicate={props.duplicate} />
-        <SkillTagButton {...props} />
+      {/* Badges wrap beside the hidden button, never around it, or a wrapped one would leave an empty line. */}
+      <div className="flex items-start gap-1.5">
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"><SkillSource {...props} /></div>
+        <span className={`-my-0.5 inline-flex shrink-0 ${onRequest}`}><SkillTerminalButton {...props} /></span>
       </div>
       <SkillDescription item={item} />
       <SkillTags item={item} />
-      <div className="mt-auto border-t pt-2">
-        <AgentBadges {...props} footerAction={<SkillTerminalButton {...props} />} />
-      </div>
+      <SkillNotes item={item} />
     </Card>
   )
 }
@@ -765,24 +791,22 @@ function SkillCard(props: SkillProps) {
 function SkillCompactRow(props: SkillProps) {
   const { item, selected, rowIndex } = props
   return (
-    <TableRow data-skill-key={item.key} aria-rowindex={rowIndex} style={{ height: "var(--skill-height)" }} className={selected ? "bg-brand-soft hover:bg-brand-soft" : ""}>
+    <TableRow data-skill-key={item.key} aria-rowindex={rowIndex} style={{ height: "var(--skill-height)" }} className={`group/skill ${selected ? "bg-brand-soft hover:bg-brand-soft" : ""}`}>
       <TableCell className="px-3"><SkillSelection {...props} /></TableCell>
       <TableCell className="whitespace-normal">
         <div className="max-h-[calc(var(--skill-height)-18px)] overflow-auto">
           <div className="flex flex-wrap items-center gap-1.5">
             <SkillTitle {...props} />
-            <SkillSource item={item} duplicate={props.duplicate} />
+            <SkillSource {...props} icon />
             <SkillTags item={item} />
           </div>
           <SkillDescription item={item} compact />
+          <SkillNotes item={item} />
         </div>
-      </TableCell>
-      <TableCell className="whitespace-normal">
-        <div className="max-h-[calc(var(--skill-height)-18px)] overflow-auto"><AgentBadges {...props} /></div>
       </TableCell>
       <TableCell className="px-3">
         <div className="flex items-center justify-end gap-1.5">
-          <SkillTerminalButton {...props} compact />
+          <span className={`inline-flex ${onRequest}`}><SkillTerminalButton {...props} /></span>
           <SkillSwitch {...props} />
         </div>
       </TableCell>
@@ -793,76 +817,4 @@ function SkillCompactRow(props: SkillProps) {
 // Disabling moves a shared folder away and enabling moves a quarantined one back, for every agent that reads it.
 function switchesSharedFolder(state: HarnessSkillState) {
   return movesSharedFolder(state) || (state.status === "quarantined" && Boolean(state.detail?.endsWith("(shared folder)")))
-}
-
-function AgentBadges({ item, latestActions, labels, footerAction }: SkillProps & { footerAction?: React.ReactNode }) {
-  const busy = React.useContext(SkillBusy)
-  return (
-    <div className="flex flex-wrap items-center gap-1">
-      {item.states.map((state) => {
-        const name = labels[state.harness] ?? state.harness
-        const shared = movesSharedFolder(state)
-        const on = state.status === "on" || state.status === "custom-external"
-        const status = agentStatusText(state.status)
-        const text = `${name} ${status}`
-        if (!item.installed || !state.canToggle) {
-          const kept = item.kept.includes(state.harness)
-          return (
-            <Badge key={state.harness} variant="secondary" title={state.detail ?? text} className="max-w-full gap-1 px-1 text-[11px] font-normal text-muted-foreground">
-              <HarnessIcon harness={state.harness} className="size-3" />
-              {!state.canToggle ? <LockIcon className="size-3" /> : null}
-              <span className="truncate">{name}</span><span className={state.status === "on" && !kept ? "sr-only" : ""}> {kept ? "kept on" : status}</span>
-            </Badge>
-          )
-        }
-        const style = shared || state.status === "off-external" || state.status === "custom-external" || state.status === "quarantined"
-          ? "border-warning-border bg-warning-soft text-warning-foreground hover:bg-warning-soft/80"
-          : on ? "border-success-border bg-success-soft text-success-foreground hover:bg-success-soft/80"
-          : "border-border text-muted-foreground"
-        const chip = (
-          <Button
-            key={state.harness}
-            type="button"
-            variant="outline"
-            size="xs"
-            title={shared ? undefined : state.detail ?? `Toggle ${item.name} for ${name}`}
-            aria-label={`Toggle ${item.name} for ${name}: currently ${text}${shared ? `. ${SHARED_FOLDER_WARNING} ${state.detail ?? ""}` : ""}`}
-            aria-pressed={on}
-            disabled={busy}
-            data-focus-key={`skill-agent:${state.harness}:${item.key}`}
-            onClick={() => {
-              if (item.installed) latestActions.current.toggleInstalled(item.packId, item.installed.relativePath, !on, state.harness)
-            }}
-            className={`max-w-full gap-1 rounded-md px-1.5 text-[11px] ${style}`}
-          >
-            {shared ? <TriangleAlertIcon /> : null}<HarnessIcon harness={state.harness} className="size-3" />
-            <span className="truncate">{state.status === "on" ? name : text}</span>
-          </Button>
-        )
-        return shared ? (
-          <Tooltip key={state.harness}>
-            <TooltipTrigger render={chip} />
-            <TooltipContent>{`${SHARED_FOLDER_WARNING}${state.detail ? ` ${state.detail}` : ""}`}</TooltipContent>
-          </Tooltip>
-        ) : chip
-      })}
-      {item.crew ? (
-        <Badge variant="secondary" data-testid="crew-badge" title={item.crew.detail} className="max-w-full gap-1 whitespace-normal px-1 text-[11px] font-normal text-muted-foreground">
-          <LockIcon className="size-3 shrink-0" />
-          <span className="[overflow-wrap:anywhere]">{item.crew.text}</span>
-        </Badge>
-      ) : null}
-      {footerAction}
-      {item.installed && readerless(item) ? (
-        <span className="flex w-full items-center gap-1 text-[11px] leading-4 text-muted-foreground">
-          <InfoIcon className="size-3 shrink-0" />{NO_READER_NOTE}
-        </span>
-      ) : null}
-      {item.crew?.warning ? (
-        <span className="flex w-full items-start gap-1 text-[11px] leading-4 text-warning-foreground">
-          <TriangleAlertIcon className="mt-0.5 size-3 shrink-0" /><span className="[overflow-wrap:anywhere]">{item.crew.warning}</span>
-        </span>
-      ) : null}
-    </div>
-  )
 }

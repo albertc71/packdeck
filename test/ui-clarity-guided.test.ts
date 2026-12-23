@@ -194,12 +194,13 @@ test('hub renames Agents to Subagents, replaces All harnesses, and adapts empty 
   assert.ok(button('Hooks & approvals'));
   assert.ok(button('Restore settings'));
 
-  // Re-add matt and check Subagents tab + Filters active count.
+  // Re-add matt and check the tabs + Filters active count.
   requests['packdeck.add']({ source: path.join(fixtures, 'matt'), folders: [] });
   button('Refresh').click();
   await until('matt added', () => doc.querySelector('#app[aria-busy=false]') && doc.body.textContent!.includes('Browse 2 skills'));
   nav('skills');
-  assert.ok([...doc.querySelectorAll('[role="tab"]')].some(tab => tab.textContent?.includes('Subagents')));
+  // User request (fewer controls on Skills): an empty section has no tab, except Hooks.
+  assert.deepEqual([...doc.querySelectorAll('.hub-switcher [role="tab"]')].map(tab => tab.textContent?.trim()), ['Skills2', 'Hooks0', 'Third-party plugins', 'Instructions']);
   assert.ok(![...doc.querySelectorAll('[role="tab"]')].some(tab => /^Agents\d*$/.test(tab.textContent?.trim() ?? '')));
   await chooseFilter(doc, 'Filter by source', 'local');
   assert.match(doc.querySelector('[data-filters-trigger]')!.textContent!, /Filters1/);
@@ -212,6 +213,8 @@ test('hub renames Agents to Subagents, replaces All harnesses, and adapts empty 
   input.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
   await waitForResults(doc);
   assert.match(doc.querySelector('.command-palette [role="listbox"]')!.textContent!, /Switch to Subagents/);
+  [...doc.querySelectorAll<HTMLButtonElement>('.command-palette button')].find(node => node.textContent?.includes('Switch to Subagents'))!.click();
+  await until('the empty section keeps its tab while it is open', () => doc.querySelector('.hub-switcher [role="tab"][aria-selected="true"]')?.textContent?.trim() === 'Subagents0');
   await tick();
 });
 

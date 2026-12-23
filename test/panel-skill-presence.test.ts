@@ -6,14 +6,14 @@ import { openEngine } from "../src/engine.ts";
 import { HARNESSES } from "../src/harness-registry.ts";
 import { LIBRARY_AGENTS } from "../desktop/src/panel/skill-switches.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { chooseFilter, fixtures, setup, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, fixtures, openAgentSwitches, setup, waitForDom } from "./panel-setup.ts";
 
-// Intent (skill switches and absent agents): a skill card shows switches only for agents whose folder Packdeck found,
+// Intent (skill switches and absent agents): a skill offers switches only for agents whose folder Packdeck found,
 // so its switch acts for them alone, and a folder no found agent reads says so instead of offering a switch. One Packdeck
 // moved earlier can still be put back, from every view that lists it.
-test("on a computer with Claude Code alone, skill cards show and switch Claude Code only", async (t) => {
+test("on a computer with Claude Code alone, skills offer and switch Claude Code only", async (t) => {
   let homes = defaultHomes("");
-  const { doc, nav } = await setup(t, undefined, (dir) => {
+  const { doc, nav, button } = await setup(t, undefined, (dir) => {
     homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
     fs.mkdirSync(homes.claude, { recursive: true });
     fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}\n");
@@ -29,14 +29,14 @@ test("on a computer with Claude Code alone, skill cards show and switch Claude C
   await waitForDom(doc, "the skill cards", () => card("installed:claude:ub-mode") && card("installed:agents:review-pr") && card("matt:skills/grill-with-docs"));
 
   const claudeFolder = card("installed:claude:ub-mode")!;
-  assert.deepEqual([...claudeFolder.querySelectorAll("button[aria-pressed]")].map((node) => node.querySelector(".truncate")?.textContent), ["Claude"]);
+  assert.deepEqual((await openAgentSwitches(doc, claudeFolder)).switches().map((node) => node.getAttribute("aria-label")), ["Toggle ub-mode for Claude"]);
+  button("Close inspector").click();
   assert.doesNotMatch(claudeFolder.textContent!, /moves a shared folder/);
 
   const library = card("matt:skills/grill-with-docs")!;
-  assert.deepEqual([...library.querySelectorAll('[data-slot="badge"] .truncate')].map((node) => node.textContent), ["Claude"]);
+  assert.deepEqual([...library.querySelectorAll('[data-slot="badge"] .truncate')].map((node) => node.textContent), [], "an agent not found is not named as an exception");
 
   const shared = card("installed:agents:review-pr")!;
-  assert.equal(shared.querySelectorAll("button[aria-pressed]").length, 0);
   assert.match(shared.textContent!, /No agent found on this computer reads this folder\./);
   assert.equal(shared.querySelector<HTMLButtonElement>('button[role="switch"]')!.disabled, true);
 

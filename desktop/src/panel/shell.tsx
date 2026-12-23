@@ -17,7 +17,7 @@ import {
   SidebarMenuItem,
 } from "@/components/ui/sidebar"
 
-import { count, OPEN_DRAFT, shortStep } from "./model"
+import { count, OPEN_DRAFT } from "./model"
 import { harnessCapabilities } from "./hub-shared"
 import { draftSending } from "./live-reply"
 import { usePanel, type View, shownView, viewOn } from "./panel-state"
@@ -92,16 +92,15 @@ export function PanelSidebar() {
       </SidebarContent>
       <SidebarFooter className="max-h-[42vh] gap-1.5 overflow-y-auto border-t border-sidebar-border py-3">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
-        {agents.filter((agent) => !off.has(`agent:${agent.id}`) && (agent.folderFound || agent.profile !== "none" || agent.manifest || agent.own.some((root) => packs.some((pack) => pack.id === `installed:${root}`)) || state.reload.some((r) => r.agent === agent.display))).sort((a, b) => Number(harnessCapabilities(b).detected) - Number(harnessCapabilities(a).detected)).map((agent) => {
+        {agents.filter((agent) => !off.has(`agent:${agent.id}`) && (agent.folderFound || agent.profile !== "none" || agent.manifest || agent.own.some((root) => packs.some((pack) => pack.id === `installed:${root}`)))).sort((a, b) => Number(harnessCapabilities(b).detected) - Number(harnessCapabilities(a).detected)).map((agent) => {
           const { id, display: name } = agent
-          const hint = state.reload.find((r) => r.agent === name)
           const cap = harnessCapabilities(agent)
           const method = cap.mode === "quarantine" ? "Packdeck moves skill folders to turn them off." : cap.mode === "mixed" ? "Packdeck uses settings for some skills and moves folders for others." : "Packdeck uses this agent's settings to switch skills."
           return (
             <div
               key={id}
               data-sidebar-agent={id}
-              title={`${name}: ${cap.detected ? "detected" : "not detected"}. ${method}${hint ? ` ${hint.step}` : ""}`}
+              title={`${name}: ${cap.detected ? "detected" : "not detected"}. ${method}`}
               className="flex flex-col gap-0.5 px-2 py-0.5 text-xs group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-0"
             >
               <div className="flex w-full items-center gap-1.5 group-data-[collapsible=icon]:justify-center">
@@ -114,22 +113,15 @@ export function PanelSidebar() {
                 <span className="min-w-0 flex-1 truncate group-data-[collapsible=icon]:hidden">{name}</span>
                 {!cap.detected ? <span className="text-[10px] text-muted-foreground group-data-[collapsible=icon]:hidden">Not found</span> : null}
               </div>
-              {cap.sharesAgents || hint ? (
+              {cap.sharesAgents ? (
                 <div className="flex flex-wrap items-center gap-1 pl-3 group-data-[collapsible=icon]:hidden">
-                  {cap.sharesAgents ? (
-                    <Badge
-                      variant="outline"
-                      title={cap.agentsSwitchMode === "settings" ? "Reads ~/.agents/skills (switches via settings)" : "Reads ~/.agents/skills (switches via shared folder quarantine)"}
-                      className="h-4 px-1 py-0 font-mono text-[9.5px] font-normal text-muted-foreground"
-                    >
-                      .agents
-                    </Badge>
-                  ) : null}
-                  {hint ? (
-                    <Badge variant="brand" className="h-4 max-w-full px-1.5 py-0 text-[10px] font-normal">
-                      <span className="truncate">{shortStep(hint.step)}</span>
-                    </Badge>
-                  ) : null}
+                  <Badge
+                    variant="outline"
+                    title={cap.agentsSwitchMode === "settings" ? "Reads ~/.agents/skills (switches via settings)" : "Reads ~/.agents/skills (switches via shared folder quarantine)"}
+                    className="h-4 px-1 py-0 font-mono text-[9.5px] font-normal text-muted-foreground"
+                  >
+                    .agents
+                  </Badge>
                 </div>
               ) : null}
             </div>
