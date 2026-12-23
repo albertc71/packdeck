@@ -1274,7 +1274,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
     assert.equal(await skills.getByRole("switch", { name: /^Toggle deploy-checks/ }).getAttribute("aria-checked"), "false");
 
     await page.locator('[data-focus-key="hub-tab:mcp"]').click();
-    await page.locator("#content").getByText("docs-server").first().waitFor();
+    await page.locator("[data-mcp-id]").getByText("docs", { exact: true }).waitFor();
     assert.ok((await notice.innerText()).includes(closed), "the other types name the folder too");
     await page.locator('[data-focus-key="hub-tab:skills"]').click();
 
@@ -6426,6 +6426,9 @@ test("crew badges, Loadout, Codex states and servers switched together show what
   await idle(page);
   await addPack(page, pack);
   await page.evaluate(() => (window as any).packdeckRequest("packdeck.setting.loadoutView", { enabled: true }));
+  // A row shows the crew's badge only with Show details on.
+  await tab(page, "Settings");
+  await page.getByRole("switch", { name: "Show details" }).click();
   await tab(page, "Installed");
   await rescan(page);
   await idle(page);
