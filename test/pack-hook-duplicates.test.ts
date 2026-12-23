@@ -245,7 +245,7 @@ test("bounded check: a settings hook that names its script through the home fold
 // hook that runs twice is better than one that never runs (the owner's ruling in the review of this change). Rule: it is
 // left out exactly when the hook's shell is known to start the script: Git Bash when it is installed and nothing names
 // another home folder, or PowerShell when the hook asks for it. Grok Build reads the same settings in a shell of its own.
-test("bounded check: on Windows a pack's hook is left out for Claude Code alone, and only where the shell its settings hook gets starts that script (15 setups, 4 shell settings, 12 commands)", (t) => {
+test("bounded check: on Windows a pack's hook is left out for Claude Code alone, and only where the shell its settings hook gets starts that script (16 setups, 4 shell settings, 12 commands)", (t) => {
   const at = ".claude/hooks/check.mjs", back = at.replaceAll("/", "\\"), script = 'console.log(["ran", ...process.argv.slice(2)].join(" "));\n';
   // Whether Git Bash starts the script, then whether Windows PowerShell does, in a home whose name holds a space.
   const commands: [command: string, bash: boolean, powershell: boolean, words?: string][] = [
@@ -256,7 +256,7 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
   ];
   const root = scratchFolder(t, "packdeck-git-for-windows-");
   const git = (name: string, files: string[]) => { for (const file of files) write(path.join(root, name, file), ""); return path.join(root, name, "cmd"); };
-  const full = git("Git", ["cmd/git.exe", "mingw64/bin/git.exe", "bin/bash.exe"]), small = git("MinGit", ["cmd/git.exe"]), bash = path.join(root, "Git", "bin", "bash.exe");
+  const full = git("Git", ["cmd/git.exe", "mingw64/bin/git.exe", "bin/bash.exe"]), small = git("MinGit", ["cmd/git.exe"]), wsl = path.join(git("Windows", ["System32/bash.exe"]), "..", "System32", "bash.exe"), bash = path.join(root, "Git", "bin", "bash.exe");
   const own = (home: string) => {
     const drive = path.parse(home).root.replace(/[\\/]$/, "");
     return { HOMEDRIVE: drive || "/", HOMEPATH: home.slice(drive.length || 1), UserProfile: home };
@@ -271,6 +271,7 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
     { name: "a Git without Git Bash", env: { PATH: small }, bash: false },
     { name: "a Git without Git Bash before Git for Windows", env: { PATH: [small, full].join(path.delimiter) }, bash: false },
     { name: "a named Git Bash that is gone", env: { PATH: full, CLAUDE_CODE_GIT_BASH_PATH: path.join(root, "gone", "bin", "bash.exe") }, bash: false },
+    { name: "the bash of Windows' own Linux named as Git Bash", env: { PATH: full, CLAUDE_CODE_GIT_BASH_PATH: wsl }, bash: false },
     { name: "a command prefix", env: { PATH: full, CLAUDE_CODE_SHELL_PREFIX: "log.exe" }, bash: false },
     { name: "paths passed on as Git Bash writes them", settings: { MSYS_NO_PATHCONV: "1" }, env: { PATH: full }, bash: false },
     { name: "some paths passed on as Git Bash writes them", env: { PATH: full, MSYS2_ARG_CONV_EXCL: "*" }, bash: false },
@@ -327,8 +328,8 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
     left += matchers(true).length;
   }
   // Git Bash starts the script from 6 of the 12 commands and is known in 4 setups, for 2 of the shell settings.
-  // PowerShell starts it from 4 and is known in 11 setups.
-  assert.deepEqual([setups.length * entries.length, left], [15 * 4 * 12, 4 * 2 * 6 + 11 * 4]);
+  // PowerShell starts it from 4 and is known in 12 setups.
+  assert.deepEqual([setups.length * entries.length, left], [16 * 4 * 12, 4 * 2 * 6 + 12 * 4]);
 });
 
 // Intent: saved tags and CLI references name a settings hook by its id, so reading the home folder in its command must not
