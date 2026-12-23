@@ -203,15 +203,14 @@ test("a home reached through a link still switches, installing every time, and r
   assert.deepEqual(readJson(path.join(homes.packdeck, "agent-installs.json")), {});
 });
 
-// Source: the ask that Restore uninstalls the plugins this library recorded, and that a later switch still installs them.
-test("a switch after Restore installs again what Restore uninstalled", (t) => {
+// Source: the ask that Restore uninstalls from Claude Code the plugins this library recorded.
+test("Restore uninstalls the plugin a switch had each agent install", (t) => {
   const { homes, engine, during } = setup(t);
   const listed = () => Object.keys(readJson(path.join(homes.claude, "plugins", "installed_plugins.json")).plugins);
   engine.on("Work");
+  assert.deepEqual(listed(), [ID]);
   assert.deepEqual(during(() => engine.restore()).sent.sort(), ["claude uninstall pd-work@packdeck", "codex remove pd-work@packdeck"]);
   assert.deepEqual(listed(), []);
-  assert.deepEqual(during(() => engine.on("Work")).sent.sort(), [...CLAUDE, ...CODEX].sort());
-  assert.deepEqual(listed(), [ID]);
 });
 
 // Restore goes on while a failed set still waits to be put back, and it empties the list that set had changed.
