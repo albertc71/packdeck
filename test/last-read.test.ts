@@ -35,12 +35,14 @@ test("bounded check: a refresh is skipped only when all that changed is what the
   const dir = scratchFolder(t, "packdeck-last-read-");
   const file = path.join(dir, "switches.json");
   const steady = path.join(dir, "profiles.json");
+  const script = path.join(dir, "guard.mjs");
   const skills = path.join(dir, "skills");
   fs.mkdirSync(skills);
-  const list: RebuildReads = { files: [file, steady], folders: [skills], unfollowed: [], claudeJson: path.join(dir, ".claude.json") };
+  const list: RebuildReads = { files: [file, steady], scripts: [script], folders: [skills], unfollowed: [], claudeJson: path.join(dir, ".claude.json") };
   const company: Array<{ name: string; paths: string[]; known: boolean }> = [
     { name: "alone", paths: [], known: true },
     { name: "with a listed file that was written again as it was", paths: [steady], known: true },
+    { name: "with a hook's script that was written again as it was", paths: [script], known: true },
     { name: "with a followed folder", paths: [skills], known: false },
     { name: "with an item in a followed folder", paths: [path.join(skills, "new-skill")], known: false },
     { name: "with a file no rebuild reads", paths: [path.join(dir, "other.json")], known: false },
@@ -53,11 +55,13 @@ test("bounded check: a refresh is skipped only when all that changed is what the
         fs.rmSync(file, { recursive: true, force: true });
         before.make(file, dir);
         fs.writeFileSync(steady, "[]\n");
+        fs.writeFileSync(script, "process.exit(0);\n");
         const lastRead = createLastRead(() => list);
         lastRead.during(() => undefined);
         fs.rmSync(file, { recursive: true, force: true });
         after.make(file, dir);
         fs.writeFileSync(steady, "[]\n");
+        fs.writeFileSync(script, "process.exit(0);\n");
         assert.equal(lastRead.stillHolds([file, ...paths]), before === after && before.plain && known, `${before.name}, then ${after.name}, ${name}`);
         cases++;
       }
@@ -70,7 +74,7 @@ test("bounded check: a refresh is skipped only when all that changed is what the
 test("a file that moved while a rebuild read it, a rebuild that failed, and a change already reported each leave nothing to compare with", (t) => {
   const dir = scratchFolder(t, "packdeck-last-read-");
   const file = path.join(dir, "switches.json");
-  const lastRead = createLastRead(() => ({ files: [file], folders: [], unfollowed: [], claudeJson: path.join(dir, ".claude.json") }));
+  const lastRead = createLastRead(() => ({ files: [file], scripts: [], folders: [], unfollowed: [], claudeJson: path.join(dir, ".claude.json") }));
   fs.writeFileSync(file, "old");
   lastRead.during(() => fs.writeFileSync(file, "new"));
   assert.equal(lastRead.stillHolds([file]), false, "the rebuild may have read the old content");
@@ -132,7 +136,7 @@ test("a report too full to name every change is passed on, though each file it n
   const events: FsChangeEvent[] = [];
   const worker = createWorker({}, true, () => ({ "packdeck.snapshot": () => ({}) }), {
     onFsChange: (event) => events.push(event),
-    watcherOptions: { reads: () => ({ files, folders: [], unfollowed: [], claudeJson: path.join(dir, ".claude.json") }), debounceMs: 60 },
+    watcherOptions: { reads: () => ({ files, scripts: [], folders: [], unfollowed: [], claudeJson: path.join(dir, ".claude.json") }), debounceMs: 60 },
   });
   t.after(() => worker.dispose());
   worker({ watch: true });

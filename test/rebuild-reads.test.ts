@@ -52,6 +52,49 @@ const HOMES: Record<string, string> = {
   PACKDECK_AGENTS_HOME: ".agents",
 };
 
+// The settings files a hook can be written in, by the home that holds them. Copilot, Cursor and the rest share Claude
+// Code's form.
+const HOOKS_JSON: Array<[home: string, file: string]> = [
+  ["PACKDECK_CLAUDE_HOME", "settings.json"], ["PACKDECK_CLAUDE_HOME", "settings.local.json"], ["PACKDECK_CODEX_HOME", "hooks.json"],
+  ["PACKDECK_GEMINI_HOME", "hooks.json"], ["PACKDECK_COPILOT_HOME", "hooks.json"], ["PACKDECK_CURSOR_HOME", "hooks.json"],
+  ["PACKDECK_AGENTS_HOME", "hooks.json"], ["PACKDECK_OPENCODE_HOME", "opencode.json"], ["PACKDECK_GROK_HOME", "hooks/guard.json"],
+];
+const HOOKS_TOML: Array<[home: string, file: string]> = [
+  ["PACKDECK_GROK_HOME", "config.toml"], ["PACKDECK_GROK_HOME", "managed_config.toml"], ["PACKDECK_GROK_HOME", "requirements.toml"],
+  ["PACKDECK_KIMI_HOME", "config.toml"], ["PACKDECK_KIMI_CODE_HOME", "config.toml"],
+];
+
+// Hooks as people write them, in every agent's settings: a script beside the settings, in the agent's hooks folder, deeper
+// in it, in a folder of the person's own, and one not made yet.
+function putHooks(home: string, homeOf: (name: string) => string) {
+  const scriptsOf = (at: string, name: string) => {
+    const scripts = [
+      path.join(at, `guard-${name}.mjs`), path.join(at, "hooks", `guard-${name}.mjs`), path.join(at, "hooks", "checks", `guard-${name}.mjs`),
+      path.join(home, "my scripts", `guard-${name}.mjs`),
+    ];
+    for (const script of scripts) put(script, "process.exit(0);\n");
+    return [...scripts, path.join(at, `not-made-${name}.mjs`)];
+  };
+  for (const [at, file] of HOOKS_JSON) {
+    const folder = homeOf(at);
+    const scripts = scriptsOf(folder, `${at}-${path.basename(file)}`);
+    const argued = path.join(home, "my scripts", `argued-${at}-${path.basename(file)}.mjs`);
+    put(argued, "process.exit(0);\n");
+    put(path.join(folder, file), JSON.stringify({ hooks: {
+      PreToolUse: [{ matcher: "Bash", hooks: scripts.map((script) => ({ type: "command", command: `node "${script}" --strict` })) }],
+      Stop: [{ hooks: [
+        { type: "command", command: "node", args: [argued] }, { type: "command", command: "echo done" },
+        { type: "command", command: `"${path.join(home, "tools", "node")}" "${scripts[1]}"` },
+      ] }],
+    } }));
+  }
+  for (const [at, file] of HOOKS_TOML) {
+    const folder = homeOf(at);
+    put(path.join(folder, file), scriptsOf(folder, `${at}-${file}`)
+      .map((script) => `[[hooks]]\nevent = "PreToolUse"\nmatcher = "Bash"\ncommand = 'node "${script}"'\n`).join("\n"));
+  }
+}
+
 type Layout = { moved: boolean; signature: boolean; settings: boolean };
 const LAYOUTS: Record<string, Layout> = {
   "every agent in its usual folder, with Grok Build's signed requirements": { moved: false, signature: true, settings: true },
@@ -70,6 +113,7 @@ function rich(t: TestContext, { moved, signature, settings }: Layout) {
     ...(moved ? Object.fromEntries(Object.keys(HOMES).map((name) => [name, path.join(home, "moved", name)])) : {}),
   };
   const packdeck = env.PACKDECK_HOME ?? path.join(home, ".packdeck");
+  fs.mkdirSync(packdeck, { recursive: true });
   if (moved) {
     put(path.join(packdeck, "plugins.json"), JSON.stringify({ version: 1, plugins: [{ id: "agent:infinitary-crew", enabled: true }, deepseek] }));
     for (const kind of ["skills", "hooks", "agents"]) put(path.join(home, ".deepseek", kind, "release-notes", "SKILL.md"), SKILL);
@@ -78,6 +122,7 @@ function rich(t: TestContext, { moved, signature, settings }: Layout) {
   }
 
   const list = readsForWatchEnv(env);
+  const homeOf = (name: string) => env[name] ?? path.join(home, HOMES[name]);
   if (!settings) {
     for (const folder of [...list.files.map((file) => path.dirname(file)), ...list.folders]) fs.mkdirSync(folder, { recursive: true });
     return { home, env, packdeck, list };
@@ -101,7 +146,8 @@ function rich(t: TestContext, { moved, signature, settings }: Layout) {
     put(path.join(folder, "guard.json"), JSON.stringify({ hooks: {} }));
     put(path.join(folder, "notify.ts"), "export default 1;\n");
   }
-  return { home, env, packdeck, list };
+  putHooks(home, homeOf);
+  return { home, env, packdeck, list: readsForWatchEnv(env) };
 }
 
 const READERS = ["accessSync", "existsSync", "lstatSync", "openSync", "opendirSync", "readFileSync", "readdirSync", "readlinkSync", "realpathSync", "statSync"] as const;
@@ -144,11 +190,11 @@ const REFRESH = [
   "packdeck.plugins.list", "packdeck.plugins.history", "packdeck.switch.receipts", "packdeck.plugins.staged", "packdeck.loadout",
 ] as const;
 
-test("a refresh reads nothing outside the list, and each entry on the list is read in some layout", (t) => {
+test("a refresh reads nothing outside the list, and each file and folder on the list is read in some layout", (t) => {
   const read = new Set<string>();
   const all = new Set<string>();
   for (const [layout, options] of Object.entries(TRACED)) {
-    const { home, env, packdeck, list } = rich(t, options);
+    const { home, env, packdeck } = rich(t, options);
     const requests = createPanelRequests(engineFromEnv(env));
     const library = path.join(home, "matt");
     fs.cpSync(pack, library, { recursive: true });
@@ -159,8 +205,14 @@ test("a refresh reads nothing outside the list, and each entry on the list is re
     requests["packdeck.profile.add"]({ name: "Daily", pack: added.id });
     requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
 
+    // One hook Packdeck took out of its settings file still shows in the hook list, by its script.
+    const off = requests["packdeck.hooks.list"]().find((hook) => hook.command?.includes("guard-PACKDECK_CODEX_HOME"));
+    assert.equal(Boolean(off), options.settings);
+    if (off) requests["packdeck.hooks.toggle"]({ id: off.id, enabled: false });
+    const list = readsForWatchEnv(env);
+
     const { seen, listed } = traced(() => { for (const name of REFRESH) requests[name]({} as never); });
-    const whole = [...list.files, ...list.folders, ...list.unfollowed.filter((entry) => !entry.itself).map((entry) => entry.path), list.claudeJson];
+    const whole = [...list.files, ...list.scripts, ...list.folders, ...list.unfollowed.filter((entry) => !entry.itself).map((entry) => entry.path), list.claudeJson];
     const alone = list.unfollowed.filter((entry) => entry.itself).map((entry) => entry.path);
     // A folder on the way to one that is not followed is looked at only to see that it is a folder and no link.
     const way = list.unfollowed.map((entry) => entry.path);
@@ -175,6 +227,7 @@ test("a refresh reads nothing outside the list, and each entry on the list is re
       const moved = Object.keys(HOMES).find((name) => inside(file, path.join(home, "moved", name)));
       return path.normalize(moved ? path.join(HOMES[moved], path.relative(path.join(home, "moved", moved), file)) : path.relative(home, file));
     };
+    // Scripts are left out: each comes from a hook in the settings, so none can stay on the list unread for good.
     for (const entry of [...list.files, ...list.folders, list.claudeJson]) {
       all.add(usual(entry));
       if (seen.has(entry)) read.add(usual(entry));
@@ -201,9 +254,10 @@ function watching(t: TestContext, reads: () => RebuildReads) {
 const AT_ONCE = 40;
 
 for (const [layout, options] of Object.entries(LAYOUTS)) {
-  test(`bounded check: each listed file made, edited, replaced and removed is reported, plain or linked: ${layout}`, async (t) => {
+  test(`bounded check: each listed file and hook script made, edited, replaced and removed is reported, plain or linked: ${layout}`, async (t) => {
     const { home, list } = rich(t, options);
-    for (const file of list.files) fs.mkdirSync(path.dirname(file), { recursive: true });
+    const files = [...list.files, ...list.scripts];
+    for (const file of files) fs.mkdirSync(path.dirname(file), { recursive: true });
     for (const folder of list.folders) fs.mkdirSync(folder, { recursive: true });
     const elsewhere = path.join(home, "dotfiles");
     let made = 0;
@@ -213,13 +267,13 @@ for (const [layout, options] of Object.entries(LAYOUTS)) {
       edited: (file) => fs.writeFileSync(file, "edited in place"),
       replaced: (file) => { fs.writeFileSync(`${file}.tmp`, "replaced"); fs.renameSync(`${file}.tmp`, file); },
     };
-    for (const file of list.files) if (!fs.existsSync(file)) fs.writeFileSync(file, "{}");
+    for (const file of files) if (!fs.existsSync(file)) fs.writeFileSync(file, "{}");
     const { watcher, reported, arrive } = watching(t, () => list);
     watcher.start();
     assert.equal(watcher.isLimited(), false);
     const inBatches = async (run: (file: string) => void, label: string) => {
-      for (let i = 0; i < list.files.length; i += AT_ONCE) {
-        const batch = list.files.slice(i, i + AT_ONCE);
+      for (let i = 0; i < files.length; i += AT_ONCE) {
+        const batch = files.slice(i, i + AT_ONCE);
         reported.clear();
         for (const file of batch) run(file);
         await arrive(batch, label);
@@ -265,7 +319,7 @@ test("what agents write that no rebuild reads is reported as nothing, and an ite
 test("an event that spells a listed name in another letter case or accent form is reported under the list's own path", async (t) => {
   const home = scratchFolder(t, "packdeck-names-");
   const list: RebuildReads = {
-    files: [path.join(home, "opencode.jsonc"), path.join(home, "R\u00e9glages.json")], folders: [], unfollowed: [], claudeJson: path.join(home, ".claude.json"),
+    files: [path.join(home, "opencode.jsonc"), path.join(home, "R\u00e9glages.json")], scripts: [], folders: [], unfollowed: [], claudeJson: path.join(home, ".claude.json"),
   };
   let say = (_name: string) => {};
   const reported: string[] = [];
@@ -315,7 +369,7 @@ test("bounded check: .claude.json counts only by its tool servers, the person's 
       let poll = () => {};
       let reports = 0;
       const watcher = createLiveWatcher({
-        reads: () => ({ files: [], folders: [], unfollowed: [], claudeJson: file }), debounceMs: 0, onChange: () => { reports++; },
+        reads: () => ({ files: [], scripts: [], folders: [], unfollowed: [], claudeJson: file }), debounceMs: 0, onChange: () => { reports++; },
         fileWatch: { watchFile: (_file, listener) => { poll = listener; return () => {}; } },
       });
       watcher.start();

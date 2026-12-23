@@ -11,6 +11,8 @@ import type { Homes } from "./types.ts";
 export interface RebuildReads {
   // Followed one by one, whether they exist yet or not.
   files: string[];
+  // The scripts that hooks in the agents' settings start, followed like files wherever they are.
+  scripts: string[];
   // Followed by what is directly in them. What lies deeper, such as a skill's own files, needs Refresh.
   folders: string[];
   // Read, but never followed. Each says why. itself: only whether the folder is there is read, and nothing in it.
@@ -26,8 +28,13 @@ const PACKDECK_FILES = [
 ];
 
 // crew says whether the crew reader is on: it reads the person's own .claude and .agents folders wherever the
-// environment points Packdeck. checked holds the hook and agent folders of agents the person added.
-export function rebuildReads(homes: Homes, { crew = false, checked = [] }: { crew?: boolean; checked?: string[] } = {}): RebuildReads {
+// environment points Packdeck. checked holds the hook and agent folders of agents the person added. scripts and
+// programFolders come from the hooks in the agents' settings, and searchPath holds the folders of PATH.
+export function rebuildReads(
+  homes: Homes,
+  { crew = false, checked = [], scripts = [], programFolders = [], searchPath = [] }:
+    { crew?: boolean; checked?: string[]; scripts?: string[]; programFolders?: string[]; searchPath?: string[] } = {},
+): RebuildReads {
   const at = resolveHarnessHomes(homes);
   const homeFolders = [at.claude, at.codex, at.gemini, at.geminiCli, at.grok, at.pi, at.copilot, at.kimi, at.kimiCode, at.opencode, at.cursor, at.agents];
   const inHome = (home: string, ...names: string[]) => names.map((name) => path.join(home, name));
@@ -75,10 +82,14 @@ export function rebuildReads(homes: Homes, { crew = false, checked = [] }: { cre
     { path: path.join(homes.packdeck, "disabled"), why: "entities.json and manifest.json, both followed, name everything moved here" },
     ...checked.map((folder) => ({ path: folder, why: "only checked to be a plain folder, and nothing in it is shown" })),
     ...[...new Set(homeFolders)].map((home) => ({ path: home, why: "an agent whose folder is missing is found at the next refresh; following it would take in the person's whole home folder", itself: true as const })),
+    ...[...new Set([...homeFolders, ...homes.skillRoots.filter((root) => !root.custom).map((root) => path.dirname(root.path))])].map((home) => ({ path: path.join(home, "skills"), why: "looked up by name only to learn whether the folder it is in can be opened", itself: true as const })),
+    ...searchPath.map((folder) => ({ path: folder, why: "a program a hook starts by name is only located, to tell equal hooks apart" })),
+    ...programFolders.map((folder) => ({ path: folder, why: "only its links are resolved, to tell equal hooks apart", itself: true as const })),
     { path: path.join(homes.packdeck, ".plugin-write.json"), why: "the journal of a write that is still running" },
   ];
   return {
     files: [...new Set(files)],
+    scripts: scripts.filter((file) => !files.includes(file)),
     folders: [...new Set(folders)],
     unfollowed,
     claudeJson: path.join(at.userHome, ".claude.json"),
