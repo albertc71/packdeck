@@ -818,9 +818,9 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not read ${notes} (`), "the report names the file of the skill it left out");
 });
 
-// Intent: a saved profile holding a skill whose SKILL.md cannot be read, a skill with another file that cannot be read, or a
-// subagent whose file cannot be read stopped every switch, All off and Restore with an error. Each must go through and say
-// on screen what was left out.
+// Intent: beside a saved profile holding a skill whose SKILL.md cannot be read, a skill with another file that cannot be
+// read, and a subagent whose file cannot be read, every switch, All off and Restore must go through and say on screen what
+// was left out.
 journey("a saved profile holding a skill, a skill's file and a subagent that cannot be read stops no switch, All off or Restore, and each says what was left out", { skip: readsEverything, timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
@@ -838,7 +838,7 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   const original = fs.readFileSync(settings, "utf8");
   fs.mkdirSync(env.PACKDECK_HOME!);
   const member = (skillName: string) => ({ packId: "installed:claude", skillName, relativePath: skillName });
-  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [member("release-notes"), member("changelog"), member("ub-mode"), { packId: "installed:claude", kind: "agent", memberName: "reviewer" }] }, { name: "Review", on: false, members: [member("ub-mode")] }], null, 2)}\n`);
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [member("release-notes"), member("changelog"), member("ub-mode"), { packId: "installed:claude", kind: "agent", memberId: "claude:agent:agents/reviewer.md", memberName: "reviewer", relativePath: "agents/reviewer.md" }] }, { name: "Review", on: false, members: [member("ub-mode")] }], null, 2)}\n`);
 
   const { page } = await launch(root, env);
   await tab(page, "Profiles");
