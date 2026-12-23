@@ -174,7 +174,8 @@ function addTo(index: Map<string, CatalogSkill[]>, key: string, skill: CatalogSk
 }
 
 // Finds the skills an overlap item stands for: an installed skill by its folder, or by its root and name; a library
-// skill only for a profile's item, by its folder or skill key, or by its name when the profile holds its pack.
+// skill only for a profile's item, by its folder or skill key, or by its name when the item's id names its pack or the
+// profile holds that skill or its whole pack.
 function indexOverlapSkills(skills: CatalogSkill[], profiles: Profile[]): (item: OverlapItem) => Set<CatalogSkill> {
   const installedByFolder = new Map<string, CatalogSkill[]>()
   const installedByRoot = new Map<string, Map<string, CatalogSkill[]>>()
@@ -194,7 +195,7 @@ function indexOverlapSkills(skills: CatalogSkill[], profiles: Profile[]): (item:
     const found = new Set<CatalogSkill>()
     if (item.kind !== "skill") return found
     const add = (list: CatalogSkill[] | undefined) => { for (const skill of list ?? []) found.add(skill) }
-    // An item can name a file inside a skill, so every folder above it counts as well.
+    // An item can name a skill nested in another skill's folder, so every folder above it counts as well.
     const addAtOrAbove = (index: Map<string, CatalogSkill[]>, target: string) => {
       for (let folder = normPath(target); folder; folder = folder.slice(0, Math.max(0, folder.lastIndexOf("/")))) add(index.get(folder))
     }
