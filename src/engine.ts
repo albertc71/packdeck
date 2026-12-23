@@ -106,6 +106,7 @@ import {
   saveSwitches,
   scanInstalled,
   StopNotConfirmed,
+  withoutGoneSkills,
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
@@ -2117,6 +2118,7 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const target = profiles.find((item) => item.name === name);
       if (!target) throw new PackdeckError(`no profile ${name}`);
+      assertCanTurnOn(options.home, target);
       const previousProfiles = structuredClone(profiles);
       const activated = !target.on;
       const deactivated: string[] = [];
@@ -4125,10 +4127,18 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
   };
 }
 
+// Writing a profile leaves an added Agent's unavailable folder out, so that one already on blocks no other switch. Turning
+// one on publishes nothing from such a folder: it is refused here.
+function assertCanTurnOn(home: string, profile: Profile): void {
+  const packs = loadPacks(home);
+  profileSkills(withoutGoneSkills(profile, packs), packs);
+}
+
 function setProfile(options: EngineOptions, name: string, on: boolean, checkedHomes?: Homes): ApplyReport {
   const profiles = loadProfiles(options.home);
   const profile = profiles.find((item) => item.name === name);
   if (!profile) throw new PackdeckError(`no profile ${name}`);
+  if (on) assertCanTurnOn(options.home, profile);
   profile.on = on;
   const report = apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}) });
   saveProfiles(options.home, profiles);
