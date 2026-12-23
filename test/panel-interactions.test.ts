@@ -2619,7 +2619,7 @@ test('searching for an old name of a Grok Build app finds the skills it loads an
 // The ask: "make every search still find it by its old name". Both apps' names now start with Grok Build.
 test('the command palette lists what belongs to an old name of a Grok Build app before the other app', async t => {
   const { doc, type, until } = await setup(t, undefined, (dir) => {
-    for (const skill of ['.cursor/skills/release-notes', '.grok/skills/review-pr']) {
+    for (const skill of ['.cursor/skills/release-notes', '.grok/skills/review-pr', '.claude/skills/cursor-rules']) {
       fs.mkdirSync(path.join(dir, skill), { recursive: true });
       fs.writeFileSync(path.join(dir, skill, 'SKILL.md'), `---\nname: ${path.basename(skill)}\ndescription: Helps with ${path.basename(skill)}.\n---\n`);
     }
@@ -2627,11 +2627,13 @@ test('the command palette lists what belongs to an old name of a Grok Build app 
   });
   doc.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
   await until('the palette is open', () => doc.querySelector('.command-palette input'));
-  const firstTwo = () => [...doc.querySelectorAll('.command-palette [role=option] .font-semibold')].slice(0, 2).map(title => title.textContent).sort().join();
-  for (const [old, first] of [['Grok Build CLI', `${agentName('grok')},review-pr`], ['Cursor', `${agentName('cursor')},release-notes`]] as const) {
-    type(doc.querySelector<HTMLInputElement>('.command-palette input')!, old);
-    await until(`${old} lists ${first} first`, () => firstTwo() === first);
-  }
+  const listed = () => [...doc.querySelectorAll('.command-palette [role=option] .font-semibold')].map(title => title.textContent!);
+  const search = (words: string) => type(doc.querySelector<HTMLInputElement>('.command-palette input')!, words);
+  search('Grok Build CLI');
+  await until("the terminal's folder and skill are first", () => listed().slice(0, 2).sort().join() === `${agentName('grok')},review-pr`);
+  // Claude Code's own skill: its name starts with the typed word, so the desktop app's items stay below it.
+  search('Cursor');
+  await until("the skill named after the word, then the desktop app's folder and skill", () => listed()[0] === 'cursor-rules' && listed().slice(1, 3).sort().join() === `${agentName('cursor')},release-notes`);
 });
 
 // The ask: a skill never shows as off for the desktop app while another folder it reads still holds that skill.

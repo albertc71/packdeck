@@ -456,14 +456,15 @@ const OLD_AGENT_NAMES = new Set(oldAgentNames(HARNESSES.map(({ id }) => id)).map
 
 function rank(allItems: ReturnType<typeof buildItems>, query: string) {
   const q = query.trim().toLowerCase()
-  // Both Grok Build apps' names start alike, so scattered letters alone would put the wrong app first for a whole old name.
+  // Both Grok Build apps' names start alike, so scattered letters alone (416 at most here) would put the wrong app first
+  // for a whole old name. A title that starts with the typed words still ranks higher.
   const oldName = OLD_AGENT_NAMES.has(q)
   return !q
     ? allItems.slice(0, 20)
     : allItems
       .map((item) => ({
         item,
-        score: Math.max(fuzzyScoreLowercase(q, item.lowerTitle) * 2, fuzzyScoreLowercase(q, item.lowerText), oldName && item.lowerWords.includes(q) ? 1000 : 0),
+        score: Math.max(fuzzyScoreLowercase(q, item.lowerTitle) * 2, fuzzyScoreLowercase(q, item.lowerText), oldName && item.lowerWords.includes(q) ? 500 : 0),
       }))
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score)
