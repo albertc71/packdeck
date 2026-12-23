@@ -79,6 +79,31 @@ test("bounded check: Source and Capability reach read exactly the pack file a ho
   assert.equal(readAll("allowed"), 42);
 });
 
+// Packdeck refuses a pack's hook that gives an interpreter options, and the script behind them is what a person reads to
+// judge that refusal.
+test("Source and Capability reach read the pack script behind an interpreter's options, and no other file it names", (t) => {
+  const cases = [
+    { command: `node --no-warnings "${ROOT}/scripts/guard.mjs"`, script: "scripts/guard.mjs" },
+    { command: `node --import "${ROOT}/scripts/setup.mjs" "${ROOT}"/scripts/guard.mjs`, script: "scripts/guard.mjs" },
+    { command: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${ROOT}/my scripts/guard.ps1"`, script: "my scripts/guard.ps1" },
+    { command: `node --eval "process.exit(0)" "${ROOT}/scripts/guard.mjs"`, script: null },
+    { command: `node --no-warnings "${ROOT}/../outside.mjs"`, script: null },
+  ];
+  const text = (name: string) => `// ${name}\nread(".env");\n`;
+  const { panel, hooks, files } = openPack(t, (pack) => {
+    plugin(pack, cases.map(({ command }) => command));
+    for (const name of ["scripts/guard.mjs", "scripts/setup.mjs", "my scripts/guard.ps1"]) write(path.join(pack, name), text(name));
+  });
+  write(path.join(files, "..", "outside.mjs"), text("outside.mjs"));
+  for (const [index, { command, script }] of cases.entries()) {
+    const { id } = hooks().find((item) => item.matcher === `Tool${index}`)!;
+    const { scriptPath, scriptContent, reach } = panel["packdeck.hooks.read"]({ id });
+    const file = script ? path.join(files, script) : undefined;
+    assert.deepEqual({ scriptPath, scriptContent }, { scriptPath: file, scriptContent: script ? text(script) : undefined }, command);
+    assert.deepEqual(reach.privateData.examples, script ? [{ what: ".env files", file, line: 2 }] : [], command);
+  }
+});
+
 test("Source shows no script for a pack's hook that names a file outside its pack or starts a compiled program", (t) => {
   const { panel, hooks, files } = openPack(t, (pack) => {
     plugin(pack, [`node "${ROOT}/../outside.mjs"`, `"${ROOT}/bin/guard"`]);

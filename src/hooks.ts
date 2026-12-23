@@ -21,7 +21,6 @@ import {
   canonicalHookIdentity,
   comparableMatcher,
   isGrokHookDisabled,
-  isInterpreterName,
   loadedPlugins,
   normalizeHookEvent,
   readGrokCompatState,
@@ -41,6 +40,7 @@ import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import { scriptWordIndex } from "./script-word.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
@@ -2474,13 +2474,16 @@ export function detectHookPluginRoot(hook: Pick<HookRecord, "pluginRoot" | "sour
   return hook.command && HOOK_PLUGIN_ROOT_VARS.some((token) => hook.command!.includes(token)) ? usual : null;
 }
 
-// The file of its own pack that a library hook runs: its program, or the file that program is given first. It is read
-// from the pack's own words, since the record's command names the folder an approval copies the file to.
+// The file of its own pack that a library hook runs: its program, the script its interpreter runs, or the file another
+// program is given first. It is read from the pack's own words, since the record's command names the folder an approval
+// copies the file to.
 function packScript(hook: HookRecord): { file: string; root: string; startsItself: boolean } | null {
   const root = hook.sourceKind === "library" && hook.pluginRoot ? safeRealPath(hook.pluginRoot) : null;
-  const words = hook.argv?.slice(0, 2) ?? [];
-  const at = words.findIndex((item) => item.startsWith(`${ROOT_WORD}/`));
-  return root && at >= 0 ? { file: path.join(root, words[at].slice(ROOT_WORD.length)), root, startsItself: at === 0 } : null;
+  const words = hook.argv ?? [];
+  const inPack = (at: number) => words[at]?.startsWith(`${ROOT_WORD}/`) ?? false;
+  const named = scriptWordIndex(words);
+  const at = named === 0 && !inPack(0) ? 1 : named;
+  return root && inPack(at) ? { file: path.join(root, words[at].slice(ROOT_WORD.length)), root, startsItself: at === 0 } : null;
 }
 
 function readScript(file: string, allowRoots: string[], startsItself = false): { scriptPath: string; scriptContent: string } | null {
@@ -2557,14 +2560,16 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
 
   let script: ReturnType<typeof readScript> = null;
   if (hook.command && hook.storage !== "standalone-file") {
-    const expanded = hook.pluginRoot
-      ? hook.command
-          .replaceAll("${CLAUDE_PLUGIN_ROOT}", hook.pluginRoot)
-          .replaceAll("${PLUGIN_ROOT}", hook.pluginRoot)
-      : hook.command;
-    const tokens = splitShellWords(expanded, { posixBlanks: process.platform !== "win32" });
-    const candidate = tokens.length >= 2 && isInterpreterName(tokens[0]) ? tokens[1] : tokens[0];
-    if (candidate && !candidate.startsWith("-")) {
+    const { pluginRoot } = hook;
+    const expand = (text: string) => pluginRoot
+      ? text.replaceAll("${CLAUDE_PLUGIN_ROOT}", () => pluginRoot).replaceAll("${PLUGIN_ROOT}", () => pluginRoot)
+      : text;
+    // A hook written with a list of arguments keeps them there; its command has them joined, where a space splits a path.
+    const words = hook.explicitArgv && hook.argv
+      ? hook.argv.map(expand)
+      : splitShellWords(expand(hook.command), { posixBlanks: process.platform !== "win32" });
+    const candidate = words[scriptWordIndex(words)];
+    if (candidate) {
       const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(shownScriptBase(hook, () => resolved), candidate);
       script = readScript(fullScript, allowRoots);
     }
