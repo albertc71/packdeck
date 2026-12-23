@@ -369,6 +369,31 @@ test("quitting before any engine started waits for nothing", () => {
   assert.equal(engines.length, 0);
 });
 
+// Found on a real Windows PC: the app closed while it read the PATH entry and left the exported variables in the
+// temporary folder.
+test("a quit waits for the main process's own work, whether it succeeds or fails, and refuses to start more", async () => {
+  for (const fails of [false, true]) {
+    const { requests, quits } = setup();
+    let end!: () => void;
+    const steps: string[] = [];
+    const work = requests.finish(async () => {
+      await new Promise<void>((resolve) => { end = resolve; });
+      steps.push(`cleaned up before quit ${quits()}`);
+      if (fails) throw new Error("reg.exe failed");
+      return "read";
+    });
+    assert.equal(requests.beginQuit(), true);
+    await assert.rejects(requests.finish(async () => { steps.push("started late"); }), /Packdeck is closing/);
+    assert.equal(quits(), 0);
+    end();
+    if (fails) await assert.rejects(work, /reg\.exe failed/);
+    else assert.equal(await work, "read");
+    assert.deepEqual(steps, ["cleaned up before quit 0"]);
+    assert.equal(quits(), 1);
+    assert.equal(requests.beginQuit(), false);
+  }
+});
+
 test("an engine that exits answers every waiting request and lets the quit go ahead", async () => {
   const { requests, resolveEnv, engines, quits } = setup();
   resolveEnv({});
