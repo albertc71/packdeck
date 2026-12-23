@@ -1552,9 +1552,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         bytes = fs.readFileSync(file);
       } catch (error) {
         if (isGone(error)) return [{ skill, harnesses, text: null }];
-        // Every switch and Restore writes every profile again, so refusing here would block them all. The last published
+        // Every skill or profile switch and Restore writes every profile again, so refusing here would block them all. The last published
         // copy is not kept either: it could hold a hook or tool server whose yes was taken back since.
-        const line = `${profile.name}: left out the skill ${skill.name} from ${skill.packId}; Packdeck could not read ${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)}). Each switch tries it again`;
+        const line = `${profile.name}: left out the skill ${skill.name} from ${skill.packId}; Packdeck could not read ${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)}). The next skill or profile switch tries it again`;
         notices.push(line);
         unread?.push(line);
         return [];
@@ -1983,7 +1983,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         throw new RouteChanged(name, "foreign");
       }
     };
-    // A skill's other files are kept as published while the profile still has that skill.
+    // A skill's other files are kept as published while Packdeck still writes that skill for the profile.
     const keeps = (file: string) => {
       const skill = /^((?:(?:claude|codex|antigravity|grok)-)?skills\/[^/]+)\/(.+)$/.exec(file);
       return skill !== null && skill[2] !== "SKILL.md" && skillFolders.has(skill[1]);
