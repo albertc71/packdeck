@@ -13,7 +13,7 @@ import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
-import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
+import { discoverSkills, frontmatter, isGone, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
 import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -1307,8 +1307,9 @@ type GrokPluginOverrides = {
 // and turns commands/ into skills when it installs the plugin. Returns notices for parts left out.
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
-// receives the folder of each skill it would hold.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[]): string[] {
+// receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
+// its SKILL.md could not be read.
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: string[]): string[] {
   if (!profile.on) profile = availableMembers(profile, packs, true);
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
@@ -1546,9 +1547,20 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const harnesses = omitted?.size ? baseHarnesses.filter((harness) => !omitted.has(harness)) : baseHarnesses;
       if (harnesses.length === 0) return [];
       const file = path.join(skill.directory, "SKILL.md");
-      if (!fs.existsSync(file)) return [{ skill, harnesses, text: null }];
+      let bytes: Buffer;
+      try {
+        bytes = fs.readFileSync(file);
+      } catch (error) {
+        if (isGone(error)) return [{ skill, harnesses, text: null }];
+        // Every switch and Restore writes every profile again, so refusing here would block them all. The last published
+        // copy is not kept either: it could hold a hook or tool server whose yes was taken back since.
+        const line = `${profile.name}: left out the skill ${skill.name} from ${skill.packId}; Packdeck could not read ${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)}). Each switch tries it again`;
+        notices.push(line);
+        unread?.push(line);
+        return [];
+      }
       const known = skillTexts.get(path.resolve(file));
-      const text = textFor(known?.text ?? null, known?.root ?? null, fs.readFileSync(file), `the skill ${skill.name}`, skill.packId);
+      const text = textFor(known?.text ?? null, known?.root ?? null, bytes, `the skill ${skill.name}`, skill.packId);
       return text ? [{ skill, harnesses, text }] : [];
     });
     // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
@@ -1905,8 +1917,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   // What Packdeck would write for this profile now, with no yes, and which skill folders it would write.
   const target = new Map<string, Buffer>();
   const skillFolders = new Set<string>();
-  writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe, undefined, homes);
   const notices: string[] = [];
+  writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe, undefined, homes, undefined, notices);
   const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
   const seenFolder = folderOf(sight);
   if (seenFolder === null || seenFolder === "absent") throw new RouteChanged(name, "held");
