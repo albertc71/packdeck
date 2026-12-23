@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { buildMcpConnectionGuidance } from "../desktop/src/panel/mcp-guidance.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -12,14 +13,21 @@ import { scratchFolder } from "./scratch-folder.ts";
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
 const byAgent = (rows: [string, string][]) => Object.fromEntries([...rows].sort(([a], [b]) => a.localeCompare(b)));
 
-// The rule, in 96 cases: a tool server whose yes was taken back, whose files changed since its yes, or whose changed files
-// have a new yes, with an old copy in every combination of the five places Packdeck looks in. An agent is marked still
-// active exactly when a copy it loads holds the old server, and otherwise shows the server's own status. Antigravity, which
-// Packdeck writes no tool server for, is listed exactly when its own copy holds one: that copy would otherwise be shown
-// beside no agent. An installed server of the same name is a duplicate load only in an agent that loads the pack's too.
+// The rule, in 128 cases: a tool server whose yes was taken back, whose files changed since its yes, or whose changed files
+// have a new yes with its profile on or off, with an old copy in every combination of the five places Packdeck looks in. An
+// agent is marked still active exactly when a copy it loads holds the old server, and otherwise shows the server's own
+// status, also under Check in agent on the server's page and in the
+// list of same-name sources there. Antigravity, which Packdeck writes no pack's tool server for, is
+// listed exactly when its own copy holds one: that copy would otherwise be shown beside no agent. An installed server of the
+// same name is a duplicate load only in an agent that loads the pack's too, and the note names no other agent.
 // Source for Claude Code's cache marking no agent: the choice made when that copy was first named, to show the part's own
 // status and name the copy on its page.
-for (const [why, own] of [["whose yes was taken back", "needs-yes"], ["changed since its yes", "changed"], ["changed and approved again", "allowed"]] as const) test(`a tool server ${why} is still active only for the agents whose own copy holds the old one`, (t) => {
+for (const { why, own, on } of [
+  { why: "whose yes was taken back", own: "needs-yes", on: true },
+  { why: "changed since its yes", own: "changed", on: true },
+  { why: "changed and approved again", own: "allowed", on: true },
+  { why: "changed and approved again with its profile off", own: "allowed", on: false },
+] as const) test(`a tool server ${why} is still active only for the agents whose own copy holds the old one`, (t) => {
   const root = scratchFolder(t, "packdeck-server-copy-agents-");
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root] });
@@ -39,6 +47,7 @@ for (const [why, own] of [["whose yes was taken back", "needs-yes"], ["changed s
     fs.appendFileSync(path.join(homes.packdeck, "library", pack.id, "files", "servers", "notes.js"), "// changed\n");
     engine.on("Work");
     if (own === "allowed") engine.allowPart(notes().id, notes().approvalHash!);
+    if (!on) engine.off("Work");
   }
   fs.cpSync(generated, clean, { recursive: true });
   // With no part approved the plugin has no list of parts at all.
@@ -69,12 +78,25 @@ for (const [why, own] of [["whose yes was taken back", "needs-yes"], ["changed s
     const active = holding.flatMap(({ agent }) => agent ?? []);
     const at = holding.map(({ folder }) => path.relative(root, folder)).join(", ") || "no place";
     const listed = ["claude", "codex", "grok", ...(active.includes("antigravity") ? ["antigravity"] : [])];
-    const server = notes();
+    const sources = servers();
+    const server = sources.find(({ sourceKind }) => sourceKind === "library")!;
     assert.deepEqual(byAgent(server.states.map(({ harness, status }) => [harness, status])), byAgent(listed.map((agent) => [agent, active.includes(agent) ? "still-active" : own])), at);
     assert.equal(server.approvalStatus, active.length > 0 ? "still-active" : own, at);
 
-    const loads = (agent: string) => active.includes(agent) || (own === "allowed" && agent === "claude");
-    const duplicates = servers().filter(({ sourceKind, duplicateStatus }) => sourceKind === "installed" && duplicateStatus.status === "active-duplicate");
-    assert.deepEqual(duplicates.flatMap(({ harnesses }) => harnesses).sort(), ["antigravity", "claude"].filter(loads), at);
+    // A new yes with the profile on puts the server as it is now in Packdeck's own folder, unless the old copy is there.
+    const inPlace = own === "allowed" && on && !active.includes("claude");
+    const label = { "needs-yes": "Needs approval", changed: "Changed · re-approve", allowed: inPlace ? "Approved · active in profile" : "Approved · inactive" }[own];
+    for (const { harness } of server.states) assert.equal(buildMcpConnectionGuidance(server, harness).configState.label, active.includes(harness) ? "Still active" : label, `${harness}, ${at}`);
+
+    const sameName = buildMcpConnectionGuidance(sources.find(({ relativePath }) => relativePath === ".claude.json")!, "claude", sources).sameNameSources;
+    assert.equal(sameName.find(({ id }) => id === server.id)?.configStateLabel, active.includes("claude") ? "Still active" : label, `same name, ${at}`);
+
+    const installedIn = { claude: ".claude.json", antigravity: "mcp_config.json" };
+    const both = (["claude", "antigravity"] as const).filter((agent) => active.includes(agent) || (inPlace && agent === "claude"));
+    const notesShown = sources.filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate").map(({ sourceKind, relativePath, duplicateStatus }) => [sourceKind === "library" ? "the pack" : relativePath, duplicateStatus.detail]);
+    assert.deepEqual(Object.fromEntries(notesShown), both.length === 0 ? {} : {
+      "the pack": `Active in ${both.length + 1} sources for overlapping agents (${both.map((agent) => `${agent}: ${installedIn[agent]}`).join("; ")})`,
+      ...Object.fromEntries(both.map((agent) => [installedIn[agent], `Active in 2 sources for overlapping agents (${agent}: .mcp.json)`])),
+    }, at);
   }
 });
