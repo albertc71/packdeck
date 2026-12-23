@@ -7,10 +7,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, session, Tray, utilityProcess } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, session, Tray, utilityProcess } from "electron";
 import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
-import { createTrayController } from "./tray.ts";
-import { TRAY_COMMAND_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
+import { createTrayController, switchNotice } from "./tray.ts";
+import { readUiPrefs, writeUiPref } from "./ui-prefs.ts";
+import { homesFromEnv } from "../../src/paths.ts";
+import { TRAY_COMMAND_CHANNEL, TRAY_KEEP_GET_CHANNEL, TRAY_KEEP_SET_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
 const panelUrl = pathToFileURL(path.join(panelDir, "panel.html")).href;
@@ -21,21 +23,13 @@ function uiPrefsPath(): string {
 }
 
 function loadZoomFactor(): number {
-  try {
-    const raw = JSON.parse(fs.readFileSync(uiPrefsPath(), "utf8")) as { zoomFactor?: unknown };
-    return typeof raw.zoomFactor === "number" ? clampZoom(raw.zoomFactor) : 1;
-  } catch {
-    return 1;
-  }
+  const { zoomFactor } = readUiPrefs(uiPrefsPath());
+  return typeof zoomFactor === "number" ? clampZoom(zoomFactor) : 1;
 }
 
 function saveZoomFactor(zoomFactor: number): void {
   try {
-    const file = uiPrefsPath();
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ zoomFactor }, null, 2) + "\n", "utf8");
-    fs.renameSync(tmp, file);
+    writeUiPref(uiPrefsPath(), { zoomFactor });
   } catch {
     // Ignore preference write errors so zoom remains responsive.
   }
@@ -46,6 +40,7 @@ let currentZoom = 1;
 let window: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let rendererReadyForTray = false;
+let keepInTray = false;
 const invocation = parseCliInvocation(process.argv, app.isPackaged);
 const runner = app.isPackaged ? path.join(process.resourcesPath, "runner") : path.join(import.meta.dirname, "../dist-runner");
 
@@ -128,7 +123,60 @@ function applyZoom(action: ZoomAction): number {
   return currentZoom;
 }
 
+// With no window, Packdeck rests in the tray. Without a tray icon only opening Packdeck again could bring it back.
+const resting = (): boolean => keepInTray && tray !== null && !window;
+
+const IDLE_MS = 3000;
+// How soon to look again when a sign-in or a Send outlives the window; nothing tells the main process when one ends.
+const STILL_BUSY_MS = 30_000;
+let idleTimer: NodeJS.Timeout | undefined;
+function releaseWhenIdle(wait = IDLE_MS): void {
+  clearTimeout(idleTimer);
+  if (!resting()) return;
+  idleTimer = setTimeout(() => {
+    void requests.release(resting).then((released) => { if (!released) releaseWhenIdle(STILL_BUSY_MS); });
+  }, wait);
+}
+
+async function refreshTray(): Promise<void> {
+  const answer = await requests.request("packdeck.tray.state", {});
+  if (answer.ok) trayController.updateSnapshot(answer.value);
+  if (answer.notes?.length) notify("Packdeck", answer.notes.join("\n"));
+  releaseWhenIdle();
+}
+
+// The packdeck command can switch profiles while no engine watches, so the tray menu follows these two files itself.
+let libraryWatch: fs.FSWatcher | undefined;
+let refreshTimer: NodeJS.Timeout | undefined;
+function watchLibrary(): void {
+  stopLibraryWatch();
+  try {
+    libraryWatch = fs.watch(homesFromEnv(process.env).packdeck, (_event, file) => {
+      if (file !== null && file !== "profiles.json" && file !== "bindings.json") return;
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(() => { if (resting()) void refreshTray(); }, 300);
+    });
+    libraryWatch.on("error", stopLibraryWatch);
+  } catch { /* With no library folder there is no profile to follow. */ }
+}
+function stopLibraryWatch(): void {
+  clearTimeout(refreshTimer);
+  libraryWatch?.close();
+  libraryWatch = undefined;
+}
+
+function notify(title: string, body: string): void {
+  // Windows shows a notification only for an app registered with its Start menu, which the ZIP build is not.
+  try {
+    if (process.platform === "win32") tray?.displayBalloon({ title, content: body || "Switched from the tray." });
+    else if (Notification.isSupported()) new Notification({ title, body, silent: true }).show();
+  } catch { /* A switch it told of is done, and the tray menu shows it. */ }
+}
+
 function createWindow(): void {
+  clearTimeout(idleTimer);
+  stopLibraryWatch();
+  requests.launch();
   currentZoom = loadZoomFactor();
   window = new BrowserWindow({
     width: 1180,
@@ -179,6 +227,10 @@ function createWindow(): void {
     local.close();
     rendererReadyForTray = false;
     window = null;
+    if (resting()) {
+      watchLibrary();
+      releaseWhenIdle();
+    }
   });
   rendererReadyForTray = false;
   void window.loadURL(panelUrl);
@@ -211,6 +263,18 @@ const trayController = createTrayController({
     }
   },
   quit: () => app.quit(),
+  resting,
+  switchQuietly: async (command) => {
+    const input = command.kind === "use" ? { name: command.name, exclusive: true } : { name: command.name, enabled: command.enabled };
+    const answer = await requests.request("packdeck.profile.switchPreviewed", input);
+    if (!answer.ok) return { failed: `Switching ${command.name} from the tray failed: ${answer.message}`, notes: answer.notes };
+    const result = answer.value as { switched: false } | { switched: true; report: Parameters<typeof switchNotice>[1] };
+    if (!result.switched) return { switched: false, notes: answer.notes };
+    const { title, body } = switchNotice(command, result.report, answer.notes);
+    notify(title, body);
+    await refreshTray();
+    return { switched: true };
+  },
 });
 
 function createTray(): void {
@@ -230,10 +294,10 @@ function createTray(): void {
 if (!locked) app.quit();
 else {
   app.on("second-instance", () => {
-    if (window?.isMinimized()) window.restore();
-    window?.focus();
+    if (app.isReady()) showMainWindow();
   });
   app.whenReady().then(() => {
+    keepInTray = readUiPrefs(uiPrefsPath()).keepInTray === true;
     requests.launch();
     // The panel needs only its own files; nothing else loads, so the page stays offline.
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
@@ -252,6 +316,16 @@ else {
       if (!isFromPanel(event)) return [];
       rendererReadyForTray = true;
       return trayController.takePending();
+    });
+    ipcMain.handle(TRAY_KEEP_GET_CHANNEL, (event) =>
+      isFromPanel(event) ? { ok: true, value: { on: keepInTray, available: tray !== null } } : { ok: false, message: "Unknown sender" },
+    );
+    ipcMain.handle(TRAY_KEEP_SET_CHANNEL, (event, on: unknown) => {
+      if (!isFromPanel(event)) return { ok: false, message: "Unknown sender" };
+      try { writeUiPref(uiPrefsPath(), { keepInTray: on === true }); }
+      catch (error) { return { ok: false, message: `Packdeck could not save this setting: ${error instanceof Error ? error.message : String(error)}` }; }
+      keepInTray = on === true;
+      return { ok: true, value: { on: keepInTray, available: tray !== null } };
     });
     ipcMain.handle("packdeck:local-view", async (event, action: string, value: string) => {
       if (!isFromPanel(event)) return { error: "Unknown sender" };
@@ -323,7 +397,7 @@ else {
     app.on("activate", () => { if (!window) createWindow(); });
   });
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") app.quit();
+    if (process.platform !== "darwin" && !resting()) app.quit();
   });
   // The engine bounds its git and agent commands, so a stuck command cannot hold the quit forever.
   app.on("before-quit", (event) => {
@@ -331,6 +405,8 @@ else {
   });
   app.on("will-quit", () => {
     requests.stopWatching();
+    clearTimeout(idleTimer);
+    stopLibraryWatch();
     tray?.destroy();
     tray = null;
     lookup?.kill("SIGKILL");
