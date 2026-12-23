@@ -258,7 +258,7 @@ test("whichever of six SKILL.md files cannot be read, every readable skill keeps
 // profiles are on, each of these goes through, every profile's plugin holds exactly its readable skills (after Restore, no
 // other), and each skill left out is named once per profile with its file. For every combination of the three files, every action is taken from
 // every combination of the two profiles, and the steps between them are held to the same rule.
-test("whichever skills of two saved profiles cannot be read, every switch goes through, publishes the readable ones and names the rest", { skip: readsEverything }, (t) => {
+test("whichever skills of two saved profiles cannot be read, every switch goes through, publishes the readable ones and names the rest, warning once about each file", { skip: readsEverything }, (t) => {
   const { homes, engine, rootPath, skill } = setup(t);
   const files = new Map([
     ["release-notes", skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests")],
@@ -314,6 +314,11 @@ test("whichever skills of two saved profiles cannot be read, every switch goes t
       }
       now = actions[what].next(now);
       assert.deepEqual(state(), now, label);
+      for (const [name, file] of files) {
+        const warned = said.filter((line) => line.startsWith(`Dedupe warning: ${file} could not be read (`));
+        // Restore looks for no duplicates.
+        assert.equal(warned.length, what !== "restore" && unreadable.includes(name) ? 1 : 0, `${name}, ${label}:\n${said.join("\n")}`);
+      }
       for (const [profile, names] of Object.entries(holds)) {
         const readable = names.filter((name) => !unreadable.includes(name));
         const held = published(profile);
