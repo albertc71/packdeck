@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 
-// Only the source run can delay or remove individual chunks. A packaged app reads them from its sealed archive.
+// Only the source run can change individual built files. A packaged app reads them from its sealed archive.
 const sourceOnly = new Map([
   ["keys typed while the palette's results load stay in the palette, and Escape closes only it", 'delays a built file of the unpacked app'],
   ['Escape dismisses the inspector while its file is still loading', 'holds a built file of the unpacked app'],
   ['a screen whose file cannot load says so and leaves the panel usable', 'breaks built files of the unpacked app'],
+  ["a switch and each file change reach a large library's panel as changes alone, equal to a fresh read", 'records in a built file of the unpacked app'],
+  ['after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk', "records in a built file of the unpacked app, and finds the engine's process in /proc"],
+  ['crew badges, Loadout, Codex states and servers switched together show what a fresh read of the files gives', 'records in a built file of the unpacked app'],
 ]);
 const windowsOnly = new Map([
   ['Ask can open the same private store during another Windows first-use setup', ''],
