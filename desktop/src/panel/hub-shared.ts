@@ -620,8 +620,8 @@ export function followsSwitch(item: Pick<CatalogSkill, "isOn" | "canToggle" | "k
   return state.status === "off-packdeck" || state.status === "quarantined" || (!item.canToggle && state.status === "read-only")
 }
 
-// Whether a closed folder inside an installed skill's own folder keeps it on for this agent, or for any without one: the
-// agent is switched off only by moving that folder.
+// Whether a closed folder inside an installed skill's own folder, or linked from there, keeps it on for this agent, or
+// for any without one: the agent is switched off only by moving the skill's folder.
 export const keptInPlace = (item: Pick<InstalledSkill, "states" | "unopenedInside">, harness?: HarnessId) =>
   Boolean(item.unopenedInside) && item.states.some((s) => s.status === "on" && !s.canToggle && (!harness || s.harness === harness))
 
