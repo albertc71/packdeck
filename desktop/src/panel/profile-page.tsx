@@ -10,13 +10,11 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { agentReach } from "./home-model"
-import { AgentStack, Fold, MEDIUM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded } from "./home-parts"
+import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded } from "./home-parts"
 import { count, isSkillMember, isWholePackMember, packSwitchState, packTitle, request, type CatalogSkill, type HookRecord, type Member, type PartItem, type Profile } from "./model"
 import { useDescription, usePanel } from "./panel-state"
 import { PanelSwitch, switchLabel } from "./parts"
 
-const MENU = "w-[248px] rounded-xl p-1.5"
-const ITEM = "h-9 gap-2.5 rounded-lg px-2.5"
 type RowMenu = Array<{ label: string; run: () => void; focusKey?: string }>
 
 export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExport: () => void }) {
@@ -89,12 +87,12 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
         <DropdownMenu>
           <DropdownMenuTrigger render={<Button variant="ghost" size="icon-lg" className="rounded-[9px] text-muted-foreground" aria-label="More for this profile" data-focus-key="profile-more" />}><EllipsisIcon /></DropdownMenuTrigger>
           <DropdownMenuContent align="end" sideOffset={6} className={MENU}>
-            <DropdownMenuItem className={ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("rename") }}><PencilIcon />Rename</DropdownMenuItem>
-            <DropdownMenuItem className={ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("duplicate") }}><CopyIcon />Duplicate</DropdownMenuItem>
-            <DropdownMenuItem className={ITEM} disabled={busy || (p.on && !othersOn)} onClick={() => actions.useProfile(p.name, true)}><PlayIcon />Use only this profile</DropdownMenuItem>
-            <DropdownMenuItem className={ITEM} disabled={busy} data-focus-key="profiles-export" onClick={onExport}><DownloadIcon />Export</DropdownMenuItem>
+            <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("rename") }}><PencilIcon />Rename</DropdownMenuItem>
+            <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("duplicate") }}><CopyIcon />Duplicate</DropdownMenuItem>
+            <DropdownMenuItem className={MENU_ITEM} disabled={busy || (p.on && !othersOn)} onClick={() => actions.useProfile(p.name, true)}><PlayIcon />Use only this profile</DropdownMenuItem>
+            <DropdownMenuItem className={MENU_ITEM} disabled={busy} data-focus-key="profiles-export" onClick={onExport}><DownloadIcon />Export</DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem className={ITEM} variant="destructive" disabled={busy} onClick={() => { set({ error: "" }); setAction("delete") }}><Trash2Icon />Delete</DropdownMenuItem>
+            <DropdownMenuItem className={MENU_ITEM} variant="destructive" disabled={busy} onClick={() => { set({ error: "" }); setAction("delete") }}><Trash2Icon />Delete</DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
         <span className="flex pt-1"><PanelSwitch size="lg" checked={p.on} label={`Turn ${p.on ? "off" : "on"} ${p.name}`} focusKey={`profile-switch:${p.name}`} disabled={busy} onChange={() => actions.toggleProfile(p.name, !p.on)} /></span>
@@ -176,7 +174,7 @@ function ItemRow({ name, detail, clash, onOpen, focusKey, menu, children }: { na
           <DropdownMenu>
             <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" className="text-muted-foreground" aria-label={`More for ${name}`} />}><EllipsisIcon /></DropdownMenuTrigger>
             <DropdownMenuContent align="end" sideOffset={4} className={`${MENU} w-auto max-w-[340px] min-w-[220px]`}>
-              {menu.map((item) => <DropdownMenuItem key={item.label} className={`${ITEM} h-auto min-h-9 [overflow-wrap:anywhere]`} disabled={state.busy} data-focus-key={item.focusKey} onClick={item.run}>{item.label}</DropdownMenuItem>)}
+              {menu.map((item) => <DropdownMenuItem key={item.label} className={`${MENU_ITEM} h-auto min-h-9 [overflow-wrap:anywhere]`} disabled={state.busy} data-focus-key={item.focusKey} onClick={item.run}>{item.label}</DropdownMenuItem>)}
             </DropdownMenuContent>
           </DropdownMenu>
         ) : null}
