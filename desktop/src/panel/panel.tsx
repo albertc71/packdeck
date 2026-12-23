@@ -215,7 +215,7 @@ function ProfileImpact() {
       { op: "switch" as const, id: `profile:${impact.name}`, enabled: impact.enabled },
     ],
   }
-  const { fresh, checking, checkError } = useFreshCheck(true, "packdeck.plugins.check", { set: change })
+  const { fresh, checking, checkError } = useFreshCheck(true, "packdeck.plugins.check", { set: change, profile: impact.name })
   const profileClashes = impact.exclusive ? [] : clashes.filter((clash) => clash.profiles.includes(impact.name))
   const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
   const profileParts = parts.filter((part) => (part.packId && wholePacks.has(part.packId)) || profile?.members.some((member) => (member.kind === "hook" || member.kind === "mcp") && member.memberId === part.id))
@@ -230,6 +230,8 @@ function ProfileImpact() {
         <DialogTitle>{impact.exclusive && others.length ? `Switch to ${impact.name} only?` : `${impact.enabled ? "Turn on" : "Turn off"} ${impact.name}?`}</DialogTitle>
         <DialogDescription>{impact.exclusive && others.length ? `Turns off ${others.map((item) => item.name).join(", ")} and turns on ${impact.name}. Read-only preview. Nothing is written until you press Confirm switch.` : "Read-only preview. Nothing is written until you press Confirm switch."}</DialogDescription>
       </DialogHeader>
+      {/* In the preview, as it covers the notice line and Confirm switch clears that line. */}
+      {impact.notes?.length ? <Alert><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{impact.notes.join("\n")}</AlertDescription></Alert> : null}
       <div className="space-y-2 text-sm">
         <p>{profile ? `${count(memberSkills(profile).length, "skill")} and ${count(profile.members.filter((member) => member.kind && member.kind !== "skill").length, "other item")} in this profile.` : "This profile is no longer available."}</p>
         {profileClashes.length ? <p className="text-warning-foreground">{`${count(profileClashes.length, "active clash")} with another turned-on profile: ${profileClashes.map((c) => c.name).join(", ")}.`}</p> : null}
@@ -249,6 +251,8 @@ function ProfileImpact() {
             throw error
           })
           markProfileImpactSeen(impact.name, profile)
+          // The switch itself is done. Without this record the tray only shows the preview once more.
+          if (fresh!.scope) await request("packdeck.profile.previewed", { name: impact.name, scope: fresh!.scope }).catch(() => undefined)
           set({ profileImpact: null })
           return result
         }, `Switching ${impact.name}`)}>Confirm switch</Button>

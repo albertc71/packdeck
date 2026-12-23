@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import { TRAY_COMMAND_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
+import { TRAY_COMMAND_CHANNEL, TRAY_KEEP_GET_CHANNEL, TRAY_KEEP_SET_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
 
 type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[] };
 
@@ -27,16 +27,16 @@ contextBridge.exposeInMainWorld("packdeckPickDirectory", (defaultPath?: string):
   ipcRenderer.invoke("packdeck:pick-directory", defaultPath),
 );
 
-const invokeCliShim = async (channel: string): Promise<unknown> => {
-  const answer: Answer = await ipcRenderer.invoke(channel);
+const invokeAnswer = async (channel: string, input?: unknown): Promise<unknown> => {
+  const answer: Answer = await ipcRenderer.invoke(channel, input);
   if (!answer.ok) throw new Error(answer.message);
   return answer.value;
 };
 
 contextBridge.exposeInMainWorld("packdeckCliShim", {
-  status: (): Promise<unknown> => invokeCliShim("packdeck:cli-shim-status"),
-  install: (): Promise<unknown> => invokeCliShim("packdeck:cli-shim-install"),
-  remove: (): Promise<unknown> => invokeCliShim("packdeck:cli-shim-remove"),
+  status: (): Promise<unknown> => invokeAnswer("packdeck:cli-shim-status"),
+  install: (): Promise<unknown> => invokeAnswer("packdeck:cli-shim-install"),
+  remove: (): Promise<unknown> => invokeAnswer("packdeck:cli-shim-remove"),
 });
 
 contextBridge.exposeInMainWorld("packdeckZoom", {
@@ -56,6 +56,8 @@ contextBridge.exposeInMainWorld("packdeckTray", {
     return () => ipcRenderer.removeListener(TRAY_COMMAND_CHANNEL, handler);
   },
   takePending: (): Promise<unknown[]> => ipcRenderer.invoke(TRAY_TAKE_PENDING_CHANNEL),
+  keep: (): Promise<unknown> => invokeAnswer(TRAY_KEEP_GET_CHANNEL),
+  setKeep: (on: boolean): Promise<unknown> => invokeAnswer(TRAY_KEEP_SET_CHANNEL, on),
 });
 
 contextBridge.exposeInMainWorld("packdeckWatch", {

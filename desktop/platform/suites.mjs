@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 
-// Only the source run can delay or remove individual chunks. A packaged app reads them from its sealed archive.
+// Only the source run can change individual built files. A packaged app reads them from its sealed archive.
 const sourceOnly = new Map([
   ["keys typed while the palette's results load stay in the palette, and Escape closes only it", 'delays a built file of the unpacked app'],
   ['Escape dismisses the inspector while its file is still loading', 'holds a built file of the unpacked app'],
   ['a screen whose file cannot load says so and leaves the panel usable', 'breaks built files of the unpacked app'],
+  ["a switch and each file change reach a large library's panel as changes alone, equal to a fresh read", 'records in a built file of the unpacked app'],
+  ['after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk', "records in a built file of the unpacked app, and finds the engine's process in /proc"],
+  ['crew badges, Loadout, Codex states and servers switched together show what a fresh read of the files gives', 'records in a built file of the unpacked app'],
 ]);
 const windowsOnly = new Map([
   ['Ask can open the same private store during another Windows first-use setup', ''],
@@ -22,7 +25,7 @@ const linuxOnly = new Set([
   'harness skill switch: approval, preview, Apply and Undo',
   'an AI route shows its choice before Send, and a link parser its destination before fetching',
 ]);
-const linuxReasons = new Set(['runs only on Linux x64', "the report reads Linux's /proc", 'the Xvfb launcher runs only on Linux']);
+const linuxReasons = new Set(['runs only on Linux x64', "the report reads Linux's /proc", 'the Xvfb launcher runs only on Linux', 'the tray test runs only on Linux']);
 // Tests of process groups, POSIX file modes and names that skip with no reason on Windows.
 const posixOnly = new Set([
   'proofs disconnect and quit main first, retaining both UI and exit failures',
@@ -50,6 +53,8 @@ function category(name, reason, suite, exe, platform) {
     // A standard Windows account may not make symbolic links.
     if (win && /^(this computer cannot make links|this account cannot make file links|links cannot be made here)$/.test(reason)) return 'links';
   }
+  // The offline boundary offers no session bus and no PyGObject.
+  if (platform === 'linux' && suite === 'e2e' && name.startsWith('PACK-586 kept in the tray') && reason === 'needs dbus-daemon and python3 with PyGObject') return 'disconnected';
   if (platform !== 'linux' && (reason ? linuxReasons.has(reason) : linuxOnly.has(name))) return 'linux-only';
   if (win && !reason && posixOnly.has(name)) return 'posix';
   if (!win && /^(only Windows|folder owners apart|the job launcher runs only on Windows|jobs exist only on Windows|Git's read-only object)/.test(reason)) return 'windows';
