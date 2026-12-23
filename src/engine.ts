@@ -102,6 +102,7 @@ import {
   saveSettings,
   saveTags,
   saveTagsYielding,
+  presentSkills,
   profileSkills,
   recordedName,
   rootSkills,
@@ -1685,9 +1686,8 @@ export function openEngine(options: EngineOptions) {
       // A pack's record is as old as the last scan, so this one tells which skills went since. It reads no custom folder
       // taken off the list, whose record stands, nor an added Agent's folder that cannot be used, whose record then lists none.
       const scannedIds = new Set(homes.skillRoots.map((root) => `installed:${root.id}`));
-      const scannedPacks = packs.map((pack) => pack.origin !== "installed" ? pack : {
-        ...pack, libraryOnly: false, ...(scannedIds.has(pack.id) ? { skills: installedRaw.filter((skill) => skill.packId === pack.id) } : {}),
-      });
+      const scannedPacks = packs.map((pack) =>
+        scannedIds.has(pack.id) ? { ...pack, skills: installedRaw.filter((skill) => skill.packId === pack.id) } : pack);
       const activeWholePackIds = new Set<string>();
       const activeHookIds = new Set<string>();
       const activeMcpIds = new Set<string>();
@@ -1718,8 +1718,8 @@ export function openEngine(options: EngineOptions) {
           if (skill.system || librarySkillGloballyOff(skill.packId, skill.name, skill.relativePath)) continue;
           activeLibrarySkills.push({ packId: skill.packId, name: skill.name, relativePath: skill.relativePath });
         }
-        withoutGoneSkills(profile, scannedPacks, (name, _pack, folder) =>
-          omitted.push({ reason: "gone-skill", kind: "skill", name, detail: `${profile.name} holds it, but Packdeck could not find or open it in ${folder}.` }));
+        presentSkills(profile, scannedPacks, (what, _pack, them, folder, name = what) =>
+          omitted.push({ reason: "gone-skill", kind: "skill", name, detail: `${profile.name} holds ${them}, but Packdeck could not find or open ${them} in ${folder}.` }));
       }
 
       activeLibrarySkills.sort((a, b) =>
