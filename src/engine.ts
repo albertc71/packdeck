@@ -2326,6 +2326,8 @@ export function openEngine(options: EngineOptions) {
       const staysOn = new Map<string, { name: string; why: string; readers: HarnessId[] }>();
       let leftOn: string[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
+      // Settings cannot be written without this file, so a damaged one stops the switch before any folder is moved.
+      if (configOps.length > 0) loadState(options.home);
       let rescanned = false;
       try {
         for (const op of quarantineOps) {
