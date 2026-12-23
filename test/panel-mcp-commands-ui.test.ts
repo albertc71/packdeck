@@ -518,7 +518,7 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
   // Unsupported client gets explicit limit with no /mcp instructions.
   await openMcp("grok:mcp:grok-srv");
   assert.ok(doc.querySelector('[data-testid="mcp-unsupported-limit"]'));
-  assert.equal(doc.querySelector('[data-testid="mcp-cli-list-note"]'), null);
+  assert.ok(!doc.querySelector('[data-testid="mcp-cli-list-note"]'));
   assert.doesNotMatch(doc.querySelector('[data-testid="mcp-check-in-agent"]')!.textContent ?? "", /\/mcp|claude mcp|codex mcp/i);
 
   // Library pack server supports switching selected agent guidance across Claude, Codex, and Grok.
