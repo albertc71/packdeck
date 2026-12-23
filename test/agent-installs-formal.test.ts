@@ -27,7 +27,7 @@ const edit = (file: string, change: (value: any) => void) => {
 const source = (folder: string) => ({ source: { source: "directory", path: folder } });
 
 // The records Claude Code 2.1.356 and Codex 0.179.0 left in an offline scratch home: Claude Code notes the marketplace,
-// the install and turns the plugin on; Codex replaces the version folder in its cache.
+// the install and turns the plugin on; Codex replaces the version folder in its cache, and removes it with the plugin.
 function agents(homes: Homes, refused: { agent?: string }, sent: string[]): CommandRunner {
   return {
     run(agent, args) {
@@ -44,12 +44,12 @@ function agents(homes: Homes, refused: { agent?: string }, sent: string[]): Comm
         writeJson(record, { version: 2, plugins: { ...plugins, [id]: [{ scope: "user", installPath: copy, version: "0.0.0" }] } });
         edit(path.join(homes.claude, "settings.json"), (settings) => { settings.enabledPlugins[id] = true; });
       }
-      if (agent === "codex" && args[1] === "add") {
+      if (agent === "codex") {
         const slug = args[2].split("@")[0];
         const plugin = path.join(library, "plugins", slug);
         const cache = path.join(homes.codex, "plugins", "cache", "packdeck", slug);
         fs.rmSync(cache, { recursive: true, force: true });
-        fs.cpSync(plugin, path.join(cache, readJson(path.join(plugin, ".codex-plugin", "plugin.json")).version), { recursive: true });
+        if (args[1] === "add") fs.cpSync(plugin, path.join(cache, readJson(path.join(plugin, ".codex-plugin", "plugin.json")).version), { recursive: true });
       }
       return { code: 0, stdout: "", stderr: "" };
     },
@@ -241,6 +241,27 @@ test("a home reached through a link still switches, installing every time, and r
   assert.equal(turnedOn(), true);
   engine.restore();
   assert.deepEqual(readJson(path.join(homes.packdeck, "agent-installs.json")), {});
+});
+
+// Restore goes on while a failed set still waits to be put back, and it empties the list that set had changed.
+test("a failed set whose plugin folder cannot be put back is still finished by the next write after Restore", (t) => {
+  const { homes, engine, unrelated, changeFiles } = setup(t);
+  engine.on("Work");
+  changeFiles("Second.");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const rename = fs.renameSync;
+  let live = false;
+  const held = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (live && [String(from), String(to)].some((file) => file === plugin || file === path.join(homes.claude, "settings.json"))) throw Object.assign(new Error("the folder is in use"), { code: "EBUSY" });
+    rename(from, to);
+    live ||= to === plugin;
+  });
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] }), /plugin recovery is pending/);
+  assert.ok(live);
+  engine.restore();
+  held.mock.restore();
+  assert.deepEqual(unrelated().report.commands.filter(({ code }) => code !== 0), []);
+  assert.equal(fs.existsSync(path.join(homes.packdeck, ".plugin-write.json")), false);
 });
 
 test("each Claude Code home a library serves gets its own install of a profile's changed files", (t) => {
