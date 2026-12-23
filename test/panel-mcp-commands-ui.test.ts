@@ -504,6 +504,19 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
   assert.ok(!doc.querySelector('[data-testid="mcp-cli-list-note"]'));
   assert.doesNotMatch(doc.querySelector('[data-testid="mcp-check-in-agent"]')!.textContent ?? "", /\/mcp|claude mcp|codex mcp/i);
 
+  // Source: the Library's Group by agent or pack. Grok Build has this server and no skills folder, so only the
+  // server's own id can name the group and where the server came from.
+  await chooseMenu(doc, "View", "Group by agent or pack");
+  assert.equal(doc.querySelector('[data-pack-heading="installed:grok"]')?.textContent, "Grok Build");
+  await openPart(doc, "files");
+  const cameFrom = itemPanel(doc)!.querySelector('[data-part="files"]')!.textContent ?? "";
+  assert.match(cameFrom, /Grok Build/);
+  assert.doesNotMatch(cameFrom, /installed:/);
+  // A pack's switch turns its skills alone on or off. demo-pack and Claude Code both hold a skill, and neither heading
+  // offers that switch over their tool servers.
+  assert.ok(doc.querySelector('[data-focus-key="pack-menu:demo-pack"]'));
+  assert.equal(doc.querySelectorAll('[data-focus-key^="pack-switch:"]').length, 0);
+
   // Library pack server supports switching selected agent guidance across Claude, Codex, and Grok.
   const safeEcho = engine.mcpServers().find((m) => m.name === "safe-echo")!;
   await openMcp(safeEcho.id);

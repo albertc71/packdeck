@@ -1287,6 +1287,23 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   const headingOf = (id: string) => doc.querySelector(`[data-pack-heading="${id}"]`)!.closest('[role="listitem"]')!;
   assert.ok(headingOf('installed:grok').querySelector('svg'), 'harness SVG icon rendered');
 
+  // The approved plan puts update and Remove on a pack. An agent's own folder offers neither, on its heading or in the panel.
+  const offered = async (id: string) => {
+    const menu = headingOf(id).querySelector<HTMLButtonElement>(`[data-focus-key="pack-menu:${id}"]`)!;
+    menu.click();
+    await waitForDom(doc, `the menu of ${id}`, () => doc.querySelector('[role="menuitem"]'));
+    const items = [...doc.querySelectorAll('[role="menuitem"]')].map(node => node.textContent!);
+    menu.click();
+    await waitForDom(doc, `the menu of ${id} closes`, () => !doc.querySelector('[role="menuitem"]'));
+    await openItem(doc, doc.querySelector<HTMLElement>(`[data-skill-key^="${id}:"]`)!);
+    const part = await openPart(doc, 'files');
+    const all = [...items, ...[...part.querySelectorAll('button')].map(node => node.textContent!)];
+    await closePanel(doc);
+    return all.filter(name => /Remove pack|pack updates|Update pack/.test(name));
+  };
+  assert.deepEqual(await offered('matt'), ['Enable pack updates', 'Remove pack', 'Enable pack updates', 'Remove pack']);
+  assert.deepEqual(await offered('installed:claude'), []);
+
   // Search by dot-folder (.codex) and harness name (Antigravity) and ID (installed:grok)
   const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
   const found = async (words: string) => { type(search, words); await waitForResults(doc); return headings(); };
