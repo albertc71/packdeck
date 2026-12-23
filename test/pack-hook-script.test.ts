@@ -80,19 +80,23 @@ test("bounded check: Source and Capability reach read exactly the pack file a ho
 });
 
 // Packdeck refuses a pack's hook that gives an interpreter options, and the script behind them is what a person reads to
-// judge that refusal.
-test("Source and Capability reach read the pack script behind an interpreter's options, and no other file it names", (t) => {
+// judge that refusal. A pack's own file named like an interpreter can be allowed, so a harmless file named after it must
+// not be shown in its place.
+test("Source and Capability reach read the pack script a hook runs, behind an interpreter's options or named like one, and no other file it names", (t) => {
   const cases = [
     { command: `node --no-warnings "${ROOT}/scripts/guard.mjs"`, script: "scripts/guard.mjs" },
     { command: `node --import "${ROOT}/scripts/setup.mjs" "${ROOT}"/scripts/guard.mjs`, script: "scripts/guard.mjs" },
     { command: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${ROOT}/my scripts/guard.ps1"`, script: "my scripts/guard.ps1" },
     { command: `node --eval "process.exit(0)" "${ROOT}/scripts/guard.mjs"`, script: null },
     { command: `node --no-warnings "${ROOT}/../outside.mjs"`, script: null },
+    { command: `"${ROOT}/bin/python" "${ROOT}/scripts/guard.mjs"`, script: "bin/python" },
+    { command: `"${ROOT}/bin/python" -u "${ROOT}/scripts/guard.mjs"`, script: "bin/python" },
+    { command: `"${ROOT}/bin/sh"`, script: "bin/sh" },
   ];
   const text = (name: string) => `// ${name}\nread(".env");\n`;
   const { panel, hooks, files } = openPack(t, (pack) => {
     plugin(pack, cases.map(({ command }) => command));
-    for (const name of ["scripts/guard.mjs", "scripts/setup.mjs", "my scripts/guard.ps1"]) write(path.join(pack, name), text(name));
+    for (const name of ["scripts/guard.mjs", "scripts/setup.mjs", "my scripts/guard.ps1", "bin/python", "bin/sh"]) write(path.join(pack, name), text(name));
   });
   write(path.join(files, "..", "outside.mjs"), text("outside.mjs"));
   for (const [index, { command, script }] of cases.entries()) {

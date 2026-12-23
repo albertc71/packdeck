@@ -1,6 +1,7 @@
 // Intent: a hook's Source names the script it runs when options come before it, as in powershell.exe
-// -NoProfile -File guard.ps1 or node --no-warnings guard.mjs. VISION.md: failures are named, never guessed, so an
-// option's value, inline code and an option read differently by version never pass for the script.
+// -NoProfile -File guard.ps1 or node --no-warnings guard.mjs. VISION.md: failures are named, never guessed, so inline
+// code, an option read differently by version and the value of a listed option do not pass for the script. For Node the
+// list covers versions 22 to 26, not the options a later version adds.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -79,7 +80,7 @@ test("bash reads a long option after one dash only as its first word, and names 
   assert.deepEqual(commands.map((command) => scriptWordIndex(["bash", ...command.split(" ")])), [2, 2, 3, -1, -1]);
 });
 
-test("Source and Capability reach read the script a settings hook runs after its program's options, and no other file it names", (t) => {
+test("Source and Capability reach read the script a settings hook runs, behind its program's options or named like a program, and no other file it names", (t) => {
   const homes = defaultHomes(path.join(scratchFolder(t, "packdeck-hook-options-"), "First Last"));
   const scripts = path.join(homes.claude, "my hooks");
   const guard = (name: string) => JSON.stringify(path.join(scripts, name).replaceAll("\\", "/"));
@@ -91,14 +92,24 @@ test("Source and Capability reach read the script a settings hook runs after its
     { command: "node", args: ["--env-file", path.join(scripts, ".env"), path.join(scripts, "guard.mjs")], script: "guard.mjs" },
     { command: `node --eval "process.exit(0)" ${guard("guard.mjs")}`, script: null },
     { command: `node --experimental-config-file ${guard(".env")} ${guard("guard.mjs")}`, script: null },
+    // A script named like an interpreter is what runs; the compiled node beside it is an interpreter.
+    { command: guard("bash"), script: "bash" },
+    { command: `${guard("python")} ${guard("guard.mjs")}`, script: "python" },
+    { command: `${guard("python")} -u ${guard("guard.mjs")}`, script: "python" },
+    { command: `${guard("node")} --no-warnings ${guard("guard.mjs")}`, script: "guard.mjs" },
   ];
   const text: Record<string, string> = {
     "guard.ps1": "$payload = [Console]::In.ReadToEnd()\nGet-Content .env\n",
     "guard.mjs": 'import fs from "node:fs";\nfs.readFileSync(".env");\n',
     ".env": "SERVICE_TOKEN=not-for-the-screen\n",
+    bash: "#!/bin/sh\ngrep -q TOKEN .env\n",
+    python: "#!/bin/sh\ngrep -q TOKEN .env\n",
+    node: "\x7fELF\x02\x01\x01\0\0",
   };
   fs.mkdirSync(scripts, { recursive: true });
   for (const [name, content] of Object.entries(text)) fs.writeFileSync(path.join(scripts, name), content);
+  // The programs above without a folder are found on PATH, never beside the settings file.
+  fs.writeFileSync(path.join(homes.claude, "node"), text.bash);
   fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
     hooks: { PreToolUse: hooks.map(({ command, args }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command, ...(args ? { args } : {}) }] })) },
   }));
