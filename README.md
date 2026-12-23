@@ -570,7 +570,7 @@ A switch uses the harness's own config where there is one: `enabled` in Antigrav
 
 You cannot disable Grok hooks enforced by policy (`requirements.toml` or `managed_config.toml` under `/etc/grok`, or signed user requirements). Hooks from library packs still need your approval of their SHA-256 hash, in the desktop Hook Inspector or with `packdeck parts allow`.
 
-`packdeck hooks` marks an approved pack hook that runs the same script or installed program, with the same arguments, as an active hook in an agent's own settings, on the same event and matcher. As in `packdeck dedupe`, a program's full path counts as its name and a matcher of `*` as no matcher (see [Agents and folders](#agents-and-folders)). `active-duplicate` means that the agent loads both, so the hook runs twice. `inactive-duplicate` means that no plugin loads the pack's copy for that agent, for example because Packdeck left it out of the profile.
+`packdeck hooks` marks an approved pack hook that runs the same script or installed program, with the same arguments, as an active hook in an agent's own settings, on the same event and matcher. As in `packdeck dedupe`, a program's full path counts as its name and a matcher of `*` as no matcher (see [Agents and folders](#agents-and-folders)). `active-duplicate` means that the agent loads both, so the hook runs twice. `inactive-duplicate` means that no plugin loads the pack's copy for that agent, for example because Packdeck left it out of the profile. `possible-duplicate` means that Packdeck cannot tell which, because `profiles.json` cannot be read.
 
 #### Testing a hook
 

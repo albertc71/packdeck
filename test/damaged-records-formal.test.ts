@@ -4,7 +4,8 @@
 // Rule 1 (bounded check): whatever the two files hold, the window gets profiles it can draw - the file's own when it is a
 //   list of profiles, otherwise none - with an error naming each file that is not what Packdeck saves there, and the rest
 //   of the library as the whole file shows it. An approved tool server of a pack is called active while the profiles say
-//   so, and never inactive while they cannot be read. Drawing it writes nothing.
+//   so, and never inactive while they cannot be read; nor is a pack's hook that an agent's settings run too then called
+//   not loaded, or its second run left out. Drawing it writes nothing.
 // Rule 2 (bounded check): while either file is damaged, a change that needs it stops naming it with every file as it was,
 //   and a change that does not need it goes through and leaves the damaged file as it is.
 // Rule 3 (bounded check): whatever the two files hold, a yes taken back leaves approvals.json, and every generated plugin
@@ -175,6 +176,29 @@ for (const { name, field, damaged, readable } of both) {
     fs.rmSync(file);
     fs.mkdirSync(file);
     assert.match(read()[field]!, new RegExp(`^${name.replace(".", "\\.")} could not be read \\(E[A-Z]+\\); ${ADVICE}$`));
+  });
+
+  test(`bounded check: a pack's hook that an agent's settings run too is never called not loaded, nor its second run left out, on a guess (${name})`, (t) => {
+    const { engine, homes, at, settingsRunStop } = library(t);
+    settingsRunStop();
+    const file = at(name), grokConfig = path.join(homes.grok, "config.toml"), agents = ["claude", "grok"];
+    const marks = () => engine.hooks().filter((hook) => hook.event === "Stop").map(({ sourceKind, duplicateStatus: { status, harnesses } }) => [sourceKind, status, harnesses]);
+    const pair = (own: string, pack: string) => [["installed", own, own === "unique" ? undefined : agents], ["library", pack, agents]];
+    const moments: Array<[string, () => void, unknown]> = [
+      ["the plugin holds the hook", () => {}, pair("active-duplicate", "active-duplicate")],
+      ["Grok Build's own list no longer names the plugin", () => fs.writeFileSync(grokConfig, fs.readFileSync(grokConfig, "utf8").replace('enabled = ["pd-daily"]', "enabled = []")), pair("active-duplicate", "active-duplicate")],
+      ["the plugin leaves the hook out", () => engine.dedupe({ fix: true }), pair("unique", "inactive-duplicate")],
+    ];
+    for (const [moment, reach, whenRead] of moments) {
+      reach();
+      const saved = fs.readFileSync(file, "utf8");
+      assert.deepEqual(marks(), whenRead, moment);
+      for (const [what, text] of damaged.filter(whole)) {
+        fs.writeFileSync(file, text);
+        assert.deepEqual(marks(), name === "profiles.json" ? pair("possible-duplicate", "possible-duplicate") : whenRead, `${moment}: ${what}`);
+      }
+      fs.writeFileSync(file, saved);
+    }
   });
 
   test(`bounded check: no change replaces a damaged ${name}, each that needs it names it, and a yes taken back is off the record`, (t) => {

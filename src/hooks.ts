@@ -17,6 +17,7 @@ import {
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
 import { closedBy, folderEntries, outermostClosed, reportClosedEntry } from "./closed-folders.ts";
+import { COPY_HARNESSES } from "./copy-switches.ts";
 import {
   canonicalHookIdentity,
   comparableMatcher,
@@ -1540,17 +1541,22 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
   }
 }
 
+// unread lists the agents whose plugins cannot be told, while profiles.json cannot be read.
+type LoadedHooks = { loaded: ReadonlyMap<string, HarnessId[]>; unread: HarnessId[] };
+
 // The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
 // same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
-function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): Map<string, HarnessId[]> {
+function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): LoadedHooks {
   const loaded = new Map<string, HarnessId[]>();
-  if (hooks.size === 0) return loaded;
+  if (hooks.size === 0) return { loaded, unread: [] };
+  const { profiles, error } = readProfiles(home);
+  if (error) return { loaded, unread: COPY_HARNESSES.filter((harness) => !homes.inactiveAgents?.includes(harness)) };
   const json = (file: string): Record<string, unknown> => {
     const value = parseJsonOrJsonc(safeReadText(file) ?? "")?.value;
     return isRecord(value) ? value : {};
   };
-  for (const { harness, folder } of loadedPlugins(home, homes, readProfiles(home).profiles).plugins) {
+  for (const { harness, folder } of loadedPlugins(home, homes, profiles).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const uncounted = new Map<string, Map<string, string[]>>();
@@ -1587,11 +1593,11 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
       if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), harness]);
     }
   }
-  return loaded;
+  return { loaded, unread: [] };
 }
 
 // Returns each hook as its pack declares it and the agents that load each approved one.
-function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): { parts: Map<string, ExecPart>; loaded: Map<string, HarnessId[]> } {
+function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): LoadedHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
   const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
@@ -1683,7 +1689,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): { 
       }
     }
   }
-  return { parts: declared, loaded: loadedPackHooks(home, homes, approved) };
+  return { parts: declared, ...loadedPackHooks(home, homes, approved) };
 }
 
 function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): void {
@@ -1786,13 +1792,14 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: ReturnType<typeof scanLibraryHooks>): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, unread }: ReturnType<typeof scanLibraryHooks>): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
   // A yes alone runs nothing, so a pack hook's "allowed" state counts only where a written plugin holds the hook.
   const runsIn = (hook: HookRecord) =>
     hook.states.filter((s) => (s.status === "allowed" ? loaded.get(hook.id)?.includes(s.harness) : isActiveStatus(s.status))).map((s) => s.harness);
+  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) => s.status === "allowed" && unread.includes(s.harness)).map((s) => s.harness);
   const active = records.filter(isActive);
   // Only hooks that share an event and a matcher can be the same, so no other hook's script is read again.
   const placeOf = (hook: HookRecord) => (isHookFile(hook) ? "" : JSON.stringify([normalizeHookEvent(hook.rawEvent ?? hook.event), comparableMatcher(hook.matcher)]));
@@ -1840,20 +1847,23 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
 
     const same = byPlace.get(placeOf(hook))!.filter((other) => other.id !== hook.id && sameContent(read(hook), read(other)));
     const hookIds = same.map((other) => other.id);
-    const others = same.map((other) => ({ rootId: other.rootId, harnesses: runsIn(other) }));
-    const alsoIn = (mine: HarnessId[]) => {
-      const harnesses = mine.filter((harness) => others.some((other) => other.harnesses.includes(harness)));
-      const from = others.filter((other) => other.harnesses.some((harness) => harnesses.includes(harness))).map((other) => other.rootId);
+    const others = same.map((other) => ({ rootId: other.rootId, runs: runsIn(other), may: mayRunIn(other) }));
+    const alsoIn = (mine: HarnessId[], theirs: (other: (typeof others)[number]) => HarnessId[] = (other) => other.runs) => {
+      const harnesses = mine.filter((harness) => others.some((other) => theirs(other).includes(harness)));
+      const from = others.filter((other) => theirs(other).some((harness) => harnesses.includes(harness))).map((other) => other.rootId);
       return { harnesses, from: [...new Set(from)].join(", ") };
     };
-    const running = runsIn(hook);
+    const running = runsIn(hook), may = mayRunIn(hook);
     const twice = alsoIn(running);
+    const perhaps = may.length > 0 ? alsoIn(may, (other) => [...other.runs, ...other.may]) : alsoIn(running, (other) => other.may);
     const elsewhere = alsoIn(hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness));
     hook.duplicateStatus = twice.harnesses.length > 0
       ? { status: "active-duplicate", harnesses: twice.harnesses, hookIds, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
-      : elsewhere.harnesses.length > 0
-        ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
-        : { status: "unique" };
+      : perhaps.harnesses.length > 0
+        ? { status: "possible-duplicate", harnesses: perhaps.harnesses, hookIds, detail: `Packdeck could not read your profiles to tell whether both this hook and the same one from ${perhaps.from} run in ${perhaps.harnesses.join(", ")}` }
+        : elsewhere.harnesses.length > 0
+          ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
+          : { status: "unique" };
   }
 }
 

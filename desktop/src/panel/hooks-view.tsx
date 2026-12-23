@@ -65,6 +65,9 @@ function DuplicateBadge({ hook }: { hook: HookRecord }) {
   if (hook.duplicateStatus.status === "inactive-duplicate") {
     return <Badge variant="warning" title={hook.duplicateStatus.detail}>Duplicate, not loaded</Badge>
   }
+  if (hook.duplicateStatus.status === "possible-duplicate") {
+    return <Badge variant="warning" title={hook.duplicateStatus.detail}>Possible duplicate</Badge>
+  }
   if (hook.duplicateStatus.status === "shadowed") {
     return <Badge variant="warning" title={hook.duplicateStatus.detail}>Shadowed</Badge>
   }
