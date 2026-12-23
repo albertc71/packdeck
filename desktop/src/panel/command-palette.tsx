@@ -24,7 +24,7 @@ import {
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
-import { agentName, oldAgentNames } from "../../../src/harness-registry"
+import { agentName, HARNESSES, oldAgentNames } from "../../../src/harness-registry"
 import { agentStatusLabel, agentTagKey, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStateBadgeText, mcpStatusLabel, mcpTagKey } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, installedPackInfo, packTitle, skillSwitchText, type Snapshot } from "./model"
 import { usePanel, viewOn, type Panel } from "./panel-state"
@@ -448,17 +448,22 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     ...item,
     lowerTitle: item.title.toLowerCase(),
     lowerText: `${item.title} ${item.subtitle} ${item.words ?? ""}`.toLowerCase(),
+    lowerWords: item.words?.toLowerCase() ?? "",
   }))
 }
 
+const OLD_AGENT_NAMES = new Set(oldAgentNames(HARNESSES.map(({ id }) => id)).map((name) => name.toLowerCase()))
+
 function rank(allItems: ReturnType<typeof buildItems>, query: string) {
   const q = query.trim().toLowerCase()
+  // Both Grok Build apps' names start alike, so scattered letters alone would put the wrong app first for a whole old name.
+  const oldName = OLD_AGENT_NAMES.has(q)
   return !q
     ? allItems.slice(0, 20)
     : allItems
       .map((item) => ({
         item,
-        score: Math.max(fuzzyScoreLowercase(q, item.lowerTitle) * 2, fuzzyScoreLowercase(q, item.lowerText)),
+        score: Math.max(fuzzyScoreLowercase(q, item.lowerTitle) * 2, fuzzyScoreLowercase(q, item.lowerText), oldName && item.lowerWords.includes(q) ? 1000 : 0),
       }))
       .filter((entry) => entry.score > 0)
       .sort((a, b) => b.score - a.score)
