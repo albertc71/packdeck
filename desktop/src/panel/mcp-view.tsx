@@ -36,16 +36,17 @@ function tagOptionValue(tag: string) {
   return id === "all" || id === "__untagged__" || id.startsWith("#") ? `#${id}` : id
 }
 
-function matchesMcpStatus(mcp: McpServerRecord, status: McpStatusFilter): boolean {
+function matchesMcpStatus(mcp: McpServerRecord, harness: string, status: McpStatusFilter): boolean {
   if (status === "all") return true
-  if (status === "needs-approval") {
-    return mcp.sourceKind === "library" && (mcp.approvalStatus === "needs-yes" || mcp.approvalStatus === "changed")
-  }
+  // A copy one agent loads keeps a library server still active for that agent alone, so a picked agent answers for itself.
+  const approval = harness === "all" ? mcp.approvalStatus : mcp.states.find((s) => s.harness === harness)?.status
+  if (status === "needs-approval") return mcp.sourceKind === "library" && (approval === "needs-yes" || approval === "changed")
   if (status === "refused") {
     return Boolean(mcp.refused) || mcp.approvalStatus === "refused"
   }
   if (status === "stashed") return Boolean(mcp.stashed)
   if (status === "duplicate") return mcp.duplicateStatus.status !== "unique"
+  if (mcp.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")
   if (status === "on") return mcpIsOn(mcp)
   return !mcpIsOn(mcp)
 }
@@ -92,7 +93,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
     if (mcpHarness !== "all" && !mcp.harnesses.includes(mcpHarness)) return false
     if (mcpSource !== "all" && mcp.sourceKind !== mcpSource) return false
     if (mcpTransport !== "all" && mcp.transport !== mcpTransport) return false
-    if (!matchesMcpStatus(mcp, mcpStatus)) return false
+    if (!matchesMcpStatus(mcp, mcpHarness, mcpStatus)) return false
     if (mcpTag === "__untagged__" && mcpTags.length > 0) return false
     if (mcpTag !== "all" && mcpTag !== "__untagged__" && !mcpTags.some((t) => tagOptionValue(t) === mcpTag)) return false
     if (!query) return true
