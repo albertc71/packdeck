@@ -18,10 +18,12 @@ export interface SkillRecord {
   unreadable?: string;
 }
 
-// A folder the skill scan could not look inside, with the system's error code.
+// A folder Packdeck could not look inside, with the system's error code.
 export interface UnopenedFolder {
   path: string;
   code: string;
+  // An agent's own folder, such as ~/.claude, rather than a skill folder inside one.
+  agentFolder?: true;
 }
 
 export interface PackRecord {
@@ -493,6 +495,9 @@ export interface Homes {
   cursor?: string;
   agents?: string;
   skillRoots: SkillRoot[];
+  // The folders that hold what an added agent's manifest names, when Packdeck could not use that manifest. One of them
+  // may be closed, so they are only for closedAgentFolders to name, never for scanning or a write.
+  unresolvedParents?: string[];
 }
 
 export interface McpDriftRecord {

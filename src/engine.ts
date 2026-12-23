@@ -28,6 +28,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
+import { closedAgentFolders, whileShowing } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -2462,13 +2463,18 @@ export function openEngine(options: EngineOptions) {
       }
       return { state, source, badges };
     },
+    closedAgentFolders() {
+      return closedAgentFolders(registry().homes);
+    },
     harnesses() {
       const { homes, all, specs } = registry(baseHomes, true);
       return harnessReports({ ...homes, skillRoots: all }, specs);
     },
     installed(filters?: { harness?: string; status?: string }, unopened?: DiscoverOptions["unopened"]): InstalledSkillView[] {
       const skills = scanInstalled(options.homes, options.home, { unopened });
-      let items = buildInstalledInventory(options.homes, options.home, skills, absentAgents(options.homes));
+      // Only a caller told which folders could not be opened goes on without them.
+      const absent = unopened ? whileShowing(() => absentAgents(options.homes)) : absentAgents(options.homes);
+      let items = buildInstalledInventory(options.homes, options.home, skills, absent);
       if (filters?.harness && filters.harness !== "all") {
         items = items.filter((item) => item.harnesses.includes(filters.harness as HarnessId));
       }
@@ -2600,9 +2606,16 @@ export function openEngine(options: EngineOptions) {
     read(packId: string, skillName: string, file?: string, relativePath?: string, studioKey?: string): { files: string[]; text?: string } {
       const skill = findSkill(packId, skillName, relativePath, studioKey);
       const files = listSkillFiles(skill.directory);
+      // Checked before a linked SKILL.md is added: no link in an added Agent's folders is read.
+      if (file && packId.startsWith("installed:agent-") && !files.includes(file)) throw new PackdeckError("not a plain file in the Agent skill");
+      // The list passes over links, and a SKILL.md can be one. One that leads nowhere is listed too, so that reading it says so.
+      if (!files.includes("SKILL.md") && fs.lstatSync(path.join(skill.directory, "SKILL.md"), { throwIfNoEntry: false })?.isSymbolicLink()) {
+        files.push("SKILL.md");
+        files.sort();
+      }
       if (!file) return { files };
-      if (packId.startsWith("installed:agent-") && !files.includes(file)) throw new PackdeckError("not a plain file in the Agent skill");
-      return { files, text: readSkillFile(skill.directory, file) };
+      const switchedOff = () => loadQuarantine(options.home).find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath);
+      return { files, text: readSkillFile(skill.directory, file, switchedOff) };
     },
     status() {
       const settings = loadSettings(options.home);

@@ -102,7 +102,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const [tagDraft, setTagDraft] = React.useState("")
   const { copiedKey, copyText } = useInspectorCopy()
 
-  const hook = state.data ? findOpenHook(hooks, hookId, state.hookRead?.hook) : (state.hookRead?.hook ?? null)
+  const hook = state.data ? findOpenHook(hooks, hookId, state.openHook) : state.openHook
   const tab: InspectorTab = HOOK_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
   const key = hookTagKey(hookId)
   const hookTags = tags[key] ?? []
@@ -272,7 +272,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                         >
                           {hook.approvalHash}
                         </code>
-                        <Button type="button" variant="outline" size="xs" onClick={() => void copyText("hash", hook.approvalHash!)}>
+                        <Button type="button" variant="outline" size="xs" aria-label="Copy SHA-256 hash" onClick={() => void copyText("hash", hook.approvalHash!)}>
                           {copiedKey === "hash" ? <CheckIcon /> : <CopyIcon />}
                         </Button>
                       </div>

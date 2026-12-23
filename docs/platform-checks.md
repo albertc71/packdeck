@@ -122,6 +122,29 @@ The `python-tests` job runs every `platform/test_*.py` file from the proposed re
 python3 -I -B -m unittest discover -s platform
 ```
 
+### Failed journeys
+
+The journey behind `source-journey`, `package-journey`, `upgrade-seed` and `upgrade-verify` marks each step before it starts it. When it fails, the check prints `CHECK stopped <stage> <step>` right after `CHECK failed <stage>`, naming the last step marked. No step is named when the journey stopped before its first one, or when its last mark is not on the list. A passing round prints no such record.
+
+The steps come from one fixed list in `desktop/platform/steps.mjs`, and `platform/output.py` accepts only those words, so the public log shows no error text, path or test name. A hosted round reads `platform/output.py` from the base revision: a step added in a pull request is refused there until it is merged, after `CHECK failed <stage>` is already in the log.
+
+| Step | What the journey was doing |
+|---|---|
+| `boundary`, `files`, `link` | Checking the sandbox, checking or writing the files it starts from, linking the CLI and saving the Daily profile with it |
+| `first-start`, `second-start` | Starting the app and connecting to its debugger |
+| `first-panel`, `second-panel` | Waiting for the window's page to load |
+| `first-profile`, `second-profile` | Opening the Daily profile |
+| `first-palette` | Opening and closing the command palette |
+| `first-switch`, `first-confirm`, `first-turned-on` | Pressing Daily's switch, confirming it, waiting for the panel to show one profile on |
+| `first-saved`, `second-saved` | Reading the settings files the app wrote |
+| `later-edit` | Editing an unrelated Codex setting between the two starts |
+| `second-kept` | Reading that Daily is still on |
+| `second-restore`, `second-turned-off` | Restoring the settings, waiting for the panel to show no profile on |
+| `first-close`, `second-close` | Closing the window and waiting up to 60 seconds for the app to exit |
+| `first-exit`, `second-exit` | Checking that the app exited normally |
+| `first-cleanup`, `second-cleanup` | Disconnecting the debugger and ending what the app left running |
+| `results` | Checking that every part of the journey was recorded or, in `upgrade-seed`, saving what the upgrade must keep |
+
 ### Private test failures
 
 When a test suite fails (`CHECK failed` with `guards`, `root`, `icons`, `ui`, `worker`, `e2e` or `portable-release`), the repository owner takes the failure. A `root` failure without a test identity can be an engine type error; reproduce it with `npm run typecheck`. An `e2e` or `ui` failure without one can be the app's build or, on Linux, the display. Open the failed attempt’s **Platform checks** summary, not its public log. Under **Encrypted test report**, copy the complete CMS block, including both delimiter lines, into a local file. On the owner’s trusted machine, with `report_key` pointing to the separate private key and `report` to that file, use OpenSSL 3 or later outside any proposed checkout:

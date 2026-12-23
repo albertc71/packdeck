@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES, type FrontMatter } from "./front-matter.ts";
-import type { HarnessId, SkillRecord } from "./types.ts";
+import type { HarnessId, QuarantineEntry, SkillRecord } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
 
@@ -142,17 +142,40 @@ export function packAuthor(root: string, fallback: string): { author: string; pl
   return { author, pluginNames: [...new Set(names)] };
 }
 
-export function listSkillFiles(directory: string): string[] {
-  return walk(directory).map((file) => path.relative(directory, file).replaceAll("\\", "/")).sort();
+// The list passes over links, since one can lead to a file outside the skill's folder. links, when given, receives each
+// one passed over, so that a caller who copies the skill can say what it left out. A name in SKIP is in neither, linked
+// or not.
+export function listSkillFiles(directory: string, links?: string[]): string[] {
+  const inSkill = (file: string) => path.relative(directory, file).replaceAll("\\", "/");
+  return walk(directory, false, undefined, links && { passedOver: (link) => links.push(inSkill(link)) }).map(inSkill).sort();
 }
 
-export function readSkillFile(directory: string, relative: string): string {
-  const target = path.resolve(directory, relative);
+// switchedOff answers the record of a skill that is switched off, asked only when the file is not found. A switch moves
+// the skill's folder, or removes the link to it, so links are then followed as they led before: a path into the old
+// place leads into this folder, and a relative link in a moved folder starts from the old place.
+export function readSkillFile(directory: string, relative: string, switchedOff?: () => QuarantineEntry | undefined): string {
+  let target = path.resolve(directory, relative);
   const root = path.resolve(directory);
   if (target !== root && !target.startsWith(root + path.sep)) {
     throw new Error("that file is outside the skill");
   }
-  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) throw new Error(`no file ${relative}`);
+  let found = fs.statSync(target, { throwIfNoEntry: false });
+  const record = found ? undefined : switchedOff?.();
+  if (record) {
+    const before = path.resolve(record.originalPath);
+    const swap = (file: string, from: string, to: string) => file.startsWith(from + path.sep) ? to + file.slice(from.length) : file;
+    // Links can lead in a circle, so no more are followed than Linux itself follows.
+    for (let links = 0; !found && links < 40; links++) {
+      // The deepest part that is there: a link that leads nowhere, or else the folder that lacks the file.
+      let link = target;
+      while (!fs.lstatSync(link, { throwIfNoEntry: false }) && link !== path.dirname(link)) link = path.dirname(link);
+      if (!fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) break;
+      const from = path.dirname(record.isSymlink ? link : swap(link, root, before));
+      target = swap(path.resolve(from, fs.readlinkSync(link), path.relative(link, target)), before, root);
+      found = fs.statSync(target, { throwIfNoEntry: false });
+    }
+  }
+  if (!found?.isFile()) throw new Error(`no file ${relative}`);
   const bytes = fs.readFileSync(target);
   if (bytes.includes(0)) throw new Error(`${relative} is not text`);
   return bytes.toString("utf8");
@@ -208,7 +231,7 @@ function walk(
   root: string,
   followLinks = false,
   check?: () => void,
-  { observeDirectory, keepUnreadable, unopened }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened"> = {},
+  { observeDirectory, keepUnreadable, unopened, passedOver }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened"> & { passedOver?: (link: string) => void } = {},
 ): string[] {
   const files: string[] = [];
   const visited = new Set<string>();
@@ -256,7 +279,7 @@ function walk(
         }
         if (stat.isDirectory()) visit(full);
         else if (stat.isFile()) files.push(full);
-      }
+      } else if (entry.isSymbolicLink()) passedOver?.(full);
     }
   };
   visit(root);

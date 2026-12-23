@@ -85,7 +85,7 @@ Skills, hooks, subagents, MCP servers and supported custom commands all live in 
 
 Some tabs have rules of their own:
 
-- **Skills:** If Packdeck cannot read an installed skill's `SKILL.md`, it names the file, locks that skill's switch and lists everything else as usual. `packdeck scan` names the file too. The hub also names each skill folder Packdeck cannot open, because any skill inside it is missing from the list.
+- **Skills:** If Packdeck cannot read an installed skill's `SKILL.md`, it names the file, locks that skill's switch and lists everything else as usual. `packdeck scan` names the file too. The hub also names each skill folder Packdeck cannot open, because any skill inside it is missing from the list. If it cannot open an agent's own folder, such as `~/.claude`, every tab of the hub names that folder and still lists the other agents. Packdeck may then refuse to switch skills and profiles until you can open the folder again.
 - **MCP:** Packdeck scans installed MCP servers without running them and redacts what it displays. It can switch them off and on again, and keeps a private record of which entries are its own. MCP servers from your library need your approval first, either in the desktop inspector or with `packdeck parts allow`. The approval is tied to a hash of what you reviewed.
 - **Commands:** Packdeck manages custom Markdown commands for Claude Code, Grok Build, Cursor and OpenCode, plus Pi prompt templates. It flags duplicates and names that collide with a skill. Switching an installed command off moves it to quarantine, and switching it on brings it back. Codex no longer loads its old custom prompt files, so they are not listed here. Packdeck leaves those files alone, and Restore can still recover copies that an earlier version quarantined.
 - **Third-party plugins:** This tab is read-only. It lists native plugins in Claude Code, Codex, Grok Build and Antigravity, showing whether each is on, the parts it contributes, its MCP server names and any overlap with your Packdeck profiles. It never runs an install CLI.
@@ -101,7 +101,9 @@ You only see agents whose folder Packdeck found on this computer. In the hub, a 
 
 Each profile has its own switch, and several can be on at once. A profile can hold whole packs or individual skills, hooks, agents, MCP servers and slash commands. If two profiles that are on hold the same item, Packdeck names it. Switching a profile writes settings, registers plugins and names reload steps only for agents whose folder Packdeck found.
 
-If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. Each skill or profile switch, All off and Restore then name the skill left out, and the first skill or profile switch once the file can be read puts it back.
+If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. If Packdeck cannot read another file in a skill's folder, the skill loads without that file, and a subagent whose file Packdeck cannot read is left out. Each skill or profile switch, All off and Restore then name what was left out, and the first skill or profile switch once the file can be read puts it back. When All off moves a skill's folder, as it does for Kimi Code, it does not name a file in that folder.
+
+A `SKILL.md` that is a link loads with the text of the file it leads to. Other links in a skill's folder are not followed, so the files they lead to are not in the profile. Each skill or profile switch and All off then name the links left out. To include such a file, put a copy of it in the skill's folder in place of the link. Anything in a skill's folder named `.git`, `node_modules`, `.trash` or `.staging` is always left out, and no switch names it.
 
 <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
@@ -129,7 +131,7 @@ Point at a skill, or reach it with Tab, to show its tick box. Tick several skill
 
 ### The Inspector
 
-Open a skill to read its files, rendered, in a drawer beside the hub. Open an agent to see its Agent Overview, with its front matter, model, tools and raw prompt.
+Open a skill to read its files, rendered, in a drawer beside the hub. If its `SKILL.md` is a link, the drawer shows the text of the file it leads to, also while the skill is switched off. It does not list other links in the skill's folder. Open an agent to see its Agent Overview, with its front matter, model, tools and raw prompt.
 
 <img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Skills hub" width="760">
 
@@ -199,6 +201,13 @@ Profiles stack. Each has its own on/off switch, and a profile can mix single ski
 A folder that several harnesses read, such as `~/.agents/skills`, is marked shared. It holds one copy that each of them loads. The command also reports the Infinitary crew badge status, with skill and contributing plugin counts when the reader is on.
 
 When Packdeck applies a profile, it looks through your agents' own folders and any skill folders you added. If a harness already loads an identical skill, hook or agent from a folder it reads, Packdeck leaves that item out of the harness's generated profile plugin. It warns about broken links, unreadable paths and executable extension folders. Run `packdeck dedupe --check` to see what overlaps between harnesses, and add `--verify-grok` to also run the read-only `grok inspect --json`. `packdeck dedupe --fix` regenerates Packdeck's profile plugins and Grok plugin toggles without changing folders you own.
+
+An active duplicate is an item that a harness loads more than once, so `packdeck dedupe` counts a profile's plugin only for the harnesses that load it. A hook that starts an installed program is the same hook whether your settings give the program's name, its full path or, on macOS and Linux, a path through a linked folder. A matcher of `*` counts as no matcher. `--fix` leaves these as they are:
+
+- the same item in two places of your own, such as a hook in both Claude Code's settings and Grok Build's config
+- the same item in two profiles that are on
+- a hook that a pack's skill declares, which Claude Code runs beside your own copy while the skill is in use
+- an old plugin copy in Antigravity
 
 Grok Build is switched natively. When a profile is on, Packdeck copies its plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`. When the profile is off, the folder goes and the name moves to `[plugins].disabled`. A `pd-*` plugin that is enabled in Claude Code but not active for Grok is also listed in Grok's `[plugins].disabled`, so Grok never falls through to Claude Code's `enabledPlugins`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
 
@@ -511,7 +520,7 @@ packdeck account disconnect codex|grok
 - plugins that ship skills beside an MCP config
 - enabled MCP servers within one agent that probably compete
 
-Add `--workspace` to include the project overrides the loadout supports, or `--json` for the full findings. The audit works before a Packdeck library exists. It never starts agents or servers, contacts an endpoint or changes a file. It names any skill folder it cannot open and any installed `SKILL.md` it cannot read in the warnings, and still reports everything else.
+Add `--workspace` to include the project overrides the loadout supports, or `--json` for the full findings. The audit works before a Packdeck library exists. It never starts agents or servers, contacts an endpoint or changes a file. It names any agent's own folder or skill folder it cannot open and any installed `SKILL.md` it cannot read in the warnings, and still reports everything else.
 
 The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/settings-reference#skilllistingmaxdescchars) (1,536 characters for `description` plus `when_to_use`, 1% listing budget) and the [Codex skill catalog defaults](https://github.com/openai/codex/blob/main/codex-rs/ext/skills/src/render.rs) (1,024 characters, 2% listing budget). Pass `--context-window` to use your model's size. Otherwise Packdeck assumes 200,000 tokens for Claude Code and uses Codex's 8,000-character fallback. Custom settings, paths, formatting and the state of a running session can change the actual listing. Codex's 32 KiB limit on `AGENTS.md` instructions is separate. Packdeck infers MCP overlap from launch metadata it recognizes. Skills served only through a live MCP connection are reported as unknown, not counted as absent.
 
