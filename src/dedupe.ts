@@ -1607,6 +1607,7 @@ export function scanRootItems(
       rootId: root.id,
       systemRoot: root.system,
       harnesses: root.harnesses,
+      keepUnreadable: true,
     });
   });
   if (discoveredSkills.length > 0) {
@@ -1614,6 +1615,11 @@ export function scanRootItems(
       const inventory = buildInstalledInventory(homes, home, discoveredSkills);
       for (const view of inventory) {
         if (view.quarantined) continue;
+        if (view.unreadable) {
+          const file = path.join(view.directory, "SKILL.md");
+          warnings.push({ code: "unreadable-path", harness: view.harnesses[0], path: file, message: `${file} could not be read (${view.unreadable})` });
+          continue;
+        }
         const rootSpec = homes.skillRoots.find((r) => r.id === view.rootId);
         const identity = canonicalSkillIdentity(view.directory, warnings, view.harnesses[0], rootSpec?.path);
         if (!identity) continue;
@@ -2408,7 +2414,7 @@ function scanPublishedPluginForHarness(
   for (const relRoot of skillRoots) {
     const absRoot = path.resolve(pluginDir, relRoot);
     if (!fs.existsSync(absRoot)) continue;
-    for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true)) {
+    for (const skill of discoverSkills(absRoot, `published:${slug}`, `published:${slug}`, true, undefined, { keepUnreadable: true })) {
       const resolved = normalizePath(skill.directory);
       if (seenSkillDirs.has(resolved)) continue;
       seenSkillDirs.add(resolved);

@@ -40,6 +40,7 @@ import { InstructionsView } from "./instructions-view"
 import { Library } from "./library"
 import { McpView } from "./mcp-view"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
+import { UnreadableSkills } from "./unreadable-skills"
 import {
   agentList,
   grokOnly,
@@ -191,6 +192,7 @@ export function Skills() {
           )
         })}
       </div>
+      {hubTab === "skills" ? <UnreadableSkills /> : null}
       <DedupeBanner />
       {emptySkills ? (
         <Empty className="m-auto max-w-[380px] flex-none">
@@ -424,6 +426,10 @@ function BatchToolbar({
   const restoreTargets = activeHarness ? [] : selectedItems
     .filter((item) => item.installed && !item.system && restorable(item))
     .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath }))
+  // Nothing switches these; they are sent along so the report names each one it left out.
+  const unreadTargets = selectedItems
+    .filter((item) => item.installed?.unreadable && !item.system && item.states.some((s) => !activeHarness || s.harness === activeHarness))
+    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const batchLibraryOn = state.data?.batchLibrarySwitch !== "off"
   const libraryItems = selectedItems
     .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system && (!activeHarness || item.harnesses.includes(activeHarness)))
@@ -499,7 +505,7 @@ function BatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || (installedTargets.length === 0 && restoreTargets.length === 0 && activeLibraryTargets.length === 0)}
-          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets], activeLibraryTargets, true)}
+          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets, ...unreadTargets], activeLibraryTargets, true)}
         >
           Enable
         </Button>
@@ -508,7 +514,7 @@ function BatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || (installedTargets.length === 0 && activeLibraryTargets.length === 0)}
-          onClick={() => actions.toggleSkillsBatch(installedTargets, activeLibraryTargets, false)}
+          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...unreadTargets], activeLibraryTargets, false)}
         >
           Disable
         </Button>
@@ -671,6 +677,7 @@ function SkillSource({ item, duplicate, labels, icon }: Pick<SkillProps, "item" 
       {item.system ? <Badge variant="secondary">System</Badge> : null}
       {item.canToggle ? <SharedSwitchBadge pack={item.packId} name={item.name} copies={item.copies} reach={item.reach} /> : null}
       {item.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
+      {item.installed?.unreadable ? <Badge variant="warning">Unreadable</Badge> : null}
       {item.isSymlink ? <Badge variant="secondary">Linked</Badge> : null}
       {duplicate && duplicate.status === "active-duplicate" ? <Badge variant="destructive" title={duplicate.detail}>Duplicate load</Badge> : null}
       {duplicate && duplicate.status === "shadowed" ? <Badge variant="warning" title={duplicate.detail}>Shadowed</Badge> : null}

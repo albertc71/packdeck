@@ -221,15 +221,17 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     throw new PackdeckError(`${known ? `${options.agent} is not set up here, or is paused` : `no agent is called ${options.agent}`}; agents to test here: ${usable.map((agent) => agent.harness).join(", ") || "none"}`);
   }
   const overrides = readClaudeOverrides(path.join(homes.claude, "settings.json"));
-  const warnings = new Set(loadout.warnings.map((warning) => warning.message));
-  const failed = (root: string): boolean => loadout.warnings.some(({ path: at }) => at !== undefined && (at === root || at.startsWith(root + path.sep)));
+  const warnings = new Set(loadout.warnings.map(({ path: at, message }) => (at === undefined || message.includes(at) ? message : `${at}: ${message}`)));
+  const failedIn = (root: string): string[] => loadout.warnings.flatMap(({ path: at }) => at !== undefined && (at === root || at.startsWith(root + path.sep)) ? [at] : []);
   const agents: TriggerAgent[] = [];
   const expectation: ExpectationInput[] = [];
   for (const agent of usable) {
     if (options.agent !== undefined && agent.harness !== options.agent) continue;
     const entries = agent.entries.filter((entry) => entry.kind === "skill");
     const skills: TriggerSkill[] = [];
-    const unread = homes.skillRoots.filter((root) => failed(root.path) && root.harnesses?.includes(agent.harness)).map((root) => `the ${root.id} skill folder`);
+    // A listed skill whose file failed is named by itself, also when it is not active: the name that decided so may be out of date.
+    const listed = new Map(entries.map((entry) => [path.join(entry.sourcePath, "SKILL.md"), entry.sourceLabel]));
+    const unread = new Set(homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map((at) => listed.get(at) ?? `the ${root.id} skill folder`)));
     for (const entry of entries) {
       if (!entry.activeOnSession) continue;
       const skill = readSkill(agent.harness, entry.sourcePath, entry.name, agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined);
@@ -237,19 +239,19 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
         skills.push(skill);
         if (skill.undescribed) warnings.add(`${entry.sourceLabel} has no description that reads as YAML text, so ${entry.name} was compared by ${skill.description ? "its other words" : "its name"} only`);
       } else {
-        unread.push(entry.sourceLabel);
+        unread.add(entry.sourceLabel);
         warnings.add(`${entry.sourceLabel} could not be read, so ${entry.name} was not compared`);
       }
     }
     const route = routeRequest(request, skills);
-    if (entries.length > 0 || unread.length > 0) agents.push({ harness: agent.harness, display: agent.display, considered: skills.length, unread, ...route });
+    if (entries.length > 0 || unread.size > 0) agents.push({ harness: agent.harness, display: agent.display, considered: skills.length, unread: [...unread], ...route });
     if (options.expect === undefined) continue;
     const loaded = skills.filter((skill) => sameName(skill.name, options.expect!));
     const away = entries.find((entry) => sameName(entry.name, options.expect!));
     expectation.push({
       display: agent.display,
       route,
-      unread,
+      unread: [...unread],
       has: loaded.length > 0
         ? { loaded: true, automatic: loaded.some((skill) => skill.automatic), call: loaded.find((skill) => skill.call)?.call ?? null }
         : away ? { loaded: false, automatic: false, call: null, detail: away.statusDetail ?? away.resolution } : null,
