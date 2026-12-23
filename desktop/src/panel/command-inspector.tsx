@@ -3,7 +3,7 @@ import * as React from "react"
 
 import { canAddCommandToProfile, commandCanDirectToggle, commandIsOn, commandTagKey, entityStateLabel } from "./hub-shared"
 import { wordList, type SlashCommandRecord } from "./model"
-import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PackPart, PanelShell, Part, Path, ProfilesPart, ReadText, Said, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 
@@ -64,7 +64,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
         )}</ReadText>
       </Part>
       <TagsPart tagKey={commandTagKey(commandId)} />
-      <Part id="files" title="Where it came from">
+      <SourcePart packId={cmd.packId}>
         <Facts rows={[
           ["File", <Path key="file">{cmd.sourceFile}</Path>],
           ["Links to", cmd.isSymlink ? <Path key="link">{cmd.symlinkTarget ?? "another folder"}</Path> : null],
@@ -72,8 +72,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
           ["Left out", cmd.leftOut?.join(", ")],
           ["Fingerprint (SHA-256)", <Path key="sha">{cmd.sha256}</Path>],
         ]} />
-      </Part>
-      <PackPart packId={cmd.packId} />
+      </SourcePart>
     </PanelShell>
   )
 }

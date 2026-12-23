@@ -22,7 +22,7 @@ test("on a computer with Claude Code alone, skills offer and switch Claude Code 
     return { homes };
   });
   await showDetails(doc);
-  nav("installed");
+  await nav("installed");
   const results = doc.querySelector<HTMLElement>(".library-list")!;
   Object.defineProperties(results, { clientWidth: { value: 1000 }, clientHeight: { value: 1200 }, scrollTop: { value: 0, writable: true } });
   results.dispatchEvent(new doc.defaultView!.Event("scroll"));
@@ -79,14 +79,14 @@ async function movedForGoneAgent(t: import("node:test").TestContext) {
     return list;
   };
   const offCard = async () => {
-    nav("installed");
+    await nav("installed");
     await chooseFilter(doc, "Filter by status", "off");
     const list = results();
     await waitForDom(doc, "the moved folder under Off", () => list.querySelector('[data-skill-key="installed:agents:review-pr"]'));
     return list.querySelector<HTMLElement>('[data-skill-key="installed:agents:review-pr"]')!;
   };
   const packRow = async () => {
-    nav("library");
+    await nav("library");
     const line = () => doc.querySelector('[data-pack-heading="installed:agents"]') && skillRow(doc, "installed:agents:review-pr");
     await waitForDom(doc, "the moved folder's row under its heading", line);
     return line()!;
@@ -130,7 +130,7 @@ test("a folder moved for an agent that has since gone is switched back on by Tur
 
 test("a folder moved for an agent that has since gone is switched back on by its pack's switch", async (t) => {
   const { doc, nav, back } = await movedForGoneAgent(t);
-  nav("library");
+  await nav("library");
   const toggle = () => doc.querySelector<HTMLButtonElement>('[aria-label="Switch Shared agents"]');
   await waitForDom(doc, "the pack's switch", toggle);
   assert.equal(toggle()!.getAttribute("aria-checked"), "false");
@@ -158,7 +158,7 @@ test("a folder moved out of Grok Build's folder is switched back on from its age
     return { homes };
   });
   await showDetails(doc);
-  nav("library");
+  await nav("library");
   const line = () => doc.querySelector('[data-pack-heading="installed:grok"]') && skillRow(doc, "installed:grok:review-pr");
   await waitForDom(doc, "the moved folder's row under its heading", line);
   assert.match(line()!.textContent!, /No agent/);
@@ -189,7 +189,7 @@ test("of two folders named review-pr moved for an agent that has since gone, a r
     assert.deepEqual(folders.filter((folder) => fs.existsSync(folder)), [], "both folders were moved for Kimi Code CLI");
     return { homes };
   });
-  nav("library");
+  await nav("library");
   const lines = () => [...doc.querySelectorAll<HTMLElement>('[data-skill-key^="installed:agents:"]')].filter((node) => /(^|\/)review-pr$/.test(node.dataset.skillKey!.slice("installed:agents:".length)));
   await waitForDom(doc, "both moved folders' rows", () => lines().length === 2);
   const switches = () => lines().map((line) => line.querySelector<HTMLButtonElement>('button[role="switch"]')!);
@@ -209,7 +209,7 @@ test("of two folders named review-pr moved for an agent that has since gone, a r
 
 test("with no agent found, a library skill switched off for every agent is listed under Off", async (t) => {
   const { doc, nav, until } = await setup(t, undefined, (dir) => ({ homes: { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") } }));
-  nav("library");
+  await nav("library");
   const switchOf = (name: string) => skillRow(doc, `matt:skills/${name}`)?.querySelector<HTMLButtonElement>('button[role="switch"]');
   await waitForDom(doc, "tdd's switch", () => switchOf("tdd"));
   switchOf("tdd")!.click();
@@ -227,7 +227,7 @@ test("with every agent switched off in Plugins and no switch saved, Off lists no
     engine.plugins.apply({ operations: LIBRARY_AGENTS.map((agent) => ({ op: "switch" as const, id: `agent:${agent}`, enabled: false })) });
     return { homes };
   });
-  nav("library");
+  await nav("library");
   const skills = () => [...doc.querySelectorAll<HTMLElement>("[data-skill-key]")].map((node) => node.dataset.skillKey);
   await waitForDom(doc, "the library's skills", () => skills().includes("matt:skills/tdd"));
   await chooseFilter(doc, "Filter by status", "off");

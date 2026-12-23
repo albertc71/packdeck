@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { MEDIUM } from "./home-parts"
 import { agentCanDirectToggle, agentIsOn, agentTagKey, canAddAgentToProfile, entityStateLabel, firstToggleableAgentHarness } from "./hub-shared"
 import { wordList, type Profile } from "./model"
-import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, holdsMember, Missing, PackPart, PanelShell, Part, Path, ProfilesPart, ReadText, Said, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 
@@ -63,15 +63,14 @@ export function AgentInspector({ agentId }: { agentId: string }) {
         ]} />
       </Part>
       <TagsPart tagKey={agentTagKey(agentId)} />
-      <Part id="files" title="Where it came from">
+      <SourcePart packId={agent.packId}>
         <Facts rows={[
           ["File", <Path key="file">{agent.sourceFile}</Path>],
           ["Links to", agent.isSymlink ? <Path key="link">{agent.symlinkTarget ?? "another folder"}</Path> : null],
           ["Kind", agent.agentKind === "persona" ? "Persona" : "Subagent"],
           ["Fingerprint (SHA-256)", <Path key="sha">{agent.sha256}</Path>],
         ]} />
-      </Part>
-      <PackPart packId={agent.packId} />
+      </SourcePart>
     </PanelShell>
   )
 }
