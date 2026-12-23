@@ -4,7 +4,7 @@ import type { AgentIdentity } from "@/components/harness-icons"
 
 // Named with its extension so Node can load this file for the bounded checks.
 import { count, dedupeIssueCounts, harnessCapabilities, isSkillMember, isWholePackMember } from "./hub-shared.ts"
-import type { AgentRecord, Clash, SlashCommandRecord, HarnessId, HookRecord, InstalledSkill, McpServerRecord, Pack, PartItem, Profile, ProfileMemberKind, Reload, Skill, Snapshot } from "./model"
+import type { AgentRecord, Clash, SlashCommandRecord, HookRecord, InstalledSkill, McpServerRecord, Pack, PartItem, Profile, ProfileMemberKind, Reload, Skill, Snapshot } from "./model"
 import type { ChangeOperation } from "./panel-state"
 
 export type ProfileSwitch = { name: string; enabled: boolean }
@@ -147,9 +147,8 @@ export type CoverageRow = { name: string; have: Set<string> }
 // The skills already on in some agent, one row a name, with the agents that have it. An installed record lists Grok for
 // every skill in Claude Code's and Cursor's folders, even when Grok's own settings stop it reading them; only the
 // engine's account of what each agent loads knows that.
-export function installedCoverage(installed: InstalledSkill[], dedupe: Snapshot["dedupe"]): CoverageRow[] {
-  const grok = dedupe?.harnesses.find((agent) => agent.harness === "grok")
-  const grokLoads = grok && new Set(grok.activeItems.filter((item) => item.kind === "skill").map((item) => item.name))
+export function installedCoverage(installed: InstalledSkill[], loaded: Snapshot["skillsLoaded"]): CoverageRow[] {
+  const grokLoads = loaded?.grok && new Set(loaded.grok)
   const rows = new Map<string, CoverageRow>()
   for (const item of installed) {
     if (item.system || item.quarantined) continue
@@ -163,15 +162,10 @@ export function installedCoverage(installed: InstalledSkill[], dedupe: Snapshot[
 }
 
 // What each agent reads now, from the engine's own account of its folders and of what profiles wrote.
-export function loadedCoverage(names: string[], dedupe: Snapshot["dedupe"], installed: InstalledSkill[]): CoverageRow[] {
-  const found = new Map(installedCoverage(installed, dedupe).map((row) => [row.name, row.have]))
-  return names.map((name) => {
-    const have = new Set(found.get(name))
-    for (const agent of dedupe?.harnesses ?? []) {
-      if ([...agent.activeItems, ...agent.emittedProfileItems].some((item) => item.kind === "skill" && item.name === name)) have.add(agent.harness as HarnessId)
-    }
-    return { name, have }
-  })
+export function loadedCoverage(names: string[], loaded: Snapshot["skillsLoaded"], installed: InstalledSkill[]): CoverageRow[] {
+  const found = new Map(installedCoverage(installed, loaded).map((row) => [row.name, row.have]))
+  const agents = Object.entries(loaded ?? {}).map(([agent, skills]) => [agent, new Set(skills)] as const)
+  return names.map((name) => ({ name, have: new Set([...found.get(name) ?? [], ...agents.flatMap(([agent, skills]) => skills.has(name) ? [agent] : [])]) }))
 }
 
 // The set that leaves only the kept profile's version of a skill: every other profile that has one lets go of it, and

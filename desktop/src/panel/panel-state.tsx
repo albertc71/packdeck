@@ -1586,7 +1586,7 @@ function usePanelState() {
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, showLastLibrary, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, needs, needsProfilePreview, undoOf, recentRoutes,
+    agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, skillsLoaded: state.data?.skillsLoaded, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, needs, needsProfilePreview, undoOf, recentRoutes,
   }
 }
 
