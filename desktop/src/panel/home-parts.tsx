@@ -57,9 +57,9 @@ export function ReloadSteps({ steps }: { steps: Reload[] }) {
   )
 }
 
-export function Sheet({ title, description, onClose, busy, wide, children, testId }: { title: string; description?: React.ReactNode; onClose: () => void; busy?: boolean; wide?: boolean; children: React.ReactNode; testId?: string }) {
-  // The control that opened a sheet can be gone when it closes: a menu item, or the search box. The keyboard then goes
-  // on from the screen's heading instead of from the top of the window.
+// The control that opened a dialog can be gone when it closes: a menu item, or the search box. The keyboard then goes on
+// from the screen's heading instead of from the top of the window.
+export function useKeyboardBack() {
   const opener = React.useRef(document.activeElement)
   React.useEffect(() => {
     const from = opener.current
@@ -71,6 +71,10 @@ export function Sheet({ title, description, onClose, busy, wide, children, testI
       })
     }
   }, [])
+}
+
+export function Sheet({ title, description, onClose, busy, wide, children, testId }: { title: string; description?: React.ReactNode; onClose: () => void; busy?: boolean; wide?: boolean; children: React.ReactNode; testId?: string }) {
+  useKeyboardBack()
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) onClose() }}>
       <DialogContent showCloseButton={false} data-testid={testId} className={`block max-h-[88vh] overflow-y-auto rounded-2xl p-[22px] ${wide ? "sm:max-w-[520px]" : "sm:max-w-[440px]"}`}>

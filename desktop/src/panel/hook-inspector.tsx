@@ -58,7 +58,7 @@ import {
   type HookTestResult,
   type Profile,
 } from "./model"
-import { AgentsPart, Approval, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PackPart, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Approval, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
@@ -160,15 +160,14 @@ export function HookInspector({ hookId }: { hookId: string }) {
       </Part>
       {read?.reach ? <Part id="check" title="Safety check" note={reachNote(read.reach)}><CapabilityReach reach={read.reach} scope="This check reads the hook's settings and any script shown under Read the file." /></Part> : null}
       <TagsPart tagKey={hookTagKey(hookId)} />
-      <Part id="files" title="Where it came from">
+      <SourcePart packId={hook.packId}>
         <Facts rows={[
           ["File", <Path key="file">{hook.sourceFile}</Path>],
           ["Your yes covers this exact fingerprint (SHA-256)", hook.approvalHash ? <span key="hash" className="grid gap-1.5"><Path testId="hook-approval-hash">{hook.approvalHash}</Path><CopyButton key={hook.approvalHash} label="Copy fingerprint" text={hook.approvalHash} /></span> : null],
           ["Files it covers", hook.files?.length ? <Path key="files">{hook.files.join(", ")}</Path> : null],
           ["Fingerprint of its settings (SHA-256)", <Path key="sha">{hook.sha256}</Path>],
         ]} />
-      </Part>
-      <PackPart packId={hook.packId} />
+      </SourcePart>
     </PanelShell>
   )
 }

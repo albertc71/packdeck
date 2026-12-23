@@ -14,6 +14,7 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import type { PaletteResultsProps } from "./command-palette"
 import { Home } from "./home"
 import { CreateProfileDialog, RestoreDialog } from "./home-dialogs"
+import { useKeyboardBack } from "./home-parts"
 import { ItemPanel } from "./item-panel"
 import { request } from "./model"
 import { Notices } from "./notices"
@@ -78,10 +79,14 @@ function PaletteDialog() {
   }, [])
   const keys = React.useRef<PaletteResultsProps["keys"]["current"]>(null)
   const resultsId = React.useId()
+  // The input takes the keyboard before the dialog looks where it was, so the dialog would give it to a control used
+  // earlier, even over a panel the palette just opened.
+  useKeyboardBack()
 
   return (
     <Dialog open onOpenChange={(open) => set({ paletteOpen: open })}>
       <DialogContent
+        finalFocus={false}
         showCloseButton={false}
         aria-label="Command palette"
         className="command-palette top-[12vh] max-w-[560px] translate-y-0 gap-0 overflow-hidden p-0 shadow-2xl sm:max-w-[560px]"

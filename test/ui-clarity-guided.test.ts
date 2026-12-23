@@ -151,7 +151,7 @@ test('profile lifecycle, guided pack removal, per-pack update, and Browse folder
     const ofPack = [...doc.querySelectorAll<HTMLElement>('[data-skill-key]')].map(node => node.dataset.skillKey!).filter(key => key.startsWith(`${heading()!.dataset.packHeading}:`));
     assert.ok(ofPack[0], `picked-pack (${heading()!.dataset.packHeading}) has a skill in the list: ${[...doc.querySelectorAll<HTMLElement>('[data-skill-key]')].map(node => node.dataset.skillKey)}`);
     await openItem(doc, skillRow(doc, ofPack[0]));
-    return openPart(doc, 'pack');
+    return openPart(doc, 'files');
   };
   const offers = (part: HTMLElement) => [...part.querySelectorAll('button')].map(node => node.textContent?.trim());
   assert.ok(offers(await packPart()).includes('Enable pack updates'), 'disabled pack updates offers Settings shortcut');

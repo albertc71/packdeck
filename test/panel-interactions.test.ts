@@ -1369,6 +1369,10 @@ test('the Library supports list, tiles, tags, the panel, picking several, and th
   type(search, '');
   await waitForResults(doc);
 
+  // Filter by tag opens the filters with the keyboard on the first one.
+  await chooseMenu(doc, 'View', 'Filter by tag…');
+  await until('the tag filter has the keyboard', () => doc.activeElement?.getAttribute('aria-label') === 'Filter by tag');
+
   // Filter by Untagged vs tagged
   await chooseFilter(doc, 'Filter by tag', 'testing');
   assert.ok(doc.querySelector('[aria-label="Filter by tag"] option[value="testing"]'), 'the tag appears in the filter');
@@ -3913,8 +3917,9 @@ test('the View menu and the Command Palette use agent wording', async t => {
   assert.ok(!agentListText.includes('Scan installed agent skills'), 'duplicate Scan action removed from palette');
 
   type(paletteInput, 'Claude Code');
-  await until('Claude Code agent folder shown', () => doc.querySelector('.command-palette [role="listbox"]')?.textContent?.includes('Claude Code'));
-  const claudeOption = [...doc.querySelectorAll('.command-palette [role="option"]')].find(n => n.textContent?.startsWith('Claude Code'))!;
+  const agentFolder = () => [...doc.querySelectorAll('.command-palette [role="option"]')].find(n => n.textContent?.startsWith('Claude Code'));
+  await until('Claude Code agent folder shown', agentFolder);
+  const claudeOption = agentFolder()!;
   assert.ok(claudeOption.textContent?.includes('Agent'), `installed agent folder badged Agent: ${claudeOption.textContent}`);
   assert.ok(!/\bHarness\b/i.test(claudeOption.textContent ?? ''), claudeOption.textContent ?? '');
 });

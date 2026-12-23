@@ -794,7 +794,7 @@ journey("desktop window drives every panel action through the shared engine", { 
   await tab(page, "Library");
   const tdd = await openItem(page, packSkill(page, "matt", "tdd"));
   await openPart(page, "says");
-  assert.equal(await tdd.locator(".document h1").innerText(), "Test-Driven Development");
+  assert.equal(await tdd.locator(".document").getByRole("heading").first().innerText(), "Test-Driven Development");
   await shot(page, "reader-skill");
   const copied = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" }).find((file) => file.endsWith("notes.md"))!;
   fs.rmSync(path.join(root, "packdeck", "library", copied));
@@ -1901,6 +1901,8 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   assert.equal(reached, true, "nothing lies over the list");
   // An element that slides in reports blur(0px) on the way, which blurs nothing.
   assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("*")].filter((node) => { const style = getComputedStyle(node); return node.checkVisibility() && /blur\((?!0px\))/.test(`${style.backdropFilter} ${style.filter}`); }).map((node) => node.className)), []);
+  // A row under the pointer also shows its tick box and Test.
+  await page.getByRole("heading", { level: 1, name: "Library" }).hover();
   await limits("beside the panel");
   await second.locator('[data-focus-key^="skill-inspect:"]').click();
   await page.waitForFunction((name) => document.querySelector("#item-panel-name")?.textContent === name, await second.locator('[data-focus-key^="skill-inspect:"]').innerText());

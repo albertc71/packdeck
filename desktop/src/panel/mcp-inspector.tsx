@@ -10,7 +10,7 @@ import { canAddMcpToProfile, canApproveMcp, canDenyMcp, entityStateLabel, mcpCan
 import { serverLine } from "./library-model"
 import { buildMcpConnectionGuidance, CONNECTION_NOT_CHECKED_LABEL } from "./mcp-guidance"
 import type { HarnessId, McpServerRecord } from "./model"
-import { AgentsPart, Approval, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PackPart, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Approval, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
@@ -72,7 +72,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
       <Part id="connect" title="Check it in your agent" note={CONNECTION_NOT_CHECKED_LABEL}><Connection mcp={mcp} /></Part>
       {reach ? <Part id="check" title="Safety check" note={reachNote(reach)}><CapabilityReach reach={reach} scope="This check reads the server's settings, not the server or its tools." /></Part> : null}
       <TagsPart tagKey={mcpTagKey(mcpId)} />
-      <Part id="files" title="Where it came from">
+      <SourcePart packId={mcp.packId}>
         <Facts rows={[
           ["File", <Path key="file">{mcp.sourceFile}</Path>],
           ["Declared inside", mcp.declaredIn ? <Path key="in">{mcp.declaredIn}</Path> : null],
@@ -81,8 +81,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
           ["Fingerprint of its settings (SHA-256)", <Path key="sha">{mcp.sha256}</Path>],
           ["Kind", mcp.transport],
         ]} />
-      </Part>
-      <PackPart packId={mcp.packId} />
+      </SourcePart>
     </PanelShell>
   )
 }

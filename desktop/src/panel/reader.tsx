@@ -30,7 +30,7 @@ import {
   type CatalogSkill,
 } from "./model"
 import { ClashDialog } from "./needs-you"
-import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, PackPart, PanelShell, Part, Path, ProfilesPart, ReadText, Said, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel, viewOn, type ReaderTarget } from "./panel-state"
 import { builtLabel, builtTitle, PanelSwitch, switchLabel } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
@@ -111,17 +111,15 @@ function SkillReader({ r }: { r: SkillReaderTarget }) {
         {item?.system ? <p>System skill: protected from bulk disable.</p> : null}
       </Part>
       <TagsPart tagKey={key} />
-      <Part id="files" title="Files and source" note={state.files.length ? count(state.files.length, "file") : undefined}>
+      <SourcePart packId={r.pack} title="Files and source" note={state.files.length ? count(state.files.length, "file") : undefined}>
         <SkillFiles r={r} />
         {canImprove ? <div><Button variant="outline" className={SMALL} data-focus-key="fork" disabled={busy} title="Copies this skill under a new name. Your skill stays as it is." onClick={() => copy("fork")}>Fork</Button></div> : null}
         <Facts rows={[
           ["Where it is", item ? item.compactPath : null],
           ["Links to", item?.isSymlink ? <Path>{item.installed?.symlinkTarget ?? "another folder"}</Path> : null],
-          ["Came from", pack && !pack.id.startsWith("installed:") ? pack.source : null],
           ["How it was made", pack?.builtWithAi ? <span title={builtTitle(pack.builtWithAi)}>{builtLabel(pack.builtWithAi)}</span> : null],
         ]} />
-      </Part>
-      <PackPart packId={r.pack} />
+      </SourcePart>
     </PanelShell>
   )
 }
