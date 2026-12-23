@@ -11,13 +11,15 @@ import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-// Bounded check of one rule on the real engine: however a skill's SKILL.md is reached, after every switch and Restore a
-// profile that holds the skill publishes it for each agent that lacks it, with the text its SKILL.md leads to now and no
-// hook that text declares, or names it as left out when that text cannot be read. Every combination of the five ways to
-// reach a SKILL.md, a plain or linked skill folder, with or without another file, with or without a hook, readable or not.
-test("however a skill's SKILL.md is linked, every switch and Restore publishes its current text without its hooks, or names the skill left out", (t) => {
+// Bounded check of one rule on the real engine: whether a skill's SKILL.md is a file or a link to one that exists, after
+// every switch and Restore a profile that holds the skill publishes it for each agent that lacks it, with the text its
+// SKILL.md leads to now and no hook that text declares, or names it as left out when that text cannot be read. Every
+// combination of the five ways to reach a SKILL.md, a plain or linked skill folder, with or without another file, with or
+// without a hook, readable or not. A link whose file was deleted is outside the rule and not tried: the scan lists no
+// skill there, so a profile meets it as a deleted skill.
+test("whether a skill's SKILL.md is a file or a link to one that exists, every switch and Restore publishes its current text without its hooks, or names the skill left out", (t) => {
   const root = scratchFolder(t, "packdeck-linked-skill-");
-  if (!canLinkFiles(t, root)) return;
+  const links = canLinkFiles(t, root);
   const homes = defaultHomes(root);
   for (const home of [homes.packdeck, homes.claude, homes.codex]) fs.mkdirSync(home, { recursive: true });
   const installed = homes.skillRoots.find((item) => item.id === "claude")!.path;
@@ -57,6 +59,7 @@ test("however a skill's SKILL.md is linked, every switch and Restore publishes i
   fs.mkdirSync(installed, { recursive: true });
   fs.mkdirSync(dotfiles);
   for (const [way, link] of Object.entries(ways)) {
+    if (way !== "plain" && !links) continue;
     for (const linkedFolder of [false, true]) for (const script of [false, true]) for (const hook of [false, true]) for (const readable of readsEverything ? [true] : [true, false]) {
       const name = [way, linkedFolder && "folder", script && "script", hook && "hook", !readable && "locked"].filter(Boolean).join("-");
       const folder = path.join(linkedFolder ? path.join(root, "shared") : installed, name);
@@ -114,5 +117,5 @@ test("however a skill's SKILL.md is linked, every switch and Restore publishes i
     }
     assert.deepEqual(said.filter((line) => line.includes("did not add")), [], what);
   }
-  assert.equal(skills.length, readsEverything ? 40 : 80);
+  assert.equal(skills.length, (links ? 5 : 1) * (readsEverything ? 8 : 16));
 });
