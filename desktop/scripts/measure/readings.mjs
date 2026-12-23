@@ -37,6 +37,7 @@ const time = (value) => `${Math.round(value)} ms`;
 const size = (value) => (Math.abs(value) < 10_000 ? `${Math.round(value)} B` : `${(value / 1000).toFixed(1)} kB`);
 export const measures = [
   { key: "firstPaint", label: "Start, first paint", show: time },
+  { key: "shown", label: "Start, library shown", show: time },
   { key: "start", label: "Start, ready to use", show: time },
   { key: "startSent", label: "Data sent at start", show: size },
   { key: "switch", label: "Switch one skill", show: time },

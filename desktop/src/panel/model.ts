@@ -183,6 +183,7 @@ declare global {
       keep: () => Promise<TrayKeep>
       setKeep: (on: boolean) => Promise<TrayKeep>
     }
+    packdeckLastLibrary?: () => Promise<string | null>
     packdeckWatch?: {
       onChange: (listener: (event: { paths: string[]; at: number; limited?: boolean; warning?: string }) => void) => () => void
     }
