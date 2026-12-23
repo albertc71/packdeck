@@ -2751,7 +2751,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     // holds are compared, those its manifest leads to included.
     const expectedClaude = { ...expected, routes: undefined };
     const folders: { folder: string; reader: HarnessId; moved: boolean; grok?: boolean; claude?: boolean }[] = [];
-    // Claude Code 2.1.354 ran a hook straight from Packdeck's own folder; Codex and Grok Build load copies of their own.
+    // Claude Code 2.1.354 ran a hook, and 2.1.356 started a tool server, straight from Packdeck's own folder; Codex and
+    // Grok Build load copies of their own.
     if ((reserved(slug.toLowerCase()) === undefined || listedGenerated.has(slug)) && there(path.join(generated, slug), home)) folders.push({ folder: path.join(generated, slug), reader: "claude", moved: false });
     for (const item of caches) for (const folder of cached(item, path.join(item.cache, slug))) folders.push({ folder, reader: item.claude ? "claude" : "codex", moved: false, claude: item.claude });
     // Antigravity's install turns a Claude Code plugin's commands into skills of its own, moving their text, so its copy's
@@ -2804,7 +2805,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
 
 // Where the audited copies hold one part, and the agents that load the ones it is active in. Packdeck gives a copy in
 // Claude Code's cache apart, as an old copy, and never counts it as active: Claude Code 2.1.354 ran a hook from Packdeck's
-// own folder and none from that copy once the yes was taken back. Earlier versions, and tool servers, were not checked.
+// own folder and none from that copy once the yes was taken back, and 2.1.356 did the same with a tool server. Earlier
+// versions were not checked.
 export function placesOf(audited: { id: string; where: string; claude?: true; reader?: HarnessId }[], id: string): { activeIn: string[]; activeFor: HarnessId[]; oldCopies: string[] } {
   const held = audited.filter((item) => item.id === id);
   const active = held.filter((item) => !item.claude);
