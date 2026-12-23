@@ -5,8 +5,8 @@ import { HarnessIcon, type AgentIdentity } from "@/components/harness-icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 
-import { loadedCoverage } from "./home-model"
-import { isSkillMember, isWholePackMember, type Profile, type Reload } from "./model"
+import { contentsOf, loadedCoverage } from "./home-model"
+import type { Profile, Reload } from "./model"
 import { usePanel } from "./panel-state"
 
 export const MEDIUM = "h-9 rounded-[9px] px-3.5 font-[550]"
@@ -63,7 +63,7 @@ export function Sheet({ title, description, onClose, busy, wide, children, testI
     return () => {
       setTimeout(() => {
         if (document.activeElement && document.activeElement !== document.body) return
-        const back = from instanceof HTMLElement && from.isConnected && from !== document.body ? from : document.querySelector<HTMLElement>("#content h1[tabindex], #nav [aria-current=page]")
+        const back = from instanceof HTMLElement && from.isConnected && from !== document.body ? from : document.querySelector<HTMLElement>("#content h1[tabindex]") ?? document.querySelector<HTMLElement>("#nav [aria-current=page]")
         back?.focus()
       })
     }
@@ -100,24 +100,9 @@ export function Refusal({ children }: { children: string }) {
   return <Alert variant="destructive" className="mt-3.5"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{children}</AlertDescription></Alert>
 }
 
-// Everything a profile brings: its own members, and what its whole packs hold.
 export function useContents() {
-  const { hooks, subagents, mcpServers, commands, parts, memberSkills } = usePanel()
-  return (p: Profile) => {
-    const whole = new Set(p.members.filter(isWholePackMember).map((member) => member.packId))
-    const single = p.members.filter((member) => !isSkillMember(member))
-    const names = (kind: string, record: { id: string; packId: string; name?: string }) => single.some((m) => m.kind === kind &&
-      (m.memberId ? m.memberId === record.id : m.packId === record.packId && m.memberName?.toLowerCase() === record.name?.toLowerCase()))
-    return {
-      whole,
-      skills: memberSkills(p),
-      hooks: hooks.filter((item) => whole.has(item.packId) || single.some((m) => m.kind === "hook" && m.memberId === item.id)),
-      servers: mcpServers.filter((item) => whole.has(item.packId) || names("mcp", item)),
-      subagents: subagents.filter((item) => whole.has(item.packId) || names("agent", item)),
-      commands: commands.filter((item) => whole.has(item.packId) || names("command", item)),
-      parts: parts.filter((part) => (part.packId && whole.has(part.packId)) || single.some((m) => (m.kind === "hook" || m.kind === "mcp") && m.memberId === part.id)),
-    }
-  }
+  const records = usePanel()
+  return (p: Profile) => contentsOf(p, records)
 }
 
 // Which agents read each skill now, for the names given.

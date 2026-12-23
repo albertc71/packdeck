@@ -9,7 +9,7 @@ import { flushSync } from "react-dom"
 import { needsPreview } from "../../../src/profile-preview-rule"
 import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
-import { homeNeeds, impactSwitches, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
+import { clashVersions, homeNeeds, impactSwitches, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
@@ -68,8 +68,11 @@ export type ReaderTarget =
   | { kind: "mcp"; mcpId: string; from: View; key?: string }
   | { kind: "command"; commandId: string; from: View; key?: string }
 export type LinkedSkillOff = { pack: string; path: string; name: string; harness?: HarnessId | "all"; reason: string; warning: string }
+// How long Undo stays, and the longest a held one stays once let go.
+export const UNDO_MS = 6000
 // The opposite switch goes through the same actions as any switch, so it meets the same preview and refusals.
-export type Undo = { text: string; back?: { profiles: ProfileSwitch[] } | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean } }
+// until is set once the switch is done, so the time runs on when the message moves in or out of an open skill panel.
+export type Undo = { text: string; until?: number; back?: { profiles: ProfileSwitch[] } | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean } }
 export type State = {
   data: Snapshot | null
   // data is the library from the last launch, whose files this one has not checked yet.
@@ -482,7 +485,8 @@ function usePanelState() {
       done.notice = result.notice
       done.reload = result.reload
       done.skipped = result.skipped
-      if (undo) done.undo = undo
+      // A message with no Undo says only that all went well, so it stays away when the result names something that did not.
+      if (undo && (undo.back || !result.notice)) done.undo = undo
       // The snapshot asked for next is read after every change heard of so far, so it covers them.
       const heard = watchPending.current
       watchPending.current = false
@@ -517,6 +521,7 @@ function usePanelState() {
       // Show plugin recovery notes and lock-release warnings beside the action's own notice.
       const said = window.packdeckNotes?.() ?? []
       if (said.length) done.notice = [done.notice ?? "", ...said].filter(Boolean).join("\n")
+      if (done.undo) done.undo = { ...done.undo, until: Date.now() + UNDO_MS }
       busy.current = false
       // A notice a background read added while the action ran is kept beside the action's own.
       set((s) => {
@@ -846,7 +851,8 @@ function usePanelState() {
   // The first minute's last screen lists the reload steps itself, so they are not counted a second time.
   const needs = React.useMemo(() => homeNeeds({
     clashes: state.data?.clashes ?? [], parts, dedupe, reload: state.reload, packTitle: (id) => { const pack = packMap.get(id); return pack && packTitle(pack) }, reloadShown: firstDoneShown,
-  }), [state.data?.clashes, parts, dedupe, state.reload, firstDoneShown, packMap])
+    versions: (clash) => clashVersions(clash, profiles, { memberSkills, hooks, subagents, mcpServers, commands, parts }),
+  }), [state.data, parts, dedupe, state.reload, firstDoneShown, packMap])
   const undoOf = (text: string, switches: ProfileSwitch[]): Undo | undefined => {
     const back = undoSwitches(switches, profiles)
     return back.length ? { text, back: { profiles: back } } : undefined

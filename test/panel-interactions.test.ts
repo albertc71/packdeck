@@ -98,7 +98,7 @@ test('each clash is one row in Needs you, and the sidebar counts the rows', asyn
   refresh(); await tick();
   nav('profiles');
   const rows = [...doc.querySelectorAll('[data-need="clash"]')].map(row => row.querySelector('p')!.textContent);
-  assert.deepEqual(rows, ['blast-radius', 'tdd'].map(skill => `Two versions of ${skill}Daily and Review each have one. Agents use only one.`));
+  assert.deepEqual(rows, ['blast-radius', 'tdd'].map(skill => `Two profiles hold ${skill}Daily and Review hold the same one. Agents need it once.`));
   assert.ok(!doc.querySelector('#messages .warn'), 'no notice repeats a clash');
   const waiting = String(doc.querySelectorAll('[data-need]').length);
   for (const view of ['profiles', 'skills', 'studio', 'settings']) {
@@ -108,8 +108,8 @@ test('each clash is one row in Needs you, and the sidebar counts the rows', asyn
   assert.equal(doc.querySelectorAll('#nav button').length, 4);
 });
 
-// The approved revamp plan found the clash notice's Inspect stuck disabled after a request that cleared another notice:
-// the notices were redrawn while the request ran and kept that drawing once it finished.
+// The approved revamp plan found a clash's button stuck disabled after a request that cleared another notice, since
+// it was redrawn while the request ran and kept that drawing once it finished.
 test('a clash can still be settled after a refused request, and Decide later writes nothing', async t => {
   const { requests, doc, button, nav, tick, until, refresh } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
@@ -124,15 +124,15 @@ test('a clash can still be settled after a refused request, and Decide later wri
   nav('library'); refresh(); await tick();
   assert.ok(!doc.querySelector('#messages .error'), 'no error notice');
   nav('profiles');
-  const choose = button('Choose a version of tdd');
+  const choose = button('Choose which profile keeps tdd');
   assert.equal(choose.disabled, false);
   const before = JSON.stringify(requests['packdeck.snapshot']().profiles);
   choose.click();
-  await until('the choice opens', () => doc.querySelector('[role="dialog"]')?.textContent?.includes('Which tdd should your agents use?'));
+  await until('the choice opens', () => doc.querySelector('[role="dialog"]')?.textContent?.includes('Which profile should keep tdd?'));
   button('Decide later').click();
   await until('the choice closes', () => !doc.querySelector('[role="dialog"]'));
   assert.equal(JSON.stringify(requests['packdeck.snapshot']().profiles), before);
-  assert.ok(button('Choose a version of tdd'));
+  assert.ok(button('Choose which profile keeps tdd'));
 });
 
 test('reader preserves non-Markdown file text in raw mode', async t => {
@@ -199,7 +199,7 @@ test('profile and pack summaries count skills in the singular and plural', async
   assert.match(pack('matt')!, / · 2 skills$/);
 });
 
-// The approved panel tells people which agents to reload after a restore: one chip per agent Packdeck switches.
+// The approved panel tells people which agents to reload after a restore: one step per agent Packdeck switches.
 test('restore shows the reload guidance', async t => {
   const { requests, doc, button, nav, tick, until, refresh } = await setup(t, undefined, dir => {
     const root = path.join(dir, 'claude', 'skills');
@@ -305,7 +305,7 @@ test('reader Copy is off after a failed read and on for a loaded file', async t 
 });
 
 // The engine appends long warnings that start with an agent's name to the same effects list as the reload steps
-// (registerCodex in src/apply.ts). A warning is not a reload step: it must reach the plain notice whole and add no chip.
+// (registerCodex in src/apply.ts). A warning is not a reload step: it must reach the plain notice whole and add no step.
 test('switching keeps agent warnings out of the reload steps', async t => {
   const warning = 'Codex: reported installing matt, but Packdeck found no copy of it in the Codex home /home/me/.codex, so Packdeck does not manage it and packdeck restore will not uninstall it';
   const addWarning = (report: { effects: string[] }) => ({ ...report, effects: [...report.effects, warning] });

@@ -235,7 +235,6 @@ export function report(result: any, agents: AgentIdentity[] = HARNESSES): { relo
   }
   return { reload, notice: lines.join("\n"), skipped }
 }
-export const shortStep = (step: string) => step.replace(/^run /, "").replace(/^start a /, "")
 
 export const grokOnly = (pack?: Pack) => pack?.id === "installed:grok" && (pack.sourceHarness ?? "grok") === "grok"
 
