@@ -1078,7 +1078,7 @@ export function goneSkills(profile: Profile, packs: PackRecord[]): string[] {
     lines.push(`${profile.name} holds ${what} from ${packId}, but Packdeck could not ${why}. The profile keeps ${them}, but goes without ${them} until Packdeck can read ${them} there again`);
   const present = presentSkills(profile, packs, (what, pack, them, folder) => say(what, pack.id, them, `find or open ${them} in ${folder}`));
   for (const skill of profileSkills(present.profile, present.packs)) {
-    const file = path.join(skill.directory, "SKILL.md");
+    const file = skillTextFile(skill);
     try {
       fs.closeSync(fs.openSync(file, "r"));
     } catch (error) {
