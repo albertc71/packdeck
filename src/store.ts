@@ -223,11 +223,11 @@ export function saveProfiles(home: string, profiles: Profile[], confirm?: () => 
 
 export const SWITCHES_FILE = "switches.json";
 
-// Switches saved before relativePath and harness existed hold neither, so only what they do hold is checked.
+// Switches saved before relativePath and harness existed hold neither; the other fields have been saved since the first.
 function isSkillSwitch(value: unknown): value is SkillSwitch {
   const item = value as Partial<Record<keyof SkillSwitch, unknown>> | null;
   return typeof item === "object" && item !== null && typeof item.packId === "string" && typeof item.name === "string"
-    && [item.harness, item.relativePath].every((field) => field === undefined || field === null || typeof field === "string");
+    && typeof item.enabled === "boolean" && [item.harness, item.relativePath].every((field) => field === undefined || field === null || typeof field === "string");
 }
 
 // For a change: it stops on a file it cannot read, because saving the switches again would replace what the file holds.
