@@ -114,10 +114,11 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
   const idle = !item.installed && item.isOn && !item.activeInProfile
   const unread = Boolean(item.installed && readerless(item))
   const on = item.isOn && !idle && !unread
+  const why = unread ? NO_READER_NOTE : item.canToggle ? undefined : item.states.find((s) => s.detail)?.detail
   return {
     kind: "skills", record: item, key: item.key, name: item.name, packId: item.packId, line: item.installed ? item.compactPath : `From ${item.packTitle}`,
     agents: agentsShown(item.harnesses, item.states, on), on,
-    control: { type: "switch", on: item.isOn, locked: !item.canToggle, idle, ...(unread ? { why: NO_READER_NOTE } : {}) },
+    control: { type: "switch", on: item.isOn, locked: !item.canToggle, idle, ...(why ? { why } : {}) },
     waits: false,
     trouble: item.installed?.unreadable ? { text: "Can't be read" } : loadsTwice(duplicate), duplicate,
     tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
