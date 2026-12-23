@@ -355,7 +355,7 @@ See [AI routes and Send](#ai-routes-and-send).
 
 For isolated checks of the command, the desktop app and the native packages, see [Platform checks and result sheet](docs/platform-checks.md).
 
-The repository's `npm test` runs `npm run typecheck` first and stops if the engine has type errors. Some of its tests build the desktop panel, so run `npm install` in `desktop` as well as in this folder first.
+The repository's `npm test` runs `npm run typecheck` first and stops if the engine or the desktop app has type errors. The type check reads the desktop's packages and some tests build the desktop panel, so run `npm install` in `desktop` as well as in this folder first.
 
 `npm test` runs four test files at once by default. Set `PACKDECK_TEST_CONCURRENCY` to a positive whole number to change that. The limit counts files, so on Linux and macOS independent commands in the timeout tests can still wait out their deadlines together.
 

@@ -121,7 +121,7 @@ import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
 import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
-import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation } from "./plugins.ts";
+import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
 import { onWithdrawnRecovery, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
@@ -3502,7 +3502,7 @@ function reviewRequest(home: string, id: string, kind: "import" | "build" | "mix
 }
 
 function configuredAgentRegistry(base: Homes, home: string, images = false) {
-  let records;
+  let records: Plugin[];
   try { records = loadPlugins(home).plugins; }
   catch { records = []; } // A broken plugin list must not prevent Restore or scanning the built-ins.
   return agentRegistry(base, records, images);
