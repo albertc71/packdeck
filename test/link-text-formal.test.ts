@@ -153,30 +153,42 @@ test("removing an Agent is refused when the text of a link it puts back changed 
   assert.equal(fs.lstatSync(place, { throwIfNoEntry: false }), undefined);
 });
 
-// Windows makes a symbolic link only for some accounts, and reports EPERM to the rest. A junction needs no such right.
-test("a relative link comes back on Windows as a junction to the same folder where the account cannot make symbolic links", (t) => {
-  const base = scratchFolder(t, "packdeck-link-text-");
-  if (!canLinkFiles(t, base)) return;
-  const place = path.join(base, ".cursor", "skills", "lint"), target = path.join(base, "team", "lint");
-  write(path.join(target, "SKILL.md"), lint);
-  fs.mkdirSync(path.dirname(place), { recursive: true });
-  fs.symlinkSync(path.join("..", "..", "team", "lint"), place, "dir");
-  const homes = defaultHomes(base);
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
-  const item = { packId: "installed:cursor", relativePath: "lint" };
-  engine.toggleInstalledSkill({ ...item, enabled: false });
-  const symlink = fs.symlinkSync;
-  t.mock.method(fs, "symlinkSync", (text: string, at: string, type: fs.symlink.Type) => {
-    if (type !== "junction") throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
-    symlink(text, at, type);
-  });
-  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
-  Object.defineProperty(process, "platform", { ...platform, value: "win32" });
-  try {
-    engine.toggleInstalledSkill({ ...item, enabled: true });
-  } finally {
-    Object.defineProperty(process, "platform", platform);
+// Windows makes a symbolic link only for some accounts, and reports EPERM to the rest. A junction needs no such right, and
+// holds a full path whatever text it is made from.
+for (const allowed of [true, false]) test(`on Windows a relative link to a folder comes back ${allowed ? "with the text it held" : "as a junction to the same folder where the account cannot make symbolic links"}`, (t) => {
+  const scratch = scratchFolder(t, "packdeck-link-text-");
+  if (!canLinkFiles(t, scratch)) return;
+  const symlink = fs.symlinkSync, platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  let cases = 0;
+  for (const link of links.filter(({ folder }) => folder)) for (const way of ["its switch", "removing its Agent"]) {
+    const run = link.ways[way];
+    if (!run) continue;
+    const base = path.join(scratch, String(cases++));
+    const place = path.join(base, link.at), from = path.dirname(place), target = path.join(base, "team", path.dirname(link.file));
+    write(path.join(base, "team", link.file), link.text);
+    fs.mkdirSync(from, { recursive: true });
+    const held = path.relative(from, target);
+    fs.symlinkSync(held, place, "dir");
+    const homes = defaultHomes(base);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
+    engine.scan();
+    try {
+      run(engine, base, () => {
+        Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+        t.mock.method(fs, "symlinkSync", (text: string, at: string, type: fs.symlink.Type) => {
+          if (type === "junction") return symlink(path.resolve(path.dirname(at), text), at, type);
+          if (!allowed) throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+          symlink(text, at, type);
+        });
+      });
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      t.mock.restoreAll();
+    }
+    // Windows ends the text of a junction with a separator.
+    const back = fs.readlinkSync(place), label = `${link.what}, ${way}`;
+    assert.equal(allowed ? back : path.resolve(back), allowed ? held : target, label);
+    assert.equal(fs.readFileSync(path.join(place, path.basename(link.file)), "utf8"), link.text, label);
   }
-  assert.equal(path.resolve(fs.readlinkSync(place)), target);
-  assert.equal(fs.readFileSync(path.join(place, "SKILL.md"), "utf8"), lint);
+  assert.equal(cases, 5);
 });
