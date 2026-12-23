@@ -12,7 +12,7 @@ import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./appr
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
-import { normalizePath } from "./harness-state.ts";
+import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
@@ -266,8 +266,10 @@ export function apply(
   const singleSkillSwitch = settings.singleSkillSwitch === "on";
   const grokDedupeMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
   const nextGrokCompat = projectedGrokCompatState(options, state, grokDedupeMode);
+  // The plugins are written before the settings, and leave a skill out only for an agent that loads it itself once both are.
+  const nextSettings = settingsAfterSwitches(home, options, state, packs, switches, grokDedupeMode);
   const reads = createSwitchReads();
-  const dedupePlan = reads.plan(() => buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokDedupeMode, nextGrokCompat));
+  const dedupePlan = reads.plan(() => buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokDedupeMode, nextGrokCompat, nextSettings));
   const grokOverrides = new Map<string, GrokPluginOverrides>();
   const reloads = new Set<string>();
   const changedPlugins = new Set<string>();
@@ -1103,6 +1105,32 @@ export function profileSettingsFiles(homes: Homes): SettingsDestination[] {
   });
 }
 
+// Edits settings in memory only: texts keeps each file's text under its place, and read gives it to whoever asks next.
+function draftSettings(options: ApplyOptions, texts = new Map<string, string>()): { read: SettingsReader; edit: EditAgentSettings } {
+  const read: SettingsReader = (file) => texts.get(bookKey(file)) ?? readIf(file);
+  return {
+    read,
+    edit: (file, mutate) => {
+      const place = settingsPlace(file, options.allowRoots);
+      texts.set(bookKey(place), settingsEdit(file, () => mutate(read(place), place)));
+      return place;
+    },
+  };
+}
+
+// The agents' settings with these skill switches in them, made by the code that writes them, with nothing written. It is
+// given no profile or published plugin, whose settings do not change which skills an agent loads from its own folders.
+function settingsAfterSwitches(home: string, options: ApplyOptions, state: StateFile, packs: PackRecord[], switches: SkillSwitch[], grokMode: GrokDedupeMode): SettingsReader {
+  const { read, edit } = draftSettings(options);
+  const draft: EditAgentSettings = (file, mutate) => {
+    try { return edit(file, mutate); }
+    // The write that follows meets the same text with the same edit, so it refuses the file and puts the plugins back.
+    catch { return file; }
+  };
+  writeAgentSettings(home, draft, options, { ...structuredClone(state), grokPlugins: {} }, [], packs, path.join(home, "generated", "marketplace"), [], switches, false, () => false, undefined, [], undefined, grokMode, new Set());
+  return read;
+}
+
 // The change-set checker can preview several edits before any are written. Keep the simulated texts and journal
 // together so a later operation reads what an earlier one would have written, never a file made by Check.
 export function profileSettingsChecker(home: string, base: ApplyOptions, switches: SkillSwitch[]) {
@@ -1116,14 +1144,12 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
     checkProfileOwnership(home, options, profiles, state);
     const draft = new Map(texts);
     const destinations = new Map<string, "codex" | "antigravity" | undefined>();
-    const read = (file: string) => draft.get(bookKey(file)) ?? readIf(file);
+    const { read, edit: draftEdit } = draftSettings(options, draft);
     const edit: EditAgentSettings = (file, mutate, confirm, agent) => {
-      const place = settingsPlace(file, options.allowRoots);
-      const next = settingsEdit(file, () => mutate(read(place), place));
+      const place = draftEdit(file, mutate);
       confirm?.(place);
       const agentSettings = agent === "codex" ? "codex" : agent === "antigravity" && path.basename(place) === "config.json" ? "antigravity" : undefined;
       if (!destinations.has(place) || agentSettings) destinations.set(place, agentSettings);
-      draft.set(bookKey(place), next);
       return place;
     };
     state.takeovers = discoverTakeovers(options.homes, packs, read);
