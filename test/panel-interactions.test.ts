@@ -428,6 +428,42 @@ test('a library skill copy shows each agent switch at the scope the agent applie
   assert.equal(await inspect('skills/plan-first'), 'Off for Claude. Profiles decide for other agents.');
 });
 
+// approved plan, "Clear state, words you know". A pack can hold two skills of one name, and a profile holds the one in the
+// folder it was added from, so the other one's panel never says that profile holds it.
+test('of two skills with one name in a pack, only the one a profile holds says so and counts as active', async t => {
+  const { dir, requests, doc, nav, refresh } = await setup(t);
+  const pack = path.join(dir, 'everyday');
+  for (const rel of ['skills/plan-first', 'extra/plan-first']) {
+    fs.mkdirSync(path.join(pack, rel), { recursive: true });
+    fs.writeFileSync(path.join(pack, rel, 'SKILL.md'), `---\nname: plan-first\ndescription: Writes a short plan first (${rel})\n---\n`);
+  }
+  const added = requests['packdeck.add']({ source: pack, folders: [] });
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: added.id, skill: 'plan-first', relativePath: 'skills/plan-first' });
+  const read = async (rel: string) => {
+    const panel = await openItem(doc, skillRow(doc, `${added.id}:${rel}`));
+    await openPart(doc, 'profiles');
+    const text = (at: string) => panel.querySelector(at)!.textContent!;
+    const seen = [text('[data-testid="skill-state"]'), text('ul[aria-label="Profiles"] li')];
+    await closePanel(doc);
+    return seen;
+  };
+  const other = [/^No profile that is on uses itAdd it to a profile that is on to use it\./, /Holds another with this name$/];
+  for (const [on, held] of [
+    [false, [/^No profile that is on uses itYour Daily profile holds it\. Turn that profile on to use it\./, /In it$/]],
+    [true, [/^On in \d agentsFrom your Daily profile/, /In it$/]],
+  ] as const) {
+    requests['packdeck.profile.switch']({ name: 'Daily', enabled: on });
+    await refresh(); await tick();
+    await nav('library');
+    for (const [rel, words] of [['skills/plan-first', held], ['extra/plan-first', other]] as const) {
+      const seen = await read(rel);
+      words.forEach((word, i) => assert.match(seen[i], word, `${rel} with Daily ${on ? 'on' : 'off'}`));
+    }
+  }
+  assert.match(doc.querySelector(`[data-pack-heading="${added.id}"]`)!.nextElementSibling!.textContent!, /1 active · 2\/2 in library$/);
+});
+
 // Claude and Grok switch skills by name and Antigravity by folder name, so matt's tdd and pstack's tdd switch together
 // for them: each switch says so before it is used, and a switch saved in one pack keeps the other pack's copy off after
 // Turn on, as the agents' own settings show, unless the same Turn on clears that switch too.

@@ -12,8 +12,10 @@ import type { HubTab } from "./panel-state"
 export const count = (n: number, noun: string, plural = `${noun}s`) => `${n} ${n === 1 ? noun : plural}`
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
-export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>
-  Boolean(profile?.members.some((m) => isSkillMember(m) && m.packId === pack && (!m.skillName || m.skillName === skill)))
+// A pack can hold two skills of one name in different folders. A profile that names a folder holds the one there alone.
+export const inProfile = (profile: Profile | undefined, pack: string, skill: string, relativePath?: string) =>
+  Boolean(profile?.members.some((m) => isSkillMember(m) && m.packId === pack && (!m.skillName || m.skillName === skill) &&
+    (!relativePath || !m.relativePath || m.relativePath === relativePath)))
 
 export type HarnessSwitchMode = "native" | "mixed" | "quarantine"
 
@@ -596,8 +598,7 @@ export function profileActivity(profiles: Profile[], skill: Skill) {
   const omissions: (SkillOmission & { profile: string })[] = []
   let missingFor: string[] | undefined
   for (const profile of profiles) {
-    if (!profile.on || !profile.members.some((m) => isSkillMember(m) && m.packId === skill.packId &&
-      (!m.skillName || m.skillName === skill.name) && (!m.relativePath || m.relativePath === skill.relativePath))) continue
+    if (!profile.on || !inProfile(profile, skill.packId, skill.name, skill.relativePath)) continue
     const omission = omissionFor(profile, skill)
     if (omission) omissions.push({ ...omission, profile: profile.name })
     if (!omission?.all) activeInProfile = true
