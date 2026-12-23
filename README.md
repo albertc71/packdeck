@@ -85,7 +85,7 @@ Skills, hooks, subagents, MCP servers and supported custom commands all live in 
 
 Some tabs have rules of their own:
 
-- **Skills:** If Packdeck cannot read an installed skill's `SKILL.md`, it names the file, locks that skill's switch and lists everything else as usual. `packdeck scan` names the file too. A profile that holds the skill is written without it. Every switch and Restore then name the skill left out, and the first switch once the file can be read puts it back.
+- **Skills:** If Packdeck cannot read an installed skill's `SKILL.md`, it names the file, locks that skill's switch and lists everything else as usual. `packdeck scan` names the file too.
 - **MCP:** Packdeck scans installed MCP servers without running them and redacts what it displays. It can switch them off and on again, and keeps a private record of which entries are its own. MCP servers from your library need your approval first, either in the desktop inspector or with `packdeck parts allow`. The approval is tied to a hash of what you reviewed.
 - **Commands:** Packdeck manages custom Markdown commands for Claude Code, Grok Build, Cursor and OpenCode, plus Pi prompt templates. It flags duplicates and names that collide with a skill. Switching an installed command off moves it to quarantine, and switching it on brings it back. Codex no longer loads its old custom prompt files, so they are not listed here. Packdeck leaves those files alone, and Restore can still recover copies that an earlier version quarantined.
 - **Third-party plugins:** This tab is read-only. It lists native plugins in Claude Code, Codex, Grok Build and Antigravity, showing whether each is on, the parts it contributes, its MCP server names and any overlap with your Packdeck profiles. It never runs an install CLI.
@@ -100,6 +100,8 @@ You only see agents whose folder Packdeck found on this computer. In the hub, a 
 ### Profiles
 
 Each profile has its own switch, and several can be on at once. A profile can hold whole packs or individual skills, hooks, agents, MCP servers and slash commands. If two profiles that are on hold the same item, Packdeck names it. Switching a profile writes settings, registers plugins and names reload steps only for agents whose folder Packdeck found.
+
+If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. Every switch and Restore then name the skill left out, and the first switch once the file can be read puts it back.
 
 <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
