@@ -98,7 +98,7 @@ function scratch(root: string, base = inherited): NodeJS.ProcessEnv {
   }
   fs.cpSync(path.join(fixtures, "ub", "skills", "ub-mode"), path.join(root, "skills", "claude", "ub-mode"), { recursive: true });
   fs.cpSync(path.join(fixtures, "matt"), path.join(root, "matt"), { recursive: true });
-  fs.writeFileSync(path.join(root, "matt", "skills", "tdd", "notes.md"), "Notes the reader loses\n");
+  fs.writeFileSync(path.join(root, "matt", "skills", "tdd", "notes.md"), "Notes the reader lists\n");
   const repo = path.join(root, "ponytail");
   fs.cpSync(path.join(fixtures, "ponytail"), repo, { recursive: true });
   git(root, repo, "init", "-q", "-b", "main");
@@ -791,17 +791,18 @@ journey("desktop window drives every panel action through the shared engine", { 
   assert.deepEqual(fs.readdirSync(dailySkills), ["tdd"]);
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true });
 
-  // Reader: a skill's files, and the engine's error for a file gone from the library.
+  // Reader: a skill's files, and the engine's refusal of one that is not text. A file that is gone would leave the list
+  // whenever the app next reads the skill, which a change in any watched folder starts.
   await tab(page, "Library");
   const tdd = await openItem(page, packSkill(page, "matt", "tdd"));
   await openPart(page, "says");
   assert.equal(await tdd.locator(".document").getByRole("heading").first().innerText(), "Test-Driven Development");
   await shot(page, "reader-skill");
   const copied = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" }).find((file) => file.endsWith("notes.md"))!;
-  fs.rmSync(path.join(root, "packdeck", "library", copied));
+  fs.writeFileSync(path.join(root, "packdeck", "library", copied), "Notes\0");
   const files = await openPart(page, "files");
   await click(page, "notes.md");
-  await files.getByText(/no file notes\.md/).waitFor();
+  await files.getByText(/notes\.md is not text/).waitFor();
   await tdd.getByRole("switch", { name: "Switch tdd" }).click();
   await idle(page);
   assert.equal(await on(page, "Switch tdd"), false);
@@ -2303,7 +2304,8 @@ journey("with a short inherited PATH the app finds git and agent commands throug
   await tab(page, "Library");
   await packMenu(page, "example/ponytail", "Add whole pack to Daily");
   await page.getByRole("button", { name: "More for example/ponytail", exact: true }).click();
-  assert.equal(await page.getByRole("menuitem", { name: "All of it is in Daily", exact: true }).count(), 1, "the pack is in Daily before Daily is switched on");
+  // The pack is in Daily before Daily is switched on.
+  await page.getByRole("menuitem", { name: "All of it is in Daily", exact: true }).waitFor();
   await page.keyboard.press("Escape");
   await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
