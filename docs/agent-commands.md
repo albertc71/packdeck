@@ -4,7 +4,7 @@ The README's [Homes](../README.md#homes) section names the folders Packdeck uses
 
 ## When Packdeck runs an agent command
 
-A switch turns plugins on and off through each agent's settings, never through a command. The only commands it sends are the ones that install a profile's plugin: `claude plugin marketplace add` and `claude plugin install` for Claude Code, on or off, and `codex plugin add` for Codex, when the profile is on.
+A switch turns plugins on and off through each agent's settings, never through a command. `packdeck restore` sends the commands that [uninstall Claude Code's](#when-restore-uninstalls-a-claude-code-plugin) and [Codex's](#when-a-codex-plugin-counts-as-packdecks) profile plugins. The only commands a switch sends are the ones that install a profile's plugin: `claude plugin marketplace add` and `claude plugin install` for Claude Code, on or off, and `codex plugin add` for Codex, when the profile is on.
 
 After writing the settings, Packdeck reads each agent's own records from disk and skips a profile's install only when all of these hold:
 
@@ -23,13 +23,29 @@ Packdeck does not compare the files inside an installed copy. If one is damaged,
 
 Claude Code turns a plugin on when it installs it, so Packdeck then sets it back to how the profile is switched. If it cannot, its notices name the plugin.
 
+## When Restore uninstalls a Claude Code plugin
+
+After it has put the settings back, `packdeck restore` runs `claude plugin uninstall <plugin> --scope user --keep-data` for a profile's plugin only when all of these hold:
+
+- Packdeck's record of the settings it changed names the plugin for that Claude home;
+- `plugins/known_marketplaces.json` still leads `packdeck` to this library's folder;
+- the restored `settings.json` no longer names the plugin;
+- Claude Code lists it as installed for the user, not only for a project;
+- agent commands are on, and this is the Claude home Packdeck uses now, since a command reaches only that one.
+
+Packdeck then reads Claude Code's list again rather than trust the command's answer. It names every plugin from its marketplace that is still listed, with the exact command that removes it, and for one installed for a project, the folder to run it in. That includes the plugins an earlier Restore left, because Packdeck's record of them is gone by then.
+
+A failed uninstall never stops the Restore. Packdeck stops at the first one that fails, since each could take the whole time limit, and names the rest.
+
+Restore deletes no copy in Claude Code's `plugins/cache/packdeck`. Claude Code marks a copy when its plugin is uninstalled and clears it about two weeks later, but only while some plugin is installed. When none is, Restore names that folder, and you can delete it.
+
 ## How agent commands are held
 
 An agent command runs with everything it starts held together, in its own process group on macOS and Linux and in a job object on Windows.
 
 - Packdeck treats the command as finished only once everything it started has stopped.
 - At the time limit it stops all of it and waits for it before it reads or restores that agent's settings.
-- If it cannot confirm they stopped, Packdeck stops with an error instead, and a restore leaves that agent's settings files as they are while it rolls back the others.
+- If it cannot confirm they stopped, Packdeck stops with an error instead, and a restore leaves that agent's settings files as they are while it rolls back the others. The one exception is the [uninstall of a Claude Code plugin](#when-restore-uninstalls-a-claude-code-plugin), which comes after the settings are restored: Restore says the command may still be running, names the plugins left and goes on. The next switch or restore refuses until that command has stopped.
 - Stopping the `packdeck` command, such as with Ctrl+C, also interrupts a running agent command and any program it left running, and kills what is still running five seconds later.
 
 While an agent command an earlier Packdeck started may still be running, including one started in another Windows sign-in session, which Packdeck cannot check, Packdeck refuses to apply or restore settings. Its record is a folder under `commands` in the Packdeck home, which the error names.
