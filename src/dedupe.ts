@@ -172,7 +172,7 @@ export interface ApplyDedupePlan {
   notices: string[];
 }
 
-const SKIP_DIRS = new Set([".git", "node_modules", ".trash", ".staging"]);
+export const SKIP_DIRS = new Set([".git", "node_modules", ".trash", ".staging"]);
 const MAX_DIR_FILES = 5_000;
 const MAX_DIR_BYTES = 32 * 1024 * 1024;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
@@ -1550,7 +1550,13 @@ function scanAgentDirectory(
   }
   const scanNestedAgent = (parent: string, fallbackName: string): void => {
     const nested = path.join(parent, "agent.md");
-    if (fs.lstatSync(nested, { throwIfNoEntry: false }) === undefined) return;
+    try {
+      if (fs.lstatSync(nested, { throwIfNoEntry: false }) === undefined) return;
+    } catch (error) {
+      if (!isShowing()) throw error;
+      warnings.push({ code: "unreadable-path", harness, path: parent, message: `${parent} could not be opened (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+      return;
+    }
     const identity = canonicalFileIdentity(nested, warnings, harness);
     if (!identity) return;
     const name = readAgentName(nested, fallbackName);
