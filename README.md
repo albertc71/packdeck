@@ -200,8 +200,9 @@ A folder that several harnesses read, such as `~/.agents/skills`, is marked shar
 
 When Packdeck applies a profile, it looks through your agents' own folders and any skill folders you added. If a harness already loads an identical skill, hook or agent from a folder it reads, Packdeck leaves that item out of the harness's generated profile plugin. It warns about broken links, unreadable paths and executable extension folders. Run `packdeck dedupe --check` to see what overlaps between harnesses, and add `--verify-grok` to also run the read-only `grok inspect --json`. `packdeck dedupe --fix` regenerates Packdeck's profile plugins and Grok plugin toggles without changing folders you own.
 
-An active duplicate is an item that a harness loads more than once, so `packdeck dedupe` counts a profile's plugin only for the harnesses that load it. A hook that starts an installed program is the same hook whether your settings give the program's name, its full path or, on macOS and Linux, a path through a linked folder. `--fix` leaves three cases as they are:
+An active duplicate is an item that a harness loads more than once, so `packdeck dedupe` counts a profile's plugin only for the harnesses that load it. A hook that starts an installed program is the same hook whether your settings give the program's name, its full path or, on macOS and Linux, a path through a linked folder. A matcher of `*` counts as no matcher. `--fix` leaves these as they are:
 
+- the same item in two places of your own, such as a hook in both Claude Code's settings and Grok Build's config
 - the same item in two profiles that are on
 - a hook that a pack's skill declares, which Claude Code runs beside your own copy while the skill is in use
 - an old plugin copy in Antigravity

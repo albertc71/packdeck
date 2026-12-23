@@ -520,7 +520,8 @@ function hookIdentity(
   scriptLauncher?: readonly string[] | null,
 ): CanonicalIdentity {
   const normEvent = normalizeHookEvent(event);
-  const normMatcher = matcher.trim();
+  // Agents read "*" and no matcher alike, as every tool. The persisted spelling keeps them apart, since saved ids hold it.
+  const normMatcher = comparable && matcher.trim() === "*" ? "" : matcher.trim();
   const normType = (hookType || "command").trim().toLowerCase();
   const normTarget = normalizeHookTarget(normType, target);
   const words =
