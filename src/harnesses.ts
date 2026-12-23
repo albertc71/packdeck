@@ -104,7 +104,7 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
       return root ? [{ id, path: root.path, exists: isFolder(root.path), shared: shared.has(id), switch: spec.configRoots.includes(id) ? ("settings" as const) : ("folders" as const) }] : [];
     });
     const home = spec.settings && homes[spec.settings.home];
-    const deciding = spec.id === "gemini-cli" ? [geminiCliFolder(homes)] : spec.manifest ? roots.map((root) => path.dirname(root.path)) : ownHomeDirs(spec, homes);
+    const deciding = spec.id === "gemini-cli" ? [geminiCliFolder(homes)] : ownHomeDirs(spec, homes);
     // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
     const folderFound = !blocked.has(spec.id) && !(home && closedWhileShowing(home)) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isOpenFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))));
     return {

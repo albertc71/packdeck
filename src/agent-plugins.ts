@@ -1,5 +1,5 @@
 import { HARNESSES, type HarnessSpec } from "./harnesses.ts";
-import { manifestRootId, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
+import { manifestParents, manifestRootId, parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { checkedLogo, fetchLogo, logoHash, readLogo } from "./agent-logo.ts";
 import type { NetworkOptions } from "./net-guard.ts";
 import type { ChangeSet, Plugin } from "./plugins.ts";
@@ -36,6 +36,7 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
   const inactive = new Set([...records].filter(([, plugin]) => !plugin.enabled).map(([id]) => id));
   const roots = new Map(base.skillRoots.map((root) => [root.id, root]));
   const unavailable = new Map<string, string[]>();
+  const unresolvedParents: string[] = [];
   const specs = HARNESSES.filter((spec) => spec.id !== "custom" && !records.get(spec.id)?.removed);
   for (const [id, plugin] of records) {
     if (!plugin.manifest) continue;
@@ -50,6 +51,7 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
     } catch (error) {
       // Keep names for collision checks and removal, never paths for scanning or Restore.
       unavailable.set(plugin.id, plugin.manifest.skills.map((_, index) => manifestRootId(id, index)));
+      unresolvedParents.push(...manifestParents(plugin.manifest, base));
       plugin.detail = error instanceof Error ? error.message : String(error);
     }
   }
@@ -61,7 +63,7 @@ export function agentRegistry(base: Homes, plugins: Plugin[], images = false, ca
     return harnesses.length ? [{ ...root, harnesses, configHarnesses: root.configHarnesses?.filter(active) }] : [];
   });
   const agentNames = new Map(specs.map((spec) => [spec.id, spec.short]));
-  const homes = { ...base, skillRoots, inactiveAgents: [...inactive], agentNames };
+  const homes = { ...base, skillRoots, inactiveAgents: [...inactive], agentNames, unresolvedParents };
   const reserved = new Set([...roots.keys(), ...[...unavailable.values()].flat()]);
   return { homes, all, unavailable, reserved, resolved: cache, specs: images ? specs.map((spec) => agentSpec(base.packdeck, spec, records.get(spec.id))) : specs };
 }

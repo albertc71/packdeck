@@ -1545,23 +1545,23 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
     const harness = report.id;
     const isPaused = paused.has(harness);
     const pendingReload = pendingSet.has(report.display) || pendingSet.has(reloadLine(HARNESSES.find((s) => s.id === harness)!));
-    const reloadStatus: AgentLoadout["reloadStatus"] = isPaused
-      ? "paused"
-      : pendingReload
-        ? "pending"
-        : report.folderFound
-          ? "active"
-          : report.folderClosed
-            ? "closed"
+    const reloadStatus: AgentLoadout["reloadStatus"] = report.folderClosed
+      ? "closed"
+      : isPaused
+        ? "paused"
+        : pendingReload
+          ? "pending"
+          : report.folderFound
+            ? "active"
             : "not-detected";
-    const reloadDetail = isPaused
-      ? "Paused in Plugins"
-      : pendingReload
-        ? `Pending: ${report.reload}`
-        : report.folderFound
-          ? `Ready (${report.reload} after changes)`
-          : report.folderClosed
-            ? "Packdeck could not open this agent's folder"
+    const reloadDetail = report.folderClosed
+      ? "Packdeck could not open this agent's folder, so what it loads is unknown"
+      : isPaused
+        ? "Paused in Plugins"
+        : pendingReload
+          ? `Pending: ${report.reload}`
+          : report.folderFound
+            ? `Ready (${report.reload} after changes)`
             : "Agent folder not detected on this computer";
 
     const baseRaw: RawLoadoutEntry[] = [];
@@ -1702,11 +1702,13 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
     };
 
     const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, switches, approvals, reloadDetail, readSkillCost, warnings);
-    const entries = resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
+    // A closed folder holds the settings that decide what its agent loads, also from ~/.agents, a project or a profile that
+    // is on, so nothing is listed for that agent.
+    const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
     const totals = summarizeLoadoutEntries(entries);
 
     // What-if preview: flip one profile at a time and re-run resolution including library hooks.
-    const profileImpacts: LoadoutProfileImpact[] = harnessSupportsProfiles(harness)
+    const profileImpacts: LoadoutProfileImpact[] = !report.folderClosed && harnessSupportsProfiles(harness)
       ? profiles.map((profile) => {
           const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
           const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, switches, approvals, reloadDetail, readSkillCost, []);
@@ -1773,13 +1775,17 @@ export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): 
   }
   const agents = agentFilter
     ? report.agents.filter((a) => a.harness === agentFilter || a.short.toLowerCase() === agentFilter.toLowerCase())
-    : report.agents.filter((a) => a.folderFound || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.entries.length > 0);
+    : report.agents.filter((a) => a.folderFound || a.folderClosed || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.entries.length > 0);
   if (agents.length === 0) {
     lines.push("No matching agents with detected folders or loaded items.");
     return lines.join("\n");
   }
   for (const agent of agents) {
     lines.push("");
+    if (agent.folderClosed) {
+      lines.push(`${agent.display} [${agent.reloadStatus}] — ${agent.reloadDetail}`);
+      continue;
+    }
     const cfg = agent.totals.configOnlyBytes > 0 ? ` · config-only ${agent.totals.configOnlyBytes} B` : "";
     lines.push(`${agent.display} [${agent.reloadStatus}] — ${agent.totals.loaded} loaded, ~${agent.totals.descriptionTokens} tok (${agent.totals.descriptionBytes} B prompt desc)${cfg}`);
     if (agent.totals.shadowed || agent.totals.duplicate || agent.totals.needsApproval || agent.totals.refused) {

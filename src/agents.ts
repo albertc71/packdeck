@@ -10,7 +10,8 @@ import {
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
-import { entityAllowRoots, insideRoot, isDirectory, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
+import { isOpenFolder } from "./harnesses.ts";
+import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
@@ -479,7 +480,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
   const homeScope = homes.userHome ?? "";
   const grokToggles = readGrokSubagentTogglesFromFile(grokConfigFile, undefined, homeScope);
   const grokCompat = readGrokCompatState(grokConfigFile, undefined, homeScope);
-  const grokExists = isDirectory(homes.grok);
+  const grokExists = isOpenFolder(homes.grok);
 
   // Grok 2.0.15 still discovers ~/.claude/agents even when compat.claude.agents is false.
   const claudeHarnesses: HarnessId[] = grokExists ? ["claude", "grok"] : ["claude"];

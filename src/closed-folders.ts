@@ -46,7 +46,7 @@ export function closedBy(folder: string): NodeJS.ErrnoException | undefined {
 export function closedAgentFolders(homes: Homes): ClosedFolder[] {
   const { userHome: _user, grokSystem: _system, ...agentHomes } = resolveHarnessHomes(homes);
   const closed = new Map<string, NodeJS.ErrnoException>();
-  for (const folder of [...Object.values(agentHomes), ...homes.skillRoots.filter((root) => !root.custom).map((root) => path.dirname(root.path))]) {
+  for (const folder of [...Object.values(agentHomes), ...homes.skillRoots.filter((root) => !root.custom).map((root) => path.dirname(root.path)), ...(homes.unresolvedParents ?? [])]) {
     const error = closedBy(folder);
     if (!error) continue;
     let outermost = folder;

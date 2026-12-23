@@ -234,7 +234,7 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     const skills: TriggerSkill[] = [];
     // A listed skill whose file failed is named by itself, also when it is not active: the name that decided so may be out of date.
     const listed = new Map(entries.map((entry) => [path.join(entry.sourcePath, "SKILL.md"), entry.sourceLabel]));
-    const unread = new Set(homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map((at) => listed.get(at) ?? `the ${root.id} skill folder`)));
+    const unread = new Set(agent.folderClosed ? ["its own folder"] : homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map((at) => listed.get(at) ?? `the ${root.id} skill folder`)));
     for (const entry of entries) {
       if (!entry.activeOnSession) continue;
       const skill = readSkill(agent.harness, entry.sourcePath, entry.name, agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined);
