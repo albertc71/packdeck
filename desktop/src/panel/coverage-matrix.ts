@@ -50,6 +50,7 @@ export type MatrixColumn = {
   label: string
   display: string
   detected: boolean
+  closed: boolean
   sharesAgents: boolean
 }
 
@@ -127,11 +128,11 @@ export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable"
   "read-only": { short: "Read", label: "Read-only" },
 }
 
-export function notApplicableCell(harnessName: string): MatrixCell {
+export function notApplicableCell(harnessName: string, closed = false): MatrixCell {
   return {
     state: "not-applicable",
     label: "—",
-    detail: `Not loaded by ${harnessName}`,
+    detail: closed ? `Unknown: Packdeck can't open ${harnessName}'s folder` : `Not loaded by ${harnessName}`,
     canToggle: false,
   }
 }
@@ -343,6 +344,7 @@ type AgentLike = {
   short: string
   display: string
   folderFound?: boolean
+  folderClosed?: true
   paused?: boolean
   roots?: Array<{ id: string }>
 }
@@ -368,7 +370,7 @@ export function matrixColumns(
   const seen = new Set<HarnessId>()
   for (const agent of agents) {
     if (agent.paused) continue
-    if (!showAllAgents && !agent.folderFound && agent.id !== "custom") continue
+    if (!showAllAgents && !agent.folderFound && !agent.folderClosed && agent.id !== "custom") continue
     if (agent.id === "custom" && !presentInRows.has("custom")) continue
     seen.add(agent.id)
     cols.push({
@@ -376,11 +378,12 @@ export function matrixColumns(
       label: agent.short,
       display: agent.display,
       detected: agent.folderFound === true,
+      closed: agent.folderClosed === true,
       sharesAgents: Boolean(agent.roots?.some((r) => r.id === "agents" || r.id === "config-agents")),
     })
   }
   if (presentInRows.has("custom") && !seen.has("custom")) {
-    cols.push({ id: "custom", label: "Custom", display: "Custom folders", detected: true, sharesAgents: false })
+    cols.push({ id: "custom", label: "Custom", display: "Custom folders", detected: true, closed: false, sharesAgents: false })
   }
   cols.sort((a, b) => harnessRank(a.id) - harnessRank(b.id) || a.display.localeCompare(b.display))
   return cols

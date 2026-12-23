@@ -22,10 +22,12 @@ export type HarnessCapabilitySummary = {
   sharesAgents: boolean
   agentsSwitchMode: "settings" | "folders" | null
   detected: boolean
+  // The agent's own folder is there but Packdeck cannot open it, so nothing is known about what the agent has.
+  closed: boolean
   infinitary: boolean
 }
 
-export function harnessCapabilities(agent: Pick<AgentIdentity, "roots" | "profile" | "restore" | "folderFound" | "infinitary">): HarnessCapabilitySummary {
+export function harnessCapabilities(agent: Pick<AgentIdentity, "roots" | "profile" | "restore" | "folderFound" | "folderClosed" | "infinitary">): HarnessCapabilitySummary {
   const roots = agent.roots ?? []
   const settingsRoots = roots.filter((r) => r.switch === "settings")
   const folderRoots = roots.filter((r) => r.switch === "folders")
@@ -50,6 +52,7 @@ export function harnessCapabilities(agent: Pick<AgentIdentity, "roots" | "profil
     sharesAgents,
     agentsSwitchMode,
     detected: agent.folderFound === true,
+    closed: agent.folderClosed === true,
     infinitary: agent.infinitary === true,
   }
 }

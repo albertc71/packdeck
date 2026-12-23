@@ -1,4 +1,4 @@
-// Names each skill folder Packdeck could not open and each installed SKILL.md it could not read, above the skills it could.
+// Names each folder Packdeck could not open and each installed SKILL.md it could not read, above what it could.
 import { TriangleAlertIcon } from "@/components/icons"
 
 import { count, type InstalledSkill } from "./model"
@@ -34,9 +34,24 @@ function UnreadNotice({ label, title, detail, items }: { label: string; title: s
   )
 }
 
+export function ClosedAgentFolders() {
+  const { state } = usePanel()
+  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => folder.agentFolder)
+  if (!folders.length) return null
+  const it = folders.length === 1 ? "it" : "them"
+  return (
+    <UnreadNotice
+      label="Agent folders Packdeck could not open"
+      title={`${count(folders.length, "agent folder")} could not be opened.`}
+      detail={`Anything inside ${it} is missing here, and Packdeck may refuse to switch skills and profiles until you can open ${it} again.`}
+      items={folders.map((folder) => ({ key: folder.path, ...folder }))}
+    />
+  )
+}
+
 export function UnreadNotices() {
   const { state, installed } = usePanel()
-  const folders = state.data?.unopenedFolders ?? []
+  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder)
   const skills = installed.filter((skill) => skill.unreadable)
   return (
     <>

@@ -7,6 +7,7 @@ import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
+import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
@@ -188,9 +189,10 @@ export interface AgentLoadout {
   short: string;
   display: string;
   folderFound: boolean;
+  folderClosed?: true;
   paused: boolean;
   reload: string;
-  reloadStatus: "active" | "pending" | "paused" | "not-detected";
+  reloadStatus: "active" | "pending" | "paused" | "closed" | "not-detected";
   reloadDetail: string;
   reads: string[];
   workspaceDirsRead: string[];
@@ -1473,7 +1475,16 @@ function textPartToCommandEntry(
 
 // Strictly local, read-only calculation of every coding agent's effective session loadout and context cost.
 export function computeLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions = {}): LoadoutReport {
-  const warnings: LoadoutWarning[] = [];
+  return whileShowing(() => readLoadout(homes, home, options));
+}
+
+// The part of Node's message that holds the path is cut: blind-spots and the loadout print a warning's path first and
+// would show it twice, and the trigger test leaves its own path out when the message already holds it.
+const withoutPath = (error: Error): string => error.message.split(", ")[0];
+
+function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions): LoadoutReport {
+  const closed = closedAgentFolders(homes);
+  const warnings: LoadoutWarning[] = closed.map(({ path: folder, error }) => ({ path: folder, scope: "user", message: `Could not open an agent's folder: ${withoutPath(error)}` }));
   const readSkillCost = makeSkillCostReader(warnings);
   const paused = new Set(homes.inactiveAgents ?? []);
   const pendingSet = new Set(options.pendingReloads ?? []);
@@ -1509,16 +1520,15 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     try {
       installedSkills.push(...rootSkills(root, quarantine, {
         knownName: recordedName(home, root),
-        // The part of Node's message that holds the path is cut: blind-spots and the loadout print the warning's path first
-        // and would show it twice, and the trigger test leaves its own path out when the message already holds it.
-        unopened: (directory, error) => warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error.message.split(", ")[0]}` }),
+        unopened: (directory, error) => {
+          if (!insideClosed(closed, directory)) warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${withoutPath(error)}` });
+        },
       }));
     } catch (error) {
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
     }
   }
   const installedInventory = buildInstalledInventory(homes, home, installedSkills);
-  // An agent's own folder that cannot be opened still stops the hook scan.
   let hooks: ReturnType<typeof scanHooks> = [];
   try {
     hooks = scanHooks(homes, home);
@@ -1535,20 +1545,24 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     const harness = report.id;
     const isPaused = paused.has(harness);
     const pendingReload = pendingSet.has(report.display) || pendingSet.has(reloadLine(HARNESSES.find((s) => s.id === harness)!));
-    const reloadStatus: AgentLoadout["reloadStatus"] = isPaused
-      ? "paused"
-      : pendingReload
-        ? "pending"
-        : report.folderFound
-          ? "active"
-          : "not-detected";
-    const reloadDetail = isPaused
-      ? "Paused in Plugins"
-      : pendingReload
-        ? `Pending: ${report.reload}`
-        : report.folderFound
-          ? `Ready (${report.reload} after changes)`
-          : "Agent folder not detected on this computer";
+    const reloadStatus: AgentLoadout["reloadStatus"] = report.folderClosed
+      ? "closed"
+      : isPaused
+        ? "paused"
+        : pendingReload
+          ? "pending"
+          : report.folderFound
+            ? "active"
+            : "not-detected";
+    const reloadDetail = report.folderClosed
+      ? "Packdeck could not open this agent's folder, so what it loads is unknown"
+      : isPaused
+        ? "Paused in Plugins"
+        : pendingReload
+          ? `Pending: ${report.reload}`
+          : report.folderFound
+            ? `Ready (${report.reload} after changes)`
+            : "Agent folder not detected on this computer";
 
     const baseRaw: RawLoadoutEntry[] = [];
 
@@ -1688,11 +1702,13 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     };
 
     const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, switches, approvals, reloadDetail, readSkillCost, warnings);
-    const entries = resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
+    // A closed folder holds the settings that decide what its agent loads, also from ~/.agents, a project or a profile that
+    // is on, so nothing is listed for that agent.
+    const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
     const totals = summarizeLoadoutEntries(entries);
 
     // What-if preview: flip one profile at a time and re-run resolution including library hooks.
-    const profileImpacts: LoadoutProfileImpact[] = harnessSupportsProfiles(harness)
+    const profileImpacts: LoadoutProfileImpact[] = !report.folderClosed && harnessSupportsProfiles(harness)
       ? profiles.map((profile) => {
           const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
           const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, switches, approvals, reloadDetail, readSkillCost, []);
@@ -1708,6 +1724,7 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
       short: report.short,
       display: report.display,
       folderFound: report.folderFound,
+      ...(report.folderClosed ? { folderClosed: true as const } : {}),
       paused: isPaused,
       reload: report.reload,
       reloadStatus,
@@ -1758,13 +1775,17 @@ export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): 
   }
   const agents = agentFilter
     ? report.agents.filter((a) => a.harness === agentFilter || a.short.toLowerCase() === agentFilter.toLowerCase())
-    : report.agents.filter((a) => a.folderFound || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.entries.length > 0);
+    : report.agents.filter((a) => a.folderFound || a.folderClosed || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.entries.length > 0);
   if (agents.length === 0) {
     lines.push("No matching agents with detected folders or loaded items.");
     return lines.join("\n");
   }
   for (const agent of agents) {
     lines.push("");
+    if (agent.folderClosed) {
+      lines.push(`${agent.display} [${agent.reloadStatus}] — ${agent.reloadDetail}`);
+      continue;
+    }
     const cfg = agent.totals.configOnlyBytes > 0 ? ` · config-only ${agent.totals.configOnlyBytes} B` : "";
     lines.push(`${agent.display} [${agent.reloadStatus}] — ${agent.totals.loaded} loaded, ~${agent.totals.descriptionTokens} tok (${agent.totals.descriptionBytes} B prompt desc)${cfg}`);
     if (agent.totals.shadowed || agent.totals.duplicate || agent.totals.needsApproval || agent.totals.refused) {
