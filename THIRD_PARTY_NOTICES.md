@@ -17,6 +17,12 @@ The `packdeck` command uses saxes and xmlchars to parse SVG logos. The desktop a
 | --- | --- | --- | --- |
 | [Geist](https://github.com/vercel/geist-font) variable font, Latin and Latin Extended (from [@fontsource-variable/geist](https://www.npmjs.com/package/@fontsource-variable/geist) 5.3.0) | the desktop app's `dist/panel/fonts`, beside its license as `OFL.txt` | SIL Open Font License 1.1 (OFL-1.1) | Copyright 2024 The Geist Project Authors |
 
+## Programs bundled into the Windows app
+
+| Part | Where in Packdeck | License | Copyright |
+| --- | --- | --- | --- |
+| [Node.js](https://github.com/nodejs/node) 26.15.1, `node.exe` as its project built and signed it | the Windows app's `resources/node`, beside its license and those of the parts it contains as `LICENSE` | MIT | Copyright Node.js contributors |
+
 ## Packages bundled into the desktop app
 
 | Package | Version | License | Copyright |

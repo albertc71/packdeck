@@ -2,6 +2,7 @@
 // reversible per-user PATH shim ownership invariants, cross-platform Windows/macOS quoting, hook JS runtime under
 // Electron, scratch Windows PATH file adapter, and intact electronFuses.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -20,6 +21,7 @@ import {
   removeDirFromPathValue,
   sha256Hex,
   WIN_SHIM_MARKER,
+  winPathFromExport,
   type CliShimRecord,
   type WinUserPathAdapter,
 } from "../desktop/src/cli-shim.ts";
@@ -487,6 +489,50 @@ test("defaultWinPathAdapter uses PACKDECK_WIN_PATH_FILE when set", async (t) => 
   assert.equal(await adapter.read(), "");
   await adapter.write("C:\\a;;C:\\b;");
   assert.equal(await adapter.read(), "C:\\a;;C:\\b;");
+});
+
+// Intent: installing or removing the packdeck command rewrites the user's Windows PATH, so what is read first must be
+// exactly what the registry holds, whatever other variables sit beside it, or be refused.
+test("the Windows PATH read from a registry export is exactly the one written there, and a cut export is never taken for a shorter one", () => {
+  // A fixed seed, so every run tries the same exports.
+  let seed = 592;
+  const below = (count: number) => {
+    seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+    return (seed >>> 8) % count;
+  };
+  const pieces = ["C:\\", ";", "%USERPROFILE%", "\\", '"', "名前", "ü", "😀", " ", "\r\n", "[HKEY_CURRENT_USER\\Environment]", "=", "hex(2):00", "bin"];
+  const text = () => Array.from({ length: below(9) }, () => pieces[below(pieces.length)]).join("");
+  const quoted = (value: string) => `"${value.replace(/[\\"]/g, "\\$&")}"`;
+  // As reg.exe writes it: UTF-16 bytes ending in a zero, cut into lines of up to 80 characters.
+  const hex = (kind: string, bytes: Buffer) => `hex${kind}:${[...bytes].map((byte, index) => byte.toString(16).padStart(2, "0") + (index + 1 === bytes.length ? "" : index % 25 === 24 ? ",\\\r\n  " : ",")).join("")}`;
+  const expanding = (value: string) => hex("(2)", Buffer.from(`${value}\0`, "utf16le"));
+  const others = [() => quoted(text()), () => expanding(text()), () => "dword:0000002a", () => hex("", Buffer.from(text())), () => hex("(7)", Buffer.from(`${text()}\0\0`, "utf16le"))];
+  let cuts = 0;
+  for (let round = 0; round < 2_000; round++) {
+    const kind = ["none", "text", "expanding"][round % 3];
+    const value = text();
+    const lines = Array.from({ length: below(4) }, (_, index) => `${quoted(`VAR${index}${text()}`)}=${others[below(others.length)]()}`);
+    if (kind !== "none") lines.splice(below(lines.length + 1), 0, `"${["Path", "PATH", "path"][below(3)]}"=${kind === "text" ? quoted(value) : expanding(value)}`);
+    const inside = below(4) === 0 ? '[HKEY_CURRENT_USER\\Environment\\Other]\r\n"Path"="C:\\\\other"\r\n\r\n' : "";
+    const whole = `\uFEFFWindows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Environment]\r\n${lines.map((line) => `${line}\r\n`).join("")}\r\n`;
+    const expected = kind === "none" ? undefined : { value, expand: kind === "expanding" };
+    assert.deepEqual(winPathFromExport(whole + inside), expected, whole);
+    for (let tried = 0; tried < 5; tried++, cuts++) assert.throws(() => winPathFromExport(whole.slice(0, below(whole.length))), /could not read your user PATH/, whole);
+  }
+  assert.equal(cuts, 10_000);
+  assert.throws(() => winPathFromExport('Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Environment]\r\n"Path"=dword:00000001\r\n\r\n'), /could not read/);
+});
+
+// Intent: the Windows app carries Node.js's own signed node.exe, unchanged, or is not built.
+test("a Node.js archive that is not the pinned one never reaches the Windows app", (t) => {
+  const root = scratchFolder(t, "packdeck-node-archive-");
+  const archive = path.join(root, "node.zip");
+  fs.writeFileSync(archive, "another archive");
+  const out = path.join(root, "dist-node");
+  const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "..", "desktop", "scripts", "build-node.mjs")], { env: { ...process.env, PACKDECK_NODE_ARCHIVE: archive, PACKDECK_NODE_OUT: out }, encoding: "utf8" });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /does not match its pinned SHA-256/);
+  assert.deepEqual(fs.readdirSync(root), ["node.zip"]);
 });
 
 test("cliShimStatus flags installed-stale when the executable path changes and updates cleanly", async (t) => {

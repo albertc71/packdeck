@@ -13,7 +13,7 @@ There are screenshots of the main features under [What it does](#what-it-does).
 ## Requirements
 
 - Windows, macOS or Linux
-- [Node.js](https://nodejs.org/) 22.18 or newer, which runs Packdeck's TypeScript files directly, and the npm that comes with it
+- [Node.js](https://nodejs.org/) 22.18 or newer, which runs Packdeck's TypeScript files directly, and the npm that comes with it. On a Windows PC that limits PowerShell, use Node.js 26.1 or newer; [Windows PCs that limit PowerShell](docs/agent-commands.md#windows-pcs-that-limit-powershell) says why
 - [Git](https://git-scm.com/)
 
 ## Quick start
@@ -48,11 +48,11 @@ npm install
 npm start
 ```
 
-The app and the command share one library, so a profile you make in one shows up in the other. If you want the `packdeck` command without Node.js or a clone of this repository, open **Settings → Advanced → Command line** in the app. It installs or removes a small `packdeck` launcher for your user account, which runs the desktop app in its headless `--cli` mode. Electron's `runAsNode` fuse stays off. [desktop/README.md](desktop/README.md) explains how to build the installers and the Windows ZIP.
+The app and the command share one library, so a profile you make in one shows up in the other. If you want the `packdeck` command without Node.js or a clone of this repository, open **Settings → Advanced → Command line** in the app. It installs or removes a small `packdeck` launcher for your user account, which runs the desktop app in its headless `--cli` mode. On Windows it also adds the launcher's folder to your user PATH; new terminals are sure to find it once you sign in to Windows again. Electron's `runAsNode` fuse stays off. [desktop/README.md](desktop/README.md) explains how to build the installers and the Windows ZIP.
 
 ### Windows x64 downloads
 
-Use the NSIS installer, or extract the whole of `Packdeck-<version>-win.zip` to a folder and open `Packdeck.exe` there without installing. Keep the other files beside the executable. The ZIP uses the same user-profile data, `~/.packdeck` library and agent settings as the installed app, so your data does not travel with it. Unsigned builds can trigger SmartScreen warnings, and Smart App Control can block them.
+Use the NSIS installer, or extract the whole of `Packdeck-<version>-win.zip` to a folder and open `Packdeck.exe` there without installing. Keep the other files beside the executable. Both carry Node.js's own signed `node.exe`, which runs agent commands, so you need not install Node.js. The ZIP uses the same user-profile data, `~/.packdeck` library and agent settings as the installed app, so your data does not travel with it. Unsigned builds can trigger SmartScreen warnings, and Smart App Control can block them.
 
 ### Install the app on a Mac
 

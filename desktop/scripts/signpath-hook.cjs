@@ -67,6 +67,8 @@ function classify(file, output, version, index, ownedDlls = []) {
     const name = path.basename(file).toLowerCase();
     if (path.dirname(file).toLowerCase() === path.join(output, 'win-unpacked').toLowerCase() && electronDlls.has(name)) return 'skip';
     if (file.toLowerCase() === path.join(output, 'win-unpacked', 'resources', 'elevate.exe').toLowerCase()) return 'skip';
+    // Node.js's own program keeps the OpenJS Foundation's signature; verify-windows-package.ps1 checks its digest.
+    if (file.toLowerCase() === path.join(output, 'win-unpacked', 'resources', 'node', 'node.exe').toLowerCase()) return 'skip';
     throw new Error(`Unlisted signing target: ${name}`);
   }
   if (actual !== index) throw new Error(`Out-of-order signing target: ${path.basename(file)}`);

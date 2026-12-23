@@ -82,7 +82,7 @@ async function runScript(root: string, lines: string[], args: string[] = []) {
   return { code, output: output.trim(), endedAfter: performance.now() - printed };
 }
 
-test("one program answers every request with its own lines, in order, and a request reaches it only as a numbered base64 line", async (t) => {
+test("one program answers every request with its own lines, in order, and a request reaches it only as a numbered line of ASCII JSON", async (t) => {
   const { command, recorded } = scratch(t);
   const reader = descriptorReader(command, { timeoutMs: 60_000, idleMs: 60_000 });
   t.after(() => reader.close());
@@ -93,7 +93,10 @@ test("one program answers every request with its own lines, in order, and a requ
   assert.equal(await reader.read("File|C:\\four.json"), `O:${pid}|File|C:\\four.json`, "a later request goes to the same program");
   const lines = recorded();
   assert.deepEqual(lines.filter((entry) => entry.args).map((entry) => entry.args), [[]], "one program started, with no request in its arguments");
-  assert.deepEqual(lines.filter((entry) => entry.line !== undefined).map((entry) => entry.line), [...requests, "File|C:\\four.json"].map((request, index) => `${index + 1} ${Buffer.from(request, "utf8").toString("base64")}`));
+  const sent = lines.filter((entry) => entry.line !== undefined).map((entry) => entry.line!);
+  assert.deepEqual(sent.map((line) => JSON.parse(line)), [...requests, "File|C:\\four.json"].map((text, index) => ({ id: index + 1, text })));
+  // Windows PowerShell reads its input in the PC's own code page, which would change any other character.
+  for (const line of sent) assert.match(line, /^[\x20-\x7e]+$/);
 });
 
 test("a failed answer gives nothing, and the same program answers the next request with only its own lines", async (t) => {

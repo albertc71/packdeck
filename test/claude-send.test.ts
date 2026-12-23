@@ -11,7 +11,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { jobLauncher, launcherEnv, openEngine, quoteWindowsArgument } from "../src/engine.ts";
+import { openEngine, quoteWindowsArgument } from "../src/engine.ts";
+import { candidateNode, jobLauncher } from "../src/windows-job.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { getPrompt } from "../src/prompts.ts";
 import { CHECK_TIMEOUT_MS, installedClaude, sendWithClaude, STOP_CONFIRM_MS } from "../src/claude-code.ts";
@@ -314,39 +315,38 @@ test("packdeck send exits with the unconfirmed-stop error when claude's process 
   assert.match(stderr, /Packdeck could not confirm that Claude Code and the programs it started have stopped/);
 });
 
-// Intent: Cancel ends the child. On Windows a Send's program starts only after PowerShell has started and built
-// its job, a second or more after the Send began; a cancel in that time must mean the program never runs. The
+// Intent: Cancel ends the child. On Windows a Send's program starts only after its launcher has started and
+// built its job, up to a second or more after the Send began; a cancel in that time must mean the program never runs. The
 // launcher reports that as not-started, and a program it let run and then ended as stopped.
 test("the Windows job launcher never runs a command whose cancel came before it started, and runs it without one", { skip: process.platform !== "win32", timeout: 60_000 }, (t) => {
   // A folder name with a space, as a Windows user name can have.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck claude test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const started = path.join(root, "started");
-  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const launch = (cancelFirst: boolean) => {
+  const launch = (cancelFirst: boolean, node: string | null) => {
     const record = fs.mkdtempSync(path.join(root, "job-"));
     const cancel = path.join(record, "cancel");
     if (cancelFirst) fs.writeFileSync(cancel, "");
     // The launcher exits 1 for a command it did not run, so its result file, not its exit code, is read.
-    spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
-      env: {
-        ...launcherEnv(process.env),
-        PACKDECK_JOB_LINE: [process.execPath, "-e", "require('node:fs').appendFileSync(process.argv[1], 'started')", started].map(quoteWindowsArgument).join(" "),
-        PACKDECK_JOB_LIMIT: "60000",
-        PACKDECK_JOB_NAME: `Local\\packdeck-claude-test-${process.pid}-${cancelFirst}`,
-        PACKDECK_JOB_RESULT: path.join(record, "result"),
-        PACKDECK_JOB_CANCEL: cancel,
-        PACKDECK_JOB_END_WITH_COMMAND: "1",
-      },
-      stdio: "ignore",
-    });
+    const launcher = jobLauncher(process.env, {
+      line: [process.execPath, "-e", "require('node:fs').appendFileSync(process.argv[1], 'started')", started].map(quoteWindowsArgument).join(" "),
+      limitMs: 60_000,
+      name: `Local\\packdeck-claude-test-${process.pid}-${path.basename(record)}`,
+      result: path.join(record, "result"),
+      cancel,
+      endWithCommand: true,
+    }, node);
+    spawnSync(launcher.file, launcher.args, { env: launcher.env, stdio: "ignore" });
     return fs.readFileSync(path.join(record, "result"), "utf8");
   };
-  assert.equal(launch(false), "exited");
-  assert.equal(fs.existsSync(started), true, "without a cancel the command runs and leaves its mark");
-  fs.rmSync(started);
-  assert.equal(launch(true), "not-started");
-  assert.equal(fs.existsSync(started), false);
+  const current = candidateNode(process.versions, process.execPath, undefined);
+  for (const node of current ? [null, current] : [null]) {
+    assert.equal(launch(false, node), "exited");
+    assert.equal(fs.existsSync(started), true, "without a cancel the command runs and leaves its mark");
+    fs.rmSync(started);
+    assert.equal(launch(true, node), "not-started");
+    assert.equal(fs.existsSync(started), false);
+  }
 });
 
 // Intent: Cancel ends the child, and when Packdeck cannot tell that it did, the person hears that rather than that

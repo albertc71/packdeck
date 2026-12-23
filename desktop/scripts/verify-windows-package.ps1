@@ -11,7 +11,12 @@ function Assert-SignedReleaseFile([string] $File, [string] $SignedFile) {
   }
 }
 
-function Confirm-SignedPackageApp([string] $Folder, [string] $AppSigning, [scriptblock] $VerifySignature) {
+# The digest Node.js published for the node.exe the app carries.
+function Get-PinnedNodeDigest {
+  (Get-Content -LiteralPath (Join-Path $PSScriptRoot '../node-windows.json') -Raw | ConvertFrom-Json).executableSha256
+}
+
+function Confirm-SignedPackageApp([string] $Folder, [string] $AppSigning, [scriptblock] $VerifySignature, [string] $NodeDigest = (Get-PinnedNodeDigest)) {
   $app = Join-Path $Folder 'Packdeck.exe'
   Assert-SignedReleaseFile $app (Join-Path $AppSigning 'signed.exe')
   & $VerifySignature $app
@@ -24,13 +29,14 @@ function Confirm-SignedPackageApp([string] $Folder, [string] $AppSigning, [scrip
     Assert-SignedReleaseFile $dllFile (Join-Path $AppSigning "signed/dlls/$($dll.name)")
     & $VerifySignature $dllFile
   }
+  if ((Get-ReleaseDigest (Join-Path $Folder 'resources/node/node.exe')) -cne $NodeDigest) { throw 'The packaged Node.js is not the pinned one' }
 }
 
-function Confirm-SignedPortableZip([string] $Zip, [string] $SigningRoot, [scriptblock] $VerifySignature) {
+function Confirm-SignedPortableZip([string] $Zip, [string] $SigningRoot, [scriptblock] $VerifySignature, [string] $NodeDigest = (Get-PinnedNodeDigest)) {
   $extracted = Join-Path $SigningRoot ('portable-' + [guid]::NewGuid())
   try {
     Expand-Archive -LiteralPath $Zip -DestinationPath $extracted
-    Confirm-SignedPackageApp $extracted (Join-Path $SigningRoot 'app') $VerifySignature
+    Confirm-SignedPackageApp $extracted (Join-Path $SigningRoot 'app') $VerifySignature $NodeDigest
   } finally {
     if (Test-Path -LiteralPath $extracted) { Remove-Item -LiteralPath $extracted -Recurse -Force }
   }
