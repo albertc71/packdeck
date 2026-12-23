@@ -10,6 +10,7 @@ import { nestedSkillParents } from "../src/harness-state.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { packDir } from "../src/paths.ts";
 import { discoverSkills } from "../src/skills.ts";
+import { createSnapshotHolder } from "../src/snapshot-parts.ts";
 import { INSTALLED_AUTHOR, loadPack, savePack } from "../src/store.ts";
 import type { SkillRecord } from "../src/types.ts";
 import { chooseFilter, setup, waitForDom, waitForResults, openAgentSwitches } from "./panel-setup.ts";
@@ -328,8 +329,10 @@ async function largePanel(t: TestContext, audits = 58) {
 
   type Snapshot = ReturnType<ReturnType<typeof createPanelRequests>["packdeck.snapshot"]>;
   let snapshot!: Snapshot;
+  const held = createSnapshotHolder<Snapshot>();
   const panel = await setup(t, (name, result) => {
-    if (name === "packdeck.snapshot") snapshot = result;
+    // The whole library as the panel now holds it, since an answer can carry only what changed.
+    if (name === "packdeck.snapshot") snapshot = held.take(result)!;
     return result;
   }, (dir) => {
     const root = path.join(dir, "codex", "skills");

@@ -207,9 +207,64 @@ function hashText(hash: ReturnType<typeof createHash>, value: string): void {
   hashField(hash, Buffer.from(value, "utf8"));
 }
 
+// Both come from fs.realpathSync, already absolute and normal, so only the letter case Windows ignores is left to
+// settle. Every pair of items is compared, so resolving them here again would repeat that thousands of times.
 function sameRealPath(left: string | null, right: string | null): boolean {
   if (!left || !right) return false;
-  return normalizePath(left) === normalizePath(right);
+  return left === right || (process.platform === "win32" && left.toLowerCase() === right.toLowerCase());
+}
+
+type RootScan = { items: DedupeItem[]; warnings: DedupeWarning[]; grokCompat: GrokCompatState };
+type FolderHash = { files: string; sha256: string };
+type SharedReads = { scans: Map<string, RootScan>; last: Map<string, FolderHash>; next: Map<string, FolderHash> };
+let sharedReads: SharedReads | null = null;
+
+// For showing the library only. One rebuild asks for the same scan for hooks, tool servers and the duplicate check, so
+// they share it, and a skill folder is hashed again only when a file in it changed since the rebuild before. Apply,
+// approvals and every other write run outside during, so they always read the files themselves.
+export function createSharedReads() {
+  let hashes = new Map<string, FolderHash>();
+  return {
+    // work is synchronous, so nothing else in this process runs while the reads are shared.
+    during<T>(work: () => T): T {
+      const outer = sharedReads;
+      const reads: SharedReads = { scans: new Map(), last: hashes, next: new Map() };
+      sharedReads = reads;
+      try {
+        const result = work();
+        // Only folders this rebuild met are kept, so nothing is held for a folder that is gone.
+        hashes = reads.next;
+        return result;
+      } finally {
+        sharedReads = outer;
+      }
+    },
+    forget(): void {
+      hashes = new Map();
+    },
+  };
+}
+
+// A file changed again within one tick of its file system's clock keeps the same times; the coarsest tick is 2 s.
+const SETTLED_NS = 2_000_000_000n;
+
+// Changes whenever a file is added, removed, replaced or written, or null when that cannot be told: a file changed too
+// recently, or a file system that keeps no change time. The change time is what an edit cannot hide by restoring the
+// size and the modified time.
+function filesSignature(files: ReadonlyArray<{ rel: string; real: string }>): string | null {
+  const settled = BigInt(Date.now()) * 1_000_000n - SETTLED_NS;
+  const lines: string[] = [];
+  try {
+    for (const { rel, real } of files) {
+      const stat = fs.statSync(real, { bigint: true });
+      if (stat.ctimeNs <= 0n || stat.ctimeNs > settled) return null;
+      lines.push(JSON.stringify([rel, real]), `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`);
+    }
+  } catch {
+    // The read that follows names the file it could not open.
+    return null;
+  }
+  return lines.join("\n");
 }
 
 export function normalizeHookEvent(event: string): string {
@@ -633,6 +688,13 @@ export function canonicalSkillIdentity(
   if (limitHit) return null;
 
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  // Taken before the files are read, so a write during the read leaves a signature the next look does not match.
+  const signature = sharedReads ? filesSignature(files) : null;
+  const known = signature === null ? undefined : sharedReads?.next.get(realRoot) ?? sharedReads?.last.get(realRoot);
+  if (known && known.files === signature) {
+    sharedReads?.next.set(realRoot, known);
+    return { realPath: realRoot, sha256: known.sha256, isSymlink, ...(symlinkTarget ? { symlinkTarget } : {}) };
+  }
   const hash = createHash("sha256");
   hashText(hash, "packdeck-skill-v1");
   let totalBytes = 0;
@@ -652,9 +714,11 @@ export function canonicalSkillIdentity(
     hashText(hash, item.rel);
     hashField(hash, bytes);
   }
+  const sha256 = hash.digest("hex");
+  if (signature !== null) sharedReads?.next.set(realRoot, { files: signature, sha256 });
   return {
     realPath: realRoot,
-    sha256: hash.digest("hex"),
+    sha256,
     isSymlink,
     ...(symlinkTarget ? { symlinkTarget } : {}),
   };
@@ -1578,12 +1642,16 @@ function extractTomlHooks(
   }
 }
 
-export function scanRootItems(
-  homes: Homes,
-  home: string,
-  grokMode: GrokDedupeMode,
-  grokCompatOverride?: GrokCompatState,
-): { items: DedupeItem[]; warnings: DedupeWarning[]; grokCompat: GrokCompatState } {
+export function scanRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, grokCompatOverride?: GrokCompatState): RootScan {
+  if (!sharedReads) return readRootItems(homes, home, grokMode, grokCompatOverride);
+  const key = JSON.stringify([homes, home, grokMode, grokCompatOverride]);
+  let scan = sharedReads.scans.get(key);
+  if (!scan) sharedReads.scans.set(key, scan = readRootItems(homes, home, grokMode, grokCompatOverride));
+  // Callers add their own warnings to the list they get.
+  return { ...scan, items: [...scan.items], warnings: [...scan.warnings] };
+}
+
+function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, grokCompatOverride?: GrokCompatState): RootScan {
   const items: DedupeItem[] = [];
   const warnings: DedupeWarning[] = [];
   const homeScope = homes.userHome ?? "";
