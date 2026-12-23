@@ -35,6 +35,8 @@ function setup(t: TestContext) {
   return { root, homes, engine, skill, published };
 }
 
+const link = (target: string, place: string) => fs.symlinkSync(target, place, process.platform === "win32" ? "junction" : "dir");
+
 function addAgent(root: string, engine: ReturnType<typeof openEngine>) {
   const skills = path.join(root, ".deepseek", "skills");
   fs.mkdirSync(skills, { recursive: true });
@@ -188,9 +190,16 @@ test("a profile that is on goes on without the skills an added Agent's folder no
   assert.deepEqual(leftOut(effects), ["Daily", "Whole"].map((profile) =>
     `${profile}: left out the skill release-notes from ${packId}; Packdeck could not read ${path.join(skills, "release-notes", "SKILL.md")} (ENOENT)`));
 
-  fs.renameSync(skills, path.join(root, "elsewhere"));
-  fs.symlinkSync(path.join(root, "elsewhere"), skills, process.platform === "win32" ? "junction" : "dir");
+  link(skill(path.join(root, "linked"), "release-notes"), path.join(skills, "release-notes"));
   assert.deepEqual(leftOut(engine.off("Empty").effects), [
+    `Daily: left out the skill release-notes from ${packId}; Packdeck could not find or open it in ${path.join(skills, "release-notes")}`,
+    `Whole: left out one or more skills from ${packId}; Packdeck could not find or open them in ${skills}`,
+  ]);
+  assert.deepEqual([published("Daily"), published("Whole")], [["sql-tuning"], ["sql-tuning"]]);
+
+  fs.renameSync(skills, path.join(root, "elsewhere"));
+  link(path.join(root, "elsewhere"), skills);
+  assert.deepEqual(leftOut(engine.on("Empty").effects), [
     `Daily: left out the skill release-notes from ${packId}; Packdeck could not find or open it in ${path.join(skills, "release-notes")}`,
     `Daily: left out the skill sql-tuning from ${packId}; Packdeck could not find or open it in ${path.join(skills, "sql-tuning")}`,
     `Whole: left out one or more skills from ${packId}; Packdeck could not find or open them in ${skills}`,
@@ -249,7 +258,7 @@ test("a profile holding a gone skill, or another skill beside it, can be turned 
     const elsewhere = path.join(root, "elsewhere");
     for (const place of [folder, skills]) {
       fs.renameSync(place, elsewhere);
-      fs.symlinkSync(elsewhere, place, process.platform === "win32" ? "junction" : "dir");
+      link(elsewhere, place);
       refused(`a link at ${place}, not scanned`);
       engine.scan();
       if (place === skills) refused(`a link at ${place}, scanned`);
