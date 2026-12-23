@@ -7,7 +7,7 @@ import path from 'node:path';
 import { deniedRoutes, requireNoAttempts, decoys, requireDenied, requireDrained } from './boundary.mjs';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { roundDeadline, runStage, stageCap } from './stage.mjs';
+import { failedOutput, roundDeadline, runStage, stageCap } from './stage.mjs';
 
 const [mode, port, revision, seconds] = process.argv.slice(2);
 const deadline = roundDeadline(seconds);
@@ -20,6 +20,8 @@ const mac = process.platform === 'darwin';
 const macHost = mac && process.env.PACKDECK_UNISOLATED_MAC_HOST === '1';
 let localLookups = 0;
 let phase = 'containment';
+let last;
+const reporter = `--test-reporter=${new URL('./reporter.mjs', import.meta.url).href}`;
 function run(label, args, env = process.env) {
   phase = label;
   const graphical = linux && ['icons', 'ui', 'e2e', 'source-journey', 'package-journey'].includes(label) && mode !== 'cli';
@@ -32,10 +34,11 @@ function run(label, args, env = process.env) {
     win && args[0] === 'npm' ? 'cmd.exe' : args[0],
     win && args[0] === 'npm' ? ['/d', '/c', 'npm.cmd', ...args.slice(1)] : args.slice(1),
     { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }, deadline);
+  last = { label, stdout: result.stdout, stderr: result.stderr };
   // A controller that passes no round length predates this record and refuses it, which would also drop the private
-  // root report that follows CHECK failed root.
+  // report that follows CHECK failed <stage>.
   if (result.timedOut && seconds !== undefined) console.log('CHECK timeout ' + label);
-  if (label === 'root' && result.failed) {
+  if (result.failed) {
     for (const line of (result.stderr || '').split('\n')) {
       if (line.startsWith('ROOT ')) process.stderr.write(line + '\n');
     }
@@ -95,7 +98,7 @@ async function isolate() {
     await requireDenied(port);
   }
   Object.assign(process.env, {
-    PACKDECK_OFFLINE_CHECK: '1', PACKDECK_REGISTER_CLI: '0', PACKDECK_HOME: path.join(home, 'packdeck-library'), PACKDECK_ACCOUNTS_HOME: path.join(home, 'accounts'),
+    PACKDECK_OFFLINE_CHECK: '1', PACKDECK_ROOT_FAILURES: '1', PACKDECK_REGISTER_CLI: '0', PACKDECK_HOME: path.join(home, 'packdeck-library'), PACKDECK_ACCOUNTS_HOME: path.join(home, 'accounts'),
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
     npm_config_offline: 'true', npm_config_update_notifier: 'false', npm_config_cache: path.join(cache, 'npm'), npm_config_audit: 'false', npm_config_fund: 'false',
     electron_config_cache: path.join(cache, 'electron'), ELECTRON_BUILDER_CACHE: path.join(cache, 'builder'), CSC_IDENTITY_AUTO_DISCOVERY: 'false',
@@ -130,7 +133,8 @@ async function main() {
   const node = process.execPath;
   const npm = (...args) => ['npm', '--prefix', 'desktop', ...args];
   const display = args => linux ? ['sh', 'desktop/scripts/with-xvfb.sh', ...args] : args;
-  report(run('guards', [node, '--test', '--test-reporter=tap', 'desktop/platform/guards.test.mjs']), 'guards');
+  report(run('guards', [node, '--test', reporter, 'desktop/platform/guards.test.mjs']), 'guards');
+  phase = 'containment';
   const routes = linux ? deniedRoutes() : 0;
   async function finish() {
     phase = 'cleanup';
@@ -159,12 +163,11 @@ async function main() {
   assert.match(electron, /^\d+\.\d+\.\d+$/);
   console.log(`CHECK Electron ${electron} display=${linux ? 'Xvfb' : win ? 'Windows' : 'Aqua'}`);
   const suite = (name, command, exe) => {
-    const env = { ...process.env, NODE_OPTIONS: `--test-reporter=${new URL('./reporter.mjs', import.meta.url).href}` };
-    if (name === 'root') env.PACKDECK_ROOT_FAILURES = '1';
+    const env = { ...process.env, NODE_OPTIONS: reporter };
     if (exe) env.PACKDECK_DESKTOP_EXE = exe;
     const output = run(name, command, env);
     report(output, name, exe, skipped => {
-      if (name === 'root') process.stderr.write('ROOT ' + JSON.stringify({ name: skipped, unexpectedSkip: true }) + '\n');
+      process.stderr.write('ROOT ' + JSON.stringify({ name: skipped, unexpectedSkip: true }) + '\n');
     });
   };
   if (mode === 'broad' || mode === 'full') {
@@ -190,7 +193,7 @@ async function main() {
   const dist = () => run('dist', npm('run', 'dist', ...(win || mac ? ['--', `-c.electronDownload.cache=${path.join(cache, 'electron')}`] : [])));
   if (mode === 'portable') {
     assert.ok(win);
-    report(run('portable-release', [node, '--test', '--test-reporter=tap', 'test/windows-signing-order.test.ts', 'test/windows-release-gate.test.ts']), 'portable-release');
+    report(run('portable-release', [node, '--test', reporter, 'test/windows-signing-order.test.ts', 'test/windows-release-gate.test.ts']), 'portable-release');
     dist();
     phase = 'package-integrity';
     const { version } = JSON.parse(fs.readFileSync('desktop/package.json', 'utf8'));
@@ -267,10 +270,12 @@ async function main() {
       candidate.exe = input.unpacked;
       console.log('CHECK unpacked-only');
     }
+    phase = 'package-integrity';
     fs.writeFileSync(path.join(home, 'candidate.json'), JSON.stringify(candidate));
     verify(candidate.file, candidate.sha256);
     journey(candidate);
     suite('e2e', npm('run', linux ? 'test:e2e:xvfb' : 'test:e2e'), candidate.exe);
+    phase = 'package-integrity';
     verify(candidate.file, candidate.sha256);
     if (win && input.kind === 'exe') {
       phase = 'uninstall';
@@ -291,4 +296,8 @@ async function main() {
   }
   await finish();
 }
-main().then(() => console.log('CHECK complete'), () => { console.log(`CHECK failed ${phase}`); process.exitCode = 1; });
+main().then(() => console.log('CHECK complete'), () => {
+  if (last?.label === phase) process.stderr.write(failedOutput(phase, last));
+  console.log(`CHECK failed ${phase}`);
+  process.exitCode = 1;
+});

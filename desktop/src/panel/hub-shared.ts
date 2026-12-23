@@ -6,7 +6,8 @@ import type { AgentIdentity } from "@/components/harness-icons"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
-import type { CatalogSkill, InstalledSkill, Member, Pack, PartItem, Profile } from "./model"
+import type { CatalogSkill, HarnessSkillState, InstalledSkill, Member, Pack, PartItem, Profile } from "./model"
+import type { HubTab } from "./panel-state"
 
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
@@ -583,6 +584,20 @@ export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" 
   if (!item.installed) return item.isOn ? (item.activeInProfile ? "Active in profile" : "In library") : "Excluded"
   return item.isOn ? "On" : "Off"
 }
+
+// A skill's row names an agent only when that agent does not do what the skill's one switch shows, since the switches
+// for each agent are in the inspector. "Locked" already covers a skill no switch reaches.
+export function followsSwitch(item: Pick<CatalogSkill, "isOn" | "canToggle" | "kept">, state: HarnessSkillState) {
+  if (item.kept.includes(state.harness)) return false
+  if (item.isOn) return state.status === "on"
+  return state.status === "off-packdeck" || state.status === "quarantined" || (!item.canToggle && state.status === "read-only")
+}
+
+// An empty section takes no tab, except Hooks, which VISION.md keeps visible, the section already on screen, which the
+// command palette can open while it is empty, and one that could not be read, whose notice shows only inside it. A null
+// count is a section that is never counted.
+export const hubTabShown = (id: HubTab, entries: number | null, open: HubTab, failed: boolean) =>
+  id === "skills" || id === "hooks" || id === open || failed || entries !== 0
 
 export const isUpdatablePack = (pack: Pick<Pack, "id" | "manifestHome" | "builtWithAi" | "source" | "refresh">): boolean =>
   !pack.id.startsWith("installed:") &&
