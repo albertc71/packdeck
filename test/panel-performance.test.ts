@@ -487,7 +487,7 @@ test("seeded browsing and sorting send each switch request for the displayed ski
   await idle();
   // Show details names an agent that does not follow a skill's switch, which verifyRows reads.
   await showDetails(doc);
-  await nav("skills");
+  nav("skills");
   let grid = false;
   let query = "", agent = "all", source = "all", status = "all", tag = "all";
   function expected() {
@@ -591,7 +591,7 @@ test("both layouts mount a window, number every item and reach every skill", asy
   const changes: MutationRecord[] = [];
   const firstMount = new dom.window.MutationObserver((records) => { changes.push(...records); });
   firstMount.observe(doc, { childList: true, subtree: true });
-  await nav("skills");
+  nav("skills");
   const mounted = new Set<Element>();
   for (const change of [...changes, ...firstMount.takeRecords()]) {
     for (const node of [...change.addedNodes, ...change.removedNodes]) {
@@ -639,7 +639,7 @@ test("both layouts mount a window, number every item and reach every skill", asy
 test("refreshing the first tag preserves the first visible skill and its partial row offset", async (t) => {
   const { doc, nav, scroll, results, rows, offsetIn, lineHeight, requests, idle, refresh } = await largePanel(t);
   await showDetails(doc);
-  await nav("skills");
+  nav("skills");
   await chooseMenu(doc, "View", "Tiles");
   await scroll(21, 37);
   function firstVisible() {
@@ -659,7 +659,7 @@ test("refreshing the first tag preserves the first visible skill and its partial
 // approved plan: faster lists. The focused skill stays in place while a window resize arrives in several steps.
 test("a second width during scroll correction keeps the focused card at its original offset", async (t) => {
   const { doc, nav, scroll, results, resize, lineCount, lineNumber, offsetIn } = await largePanel(t);
-  await nav("skills");
+  nav("skills");
   await chooseMenu(doc, "View", "Tiles");
   resize(800);
   await waitForDom(doc, "three columns", () => lineCount() === 22);
@@ -676,7 +676,7 @@ test("a second width during scroll correction keeps the focused card at its orig
 // approved plan: faster lists. The two cards in this row split across different rows at three columns.
 test("grid reflow keeps the exact focused control and anchors the focused or inspected card", async (t) => {
   const { doc, nav, scroll, results, resize, lineCount, lineNumber, offsetIn, button, type, idle } = await largePanel(t);
-  await nav("skills");
+  nav("skills");
   await chooseMenu(doc, "View", "Tiles");
   await scroll(17, 23);
   const key = "skill-terminal:installed:codex:audit-033";
@@ -716,7 +716,7 @@ test("a skill with many tags is no higher than the next, and its panel shows the
   await refresh();
   await idle();
   const heights = () => [rows()[0], rows()[3]].map((row) => parseFloat(lineOf(row).style.height));
-  await nav("skills");
+  nav("skills");
   assert.deepEqual(heights(), [57, 57]);
   assert.ok(!rows()[0].querySelector('[data-testid="row-details"]'), "a row names no tag until Show details is on");
   await showDetails(doc);
@@ -736,7 +736,7 @@ test("a skill with many tags is no higher than the next, and its panel shows the
 test("focus, adjacent tab stops and the inspector trigger survive distant scrolling in both layouts", async (t) => {
   const panel = await largePanel(t);
   const { doc, nav, button, results, scroll, lineAt, holdSnapshot, idle } = panel;
-  await nav("skills");
+  nav("skills");
   for (const grid of [false, true]) {
     if (grid) await chooseMenu(doc, "View", "Tiles");
     await scroll(1);
@@ -793,7 +793,7 @@ test("focus, adjacent tab stops and the inspector trigger survive distant scroll
 // approved plan: faster lists. A switch changed outside the panel must be fresh before the reader accepts a write.
 test("the inspector shows the file during refresh and reverses an outside switch on the next press", async (t) => {
   const { doc, nav, requests, calls, rows, search, holdSnapshot, idle } = await largePanel(t);
-  await nav("skills");
+  nav("skills");
   await search("grill-with-docs");
   assert.equal(rows()[0].querySelector('[role="switch"]')?.getAttribute("aria-checked"), "true");
   requests["packdeck.skill.switch"]({ pack: "matt", name: "grill-with-docs", enabled: false });
@@ -827,7 +827,7 @@ test("the inspector retains its text if the snapshot after reading fails", async
     if (fail && name === "packdeck.snapshot") throw new Error("Snapshot unavailable");
     return result;
   });
-  await nav("skills");
+  nav("skills");
   fail = true;
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-inspect:matt:skills/grill-with-docs"]')!.click();
   await waitForDom(doc, "the failed refresh to settle", () => doc.querySelector('#app[aria-busy="false"]'));
@@ -846,7 +846,7 @@ function rowProps(row: HTMLElement) {
 test("an independent switch renders one row and inspecting it leaves other rows untouched in both layouts", async (t) => {
   const panel = await largePanel(t);
   const { nav, rows, doc, dom, results } = panel;
-  await nav("skills");
+  nav("skills");
   for (const grid of [false, true]) {
     if (grid) await chooseMenu(doc, "View", "Tiles");
     const before = rows();
@@ -946,7 +946,7 @@ test("report Skills, query and palette times with 400 skills", async (t) => {
   const times: string[] = [];
   const record = (what: string, start: number) => times.push(`${what} ${(performance.now() - start).toFixed(1)}`);
   let start = performance.now();
-  await nav("skills");
+  nav("skills");
   record("Skills", start);
   assert.equal(lineCount(), 400);
   for (const [layout, lines] of [["Tiles", 200], ["List", 400]] as const) {
@@ -1192,7 +1192,7 @@ test("a seven-agent folder names every agent that does not follow its switch, on
   for (const harness of off) requests["packdeck.installed.toggle"]({ pack: "installed:agents", path: "check-api-compatibility-before-release", enabled: false, harness });
   await refresh();
   await showDetails(doc);
-  await nav("skills");
+  nav("skills");
   const results = doc.querySelector<HTMLElement>(".library-list")!;
   for (const grid of [false, true]) {
     if (grid) await chooseMenu(doc, "View", "Tiles");

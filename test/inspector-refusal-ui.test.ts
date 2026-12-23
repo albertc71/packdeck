@@ -30,7 +30,7 @@ async function open(t: import('node:test').TestContext, answer?: Parameters<type
   const idle = () => until('the panel is idle', () => doc.querySelector('#app[aria-busy=false]'));
   await panel.refresh();
   await idle();
-  await nav('skills');
+  nav('skills');
   const drawer = () => doc.querySelector('[data-item-panel]');
   const inspect = async (tab: string, item: string) => {
     doc.querySelector<HTMLElement>(`[data-focus-key="hub-tab:${tab}"]`)!.click();

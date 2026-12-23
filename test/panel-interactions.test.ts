@@ -31,7 +31,7 @@ test('first profile is a single keyboard-cancellable form and Add skills offers 
   await nav('library');
   await chooseFilter(doc, 'Filter by status', 'off');
   type(doc.querySelector<HTMLInputElement>('#skills-search')!, 'missing');
-  await nav('profiles');
+  nav('profiles');
   button('Create a profile').click();
   const fresh = doc.querySelector<HTMLInputElement>('#input-name')!;
   assert.equal(fresh.value, '');
@@ -46,7 +46,7 @@ test('first profile is a single keyboard-cancellable form and Add skills offers 
   // With another profile open, Browse the library picks for that one, and the bar opens it again.
   requests['packdeck.profile.create']({ name: 'Review' });
   await refresh(); await tick();
-  await nav('profiles');
+  nav('profiles');
   await until('Review is on Home', () => doc.querySelector('[data-focus-key="profile:Review"]'));
   doc.querySelector<HTMLButtonElement>('[data-focus-key="profile:Review"]')!.click();
   button('Add skills').click();
@@ -62,7 +62,7 @@ test('first profile is a single keyboard-cancellable form and Add skills offers 
 
 test('clear filters resets search and every skill filter, and the palette can open a filtered-out pack', async t => {
   const { doc, nav, button, type, until } = await setup(t);
-  await nav('skills');
+  nav('skills');
   const total = doc.querySelectorAll('[data-skill-key]').length;
   const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
   const find = new doc.defaultView!.KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true });
@@ -98,13 +98,13 @@ test('each clash is one row in Needs you, and the sidebar counts the rows', asyn
   const { requests, doc, nav, tick, refresh } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
   await refresh(); await tick();
-  await nav('profiles');
+  nav('profiles');
   const rows = [...doc.querySelectorAll('[data-need="clash"]')].map(row => row.querySelector('p')!.textContent);
   assert.deepEqual(rows, ['blast-radius', 'tdd'].map(skill => `Two profiles hold ${skill}Daily and Review hold the same one. Agents need it once.`));
   assert.ok(!doc.querySelector('#messages .warn'), 'no notice repeats a clash');
   const waiting = String(doc.querySelectorAll('[data-need]').length);
   for (const view of ['profiles', 'skills', 'studio', 'settings']) {
-    await nav(view);
+    nav(view);
     assert.equal(doc.querySelector('[data-testid="needs-count"]')?.textContent?.trim().split(' ')[0], waiting, `the count on ${view}`);
   }
   assert.equal(doc.querySelectorAll('#nav button').length, 4);
@@ -116,7 +116,7 @@ test('a clash can still be settled after a refused request, and Decide later wri
   const { requests, doc, button, nav, tick, until, refresh } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
   await refresh(); await tick();
-  await nav('profiles');
+  nav('profiles');
   button('New profile').click(); await nameProfile(doc, '');
   await until('the refusal shows', () => doc.querySelector('[role="dialog"] [role="alert"]'));
   assert.match(doc.querySelector('[role="dialog"]')!.textContent!, /Enter a profile name/);
@@ -125,7 +125,7 @@ test('a clash can still be settled after a refused request, and Decide later wri
   await until('the form closes', () => !doc.querySelector('#input-name'));
   await nav('library'); await refresh(); await tick();
   assert.ok(!doc.querySelector('#messages .error'), 'no error notice');
-  await nav('profiles');
+  nav('profiles');
   const choose = button('Choose which profile keeps tdd');
   assert.equal(choose.disabled, false);
   const before = JSON.stringify(requests['packdeck.snapshot']().profiles);
@@ -188,7 +188,7 @@ test('profile and pack summaries count skills in the singular and plural', async
   requests['packdeck.profile.create']({ name: 'Daily' }); requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
   requests['packdeck.profile.create']({ name: 'Review' }); requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack' });
   await refresh(); await tick();
-  await nav('profiles');
+  nav('profiles');
   const deck = (name: string) => doc.querySelector(`[data-focus-key="profile:${name}"]`)?.textContent;
   assert.equal(deck('Daily'), 'Daily1 skill');
   assert.equal(deck('Review'), 'Review2 skills');
@@ -212,7 +212,7 @@ test('restore shows the reload guidance', async t => {
   const steps = () => reloadSteps(doc);
   const done = async () => { await steps(); button('Done').click(); };
   const restore = async () => {
-    await nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
+    nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
   };
   const switchForClaude = async () => {
     const { find } = await openAgentSwitches(doc, skillRow(doc, 'installed:claude:ub-mode'));
@@ -243,7 +243,7 @@ test('restore shows the reload guidance', async t => {
   // User request (fewer controls on Skills): the reload advice shows once, in Needs you, and no other screen repeats it.
   const step = '/reload-plugins';
   assert.equal(doc.body.textContent!.split(step).length - 1, 1);
-  await nav('skills');
+  nav('skills');
   assert.equal(doc.body.textContent!.split(step).length - 1, 0);
   // Pending steps accumulate by agent until dismissal, even across overlapping or empty reports.
   await restore();
@@ -257,7 +257,7 @@ test('restore shows the reload guidance', async t => {
 
 test('restore explains what happens to quarantined folders, hooks, tool servers and their approvals', async t => {
   const { doc, nav } = await setup(t);
-  await nav('settings');
+  nav('settings');
   const text = doc.body.textContent ?? '';
   assert.ok(text.includes('return quarantined folders'), text);
   assert.ok(text.includes('removes hooks and tool servers from generated plugins and clears their approvals'), text);
@@ -266,7 +266,7 @@ test('restore explains what happens to quarantined folders, hooks, tool servers 
 
 test('Restore confirmation distinguishes agent settings switches from saved copy choices', async t => {
   const { doc, nav, button } = await setup(t);
-  await nav('settings');
+  nav('settings');
   button('Restore settings').click();
   const confirmation = button('Confirm restore').closest('[data-slot=card]');
   assert.ok(confirmation);
@@ -986,7 +986,7 @@ test('panes keep their scroll position across redraws of the same view', async t
   assert.equal(list().scrollTop, 140, 'picking a row leaves the list where it was');
   await openItem(doc, skillRow(doc, 'pstack:skills/tdd'));
   assert.equal(list().scrollTop, 140, 'opening a row leaves the list where it was');
-  await nav('settings'); doc.querySelector('.settings')!.scrollTop = 200;
+  nav('settings'); doc.querySelector('.settings')!.scrollTop = 200;
   button('Restore settings').click();
   assert.equal(doc.querySelector('.settings')!.scrollTop, 200);
   await nav('library');
@@ -1059,9 +1059,9 @@ test('the Library filters and the parts of the panel are in the Tab order', asyn
 test('the sidebar, top bar and screen are separate landmarks', async t => {
   const { doc, nav } = await setup(t);
   assert.ok(!doc.querySelector('header#top'), 'Home names itself and has no top bar');
-  await nav('skills');
+  nav('skills');
   assert.ok(!doc.querySelector('header#top'), 'the Library names itself too');
-  await nav('settings');
+  nav('settings');
   assert.ok(doc.querySelector('[role=complementary] nav[aria-label="Packdeck sections"]'), 'the sections sit in a complementary region');
   const top = doc.querySelector('header#top');
   assert.ok(top && !top.closest('main, aside, nav, section, article, [role=complementary], [role=main]'), 'the top bar is the page banner');
@@ -1157,7 +1157,7 @@ test('Save after Add link or folder and Create profile show what they made after
   await until('the Library stands at the saved pack', () => doc.activeElement?.getAttribute('data-pack-heading') === 'lauren');
 
   requests['packdeck.profile.create']({ name: 'Daily' });
-  await refresh(); await tick(); await nav('profiles');
+  await refresh(); await tick(); nav('profiles');
   button('New profile').click();
   release = holdSnapshot();
   await nameProfile(doc, 'Review');
@@ -1327,12 +1327,12 @@ test('the Library supports list, tiles, tags, the panel, picking several, and th
   await refresh(); await tick();
 
   // The approved plan moved the Skills page's profile bar to Home, where turning a clashing profile off previews it first.
-  await nav('profiles');
+  nav('profiles');
   assert.ok(doc.querySelector('[data-need="clash"]'));
   profileSwitch(doc, 'Daily').click();
   await confirmProfileImpact(doc, until);
   assert.equal(requests['packdeck.snapshot']().profiles.find((p: any) => p.name === 'Daily').on, false);
-  await nav('skills');
+  nav('skills');
   assert.ok(!doc.querySelector('[data-focus-key^="quick-profile:"]'), 'Skills has no profile bar');
 
   // The captain chose the list as the Library's own look; View offers tiles, with the same items in each.
@@ -1444,13 +1444,13 @@ test('the Library supports list, tiles, tags, the panel, picking several, and th
   button('Done').click();
 
   // With Batch switch library skills off in Settings, the bar leaves library skills out and says so
-  await nav('settings');
+  nav('settings');
   const batchSetting = doc.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Batch switch library skills"]')!;
   assert.equal(batchSetting.getAttribute('aria-checked'), 'true');
   batchSetting.click();
   await tick();
   assert.equal(batchSetting.getAttribute('aria-checked'), 'false');
-  await nav('skills');
+  nav('skills');
   skillRow(doc, 'matt:skills/tdd')!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   assert.match(doc.querySelector('.batch-toolbar')!.textContent!, /1 library skill skipped\. Allow this in Settings, Batch switch library skills\./);
   assert.equal(([...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Turn off') as HTMLButtonElement).disabled, true);
@@ -1479,7 +1479,7 @@ const RELEASE_NOTES = { name: 'release-notes', description: 'Writes release note
 test('AI Studio shows your own send-agent text with a build request, before any Send', async t => {
   const { requests, doc, button, nav, type, until } = await setup(t);
   requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'set', id: 'prompt:send-agent', key: 'text', value: `${getPrompt('send-agent').text}\nKeep the reply short.\n` }] } });
-  await nav('studio');
+  nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('the request card shows', () => doc.querySelector('[aria-label=Request] pre'));
@@ -1491,7 +1491,7 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
   const { requests, doc, button, nav, tick, type, until, refresh } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   await refresh(); await tick();
-  await nav('studio');
+  nav('studio');
   assert.equal(button('Build skill').getAttribute('aria-pressed'), 'true');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
@@ -1536,7 +1536,7 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
   await openItem(doc, built ?? null);
   assert.match((await openPart(doc, 'files')).textContent!, /Built with AI/);
 
-  await nav('studio');
+  nav('studio');
   button('Delete thread').click();
   await until('the thread is gone from the list', () => !doc.querySelector('.list .row-main'));
 });
@@ -1545,7 +1545,7 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
 // new replies into a draft, so a reply checked after the review is on screen must not be saved under that Save.
 test('AI Studio Save refuses a build whose reply changed after the review was shown and saves nothing', async t => {
   const { requests, doc, button, nav, type, until } = await setup(t);
-  await nav('studio');
+  nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('the request card shows', () => doc.querySelector('[aria-label=Request] textarea'));
@@ -1571,7 +1571,7 @@ test('AI Studio shows the request of a build the packdeck command staged, then c
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
   const draft = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill') as { id: string };
   await refresh(); await tick();
-  await nav('studio');
+  nav('studio');
   row('A skill that writes release notes from the git log').click();
   await until('the waiting build offers its request', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'));
   assert.ok(!doc.querySelector('[aria-label=Request]'));
@@ -1643,7 +1643,7 @@ test('Mix a profile with AI under New stages a mix, shows the mix request and sa
   const { requests, doc, button, nav, tick, type, until, refresh } = await setup(t);
   for (const [name, pack] of [['Daily', 'pstack'], ['Review', 'matt']]) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack }); }
   await refresh(); await tick();
-  await nav('profiles');
+  nav('profiles');
   await chooseMenu(doc, 'New', 'Mix a profile with AI');
   assert.equal(button('Mix profile').getAttribute('aria-pressed'), 'true');
   type(doc.querySelector<HTMLInputElement>('form[aria-label="New thread"] input')!, 'Combined');
@@ -1670,7 +1670,7 @@ test('Settings says the subscription routes are being checked until the routes c
   const gate = new Promise<void>(resolve => { release = resolve; });
   t.after(release);
   const { doc, nav, until } = await setup(t, (name, result) => name === 'packdeck.routes' ? gate.then(() => result) : result);
-  await nav('settings');
+  nav('settings');
   await until('the AI connections section shows', () => doc.querySelector('[aria-label="AI connections"]'));
   const section = doc.querySelector('[aria-label="AI connections"]')!;
   assert.equal(section.querySelector('[role=status]')?.textContent, 'Checking subscription routes…');
@@ -1753,7 +1753,7 @@ async function studioWith(t: import('node:test').TestContext, answer: Parameters
     const { requests, nav, tick, type, refresh } = panel;
     requests['packdeck.profile.create']({ name: 'Review' }); requests['packdeck.profile.add']({ name: 'Review', pack: 'matt' });
     await refresh(); await tick();
-    await nav('profiles');
+    nav('profiles');
     await chooseMenu(doc, 'New', 'Mix a profile with AI');
     type(doc.querySelector<HTMLInputElement>('form[aria-label="New thread"] input')!, 'Combined');
     doc.querySelector<HTMLButtonElement>('form[aria-label="New thread"] fieldset label [role=checkbox]')!.click();
@@ -1826,7 +1826,7 @@ test('a mix request offers Send to Claude Code beside Copy prompt, shows its pro
 // is a mix reply, which a build draft refuses.
 test('a sent reply the draft refuses is kept on the thread with the reason, as a pasted one is', async t => {
   const { requests, doc, button, until, type, nav, sendButtons } = await studioWith(t, undefined, claudeIn('signed-in'));
-  await nav('studio');
+  nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('Send is offered for the build request', () => sendButtons().length);
@@ -1895,7 +1895,7 @@ test('a running build Send lists the files written so far and shows the current 
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
   openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill');
   await refresh(); await tick();
-  await nav('studio');
+  nav('studio');
   row('A skill that writes release notes from the git log').click();
   await until('the waiting build offers its request', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'));
   button('Show request').click();
@@ -1948,9 +1948,9 @@ test('returning to a running Send by the AI Studio item shows its card, text and
   await until('Send is offered', () => sendButtons().length);
   button('Send to Claude Code').click();
   await until('the reply so far shows', () => doc.querySelector('[aria-label="Live reply"]'));
-  await nav('profiles');
+  nav('profiles');
   assert.ok(!doc.querySelector('[aria-label="Live reply"]'), 'the thread draws none of it');
-  await nav('studio');
+  nav('studio');
   await until('the thread is back with its Send', () => doc.querySelector('[aria-label="Live reply"]') && doc.querySelector('[aria-label="Send progress"]'));
   assert.match(doc.querySelector('[aria-label="Send progress"]')!.textContent!, /Writing the reply/);
   button('Cancel').click();
@@ -1986,7 +1986,7 @@ test('choosing another review while a review Send runs keeps that choice when th
     fs.writeFileSync(`${step}.tmp`, JSON.stringify({ result: text }));
     fs.renameSync(`${step}.tmp`, step);
   };
-  await nav('studio');
+  nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('Send is offered for the build request', () => sendButtons().length);
@@ -2020,8 +2020,8 @@ test('choosing another review while a review Send runs keeps that choice when th
   assert.match(outcome(), /Send to Claude Code · not applied · .*compatibility-review request/);
   assert.match(request(), /security-review v\d/);
   // Back from another view no request is chosen, so only its name says what the result belongs to.
-  await nav('profiles');
-  await nav('studio');
+  nav('profiles');
+  nav('studio');
   await until('the thread is back with its result and no request card', () => outcome() && !doc.querySelector('[aria-label=Request]'));
   assert.match(outcome(), /compatibility-review request/);
 });
@@ -2031,7 +2031,7 @@ test('choosing another review while a review Send runs keeps that choice when th
 test('a held build reply keeps its place as the first file and the next one arrive, and Jump to latest shows the newest file', async t => {
   const { dir, doc, button, until, sendButtons, nav, type } = await studioWith(t, undefined, claudeIn('streams-gated'));
   const write = pieceWriter(dir);
-  await nav('studio');
+  nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('Send is offered', () => sendButtons().length);
@@ -2072,7 +2072,7 @@ test('a held build reply keeps its place as the first file and the next one arri
 // text there, adds the tab, and the choice is saved.
 test('Settings can put the live reply in a Live tab, which shows it instead of the thread and is saved', async t => {
   const { requests, doc, button, until, sendButtons, stageMix, nav } = await studioWith(t, undefined, claudeIn('streams-then-hang'));
-  await nav('settings');
+  nav('settings');
   await until('the live reply setting shows', () => doc.querySelector('[role=radiogroup][aria-label="Live reply"]'));
   assert.equal(button('In the thread').getAttribute('aria-checked'), 'true');
   button('In a Live tab').click();
@@ -2084,16 +2084,16 @@ test('Settings can put the live reply in a Live tab, which shows it instead of t
   await until('the Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
   await new Promise(resolve => setTimeout(resolve, 1200));
   assert.ok(!doc.querySelector('[aria-label="Live reply"]'), 'the thread shows no live text');
-  await nav('live');
+  nav('live');
   await until('the Live tab shows the reply so far', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
   // With the Live tab chosen, the AI Studio item keeps what was on screen there: its Live card has Open thread.
-  await nav('studio');
+  nav('studio');
   doc.querySelector<HTMLButtonElement>('[data-focus-key="new-thread"]')!.click();
-  await nav('profiles');
-  await nav('studio');
+  nav('profiles');
+  nav('studio');
   await until('the composer is still there', () => doc.querySelector('form[aria-label="New thread"]'));
   assert.ok(!doc.querySelector('[aria-label="Send progress"]'), 'the thread draws none of it');
-  await nav('live');
+  nav('live');
   button('Cancel').click();
   await until('the tab empties', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
 });
@@ -2104,7 +2104,7 @@ test('a running Ask Send stays out of the Live tab and draft Sending indicators'
   const { doc, button, until, type, nav } = await studioWith(t, undefined, claudeIn('hang'));
   // Opening Ask, showing the request and cancelling the Send each run Windows storage checks in turn.
   const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
-  await nav('studio');
+  nav('studio');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
   button('Show request').click();
@@ -2121,15 +2121,15 @@ test('a running Ask Send stays out of the Live tab and draft Sending indicators'
     assert.ok(!item.querySelector('[role="img"][aria-label="Sending"]'), 'no draft Sending mark on the collapsed rail');
   };
   checkStudio();
-  await nav('settings');
+  nav('settings');
   await until('the live reply setting shows', () => doc.querySelector('[role=radiogroup][aria-label="Live reply"]'));
   button('In a Live tab').click();
   await until('the Live tab is added', () => doc.querySelector('#nav [data-focus-key="nav:live"]'));
   assert.equal(doc.querySelector('#nav [data-focus-key="nav:live"] .count')?.textContent ?? '', '', 'Live tab badge ignores non-draft Sends');
-  await nav('live');
+  nav('live');
   await until('the Live tab stays empty for non-draft Sends', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
   assert.ok(!doc.querySelector('[aria-label="Live Send for draft"]'), 'no broken Draft card is drawn for Ask');
-  await nav('studio');
+  nav('studio');
   checkStudio();
   button('Cancel').click();
   await wait('the Ask Send stops', () => !doc.querySelector('[aria-label="Send progress"]'));
@@ -2168,7 +2168,7 @@ test('Antigravity is offered for a build and never for a review or revise reques
     const { program } = agyIn(dir, true);
     return { ...claudeIn('signed-in')(dir), agy: () => program };
   });
-  await nav('studio');
+  nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('Send is offered for the build request', () => sendButtons().length);
@@ -2246,7 +2246,7 @@ test('Settings connects Grok Build with its device code, keeps a Codex sign-in a
   });
   t.after(provider.close);
   const { requests, doc, button, nav, until, type } = await setup(t, undefined, (dir) => ({ ...claudeIn('signed-in')(dir), accountsHome: path.join(dir, 'accounts'), endpoints: provider.endpoints, agy: () => null }));
-  await nav('settings');
+  nav('settings');
   const row = (label: string) => doc.querySelector(`[aria-label="AI connections"] tr[aria-label="${label}"]`);
   const rowButtons = (label: string) => [...row(label)?.querySelectorAll('button') ?? []].map(node => node.textContent);
   await until('the routes are read', () => row('Claude Code'));
@@ -2260,8 +2260,8 @@ test('Settings connects Grok Build with its device code, keeps a Codex sign-in a
   assert.equal(row('Codex')!.querySelector('button')!.disabled, true, 'Connect cannot start a second sign-in');
   await until('the Codex sign-in shows its link', () => doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]'));
   // Leaving Settings keeps the sign-in, its link and its Cancel.
-  await nav('profiles');
-  await nav('settings');
+  nav('profiles');
+  nav('settings');
   await until('the Codex sign-in is still shown and the routes are read again', () => doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]') && row('Grok Build'));
   const link = new URL(doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]')!.textContent!);
   assert.equal(`${link.origin}${link.pathname}`, `${provider.endpoints.openaiAuth}/oauth/authorize`);
@@ -2310,7 +2310,7 @@ test('Settings says where to sign in for Claude Code and lists a found Antigravi
     return { ...claude, accountsHome: path.join(dir, 'accounts'), agy: () => agy.program };
   });
   const row = (label: string) => doc.querySelector(`[aria-label="AI connections"] tr[aria-label="${label}"]`);
-  await nav('settings');
+  nav('settings');
   await until('the routes are read', () => row('Claude Code'));
   assert.match(row('Claude Code')!.textContent!, /off.*Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/);
   assert.equal(row('Claude Code')!.querySelectorAll('button').length, 0, 'no Connect for Claude Code');
@@ -2320,8 +2320,8 @@ test('Settings says where to sign in for Claude Code and lists a found Antigravi
 
   // Signing in inside Claude Code while the app runs shows the next time Settings opens, which checks the routes again.
   claude.claude!.env!.CLAUDE_STAND_IN = 'signed-in';
-  await nav('profiles');
-  await nav('settings');
+  nav('profiles');
+  nav('settings');
   await until('Claude Code reads signed in', () => row('Claude Code') && /readyFound and signed in as person@example\.com/.test(row('Claude Code')!.textContent!));
 });
 
@@ -2448,7 +2448,7 @@ test('turning off withdrawal before removal discloses the Undo exception in the 
   assert.ok(hook && 'hash' in hook);
   service.allowPart(hook.id, hook.hash);
 
-  await nav('settings');
+  nav('settings');
   const settingLabel = 'Take back a yes before removing a pack';
   await until('the removal setting is available', () => doc.querySelector(`button[aria-label="${settingLabel}"]`));
   const setting = button(settingLabel);
@@ -2490,7 +2490,7 @@ test('Mix with AI and the command palette switched off are not offered', async t
   requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'switch', id: 'view:mix-with-ai', enabled: false }, { op: 'switch', id: 'view:command-palette', enabled: false }] } });
   await refresh();
   await until('the palette button leaves', () => !doc.querySelector('button[aria-label="Search or ask"]'));
-  await nav('profiles');
+  nav('profiles');
   button('New').click();
   await until('the New menu opens', () => doc.querySelector('[role="menuitem"]'));
   assert.ok(!doc.querySelector('[data-focus-key="mix-with-ai"]'), 'Home does not offer Mix with AI');
@@ -2509,7 +2509,7 @@ test('AI Studio switched off hides AI Studio while keeping Add pack available on
   await refresh();
   await until('AI Studio leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:studio"]'));
   const offered = () => [...doc.querySelectorAll('button')].map(node => node.textContent?.trim()).filter(text => text === 'Add a link or folder' || text === 'Add pack');
-  await nav('skills');
+  nav('skills');
   await until('the empty Library is drawn', () => doc.body.textContent!.includes('No skills yet'));
   assert.ok(offered().includes('Add pack'), 'the Library keeps Add pack');
   await openProfile(doc, 'Daily');
@@ -2524,7 +2524,7 @@ test('AI Studio builds with its enabled agents when one agent is switched off', 
   service.plugins.apply({ operations: [{ op: 'switch', id: 'agent:claude', enabled: false }] });
   await refresh();
   await until('the desktop refreshed its plugin state', () => doc.querySelector('#app[aria-busy=false]'));
-  await nav('studio');
+  nav('studio');
   await until('the build composer is drawn', () => doc.querySelector('form[aria-label="New thread"]'));
   assert.ok(!doc.querySelector('form [aria-label="Claude Code"]'), 'the disabled agent is not offered');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'Write release notes from the git log');
@@ -2573,10 +2573,10 @@ test('a notice a background read adds while an action runs stays beside the acti
   };
   requests['packdeck.profile.create']({ name: 'Daily' });
   await refresh(); await tick();
-  await nav('studio');
+  nav('studio');
   row('A skill that writes release notes from the git log').click();
   await until('the open thread asked for its draft', () => reads > 0);
-  await nav('profiles');
+  nav('profiles');
   button('New profile').click();
   const release = holdSnapshot();
   await nameProfile(doc, 'Review');
@@ -2742,7 +2742,7 @@ test('Agent shared-folder identity follows the reader after both Grok Build apps
   const manifest = { id: 'orbit', name: 'Orbit', skills: [{ path: skills, switch: 'quarantine' }], reload: 'open a fresh session', logo };
   service.plugins.apply({ operations: [{ op: 'add', id: 'agent:orbit', manifest }, { op: 'remove', id: 'agent:grok' }] });
   await refresh();
-  await nav('settings');
+  nav('settings');
   await until('the surviving Agent is active', () => doc.querySelector('[data-settings-agent="orbit"]'));
   await showDetails(doc); await nav('installed');
   await until('the shared skill is drawn', () => skillRow(doc, 'installed:grok:tdd'));
@@ -2789,7 +2789,7 @@ test('checked draft Revise, Fix and review Sends can be cancelled after navigati
     return result;
   }, claudeIn('hang'));
   const title = 'Turn meeting notes into a list of actions';
-  await nav('studio');
+  nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, title);
   button('Make request').click();
   await until('the initial request shows', () => doc.querySelector('[aria-label=Request] textarea'));
@@ -2808,9 +2808,9 @@ test('checked draft Revise, Fix and review Sends can be cancelled after navigati
     await until(`${action} offers Send`, () => sendButtons().includes('Send to Claude Code') && !button('Send to Claude Code').disabled);
     button('Send to Claude Code').click();
     await until(`${action} sent the request`, () => fs.existsSync(record) && progress()?.textContent?.includes('Request sent, waiting for the reply'));
-    await nav('profiles');
+    nav('profiles');
     await until('leaving unmounts the thread', () => !progress());
-    await nav('studio');
+    nav('studio');
     const thread = () => [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find((node) => node.textContent?.includes(title));
     await until('the thread row returns', thread);
     thread()!.click();
@@ -2848,7 +2848,7 @@ test('Improve in the panel opens a copy with a side-by-side diff and saves it as
   fs.writeFileSync(path.join(skill, 'notes.md'), ['Start here', 'Early step\r', ...steps, 'A lone return\rhere', 'Late step ␍', ''].join('\n'));
   const original = ['SKILL.md', 'notes.md'].map(file => fs.readFileSync(path.join(skill, file)));
 
-  await nav('skills');
+  nav('skills');
   await openItem(doc, skillRow(doc, 'matt:skills/tdd'));
   button('Improve').click();
   const comparison = () => doc.querySelector('[aria-label="Changes from the original"]');
@@ -3032,7 +3032,7 @@ test('the Library Organizer shows the request and audit, sends it and tags only 
     const homes = { packdeck: path.join(dir, 'packdeck'), claude, codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'claude', path: root }] };
     return { ...withReplyFile(dir), homes };
   });
-  await nav('studio');
+  nav('studio');
   button('Organize library').click();
   button('Show request').click();
   await until('the request shows', () => doc.querySelector('[aria-label=Request]'));
@@ -3085,7 +3085,7 @@ test('Ask and Organizer offer ready Send routes during history loading and prefe
   assert.equal(kept.route, 'claude-code');
   await refresh();
   await until('the refreshed panel is ready', () => doc.querySelector('#app[aria-busy=false]'));
-  await nav('studio');
+  nav('studio');
   button('New thread').click();
   button('Organize library').click();
   button('Show request').click();
@@ -3113,7 +3113,7 @@ test('the Organizer drops a vanished batch and lets the person show the remainin
     const homes = { packdeck: path.join(dir, 'packdeck'), claude, codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'claude', path: root }] };
     return { homes, agy: () => null };
   });
-  await nav('studio');
+  nav('studio');
   button('Organize library').click();
   button('Show request').click();
   const page = () => doc.querySelector('[aria-label=Batch]')?.textContent ?? '';
@@ -3160,7 +3160,7 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   const { requests, doc, dir, button, nav, until, type, tick } = await studioWith(t, undefined, withReplyFile);
   // One step on screen makes several storage checks in turn, each with its own time limit; this only bounds a hang.
   const untilAsked = (what: string, ready: () => unknown) => until(what, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
-  await nav('studio');
+  nav('studio');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
   const attachment = doc.querySelector<HTMLSelectElement>('select[aria-label="Attach a skill"]')!;
@@ -3178,9 +3178,9 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   const shown = doc.querySelector('[aria-label="Request text"]')!.textContent;
   fs.writeFileSync(path.join(dir, 'reply.txt'), JSON.stringify({ answer: 'Open it in the Inspector.' }));
   button('Send to Claude Code').click();
-  await nav('skills');
+  nav('skills');
   assert.ok(!doc.querySelector('[aria-label=Ask]'), 'the Ask view actually unmounted');
-  await nav('studio');
+  nav('studio');
   assert.equal(doc.querySelector('[aria-label="Request text"]')?.textContent, shown, 'returning during Send keeps the exact reviewed request');
   assert.ok(doc.querySelector('[aria-label="Send progress"]'), 'progress and Cancel are still available');
   await untilAsked('the answer is kept', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('Open it in the Inspector.'));
@@ -3203,7 +3203,7 @@ test('Ask clears a pasted preview after the conversation is deleted, but keeps i
   const input = { text: 'Where do I set tags?', library: false };
   const shown = await requests['packdeck.ask.request'](input);
   const kept = await requests['packdeck.ask.reply']({ ...input, request: shown.sha256, reply: { answer: 'In the Inspector.' } });
-  await nav('studio');
+  nav('studio');
   button('Ask').click();
   await wait('retained conversation is listed', () => [...doc.querySelectorAll('button')].some(node => node.textContent === input.text));
   button(input.text).click();
@@ -3239,7 +3239,7 @@ test('an Ask suggestion button identifies and changes exactly one of two same-na
   const settings = ['claude/settings.json', 'codex/config.toml', 'gemini/config.json', 'gemini/skills.json'];
   const snapshot = () => settings.map((name) => fs.readFileSync(path.join(dir, name), 'utf8'));
   const before = snapshot();
-  await nav('studio');
+  nav('studio');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('[aria-label="Your question"]')!, text);
   button('Show request').click();
@@ -3300,7 +3300,7 @@ test('Ask says why when it may not read conversations (the documented storage bo
     fs.chmodSync(accounts, 0o755);
     assert.equal(fs.statSync(accounts).mode & 0o777, 0o755);
   }
-  await nav('studio');
+  nav('studio');
   button('Ask').click();
   await until('the refusal shows', () => doc.querySelector('[role=alert]')?.textContent?.includes('can be opened by other'));
   assert.match(doc.querySelector('[role=alert]')!.textContent!, /^Your conversations could not be read: the accounts folder /);
@@ -3367,7 +3367,7 @@ test('a refused change set names its reason on the card, offers no Apply, and Di
   const dock = () => doc.querySelector('[aria-label="Ask Packdeck dock"]')!;
   const card = () => dock().querySelector('[data-testid=ask-change-card]');
   const plugins = JSON.stringify(requests['packdeck.plugins.list']());
-  await nav('studio');
+  nav('studio');
   button('Ask Packdeck').click();
   await wait('the dock opens', () => doc.querySelector('[aria-label="Ask Packdeck dock"]'));
   type(dock().querySelector<HTMLTextAreaElement>('textarea[aria-label="Your message"]')!, 'Switch the library off');
@@ -3395,7 +3395,7 @@ test('an Agent in a change set shows the check\'s steps on the card: its folder,
   const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
   const dock = () => doc.querySelector('[aria-label="Ask Packdeck dock"]')!;
   const card = () => dock().querySelector('[data-testid=ask-change-card]');
-  await nav('studio');
+  nav('studio');
   button('Ask Packdeck').click();
   await wait('the dock opens', () => doc.querySelector('[aria-label="Ask Packdeck dock"]'));
   type(dock().querySelector<HTMLTextAreaElement>('textarea[aria-label="Your message"]')!, 'Add my DeepSeek harness');
@@ -3415,15 +3415,15 @@ test('an Agent in a change set shows the check\'s steps on the card: its folder,
 
 test('the Talk panel setting moves Ask Packdeck into an AI Studio thread, and Ctrl+J opens it there', async t => {
   const { requests, doc, nav, until } = await studioWith(t, undefined, withReplyFile);
-  await nav('settings');
+  nav('settings');
   await chooseFilter(doc, 'Talk panel', 'studio');
   await until('the setting is kept', () => requests['packdeck.snapshot']().askPanel === 'studio' && !doc.querySelector('#app[aria-busy=true]'));
-  await nav('skills');
+  nav('skills');
   pressCtrlJ(doc);
   await until('Ctrl+J opens the AI Studio thread', () => doc.querySelector('#content [aria-label="Ask Packdeck"]'));
   assert.ok(!doc.querySelector('[aria-label="Ask Packdeck dock"]'), 'no dock beside the view');
   assert.ok(doc.querySelector('#content textarea[aria-label="Your message"]'));
-  await nav('settings');
+  nav('settings');
   await chooseFilter(doc, 'Talk panel', 'dock');
   await until('the dock setting is back', () => requests['packdeck.snapshot']().askPanel === 'dock' && !doc.querySelector('#app[aria-busy=true]'));
   pressCtrlJ(doc);
@@ -3597,7 +3597,7 @@ test('bounded check: concurrent write rejection and atomic before/after reads in
     markProfileConfirmed(dom, requests, 'Daily');
     await refresh();
     await showDetails(doc);
-    await nav('profiles');
+    nav('profiles');
     await until('Daily ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]'));
 
     // Start the write (Daily: off -> on). Before snapshot has Daily off.
@@ -3696,7 +3696,7 @@ test('late reader error after navigation and late fingerprint reply after Hide a
     doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
     await until('the panel starts to read', () => releaseReads.length > 0, 2000);
     // Go Home before the read fails; the late error must be dropped.
-    await nav('profiles');
+    nav('profiles');
     gateRead = false;
     for (const release of releaseReads.splice(0)) release();
     for (let i = 0; i < 4; i++) await tick();
@@ -3704,7 +3704,7 @@ test('late reader error after navigation and late fingerprint reply after Hide a
     assert.equal(doc.body.textContent!.includes('late read failure'), false, 'late reader error dropped after navigation');
 
     // In Settings, start fingerprint inspection and click Hide before it replies; late reply must not reopen it.
-    await nav('settings');
+    nav('settings');
     await until('Inspect button visible', () => [...doc.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Inspect'), 2000);
     gateFingerprint = true;
     button('Inspect').click();
@@ -3864,7 +3864,7 @@ test('Refresh in the View menu rescans agent skill folders and stays on the Libr
     };
   });
 
-  await nav('skills');
+  nav('skills');
   assert.ok(![...doc.querySelectorAll('button')].some(node => /scan|refresh/i.test(`${node.textContent} ${node.getAttribute('aria-label')}`)), 'no button of its own');
 
   // Add a new skill on disk, press Refresh, stay there and see it.
