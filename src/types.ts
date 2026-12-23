@@ -128,7 +128,8 @@ export interface HarnessEntityState {
   mode: EntityToggleMode;
 }
 
-export type DuplicateStatusKind = "unique" | "active-duplicate" | "shadowed" | "symlink-alias";
+// inactive-duplicate marks an approved pack hook no plugin loads for the agents that already run the same hook.
+export type DuplicateStatusKind = "unique" | "active-duplicate" | "inactive-duplicate" | "shadowed" | "symlink-alias";
 
 export interface DuplicateStatus {
   status: DuplicateStatusKind;
