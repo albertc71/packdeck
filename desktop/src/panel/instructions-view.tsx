@@ -331,7 +331,7 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
             </div>
             {data.drifts.length === 0 ? (
               <div className="rounded-lg border bg-surface px-3 py-3 text-xs text-muted-foreground">
-                There is only one file to read, so there is nothing to compare yet.
+                There are no two files that belong together, so there is nothing to compare yet.
               </div>
             ) : (
               <>

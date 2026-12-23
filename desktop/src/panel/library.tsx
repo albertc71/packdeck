@@ -22,7 +22,7 @@ import {
 import { LibraryList } from "./library-rows"
 import { packSearchHaystack, packSwitchState, request } from "./model"
 import { PackHeading } from "./pack-care"
-import { usePanel, type HubTab, type SkillsLayout, type State } from "./panel-state"
+import { NOT_PICKING, usePanel, type HubTab, type SkillsLayout, type State } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
 import { ClosedAgentFolders, UnreadNotices } from "./unread-notices"
@@ -191,7 +191,7 @@ function ViewMenu({ kind, anyPackOn }: { kind: LibraryKind | null; anyPackOn: ()
       }}>
         {kind ? (
           <>
-            <DropdownMenuRadioGroup aria-label="Layout" value={state.skillsLayout} onValueChange={(skillsLayout: SkillsLayout) => set({ skillsLayout, ...(skillsLayout === "matrix" ? { selectedKeys: [], picking: false } : {}) })}>
+            <DropdownMenuRadioGroup aria-label="Layout" value={state.skillsLayout} onValueChange={(skillsLayout: SkillsLayout) => set({ skillsLayout, ...(skillsLayout === "matrix" ? NOT_PICKING : {}) })}>
               {LAYOUTS.map(([id, label, Icon]) => <DropdownMenuRadioItem key={id} value={id} closeOnClick className={MENU_ITEM}><Icon />{label}</DropdownMenuRadioItem>)}
             </DropdownMenuRadioGroup>
             <DropdownMenuSeparator />
@@ -202,7 +202,7 @@ function ViewMenu({ kind, anyPackOn }: { kind: LibraryKind | null; anyPackOn: ()
               <DropdownMenuItem className={MENU_ITEM} disabled={!rows} onClick={() => { toFilters.current = true; set({ filtersOpen: true }) }}><TagIcon />Filter by tag…</DropdownMenuItem>
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
-            {check("Select several", state.picking, { picking: !state.picking, ...(state.picking ? { selectedKeys: [] } : {}) })}
+            {check("Select several", state.picking, state.picking ? NOT_PICKING : { picking: true })}
           </>
         ) : null}
         <DropdownMenuItem className={MENU_ITEM} disabled={state.busy} title="Read the agents' skill folders again" data-focus-key="refresh" onClick={actions.refresh}><RefreshCwIcon />Refresh</DropdownMenuItem>

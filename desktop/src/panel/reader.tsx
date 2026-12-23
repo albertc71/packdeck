@@ -30,9 +30,9 @@ import {
   type CatalogSkill,
 } from "./model"
 import { ClashDialog } from "./needs-you"
-import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, howToTurnOn, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel, viewOn, type ReaderTarget } from "./panel-state"
-import { builtLabel, builtTitle, PanelSwitch, switchLabel } from "./parts"
+import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 import { CapabilityReach, reachNote } from "./reach-card"
 
 type SkillReaderTarget = Extract<ReaderTarget, { skill: string }>
@@ -131,19 +131,20 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const { installed } = item
   const unread = Boolean(installed && readerless(installed))
   const using = entry.on ? item.states.filter((s) => isUsing(s.status)).length : 0
-  const from = profiles.filter((profile) => profile.on && inProfile(profile, r.pack, r.skill)).map((profile) => profile.name)
+  const holders = profiles.filter((profile) => inProfile(profile, r.pack, r.skill))
+  const from = holders.filter((profile) => profile.on).map((profile) => profile.name)
   const idle = entry.control.type === "switch" && entry.control.idle
   const where = installed ? `Found in ${item.compactPath}` : from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : `From ${pack ? packTitle(pack) : r.pack}`
   const [title, detail] = item.quarantined ? ["Off", "Packdeck moved its files aside. Its switch puts them back."]
     : unread ? ["No agent reads it", NO_READER_NOTE]
     : pack?.libraryOnly ? ["Only in your library", "No agent can use it from this pack."]
-    : idle ? ["No profile uses it", "Add it to a profile that is on to use it."]
+    : idle ? ["No profile that is on uses it", howToTurnOn(holders)]
     : entry.on ? [using ? `On in ${count(using, "agent")}` : "On", where] : ["Off", where]
   const copies = switchedCopies(pack, r.skill)
   // Rows and this box ask the same questions, so they always offer the same switch.
   const locked = !item.canToggle || (unread && !item.quarantined)
   return (
-    <StateBox title={title} detail={detail} testId="skill-state">
+    <StateBox title={title} detail={<>{detail}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
       <PanelSwitch size="md" checked={item.isOn} allowedOnly={idle} focusKey="panel-switch" label={switchLabel(`Switch ${r.skill}`, copies, r.pack, item.reach)} disabled={state.busy || state.readerRefreshing || locked}
         onChange={() => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !item.isOn) : actions.toggleSkill(r.pack, r.skill, r.relativePath)} />
     </StateBox>
@@ -190,7 +191,7 @@ function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) 
   return (
     <AgentsPart everyAgent lines={item.states.map((s) => {
       const on = isUsing(s.status), agent = labels[s.harness] ?? s.harness, shared = movesSharedFolder(s)
-      const words = idle && on ? "On once a profile uses it" : STATUS_WORDS[s.status] ?? s.status
+      const words = idle && on ? "On once a profile that is on holds it" : STATUS_WORDS[s.status] ?? s.status
       return {
         harness: s.harness, on, idle: idle && on, warn: shared,
         // A kept skill's detail opens with what it is, so it needs no other word before it.

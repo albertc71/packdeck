@@ -1,5 +1,5 @@
-// Bounded checks of three rules of the approved Library (one list for every type, a dot on a type that waits for a yes,
-// four ways to draw the list), each run over every case up to the stated bound against the panel's own code.
+// Bounded checks of two rules of the approved Library (a dot on a type that waits for a yes, and every way to draw the
+// list), each run over every case up to the stated bound against the panel's own code.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canApproveHook, canApproveMcp, canDenyHook, canDenyMcp } from "../desktop/src/panel/hub-shared.ts";

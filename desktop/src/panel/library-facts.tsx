@@ -4,7 +4,7 @@ import { HarnessIcon } from "@/components/harness-icons"
 import { LockIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
-import { agentStatusLabel, commandStatusLabel, hookStatusLabel, mcpStatusLabel } from "./hub-shared"
+import { agentStatusLabel, commandStatusLabel, entityStateLabel, hookStatusLabel, mcpStatusLabel } from "./hub-shared"
 import type { LibraryEntry } from "./library-model"
 import { agentStatusText, followsSwitch, NO_READER_NOTE, packName, readerless, skillSwitchText, tagBadgeClass, type HarnessSkillState } from "./model"
 import { usePanel } from "./panel-state"
@@ -43,8 +43,8 @@ export function EntryFacts({ entry, labels }: { entry: LibraryEntry; labels: Rec
       {entry.tags.map((tag) => <Badge key={tag} variant="outline" className={`max-w-40 shrink-0 ${tagBadgeClass(tag)}`}><span className="truncate">{tag}</span></Badge>)}
       {status ? <span className="shrink-0">{status}</span> : null}
       {moved ? <Fact {...MOVED} warn /> : null}
-      {duplicate?.status === "shadowed" ? <Fact text="Hidden by another copy" why={duplicate.detail} warn /> : null}
-      {duplicate?.status === "symlink-alias" ? <Fact text="Same folder as another" why={duplicate.detail} /> : null}
+      {duplicate?.status === "shadowed" ? <Fact text={entityStateLabel(duplicate.status)} why={duplicate.detail} warn /> : null}
+      {duplicate?.status === "symlink-alias" ? <Fact text={entityStateLabel(duplicate.status)} why={duplicate.detail} /> : null}
       {entry.kind === "hooks" ? <Fact text={[entry.record.event, entry.record.matcher].filter(Boolean).join(" · ")} /> : null}
       {entry.kind === "mcp" ? <Fact text={entry.record.transport} /> : null}
       {entry.kind === "skills" ? <SkillFacts entry={entry} labels={labels} /> : null}

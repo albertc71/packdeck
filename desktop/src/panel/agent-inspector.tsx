@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { MEDIUM } from "./home-parts"
 import { agentCanDirectToggle, agentIsOn, agentTagKey, canAddAgentToProfile, entityStateLabel, firstToggleableAgentHarness } from "./hub-shared"
 import { wordList, type Profile } from "./model"
-import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { AgentsPart, Code, CopyButton, Doings, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 
@@ -22,13 +22,14 @@ export function AgentInspector({ agentId }: { agentId: string }) {
   const library = agent.sourceKind === "library"
   const on = agentIsOn(agent)
   const holds = (profile: Profile) => holdsMember(profile, agent.packId, (m) => m.kind === "agent" && (m.memberId === agent.id || (m.packId === agent.packId && m.memberName === agent.name)))
-  const from = profiles.filter((profile) => profile.on && holds(profile)).map((profile) => profile.name)
+  const holders = profiles.filter(holds)
+  const from = holders.filter((profile) => profile.on).map((profile) => profile.name)
   const settings = Object.entries(read?.frontmatter ?? agent.frontmatter ?? {})
   return (
     <PanelShell name={agent.name}>
       {agent.description ? <Said>{agent.description}</Said> : null}
       {library ? (
-        <StateBox testId="agent-state" title={from.length ? "On" : "Off"} detail={from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : "Add it to a profile that is on to use it."} />
+        <StateBox testId="agent-state" title={from.length ? "On" : "Off"} detail={from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : howToTurnOn(holders)} />
       ) : (
         <StateBox testId="agent-state" title={on ? "On" : "Off"} detail={agent.quarantined ? "Packdeck moved its file aside. Its switch puts it back." : agentCanDirectToggle(agent) ? undefined : agent.states.find((s) => s.detail)?.detail ?? "Packdeck cannot switch this subagent."}>
           <PanelSwitch size="md" checked={on} focusKey="panel-switch" label={`Switch agent ${agent.name}`} disabled={state.busy || !agentCanDirectToggle(agent)} onChange={() => actions.toggleAgentEntity(agent.id, !on, firstToggleableAgentHarness(agent))} />

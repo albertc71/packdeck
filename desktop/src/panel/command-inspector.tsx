@@ -2,8 +2,8 @@
 import * as React from "react"
 
 import { canAddCommandToProfile, commandCanDirectToggle, commandIsOn, commandTagKey, entityStateLabel } from "./hub-shared"
-import { wordList, type SlashCommandRecord } from "./model"
-import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
+import { wordList, type Profile, type SlashCommandRecord } from "./model"
+import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, howToTurnOn, Missing, PanelShell, Part, Path, ProfilesPart, ReadText, Said, SourcePart, StateBox, TagsPart } from "./panel-parts"
 import { usePanel } from "./panel-state"
 import { PanelSwitch } from "./parts"
 
@@ -29,12 +29,13 @@ export function CommandInspector({ commandId }: { commandId: string }) {
   const on = commandIsOn(cmd)
   const canToggle = commandCanDirectToggle(cmd)
   const active = cmd.activeInProfiles ?? []
+  const holds = (profile: Profile) => holdsMember(profile, cmd.packId, (m) => m.kind === "command" && (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName === cmd.name))
   const names = `${wordList(active)} ${active.length === 1 ? "profile" : "profiles"}`
   return (
     <PanelShell name={cmd.slashName}>
       {cmd.description ? <Said>{cmd.description}</Said> : null}
       {library ? (
-        <StateBox testId="command-state" title={active.length ? "On" : "Off"} detail={active.length ? `From your ${names}` : "Add it to a profile that is on to use it."} />
+        <StateBox testId="command-state" title={active.length ? "On" : "Off"} detail={active.length ? `From your ${names}` : howToTurnOn(profiles.filter(holds))} />
       ) : (
         <StateBox testId="command-state" title={on ? "On" : "Off"} tone={cmd.quarantined && active.length ? "warn" : "plain"}
           detail={cmd.quarantined ? active.length ? `Packdeck moved this file aside, but a copy is still on in your ${names}.` : "Packdeck moved its file aside. Its switch puts it back." : active.length ? `Also on in your ${names}.` : canToggle ? undefined : "Packdeck cannot switch this command."}>
@@ -50,7 +51,7 @@ export function CommandInspector({ commandId }: { commandId: string }) {
         onToggle: s.canToggle && canToggle && cmd.states.length === 1 ? () => actions.toggleCommand(cmd.id, !on) : null,
         fixed: library ? "Follows your profiles" : canToggle ? "The switch above turns it on or off for these agents together" : undefined,
       }))} />
-      <ProfilesPart lines={profiles.map((profile) => holdsMember(profile, cmd.packId, (m) => m.kind === "command" && (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName === cmd.name))
+      <ProfilesPart lines={profiles.map((profile) => holds(profile)
         ? { profile, holds: true }
         : canAddCommandToProfile(cmd, profile)
           ? { profile, holds: false, add: () => actions.addEntityToProfile(profile.name, cmd.packId, "command", cmd.id, cmd.name), focusKey: `command-add-profile:${cmd.id}:${profile.name}` }

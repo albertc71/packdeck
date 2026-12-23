@@ -12,7 +12,7 @@ import { MENU, MENU_ITEM, SMALL } from "./home-parts"
 import { canAddAgentToProfile, canAddCommandToProfile, canAddHookToProfile, canAddMcpToProfile, firstToggleableAgentHarness, selectBatchHookTargets, switchesSharedFolder } from "./hub-shared"
 import type { LibraryEntry, LibraryKind } from "./library-model"
 import { agentList, count, grokOnly, restorable, type HarnessId, type Profile, type ProfileMemberKind } from "./model"
-import { usePanel, type Panel } from "./panel-state"
+import { NOT_PICKING, usePanel, type Panel } from "./panel-state"
 import type { Holder } from "./skill-switches"
 
 type Note = { text: string; quiet?: boolean; locked?: boolean }
@@ -127,7 +127,7 @@ function batchOf(kind: LibraryKind, picked: LibraryEntry[], all: LibraryEntry[],
       members: () => agents.filter(canAddAgentToProfile).map((agent) => member("agent", agent)),
     }
   }
-  const free = picked.filter((entry) => entry.control.type === "switch" && !entry.control.locked).map((entry) => ({ id: entry.key }))
+  const free = picked.filter((entry) => entry.control.type === "switch" && !entry.control.locked && (!only || entry.record.harnesses.includes(only))).map((entry) => ({ id: entry.key }))
   if (kind === "mcp") {
     const servers = records(kind)
     return {
@@ -168,7 +168,7 @@ export function SelectionBar({ kind, entries, shown }: { kind: LibraryKind; entr
   const goal = profiles.find((profile) => profile.name === state.addTo)
   const add = (profile: Profile) => actions.addManyMembers(profile.name, batch.members(profile))
   const done = () => {
-    set({ selectedKeys: [], picking: false })
+    set(NOT_PICKING)
     document.querySelector<HTMLElement>("#library-view")?.focus()
   }
   return (

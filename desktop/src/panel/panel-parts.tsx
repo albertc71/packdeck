@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input"
 
 import { MEDIUM, Refusal, SMALL } from "./home-parts"
 import { useFolds } from "./item-panel"
+import { entityStateLabel } from "./hub-shared"
 import { isWholePackMember, tagBadgeClass, wordList, type DuplicateStatus, type HarnessId, type HookRecord, type McpServerRecord, type Member, type Profile } from "./model"
 import { OldCopies } from "./old-copies"
 import { PackCare } from "./pack-care"
@@ -230,6 +231,14 @@ export function AgentsPart({ lines, everyAgent, note, children }: { lines: Agent
 export const holdsMember = (profile: Profile, packId: string, own: (member: Member) => boolean) =>
   profile.members.some((member) => own(member) || (isWholePackMember(member) && member.packId === packId))
 
+// How to turn on an item of a pack that no profile which is on brings to the agents.
+export function howToTurnOn(holders: Profile[]) {
+  if (!holders.length) return "Add it to a profile that is on to use it."
+  if (holders.some((profile) => profile.on)) return undefined
+  const names = wordList(holders.map((profile) => profile.name))
+  return holders.length === 1 ? `Your ${names} profile holds it. Turn that profile on to use it.` : `Your ${names} profiles hold it. Turn one of them on to use it.`
+}
+
 export type ProfileLine = { profile: Profile; holds: boolean; add?: () => void; focusKey?: string; why?: string }
 
 export function ProfilesPart({ lines }: { lines: ProfileLine[] }) {
@@ -309,13 +318,11 @@ export function SourcePart({ packId, skills = false, title = "Where it came from
   return <Part id="files" title={title} note={note}><div className="border-b pb-3"><PackCare packId={packId} skills={skills} /></div>{children}</Part>
 }
 
-const DUPLICATE = { "active-duplicate": "Loads twice", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "symlink-alias": "Same folder as another" }
-
 export function DuplicateBox({ duplicate }: { duplicate: DuplicateStatus | undefined }) {
   const { state, actions } = usePanel()
   if (!duplicate || duplicate.status === "unique") return null
   return (
-    <StateBox tone={duplicate.status === "symlink-alias" ? "plain" : "warn"} title={DUPLICATE[duplicate.status]} detail={duplicate.detail}>
+    <StateBox tone={duplicate.status === "symlink-alias" ? "plain" : "warn"} title={entityStateLabel(duplicate.status)} detail={duplicate.detail}>
       {duplicate.status === "active-duplicate" ? <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} data-focus-key="panel-deduplicate" disabled={state.busy} onClick={actions.runDeduplicate}><GitCompareIcon data-icon="inline-start" />Deduplicate</Button> : null}
     </StateBox>
   )

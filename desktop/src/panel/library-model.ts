@@ -2,7 +2,7 @@
 // Free of React and of the browser, so checks can run every combination against it directly.
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
-  agentCanDirectToggle, agentIsOn, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, hookCanDirectToggle, hookIsOn, hookTagKey,
+  agentCanDirectToggle, agentIsOn, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
   hookTitle, hubTabShown, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
@@ -28,7 +28,7 @@ type EntryBase = {
   // What the row can say without reading a file; a skill's description is read when its row is drawn.
   line: string
   agents: HarnessId[]
-  // Whether the agents beside the name use it now.
+  // What its switch or its yes says. A part with a yes still runs only while a profile that is on holds it.
   on: boolean
   control: RowControl
   waits: boolean
@@ -62,7 +62,7 @@ function agentsShown(harnesses: HarnessId[], states: Array<{ harness: HarnessId;
 }
 
 const loadsTwice = (duplicate: DuplicateStatus | undefined) =>
-  duplicate?.status === "active-duplicate" ? { text: "Loads twice", why: duplicate.detail } : null
+  duplicate?.status === "active-duplicate" ? { text: entityStateLabel(duplicate.status), why: duplicate.detail } : null
 
 const searchText = (words: Array<string | null | undefined>, harnesses: HarnessId[], labels: Record<string, string>, tags: string[]) =>
   [...words, ...harnesses, ...harnesses.map((id) => labels[id] ?? id), ...tags].filter(Boolean).join(" ").toLowerCase()
@@ -70,7 +70,7 @@ const searchText = (words: Array<string | null | undefined>, harnesses: HarnessI
 function approvalControl(part: { approvalStatus?: string; refused?: string | null }): RowControl {
   if (part.refused || part.approvalStatus === "refused") return { type: "refused", ...(part.refused ? { why: part.refused } : {}) }
   if (part.approvalStatus === "allowed") return { type: "allowed" }
-  return { type: "waits", text: part.approvalStatus === "still-active" ? "Still on without a yes" : "Needs your yes" }
+  return { type: "waits", text: entityStateLabel(part.approvalStatus === "still-active" ? "still-active" : "needs-yes") }
 }
 
 const toolList = (matcher: string) => {
@@ -183,7 +183,7 @@ export function commandEntry(cmd: SlashCommandRecord, tags: string[], labels: Re
       : commandCanDirectToggle(cmd) ? { type: "switch", on, locked: false, idle: false }
       : { type: "fixed", text: commandReadOnlyLabel(cmd), ...(why ? { why } : {}) },
     waits: false,
-    trouble: loadsTwice(cmd.duplicateStatus) ?? (cmd.skillCollision ? { text: "Same name as a skill", why: `The skill ${cmd.skillCollision.skillName} has the same name.` } : null),
+    trouble: loadsTwice(cmd.duplicateStatus) ?? (cmd.skillCollision ? { text: entityStateLabel("collision"), why: `The skill ${cmd.skillCollision.skillName} has the same name.` } : null),
     duplicate: cmd.duplicateStatus,
     tags, tagKey: commandTagKey(cmd.id), source: cmd.sourceKind, event: "", transport: "",
     search: searchText([cmd.name, cmd.slashName, cmd.description, cmd.packId, cmd.relativePath, cmd.skillCollision?.skillName, cmd.skillCollision ? "collision collides" : "", cmd.duplicateStatus.status !== "unique" ? "duplicate" : ""], cmd.harnesses, labels, tags),
@@ -193,7 +193,7 @@ export function commandEntry(cmd: SlashCommandRecord, tags: string[], labels: Re
 
 const followsProfiles = (inUse: boolean): RowControl => inUse
   ? { type: "fixed", text: "On in a profile", why: "A profile that is on holds it. It goes on and off with that profile." }
-  : { type: "fixed", text: "Not in use", why: "Add it to a profile to use it. It goes on and off with that profile." }
+  : { type: "fixed", text: "Not in use", why: "No profile that is on holds it. It goes on and off with a profile that does." }
 
 export type LibraryFilters = { agent: string; source: string; status: string; tag: string; event: string; transport: string }
 export const NO_FILTERS: LibraryFilters = { agent: "all", source: "all", status: "all", tag: "all", event: "all", transport: "all" }
@@ -238,7 +238,7 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
 }
 
 const STATUSES: Record<LibraryKind, Array<[string, string]>> = {
-  skills: [["on", "On"], ["idle", "No profile uses it"], ["off", "Off"], ["external-off", "Off in the agent's settings"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"]],
+  skills: [["on", "On"], ["idle", "No profile that is on uses it"], ["off", "Off"], ["external-off", "Off in the agent's settings"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"]],
   hooks: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["enforced", "Always on"], ["duplicate", "Loads twice"]],
   agents: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"]],
   mcp: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["duplicate", "Loads twice"]],

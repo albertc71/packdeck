@@ -7,7 +7,7 @@ import { createPanelRequests } from '../src/panel-requests.ts';
 import { packDir } from '../src/paths.ts';
 import { passesThrough } from './agent-folders.ts';
 import { denyRead, readsEverything } from './deny-read.ts';
-import { chooseFilter, chooseMenu, confirmProfileImpact, fixtures, openItem, openPart, profileSwitch, profileTitle, setup, showDetails, skillRow, tick, waitForResults } from './panel-setup.ts';
+import { chooseFilter, chooseMenu, closePanel, confirmProfileImpact, fixtures, openItem, openPart, profileSwitch, profileTitle, setup, showDetails, skillRow, tick, waitForResults } from './panel-setup.ts';
 import { scratchFolder } from './scratch-folder.ts';
 
 // PACK-391: direct switches record receipts beside Plugins Change set history, while read-only checks write none.
@@ -79,6 +79,12 @@ test('switch clarity labels distinguish active-in-profile, in-library, and exclu
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-switch:matt:skills/tdd"]')!.click();
   await until('tdd back in library', () => /In library/.test(doc.querySelector('[data-skill-key="matt:skills/tdd"]')?.textContent ?? ''));
 
+  // Its panel names the profile that holds it, since turning that one on is what brings it to the agents.
+  const state = () => doc.querySelector('[data-testid="skill-state"]')?.textContent ?? '';
+  await openItem(doc, skillRow(doc, 'matt:skills/tdd'));
+  assert.match(state(), /No profile that is on uses it.*Your Daily profile holds it\. Turn that profile on to use it\./);
+  await closePanel(doc);
+
   // Turning Daily on makes tdd Active in profile and Home say 1 profile on.
   nav('profiles');
   profileSwitch(doc, 'Daily').click();
@@ -95,7 +101,7 @@ test('switch clarity labels distinguish active-in-profile, in-library, and exclu
   const panel = await openItem(doc, skillRow(doc, 'matt:skills/tdd'));
   assert.match(panel.querySelector('[data-testid="skill-state"]')!.textContent!, /From your Daily profile/);
   await openItem(doc, skillRow(doc, 'matt:skills/grill-with-docs'));
-  await until('the panel of a skill no profile holds says so', () => /No profile uses it/.test(doc.querySelector('[data-testid="skill-state"]')?.textContent ?? ''));
+  await until('the panel of a skill no profile holds says so', () => /No profile that is on uses it.*Add it to a profile that is on/.test(state()));
 });
 
 // PACK-391: Profile rename, duplicate, delete; per-pack update; guided pack removal; Browse folder via packdeck:pick-directory.
