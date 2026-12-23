@@ -26,7 +26,7 @@ const ITEM_ATTRIBUTE: Record<LibraryKind, string> = { skills: "data-skill-key", 
 export const readerKeyOf = (entry: Pick<LibraryEntry, "kind" | "key">) => entry.kind === "skills" ? entry.key : `${PREFIX[entry.kind]}:${entry.key}`
 
 export function openEntry(actions: Actions, entry: LibraryEntry) {
-  if (entry.kind === "skills") actions.openReader(entry.packId, entry.name, entry.record.relativePath, "rendered", entry.key, entry.record.skill.studioKey)
+  if (entry.kind === "skills") actions.openReader(entry.packId, entry.name, entry.record.relativePath, entry.key, entry.record.skill.studioKey)
   else if (entry.kind === "hooks") actions.openHookInspector(entry.key)
   else if (entry.kind === "agents") actions.openAgentInspector(entry.key)
   else if (entry.kind === "mcp") actions.openMcpInspector(entry.key)
@@ -127,7 +127,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
         aria-describedby={`${id}-line`}
         aria-expanded={open}
         data-focus-key={`${PREFIX[entry.kind]}-inspect:${entry.key}`}
-        onClick={() => openEntry(latestActions.current, entry)}
+        onClick={() => open ? latestActions.current.closeReader() : openEntry(latestActions.current, entry)}
         className={`block max-w-full truncate text-left text-sm font-semibold outline-none after:absolute after:inset-0 after:rounded-[inherit] focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-brand ${tile ? "pr-6" : ""}`}
       >
         {entry.name}

@@ -54,7 +54,6 @@ export const shownView = (state: { view: View; data: { pluginsOff?: string[]; lo
 export type HubTab = "skills" | "hooks" | "agents" | "mcp" | "commands" | "native-plugins" | "instructions"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list" | "matrix"
-export type InspectorTab = "rendered" | "raw" | "files" | "agents" | "tags" | "overview" | "test-run" | "source" | "config"
 export type ReaderTarget =
   | { kind?: "skill"; pack: string; skill: string; studioKey?: string; relativePath?: string; from: View; key?: string; draft?: string }
   | { kind: "hook"; hookId: string; from: View; key?: string }
@@ -81,7 +80,7 @@ export const HEALTH_SETTLE_MS = 1000
 const namedFolders = (unopened: Snapshot["unopenedFolders"] = []) =>
   unopened.filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder || folder.pluginFolder || folder.profilePlugin).map((folder) => folder.path)
 // The opposite switch goes through the same actions as any switch, so it meets the same preview and refusals.
-// until is set once the switch is done, so the time runs on when the message moves in or out of an open skill panel.
+// until is set once the switch is done, so a message drawn again keeps the time it had left.
 export type Undo = { text: string; until?: number; back?: { profiles: ProfileSwitch[] } | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean } }
 export type State = {
   data: Snapshot | null
@@ -147,15 +146,12 @@ export type State = {
   // the last press was refused.
   refusalsShown: string[]
   fingerprints: unknown
-  // A draft's files, a hook, or an agent opens in the same slide-over inspector drawer.
+  // What the panel beside the list holds, or the draft whose files a dialog shows.
   reader: ReaderTarget | null
   readerError: string
-  // Why the last change made while the inspector was open was refused. Each opening of the inspector makes a new reader
-  // object, so keeping it here stops the reason from showing on an item opened later.
+  // Why the last change pressed in the panel was refused. Each opening of the panel makes a new reader object, so keeping
+  // it here stops the reason from showing on an item opened later.
   refusedChange: { reader: ReaderTarget; reason: string } | null
-  // The opening of the inspector whose latest copy to the clipboard failed.
-  clipboardFailed: ReaderTarget | null
-  inspectorTab: InspectorTab
   files: string[]
   file: string
   text: string | null
@@ -248,7 +244,7 @@ const initial: State = {
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, sharedSwitch: null, profileImpact: null, focusConnections: false, focusAgents: false,
   profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, health: { report: null, error: "" }, refusalsShown: [],
-  fingerprints: null, reader: null, readerError: "", refusedChange: null, clipboardFailed: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
+  fingerprints: null, reader: null, readerError: "", refusedChange: null, files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
@@ -274,6 +270,15 @@ function createTextStore() {
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
+
+type SkillSource = { pack: string; skill: string; studioKey?: string; relativePath?: string }
+
+async function readSkill(source: SkillSource): Promise<{ files: string[]; file: string; text: string; skillDetails?: SkillDetails }> {
+  const { files } = await request("packdeck.read", source) as { files: string[] }
+  const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
+  const result = file ? await request("packdeck.read", { ...source, file }) : null
+  return { files, file, text: result?.text ?? "", skillDetails: result?.skillDetails }
+}
 
 type DescriptionRequest = { pack: string; studioKey?: string; skill: string; relativePath?: string }
 
@@ -404,7 +409,7 @@ function usePanelState() {
 
   // A button that a request disables loses keyboard focus; once the request ends, focus goes back to it, or to the
   // control that replaced it (the same data-focus-key).
-  const focus = React.useRef<{ node: Element; key: string | null } | null>(null)
+  const focus = React.useRef<{ node: Element | null; key: string | null; orHeading?: boolean } | null>(null)
   const readerTrigger = React.useRef<typeof focus.current>(null)
   const currentReader = React.useRef<State["reader"]>(state.reader)
   currentReader.current = state.reader
@@ -495,8 +500,9 @@ function usePanelState() {
     watchSeq.current++
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
-    const reader = currentReader.current
-    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null, clipboardFailed: null, undo: null })
+    // A change pressed in the panel is answered there. One pressed on a row beside it is not about the open item.
+    const reader = active?.closest("[data-item-panel]") ? currentReader.current : null
+    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null, undo: null })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false, activity: "" }
     let restored: ActiveSend[] = []
@@ -652,10 +658,11 @@ function usePanelState() {
   }, [set, requestSnapshot, readAgain])
   React.useLayoutEffect(() => {
     if (state.busy || !focus.current) return
-    const { node, key } = focus.current
+    const { node, key, orHeading } = focus.current
     focus.current = null
     if (document.activeElement && document.activeElement !== document.body) return
-    const target = node.isConnected ? node : [...document.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === key)
+    const target = node?.isConnected ? node : (key && [...document.querySelectorAll("[data-focus-key]")].find((n) => n.getAttribute("data-focus-key") === key))
+      || (orHeading ? document.querySelector("#content h1[tabindex]") : null)
     if (target instanceof HTMLElement && !target.matches(":disabled")) target.focus({ preventScroll: true })
   })
   const scheduleWatchRefreshRef = React.useRef<() => void>(() => undefined)
@@ -1140,6 +1147,13 @@ function usePanelState() {
       { enabled, requestedHarness: harness, ...(batch ? { batchTargets: items } : {}), confirming },
     )
   }
+
+  // Where the keyboard goes back to when the panel closes. An item opened from inside the panel keeps the first place.
+  const rememberTrigger = () => {
+    const from = document.activeElement
+    if (from?.closest("[data-item-panel]")) return
+    readerTrigger.current = from && from !== document.body ? { node: from, key: from.getAttribute("data-focus-key") } : null
+  }
   const actions = {
     go: (view: View, mode?: SkillsMode, hubTab?: HubTab) => {
       const nextHubTab = hubTab ?? (view === "skills" && mode ? "skills" : undefined)
@@ -1155,7 +1169,8 @@ function usePanelState() {
         ...(view === "profiles" ? { profileOpen: "" } : {}),
       }))
     },
-    setHubTab: (hubTab: HubTab) => set((s) => ({ ...openType(s, hubTab), confirmPack: "" })),
+    // The panel holds one item of the type on screen, so it closes with it.
+    setHubTab: (hubTab: HubTab) => set((s) => ({ ...openType(s, hubTab), confirmPack: "", ...(hubTab === s.hubTab ? {} : { reader: null }) })),
     // Opens the Library at one pack's heading. Whatever narrows the list could hide that pack, so it is cleared.
     showPack: (pack: string, also: Partial<State> = {}) => {
       librarySearch.set("")
@@ -1206,14 +1221,11 @@ function usePanelState() {
       const change: ChangeSet = { operations: switches.map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
       void run(() => applyChecked(change).catch(actions.refreshAfterSwitchRefusal), "Undoing the switch", undoOf("Undone", back.profiles))
     },
-    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", sharedSwitch: null }),
-    addMember: (pack: string, skill?: string, relativePath?: string) => {
-      if (!target) { set({ error: "Create a profile first to add skills." }); return }
-      const p = packFor(pack)
-      const what = skill ?? (p ? packTitle(p) : pack)
+    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "" }),
+    addMember: (name: string, pack: string, skill: string, relativePath?: string) => {
       void run(
-        () => request("packdeck.profile.add", { name: target.name, pack, ...(skill ? { skill } : {}), ...(relativePath ? { relativePath } : {}) }),
-        `Adding ${what} to ${target.name}`,
+        () => request("packdeck.profile.add", { name, pack, skill, ...(relativePath ? { relativePath } : {}) }),
+        `Adding ${skill} to ${name}`,
       )
     },
     addManyMembers: (name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }>) => {
@@ -1397,6 +1409,12 @@ function usePanelState() {
         (data) => skillSwitchedText(name, nextEnabled, [], agents, data),
       )
     },
+    // One agent's switch for a skill in a pack. The skill's own switch stays as it is for every other agent.
+    toggleSkillFor: (pack: string, name: string, harness: HarnessId, nextEnabled: boolean) =>
+      void run(
+        () => request("packdeck.skill.switchMany", { items: [{ name, packId: pack, harness, enabled: nextEnabled }] }),
+        `Switching ${name} ${nextEnabled ? "on" : "off"} for ${labels[harness] ?? harness}`,
+      ),
     togglePack: (pack: string, nextEnabled: boolean) => {
       const p = packFor(pack)
       const title = p ? packTitle(p) : pack
@@ -1445,50 +1463,50 @@ function usePanelState() {
       }
       return { effects, commands }
     }, `${nextEnabled ? "Enabling" : "Disabling"} ${count(installedItems.length + libraryItems.length, "skill")}`),
-    readFile: (file: string) => {
+    readDraftFile: (file: string) => {
       const r = state.reader
-      if (!r || (r.kind && r.kind !== "skill")) return
+      if (!r || (r.kind && r.kind !== "skill") || !r.draft) return
+      const id = r.draft
       read({ file }, async () => {
-        const result = r.draft
-          ? await request("packdeck.draft.read", { id: r.draft, file })
-          : await request("packdeck.read", { studioKey: r.studioKey, pack: r.pack, skill: r.skill, ...(r.relativePath ? { relativePath: r.relativePath } : {}), file })
+        const result = await request("packdeck.draft.read", { id, file })
         return { text: typeof result.text === "string" ? result.text : "", skillDetails: result.skillDetails }
       })
     },
-    openReader: (pack: string, skill: string, relativePath?: string, tab: InspectorTab = "rendered", skillKey?: string, studioKey?: string) => {
-      const trigger = document.activeElement
-      readerTrigger.current = skillKey && trigger && trigger.closest("[data-skill-key]")?.getAttribute("data-skill-key") === skillKey
-        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+    openReader: (pack: string, skill: string, relativePath?: string, skillKey?: string, studioKey?: string) => {
       const resolvedRel = relativePath
         ?? packFor(pack)?.skills.find((s) => s.name === skill)?.relativePath
         ?? installed.find((i) => i.packId === pack && i.name === skill)?.relativePath
       if (!viewOn(state.data, "inspector")) {
-        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to open a skill" })
+        set({ notice: "The panel beside the list is switched off in Plugins. Switch view:inspector on to open a skill." })
         return
       }
+      rememberTrigger()
       const source = { pack, skill, studioKey, ...(resolvedRel ? { relativePath: resolvedRel } : {}) }
       read({
         reader: { kind: "skill", ...source, ...(skillKey ? { key: skillKey } : {}), from: state.view },
-        inspectorTab: tab, files: [], file: "", hookRead: null, agentRead: null,
-      }, async () => {
-        const { files } = await request("packdeck.read", source) as { files: string[] }
-        const file = files.includes("SKILL.md") ? "SKILL.md" : files[0] ?? ""
-        const result = file ? await request("packdeck.read", { ...source, file }) : null
-        return { files, file, text: result?.text ?? "", skillDetails: result?.skillDetails }
-      }, true)
+        files: [], file: "", hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
+      }, () => readSkill(source), true)
     },
-    openHookInspector: (hookId: string, tab: InspectorTab = "overview") => {
+    // Reads the open skill's file again once files on disk moved, and leaves what is shown when that read fails.
+    rereadSkill: () => {
+      const open = currentReader.current
+      if (!open || (open.kind && open.kind !== "skill") || open.draft) return
+      const seq = readSeq.current
+      const { pack, skill, studioKey, relativePath } = open
+      void readSkill({ pack, skill, studioKey, ...(relativePath ? { relativePath } : {}) }).then(
+        (result) => { if (readSeq.current === seq) set({ ...result, readerError: "" }) },
+        () => undefined,
+      )
+    },
+    openHookInspector: (hookId: string) => {
       if (!viewOn(state.data, "inspector")) {
-        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to inspect a hook" })
+        set({ notice: "The panel beside the list is switched off in Plugins. Switch view:inspector on to open a hook." })
         return
       }
-      const trigger = document.activeElement
-      readerTrigger.current = trigger && trigger.closest("[data-hook-id]")?.getAttribute("data-hook-id") === hookId
-        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+      rememberTrigger()
       const seq = ++readSeq.current
       set({
         reader: { kind: "hook", hookId, key: `hook:${hookId}`, from: state.view },
-        inspectorTab: tab,
         files: [],
         file: "",
         text: null,
@@ -1511,18 +1529,15 @@ function usePanelState() {
         },
       )
     },
-    openAgentInspector: (agentId: string, tab: InspectorTab = "overview") => {
+    openAgentInspector: (agentId: string) => {
       if (!viewOn(state.data, "inspector")) {
-        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to inspect an agent" })
+        set({ notice: "The panel beside the list is switched off in Plugins. Switch view:inspector on to open a subagent." })
         return
       }
-      const trigger = document.activeElement
-      readerTrigger.current = trigger && trigger.closest("[data-agent-id]")?.getAttribute("data-agent-id") === agentId
-        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+      rememberTrigger()
       const seq = ++readSeq.current
       set({
         reader: { kind: "agent", agentId, key: `agent:${agentId}`, from: state.view },
-        inspectorTab: tab,
         files: [],
         file: "",
         text: null,
@@ -1544,21 +1559,18 @@ function usePanelState() {
         },
       )
     },
-    openMcpInspector: (mcpId: string, tab: InspectorTab = "overview") => {
+    openMcpInspector: (mcpId: string) => {
       if (!viewOn(state.data, "inspector")) {
-        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to inspect an MCP server" })
+        set({ notice: "The panel beside the list is switched off in Plugins. Switch view:inspector on to open a tool server." })
         return
       }
-      const trigger = document.activeElement
-      readerTrigger.current = trigger && trigger.closest("[data-mcp-id]")?.getAttribute("data-mcp-id") === mcpId
-        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+      rememberTrigger()
       const cached = (state.data?.mcpServers ?? []).find((m) => m.id === mcpId)
       if (cached) {
         const mcpRead = mcpPreviewFromRecord(cached)
         set({
           reader: { kind: "mcp", mcpId, key: `mcp:${mcpId}`, from: state.view },
-          inspectorTab: tab,
-          files: [],
+            files: [],
           file: cached.relativePath || cached.sourceFile,
           text: mcpRead.content,
           hookRead: null,
@@ -1572,7 +1584,6 @@ function usePanelState() {
       const seq = ++readSeq.current
       set({
         reader: { kind: "mcp", mcpId, key: `mcp:${mcpId}`, from: state.view },
-        inspectorTab: tab,
         files: [],
         file: "",
         text: null,
@@ -1594,18 +1605,15 @@ function usePanelState() {
         },
       )
     },
-    openCommandInspector: (commandId: string, tab: InspectorTab = "overview") => {
+    openCommandInspector: (commandId: string) => {
       if (!viewOn(state.data, "inspector")) {
-        set({ notice: "The inspector drawer is switched off in Plugins; switch view:inspector on to inspect a command" })
+        set({ notice: "The panel beside the list is switched off in Plugins. Switch view:inspector on to open a command." })
         return
       }
-      const trigger = document.activeElement
-      readerTrigger.current = trigger && trigger.closest("[data-command-id]")?.getAttribute("data-command-id") === commandId
-        ? { node: trigger, key: trigger.getAttribute("data-focus-key") } : null
+      rememberTrigger()
       const seq = ++readSeq.current
       set({
         reader: { kind: "command", commandId, key: `command:${commandId}`, from: state.view },
-        inspectorTab: tab,
         files: [],
         file: "",
         text: null,
@@ -1630,7 +1638,7 @@ function usePanelState() {
     openDraftFiles: (id: string, title: string) => {
       read({
         reader: { kind: "skill", pack: "", skill: title, draft: id, from: state.view },
-        inspectorTab: "rendered", files: [], file: "", hookRead: null, agentRead: null,
+        files: [], file: "", hookRead: null, agentRead: null, mcpRead: null, commandRead: null,
       }, async () => {
         const { files } = await request("packdeck.draft.read", { id }) as { files: string[] }
         const file = files.find((f) => /(?:^|\/)SKILL\.md$/.test(f)) ?? files[0] ?? ""
@@ -1640,7 +1648,7 @@ function usePanelState() {
     },
     closeReader: () => {
       readSeq.current++
-      if (state.reader?.key && readerTrigger.current) focus.current = readerTrigger.current
+      focus.current = { ...(readerTrigger.current ?? { node: null, key: null }), orHeading: true }
       readerTrigger.current = null
       set({ reader: null, sharedSwitch: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null })
     },
@@ -1687,7 +1695,8 @@ function usePanelState() {
         set({ view: "studio", thread: "", compose: "plan", reader: null, confirmPack: "", askDock: false })
         return
       }
-      set((s) => ({ askDock: !s.askDock }))
+      // The panel stands where the dock would, so the first press brings the dock out from behind it.
+      set((s) => (s.reader && !("draft" in s.reader && s.reader.draft) ? { reader: null, askDock: true } : { askDock: !s.askDock }))
     },
     keepPlan: async (current: PlanConversation) => {
       updatePlan({ current, shown: null, text: "", pasted: "" })

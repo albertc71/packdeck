@@ -12,7 +12,7 @@ import { MENU, MENU_ITEM, MEDIUM, Refusal, Sheet, SheetEnd, SMALL } from "./home
 import { isUpdatablePack } from "./hub-shared"
 import { TYPES, type LibraryKind } from "./library-model"
 import { count, grokOnly, installedPackInfo, isWholePackMember, packSwitchState, packTitle, request, type Pack, type Profile } from "./model"
-import { usePanel } from "./panel-state"
+import { usePanel, type State } from "./panel-state"
 import { PackBadge, PanelSwitch } from "./parts"
 
 function usePackCare(p: Pack | undefined) {
@@ -124,7 +124,7 @@ export function PackCare({ packId }: { packId: string }) {
 }
 
 export function RemovePack() {
-  const { state, set, run, profiles, packFor, actions } = usePanel()
+  const { state, set, run, profiles, hooks, subagents, mcpServers, commands, packFor, actions } = usePanel()
   const [refused, setRefused] = React.useState("")
   const pack = packFor(state.confirmPack)
   if (!pack) return null
@@ -132,6 +132,12 @@ export function RemovePack() {
   const holders = profiles.filter((profile) => profile.members.some((m) => m.packId === pack.id))
   const switched = state.data?.switches.some((s) => s.packId === pack.id && !pack.disabledOnSave?.includes(s.name))
   const close = () => set({ confirmPack: "" })
+  // Read before the pack goes: an open item that leaves with it closes its panel.
+  const holdsOpen = (reader: State["reader"]) => reader !== null && ("skill" in reader ? reader.pack
+    : reader.kind === "hook" ? hooks.find((h) => h.id === reader.hookId)?.packId
+    : reader.kind === "agent" ? subagents.find((a) => a.id === reader.agentId)?.packId
+    : reader.kind === "mcp" ? mcpServers.find((m) => m.id === reader.mcpId)?.packId
+    : commands.find((c) => c.id === reader.commandId)?.packId) === pack.id
   return (
     <Sheet title={`Remove ${title} from the library?`} description="Its source files stay." busy={state.busy} onClose={close}>
       {holders.length ? (
@@ -154,7 +160,7 @@ export function RemovePack() {
           void run(async () => {
             try {
               const removed = await request("packdeck.pack.remove", { pack: pack.id })
-              set((now) => ({ confirmPack: "", reader: now.reader && "pack" in now.reader && now.reader.pack === pack.id ? null : now.reader }))
+              set((now) => ({ confirmPack: "", reader: holdsOpen(now.reader) ? null : now.reader }))
               return removed
             } catch (error) { setRefused((error as Error)?.message || String(error)); throw error }
           }, `Removing ${title}`)

@@ -14,17 +14,9 @@ export function BottomMessage() {
       {state.busy && state.data && state.activity ? (
         <div role="status" data-testid="activity-status" title={state.unchecked ? "This is your library as you last saw it. Switches unlock once Packdeck has checked the files." : undefined}
           className={`${pill} pr-[18px]`}><span className="min-w-0 truncate">{state.unchecked ? "Checking…" : state.activity}</span></div>
-      ) : state.undo && !state.reader ? <UndoMessage /> : null}
+      ) : state.undo ? <UndoMessage /> : null}
     </div>
   )
-}
-
-// An open skill panel keeps the pointer and the keyboard inside it, so the message is drawn there while one is open.
-// It comes last in the panel: a panel gives its first control the focus, and focus holds the message open.
-export function PanelMessage() {
-  const { state } = usePanel()
-  if (state.busy || !state.undo) return null
-  return <div className="pointer-events-none absolute inset-x-4 bottom-5 z-30 flex justify-center"><UndoMessage /></div>
 }
 
 function UndoMessage() {
