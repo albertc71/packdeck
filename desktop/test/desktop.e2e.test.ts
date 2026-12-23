@@ -1900,6 +1900,8 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
   await tab(app2.page, "Settings");
   await app2.page.getByRole("button", { name: "Reset zoom" }).click();
   await app2.page.waitForFunction(async () => (await (window as any).packdeckZoom.get()) === 1, { timeout: 5000 });
+  await app2.page.getByRole("button", { name: "Zoom out" }).click();
+  await app2.page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "90%");
   await quit(t, app2);
 });
 
