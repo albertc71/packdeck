@@ -7,7 +7,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 
 import { FirstDone, FirstRun, StayedAsItWas } from "./first-run"
 import { agentReach } from "./home-model"
-import { AgentStack, MEDIUM, ScreenHeading, useContents, useLoaded } from "./home-parts"
+import { AgentStack, MEDIUM, MENU, MENU_ITEM, ScreenHeading, useContents, useLoaded } from "./home-parts"
 import { count, type Profile } from "./model"
 import { NeedsYou } from "./needs-you"
 import { usePanel, viewOn } from "./panel-state"
@@ -17,8 +17,6 @@ import { ProfileSyncDialog, type ProfileSyncMode } from "./profile-sync-dialog"
 import { SaveCurrentProfileDialog } from "./save-current-profile-dialog"
 
 const DECK_COLOURS = ["#4f46e5", "#0d9488", "#c2571a", "#7c3aed", "#be185d", "#0369a1"]
-export const MENU = "w-[248px] rounded-xl p-1.5"
-export const MENU_ITEM = "h-9 gap-2.5 rounded-lg px-2.5"
 
 export function Home() {
   const { state, set, profiles, profileFor } = usePanel()

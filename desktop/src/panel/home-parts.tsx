@@ -12,6 +12,8 @@ import { usePanel } from "./panel-state"
 export const MEDIUM = "h-9 rounded-[9px] px-3.5 font-[550]"
 export const SMALL = "h-8 rounded-lg px-3 text-[13px] font-[550]"
 export const BIG = "h-[46px] rounded-[11px] px-[22px] text-[15px] font-semibold"
+export const MENU = "w-[248px] rounded-xl p-1.5"
+export const MENU_ITEM = "h-9 gap-2.5 rounded-lg px-2.5"
 export const QUIET = "h-auto rounded-lg px-1 py-1 text-sm font-medium text-muted-foreground hover:bg-transparent hover:text-foreground hover:underline dark:hover:bg-transparent"
 
 export function Fold({ title, open, children }: { title: string; open?: boolean; children: React.ReactNode }) {
