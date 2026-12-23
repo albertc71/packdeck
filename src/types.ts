@@ -394,6 +394,7 @@ export interface EntityQuarantineEntry {
   isDirectory: boolean;
   isSymlink: boolean;
   symlinkTarget?: string;
+  relativeTarget?: string;
   sha256: string;
   metadata?: {
     agentKind?: AgentKind;
@@ -550,6 +551,9 @@ export interface QuarantineEntry {
   quarantinePath: string;
   isSymlink: boolean;
   symlinkTarget?: string;
+  // The text of a link written relative to its own folder, where symlinkTarget holds the full path it led to. A record
+  // saved before Packdeck kept the text has only the full path.
+  relativeTarget?: string;
   sha256: string;
   // POSIX paths relative to originalPath of inner skills already quarantined when this folder moved,
   // so restoring this folder after one of them comes back can merge around only Packdeck's own entries.

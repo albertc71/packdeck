@@ -16,7 +16,7 @@ In your settings files, it:
 
 It brings back what Packdeck moved or stashed:
 
-- folders and links quarantined in `~/.packdeck/disabled` (skills, hooks, agents and commands)
+- folders and links quarantined in `~/.packdeck/disabled` (skills, hooks, agents and commands). A link comes back with the path it was written with, relative or full. A relative link comes back with the full path if an earlier version of Packdeck switched it off, or if it leads to a folder and your Windows account cannot make symbolic links.
 - inline hooks stashed in `~/.packdeck/disabled-hooks.json`
 - installed MCP server entries stashed or disabled in `~/.packdeck/disabled-mcp.json`
 

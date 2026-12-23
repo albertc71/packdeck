@@ -90,9 +90,6 @@ export class SkillStaysOnError extends PackdeckError {
   }
 }
 
-// The full path a link is put back with. A full path stays as the person wrote it.
-const fullTarget = (link: string, text: string): string => path.isAbsolute(text) ? text : spellOut(path.dirname(link), text);
-
 const block = Buffer.allocUnsafe(1 << 20);
 
 // What in a folder cannot be read, and why. It looks at everything a copy takes, .git included, which the skill scan
@@ -248,7 +245,6 @@ export function quarantineSkill(
     }
   };
   checkFree();
-  const symlinkTarget = isSymlink ? fullTarget(skill.directory, fs.readlinkSync(skill.directory)) : undefined;
   const sha256 = hashSkill(skill.directory);
   const heldInside = isSymlink
     ? []
@@ -266,7 +262,7 @@ export function quarantineSkill(
     originalPath: skill.directory,
     quarantinePath,
     isSymlink,
-    ...(symlinkTarget ? { symlinkTarget } : {}),
+    ...(isSymlink ? readLink(skill.directory) : {}),
     sha256,
     ...(heldInside.length > 0 ? { heldInside } : {}),
   };
@@ -540,7 +536,7 @@ export function checkQuarantineRestore(
     if (checkedSet) existingDigest = writeDigest(entry.originalPath);
   }
   const destination = path.resolve(entry.originalPath);
-  const stampParts: unknown[] = [entry.id, destination, entry.quarantinePath, entry.isSymlink, entry.symlinkTarget, entry.sha256, copy];
+  const stampParts: unknown[] = [entry.id, destination, entry.quarantinePath, entry.isSymlink, entry.symlinkTarget, entry.relativeTarget, entry.sha256, copy];
   if (exists) stampParts.push(existingDigest ?? "merge");
   const stamp = JSON.stringify(stampParts);
   return { destination, stamp, copy, merge: exists, present, ...(existingDigest !== undefined ? { existingDigest } : {}) };
@@ -595,7 +591,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
         : heldIn(entry.quarantinePath);
     const staged = preparePluginCopy(path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`), stagedHolds);
     try {
-      if (entry.isSymlink) fs.symlinkSync(entry.symlinkTarget!, staged, process.platform === "win32" ? "junction" : "dir");
+      if (entry.isSymlink) putLinkBack(entry, staged, true);
       else {
         checkWriteRoute(entry.quarantinePath);
         fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true });
@@ -737,7 +733,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
   let undo: (() => void) | undefined;
   const leftovers: Leftover[] = [];
   if (entry.isSymlink) {
-    fs.symlinkSync(entry.symlinkTarget!, entry.originalPath, process.platform === "win32" ? "junction" : "dir");
+    putLinkBack(entry, entry.originalPath, true);
     const made = switchRoutes(entry.originalPath);
     undo = () => removeLink(entry.originalPath, () => made.confirm(entry.originalPath, entry.name, "link"));
   } else {
@@ -827,6 +823,27 @@ function isLink(target: string): boolean {
   } catch {
     return false;
   }
+}
+
+type LinkText = Pick<QuarantineEntry, "symlinkTarget" | "relativeTarget">;
+
+function readLink(link: string): LinkText {
+  const text = fs.readlinkSync(link);
+  return path.isAbsolute(text) ? { symlinkTarget: text } : { symlinkTarget: spellOut(path.dirname(link), text), relativeTarget: text };
+}
+
+function putLinkBack({ symlinkTarget, relativeTarget }: LinkText, place: string, folder: boolean): void {
+  if (!folder || process.platform !== "win32") return fs.symlinkSync(relativeTarget ?? symlinkTarget!, place, folder ? "dir" : "file");
+  if (relativeTarget) {
+    // A junction holds only a full path, so this was a symbolic link, which Windows does not let every account make. A
+    // junction to the same folder still works for an account that may not.
+    try {
+      return fs.symlinkSync(relativeTarget, place, "dir");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    }
+  }
+  fs.symlinkSync(symlinkTarget!, place, "junction");
 }
 
 function hashSkill(directory: string): string {
@@ -985,8 +1002,6 @@ export function checkEntityQuarantine(home: string, input: QuarantineEntityInput
     throw new PackdeckError(`Quarantine destination already exists for ${input.name}: ${quarantinePath}`, "CONFLICT");
   }
 
-  const rawLink = isSymlink ? fs.readlinkSync(target) : undefined;
-  const symlinkTarget = rawLink && fullTarget(target, rawLink);
   const sha256 = isSymlink ? "" : isDirectory ? hashSkill(target) : hashFile(target);
   if (!isSymlink && !sha256) {
     throw new PackdeckError(`Cannot quarantine ${input.name}: failed to compute SHA-256 digest`);
@@ -1005,12 +1020,12 @@ export function checkEntityQuarantine(home: string, input: QuarantineEntityInput
     quarantinePath,
     isDirectory,
     isSymlink,
-    ...(symlinkTarget ? { symlinkTarget } : {}),
+    ...(isSymlink ? readLink(target) : {}),
     sha256,
     ...(input.metadata ? { metadata: input.metadata } : {}),
   };
 
-  return { entry, confirmTarget, rawLink };
+  return { entry, confirmTarget };
 }
 
 export function quarantineEntity(
@@ -1133,11 +1148,7 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
   checkEntityRestore(entry, allowRoots);
   if (entry.isSymlink) {
     fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
-    fs.symlinkSync(
-      entry.symlinkTarget!,
-      entry.originalPath,
-      entry.isDirectory ? (process.platform === "win32" ? "junction" : "dir") : "file",
-    );
+    putLinkBack(entry, entry.originalPath, entry.isDirectory);
   } else {
     fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
     try {
@@ -1176,13 +1187,11 @@ export function checkedMove(home: string, input: QuarantineEntityInput, { enable
   if (!enabled) {
     if (quarantined) return null;
     if (held) throw new PackdeckError("another copy is already switched off", "CONFLICT");
-    const { confirmTarget, rawLink } = checkEntityQuarantine(home, input, allowRoots);
+    const { confirmTarget } = checkEntityQuarantine(home, input, allowRoots);
     return () => {
       confirmTarget();
       const entry = quarantineEntity(home, input, allowRoots);
-      // The saved record resolves a relative link for Restore. An undo must put back its original spelling.
-      const original = entry.isSymlink && rawLink ? { ...entry, symlinkTarget: rawLink } : entry;
-      return () => restoreQuarantinedEntity(home, original, allowRoots);
+      return () => restoreQuarantinedEntity(home, entry, allowRoots);
     };
   }
   if (!held && quarantined) throw new PackdeckError(`quarantined ${input.entityKind} record missing`, "NOT_FOUND");

@@ -3389,11 +3389,11 @@ export function openEngine(options: EngineOptions) {
         if (!settled) for (const done of [...appliedQuarantine].reverse()) {
           try {
             if (done.action === "quarantine") {
-              const { originalPath, name, isSymlink, symlinkTarget, quarantinePath } = done.entry;
+              const { originalPath, name, isSymlink, symlinkTarget, relativeTarget, quarantinePath } = done.entry;
               try {
                 routes.confirm(originalPath, name, "parents");
               } catch (cause) {
-                const kept = isSymlink ? `The link at ${originalPath} still needs restoring to ${symlinkTarget}.` : `The folder is at ${quarantinePath}.`;
+                const kept = isSymlink ? `The link at ${originalPath} still needs restoring to ${relativeTarget ?? symlinkTarget}.` : `The folder is at ${quarantinePath}.`;
                 throw new PackdeckError(`${name} stays switched off because Packdeck could not verify its parent folders. ${kept}`, { cause });
               }
               restoreQuarantinedSkill(base, done.entry, options.allowRoots)?.clear();
