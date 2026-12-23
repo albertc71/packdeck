@@ -320,8 +320,11 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let bindings: ReturnType<typeof engine.bindings> = [];
       let bindingsError = "";
       try { bindings = engine.bindings(); } catch (error) { bindingsError = failure(error); }
-      // Each agent's own choice of copies is more than half of a large library's answer, and no screen shows it.
-      const { harnesses: _, ...dedupe } = engine.dedupe();
+      // Each agent's own choice of copies is more than half of a large library's answer, and the screens show only the
+      // names of the skills it leaves an agent with.
+      const { harnesses, ...dedupe } = engine.dedupe();
+      const skillsLoaded = Object.fromEntries(harnesses.map(({ harness, activeItems, emittedProfileItems }) =>
+        [harness, [...new Set([...activeItems, ...emittedProfileItems].flatMap((item) => item.kind === "skill" ? [item.name] : []))].sort()]));
       return {
         packs,
         installed,
@@ -333,6 +336,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ...(stashError ? { mcpStashError: stashError } : {}),
         commands,
         dedupe,
+        skillsLoaded,
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),
         agents: engine.harnesses(),

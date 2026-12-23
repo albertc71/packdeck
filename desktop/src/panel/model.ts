@@ -109,6 +109,7 @@ export type Snapshot = {
   mcpStashError?: string
   commands?: SlashCommandRecord[]
   dedupe?: Omit<DedupeReport, "harnesses">
+  skillsLoaded?: Partial<Record<HarnessId, string[]>>
   drift?: SnapshotDrift
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]

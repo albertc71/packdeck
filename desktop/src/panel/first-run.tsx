@@ -63,11 +63,11 @@ const unreachedNote = (agents: AgentIdentity[]) => agents.length
   ? `Profiles do not reach ${nameList(agents.map((agent) => agent.display))}. ${agents.length === 1 ? "It keeps what it has" : "They keep what they have"}.` : ""
 
 export function FirstRun({ onImport }: { onImport: () => void }) {
-  const { state, installed, dedupe, packs, hooks, subagents, mcpServers, commands, agents, actions } = usePanel()
+  const { state, installed, skillsLoaded, packs, hooks, subagents, mcpServers, commands, agents, actions } = usePanel()
   const [step, setStep] = React.useState<"found" | "check">("found")
   const [other, setOther] = React.useState(false)
   const { reached, unreached } = agentReach(agents)
-  const rows = React.useMemo(() => installedCoverage(installed, dedupe), [installed, dedupe])
+  const rows = React.useMemo(() => installedCoverage(installed, skillsLoaded), [installed, skillsLoaded])
   if (step === "check") return <CheckStep rows={rows} reached={reached} unreached={unreached} onBack={() => setStep("found")} />
   const share = rows.length > 0 && reached.length > 0
   const inLibrary = new Set(packs.flatMap((pack) => pack.skills.map((skill) => skill.name))).size
@@ -219,9 +219,9 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
 }
 
 export function FirstDone({ done }: { done: { name: string; skills: string[] } }) {
-  const { state, set, dedupe, installed, agents, actions } = usePanel()
+  const { state, set, skillsLoaded, installed, agents, actions } = usePanel()
   const { reached, unreached } = agentReach(agents)
-  const rows = React.useMemo(() => loadedCoverage([...done.skills].sort((a, b) => a.localeCompare(b)), dedupe, installed), [done, dedupe, installed])
+  const rows = React.useMemo(() => loadedCoverage([...done.skills].sort((a, b) => a.localeCompare(b)), skillsLoaded, installed), [done, skillsLoaded, installed])
   const all = rows.length > 0 && reached.length > 0 && rows.every((row) => reached.every((agent) => row.have.has(agent.id)))
   return (
     <div className={page} data-testid="first-done">

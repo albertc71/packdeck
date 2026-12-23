@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { defaultHomes } from "../src/paths.ts";
+import { createSnapshotHolder } from "../src/snapshot-parts.ts";
 import { chooseMenu, confirmButton, confirmProfileImpact, openProfile, profileSwitch, reloadSteps, setup, waitForDom, type Answer } from "./panel-setup.ts";
 
 // The approved plan for a calmer app gives the intent of every test here: its new Home, its two-press first minute, and
@@ -118,7 +119,13 @@ test("with only an agent no profile can reach, the first screen promises no shar
 
 test("the last screen claims no agent when none can be reached any more", async (t) => {
   let gone = false;
-  const { doc, button } = await withSkills(t, (name, result) => (name === "packdeck.snapshot" && gone ? { ...result, agents: result.agents.map((agent: object) => ({ ...agent, profile: "none" })) } : result));
+  // An answer may carry only what changed, so the whole library is put together before its agents are taken out of reach.
+  const held = createSnapshotHolder<any>();
+  const { doc, button } = await withSkills(t, (name, result) => {
+    if (name !== "packdeck.snapshot") return result;
+    const whole = "stamp" in result ? held.take(result)! : result;
+    return gone ? { ...whole, agents: whole.agents.map((agent: object) => ({ ...agent, profile: "none" })) } : result;
+  });
   button("Save my current setup").click();
   await waitForDom(doc, "the read-only preview", () => doc.querySelector<HTMLButtonElement>('[data-focus-key="first-turn-on"]:not([disabled])'));
   gone = true;

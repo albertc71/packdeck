@@ -107,9 +107,9 @@ export function useContents() {
 
 // Which agents read each skill now, for the names given.
 export function useLoaded(names: string[]) {
-  const { dedupe, installed } = usePanel()
+  const { skillsLoaded, installed } = usePanel()
   const key = names.join("\n")
-  return React.useMemo(() => new Map(loadedCoverage(key ? key.split("\n") : [], dedupe, installed).map((row) => [row.name, row.have])), [key, dedupe, installed])
+  return React.useMemo(() => new Map(loadedCoverage(key ? key.split("\n") : [], skillsLoaded, installed).map((row) => [row.name, row.have])), [key, skillsLoaded, installed])
 }
 
 // The pressed control is gone once another screen takes its place, so the new screen's heading takes the focus and a
