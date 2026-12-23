@@ -6,6 +6,7 @@ import { ActivityIcon, CpuIcon, LayersIcon, LibraryIcon, LinkIcon, MessageSquare
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Spinner } from "@/components/ui/spinner"
 import {
   Sidebar,
   SidebarContent,
@@ -164,7 +165,15 @@ export function TopBar() {
   return (
     <header id="top" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 px-5 py-3 max-[700px]:px-3 max-[700px]:py-2">
       <div>
-        <h1 className="text-xl leading-6 font-semibold tracking-tight">{heading}</h1>
+        <div className="flex items-center gap-2.5">
+          <h1 className="text-xl leading-6 font-semibold tracking-tight">{heading}</h1>
+          {/* Beside the title, and without its word where the buttons leave no room, so the bar never wraps for it. */}
+          {state.unchecked ? (
+            <span role="status" title="This is your library as you last saw it. Switches unlock once Packdeck has checked the files." className="flex h-6 items-center gap-1.5 text-xs text-muted-foreground">
+              <Spinner className="size-3.5" /><span className="max-[940px]:sr-only">Checking…</span>
+            </span>
+          ) : null}
+        </div>
         <div className={`sub mt-0.5 text-xs text-muted-foreground ${profileView ? "max-[1120px]:hidden" : "max-[720px]:hidden"}`}>{subtitle}</div>
       </div>
       <div className="ml-auto flex flex-wrap items-center gap-2">

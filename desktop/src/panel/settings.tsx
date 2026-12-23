@@ -142,7 +142,7 @@ function SignInSteps({ signIn, address, onAddress, onPaste, onCopy, onCancel }: 
 }
 
 function KeepInTray() {
-  const { set } = usePanel()
+  const { state, set } = usePanel()
   const bridge = window.packdeckTray
   const [keep, setKeep] = React.useState<TrayKeep | null>(null)
   React.useEffect(() => {
@@ -159,7 +159,7 @@ function KeepInTray() {
         ? "Packdeck could not add its tray icon on this computer, so closing the window still quits it."
         : "After you close the window, switch profiles from the tray (the menu bar on a Mac). A profile you confirmed before switches at once; a new or changed one, or one with hooks or tool servers, opens its preview. Quit Packdeck from the tray to stop it. If your desktop shows no tray icons, leave this off."}
     >
-      <PanelSwitch checked={keep?.on === true} label="Keep Packdeck in the tray" disabled={!keep?.available} onChange={() => change(!keep?.on)} />
+      <PanelSwitch checked={keep?.on === true} label="Keep Packdeck in the tray" disabled={!keep?.available || state.unchecked} onChange={() => change(!keep?.on)} />
     </Setting>
   )
 }

@@ -23,6 +23,9 @@ contextBridge.exposeInMainWorld("packdeckRequestWithNotes", async (name: string,
   return answer.ok ? { ok: true, value: answer.value, notes: answer.notes ?? [] } : { ok: false, message: answer.message, notes: answer.notes ?? [] };
 });
 
+// As text, because the bridge would copy a large library value by value.
+contextBridge.exposeInMainWorld("packdeckLastLibrary", (): Promise<string | null> => ipcRenderer.invoke("packdeck:last-library"));
+
 contextBridge.exposeInMainWorld("packdeckPickDirectory", (defaultPath?: string): Promise<string | null> =>
   ipcRenderer.invoke("packdeck:pick-directory", defaultPath),
 );

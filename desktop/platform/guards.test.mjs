@@ -61,6 +61,8 @@ test('Linux accepts only the matching OS and source-only skips, and missing tool
       "ok 7 - a switch and each file change reach a large library's panel as changes alone, equal to a fresh read # SKIP records in a built file of the unpacked app",
       "ok 8 - after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk # SKIP records in a built file of the unpacked app, and finds the engine's process in /proc",
       'ok 9 - crew badges, Loadout, Codex states and servers switched together show what a fresh read of the files gives # SKIP records in a built file of the unpacked app',
+      'ok 10 - a relaunch shows the last library locked, then the library as it is on disk with its switches working # SKIP holds a built file of the unpacked app',
+      "ok 11 - a failed check takes the last library away, and a damaged copy or another home's is never shown # SKIP holds a built file of the unpacked app",
     ],
     never: [
       'ok 42 - another desktop journey # SKIP needs dbus-daemon and python3 with PyGObject',
