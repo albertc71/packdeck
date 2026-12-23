@@ -135,8 +135,9 @@ export function entityStateLabel(status: string): string {
 const DUPLICATE_RANK: Record<DuplicateStatus["status"], number> = {
   unique: 0,
   "symlink-alias": 1,
-  shadowed: 2,
-  "active-duplicate": 3,
+  "inactive-duplicate": 2,
+  shadowed: 3,
+  "active-duplicate": 4,
 }
 
 export function firstToggleableHookHarness(hook: HookRecord, harness?: HarnessId): HarnessId | undefined {
