@@ -23,7 +23,6 @@ import {
   SparklesIcon,
   Table2Icon,
   WebhookIcon,
-  XIcon,
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
@@ -285,26 +284,6 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       badge: "View",
       icon: <Table2Icon className="size-4 text-muted-foreground" />,
       run: () => { close(); set({ view: "skills", hubTab: "skills", skillsMode: "all", skillsLayout: "matrix", selectedKeys: [], confirmPack: "", reader: null }) },
-    },
-    {
-      id: "action:refresh",
-      kind: "action",
-      title: "Refresh",
-      subtitle: "Read the agents' skill folders again",
-      badge: "Action",
-      icon: <RefreshCwIcon className="size-4 text-muted-foreground" />,
-      writes: true,
-      run: () => { close(); latestActions.current.refresh() },
-    },
-    {
-      id: "action:all-off",
-      kind: "action",
-      title: "Turn off all skills",
-      subtitle: "Turn off every pack's skills in every agent. Packdeck asks first",
-      badge: "Action",
-      icon: <XIcon className="size-4 text-muted-foreground" />,
-      writes: true,
-      run: () => { close(); latestActions.current.allPacksOff() },
     },
     {
       id: "action:dedupe",
