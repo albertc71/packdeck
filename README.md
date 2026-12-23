@@ -131,7 +131,7 @@ Point at a skill, or reach it with Tab, to show its tick box. Tick several skill
 
 ### The Inspector
 
-Open a skill to read its files, rendered, in a drawer beside the hub. Open an agent to see its Agent Overview, with its front matter, model, tools and raw prompt.
+Open a skill to read its files, rendered, in a drawer beside the hub. If its `SKILL.md` is a link, the drawer shows the text of the file it leads to, also while the skill is switched off. It does not list other links in the skill's folder. Open an agent to see its Agent Overview, with its front matter, model, tools and raw prompt.
 
 <img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Skills hub" width="760">
 

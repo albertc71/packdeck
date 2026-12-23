@@ -138,13 +138,23 @@ export function listSkillFiles(directory: string): string[] {
   return walk(directory).map((file) => path.relative(directory, file).replaceAll("\\", "/")).sort();
 }
 
-export function readSkillFile(directory: string, relative: string): string {
-  const target = path.resolve(directory, relative);
+// movedFrom answers where the skill's folder was before a switch moved it, asked only for a link that leads nowhere: a
+// relative link that leads out of the folder still leads to its file from there.
+export function readSkillFile(directory: string, relative: string, movedFrom?: () => string | undefined): string {
+  let target = path.resolve(directory, relative);
   const root = path.resolve(directory);
   if (target !== root && !target.startsWith(root + path.sep)) {
     throw new Error("that file is outside the skill");
   }
-  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) throw new Error(`no file ${relative}`);
+  let found = fs.statSync(target, { throwIfNoEntry: false });
+  if (!found && fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    const before = movedFrom?.();
+    if (before) {
+      target = path.resolve(before, path.dirname(relative), fs.readlinkSync(target));
+      found = fs.statSync(target, { throwIfNoEntry: false });
+    }
+  }
+  if (!found?.isFile()) throw new Error(`no file ${relative}`);
   const bytes = fs.readFileSync(target);
   if (bytes.includes(0)) throw new Error(`${relative} is not text`);
   return bytes.toString("utf8");
