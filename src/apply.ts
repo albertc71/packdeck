@@ -83,7 +83,8 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
   };
   for (const profile of profiles.filter((item) => item.on)) {
     // The app reads this to open, so a skill whose folder is gone or closed must not throw here and hide every screen.
-    // It still counts under its recorded name: the copy published earlier stays for agents to load until the next switch.
+    // It still counts under its recorded name, also once a switch has left it out: the profile holds it, and loads it
+    // again when it is back.
     const kept = availableMembers(profile, packs);
     const avail = availableMembers(kept, packs, true);
     const gone = kept.members.flatMap((member) =>

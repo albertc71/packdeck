@@ -68,8 +68,10 @@ export function ensureHome(home: string): void {
 
 // A cached scan outlives its folder. Never let a replacement link turn a profile, file read or
 // duplicate comparison into access to a different tree. Keep members and the quarantine ledger intact.
-// A pack with a skill that fails the check is marked library-only, so no profile holding it can be turned on. It lists
-// only the skills that passed, which a profile already on is still written with.
+// A pack whose own folder is missing or a link, or with a skill now reached through one, is marked library-only, so no
+// profile holding it can be turned on; it lists only its other skills, which a profile already on is still written with.
+// A skill whose folder or SKILL.md is only missing or closed stays listed, as a built-in agent's does: there is nothing
+// to read there, and a profile is written without it and names it.
 function checkedSource(home: string, pack: PackRecord, requested?: (skill: SkillRecord) => boolean): PackRecord {
   if (!pack.manifestHome) return pack;
   const plain = routeLeaf(pack.source, pack.manifestHome)?.isDirectory() && !pathsOverlap(pack.source, home);
@@ -77,8 +79,9 @@ function checkedSource(home: string, pack: PackRecord, requested?: (skill: Skill
   const skills = requested ? (selected ? [selected] : []) : pack.skills;
   const safe = plain ? skills.filter((skill) => {
     const file = path.join(skill.directory, "SKILL.md");
-    return routeLeaf(file, pack.source)?.isFile() ||
-      (insideSource(file, path.join(home, "disabled", skill.rootId!)) && routeLeaf(file, home)?.isFile());
+    let last = null as fs.BigIntStats | null;
+    const leaf = routeLeaf(file, insideSource(file, path.join(home, "disabled", skill.rootId!)) ? home : pack.source, (_, stat) => { last = stat; });
+    return leaf ? leaf.isFile() : !requested && last !== null && !last.isSymbolicLink();
   }) : [];
   return { ...pack, skills: safe, ...(plain && safe.length === skills.length ? {} : { libraryOnly: true }) };
 }
@@ -977,11 +980,11 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
   return skills;
 }
 
-// Missing Agent files must block publication, not deactivation. Only filter the working copy:
+// An Agent folder that cannot be used blocks turning a profile on, never turning one off. Only filter the working copy:
 // once the source is repaired the saved profile must still name the same members.
 // When skipMissing is true (off profiles, and reports that publish nothing), members whose pack or skill is absent on
 // this computer are also skipped so an imported profile never blocks switching other profiles or updating other packs;
-// turning it on still fails naming the missing pack or skill.
+// turning it on still fails naming a missing pack or a library pack's missing skill.
 export function availableMembers(profile: Profile, packs: PackRecord[], skipMissing = false): Profile {
   const members = profile.members.filter((member) => {
     if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") {
