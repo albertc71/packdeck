@@ -279,7 +279,7 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   );
   await tick();
   assert.ok(!doc.querySelector(".inspector-drawer")?.textContent?.includes("Hook not found"), "hook inspector must not show Hook not found after script edit");
-  assert.equal(doc.querySelector<HTMLTextAreaElement>('[aria-label="Stdin JSON payload"]'), stdinBefore, "test-run tab stays mounted across hook.id rotation");
+  assert.ok(doc.querySelector('[aria-label="Stdin JSON payload"]') === stdinBefore, "test-run tab stays mounted across hook.id rotation");
   const verifyBtn = [...guardrails.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Verify saved cases");
   assert.ok(verifyBtn, "fresh preview stays visible after snapshot catches up to edited script");
 
