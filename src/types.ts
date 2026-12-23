@@ -22,6 +22,9 @@ export interface SkillRecord {
   // Where a switched-off skill's SKILL.md led while the skill was on. Set only by rootSkills, and only when it is a link
   // in a folder the switch moved, or one that leads nowhere since the switch removed the link to its folder.
   textFile?: string;
+  // An installed skill's own folder holds or links to another skill, though the scan may list that one only under a path
+  // outside the folder. Packdeck then does not move the folder.
+  holdsSkill?: boolean;
 }
 
 // A folder Packdeck could not look inside, with the system's error code.

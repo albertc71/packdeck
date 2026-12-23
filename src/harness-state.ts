@@ -57,7 +57,7 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
   }));
   const directories = normalized.map(({ dir }) => dir).sort();
   for (const parent of normalized) {
-    if (parent.rel === ".") {
+    if (parent.rel === "." || parent.skill.holdsSkill) {
       parents.add(skillKey(parent.skill.packId, parent.rel));
       continue;
     }
