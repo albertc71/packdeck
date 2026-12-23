@@ -824,6 +824,9 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
 journey("a saved profile holding a skill, a skill's file and a subagent that cannot be read stops no switch, All off or Restore, and each says what was left out", { skip: readsEverything, timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
+  // Beside Kimi Code, All off moves each skill's folder away instead of changing the agents' settings, and then names no
+  // file in it as left out.
+  for (const name of ["KIMI", "KIMI_CODE", "CONFIG_AGENTS"]) fs.rmSync(env[`PACKDECK_${name}_SKILLS`]!, { recursive: true });
   const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
   fs.mkdirSync(path.dirname(notes));
   fs.writeFileSync(notes, "---\nname: release-notes\ndescription: Drafts release notes from merged pull requests\n---\n\nList each merged pull request.\n");
@@ -847,6 +850,11 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
   const unreadable = [["the skill release-notes", notes], ["a file of the skill changelog", template], ["the subagent reviewer", reviewer]];
   for (const [, file] of unreadable) denyRead(file);
+  // The app rescans when a file changes, and refuses a switch whose preview is older than what that rescan recorded. So the
+  // first switch waits until the app shows the skill it can no longer read.
+  await tab(page, "Installed");
+  await page.getByRole("region", { name: "Skill files Packdeck could not read" }).waitFor();
+  await tab(page, "Profiles");
 
   const messages = page.locator("#messages");
   const leftOut = async (step: string) => {
