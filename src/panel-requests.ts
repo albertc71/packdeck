@@ -308,6 +308,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error" });
     });
     return reads.during(() => {
+      const subagents = engine.agents(undefined, (folder, { code }) => {
+        if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error", subagentFolder: true });
+      });
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
@@ -323,7 +326,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         installed,
         unopenedFolders: [...unopened.values()],
         hooks: engine.hooks(),
-        subagents: engine.agents(),
+        subagents,
         mcpServers: mcpServers.map((server) => ({ ...server, reach: mcpReach(server) })),
         partSummaries,
         ...(stashError ? { mcpStashError: stashError } : {}),
