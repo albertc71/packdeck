@@ -10,51 +10,11 @@ import test, { type TestContext } from "node:test";
 import { claudeInstalls } from "../src/agent-installs.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import type { CommandRunner, Homes } from "../src/types.ts";
+import type { Homes } from "../src/types.ts";
+import { agents, edit, readJson, source, writeJson } from "./agent-commands.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const ID = "pd-work@packdeck";
-const readJson = (file: string) => JSON.parse(fs.readFileSync(file, "utf8"));
-const writeJson = (file: string, value: unknown) => {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
-};
-const edit = (file: string, change: (value: any) => void) => {
-  const value = readJson(file);
-  change(value);
-  writeJson(file, value);
-};
-const source = (folder: string) => ({ source: { source: "directory", path: folder } });
-
-// The records Claude Code 2.1.356 and Codex 0.179.0 left in an offline scratch home: Claude Code notes the marketplace,
-// the install and turns the plugin on; Codex replaces the version folder in its cache, and removes it with the plugin.
-function agents(homes: Homes, refused: { agent?: string }, sent: string[]): CommandRunner {
-  return {
-    run(agent, args) {
-      sent.push(`${agent} ${args.slice(1, 3).map((arg) => (path.isAbsolute(arg) ? "<library>" : arg)).join(" ")}`);
-      if (refused.agent === agent && args[1] !== "marketplace") return { code: 1, stdout: "", stderr: "disk full" };
-      const library = path.join(homes.packdeck, "generated", "marketplace");
-      const known = path.join(homes.claude, "plugins", "known_marketplaces.json");
-      if (agent === "claude" && args[1] === "marketplace") writeJson(known, { packdeck: { ...source(library), installLocation: library } });
-      if (agent === "claude" && args[1] === "install") {
-        const [id, record] = [`${args[2]}@packdeck`, path.join(homes.claude, "plugins", "installed_plugins.json")];
-        const copy = path.join(homes.claude, "plugins", "cache", "packdeck", args[2], "0.0.0");
-        fs.cpSync(path.join(library, "plugins", args[2]), copy, { recursive: true });
-        const plugins = fs.existsSync(record) ? readJson(record).plugins : {};
-        writeJson(record, { version: 2, plugins: { ...plugins, [id]: [{ scope: "user", installPath: copy, version: "0.0.0" }] } });
-        edit(path.join(homes.claude, "settings.json"), (settings) => { settings.enabledPlugins[id] = true; });
-      }
-      if (agent === "codex") {
-        const slug = args[2].split("@")[0];
-        const plugin = path.join(library, "plugins", slug);
-        const cache = path.join(homes.codex, "plugins", "cache", "packdeck", slug);
-        fs.rmSync(cache, { recursive: true, force: true });
-        if (args[1] === "add") fs.cpSync(plugin, path.join(cache, readJson(path.join(plugin, ".codex-plugin", "plugin.json")).version), { recursive: true });
-      }
-      return { code: 0, stdout: "", stderr: "" };
-    },
-  };
-}
 
 function setup(t: TestContext, profiles = ["Work"], root = scratchFolder(t, "packdeck-agent-installs-")) {
   const homes = defaultHomes(root);
@@ -241,6 +201,17 @@ test("a home reached through a link still switches, installing every time, and r
   assert.equal(turnedOn(), true);
   engine.restore();
   assert.deepEqual(readJson(path.join(homes.packdeck, "agent-installs.json")), {});
+});
+
+// Source: the ask that Restore uninstalls the plugins this library recorded, and that a later switch still installs them.
+test("a switch after Restore installs again what Restore uninstalled", (t) => {
+  const { homes, engine, during } = setup(t);
+  const listed = () => Object.keys(readJson(path.join(homes.claude, "plugins", "installed_plugins.json")).plugins);
+  engine.on("Work");
+  assert.deepEqual(during(() => engine.restore()).sent.sort(), ["claude uninstall pd-work@packdeck", "codex remove pd-work@packdeck"]);
+  assert.deepEqual(listed(), []);
+  assert.deepEqual(during(() => engine.on("Work")).sent.sort(), [...CLAUDE, ...CODEX].sort());
+  assert.deepEqual(listed(), [ID]);
 });
 
 // Restore goes on while a failed set still waits to be put back, and it empties the list that set had changed.

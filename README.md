@@ -278,6 +278,7 @@ Restore also:
 - turns saved profiles off
 - releases individual switches that changed agent settings, but keeps your local enablement choices for saved AI Studio copies
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins))
+- uninstalls the Claude Code profile plugins it has on record for the Claude home it uses now, with Claude Code's own command, and keeps what they saved. It leaves the others and names each one Claude Code still lists, with the command that removes it (see [When Restore uninstalls a Claude Code plugin](docs/agent-commands.md#when-restore-uninstalls-a-claude-code-plugin))
 - takes Packdeck's own marketplace out of the list Claude Code keeps in `plugins/known_marketplaces.json`. It leaves an entry named `packdeck` that points to another folder. It also leaves Packdeck's own entry if `settings.json` named the same folder before Packdeck changed it, because Claude Code would add it again. It names each entry it leaves, with the command that removes it: `claude plugin marketplace remove packdeck`. That command also uninstalls that marketplace's plugins and deletes what they saved. If only `settings.json` names the folder, it tells you which line to take out. If it cannot read one of the files, it names the file for you to repair.
 - takes back every yes for hooks and tool servers, and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts))
 - removes the generated plugin of each profile you deleted or renamed, if it still matches what Packdeck wrote, and names it if it does not
@@ -1028,7 +1029,7 @@ Turning the setting off restores the previous installed-plugin setting in Claude
 
 Packdeck turns plugins on and off in Claude Code through its settings only. It asks Claude Code to install a profile's plugin only when that profile [needs it](docs/agent-commands.md#when-packdeck-runs-an-agent-command), so most switches run no command. It does not run Antigravity commands.
 
-For Codex, Packdeck installs enabled profile plugins from its local marketplace, also only when they need it, and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed. Restoring Codex installs requires agent commands.
+For Codex, Packdeck installs enabled profile plugins from its local marketplace, also only when they need it, and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed, and the Claude Code ones it recorded. Restoring Codex installs requires agent commands; for Claude Code, Restore without them names the commands to run instead.
 
 For Grok, Packdeck publishes each switched-on profile plugin to `$GROK_HOME/plugins/` and enables it in `config.toml` itself (see [Agents and folders](#agents-and-folders)). It does not remove any Grok plugins installed by an earlier version.
 
