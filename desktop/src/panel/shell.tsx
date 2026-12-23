@@ -167,10 +167,10 @@ export function TopBar() {
       <div>
         <div className="flex items-center gap-2.5">
           <h1 className="text-xl leading-6 font-semibold tracking-tight">{heading}</h1>
-          {/* Beside the title and no taller than it, so the bar never changes height when the check ends. */}
+          {/* Beside the title, and without its word where the buttons leave no room, so the bar never wraps for it. */}
           {state.unchecked ? (
             <span role="status" title="This is your library as you last saw it. Switches unlock once Packdeck has checked the files." className="flex h-6 items-center gap-1.5 text-xs text-muted-foreground">
-              <Spinner className="size-3.5" />Checking…
+              <Spinner className="size-3.5" /><span className="max-[940px]:sr-only">Checking…</span>
             </span>
           ) : null}
         </div>
