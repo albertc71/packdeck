@@ -323,3 +323,143 @@ test("with an agent's own folder closed, the app still shows a profile that hold
     assert.deepEqual({ profiles: profiles(), files: agentFiles() }, before, `opened again: ${folder}`);
   }
 });
+
+// Intent: a report that Cursor's skill suite, which holds the skill suite/lint, could be switched off once suite/lint was
+// closed. The scan then no longer sees the inner skill, so the whole folder was moved and a link to suite/lint in Claude
+// Code's skills folder led nowhere. Switching a skill off must never move a folder that holds a closed one, and must name
+// the folder that stopped it. The maintainer's ruling on two skills that link to one closed folder: both stay until it
+// opens, whichever is scanned first.
+// Bounded check of that rule on the real engine: every combination of five folders inside the skills below or linked from
+// them, with one beside them, and all six open, by every way Packdeck has to switch a skill off, for each skill alone and
+// for all at once.
+test("whichever folders inside a skill are closed, no way of switching a skill off moves a folder that holds a closed one, and each names it", { skip: readsEverything }, (t) => {
+  const { homes, engine, shared, root, skill, link } = setup(t);
+  const [claude, cursor] = ["claude", "cursor"].map(root);
+  // The scan visits a folder once, under the first path it meets. One of these two links to a folder inside a skill is
+  // made before the skills and one after, so that whichever order the system lists them in, one is met before the skill.
+  link(path.join(cursor, "release-notes", "examples"), path.join(cursor, "a-first"));
+  const suite = skill(path.join(cursor, "suite"), "suite", "Runs every check the project has");
+  const lint = skill(path.join(suite, "lint"), "suite:lint", "Runs the linter alone");
+  const linked = link(lint, path.join(claude, "lint"));
+  const review = skill(path.join(cursor, "code-review"), "code-review", "Reviews a pull request for regressions");
+  const notes = skill(path.join(cursor, "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
+  const [scripts, api, examples, templates, drafts] = [path.join(review, "scripts"), path.join(review, "reference", "api"), path.join(notes, "examples"), path.join(shared, "templates"), path.join(cursor, "drafts")];
+  for (const folder of [scripts, api, examples, templates, drafts]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "example.md"), "Read this before you start.\n");
+  }
+  // Both skills link to one folder outside them, and each to a folder inside the other.
+  const [notesTemplates, reviewTemplates] = [notes, review].map((folder) => link(templates, path.join(folder, "templates")));
+  const [notesApi, reviewExamples] = [link(api, path.join(notes, "api")), link(examples, path.join(review, "examples"))];
+  link(api, path.join(cursor, "z-last"));
+  engine.scan();
+
+  const folders = [lint, scripts, api, examples, templates];
+  // Each skill with the folders inside it or linked from it, as closed and as the message must name them. No skill holds
+  // drafts.
+  const skills = [
+    { name: "suite", directory: suite, holds: [[lint, lint]] },
+    { name: "code-review", directory: review, holds: [[scripts, scripts], [api, api], [examples, reviewExamples], [templates, reviewTemplates]] },
+    { name: "release-notes", directory: notes, holds: [[examples, examples], [api, notesApi], [templates, notesTemplates]] },
+  ];
+  const pack = "installed:cursor";
+  type Asked = typeof skills;
+  const one = (switchOff: (item: { packId: string; relativePath: string; name: string }) => { effects: string[] }) =>
+    (asked: Asked) => switchOff({ packId: pack, relativePath: asked[0].name, name: asked[0].name });
+  const alone: Record<string, (asked: Asked) => { effects: string[] }> = {
+    "the skill's switch": one(({ packId, relativePath }) => engine.toggleInstalledSkill({ packId, relativePath, enabled: false })),
+    "the switch for Cursor": one(({ packId, relativePath }) => engine.toggleInstalledSkill({ packId, relativePath, harness: "cursor", enabled: false })),
+    "skill off": one(({ packId, name }) => engine.skillSwitch(name, false, packId)),
+    "skill off --harness cursor": one(({ packId, name }) => engine.skillSwitch(name, false, packId, { harness: "cursor" })),
+    "skill off --harness all": one(({ packId, name }) => engine.toggleInstalledMany({ names: [name], pack: packId, harness: "all", enabled: false })),
+    "a switch by path": one((item) => engine.skillSwitchMany([{ ...item, enabled: false }])),
+  };
+  const together: typeof alone = {
+    "Disable for the selected skills": (asked) => engine.toggleInstalledMany({ items: asked.map(({ name }) => ({ packId: pack, relativePath: name })), enabled: false }),
+    "Disable for Cursor": (asked) => engine.toggleInstalledMany({ items: asked.map(({ name }) => ({ packId: pack, relativePath: name, harness: "cursor" })), enabled: false }),
+    "pack off": () => engine.packSwitch(pack, false),
+    "Turn off all skills": () => engine.allPacksOff(),
+  };
+
+  let tried = 0;
+  const closings = Array.from({ length: 2 ** folders.length }, (_, step) => [drafts, ...folders.filter((_, index) => step & (1 << index))]);
+  for (const shut of [...closings, []]) {
+    closed(shut, () => {
+      const attempt = (route: string, asked: Asked, switchOff: (asked: Asked) => { effects: string[] }) => {
+        const label = `${route}, ${asked.map(({ name }) => name).join(" and ")}, closed: ${shut.map((folder) => path.basename(folder)).join(", ") || "none"}`;
+        let said: string;
+        try { said = switchOff(asked).effects.join("\n"); } catch (error) { said = (error as Error).message; }
+        const moved = skills.filter(({ directory }) => !fs.existsSync(directory)).map(({ name }) => name);
+        const linkLeads = fs.lstatSync(linked).isSymbolicLink() && fs.existsSync(lint);
+        // Put back before anything is asserted, because a closed folder can be opened again only where it was.
+        if (moved.length) engine.toggleInstalledMany({ names: moved, pack, enabled: true });
+        const stopped = (item: Asked[number]) => item.holds.filter(([folder]) => shut.includes(folder)).map(([, name]) => name);
+        assert.deepEqual(moved, asked.filter((item) => item.name !== "suite" && !stopped(item).length).map(({ name }) => name), `moved by ${label}`);
+        assert.ok(linkLeads, `Claude Code's link still leads to suite/lint after ${label}`);
+        const named = said.split("\n").filter((line) => line.startsWith("Packdeck could not open ")).flatMap((line) => [...line.matchAll(/(?:open|or) (.+?) \((?:EACCES|EPERM)\)/g)].map((match) => match[1]));
+        assert.deepEqual(named.sort(), asked.flatMap(stopped).sort(), `named by ${label}: ${said}`);
+        tried += 1;
+      };
+      for (const [route, switchOff] of Object.entries(alone)) for (const item of skills) attempt(route, [item], switchOff);
+      for (const [route, switchOff] of Object.entries(together)) attempt(route, skills, switchOff);
+    });
+  }
+  assert.equal(tried, 33 * (6 * 3 + 4));
+});
+
+// Intent: the same rule, with README.md's "Each agent has its own switch there": an agent that switches a skill in its own
+// settings moves no folder, so a closed one does not keep it from being switched.
+test("a shared skill holding a closed folder is switched off for the agent with a setting, stays on for the one that would move it, and says why", { skip: readsEverything }, (t) => {
+  const { homes, engine, root, skill } = setup(t);
+  fs.mkdirSync(path.join(homes.userHome!, ".kimi"));
+  const deploy = skill(path.join(root("agents"), "deploy-checks"), "deploy-checks", "Runs the checks a deploy needs");
+  const hosts = path.join(deploy, "hosts");
+  fs.mkdirSync(hosts);
+  engine.scan();
+  const target = { packId: "installed:agents", relativePath: "deploy-checks" };
+  const states = () => Object.fromEntries(engine.installed().find((item) => item.relativePath === "deploy-checks")!.states.map((state) => [state.harness, `${state.status}${state.canToggle ? "" : ", locked"}`]));
+  const codex = path.join(homes.codex, "config.toml");
+
+  closed([hosts], () => {
+    assert.throws(() => engine.toggleInstalledSkill({ ...target, harness: "kimi", enabled: false }), (error: Error) => error.message.includes(`${hosts} (`));
+    assert.equal(fs.existsSync(codex), false, "a refused switch writes no setting");
+    const { effects } = engine.toggleInstalledSkill({ ...target, enabled: false });
+    assert.equal(effects.filter((line) => line.includes(`${hosts} (`) && line.startsWith("Packdeck could not open")).length, 1, effects.join("\n"));
+    assert.ok(fs.existsSync(deploy), "the shared folder stays");
+    assert.deepEqual(states(), { codex: "off-packdeck", kimi: "on, locked" });
+    assert.deepEqual(engine.toggleInstalledSkill({ ...target, enabled: true }).effects.filter((line) => line.startsWith("Packdeck could not open")), [], "switching on moves nothing, so nothing stopped it");
+    assert.deepEqual(states(), { codex: "on", kimi: "on, locked" });
+    assert.deepEqual(engine.toggleInstalledMany({ items: [{ ...target, harness: "codex" }], enabled: false }).effects.filter((line) => line.startsWith("Packdeck could not open")), [], "Codex alone is switched, and no folder was asked to move");
+  });
+  engine.toggleInstalledSkill({ ...target, harness: "kimi", enabled: false });
+  assert.equal(fs.existsSync(deploy), false, "once the folder opens, the skill is moved as before");
+});
+
+test("a skill Grok's own settings keep off still names the closed folder that keeps it on for Cursor", { skip: readsEverything }, (t) => {
+  const { homes, engine, root, skill } = setup(t);
+  fs.mkdirSync(homes.grok, { recursive: true });
+  fs.writeFileSync(path.join(homes.grok, "config.toml"), '[skills]\nignore = ["suite"]\n');
+  const lint = skill(path.join(skill(path.join(root("cursor"), "suite"), "suite", "Runs every check the project has"), "lint"), "suite:lint", "Runs the linter alone");
+
+  closed([lint], () => {
+    assert.deepEqual(engine.installed().find((item) => item.relativePath === "suite")!.states.map((state) => state.harness).sort(), ["cursor", "grok"]);
+    assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "suite", enabled: false }), (error: Error) => error.message.includes(`${lint} (`));
+  });
+});
+
+test("a linked skill is still switched off while a folder it leads to holds a closed one, because only its link is moved", { skip: readsEverything }, (t) => {
+  const { engine, shared, root, skill, link } = setup(t);
+  const style = skill(path.join(shared, "house-style"), "house-style", "Applies the team's writing style");
+  const rules = path.join(style, "rules");
+  fs.mkdirSync(rules);
+  const linked = link(style, path.join(root("cursor"), "house-style"));
+  const target = { packId: "installed:cursor", relativePath: "house-style" };
+
+  closed([rules], () => {
+    engine.toggleInstalledSkill({ ...target, enabled: false });
+    assert.equal(fs.existsSync(linked), false);
+    assert.ok(fs.existsSync(path.join(style, "SKILL.md")), "the folder the link led to stays");
+    engine.toggleInstalledSkill({ ...target, enabled: true });
+    assert.ok(fs.existsSync(path.join(linked, "SKILL.md")));
+  });
+});

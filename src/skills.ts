@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES, type FrontMatter } from "./front-matter.ts";
-import type { HarnessId, QuarantineEntry, SkillRecord } from "./types.ts";
+import type { HarnessId, QuarantineEntry, SkillRecord, UnopenedFolder } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
 
@@ -43,7 +43,15 @@ export function discoverSkills(
     if (!isGone(error)) options?.unopened?.(root, error as NodeJS.ErrnoException);
     return skills;
   }
-  for (const file of walk(root, followLinks, check, options)) {
+  let metClosed = false;
+  const files = walk(root, followLinks, check, {
+    ...options,
+    unopened: (directory, error) => {
+      metClosed = true;
+      options?.unopened?.(directory, error);
+    },
+  });
+  for (const file of files) {
     check?.();
     if (file !== "SKILL.md" && !file.endsWith(`${path.sep}SKILL.md`)) continue;
     const directory = path.dirname(file);
@@ -69,6 +77,12 @@ export function discoverSkills(
     }
     const link = linkInfo(root, directory);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
+    // Only a skill installed in a root is ever moved, and switching a linked one off takes away its link alone.
+    // Its folder is walked by itself, because the walk above reports a folder that two skills reach under only one of them.
+    const unopenedInside: UnopenedFolder[] = [];
+    if (metClosed && options?.rootId && !link.isSymlink) {
+      walk(directory, followLinks, check, { unopened: (folder, error) => unopenedInside.push({ path: folder, code: error.code ?? "error" }) });
+    }
     skills.push({
       packId,
       name,
@@ -82,6 +96,7 @@ export function discoverSkills(
       ...(system ? { system: true } : {}),
       ...(options?.harnesses ? { harnesses: options.harnesses } : {}),
       ...(unreadable ? { unreadable } : {}),
+      ...(unopenedInside.length ? { unopenedInside } : {}),
     });
   }
   skills.sort((left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory));
@@ -96,6 +111,13 @@ export function isGone(error: unknown): boolean {
 // Why Packdeck lists an unreadable skill but does nothing with it.
 export function unreadableDetail(skill: { directory: string; unreadable?: string }): string {
   return `Packdeck could not read ${path.join(skill.directory, "SKILL.md")} (${skill.unreadable}), so it leaves this skill alone`;
+}
+
+// Why Packdeck leaves a skill's folder where it is while one inside it is closed, or undefined when none is.
+export function unopenedInsideDetail(skill: { unopenedInside?: UnopenedFolder[] }): string | undefined {
+  const folders = skill.unopenedInside;
+  if (!folders?.length) return undefined;
+  return `Packdeck could not open ${folders.map((folder) => `${folder.path} (${folder.code})`).join(" or ")}, so it does not move the folder that holds ${folders.length === 1 ? "it" : "them"}`;
 }
 
 // Looked at afresh for every skill: a switch moves the folder by what this says, and a parent can become a link
