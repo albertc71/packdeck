@@ -22,7 +22,7 @@ export function PanelShell({ name, children }: { name: string; children: React.R
   return (
     <>
       <div className="flex items-start gap-2 pt-4 pr-3 pb-1 pl-[18px]">
-        <h2 id="item-panel-name" className="min-w-0 flex-1 pt-0.5 text-lg leading-7 font-[650] tracking-[-.01em] [overflow-wrap:anywhere]">{name}</h2>
+        <h2 id="item-panel-name" title={name} className="mt-0.5 line-clamp-2 min-w-0 flex-1 text-lg leading-7 font-[650] tracking-[-.01em] [overflow-wrap:anywhere]">{name}</h2>
         <Button variant="ghost" size="icon" className="size-8 shrink-0 rounded-lg" aria-label="Close panel" data-focus-key="close-inspector" onClick={actions.closeReader}><XIcon /></Button>
       </div>
       <div className="doc-scroll min-h-0 flex-1 overflow-auto px-[18px] pb-6">{children}</div>
@@ -188,14 +188,16 @@ export function Approval({ kind, part, activeIn, canAllow, canTakeBack, onAllow,
   )
 }
 
-// Every agent the person has gets a line, so one that never sees this item says so instead of being left out.
-export function AgentsPart({ lines, note, children }: { lines: AgentLine[]; note?: string; children?: React.ReactNode }) {
+// Any agent can be given a skill, so a skill's panel also names the person's agents that do not have it. The other types
+// work in only some agents, where naming the rest would suggest they could be added there.
+export function AgentsPart({ lines, everyAgent, note, children }: { lines: AgentLine[]; everyAgent?: boolean; note?: string; children?: React.ReactNode }) {
   const { state, agents } = usePanel()
   const busy = state.busy || state.readerRefreshing
-  const without = agents.filter((agent) => agent.folderFound && !agent.paused && agent.id !== "custom" && !lines.some((line) => line.harness === agent.id))
+  const without = !everyAgent ? [] : agents.filter((agent) => agent.folderFound && !agent.paused && agent.id !== "custom" && !lines.some((line) => line.harness === agent.id))
   const name = (id: string) => agents.find((agent) => agent.id === id)?.display ?? id
+  if (!lines.length && !without.length && !note && !children) return null
   return (
-    <Part id="agents" title="Agents" note={note}>
+    <Part id="agents" title="Agents">
       <ul aria-label="Agents" className="grid gap-1">
         {lines.map((line) => (
           <li key={line.harness} data-agent-line={line.harness} className="flex min-h-9 items-center gap-2.5">
@@ -214,6 +216,7 @@ export function AgentsPart({ lines, note, children }: { lines: AgentLine[]; note
           </li>
         ))}
       </ul>
+      {note ? <p>{note}</p> : null}
       {children}
     </Part>
   )

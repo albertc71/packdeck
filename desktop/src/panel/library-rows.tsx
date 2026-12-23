@@ -23,7 +23,6 @@ const Busy = React.createContext(false)
 export const PREFIX: Record<LibraryKind, string> = { skills: "skill", hooks: "hook", agents: "agent", mcp: "mcp", commands: "command" }
 const ITEM_ATTRIBUTE: Record<LibraryKind, string> = { skills: "data-skill-key", hooks: "data-hook-id", agents: "data-agent-id", mcp: "data-mcp-id", commands: "data-command-id" }
 
-
 export function openEntry(actions: Actions, entry: LibraryEntry) {
   if (entry.kind === "skills") actions.openReader(entry.packId, entry.name, entry.record.relativePath, entry.key, entry.record.skill.studioKey)
   else if (entry.kind === "hooks") actions.openHookInspector(entry.key)
@@ -71,7 +70,7 @@ const above = "relative z-10"
 // Without a pointer that hovers, such as a touch screen, there is no way to ask, so it always shows.
 const onRequest = "opacity-0 group-hover/item:opacity-100 group-has-focus-visible/item:opacity-100 [@media(hover:none)]:opacity-100"
 
-function EntryControl({ entry, latestActions }: { entry: LibraryEntry } & Pick<Shared, "latestActions">) {
+function EntryControl({ entry, tile, latestActions }: { entry: LibraryEntry; tile: boolean } & Pick<Shared, "latestActions">) {
   const busy = React.useContext(Busy)
   const { control } = entry
   if (control.type === "switch") {
@@ -81,27 +80,30 @@ function EntryControl({ entry, latestActions }: { entry: LibraryEntry } & Pick<S
   if (control.type === "waits") {
     return (
       <>
-        <Pill tone="warn">{control.text}</Pill>
+        {tile ? null : <Pill tone="warn">{control.text}</Pill>}
         <Button variant="outline" size="sm" className={`${above} h-8 rounded-lg px-3 text-[13px] font-[550]`} aria-label={`Review ${entry.name}`} data-focus-key={`${PREFIX[entry.kind]}-review:${entry.key}`} onClick={() => openEntry(latestActions.current, entry)}>Review</Button>
       </>
     )
   }
   if (control.type === "allowed") return <Pill tone="ok">Allowed</Pill>
   if (control.type === "refused") return <Pill tone="bad" title={control.why}>Refused</Pill>
-  return <Pill tone="plain" title={control.why}>{control.text}</Pill>
+  return <Pill tone="plain" title={control.why} className={tile ? "shrink!" : ""}>{control.text}</Pill>
 }
 
 type ItemProps = Shared & { entry: LibraryEntry; tile: boolean; selected: boolean; open: boolean; position: number; size: number }
 
-function Line({ entry, id, tile }: { entry: LibraryEntry; id: string; tile: boolean }) {
-  return <span id={id} title={entry.line} className={`${LINE} ${tile ? "line-clamp-2 [overflow-wrap:anywhere]" : "truncate"}`}>{entry.line}</span>
-}
-const LINE = "block min-h-[18px] text-[13px] leading-[18px] text-muted-foreground"
+// A tile's bottom line has room for its icons, Test and switch alone, so what is wrong takes its description's second line.
+const tileNote = (entry: LibraryEntry) => [entry.control.type === "waits" ? entry.control.text : "", entry.trouble?.text].filter(Boolean).join(" · ")
 
-// A skill's own description is read when its row is drawn. Until then, and when it has none, the row says where it is.
+function Line({ entry, id, tile }: { entry: LibraryEntry; id: string; tile: boolean }) {
+  return <span id={id} title={entry.line} className={`min-h-[18px] text-[13px] leading-[18px] text-muted-foreground ${tile && !tileNote(entry) ? "line-clamp-2 [overflow-wrap:anywhere]" : "block truncate"}`}>{entry.line}</span>
+}
+
+// A skill's own description is read when its row is drawn. The line stays empty until then, so no other words come and
+// go in it. A skill with no description says where it is.
 function SkillLine({ entry, id, tile }: { entry: Extract<LibraryEntry, { kind: "skills" }>; id: string; tile: boolean }) {
   const said = useDescription(entry.packId, entry.name, entry.record.relativePath, entry.record.skill.studioKey)
-  return <Line entry={said ? { ...entry, line: said } : entry} id={id} tile={tile} />
+  return <Line entry={{ ...entry, line: said === undefined ? "" : said || entry.line }} id={id} tile={tile} />
 }
 
 const Item = React.memo(function Item({ entry, tile, details, selected, open, position, size, set, latestActions, labels }: ItemProps) {
@@ -118,11 +120,12 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       className={`z-10 size-[17px] before:absolute before:-inset-x-2 before:-inset-y-5 data-checked:border-brand data-checked:bg-brand data-checked:text-background dark:data-checked:bg-brand ${onRequest} group-data-picking/list:opacity-100 ${tile ? "absolute! top-3.5 right-3.5 before:-inset-2" : "absolute! top-5 -left-[25px]"}`}
     />
   )
+  const note = tile ? tileNote(entry) : ""
   const name = (
     <span className={`block min-w-0 flex-1 ${tile ? "w-full" : ""}`}>
       <button
         type="button"
-        title={entry.name}
+        title={entry.kind === "hooks" ? entry.record.name : entry.name}
         aria-describedby={`${id}-line`}
         aria-expanded={open}
         data-focus-key={`${PREFIX[entry.kind]}-inspect:${entry.key}`}
@@ -132,10 +135,11 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
         {entry.name}
       </button>
       {entry.kind === "skills" ? <SkillLine entry={entry} id={`${id}-line`} tile={tile} /> : <Line entry={entry} id={`${id}-line`} tile={tile} />}
+      {note ? <span title={entry.trouble?.why} className="block truncate text-[13px] leading-[18px] font-medium text-warning-foreground">{note}</span> : null}
       {details ? <EntryFacts entry={entry} labels={labels} /> : null}
     </span>
   )
-  const trouble = entry.trouble ? <Pill tone="warn" title={entry.trouble.why}>{entry.trouble.text}</Pill> : null
+  const trouble = entry.trouble && !tile ? <Pill tone="warn" title={entry.trouble.why}>{entry.trouble.text}</Pill> : null
   const test = testable ? (
     <Button
       variant="outline"
@@ -150,7 +154,7 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       Test
     </Button>
   ) : null
-  const control = <EntryControl entry={entry} latestActions={latestActions} />
+  const control = <EntryControl entry={entry} tile={tile} latestActions={latestActions} />
   const place = { [ITEM_ATTRIBUTE[entry.kind]]: entry.key, "data-item": entry.key, "aria-setsize": size, "aria-posinset": position }
   return tile ? (
     <div role="listitem" {...place} style={{ height: tileHeight(details) }}
@@ -158,8 +162,8 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
       {tick}
       {name}
       <span className="flex min-h-8 min-w-0 items-center gap-2">
-        <AgentStack agents={agents} off={!entry.on} max={trouble ? 3 : 5} className="mr-auto" />
-        {trouble}{test}{control}
+        <AgentStack agents={agents} off={!entry.on} max={entry.control.type === "fixed" || (entry.control.type === "switch" && entry.control.locked) ? 3 : 4} className="mr-auto" />
+        {test}{control}
       </span>
     </div>
   ) : (

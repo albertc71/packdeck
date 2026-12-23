@@ -39,7 +39,7 @@ export function AgentInspector({ agentId }: { agentId: string }) {
         <Button variant="outline" className={MEDIUM} data-focus-key="inspector-test-terminal" data-testid="inspector-test-terminal" onClick={() => actions.openTerminalTest({ kind: "agent", id: agent.id })}><TerminalIcon data-icon="inline-start" />Test in terminal</Button>
       </Doings>
       <AgentsPart lines={agent.states.map((s) => ({
-        harness: s.harness, on: s.status === "on", text: [entityStateLabel(s.status), s.detail].filter(Boolean).join(" · "),
+        harness: s.harness, on: s.status === "on", text: library ? "Follows your profiles" : [entityStateLabel(s.status), s.detail].filter(Boolean).join(" · "),
         label: `Toggle ${agent.name} for ${labels[s.harness] ?? s.harness}`,
         onToggle: s.canToggle && !library ? () => actions.toggleAgentEntity(agent.id, s.status !== "on", s.harness) : null,
         ...(library ? { fixed: "Follows your profiles" } : {}),

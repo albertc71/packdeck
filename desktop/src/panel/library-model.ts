@@ -3,7 +3,7 @@
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
   agentCanDirectToggle, agentIsOn, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, hookCanDirectToggle, hookIsOn, hookTagKey,
-  hubTabShown, mcpCanDirectToggle, mcpIsOn, mcpTagKey, readerless,
+  hookTitle, hubTabShown, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
 import type { HubTab } from "./panel-state"
@@ -115,9 +115,9 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
   const unread = Boolean(item.installed && readerless(item))
   const on = item.isOn && !idle && !unread
   return {
-    kind: "skills", record: item, key: item.key, name: item.name, packId: item.packId, line: item.compactPath,
+    kind: "skills", record: item, key: item.key, name: item.name, packId: item.packId, line: item.installed ? item.compactPath : `From ${item.packTitle}`,
     agents: agentsShown(item.harnesses, item.states, on), on,
-    control: { type: "switch", on: item.isOn, locked: !item.canToggle, idle },
+    control: { type: "switch", on: item.isOn, locked: !item.canToggle, idle, ...(unread ? { why: NO_READER_NOTE } : {}) },
     waits: false,
     trouble: item.installed?.unreadable ? { text: "Can't be read" } : loadsTwice(duplicate), duplicate,
     tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
@@ -129,7 +129,7 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
 export function hookEntry(hook: HookRecord, tags: string[], labels: Record<string, string>): LibraryEntry {
   const on = hookIsOn(hook)
   return {
-    kind: "hooks", record: hook, key: hook.id, name: hook.name, packId: hook.packId, line: hookLine(hook),
+    kind: "hooks", record: hook, key: hook.id, name: hookTitle(hook), packId: hook.packId, line: hookLine(hook),
     agents: agentsShown(hook.harnesses, hook.states, on), on,
     control: hook.enforced ? { type: "fixed", text: "Always on", ...(hook.policyReason ? { why: hook.policyReason } : {}) }
       : hook.sourceKind === "library" ? approvalControl(hook)
@@ -218,14 +218,15 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
     if (quarantined && (status === "quarantined" || (status === "off" && agent === "all"))) return true
     if (status === "on") return entry.on && states.some((s) => isOnState(s.status))
     if (status === "idle") return entry.control.type === "switch" && entry.control.idle
-    if (status === "off") return states.some((s) => isOffState(s.status))
+    if (status === "off") return states.some((s) => isOffState(s.status)) || (agent === "all" && Boolean(entry.record.savedOff))
     return states.some((s) => s.status === (status === "external-off" ? "off-external" : "quarantined"))
   }
   if (entry.kind === "hooks" || entry.kind === "mcp") {
     // One agent can still load an old copy of a part that has no current yes, so its own state wins over the part's.
     const approval = (agent === "all" ? undefined : states[0]?.status) ?? entry.record.approvalStatus
     if (status === "refused") return Boolean(entry.record.refused) || entry.record.approvalStatus === "refused"
-    if (status === "needs-approval") return entry.record.sourceKind === "library" && (approval === "needs-yes" || approval === "changed" || approval === "still-active")
+    // Over every agent this keeps what the type's dot counts, so pressing it always finds what waits.
+    if (status === "needs-approval") return agent === "all" ? entry.waits : entry.record.sourceKind === "library" && (approval === "needs-yes" || approval === "changed")
     if (status === "moved") return Boolean(entry.record.stashed || (entry.kind === "hooks" && entry.record.quarantined))
     if (status === "enforced") return entry.kind === "hooks" && Boolean(entry.record.enforced)
     if (entry.record.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")

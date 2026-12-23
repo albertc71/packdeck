@@ -17,7 +17,8 @@ import type { Holder } from "./skill-switches"
 
 type Note = { text: string; quiet?: boolean; locked?: boolean }
 type Member = { packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }
-type Batch = { on: (() => void) | null; off: (() => void) | null; notes: Note[]; members: (profile: Profile) => Member[] }
+// everyAgent: switching for the one agent chosen in the filters would move a folder other agents read as well.
+type Batch = { on: (() => void) | null; off: (() => void) | null; notes: Note[]; everyAgent?: boolean; members: (profile: Profile) => Member[] }
 type Picked<K extends LibraryKind> = Array<Extract<LibraryEntry, { kind: K }>["record"]>
 
 function skillBatch(items: Picked<"skills">, all: LibraryEntry[], selected: Set<string>, only: HarnessId | undefined, { state, actions, enabled }: Panel): Batch {
@@ -85,6 +86,7 @@ function skillBatch(items: Picked<"skills">, all: LibraryEntry[], selected: Set<
     on: some || restoreTargets.length ? () => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets, ...unreadTargets], libraryTargets, true) : null,
     off: some ? () => actions.toggleSkillsBatch([...installedTargets, ...unreadTargets], libraryTargets, false) : null,
     notes,
+    everyAgent: shared > 0,
     members: () => items.filter((item) => !grokOnly(item.pack) && !item.pack.libraryOnly && !item.system)
       .map((item) => ({ packId: item.packId, skillName: item.name, ...(item.relativePath ? { relativePath: item.relativePath } : {}) })),
   }
@@ -185,7 +187,7 @@ export function SelectionBar({ kind, entries, shown }: { kind: LibraryKind; entr
           <span role="status" className="mr-1 text-sm font-semibold">{`${picked.length} selected`}{hidden ? <span className="font-normal text-muted-foreground">{` (including ${hidden} hidden)`}</span> : null}</span>
           <Button variant="ghost" className={`${SMALL} px-2`} disabled={!shown.length} title="Select what the list shows now, and nothing else" onClick={() => set({ selectedKeys: shown.map((entry) => entry.key) })}>Select shown</Button>
           <span className="ml-auto" />
-          {only ? <span className="text-[13px] text-muted-foreground">{`${labels[only] ?? only} only`}</span> : null}
+          {only && !batch.everyAgent ? <span className="text-[13px] text-muted-foreground">{`${labels[only] ?? only} only`}</span> : null}
           <Button variant="outline" className={SMALL} disabled={busy || !batch.on} onClick={() => batch.on?.()}>Turn on</Button>
           <Button variant="outline" className={SMALL} disabled={busy || !batch.off} onClick={() => batch.off?.()}>Turn off</Button>
           <TagPicked disabled={busy || !picked.length} onAdd={(add) => actions.batchTags(picked.map((entry) => entry.tagKey), { add })} />

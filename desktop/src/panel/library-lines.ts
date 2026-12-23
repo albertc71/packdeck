@@ -11,8 +11,6 @@ const MIN_TILE = 224
 const HEADING = 60
 const DETAILS = 24
 
-export type LineSizes = { tiles: boolean; columns: number; details: boolean }
-
 export const lineHeight = (line: LibraryLine, details: boolean) =>
   line.type === "group" ? HEADING : line.type === "row" ? ROW + (details ? DETAILS : 0) : TILE + GAP + (details ? DETAILS : 0)
 export const tileHeight = (details: boolean) => TILE + (details ? DETAILS : 0)
