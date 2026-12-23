@@ -69,7 +69,7 @@ function movable(t: TestContext, root: string, skill: (folder: string, name: str
     return () => { for (const open of reopen) open(); };
   };
   const ways: Way[] = ["there", "folder deleted", "folder closed", ...(canLinkFiles(t, root) ? ["linked file deleted" as const] : [])];
-  return { put, go, pairs: ways.flatMap((one, index) => ways.slice(index).map((two) => [one, two])) };
+  return { put, go, pairs: ways.flatMap((one) => ways.map((two) => [one, two])) };
 }
 
 // Bounded check of one rule on the real engine: whatever has become of the skills two saved profiles hold, and whichever
