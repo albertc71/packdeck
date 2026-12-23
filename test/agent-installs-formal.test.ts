@@ -2,7 +2,7 @@
 // plugin command only when a profile needs it. It skips a profile's install only when its on or off state and its files
 // did not change, its last install succeeded, and the agent's own records show the right copy installed from this library;
 // anything missing, unreadable or different runs it. Plugins turn on and off through settings only, and an install leaves
-// an off profile's plugin off.
+// an off profile's plugin off. A failed command is asked for again by the next switch, in each home of an agent.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -67,25 +67,32 @@ function setup(t: TestContext, profiles = ["Work"]) {
   skill(path.join(homes.claude, "skills"), "spare", "Unrelated.");
   const pack = path.join(root, "pack", "skills");
   skill(pack, "notes", "First.");
-  const sent: string[] = [];
   const refused: { agent?: string } = {};
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: agents(homes, refused, sent) });
+  // The same library opened with another Claude Code home, as CLAUDE_CONFIG_DIR does.
+  const open = (homes: Homes) => {
+    const sent: string[] = [];
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner: agents(homes, refused, sent) });
+    const during = <T>(go: () => T) => {
+      sent.length = 0;
+      const report = go();
+      return { report, sent: [...sent] };
+    };
+    let enabled = true;
+    // One installed skill no profile holds, switched for every agent.
+    const unrelated = () => during(() => {
+      const spare = engine.installed().find((item) => item.name === "spare")!;
+      return engine.toggleInstalledSkill({ packId: spare.packId, relativePath: spare.relativePath, harness: "all", enabled: (enabled = !enabled) });
+    });
+    return { engine, during, unrelated };
+  };
+  const { engine, during, unrelated } = open(homes);
   const { id } = engine.add(path.dirname(pack));
   for (const name of profiles) {
     engine.createProfile(name);
     engine.addToProfile(name, id, "notes");
   }
-  const spare = engine.installed().find((item) => item.name === "spare")!;
-  let enabled = true;
-  const during = <T>(go: () => T) => {
-    sent.length = 0;
-    const report = go();
-    return { report, sent: [...sent] };
-  };
   return {
-    homes, engine, refused, during,
-    // One installed skill no profile holds, switched for every agent.
-    unrelated: () => during(() => engine.toggleInstalledSkill({ packId: spare.packId, relativePath: spare.relativePath, harness: "all", enabled: (enabled = !enabled) })),
+    root, pack: id, homes, engine, refused, during, unrelated, open, skill,
     // Packdeck builds the plugin from the pack's copy in its library.
     changeFiles: (body: string) => skill(path.join(homes.packdeck, "library", id, "files", "skills"), "notes", body),
     turnedOn: () => readJson(path.join(homes.claude, "settings.json")).enabledPlugins[ID] as boolean,
@@ -164,7 +171,7 @@ for (const on of [true, false]) {
     const settle = () => { engine.off("Work"); engine.on("Work"); if (!on) engine.off("Work"); };
     const claudeCopy = path.join(homes.claude, "plugins", "cache", "packdeck", "pd-work");
     const codexCache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work");
-    const drop = (agent: "claude" | "codex") => () => edit(path.join(homes.packdeck, "agent-installs.json"), (done) => { done[agent] = []; });
+    const drop = (agent: "claude" | "codex") => () => edit(path.join(homes.packdeck, "agent-installs.json"), (done) => { done[path.join(homes[agent], agent === "claude" ? "settings.json" : "config.toml")] = []; });
     const claudeRecords: [boolean, () => void][] = [
       [true, () => {}],
       [false, () => fs.rmSync(claudeCopy, { recursive: true })],
@@ -211,6 +218,56 @@ for (const agent of ["claude", "codex"]) {
     assert.deepEqual(unrelated().sent, []);
   });
 }
+
+test("an install refused after its marketplace was added again is still asked for by the next switch", (t) => {
+  const { homes, engine, refused, unrelated } = setup(t);
+  engine.on("Work");
+  edit(path.join(homes.claude, "plugins", "known_marketplaces.json"), (known) => { known.packdeck.source.path = homes.codex; });
+  refused.agent = "claude";
+  assert.deepEqual(unrelated().sent, CLAUDE);
+  refused.agent = undefined;
+  assert.deepEqual(unrelated().sent, CLAUDE);
+  assert.deepEqual(unrelated().sent, []);
+});
+
+test("each Claude Code home a library serves gets its own install of a profile's changed files", (t) => {
+  const first = setup(t);
+  const claude = path.join(first.root, "second-claude");
+  first.skill(path.join(claude, "skills"), "spare", "Unrelated.");
+  const second = first.open({ ...first.homes, claude, skillRoots: first.homes.skillRoots.map((root) => (root.path === path.join(first.homes.claude, "skills") ? { ...root, path: path.join(claude, "skills") } : root)) });
+  first.engine.on("Work");
+  assert.deepEqual(second.unrelated().sent, CLAUDE);
+  assert.deepEqual([first.unrelated().sent, second.unrelated().sent], [[], []]);
+  first.changeFiles("Second.");
+  assert.deepEqual(second.unrelated().sent.sort(), [...CLAUDE, ...CODEX].sort());
+  assert.deepEqual(first.unrelated().sent, CLAUDE);
+  assert.deepEqual([first.unrelated().sent, second.unrelated().sent], [[], []]);
+  first.engine.off("Work");
+  first.engine.on("Work");
+  assert.deepEqual(second.unrelated().sent, [], "the second home's plugin stayed on throughout");
+});
+
+test("a yes, its denial and an Undo that changes no settings leave the other profiles' installs alone", (t) => {
+  const { root, pack, engine, during, unrelated, skill } = setup(t, ["Work", "Home"]);
+  const hooked = path.join(root, "hooked");
+  skill(path.join(hooked, "skills"), "tidy", "Tidy.");
+  writeJson(path.join(hooked, ".claude-plugin", "plugin.json"), { name: "hooked", version: "1.0.0", description: "Made-up hook" });
+  writeJson(path.join(hooked, "hooks", "hooks.json"), { hooks: { Stop: [{ hooks: [{ type: "command", command: "echo done" }] }] } });
+  engine.addToProfile("Home", engine.add(hooked).id);
+  engine.on("Work");
+  assert.deepEqual(unrelated().sent, []);
+  const hook = (engine.parts() as { id: string; kind: string; hash: string }[]).find(({ kind }) => kind === "hook")!;
+  const home = ["claude marketplace add", "claude install pd-home"];
+  for (const answer of [() => engine.allowPart(hook.id, hook.hash), () => engine.denyPart(hook.id)]) {
+    assert.deepEqual([...during(answer).sent, ...unrelated().sent], home);
+    assert.deepEqual(unrelated().sent, []);
+  }
+  engine.createProfile("Later");
+  const set = engine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Later", pack: `pack:${pack}` }] });
+  unrelated();
+  engine.plugins.undo(set.id);
+  assert.ok(!unrelated().sent.some((command) => /pd-(work|home)/.test(command)));
+});
 
 test("a set decides once from its last write, and Undo has the next switch install again", (t) => {
   const { homes, engine, during, unrelated } = setup(t, ["Work", "Home"]);

@@ -10,7 +10,7 @@ import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
-import { forgetInstall } from "./agent-installs.ts";
+import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
@@ -1263,8 +1263,8 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   const restoredFiles: string[] = [];
   withPluginWrites(home, () => {
     const copies = path.join(folder, "before");
-    // Undo sends no command, so the next switch asks for every install again.
-    forgetInstall(home);
+    // Undo sends no command, so after one that puts settings or plugins back, the next switch asks for every install again.
+    if (entry.touchesSettings) forgetInstalls(home);
     const settings = (item: Saved) => Boolean(item.journal || item.backups || item.consent || item.agentSettings || item.grokCopy);
     putBack(entry.targets, copies, (item) => !changed(item) || settings(item));
     // The saved generated tree once Undo has checked or rebuilt it: what the plugins it puts back are verified against.
