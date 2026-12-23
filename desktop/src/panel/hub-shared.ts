@@ -695,6 +695,12 @@ export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" 
   return item.isOn ? "On" : "Off"
 }
 
+export const movesSharedFolder = (state: HarnessSkillState) =>
+  state.status === "on" && state.mode === "quarantine" && Boolean(state.detail?.startsWith("Moves shared folder"))
+// Switching off moves a shared folder away and switching on moves it back, for every agent that reads it.
+export const switchesSharedFolder = (state: HarnessSkillState) =>
+  movesSharedFolder(state) || (state.status === "quarantined" && Boolean(state.detail?.endsWith("(shared folder)")))
+
 // A skill's row names an agent only when that agent does not do what the skill's one switch shows, since the switches
 // for each agent are in the inspector. "Locked" already covers a skill no switch reaches.
 export function followsSwitch(item: Pick<CatalogSkill, "isOn" | "canToggle" | "kept">, state: HarnessSkillState) {

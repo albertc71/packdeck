@@ -1,8 +1,8 @@
-// The frame around the screens: the sidebar, and the heading every screen but Home and a profile's page takes.
+// The frame around the screens: the sidebar, and the heading every screen but Home, a profile's page and the Library takes.
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { ActivityIcon, CpuIcon, HouseIcon, LibraryIcon, MessageSquareIcon, PlusIcon, RefreshCwIcon, RotateCcwIcon, SearchIcon, ShieldCheckIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { ActivityIcon, CpuIcon, HouseIcon, LibraryIcon, MessageSquareIcon, RotateCcwIcon, SearchIcon, ShieldCheckIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Button } from "@/components/ui/button"
 import {
@@ -152,7 +152,7 @@ export function PanelSidebar() {
 export function ViewHead() {
   const { state, actions } = usePanel()
   const view = shownView(state)
-  if (view === "profiles") return null
+  if (view === "profiles" || view === "skills") return null
   return (
     <header id="top" className="flex shrink-0 flex-wrap items-center gap-2 px-5 pt-5 pb-3 max-[700px]:px-4">
       <h1 className="mr-auto text-2xl leading-tight font-[650] tracking-tight">{VIEW_NAMES[view]}</h1>
@@ -161,16 +161,6 @@ export function ViewHead() {
           aria-pressed={state.data?.askPanel !== "studio" ? state.askDock : undefined} onClick={actions.toggleAskPackdeck}>
           <MessageSquareIcon data-icon="inline-start" />Ask Packdeck
         </Button>
-      ) : null}
-      {view === "skills" ? (
-        <>
-          <Button variant="outline" className="h-9 px-3.5" title="Read the agents' skill folders again" data-focus-key="refresh" disabled={state.busy} onClick={actions.refresh}>
-            <RefreshCwIcon data-icon="inline-start" />Refresh
-          </Button>
-          <Button id="open-add" variant="brand" className="h-9 px-3.5" aria-label="Add link or folder" title="Review a link or local folder" onClick={actions.startAdd}>
-            <PlusIcon data-icon="inline-start" />Add
-          </Button>
-        </>
       ) : null}
     </header>
   )
