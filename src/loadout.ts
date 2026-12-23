@@ -13,6 +13,7 @@ import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
 import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, loadSwitches, profileSkills, recordedName, rootSkills } from "./store.ts";
+import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch } from "./types.ts";
 
 export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
@@ -1222,7 +1223,7 @@ function buildProfileEntriesForHarness(
       if (listedSkillDirs.has(dirKey)) continue;
       listedSkillDirs.add(dirKey);
       const rel = skill.relativePath ?? path.basename(skill.directory);
-      const costs = readSkillCost(path.join(skill.directory, "SKILL.md"), skill.name, "library");
+      const costs = readSkillCost(skillTextFile(skill), skill.name, "library");
       // A profile is written without a skill whose SKILL.md cannot be read, so that skill keeps no command's name either.
       if (!costs.unreadable) profileSkillNames.add(costs.name.toLowerCase());
       const switchedOff = disabledBySwitch(skill.packId, skill.name, skill.relativePath);
@@ -1578,7 +1579,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       const state = skill.states.find((s) => s.harness === harness);
       if (!state) continue;
       const rootIdx = rootOrder.get(skill.rootId) ?? 5;
-      const costs = readSkillCost(path.join(skill.directory, "SKILL.md"), skill.name, "user");
+      const costs = readSkillCost(skillTextFile(skill), skill.name, "user");
       const eligible = !skill.unreadable && (state.status === "on" || state.status === "custom-external" || (state.status === "read-only" && !skill.quarantined));
       baseRaw.push({
         id: `installed:${harness}:skill:${skill.key}`,

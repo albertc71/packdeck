@@ -107,7 +107,7 @@ You can still add skills and packs to a profile that holds a skill that is gone,
 
 If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. If Packdeck cannot read another file in a skill's folder, the skill loads without that file, and a subagent whose file Packdeck cannot read is left out. Each skill or profile switch, All off and Restore then name what was left out, and the first skill or profile switch once the file can be read puts it back.
 
-A `SKILL.md` that is a link loads with the text of the file it leads to. Other links in a skill's folder are not followed, so the files they lead to are not in the profile. Each skill or profile switch and All off then name the links left out. To include such a file, put a copy of it in the skill's folder in place of the link. Anything in a skill's folder named `.git`, `node_modules`, `.trash` or `.staging` is always left out, and no switch names it.
+A `SKILL.md` that is a link loads with the text of the file it leads to, also after switching the skill off has moved its folder. If that file is gone, the skill is left out and named like one Packdeck cannot read. Other links in a skill's folder are not followed, so the files they lead to are not in the profile. Each skill or profile switch and All off then name the links left out. To include such a file, put a copy of it in the skill's folder in place of the link. Anything in a skill's folder named `.git`, `node_modules`, `.trash` or `.staging` is always left out, and no switch names it.
 
 <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
