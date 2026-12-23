@@ -56,15 +56,15 @@ On Windows a small launcher makes the job object and starts the agent command in
 
 | Packdeck | Launcher |
 | --- | --- |
-| The `packdeck` command or `packdeck web` on Node.js 26.1 or newer | That Node.js, through its own `node:ffi` module |
+| The `packdeck` command on Node.js 26.1 or newer | That Node.js, through its own `node:ffi` module |
 | The same on an older Node.js, or one without `node:ffi` | Windows PowerShell |
 | The desktop app for Windows, and the `packdeck` command it installs | The `node.exe` that comes with the app |
 
 `node:ffi` is still experimental in Node.js. Before the first command, Packdeck checks that it is there and can call Windows, and uses Windows PowerShell when it cannot.
 
-Some organisations limit PowerShell to a mode (Constrained Language Mode) in which it cannot make a job object. Where PowerShell is limited, only the Node.js launchers work. On an older Node.js, Packdeck checks for the limit before it starts the agent command: the command does not run, the switch, Send or hook test stops with an error that names the limit and the Node.js version to install, and no record stays behind to block the next switch. The same limit keeps an older Node.js from checking a record an earlier Packdeck left, so Packdeck then refuses to apply or restore settings until you run it on Node.js 26.1 or newer.
+Some organisations limit PowerShell to a mode (Constrained Language Mode) in which it cannot make a job object. Where PowerShell is limited, only the Node.js launchers work. On an older Node.js, Packdeck checks for the limit before it starts the agent command: the command does not run, the switch lists it as failed, or the Send or hook test fails, with an error that names the limit and the Node.js version to install, and no record stays behind to block the next switch. The same limit keeps an older Node.js from checking a record an earlier Packdeck left, so Packdeck then refuses to apply or restore settings until you run it on Node.js 26.1 or newer.
 
-Packdeck's private-file checks for saved accounts, and its entry in your user PATH, use only PowerShell commands that the limit allows, with every supported Node.js.
+Packdeck's private-file checks for saved accounts, and its entry in your user PATH, use only PowerShell commands that the limit allows, with every supported Node.js. Only where an administrator also blocks registry editing tools does the PATH entry need a PowerShell without the limit.
 
 ## When a Codex plugin counts as Packdeck's
 

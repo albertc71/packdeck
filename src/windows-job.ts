@@ -289,6 +289,8 @@ export function powershellLimitedNote(versions: NodeJS.ProcessVersions = process
 const powershellLauncher = `$ErrorActionPreference = 'Stop'
 # Before any .NET call: a limited PowerShell refuses those, and could then not say that nothing started.
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+  # A module path from PowerShell 7 can keep Set-Content from loading.
+  $env:PSModulePath = "$PSHOME\\Modules"
   Set-Content -LiteralPath $env:PACKDECK_JOB_RESULT -Value '${POWERSHELL_LIMITED}' -NoNewline -Encoding ascii
   exit 1
 }
