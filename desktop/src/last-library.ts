@@ -1,5 +1,5 @@
 // The library as the window last showed it, kept beside the app's own settings so the next launch can draw it while the
-// engine checks the files. It is only ever drawn: every request still goes to the engine, which reads the files.
+// engine checks the files. It is only ever drawn: no request is answered from it.
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";

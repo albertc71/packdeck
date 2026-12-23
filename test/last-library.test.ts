@@ -14,12 +14,14 @@ import { fixtures, panelWindow, tick, waitForDom } from "./panel-setup.ts";
 // What the panel may ask while the check runs. Any other request could change something.
 const READS = new Set(["packdeck.snapshot", "packdeck.draft.list", "packdeck.parts", "packdeck.read", "packdeck.routes.recent", "packdeck.plugins.check"]);
 
-// Rule: until this launch's own check has answered, no press changes anything, and a library from the last launch is on
-// screen only while that check runs. Every kind of saved copy, both ends of the check, both orders of the two answers,
-// with every switch on the screen pressed after each step and a tray menu command waiting from the start.
+// Rule: until this launch's own check has answered, no switch press and no tray command changes anything, and a library
+// from the last launch is on screen only while that check runs. Every kind of saved copy, both ends of the check, both
+// orders of the two answers, with every switch on the screen pressed after each step and a tray menu command waiting
+// from the start. Buttons outside the switches' lock are not covered: Install and Remove command, a hook's Run test and
+// guardrail buttons, and terminal launch.
 const copies = ["whole", "none", "cut short", "refused"] as const;
 for (const copy of copies) for (const check of ["passes", "fails"] as const) for (const first of ["copy", "check"] as const) {
-  test(`saved copy ${copy}, check ${check}, ${first} answers first: nothing unlocks before the check`, async (t) => {
+  test(`saved copy ${copy}, check ${check}, ${first} answers first: switches and the tray wait for the check`, async (t) => {
     let endCheck!: () => void;
     const checked = new Promise<void>((resolve) => { endCheck = resolve; });
     let handCopy!: () => void;
