@@ -191,8 +191,8 @@ test("when a later hook in a batch is refused, the error says what the hooks swi
   });
 });
 
-// packdeck hooks off prints what the switch returns, and it once told a person who named two hooks, but not one who named
-// a single hook, about the skills two of their profiles both hold.
+// packdeck hooks prints every field a switch returns, so one hook and several must return the same fields for a person to
+// read the same report either way.
 test("switching one hook or two reports the profiles' agent commands, and nothing about skills two profiles both hold", (t) => {
   const { engine, ids } = setup(t);
   engine.duplicateProfile("Work", "Review");
