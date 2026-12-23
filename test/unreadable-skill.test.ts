@@ -279,7 +279,8 @@ type Held = { profile: "Daily" | "Release"; file: string; copy: string; what: st
 //
 // Packdeck switches a skill off in the agents' settings and, for an agent that has no such setting, by moving its folder
 // away. With Kimi Code's folder there, both happen, and the skill named in switched is also switched for Kimi Code alone,
-// which only moves its folder.
+// which only moves its folder. Whether a skill's folder moves while a folder in it is closed is another rule's, so what such
+// a skill lacks is looked for where its folder is, and it is not switched for Kimi Code alone.
 function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<typeof setup>, held: Held[], { deny = [...new Set(held.map((item) => item.file))], switched = "code-review" } = {}): number {
   const skills = rootPath("claude");
   skill(path.join(skills, "code-review"), "code-review", "Reviews a pull request for regressions");
@@ -308,6 +309,8 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
     run: (was: State) => (was.on.includes(name) ? engine.off(name) : engine.on(name)).effects,
     next: (was: State): State => ({ ...was, on: was.on.includes(name) ? was.on.filter((item) => item !== name) : [...was.on, name].sort() }),
   });
+  const folders = deny.filter((file) => fs.statSync(file).isDirectory());
+  const holdsClosed = (name: string) => unreadable.some((file) => folders.includes(file) && file.startsWith(path.join(skills, name) + path.sep));
   const without = (names: string[]) => names.filter((name) => name !== switched);
   const flipSkill = (harness?: "kimi") => ({
     run: (was: State) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: switched, harness, enabled: (harness ? was.away : was.off).includes(switched) }).effects,
@@ -343,8 +346,10 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
       } catch (error) {
         throw new Error(`${label}: ${(error as Error).message}`);
       }
-      now = actions[what].next(now);
-      assert.deepEqual(state(), now, label);
+      const { away, ...rest } = actions[what].next(now);
+      now = state();
+      const settled = (names: string[]) => what === "restore" ? names : names.filter((name) => !holdsClosed(name));
+      assert.deepEqual({ ...now, away: settled(now.away) }, { ...rest, away: settled(away) }, label);
       const count = (start: string) => said.filter((line) => line.startsWith(start)).length;
       // Restore looks for no duplicates, and a switch looks for none among slash commands.
       const warned = what === "restore" ? [] : unreadable.filter((file) => !held.some((item) => item.file === file && item.what.startsWith("the command ")));
@@ -372,6 +377,7 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
     step("restore");
     for (const from of [[], ["Daily"], ["Release"], ["Daily", "Release"]]) {
       for (const what of Object.keys(actions)) {
+        if (what.endsWith("for Kimi Code alone") && holdsClosed(switched)) continue;
         for (const profile of profiles) if (now.on.includes(profile) !== from.includes(profile)) step(`switch ${profile}`);
         step(what);
         tried += 1;
@@ -501,7 +507,7 @@ for (const { where, kimi } of waysToSwitch) test(`${where}whichever folders of t
     { ...command, copy: "deploy/SKILL.md" },
   );
   // Where folders move, the skill switched alone is the one that holds the assets folder.
-  assert.equal(switchBesideUnreadable(scratch, held, { deny: [assets, ship, locks, deploy], ...(kimi ? { switched: "release-notes" } : {}) }), 16 * 4 * (kimi ? 8 : 6));
+  assert.equal(switchBesideUnreadable(scratch, held, { deny: [assets, ship, locks, deploy], ...(kimi ? { switched: "release-notes" } : {}) }), kimi ? 8 * 4 * 8 + 8 * 4 * 6 : 16 * 4 * 6);
 });
 
 // Intent: the same ask, "each switch and Restore name what the profile lacks", in the shapes the check above leaves out.
@@ -664,9 +670,10 @@ test("a Restore that can put back only one of two moved skill folders names the 
   });
 });
 
-// Intent: "each switch and Restore name what the profile lacks", for a skill's own folder: Restore names the one it put back
-// where it now is, and leaves the place of a folder that stayed moved, whose name goes on from the first one's.
-test("a Restore that puts back a moved skill folder that cannot be listed names it where it now is, and a folder it could not put back where it stayed", { skip: readsEverything }, (t) => {
+// Intent: "each switch and Restore name what the profile lacks", for folders closed after their skill was moved: a switch
+// names each where the skill was moved to, and Restore names those it put back where they now are, but leaves the place of
+// one that stayed moved, whose name goes on from another's.
+test("folders closed inside moved skills, or a moved skill's own, are named where they are by a switch, and by Restore where it put them back or where one stayed", { skip: readsEverything }, (t) => {
   const { homes, engine, rootPath, write, skill } = setup(t);
   fs.mkdirSync(homes.kimi!);
   const skills = rootPath("claude");
@@ -675,29 +682,31 @@ test("a Restore that puts back a moved skill folder that cannot be listed names 
   write(path.join(skills, "changelog", "template.md"), "## Added\n\n## Fixed\n");
   skill(path.join(skills, "changelog (copy)"), "changelog-draft", "Drafts the next CHANGELOG.md entry");
   write(path.join(skills, "changelog (copy)", "assets", "tone.md"), "Plain words, one line for each change.\n");
+  skill(path.join(skills, "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
+  write(path.join(skills, "release-notes", "examples", "minor.md"), "Two lines for each change.\n");
   engine.scan();
   engine.createProfile("Daily");
-  for (const name of ["changelog", "changelog-draft"]) engine.addToProfile("Daily", "installed:claude", name);
+  for (const name of ["changelog", "changelog-draft", "release-notes"]) engine.addToProfile("Daily", "installed:claude", name);
   engine.on("Daily");
   engine.allPacksOff();
-  const allowList = denyList(path.join(away, "changelog"));
-  const assets = path.join(away, "changelog (copy)", "assets");
-  const allowRead = denyRead(assets);
+  const places = (root: string) => [["the files beside SKILL.md of the skill changelog", path.join(root, "changelog")], ["a folder of the skill release-notes", path.join(root, "release-notes", "examples")]];
+  const stayed = ["a folder of the skill changelog-draft", path.join(away, "changelog (copy)", "assets")];
+  const [[, changelog], [, examples]] = places(away);
+  const reopen = [denyList(changelog), denyRead(examples), denyRead(stayed[1])];
+  const switched = engine.off("Daily").effects.join("\n");
   skill(path.join(skills, "changelog (copy)"), "changelog-draft", "A new skill installed where the moved one was");
 
-  let said = "";
+  let restored = "";
   try {
     engine.restore();
   } catch (error) {
-    said = (error as Error).message;
+    restored = (error as Error).message;
   }
-  // Both are opened again at the place where they were closed, because the scratch folder's cleanup cannot remove them.
-  const putBack = path.join(skills, "changelog");
-  if (fs.existsSync(putBack)) fs.renameSync(putBack, path.join(away, "changelog"));
-  allowList();
-  allowRead();
-  assert.match(said, /1 quarantined folder\(s\) stayed in disabled: changelog-draft \(/);
-  for (const [what, place] of [["the files beside SKILL.md of the skill changelog", putBack], ["a folder of the skill changelog-draft", assets]]) {
+  // Each is opened again at the place where it was closed, because the scratch folder's cleanup cannot remove it closed.
+  for (const name of ["changelog", "release-notes"]) if (fs.existsSync(path.join(skills, name))) fs.renameSync(path.join(skills, name), path.join(away, name));
+  for (const open of reopen) open();
+  assert.match(restored, /1 quarantined folder\(s\) stayed in disabled: changelog-draft \(/);
+  for (const [said, lines] of [[switched, places(away)], [restored, places(skills)]] as const) for (const [what, place] of [...lines, stayed]) {
     assert.equal(said.split(`Daily: left out ${what} from installed:claude; Packdeck could not read ${place} (`).length, 2, `${what}: ${said}`);
   }
 });
