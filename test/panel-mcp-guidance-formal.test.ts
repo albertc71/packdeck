@@ -133,13 +133,15 @@ test("bounded check: MCP connection guidance invariants hold across all installe
           for (const agent of ALL_HARNESSES) {
             for (const transport of ALL_TRANSPORTS) {
               libraryCases++;
+              const listed: HarnessId[] = ["claude", "codex", "grok"];
               const rec = makeRecord({
                 id: "library:demo:.:.mcp.json:svc",
                 name: "svc",
                 sourceKind: "library",
                 storage: "library-part",
                 relativePath: ".mcp.json",
-                harnesses: ["claude", "codex", "grok"],
+                harnesses: listed,
+                states: listed.map((harness) => ({ harness, status: approvalStatus, canToggle: false, mode: "approval" })),
                 transport,
                 approvalStatus,
                 refused: hasRefused ? "Refused by policy" : null,
