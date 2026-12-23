@@ -80,7 +80,9 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
     map.set(key, entry);
   };
   for (const profile of profiles.filter((item) => item.on)) {
-    const avail = availableMembers(profile, packs);
+    // A member that is not on this computer now loads nothing, so it clashes with nothing. The app reads this to open, so
+    // refusing it here would hide every screen, the one naming a folder that cannot be opened included.
+    const avail = availableMembers(profile, packs, true);
     for (const skill of profileSkills(avail, packs)) {
       if (isSavedCopy(packsById.get(skill.packId), skill.name) && savedCopyHarnesses(switches, skill.packId, skill.name).length === 0) continue;
       const holders = names.get(skill.name) ?? [];

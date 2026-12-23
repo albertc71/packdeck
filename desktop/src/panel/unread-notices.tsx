@@ -1,0 +1,61 @@
+// Names each skill folder Packdeck could not open and each installed SKILL.md it could not read, above the skills it could.
+import { TriangleAlertIcon } from "@/components/icons"
+
+import { count, type InstalledSkill } from "./model"
+import { usePanel } from "./panel-state"
+
+export const skillFile = (skill: Pick<InstalledSkill, "directory">) =>
+  `${skill.directory}${skill.directory.includes("\\") ? "\\" : "/"}SKILL.md`
+
+const reason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
+
+function UnreadNotice({ label, title, detail, items }: { label: string; title: string; detail: string; items: Array<{ key: string; path: string; code: string }> }) {
+  return (
+    <section
+      aria-label={label}
+      className="mx-[18px] mt-2.5 flex max-h-40 shrink-0 gap-2 overflow-auto rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground"
+    >
+      <TriangleAlertIcon className="mt-px size-3.5 shrink-0" />
+      <div className="min-w-0 flex-1">
+        <p>
+          <b className="font-semibold">{title}</b>
+          {` ${detail}`}
+        </p>
+        <ul className="mt-1 flex flex-col gap-0.5 text-foreground">
+          {items.map((item) => (
+            <li key={item.key} className="[overflow-wrap:anywhere]">
+              <span className="font-mono">{item.path}</span>
+              <span className="text-muted-foreground">{` (${reason(item.code)})`}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </section>
+  )
+}
+
+export function UnreadNotices() {
+  const { state, installed } = usePanel()
+  const folders = state.data?.unopenedFolders ?? []
+  const skills = installed.filter((skill) => skill.unreadable)
+  return (
+    <>
+      {folders.length ? (
+        <UnreadNotice
+          label="Skill folders Packdeck could not open"
+          title={`${count(folders.length, "skill folder")} could not be opened.`}
+          detail={`Any skill inside ${folders.length === 1 ? "it" : "them"} is missing from this list.`}
+          items={folders.map((folder) => ({ key: folder.path, ...folder }))}
+        />
+      ) : null}
+      {skills.length ? (
+        <UnreadNotice
+          label="Skill files Packdeck could not read"
+          title={`${count(skills.length, "skill file")} could not be read.`}
+          detail={`Packdeck leaves ${skills.length === 1 ? "this skill" : "these skills"} alone and lists everything else as usual.`}
+          items={skills.map((skill) => ({ key: skill.key, path: skillFile(skill), code: skill.unreadable! }))}
+        />
+      ) : null}
+    </>
+  )
+}

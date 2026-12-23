@@ -1507,14 +1507,8 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     try {
       installedSkills.push(...rootSkills(root, quarantine, {
         knownName: recordedName(home, root),
-        // The walk passes over a folder it cannot open, so it is named here.
-        observeDirectory: (directory) => {
-          try {
-            fs.opendirSync(directory).closeSync();
-          } catch (error) {
-            warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
-          }
-        },
+        // Whoever prints the warning puts its path first, unless the message already holds that path, as Node's own does.
+        unopened: (directory, error) => warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error.message.split(", ")[0]}` }),
       }));
     } catch (error) {
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });

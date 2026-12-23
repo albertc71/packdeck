@@ -887,7 +887,7 @@ export function removeCopy(home: string, id: string): void {
 // Every snapshot reads each installed SKILL.md again, and parsing one costs more than reading it.
 let lastParsed: ParsedMatter = new Map();
 
-export function scanInstalled(homes: Homes, home: string, observeDirectory?: DiscoverOptions["observeDirectory"]): SkillRecord[] {
+export function scanInstalled(homes: Homes, home: string, scan?: Pick<DiscoverOptions, "observeDirectory" | "unopened">): SkillRecord[] {
   ensureHome(home);
   const profiles = loadProfiles(home);
   const referenced = new Set(profiles.flatMap((profile) => profile.members.map((member) => member.packId)));
@@ -901,7 +901,7 @@ export function scanInstalled(homes: Homes, home: string, observeDirectory?: Dis
   }
   const found: SkillRecord[] = [];
   const parsed = { last: lastParsed, next: new Map() as ParsedMatter };
-  for (const root of homes.skillRoots) found.push(...scanRoot(home, root, referenced, quarantine, { parsed, observeDirectory }));
+  for (const root of homes.skillRoots) found.push(...scanRoot(home, root, referenced, quarantine, { ...scan, parsed }));
   lastParsed = parsed.next;
   return found;
 }
@@ -916,7 +916,7 @@ export function recordedName(home: string, root: Homes["skillRoots"][number]): N
   };
 }
 
-export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "knownName">): SkillRecord[] {
+export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "knownName" | "unopened">): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const harnesses = root.harnesses ?? harnessesForRoot(root.id);
   const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
@@ -946,7 +946,7 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
   );
 }
 
-export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory">): SkillRecord[] {
+export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "unopened">): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const skills = rootSkills(root, quarantine, { ...scan, knownName: recordedName(home, root) });
   const retire = skills.length === 0 && !referenced.has(packId);
@@ -977,8 +977,8 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
 
 // Missing Agent files must block publication, not deactivation. Only filter the working copy:
 // once the source is repaired the saved profile must still name the same members.
-// When skipMissing is true (off profiles only), members whose pack or skill is absent on this computer
-// are also skipped so an imported profile never blocks switching other profiles or updating other packs;
+// When skipMissing is true (off profiles, and reports that publish nothing), members whose pack or skill is absent on
+// this computer are also skipped so an imported profile never blocks switching other profiles or updating other packs;
 // turning it on still fails naming the missing pack or skill.
 export function availableMembers(profile: Profile, packs: PackRecord[], skipMissing = false): Profile {
   const members = profile.members.filter((member) => {
