@@ -9,7 +9,7 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
@@ -18,6 +18,7 @@ import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
+import { AGENT_PATH_REFUSED, profileAgentFile } from "./quarantine.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -248,6 +249,20 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
     saveSwitches(home, switches);
     return report;
   });
+}
+
+export const PROFILES_UNWRITTEN = "The switch went through, but Packdeck could not write the saved profiles again";
+
+// Writes the saved profiles again after a switch moved a skill's folder or a subagent's file, which changes which agents
+// load it themselves, and so which copies a profile needs; null when there is no profile. The move stands on its own, so a
+// profile that cannot be written is named and does not undo it.
+export function applyAfterMove(home: string, options: ApplyOptions): ApplyReport | null {
+  if (loadProfiles(home).length === 0) return null;
+  try {
+    return apply(home, options);
+  } catch (error) {
+    return { clashes: clashes(home), effects: [`${PROFILES_UNWRITTEN}: ${error instanceof Error ? error.message : String(error)}`], commands: [] };
+  }
 }
 
 export function apply(
@@ -1799,9 +1814,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     }
     for (const member of selectedAgentMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
-      const resolved = homes ? resolveInstalledAgentFile(homes, member.packId, member.relativePath, allowRoots) : null;
-      if (!resolved) {
-        notices.push(`${profile.name}: left out the subagent ${member.memberName ?? member.relativePath}; its path is outside allowed agent folders, linked, or not a plain markdown file`);
+      const resolved = homes ? profileAgentFile(home, homes, member.packId, member.relativePath, allowRoots) : { why: AGENT_PATH_REFUSED };
+      if ("why" in resolved) {
+        notices.push(`${profile.name}: left out the subagent ${member.memberName ?? member.relativePath}; ${resolved.why}`);
         continue;
       }
       const stat = fs.lstatSync(resolved.file, { throwIfNoEntry: false });

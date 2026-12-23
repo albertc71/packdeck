@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
@@ -2363,14 +2363,8 @@ export function openEngine(options: EngineOptions) {
             }
           }
           report = applySwitches(packs, remaining, configOps);
-        } else if (appliedQuarantine.length > 0 && loadProfiles(options.home).length > 0) {
-          // A moved folder changes which agents load a skill themselves, and so which copies a profile needs. The move
-          // stands on its own, so a profile that cannot be written is named and does not undo it.
-          try {
-            report = apply(options.home, options);
-          } catch (error) {
-            report.effects.push(`The switch went through, but Packdeck could not write the saved profiles again: ${error instanceof Error ? error.message : String(error)}`);
-          }
+        } else if (appliedQuarantine.length > 0) {
+          report = applyAfterMove(options.home, options) ?? report;
         }
       } catch (error) {
         const rollbackErrors: unknown[] = [];

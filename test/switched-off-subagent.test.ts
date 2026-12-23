@@ -1,0 +1,190 @@
+// Intent: a report that a saved profile lost a subagent once it was switched off by moving its file, stayed without it after
+// Restore, and blamed the file's path. A saved profile keeps publishing its subagents while they are switched off and after
+// Restore, or its notice says the subagent is switched off. README.md, "Hooks and subagents", says the same.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { defaultHomes, resolveHarnessHomes } from "../src/paths.ts";
+import { installStandIns } from "./agent-env.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+installStandIns("node", "sh");
+
+// Two subagents, one a single file and one a folder with an agent.md, both in the profile Daily, the first in Review too.
+function setup(t: TestContext) {
+  const root = scratchFolder(t, "packdeck-switched-off-subagent-");
+  const homes = defaultHomes(root);
+  for (const home of [homes.claude, homes.codex]) fs.mkdirSync(home, { recursive: true });
+  const write = (file: string, name: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `---\nname: ${name}\ndescription: Used for ${name}\n---\n\nHow to do ${name}\n`);
+    return file;
+  };
+  const own = { reviewer: write(path.join(homes.claude, "agents", "reviewer.md"), "reviewer"), planner: write(path.join(homes.agents!, "agents", "planner", "agent.md"), "planner") };
+  write(path.join(homes.skillRoots.find((item) => item.id === "claude")!.path, "changelog", "SKILL.md"), "changelog");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.scan();
+  const ids = { reviewer: "claude:agent:agents/reviewer.md", planner: "agents:agent:agents/planner" };
+  for (const [profile, names] of [["Daily", ["reviewer", "planner"]], ["Review", ["reviewer"]]] as const) {
+    engine.createProfile(profile);
+    for (const name of names) engine.addToProfile(profile, "", undefined, undefined, { kind: "agent", memberId: ids[name] });
+  }
+  engine.on("Daily");
+  const plugin = (slug: string) => path.join(homes.packdeck, "generated", "marketplace", "plugins", slug);
+  // Each subagent a profile publishes, with its text.
+  const published = (slug: string) => {
+    const folder = path.join(plugin(slug), "agents");
+    return fs.existsSync(folder) ? fs.readdirSync(folder).sort().map((file) => `${file}: ${/How to do .*/.exec(fs.readFileSync(path.join(folder, file), "utf8"))?.[0]}`) : [];
+  };
+  // The ones Claude Code loads from it: those its manifest lists, or all of them when it lists none by name.
+  const forClaude = (slug: string): string[] => {
+    const { agents } = JSON.parse(fs.readFileSync(path.join(plugin(slug), ".claude-plugin", "plugin.json"), "utf8"));
+    return agents ? agents.map((file: string) => path.basename(file)).sort() : fs.existsSync(path.join(plugin(slug), "agents")) ? fs.readdirSync(path.join(plugin(slug), "agents")).sort() : [];
+  };
+  const moved = path.join(homes.packdeck, "disabled", "agents", "claude", "agents", "reviewer.md");
+  const switchSkill = (enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "changelog", enabled }).effects;
+  return { root, homes, engine, own, ids, moved, published, forClaude, switchSkill };
+}
+
+const REVIEWER = "reviewer.md: How to do reviewer";
+const PLANNER = "planner.md: How to do planner";
+
+// Bounded check of one rule on the real engine: from every combination of the two subagents, a skill and a profile being on
+// or off, every switch, All off and Restore leaves each saved profile's published copy with all its subagents and their
+// text, and Claude Code with one reviewer, the person's own or the profile's.
+test("whichever subagents, skill and profile are on, every switch, All off and Restore keeps each saved profile's subagents published", (t) => {
+  const { engine, own, ids, published, forClaude, switchSkill } = setup(t);
+  type State = { reviewer: boolean; planner: boolean; skill: boolean; daily: boolean };
+  const parts: (keyof State)[] = ["reviewer", "planner", "skill", "daily"];
+  const actions = [...parts, "both subagents", "All off", "Restore"] as const;
+  type Action = (typeof actions)[number];
+  const next = (from: State, action: Action): State =>
+    action === "both subagents" ? { ...from, reviewer: !from.reviewer, planner: !from.planner }
+    : action === "All off" ? { ...from, skill: false }
+    : action === "Restore" ? { reviewer: true, planner: true, skill: true, daily: false }
+    : { ...from, [action]: !from[action] };
+  const run = (to: State, action: Action): string[] =>
+    action === "reviewer" || action === "planner" ? engine.toggleAgent(ids[action], to[action]).effects
+    : action === "both subagents" ? engine.toggleAgentsMany((["reviewer", "planner"] as const).map((name) => ({ id: ids[name], enabled: to[name] }))).effects
+    : action === "skill" ? switchSkill(to.skill)
+    : action === "daily" ? (to.daily ? engine.on("Daily") : engine.off("Daily")).effects
+    : action === "All off" ? engine.allPacksOff().effects
+    : engine.restore();
+  let now: State = { reviewer: true, planner: true, skill: true, daily: true };
+  const act = (action: Action) => {
+    const label = `${action} from ${JSON.stringify(now)}`;
+    const to = next(now, action);
+    const said = run(to, action);
+    for (const name of ["reviewer", "planner"] as const) assert.equal(fs.existsSync(own[name]), to[name], `${name}'s own file, ${label}`);
+    assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER, REVIEWER], [REVIEWER]], label);
+    assert.deepEqual(said.filter((line) => /left out|could not/.test(line)), [], label);
+    const switchedOff = (["reviewer", "planner"] as const).filter((name) => now[name] && !to[name]);
+    assert.deepEqual(said.filter((line) => line.includes("still gives its agents")), to.daily ? switchedOff.map((name) => `Daily: still gives its agents the subagent ${name}; switch the profile off or take the subagent out of it to stop that`) : [], label);
+    // Restore turns every profile off and then puts the files back, so what a manifest lists for Claude Code waits for a switch.
+    if (action !== "Restore") assert.deepEqual([forClaude("pd-daily"), forClaude("pd-review")], to.reviewer ? [["planner.md"], []] : [["planner.md", "reviewer.md"], ["reviewer.md"]], label);
+    now = to;
+  };
+  const left = new Set(Array.from({ length: 2 ** parts.length }, (_, bits) => Object.fromEntries(parts.map((part, index) => [part, Boolean(bits & (1 << index))])) as State)
+    .flatMap((from) => actions.map((action) => JSON.stringify([from, action]))));
+  assert.equal(left.size, 112);
+  // Each case starts where the last one ended when it can, and otherwise at the nearest state with a case left.
+  while (left.size > 0) {
+    const open = actions.find((action) => left.has(JSON.stringify([now, action])));
+    if (open !== undefined) {
+      left.delete(JSON.stringify([now, open]));
+      act(open);
+      continue;
+    }
+    const away = (from: State) => parts.filter((part) => from[part] !== now[part]);
+    act([...left].map((item) => away(JSON.parse(item)[0])).sort((one, other) => one.length - other.length)[0][0]);
+  }
+});
+
+test("a profile keeps a switched-off subagent from each agent's own folder that is switched off by moving its file", (t) => {
+  const { homes, engine, published, switchSkill } = setup(t);
+  const from = resolveHarnessHomes(homes);
+  const folders = [["claude", from.claude, "agents"], ["codex", from.codex, "agents"], ["gemini", from.gemini, "agents"], ["pi", from.pi, "agents"], ["copilot", from.copilot, "agents"], ["kimi", from.kimi, "agents"], ["kimi-code", from.kimiCode, "agents"], ["opencode", from.opencode, "agents"], ["opencode", from.opencode, "agent"], ["cursor", from.cursor, "agents"], ["agents", from.agents, "agents"]] as const;
+  const added = [...folders.map(([rootId, home, folder]) => ({ name: `${rootId}-${folder}`, file: path.join(home, folder, `${rootId}-${folder}.md`), id: `${rootId}:agent:${folder}/${rootId}-${folder}.md` })),
+    { name: "gemini-folder", file: path.join(from.gemini, "agents", "gemini-folder", "agent.md"), id: "gemini:agent:agents/gemini-folder" }];
+  for (const { name, file } of added) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `---\nname: ${name}\ndescription: Used for ${name}\n---\n\nHow to do ${name}\n`);
+  }
+  engine.scan();
+  engine.createProfile("Every agent");
+  for (const { id } of added) engine.addToProfile("Every agent", "", undefined, undefined, { kind: "agent", memberId: id });
+  engine.on("Every agent");
+  const whole = added.map(({ name }) => `${name}.md: How to do ${name}`).sort();
+  assert.deepEqual(published("pd-every-agent"), whole);
+  const said = engine.toggleAgentsMany(added.map(({ id }) => ({ id, enabled: false }))).effects;
+  assert.deepEqual(added.filter(({ file }) => fs.existsSync(file)), [], "each file moved");
+  assert.deepEqual(published("pd-every-agent"), whole, said.join("\n"));
+  assert.deepEqual(switchSkill(false).filter((line) => line.includes("left out")), []);
+  assert.deepEqual(published("pd-every-agent"), whole, "at the next switch");
+});
+
+test("a switched-off subagent whose moved file cannot be used is left out by name as switched off, and nothing else is published for it", (t) => {
+  const { root, homes, engine, own, ids, moved, published, switchSkill } = setup(t);
+  engine.toggleAgent(ids.reviewer, false);
+  const line = (why: string) => ["Daily", "Review"].map((profile) => `${profile}: left out the subagent reviewer; ${why}`);
+  const leftOut = (said: string[]) => said.filter((item) => item.includes("left out"));
+  const gone = `it is switched off, and Packdeck has no plain copy of its file at ${moved}`;
+  const text = fs.readFileSync(moved);
+
+  fs.rmSync(moved);
+  assert.deepEqual(leftOut(switchSkill(false)), line(gone));
+  assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER], []]);
+
+  if (process.platform !== "win32") {
+    const elsewhere = path.join(root, "elsewhere.md");
+    fs.writeFileSync(elsewhere, "---\nname: reviewer\n---\n\nHow to do something else\n");
+    fs.symlinkSync(elsewhere, moved);
+    assert.deepEqual(leftOut(switchSkill(true)), line(gone));
+    assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER], []]);
+    fs.rmSync(moved);
+  }
+
+  // With the file back, the next switch publishes it again.
+  fs.writeFileSync(moved, text);
+  assert.deepEqual(leftOut(switchSkill(false)), []);
+  assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER, REVIEWER], [REVIEWER]]);
+
+  // A record that cannot be read stops no switch either.
+  const record = path.join(homes.packdeck, "disabled", "entities.json");
+  const entries = fs.readFileSync(record);
+  fs.writeFileSync(record, "[");
+  const unread = leftOut(switchSkill(true));
+  assert.equal(unread.length, 2);
+  for (const said of unread) assert.match(said, /: left out the subagent reviewer; it is not in its folder, and Packdeck could not read its record of switched-off files \(/);
+  fs.writeFileSync(record, entries);
+
+  // The person's own new file at the old place is the one a profile takes.
+  fs.writeFileSync(own.reviewer, "---\nname: reviewer\n---\n\nHow to do it anew\n");
+  assert.deepEqual(leftOut(switchSkill(false)), []);
+  assert.deepEqual(published("pd-review"), ["reviewer.md: How to do it anew"]);
+});
+
+// VISION.md: a switch's "error names each copy that still holds the change". Moving a subagent's file needs nothing from the
+// saved profiles, so one that cannot be written, here because a skill it holds was deleted, is named and does not undo it.
+test("a subagent's switch stands beside a saved profile that cannot be written, and a batch that fails part way leaves the profiles matching the subagents it did switch", (t) => {
+  const { homes, engine, own, ids, forClaude } = setup(t);
+  const nobody = { id: "claude:agent:agents/nobody.md", enabled: false };
+  assert.throws(() => engine.toggleAgentsMany([{ id: ids.reviewer, enabled: false }, nobody]), /no agent found with id claude:agent:agents\/nobody\.md$/);
+  assert.equal(fs.existsSync(own.reviewer), false);
+  assert.deepEqual(forClaude("pd-daily"), ["planner.md", "reviewer.md"]);
+  engine.toggleAgent(ids.reviewer, true);
+  assert.deepEqual(forClaude("pd-daily"), ["planner.md"]);
+
+  engine.addToProfile("Daily", "installed:claude", "changelog");
+  fs.rmSync(path.join(homes.skillRoots.find((item) => item.id === "claude")!.path, "changelog"), { recursive: true });
+  engine.scan();
+  const unwritten = "The switch went through, but Packdeck could not write the saved profiles again: ";
+  const said = engine.toggleAgent(ids.reviewer, false).effects;
+  assert.equal(fs.existsSync(own.reviewer), false);
+  assert.deepEqual(said.filter((line) => line.startsWith(unwritten)).map((line) => /no skill changelog in installed:claude/.test(line)), [true], said.join("\n"));
+  assert.deepEqual(said.filter((line) => line.includes("still gives")), [], "nothing is said to be given by a profile that was not written");
+  assert.throws(() => engine.toggleAgentsMany([{ id: ids.reviewer, enabled: true }, nobody]), (error: Error) => error.message.includes(`nobody.md; ${unwritten}`));
+  assert.equal(fs.existsSync(own.reviewer), true);
+});
