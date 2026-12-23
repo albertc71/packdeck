@@ -262,7 +262,7 @@ const here = candidateNode(process.versions, process.execPath, undefined);
 
 // Both launchers against Windows itself, as far as this Node.js has them.
 for (const [name, node] of [["PowerShell", null], ["Node.js", here]] as const) {
-  test(`the ${name} launcher waits for what the command left running, stops it at the limit, and its job is then gone`, { skip: (!windows && "job objects exist only on Windows") || (name === "Node.js" && !here && "this Node.js has no node:ffi"), timeout: 120_000 }, (t) => {
+  test(`the ${name} launcher waits for what the command left running, stops it at the limit, and its job is then gone`, { skip: (!windows && "jobs exist only on Windows") || (name === "Node.js" && !here && "this Node.js has no node:ffi"), timeout: 120_000 }, (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck job test-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const late = path.join(root, "late");

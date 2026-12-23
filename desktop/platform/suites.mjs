@@ -37,8 +37,13 @@ const posixOnly = new Set([
   'a recovery leaves an unreadable folder Packdeck did not publish alone and still finishes',
 ]);
 
+const olderThanFfi = version => {
+  const [major, minor] = version.split('.').map(Number);
+  return major < 26 || (major === 26 && minor < 1);
+};
+
 // A skipped assertion has to name a known limitation. Never print a test name or its diagnostic in a public job.
-function category(name, reason, suite, exe, platform) {
+function category(name, reason, suite, exe, platform, node) {
   const win = platform === 'win32';
   if (name === 'the packaged app carries every configured fuse' && suite === 'e2e' && (!exe || exe.endsWith('.AppImage'))) return 'separate-fuses';
   if (suite === 'e2e' && exe && sourceOnly.get(name) === reason) return 'source-only';
@@ -51,6 +56,9 @@ function category(name, reason, suite, exe, platform) {
     if (reason === 'macOS access entries' && platform !== 'darwin') return 'mac-acl';
     if (reason === 'disconnected Antigravity') return 'disconnected';
     if (!win && !reason && /^(the Windows job launcher|when Packdeck cannot confirm claude stopped)/.test(name)) return 'windows-job';
+    // Node.js 26.1 is the first with node:ffi, so a newer one that skips this has a real gap. The category is an old one
+    // because the hosted controller comes from the base revision and refuses a category it does not know.
+    if (win && olderThanFfi(node) && reason === 'this Node.js has no node:ffi') return 'windows-job';
     if (win && !reason && /^(cancelling a Claude Code Send|a Claude Code Send whose output)/.test(name)) return 'posix-group';
     // A standard Windows account may not make symbolic links.
     if (win && /^(this computer cannot make links|this account cannot make file links|links cannot be made here)$/.test(reason)) return 'links';
@@ -65,17 +73,17 @@ function category(name, reason, suite, exe, platform) {
 
 // Each skipped test with the known limitation that covers it, if any. It reads no counts, so the skips of a run that
 // also failed can be judged.
-export function skips(text, suite, exe, platform = process.platform) {
+export function skips(text, suite, exe, platform = process.platform, node = process.versions.node) {
   const found = [];
   for (const line of text.split(/\r?\n/)) {
     const match = line.match(/^\s*ok \d+ - (.+?) # SKIP(?: (.*))?$/);
-    if (match) found.push({ name: match[1], kind: category(match[1], match[2] || '', suite, exe, platform) });
+    if (match) found.push({ name: match[1], kind: category(match[1], match[2] || '', suite, exe, platform, node) });
   }
   return found;
 }
 
-// The guard suite passes another platform to check that platform's rules wherever it runs.
-export function report(text, suite, exe, unexpectedSkip, platform = process.platform) {
+// The guard suite passes another platform and Node.js version to check their rules wherever it runs.
+export function report(text, suite, exe, unexpectedSkip, platform = process.platform, node = process.versions.node) {
   const count = field => {
     const rows = [...text.matchAll(new RegExp(`^[#ℹ] ${field} (\\d+)\\s*$`, 'gm'))];
     assert.equal(rows.length, 1, field);
@@ -86,7 +94,7 @@ export function report(text, suite, exe, unexpectedSkip, platform = process.plat
   assert.ok(passed > 0 && passed + skipped === count('tests'));
   if (suite === 'guards' || suite === 'worker' || suite === 'portable-release') assert.equal(skipped, 0, 'skipped safety checks');
   const reasons = {};
-  for (const { name, kind } of skips(text, suite, exe, platform)) {
+  for (const { name, kind } of skips(text, suite, exe, platform, node)) {
     if (!kind) {
       unexpectedSkip?.(name);
       throw Error('unexpected skip');
