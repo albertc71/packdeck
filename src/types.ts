@@ -143,7 +143,9 @@ export interface HarnessEntityState {
 }
 
 // inactive-duplicate marks an approved pack hook no plugin loads for the agents that already run the same hook.
-export type DuplicateStatusKind = "unique" | "active-duplicate" | "inactive-duplicate" | "shadowed" | "symlink-alias";
+// possible-duplicate marks hooks of which one is an approved pack hook, while profiles.json cannot be read to tell whether
+// a plugin loads it.
+export type DuplicateStatusKind = "unique" | "active-duplicate" | "inactive-duplicate" | "possible-duplicate" | "shadowed" | "symlink-alias";
 
 export interface DuplicateStatus {
   status: DuplicateStatusKind;

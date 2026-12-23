@@ -196,7 +196,7 @@ test("a plugin that holds the hook is not counted once its profile or its agent 
   }
 });
 
-test("of two packs with the same hook in one profile, only the one the plugin left out is marked, whichever way the second names the program or every tool", (t) => {
+test("of two packs with the same hook in one profile, only the one the plugin left out is marked, and both while the profiles cannot be read, whichever way the second names the program or every tool", (t) => {
   type Spell = (bin: string) => Hook;
   const pairs: Record<string, [Spell, Spell]> = {
     "the same words": [() => ({ matcher: "Bash", command: "echo hi" }), () => ({ matcher: "Bash", command: "echo hi" })],
@@ -212,6 +212,10 @@ test("of two packs with the same hook in one profile, only the one the plugin le
     const marks = () => list("library").map((hook) => hook.duplicateStatus.status).sort();
     assert.equal(held("claude", "echo"), 1, second);
     assert.deepEqual(marks(), ["inactive-duplicate", "unique"], second);
+    const profiles = path.join(homes.packdeck, "profiles.json"), saved = fs.readFileSync(profiles, "utf8");
+    write(profiles, "{}\n");
+    assert.deepEqual(marks(), ["possible-duplicate", "possible-duplicate"], `${second}: which one the plugin left out cannot be told`);
+    write(profiles, saved);
     write(path.join(homes.claude, "settings.json"), declared([first(bin)]));
     assert.deepEqual(marks(), ["active-duplicate", "inactive-duplicate"], second);
   }

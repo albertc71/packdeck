@@ -1,5 +1,6 @@
 // Intent: the Hooks list and the Inspector mark a pack's hook that an agent's own settings already run, where they used to
-// call it unique, and offer Deduplicate only where it changes something.
+// call it unique, and offer Deduplicate only where it changes something. While profiles.json cannot be read they say that
+// both may run, and neither calls the pack's copy not loaded (VISION.md: "Failures are named, never guessed").
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -10,7 +11,7 @@ import { setup, waitForDom } from "./panel-setup.ts";
 installStandIns("sh", "echo");
 const echo = process.env.PATH!.split(path.delimiter).map((folder) => path.join(folder, process.platform === "win32" ? "echo.exe" : "echo")).find((file) => fs.existsSync(file));
 
-test("pack hooks show Duplicate, not loaded until their plugin runs them beside the same settings hooks, however those name the program or every tool, then Duplicate load, with Deduplicate only where it leaves one out", async (t) => {
+test("pack hooks show Duplicate, not loaded until their plugin runs them beside the same settings hooks, however those name the program or every tool, then Duplicate load, with Deduplicate only where it leaves one out, and Possible duplicate while the profiles cannot be read", async (t) => {
   const { dir, requests, doc, button, until } = await setup(t);
   const declared = (commands: Record<string, string>) => JSON.stringify({ hooks: { PreToolUse: Object.entries(commands).map(([matcher, command]) => ({ matcher, hooks: [{ type: "command", command }] })) } });
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };
@@ -32,7 +33,7 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
-  const known = ["Duplicate load", "Duplicate, not loaded"];
+  const known = ["Duplicate load", "Duplicate, not loaded", "Possible duplicate"];
   const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((badge) => badge.textContent!.trim()).filter((text) => known.includes(text));
   const shows = async (id: string, label: string, offersDeduplicate: boolean) => {
     const card = `.hook-card[data-hook-id="${id}"]`;
@@ -63,4 +64,7 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
   assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${matcher}`)));
   for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher || "*"]);
+  write(path.join(dir, "packdeck", "profiles.json"), "{}\n");
+  button("Refresh").click();
+  for (const { id } of twice) await shows(id, "Possible duplicate", false);
 });
