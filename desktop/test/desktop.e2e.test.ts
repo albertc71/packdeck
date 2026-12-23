@@ -746,8 +746,9 @@ journey("desktop window drives every panel action through the shared engine", { 
 
 // Intent: a report that one SKILL.md without read permission left the app showing only the error, with a setting switched
 // on in Settings never taking effect on screen. The app must show everything else and name the file it could not read. A
-// later report: a skill folder it could not open was missing from the list and named nowhere.
-journey("one SKILL.md the app cannot read is named and locked and a skill folder it cannot open is named while everything else shows and settings still take effect", { skip: readsEverything, timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
+// later report: a skill folder it could not open was missing from the list and named nowhere. Another: a skill holding such
+// a folder could be switched off, which moved both and broke another agent's link to the closed one.
+journey("one SKILL.md the app cannot read is named and locked and a skill folder it cannot open is named and keeps the skill around it in place while everything else shows and settings still take effect", { skip: readsEverything, timeout: 90_000 + 4 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
@@ -811,9 +812,31 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   await shot(page, "unreadable-skill-loadout");
 
   await tab(page, "Installed");
-  for (const name of ["release-notes", "ub-mode"]) await skills.getByRole("checkbox", { name: `Select ${name}`, exact: true }).click();
-  await page.locator(".batch-toolbar").getByRole("button", { name: "Disable" }).click();
-  await idle(page);
+  // Kimi's skills are switched off only by moving their folders.
+  fs.mkdirSync(path.join(root, ".kimi"), { recursive: true });
+  const suite = path.join(env.PACKDECK_KIMI_SKILLS!, "suite");
+  const lint = path.join(suite, "lint");
+  for (const [folder, name, description] of [[suite, "suite", "Runs every check the project has"], [lint, "lint", "Runs the linter alone"]]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\nStop at the first failure.\n`);
+  }
+  const reopenLint = denyRead(lint);
+  try {
+    await click(page, "Refresh");
+    const held = skills.filter({ hasText: "suite" });
+    assert.match(await held.innerText(), /Locked/);
+    assert.equal(await held.getByRole("switch", { name: "Toggle suite" }).isDisabled(), true);
+    assert.ok((await folderNotice.locator("li").innerText()).startsWith(lint), "the notice names the folder inside the skill");
+    assert.match(await folderNotice.locator("li").innerText(), /so Packdeck does not move suite$/);
+    for (const name of ["release-notes", "suite", "ub-mode"]) await skills.getByRole("checkbox", { name: `Select ${name}`, exact: true }).click();
+    await page.locator(".batch-toolbar").getByRole("button", { name: "Disable" }).click();
+    await idle(page);
+    assert.ok(fs.existsSync(suite), "the skill holding the closed folder stays where it is");
+    assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not open ${lint} (`), "the report names the folder that kept it there");
+    await shot(page, "unopened-folder-inside-skill");
+  } finally {
+    reopenLint();
+  }
   assert.equal(await skills.filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).getAttribute("aria-checked"), "false", "the skill it can read is switched off");
   assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not read ${notes} (`), "the report names the file of the skill it left out");
 });

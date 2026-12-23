@@ -16,6 +16,9 @@ export interface SkillRecord {
   // The system's error code when an installed skill's SKILL.md could not be read. name is then the last one recorded,
   // or the folder's.
   unreadable?: string;
+  // The folders inside an installed skill's own folder, or linked from there, that could not be opened. Packdeck then does
+  // not move that folder.
+  unopenedInside?: UnopenedFolder[];
 }
 
 // A folder Packdeck could not look inside, with the system's error code.
