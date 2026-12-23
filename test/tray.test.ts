@@ -567,3 +567,20 @@ test("formal bounded check: tray permission notices, menu entries, and openSend 
   assert.ok(checked > 5000, `expected broad state-space coverage, checked ${checked}`);
   t.diagnostic(`checked ${checked} reachable event orders up to depth ${DEPTH}`);
 });
+
+// Intent source: the ask that a damaged profiles.json is named. An empty list must not read as a library without profiles.
+test("the tray names a profiles.json that cannot be read instead of saying there are no profiles", () => {
+  const { calls, actions } = recordActions();
+  const unread: TraySnapshot = { profiles: [], bindings: [], clashes: [], profilesError: "profiles.json is not a list of profiles; fix it or put back a working copy in the Packdeck folder" };
+  const menu = buildTrayMenuTemplate(unread, actions);
+  assert.deepEqual(menu.filter((item) => item.type !== "separator").map((item) => [item.label, item.enabled]), [
+    ["Cannot read profiles.json", false],
+    ["Profiles show here once it is fixed", false],
+    ["Turn off all profiles", false],
+    ["Show Packdeck", undefined],
+    ["Quit Packdeck", undefined],
+  ]);
+  menu.find((item) => item.label === "Show Packdeck")!.click!();
+  assert.deepEqual(calls, ["show"]);
+  assert.equal(trayTooltip(unread), "Packdeck — Cannot read profiles.json");
+});

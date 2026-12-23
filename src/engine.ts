@@ -98,12 +98,14 @@ import {
   loadPack,
   loadPacks,
   loadProfiles,
+  loadProfilesFile,
   readProfiles,
   profilesVersion,
   loadQuarantine,
   loadSettings,
   loadState,
   loadSwitches,
+  readState,
   readSwitches,
   loadSwitchReceipts,
   appendSwitchReceipt,
@@ -717,7 +719,7 @@ export function openEngine(options: EngineOptions) {
     return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
   };
   // What a change set may name besides the built-in parts, read fresh for every check.
-  const pluginLibrary = (saved: ReturnType<typeof readSwitches> = { switches: loadSwitches(options.home) }): Library => {
+  const pluginLibrary = (saved: ReturnType<typeof readSwitches> = { switches: loadSwitches(options.home) }, profiles = loadProfiles(options.home)): Library => {
     const quarantine = loadQuarantine(options.home);
     const { switches } = saved;
     const packs = loadPacks(options.home);
@@ -726,8 +728,8 @@ export function openEngine(options: EngineOptions) {
     return {
       homes: baseHomes, held: quarantine,
       packs,
-      profiles: loadProfiles(options.home),
-      heldNames: loadHeldNames(options.home),
+      profiles,
+      heldNames: loadHeldNames(options.home, profiles),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
       switched: new Set(switches.filter((item) => !isSavedCopy(byId.get(item.packId), item.name)).map((item) => item.packId)),
       approved: approvals.reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
@@ -2017,7 +2019,7 @@ export function openEngine(options: EngineOptions) {
       return profile;
     },
     renameProfile(name: string, nextName: string): Profile {
-      const { profiles, version: beforeProfiles } = readProfiles(options.home);
+      const { profiles, version: beforeProfiles } = loadProfilesFile(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       if (profile.on) throw new PackdeckError(`turn off ${name} before renaming it`);
@@ -2048,7 +2050,7 @@ export function openEngine(options: EngineOptions) {
       return profile;
     },
     deleteProfile(name: string): void {
-      const { profiles, version: beforeProfiles } = readProfiles(options.home);
+      const { profiles, version: beforeProfiles } = loadProfilesFile(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       if (profile.on) throw new PackdeckError(`turn off ${name} before deleting it`);
@@ -3055,7 +3057,7 @@ export function openEngine(options: EngineOptions) {
         }
       }
       const profileSkillsRead = new Map<string, string>();
-      for (const profile of skills.size ? loadProfiles(options.home).filter((profile) => profile.on) : []) {
+      for (const profile of skills.size ? readProfiles(options.home).profiles.filter((profile) => profile.on) : []) {
         let members;
         // The skill the profile's plugin has under each name: the first it holds that can be read.
         const first = new Map<string, SkillRecord>();
@@ -3261,7 +3263,7 @@ export function openEngine(options: EngineOptions) {
     },
     status() {
       const settings = loadSettings(options.home);
-      const profiles = loadProfiles(options.home);
+      const { profiles, error: profilesError } = readProfiles(options.home);
       const { switches, error: switchesError } = readSwitches(options.home);
       const held = loadHeldNames(options.home);
       const hasWhole = profiles.some((profile) => profile.members.some((member) => isWholePackMember(member) && member.packId.startsWith("installed:")));
@@ -3269,6 +3271,7 @@ export function openEngine(options: EngineOptions) {
       const { goneNames, unopenedWholeFolders } = hasWhole ? wholeFolderStatus(profiles, packs, held, currentHomes()) : { goneNames: [], unopenedWholeFolders: [] };
       return {
         profiles,
+        ...(profilesError ? { profilesError } : {}),
         // Skills gone from a folder a profile holds whole, whose names it still keeps.
         goneNames,
         // Whole installed folders held by a profile that Packdeck could not open, so their kept names stay taken.
@@ -3276,6 +3279,7 @@ export function openEngine(options: EngineOptions) {
         clashes: clashes(options.home, profiles, switches),
         switches,
         ...(switchesError ? { switchesError } : {}),
+        ...(stateError ? { stateError } : {}),
         tags: loadTags(options.home),
         singleSkillSwitch: settings.singleSkillSwitch,
         ...(settings.packUpdates ? { packUpdates: settings.packUpdates } : {}),
@@ -3440,7 +3444,8 @@ export function openEngine(options: EngineOptions) {
       const kept = approvals.filter((approval) => !runnerPartIds.has(approval.id));
       const removedPackIds = new Set(removed.map((approval) => approval.packId));
       const removedIds = new Set(removed.map((approval) => approval.id));
-      const holds = loadProfiles(base).some((profile) =>
+      // The setting is already saved, so profiles that cannot be read are named by the refresh below.
+      const holds = readProfiles(base).profiles.some((profile) =>
         profile.on &&
         profile.members.some((member) =>
           (removedPackIds.has(member.packId) && isWholePackMember(member)) ||
@@ -3606,7 +3611,7 @@ export function openEngine(options: EngineOptions) {
     // Several hooks a command names: all are switched, or none.
     switchNamedHooks(ids: string[], enabled: boolean, harness?: HarnessId) {
       return switchNamedHooks(options.home, options, ids, enabled, harness, (kept, withdrawn, destination) =>
-        refreshWithdrawnApprovals(options, destination, kept, holdsParts(destination.base, withdrawn), "Packdeck took the yeses back, but could not refresh the agents' copies"));
+        refreshWithdrawnApprovals(options, destination, kept, holdsParts(readProfiles(destination.base).profiles, withdrawn), "Packdeck took the yeses back, but could not refresh the agents' copies"));
     },
     readPanelAgents(unopened: DiscoverOptions["unopened"]) {
       const records = scanAgents(options.homes, options.home, { unopened });
@@ -3919,7 +3924,7 @@ export function openEngine(options: EngineOptions) {
     // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
     // The plugin list and its change sets. Reading and checking take no lock; apply and undo run in the locked wrappers below.
     plugins: {
-      list: () => listAll(options.home, pluginLibrary(readSwitches(options.home))),
+      list: () => listAll(options.home, pluginLibrary(readSwitches(options.home), readProfiles(options.home).profiles)),
       prepare: (set: unknown) => prepareLogos(parseChangeSet(set), options.network),
       check: (set: unknown) => checkSet(parseChangeSet(set)),
       // What is switched off, without reading the library.
@@ -4927,8 +4932,8 @@ function findPart(home: string, id: string): ExecPart {
 }
 
 // Whether a profile that is on may hold hooks or tool servers of these packs.
-function holdsParts(home: string, packs: Array<{ packId: string }>): boolean {
-  return loadProfiles(home).some((profile) => profile.on && profile.members.some((member) =>
+function holdsParts(profiles: Profile[], packs: Array<{ packId: string }>): boolean {
+  return profiles.some((profile) => profile.on && profile.members.some((member) =>
     packs.some(({ packId }) => member.packId === packId) && (isWholePackMember(member) || member.kind === "hook" || member.kind === "mcp")));
 }
 
@@ -4940,14 +4945,16 @@ function holdsParts(home: string, packs: Array<{ packId: string }>): boolean {
 function reapply(options: EngineOptions, packId: string, approvals: Approval[], destination = publicationHome(options.home)): ApplyReport | { effects: string[] } {
   const { base, current } = destination;
   const previous = loadApprovals(base);
-  const holds = holdsParts(base, [{ packId }]);
   const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
   const inventory: Inventory = new Map();
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
   if (grants) {
-    // Every plugin is written from the saved switches, so they are read before the yes is saved: a yes saved first
-    // could stay on record after a refusal that nothing about the part caused.
+    // Every plugin is written from the saved profiles and switches, and the agents' copies are recorded in state.json, so
+    // all three are read before the yes is saved: a yes saved first could stay on record after a refusal that nothing
+    // about the part caused.
+    const holds = holdsParts(loadProfiles(base), [{ packId }]);
     loadSwitches(base);
+    loadState(base);
     const changed = new Set<string>();
     const lostMeanwhile = watchAgentFolders(base, options);
     saveApprovals(base, approvals);
@@ -4991,8 +4998,9 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[], 
       throw error;
     }
   }
+  // Profiles that cannot be read never keep a yes on record: it is taken back first, and the refresh names them.
   saveApprovals(base, approvals);
-  return refreshWithdrawnApprovals(options, destination, approvals, holds, "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
+  return refreshWithdrawnApprovals(options, destination, approvals, holdsParts(readProfiles(base).profiles, [{ packId }]), "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
 }
 
 // Writes the plugins and the agents' copies again after yeses were taken back on record. It never throws: the yeses are

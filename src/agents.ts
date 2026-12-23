@@ -23,7 +23,7 @@ import { checkedMove, quarantineEntity, restoreQuarantinedEntity, runAllOrNone, 
 import { resolveLinks, spellOut } from "./resolve-links.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import type { DiscoverOptions } from "./skills.ts";
-import { loadEntityQuarantine, loadPacks, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, settingsRead, unreadInLibrary } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readState, settingsRead, unreadInLibrary } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
@@ -666,7 +666,7 @@ export function markAgentPluginDuplicates(records: AgentRecord[], overlaps: read
 // unopened hears of each folder of subagents, or folder inside one, that Packdeck cannot look inside.
 export function scanAgents(homes: Homes, home: string, { unopened }: Pick<DiscoverOptions, "unopened"> = {}): AgentRecord[] {
   const records: AgentRecord[] = [];
-  const state = loadState(home);
+  const { state } = readState(home);
   const { dirs, grokConfigFile, homeScope } = installedAgentDirs(homes);
   const grokToggles = readGrokSubagentTogglesFromFile(grokConfigFile, undefined, homeScope);
   const codexConfig = path.join(homes.codex, "config.toml");

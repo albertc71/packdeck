@@ -68,7 +68,7 @@ import { checkedMove, runAllOrNone, type QuarantineEntityInput, type SwitchStep 
 import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadState, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
+import { isWholePackMember, loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, readProfiles, readState, settingsRead, unreadInLibrary, unreadSetting, visible } from "./store.ts";
 import { extractTomlHookDeclaration, parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -4313,6 +4313,7 @@ function loadedPackHooks(
   const closedSkills: LoadedPackHooks["closedSkills"] = new Map();
   const uncheckedSkills = new Set<string>();
   let unknownSkillHook = false;
+  const { profiles } = readProfiles(home);
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   const readPlainJson = (file: string): { state: "missing" } | { state: "invalid" } | { state: "ok"; value: Record<string, unknown> } => {
     try {
@@ -4348,7 +4349,7 @@ function loadedPackHooks(
     return { file: hooksFile, config: declared.value };
   };
   // Antigravity can load an installed copy even when every profile is off or deleted.
-  for (const { harness, folder, slug, profile, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home), undefined, unopenedPlugins, unopenedPlugins, "hooks").plugins) {
+  for (const { harness, folder, slug, profile, installedInCodex } of loadedPlugins(home, homes, profiles, undefined, unopenedPlugins, unopenedPlugins, "hooks").plugins) {
     // Checking ownership can read the whole plugin. Do it once per folder, only for a possible fix.
     let owned: boolean | undefined;
     const canReplace = (plan: HookDedupePlan) => {
@@ -5292,7 +5293,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const seenIds = new Map<string, number>();
   const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
   const resolved = resolveHarnessHomes(homes);
-  const state: StateFile = Array.isArray(records) ? loadState(home) : { version: 1, files: {}, takeovers: [] };
+  const state: StateFile = Array.isArray(records) ? readState(home).state : { version: 1, files: {}, takeovers: [] };
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
   const homeScope = homes.userHome ?? "";
   const grokDisabledState = readGrokDisabledHooksState(homes.grok, homeScope);

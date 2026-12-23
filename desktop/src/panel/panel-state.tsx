@@ -1024,6 +1024,7 @@ function usePanelState() {
     ...(state.plan.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
     .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
+  const profilesError = state.data?.profilesError ?? ""
   const bindings = React.useMemo(() => state.data?.bindings ?? [], [state.data?.bindings])
   const bindingsError = state.data?.bindingsError ?? ""
   const agents = React.useMemo<AgentIdentity[]>(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data?.agents, state.data?.pluginsOff])
@@ -1053,17 +1054,19 @@ function usePanelState() {
   const commands = React.useMemo(() => state.data?.commands ?? [], [state.data?.commands])
   const parts = state.parts
   const partsError = state.partsError
-  // The Library's notices name each file and folder it could not read, and the notice above every screen names a damaged
-  // switches.json, so the duplicate check's warning is not a second one. A closed folder's name covers what is in it.
+  // The Library's notices name each file and folder it could not read, and the notice above every screen names each damaged
+  // saved file, so the duplicate check's warning is not a second one. A closed folder's name covers what is in it.
   const unopened = state.data?.unopenedFolders
   const switchesError = state.data?.switchesError
+  const stateError = state.data?.stateError
   const dedupe = React.useMemo(() => {
     const found = state.data?.dedupe
     const unread = [...installed.filter((skill) => skill.unreadable).map(skillFile), ...(unopened ?? []).map((folder) => folder.path)]
-    return found && (unread.length || switchesError)
-      ? { ...found, warnings: found.warnings.filter(({ path, message }) => !(path && unread.some((name) => covers(name, path))) && !(switchesError && message === switchesError)) }
+    const said = new Set([switchesError, profilesError, stateError].filter(Boolean))
+    return found && (unread.length || said.size)
+      ? { ...found, warnings: found.warnings.filter(({ path, message }) => !(path && unread.some((name) => covers(name, path))) && !said.has(message)) }
       : found
-  }, [state.data?.dedupe, installed, unopened, switchesError])
+  }, [state.data?.dedupe, installed, unopened, switchesError, profilesError, stateError])
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
     return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profiles)

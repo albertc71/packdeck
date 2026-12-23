@@ -15,7 +15,7 @@ import { COMMAND_SKILL_FILE_RE, COMMANDS_RECORD, gateFrontMatter, isSafeRelative
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { resolveLinks } from "./resolve-links.ts";
 import type { DiscoverOptions } from "./skills.ts";
-import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError, readProfiles } from "./store.ts";
 import type {
   ApplyReport,
   CommandSkillCollision,
@@ -267,7 +267,7 @@ function hasCommandOutputDir(pluginDir: string): boolean {
   return false;
 }
 
-function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loadProfiles>): EmittedCommandsIndex {
+function buildEmittedCommandsIndex(home: string, profiles: Profile[]): EmittedCommandsIndex {
   const byProfile = new Map<string, EmittedCommandRecord[]>();
   const unavailable = new Set<string>();
   const generatedRoot = path.join(home, "generated");
@@ -555,7 +555,7 @@ export function scanCommands(homes: Homes, home: string, { unopened }: Pick<Disc
   const backups = new Map(quarantined.map((entry) => [entry.id, entry]));
   const conflicts = new Map<string, Conflict>();
   const packs = loadPacks(home);
-  const { activity, deliveries } = commandActivity(homes, home, loadProfiles(home), packs);
+  const { activity, deliveries } = commandActivity(homes, home, readProfiles(home).profiles, packs);
 
   for (const { spec, found } of installedCommandFiles(homes, unopened)) {
     for (const file of found) {

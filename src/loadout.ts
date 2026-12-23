@@ -20,7 +20,7 @@ import { ANTIGRAVITY_MANIFEST_ORDER, antigravityLoadKey, antigravityManifestFaul
 import { insideSource, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, routeLeaf } from "./paths.ts";
 import { antigravityHookGrouped, antigravityMatcher, askedProgram, folderSource, gateFrontMatter, isPackInterpreter, packParts, targetEntry, type ExecPart, type Inventory, type PayloadSource, type PluginParts, type Target } from "./plugin-parts.ts";
 import { resolveLinks } from "./resolve-links.ts";
-import { isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
+import { isSkillMember, isWholePackMember, loadPacks, loadQuarantine, loadSettings, loadState, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, StateFile } from "./types.ts";
 
@@ -2433,9 +2433,11 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions,
   const reports = harnessReports(homes);
   const packs = loadPacks(home);
   const packsById = new Map(packs.map((p) => [p.id, p]));
-  const profiles = loadProfiles(home);
+  const { profiles, error: profilesError } = readProfiles(home);
   const { switches, error: switchesError } = readSwitches(home);
-  if (switchesError) warnings.push({ path: path.join(home, SWITCHES_FILE), scope: "library", message: switchesError });
+  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, readState(home).error]] as const) {
+    if (error) warnings.push({ path: path.join(home, file), scope: "library", message: error });
+  }
   const given = givenHarnesses(packs, switches);
   const heldOff = profileCopiesHeldOff(homes);
   let approvals: Approval[] = [];
