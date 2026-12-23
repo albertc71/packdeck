@@ -221,7 +221,8 @@ let sharedReads: SharedReads | null = null;
 
 // For showing the library only. One rebuild asks for the same scan for hooks, tool servers and the duplicate check, so
 // they share it, and a skill folder is hashed again only when a file in it changed since the rebuild before. Apply,
-// approvals and every other write run outside during, so they always read the files themselves.
+// approvals and every other write run outside during, so they never use what is kept here; the check after apply's own
+// write has createSwitchReads.
 export function createSharedReads() {
   let hashes = new Map<string, FolderHash>();
   return {
