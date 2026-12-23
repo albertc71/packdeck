@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -844,13 +844,28 @@ export function openEngine(options: EngineOptions) {
     if (!active.length) throw new PackdeckError("no Agent is switched on for library skills");
     return { active, paused: readers.filter((id) => !active.includes(id)) };
   };
+  // What stays of a saved off that a switch on or Restore takes back: one for each agent whose folder is left out, as its
+  // settings still hold it. A library switch is saved for every reader, so one made while the folder was closed is on record
+  // though it never reached those settings, and goes.
+  const stillOff = (packs: PackRecord[]) => {
+    const shut = new Set(HARNESSES.filter(({ settings }) => {
+      const home = settings && options.homes[settings.home];
+      return home && leftOutAt(home);
+    }).map((spec) => spec.id));
+    if (!shut.size) return () => [];
+    const written = writtenSkillOffs(options.home, packs);
+    return (item: SkillSwitch): SkillSwitch[] => item.enabled ? [] : configHarnessesForRoot(item.packId)
+      .filter((id) => shut.has(id) && (!item.harness || item.harness === id))
+      .map((harness) => ({ ...item, harness })).filter(written);
+  };
   // A blanket exclusion belongs to paused readers too. Split it before replacing only active switches.
   const switchLibrary = (packs: PackRecord[], replace: (item: SkillSwitch) => boolean, changes: SkillSwitch[]) => {
     const { active, paused } = libraryReaders();
+    const kept = changes.some((change) => change.enabled) ? stillOff(packs) : () => [];
     const remaining = loadSwitches(options.home).flatMap((item) => {
       if (!replace(item)) return [item];
-      if (item.harness) return paused.includes(item.harness) ? [item] : [];
-      return paused.map((harness) => ({ ...item, harness }));
+      const off = paused.filter((id) => !item.harness || item.harness === id).map((harness) => ({ ...item, harness }));
+      return [...off, ...kept(item).filter(({ harness }) => active.includes(harness!))];
     });
     const targeted = paused.length ? changes.flatMap((change) => active.map((harness) => ({ ...change, harness }))) : changes;
     const crew = crewReading();
@@ -2412,8 +2427,11 @@ export function openEngine(options: EngineOptions) {
         if (packId) assertOpen(packId);
         throw new PackdeckError(`${noSkill(name, packId, opts?.path)}${unseen()}`);
       }
-      const skills = opts?.harness ? named.filter((skill) => skillRootMeta(skill).harnesses.includes(opts.harness!)) : named;
-      if (skills.length === 0) throw new PackdeckError(`${name} is not loaded by ${opts!.harness}${unseen()}`);
+      const read = opts?.harness ? named.filter((skill) => skillRootMeta(skill).harnesses.includes(opts.harness!)) : named;
+      if (read.length === 0) throw new PackdeckError(`${name} is not loaded by ${opts!.harness}${unseen()}`);
+      // One in a closed folder cannot be compared with the others or switched, so it is asked for only when it is the only one.
+      const open = read.filter((skill) => !closedRoot(skill.packId));
+      const skills = open.length ? open : read;
       const lookup = skills.some((skill) => skill.packId.startsWith("installed:")) ? switchLookup() : undefined;
       if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
@@ -2598,6 +2616,7 @@ export function openEngine(options: EngineOptions) {
             return (item.relativePath ?? "") === (op.relativePath ?? "") && (item.harness ?? "") === (op.harness ?? "");
           };
           const remaining: SkillSwitch[] = [];
+          const kept = stillOff(packs);
           for (const item of existingSwitches) {
             const matched = configOps.filter((op) => matchesOp(item, op));
             if (matched.length === 0) {
@@ -2610,6 +2629,7 @@ export function openEngine(options: EngineOptions) {
                 if (!enabledHarnesses.has(other)) remaining.push({ ...item, harness: other });
               }
             }
+            remaining.push(...kept(item).filter(({ harness }) => matched.some((op) => op.enabled && (!op.harness || op.harness === harness))));
           }
           report = applySwitches(packs, remaining, configOps);
         } else if (appliedQuarantine.length > 0) {
@@ -3496,7 +3516,10 @@ export function openEngine(options: EngineOptions) {
           }
           if (now !== version) throw partial("its profiles changed while Restore ran");
         });
-        saveSwitches(options.home, loadSwitches(options.home).filter(copySwitch(loadPacks(options.home))));
+        const packs = loadPacks(options.home);
+        const isCopy = copySwitch(packs);
+        const kept = stillOff(packs);
+        saveSwitches(options.home, loadSwitches(options.home).flatMap((item) => (isCopy(item) ? [item] : kept(item))));
         const result = restoreAllQuarantined(options.home, current.allowRoots);
         const waiting = result.failed.filter(({ entry }) => isLeftOut(entry.originalPath));
         failed = result.failed.filter((item) => !waiting.includes(item));
