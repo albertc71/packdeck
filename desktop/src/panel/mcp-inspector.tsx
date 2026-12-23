@@ -538,7 +538,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
                 onClick={() => void copyText("config", state.mcpRead?.content ?? state.text ?? "")}
               >
                 {copiedKey === "config" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
-                Copy
+                {copiedKey === "config" ? "Copied" : "Copy"}
               </Button>
             </div>
             <pre className="m-0 overflow-auto rounded-lg border bg-muted/60 p-3 font-mono text-[11.5px] whitespace-pre-wrap break-all text-foreground">
