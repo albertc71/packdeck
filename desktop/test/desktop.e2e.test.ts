@@ -820,8 +820,9 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
 
 // Intent: beside a saved profile holding a skill whose SKILL.md cannot be read, a skill with another file that cannot be
 // read, and a subagent whose file cannot be read, every switch, All off and Restore must go through and say on screen what
-// was left out.
-journey("a saved profile holding a skill, a skill's file and a subagent that cannot be read stops no switch, All off or Restore, and each says what was left out", { skip: readsEverything, timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
+// was left out. A later report: a profile that is on and holds a skill whose folder was deleted still stopped every other
+// switch.
+journey("a saved profile holding a skill, a skill's file and a subagent that cannot be read, or a skill whose folder was deleted, stops no switch, All off or Restore, and each says what was left out", { skip: readsEverything, timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
@@ -853,10 +854,11 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   await tab(page, "Profiles");
 
   const messages = page.locator("#messages");
-  const leftOut = async (step: string, templateNow = template) => {
+  const missing = new Map([["the skill release-notes", notes], ["a file of the skill changelog", template], ["the subagent reviewer", reviewer]].map(([what, file]) => [what, `Packdeck could not read ${file} (`]));
+  const leftOut = async (step: string) => {
     await idle(page);
     assert.equal(await messages.locator(".error").count(), 0, `${step}: ${await messages.innerText()}`);
-    for (const [what, file] of [["the skill release-notes", notes], ["a file of the skill changelog", templateNow], ["the subagent reviewer", reviewer]]) assert.ok((await messages.innerText()).includes(`Daily: left out ${what} from installed:claude; Packdeck could not read ${file} (`), `${step}, ${what}: ${await messages.innerText()}`);
+    for (const [what, why] of missing) assert.ok((await messages.innerText()).includes(`Daily: left out ${what} from installed:claude; ${why}`), `${step}, ${what}: ${await messages.innerText()}`);
     await click(page, "Dismiss notice");
   };
   const states = () => Promise.all(["Daily", "Review"].map((name) => profileSwitch(page, name).getAttribute("aria-checked")));
@@ -887,15 +889,30 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   await page.getByRole("menuitem", { name: "Turn off all skills" }).click();
   await click(page, "Turn off skills");
   // Beside Kimi Code, turning a skill off moves its folder away; release-notes, which Packdeck cannot read, stays.
-  await leftOut("turning all skills off", path.join(env.PACKDECK_HOME!, "disabled", "claude", "changelog", "template.md"));
+  missing.set("a file of the skill changelog", `Packdeck could not read ${path.join(env.PACKDECK_HOME!, "disabled", "claude", "changelog", "template.md")} (`);
+  await leftOut("turning all skills off");
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
 
   await tab(page, "Settings");
   await click(page, "Restore settings");
   await click(page, "Confirm restore");
   await shot(page, "left-out-files-restore");
+  missing.set("a file of the skill changelog", `Packdeck could not read ${template} (`);
   await leftOut("restoring the settings");
   assert.equal(fs.readFileSync(settings, "utf8"), original, "restore puts Claude Code's settings back");
+
+  await tab(page, "Profiles");
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+  await leftOut("turning the profile that holds the skill on");
+  fs.rmSync(path.dirname(notes), { recursive: true });
+  missing.set("the skill release-notes", `Packdeck could not find or open it in ${path.dirname(notes)}.`);
+  await tab(page, "Installed");
+  await click(page, "Refresh");
+  await toggle.click();
+  await shot(page, "deleted-skill-switch");
+  await leftOut("switching another skill off beside a deleted one");
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
 });
 
 // Intent: a report that an agent's own folder without permission, such as ~/.claude, left the app showing only the error.

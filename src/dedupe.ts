@@ -762,7 +762,9 @@ export function canonicalSkillIdentity(
   };
 
   walk(realRoot, "");
-  if (limitHit) return null;
+  // A closed folder, or one whose SKILL.md is a link that leads nowhere, shows no SKILL.md here. Two such skills can look
+  // the same though they differ, and a profile would then be written without one of them and not say so.
+  if (limitHit || !files.some((file) => file.rel === "SKILL.md")) return null;
 
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   // Taken before the files are read, so a write during the read leaves a signature the next look does not match.

@@ -68,17 +68,19 @@ export function ensureHome(home: string): void {
 
 // A cached scan outlives its folder. Never let a replacement link turn a profile, file read or
 // duplicate comparison into access to a different tree. Keep members and the quarantine ledger intact.
+// A pack with a skill that fails the check is marked library-only, so no profile holding it can be turned on. It lists
+// only the skills that passed, which a profile already on is still written with.
 function checkedSource(home: string, pack: PackRecord, requested?: (skill: SkillRecord) => boolean): PackRecord {
   if (!pack.manifestHome) return pack;
   const plain = routeLeaf(pack.source, pack.manifestHome)?.isDirectory() && !pathsOverlap(pack.source, home);
   const selected = requested && pack.skills.find(requested);
   const skills = requested ? (selected ? [selected] : []) : pack.skills;
-  const safe = plain && skills.every((skill) => {
+  const safe = plain ? skills.filter((skill) => {
     const file = path.join(skill.directory, "SKILL.md");
     return routeLeaf(file, pack.source)?.isFile() ||
       (insideSource(file, path.join(home, "disabled", skill.rootId!)) && routeLeaf(file, home)?.isFile());
-  });
-  return safe ? { ...pack, skills } : { ...pack, skills: [], libraryOnly: true };
+  }) : [];
+  return { ...pack, skills: safe, ...(plain && safe.length === skills.length ? {} : { libraryOnly: true }) };
 }
 
 function checkLibrary(home: string): void {
@@ -996,6 +998,21 @@ export function availableMembers(profile: Profile, packs: PackRecord[], skipMiss
     }
     return !pack.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
       skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
+  });
+  return { ...profile, members };
+}
+
+// The last scan lists no installed skill whose folder was deleted or closed, or whose SKILL.md leads nowhere. Every switch
+// writes every profile, so a profile naming one goes on without it, and onGone lets the writer say so. A library pack's
+// missing skill and an unavailable Agent folder stay in the profile, so turning it on is still refused.
+export function withoutGoneSkills(profile: Profile, packs: PackRecord[], onGone?: (name: string, pack: PackRecord, folder: string) => void): Profile {
+  const members = profile.members.filter((member) => {
+    if (!isSkillMember(member) || member.skillName === undefined) return true;
+    const pack = packs.find((item) => item.id === member.packId);
+    if (pack?.origin !== "installed" || pack.libraryOnly) return true;
+    if (pack.skills.some((skill) => skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))) return true;
+    onGone?.(member.skillName, pack, path.join(pack.source, member.relativePath ?? ""));
+    return false;
   });
   return { ...profile, members };
 }
