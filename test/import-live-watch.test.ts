@@ -12,6 +12,7 @@ import { createLiveWatcher } from "../desktop/src/file-watcher.ts";
 import { cancelImport, stageImport } from "../src/import-draft.ts";
 import type { ResolvedAddress } from "../src/net-guard.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { rebuildReads } from "../src/rebuild-reads.ts";
 import { fixture } from "./local-git.ts";
 
 type Listener = (eventType: string, filename: string | null) => void;
@@ -60,7 +61,7 @@ test("bounded check: a link import loses no change the live watcher should repor
           Object.assign(stream.open(String(dir), listener), { on: () => undefined }));
         const reported = new Set<string>();
         const watcher = createLiveWatcher({
-          homes: () => homes,
+          reads: () => rebuildReads(homes),
           debounceMs: 0,
           fileWatch: { watchFile: () => () => undefined },
           watchDir: (dir, listener) => stream.open(dir, listener),
