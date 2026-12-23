@@ -1781,13 +1781,47 @@ export function readPayload(source: PayloadSource): Payload {
   return payload;
 }
 
+// The skills routes Packdeck writes in each manifest, as the folders after skills/ in the order it lists them. Grok Build's
+// copy of a plugin has its own form of the two manifests Grok Build reads.
+type LayoutSet = "plugin" | "grok";
+const SKILL_FOLDERS: Record<LayoutSet, Record<string, string[][]>> = (() => {
+  const plugin = {
+    ".claude-plugin/plugin.json": [[], ["./claude-skills/"]],
+    "plugin.json": [[], ["./antigravity-skills/"], ["./command-skills/"], ["./antigravity-skills/", "./command-skills/"]],
+    ".codex-plugin/plugin.json": [[], ["./codex-skills/"], ["./command-skills/"], ["./codex-skills/", "./command-skills/"]],
+  };
+  const grok = ["./grok-skills/"];
+  return { plugin, grok: { ...plugin, ".claude-plugin/plugin.json": [[], grok], "plugin.json": [...plugin["plugin.json"], grok] } };
+})();
+
+// Whether a manifest is one Packdeck could have written there itself with the hooks, tool servers and commands it writes
+// now. A plugin leaves out each skill and subagent an agent already loads from its own folders, so a manifest's skills and
+// agents routes follow the agents' settings. A switch lays the plugins out before it changes those settings, and Restore
+// puts them back after it cleaned the plugins, so a manifest Packdeck wrote can hold the layout from before. The files
+// these routes lead to are audited all the same.
+function ownLayout(manifest: string, route: string, expected: string | undefined, layouts: LayoutSet): boolean {
+  if (expected === undefined) return false;
+  const split = (routes: string) => {
+    const { skills, agents, ...rest } = JSON.parse(routes) as Record<string, unknown>;
+    return { skills: canonical(skills), agents, rest: canonical(rest) };
+  };
+  const held = split(route);
+  if (held.rest !== split(expected).rest) return false;
+  if (!SKILL_FOLDERS[layouts][manifest]?.some((folders) => held.skills === canonical(folders.length === 0 ? "./skills/" : ["./skills/", ...folders]))) return false;
+  if (held.agents === null) return true;
+  // Packdeck lists no subagents for Codex, which loads none from a plugin, or in Grok Build's copy, which holds only its own.
+  if (manifest === ".codex-plugin/plugin.json" || layouts === "grok") return false;
+  return Array.isArray(held.agents) && held.agents.every((item) => typeof item === "string" && /^\.\/agents\/.+\.md$/i.test(item) && item === `./${underRoot(item)}`);
+}
+
 // Each hook, tool server or part file in a copy of a generated plugin beyond what Packdeck writes for that profile now,
 // and each file in it Packdeck cannot read, by what it is and the file it is in. Each declaration is matched to one
 // Packdeck writes in the same file, so a part agreed to in one place, or once, is not taken as agreed to in another or
 // twice. textAnywhere matches front matter declarations by their text alone, for a copy whose installer moved its
 // command and skill files; they still count once each. This reads what the copy holds, not its own list of parts, so a
-// copy whose list is missing or wrong is still checked.
-export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere = false): { what: string; file: string }[] {
+// copy whose list is missing or wrong is still checked. ownLayouts accepts a manifest that differs from the expected one
+// only by another of Packdeck's own layouts; see ownLayout.
+export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere = false, ownLayouts?: LayoutSet): { what: string; file: string }[] {
   const found = [...copy.unreadable];
   // A manifest can send an agent to another file than Packdeck's for the same parts, such as another agent's form, and
   // one taken away lets an agent fall back to another manifest or its usual places, so a copy's manifests must be the
@@ -1799,7 +1833,7 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
       const route = copy.routes?.get(manifest);
       if (route === undefined) {
         if (!copy.unreadable.some((item) => item.file === manifest)) found.push({ what: "a missing plugin manifest, so an agent looks elsewhere than Packdeck writes", file: manifest });
-      } else if (expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
+      } else if (expected.routes.get(manifest) !== route && !(ownLayouts && ownLayout(manifest, route, expected.routes.get(manifest), ownLayouts))) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
     }
   }
   // A reference decides which server a command or subagent starts, so it is matched in the file that declares it even
