@@ -296,7 +296,13 @@ test("a PowerShell limited to Constrained Language Mode says so and starts nothi
   const ran = path.join(root, "ran");
   const result = path.join(root, "result");
   const line = [process.execPath, "-e", "require('node:fs').writeFileSync(process.argv[1], '')", ran].map(quoteWindowsArgument).join(" ");
-  const launcher = jobLauncher(process.env, { line, limitMs: 20_000, name: `Local\\packdeck-${crypto.randomUUID()}`, result }, null);
+  // PowerShell 7 passes on a module path whose first folder holds its own copies, which Windows PowerShell finds but cannot load.
+  const modules = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck modules test-"));
+  t.after(() => fs.rmSync(modules, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(modules, "Microsoft.PowerShell.Management"));
+  fs.writeFileSync(path.join(modules, "Microsoft.PowerShell.Management", "Microsoft.PowerShell.Management.psd1"), "@{ GUID = 'eefcb906-b326-4e99-9f54-8b4bb6ef3c6d'; ModuleVersion = '7.0.0.0'; CompatiblePSEditions = @('Core'); PowerShellVersion = '7.0'; CmdletsToExport = @('Set-Content') }");
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== "PSMODULEPATH")), PSModulePath: modules };
+  const launcher = jobLauncher(env, { line, limitMs: 20_000, name: `Local\\packdeck-${crypto.randomUUID()}`, result }, null);
   const script = Buffer.from(launcher.args.pop()!, "base64").toString("utf16le");
   const limited = Buffer.from(`$ExecutionContext.SessionState.LanguageMode = 'ConstrainedLanguage'\n${script}`, "utf16le").toString("base64");
   const { stderr } = spawnSync(launcher.file, [...launcher.args, limited], { env: launcher.env, encoding: "utf8" });

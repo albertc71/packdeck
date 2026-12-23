@@ -491,6 +491,27 @@ test("defaultWinPathAdapter uses PACKDECK_WIN_PATH_FILE when set", async (t) => 
   assert.equal(await adapter.read(), "C:\\a;;C:\\b;");
 });
 
+// Intent: a code review of the reg.exe reader: where an administrator blocks registry editing tools, reg.exe refuses to
+// run, and the packdeck command could no longer be installed or removed there.
+test("the Windows PATH is read and written with its kind kept where registry editing tools are blocked", async () => {
+  const before = '%USERPROFILE%\\bin;C:\\Städte\\名前;C:\\one "two"';
+  for (const kind of ["String", "ExpandString"]) {
+    const written: Array<[string, string | undefined]> = [];
+    const adapter = defaultWinPathAdapter({ SystemRoot: "C:\\Windows", PSModulePath: "C:\\7" }, async (file, args, { env }) => {
+      if (file.endsWith("reg.exe")) throw new Error("ERROR: Registry editing has been disabled by your administrator.");
+      assert.deepEqual([file, env?.PSModulePath], ["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", undefined]);
+      const type = /Set-ItemProperty .* -Type (\w+) /.exec(args.at(-1)!)?.[1];
+      if (type) written.push([type, env?.PACKDECK_NEXT_USER_PATH]);
+      return { stdout: type ? "" : `${kind} ${Buffer.from(before, "utf16le").toString("base64")}` };
+    });
+    assert.equal(await adapter.read(), before);
+    await adapter.write(`${before};C:\\new`);
+    assert.deepEqual(written, [[kind, `${before};C:\\new`]]);
+  }
+  const refused = defaultWinPathAdapter({}, async () => { throw new Error("refused"); });
+  await assert.rejects(refused.write("C:\\new"), /could not read your user PATH/);
+});
+
 // Intent: installing or removing the packdeck command rewrites the user's Windows PATH, so what is read first must be
 // exactly what the registry holds, whatever other variables sit beside it, or be refused.
 test("the Windows PATH read from a registry export is exactly the one written there, and a cut export is never taken for a shorter one", () => {
