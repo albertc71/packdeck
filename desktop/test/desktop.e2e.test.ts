@@ -450,8 +450,8 @@ async function on(page: Page, name: string): Promise<boolean> {
 
 // On a private display, run only independent profiles together. Copy needs exclusive
 // focus, the quit-during-sign-in check must not share port 1455 with Settings, and
-// the check that points at a skill loses Playwright's pointer to the display's own
-// when another window opens or closes.
+// the skill hover and Ctrl+K palette checks lose Playwright's pointer to the display's
+// own when another window opens or closes.
 // Register those as ordinary top-level tests, outside the concurrent suite.
 // The concurrent suite reads this list once, at the end of this file, and node:test runs a describe callback as soon as
 // it is declared, so a journey declared after it would never register. journey() refuses one in either display mode.
@@ -2047,7 +2047,7 @@ journey("the compact list scrolls to its last skill in a narrow window", { timeo
   await quit(t, app);
 });
 
-journey("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
+test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
