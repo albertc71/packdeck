@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { atomicWrite } from "./transaction.ts";
 
 const place = (home: string) => path.join(home, "agent-installs.json");
 
@@ -21,8 +20,13 @@ function done(home: string): Map<string, string[]> {
   }
 }
 
+// Written past the set's recovery record on purpose: Restore empties this list while a failed set still waits to be put
+// back, and recovery refuses a recorded file that changed since. A set that is put back without it only leaves an install
+// to be asked for again.
 function write(home: string, installs: Map<string, string[]>): void {
-  atomicWrite(place(home), JSON.stringify(Object.fromEntries(installs), null, 2) + "\n");
+  const file = place(home);
+  fs.writeFileSync(`${file}.next`, JSON.stringify(Object.fromEntries(installs), null, 2) + "\n");
+  fs.renameSync(`${file}.next`, file);
 }
 
 export const installsDone = (home: string, settings: string): Set<string> => new Set(done(home).get(settings));
