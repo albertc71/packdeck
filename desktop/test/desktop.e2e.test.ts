@@ -925,8 +925,8 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   await page.getByRole("button", { name: "Skill actions" }).click();
   await page.getByRole("menuitem", { name: "Turn off all skills" }).click();
   await click(page, "Turn off skills");
-  // Beside Kimi Code, turning a skill off moves its folder away; release-notes and house-style, which hold what Packdeck
-  // cannot read, stay.
+  // Beside Kimi Code, turning a skill off moves its folder away; release-notes, whose SKILL.md Packdeck cannot read, and
+  // house-style, which holds a closed folder, stay.
   missing.set("a file of the skill changelog", `Packdeck could not read ${path.join(env.PACKDECK_HOME!, "disabled", "claude", "changelog", "template.md")} (`);
   await leftOut("turning all skills off");
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
