@@ -385,7 +385,7 @@ export function Loadout() {
           {/* Active agent header + per-kind breakdown */}
           <Card size="sm" className="gap-3 p-4" data-testid={`loadout-agent-panel:${activeAgent.harness}`}>
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="flex min-w-0 items-start gap-2.5">
+              <div className="flex min-w-0 flex-1 basis-64 items-start gap-2.5">
                 <HarnessIcon harness={activeAgent.harness} className="mt-0.5 size-5 shrink-0" />
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
