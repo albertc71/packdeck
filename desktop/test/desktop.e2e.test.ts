@@ -5072,7 +5072,8 @@ test("crew badges, Loadout, Codex states and servers switched together show what
     process.stdout.write(JSON.stringify(createPanelRequests()["packdeck.loadout"]({})));
   `], { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
   assert.ok(report.summary.totalLoadedItems > 80);
-  assert.match(await page.getByTestId("loadout-summary-loaded").innerText(), new RegExp(`^${report.summary.totalLoadedItems}\\b`));
+  // The page's text joins the two counts without a space.
+  assert.ok((await page.getByTestId("loadout-summary-loaded").innerText()).startsWith(`${report.summary.totalLoadedItems}${report.summary.totalShadowed} shadowed`));
   assert.ok((await page.getByTestId("loadout-summary-tokens").innerText()).startsWith(`~${report.summary.totalDescriptionTokens.toLocaleString("en-US")} tok`));
   const { generatedAt: _shown, ...inApp } = await page.evaluate(() => (window as any).packdeckRequest("packdeck.loadout", {}));
   const { generatedAt: _fresh, ...onDisk } = report;
