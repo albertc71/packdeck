@@ -1309,8 +1309,8 @@ type GrokPluginOverrides = {
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
 // its SKILL.md could not be read.
-// With keepUnchanged given, which only a switch gives, a published plugin that already is what this write would make stays
-// as it is, its record included.
+// With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
+// as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: string[], keepUnchanged = false): string[] {
   if (!profile.on) profile = availableMembers(profile, packs, true);
   const name = pluginSlug(profile.name);
@@ -1318,6 +1318,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
   // leaves the earlier plugin as it was.
   let staging = `${directory}.next`;
+  // A set never clears an earlier write's folder at that name: its recovery compares the whole generated folder.
+  let stagingMade = false;
   // What the writer wrote, for Packdeck's record of what it published: each file's digest and length, every folder those
   // files and the skills folder sit in, and each file as the handle its create returned shows it, so a later Restore
   // changes or removes only the very files Packdeck created; see restorePlugin.
@@ -1810,6 +1812,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (keepUnchanged && alreadyPublished(output, name, directory, entries, (hash) => Buffer.from(codexManifest(hash)))) return notices;
     if (pluginWriteActive()) staging = fs.mkdtempSync(path.join(output, ".publish-"));
     else fs.mkdirSync(staging);
+    stagingMade = true;
     held = holdFolder(staging, fs.lstatSync(staging, { bigint: true }))?.handle ?? null;
     fs.mkdirSync(path.join(staging, "skills"));
     for (const entry of entries) put(entry);
@@ -1854,7 +1857,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     if (held !== null) fs.closeSync(held);
     held = null;
     let cleanup: string | undefined;
-    if (!dry) {
+    if (stagingMade) {
       try {
         removeTree(staging, true);
       } catch (failed) {

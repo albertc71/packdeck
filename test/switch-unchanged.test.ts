@@ -80,6 +80,7 @@ function library(t: TestContext, onCommand?: () => void) {
     "skills/draft/deep/er/notes.md": "Notes a\n",
     "skills/draft/run.sh": "#!/bin/sh\necho draft\n",
     "commands/outline.md": "---\ndescription: Outline\n---\nOutline it\n",
+    "hooks/hooks.json": JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "echo formatted" }] }] } }),
     "agents/editor.md": "---\nname: editor\ndescription: Edits\n---\nEdit it\n",
   });
   fs.chmodSync(path.join(source, "skills/draft/run.sh"), 0o755);
@@ -183,6 +184,49 @@ test("a switch publishes what changed in a pack's own files, and only that profi
   assert.deepEqual(versions(review), untouched);
 });
 
+test("a yes given or taken back while its profile is on is in the published plugin at once, and only there", (t) => {
+  const { homes, engine, writing, review, flip } = library(t);
+  const hook = () => engine.parts().find((part) => part.kind === "hook")!;
+  const runs = () => Object.values(holds(writing)).some((entry) => Buffer.from(entry.split(" ").at(-1)!, "base64").includes("echo formatted"));
+  const give = () => { const { id, hash } = hook(); engine.allowPart(id!, hash!); };
+  const [without, other] = [holds(writing), holds(review)];
+  assert.equal(runs(), false);
+  give();
+  assert.equal(runs(), true);
+  const allowed = holds(writing);
+  nextFileTime(homes.packdeck);
+  const kept = versions(writing);
+  flip();
+  assert.deepEqual(versions(writing), kept, "a switch keeps the plugin with its yes");
+  engine.denyPart(hook().id!);
+  assert.deepEqual(holds(writing), without);
+  const hooks = Object.keys(allowed).find((name) => !(name in without) && allowed[name].startsWith("file"))!;
+  put(writing, { [hooks]: Buffer.from(allowed[hooks].split(" ").at(-1)!, "base64").toString() });
+  flip();
+  assert.deepEqual(holds(writing), without, "a hook put back by hand without its yes goes at the next switch");
+  give();
+  assert.deepEqual(holds(writing), allowed);
+  assert.deepEqual(holds(review), other);
+});
+
+test("a set that has no room to build a plugin leaves a folder an earlier switch left behind, and every file, as they were", (t) => {
+  const { homes, engine, writing, flip } = library(t);
+  const leftover = `${writing}.next`;
+  put(leftover, { "plugin.json": "{}\n" });
+  const before = holds(path.join(homes.packdeck, "generated"));
+  const make = fs.mkdtempSync;
+  const full = t.mock.method(fs, "mkdtempSync", ((prefix: string, ...rest: never[]) => {
+    if (path.basename(prefix) === ".publish-") throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    return make(prefix, ...rest);
+  }) as typeof fs.mkdtempSync);
+  assert.throws(() => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Review", enabled: false }] }), /was not written: ENOSPC/);
+  full.mock.restore();
+  assert.deepEqual(holds(path.join(homes.packdeck, "generated")), before);
+  const { effects } = flip();
+  assert.ok(!effects.some((line) => line.includes("interrupted")), effects.join("\n"));
+  assert.equal(fs.existsSync(leftover), false, "the next switch goes through and clears it");
+});
+
 test("Restore changes a plugin that switches kept, without a word about files it cannot tell are Packdeck's", (t) => {
   const restored = (change: (at: ReturnType<typeof library>) => void) => {
     const at = library(t);
@@ -254,6 +298,9 @@ test("bounded check: after every pair of edits to a skill folder, the check uses
 test("the check after a write reads again only a skill that changed, was just written or has a link; every plan reads all", (t) => {
   let change = () => {};
   let written = false;
+  // Held at the time the files are written, so a slow plan cannot make them look settled.
+  const start = Date.now();
+  const clock = t.mock.method(Date, "now", () => start);
   const { homes, engine, flip } = library(t, () => {
     if (!written) { written = true; change(); }
   });
@@ -280,6 +327,7 @@ test("the check after a write reads again only a skill that changed, was just wr
   const linked = ["elsewhere/held/notes.md", "elsewhere/reached/notes.md"];
   const all = ["draft/deep/er/notes.md", ...linked, plain, tdd].sort();
   assert.deepEqual(opened(flip), { plan: all, check: all }, "files written less than 2 s ago are read again, since their times may not tell");
+  clock.mock.restore();
   filesHaveSettled(t);
   assert.deepEqual(opened(flip), { plan: all, check: linked });
   assert.deepEqual(opened(flip), { plan: all, check: linked }, "a second switch plans from the files again");
