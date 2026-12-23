@@ -200,8 +200,9 @@ test("a profile that is on goes on without the skills an added Agent's folder no
 
 // Intent, from the review of the same report: a skill that is only gone blocks turning on neither the profile that holds
 // it nor one that holds another skill of the same Agent, whichever way it is turned on and whether or not Packdeck has
-// scanned since. A link in the place of an added Agent's folder or skill still does.
-test("a profile holding a gone skill, or another skill beside it, can be turned on in every way, while a link in an added Agent's folder refuses it", (t) => {
+// scanned since. A link in the place of an added Agent's folder still does, and so does one in a skill's place until a
+// scan, which follows no link there and drops that skill.
+test("a profile holding a gone skill, or another skill beside it, can be turned on in every way, unless an added Agent's folder is a link or a skill in it became one since the last scan", (t) => {
   const { root, homes, engine, skill, published } = setup(t);
   const added = addAgent(root, engine);
   const places = [{ packId: "installed:claude", skills: homes.skillRoots.find((item) => item.id === "claude")!.path }, added];
@@ -218,11 +219,7 @@ test("a profile holding a gone skill, or another skill beside it, can be turned 
     for (const profile of [holder, beside]) engine.createProfile(profile);
     for (const name of ["release-notes", "sql-tuning"]) engine.addToProfile(holder, packId, name, name);
     engine.addToProfile(beside, packId, "sql-tuning", "sql-tuning");
-    for (const closed of readsEverything ? [false] : [false, true]) for (const scanned of [false, true]) for (const [way, turnOn] of Object.entries(waysOn)) {
-      const label = `${way} in ${packId}, ${closed ? "closed" : "deleted"}, ${scanned ? "scanned" : "not scanned"}`;
-      const open = closed ? [denyRead(path.join(folder, "SKILL.md")), denyRead(folder)].reverse() : [];
-      if (!closed) fs.rmSync(folder, { recursive: true });
-      if (scanned) engine.scan();
+    const turnsOn = (turnOn: (profile: string) => string[], label: string) => {
       for (const profile of [holder, beside]) {
         const named = turnOn(profile).filter((line) => line.startsWith(`${holder}: left out the skill release-notes from ${packId}; `) && line.includes(folder));
         assert.equal(engine.status().profiles.find((item) => item.name === profile)!.on, true, label);
@@ -230,26 +227,36 @@ test("a profile holding a gone skill, or another skill beside it, can be turned 
         assert.deepEqual(published(profile), ["sql-tuning"], label);
         engine.off(profile);
       }
+    };
+    for (const closed of readsEverything ? [false] : [false, true]) for (const scanned of [false, true]) for (const [way, turnOn] of Object.entries(waysOn)) {
+      const label = `${way} in ${packId}, ${closed ? "closed" : "deleted"}, ${scanned ? "scanned" : "not scanned"}`;
+      const open = closed ? [denyRead(path.join(folder, "SKILL.md")), denyRead(folder)].reverse() : [];
+      if (!closed) fs.rmSync(folder, { recursive: true });
+      if (scanned) engine.scan();
+      turnsOn(turnOn, label);
       for (const back of open) back();
       skill(folder, "release-notes");
       engine.scan();
     }
-  }
+    if (packId !== added.packId) continue;
 
-  const link = (place: string) => {
-    fs.renameSync(place, path.join(root, "elsewhere"));
-    fs.symlinkSync(path.join(root, "elsewhere"), place, process.platform === "win32" ? "junction" : "dir");
-    return () => {
-      fs.unlinkSync(place);
-      fs.renameSync(path.join(root, "elsewhere"), place);
+    const refused = (label: string) => {
+      for (const profile of [holder, beside]) for (const [way, turnOn] of Object.entries(waysOn)) {
+        assert.throws(() => turnOn(profile), /library-only/, `${way} ${profile}, ${label}`);
+        assert.equal(engine.status().profiles.find((item) => item.name === profile)!.on, false);
+      }
     };
-  };
-  for (const place of [path.join(added.skills, "release-notes"), added.skills]) {
-    const back = link(place);
-    for (const profile of ["Holder-added", "Beside-added"]) for (const [way, turnOn] of Object.entries(waysOn)) {
-      assert.throws(() => turnOn(profile), /library-only/, `${way} ${profile} with a link at ${place}`);
-      assert.equal(engine.status().profiles.find((item) => item.name === profile)!.on, false);
+    const elsewhere = path.join(root, "elsewhere");
+    for (const place of [folder, skills]) {
+      fs.renameSync(place, elsewhere);
+      fs.symlinkSync(elsewhere, place, process.platform === "win32" ? "junction" : "dir");
+      refused(`a link at ${place}, not scanned`);
+      engine.scan();
+      if (place === skills) refused(`a link at ${place}, scanned`);
+      else for (const [way, turnOn] of Object.entries(waysOn)) turnsOn(turnOn, `${way}, a link at ${place}, scanned`);
+      fs.unlinkSync(place);
+      fs.renameSync(elsewhere, place);
+      engine.scan();
     }
-    back();
   }
 });
