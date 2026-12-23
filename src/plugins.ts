@@ -324,7 +324,7 @@ export interface Library {
   draft(id: string): DraftView | string;
   checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
   checkQuarantine(packId: string, only?: string[]): { destination: string; stamp: string }[];
-  packStamp(packId: string): string;
+  packStamp(packId: string, removed: boolean): string;
 }
 
 interface AgentStep {
@@ -737,7 +737,7 @@ function inspectChangeSet(
   const profiles = library.profiles.filter((profile) => touchesSettings || affectedProfiles.has(profile.name));
   for (const profile of profiles) for (const { packId } of profile.members) affectedPacks.add(packId);
   const packs = [...affectedPacks].sort().filter((id) => library.packs.some((pack) => pack.id === id))
-    .map((id) => [id, library.packStamp(id), library.approved.get(id) ?? []]);
+    .map((id) => [id, library.packStamp(id, set.operations.some((op) => op.op === "remove" && op.id === `pack:${id}`)), library.approved.get(id) ?? []]);
   const seen = { destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []), operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], restores: [...restores], profiles, packs };
   return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, digest: createHash("sha256").update(JSON.stringify(seen)).digest("hex"), ...(note ? { note } : {}) };
 }
