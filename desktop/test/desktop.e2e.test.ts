@@ -5030,6 +5030,8 @@ test("crew badges, Loadout, Codex states and servers switched together show what
   fs.writeFileSync(path.join(env.PACKDECK_HOME!, "plugins.json"), JSON.stringify({ version: 1, plugins: [{ id: "agent:infinitary-crew", kind: "agent", enabled: true, settings: { source: "your-word" } }] }));
   const pack = path.join(root, "release-kit");
   helperSkill(path.join(pack, "skills", "changelog"), "changelog", 1);
+  fs.mkdirSync(path.join(pack, ".claude-plugin"));
+  fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "release-kit" }));
   fs.writeFileSync(path.join(pack, ".mcp.json"), JSON.stringify({ mcpServers: { runner: { command: "npx", args: ["-y", "some-package"] } } }));
 
   const app = await launch(root, env, folder);
