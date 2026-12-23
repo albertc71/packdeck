@@ -600,6 +600,97 @@ test("bounded check: skill duplicate map is invariant to every arrival-order per
   assert.equal(totalPermutations, 12);
 });
 
+// User request (PACK-573's plan: Skills opens at once, and nothing on the screen changes): the lookup marks exactly the
+// skills that comparing every skill with every overlap would mark. The expected marks follow the rule itself, pair by pair.
+const pathParts = (value: string) => value.toLowerCase().split(/[\\/]+/).filter(Boolean);
+
+function isInside(folder: string | undefined, target: string | undefined): boolean {
+  const outer = pathParts(folder ?? ""), inner = pathParts(target ?? "");
+  return outer.length > 0 && outer.every((part, index) => inner[index] === part);
+}
+
+function standsFor(item: DedupeOverlap["items"][number], skill: CatalogSkill, profiles: Profile[]): boolean {
+  const sameName = item.name.toLowerCase() === skill.name.toLowerCase();
+  if (item.kind !== "skill") return false;
+  if (skill.installed) return isInside(skill.installed.directory, item.path) || (sameName && item.root === skill.installed.rootId);
+  if (item.sourceKind !== "profile") return false;
+  if (isInside(skill.skill.directory, item.path) || isInside(skill.skill.directory, item.skillKey)) return true;
+  const planned = item.id.startsWith("profile:") && item.id.includes(`:skill:${skill.packId}:`);
+  const held = profiles.some((profile) => profile.name === item.profileName && profile.members.some((member) =>
+    (member.kind ?? "skill") === "skill" && member.packId === skill.packId && [undefined, skill.name].includes(member.skillName)));
+  return sameName && (planned || held);
+}
+
+function expectedMarks(overlaps: DedupeOverlap[], skills: CatalogSkill[], profiles: Profile[]) {
+  return new Map(skills.flatMap((skill) => {
+    const own = overlaps.filter((overlap) => overlap.kind === "skill" && overlap.items.some((item) => standsFor(item, skill, profiles)));
+    const status = (["active-duplicate", "shadowed", "symlink-alias"] as const).find((each) => own.some((overlap) => overlap.classification === each));
+    if (!status) return [];
+    const details = new Set(own.filter((overlap) => overlap.classification === status && overlap.detail).map((overlap) => overlap.detail));
+    return [[skill.key, { status, harnesses: [...new Set(own.map((overlap) => overlap.harness))].sort(), ...(details.size ? { detail: [...details].sort().join("; ") } : {}) }]];
+  }));
+}
+
+const reportOf = (overlaps: DedupeOverlap[]): DedupeReport => ({
+  grokMode: "smart-omission", clean: false, zeroActiveDuplicates: false, harnesses: [], omissions: [], grokFallbacks: [], warnings: [],
+  activeDuplicates: overlaps.filter((overlap) => overlap.classification === "active-duplicate"),
+  shadowed: overlaps.filter((overlap) => overlap.classification === "shadowed"),
+  symlinkAliases: overlaps.filter((overlap) => overlap.classification === "symlink-alias"),
+});
+
+const overlapOf = (items: Array<DedupeOverlap["items"][number]>, overrides: Partial<DedupeOverlap> = {}) => ({
+  classification: "shadowed", harness: "claude", kind: "skill", name: "review", sameContent: true, sameRealPath: false, detail: "", ...overrides, items,
+}) as DedupeOverlap;
+
+const LIB = "/home/me/.packdeck/packs/tools/skills";
+const markedSkills = [
+  ...["/home/me/.agents/skills/review", "/home/me/.agents/skills/review-notes", "C:\\Users\\Me\\.agents\\skills\\Review\\", "/home/me/.agents/skills", ""].flatMap((directory) =>
+    ["agents", "claude"].flatMap((rootId) => ["review", "Review", "notes"].map((name) => ({ name, packId: `installed:${rootId}`, skill: { name }, installed: { rootId, directory } })))),
+  ...[`${LIB}/review`, `${LIB}/Review/`, `${LIB}/review-notes`, undefined].flatMap((directory) =>
+    ["tools", "more-tools"].flatMap((packId) => ["review", "Review", "notes"].map((name) => ({ name, packId, skill: { name, directory } })))),
+].map((skill, index) => ({ ...skill, key: `skill-${index}` }) as unknown as CatalogSkill);
+const markedProfiles: Profile[] = [
+  { name: "Daily", on: true, members: [{ packId: "tools", skillName: "review" }, { packId: "more-tools", kind: "hook", memberId: "hook-1" }] },
+  { name: "Whole", on: true, members: [{ packId: "more-tools" }] },
+];
+
+test("bounded check: one overlap item marks exactly the skills it stands for, over every combination of the listed folders, roots, names, ids and profiles (5,616 items, 54 skills)", () => {
+  let items = 0;
+  const marked = new Set<string>();
+  for (const kind of ["skill", "hook"] as const) for (const sourceKind of ["root", "profile"] as const)
+  for (const root of ["agents", "claude", "profile:daily"]) for (const name of ["review", "REVIEW", "other"])
+  for (const id of ["root:agents:review", "profile:daily:skill:tools:review", "published:daily:skill:tools:review"])
+  for (const profileName of [undefined, "Daily", "Whole", "Gone"].slice(0, sourceKind === "root" ? 1 : 4))
+  for (const skillKey of [undefined, `${LIB}/review`, `${LIB}/REVIEW/SKILL.md`].slice(0, sourceKind === "root" ? 1 : 3))
+  for (const target of ["/home/me/.agents/skills/review", "/home/me/.agents/skills/Review/docs/SKILL.md", "/home/me/.agents/skills/review-notes/", "c:/users/me/.agents/skills/review", "/home/me/.agents", `${LIB}/review/SKILL.md`, "/elsewhere/review", ""]) {
+    items++;
+    const item = { id, kind, name, root, sourceKind, profileName, skillKey, path: target, identity: { realPath: target, sha256: VALID_HASH, isSymlink: false } };
+    const expected = expectedMarks([overlapOf([item])], markedSkills, markedProfiles);
+    const actual = buildSkillDuplicateMap(reportOf([overlapOf([item])]), markedSkills, markedProfiles);
+    assert.deepEqual([...actual.keys()].sort(), [...expected.keys()].sort(), JSON.stringify(item));
+    for (const key of expected.keys()) marked.add(key);
+  }
+  assert.equal(items, 5_616);
+  assert.deepEqual([true, false].map((installed) => markedSkills.some((skill) => marked.has(skill.key) && Boolean(skill.installed) === installed)), [true, true], "the cases mark installed and library skills");
+});
+
+test("bounded check: a skill's mark takes its gravest overlap's status and details and every overlap's agent, over every ordered pair of the listed overlaps (5,184 pairs)", () => {
+  const item = (root: string, name: string, sourceKind: "root" | "profile" = "root") => ({
+    id: `profile:daily:skill:tools:${name}`, kind: "skill" as const, name, root, sourceKind, path: `/elsewhere/${root}/${name}`,
+    identity: { realPath: null, sha256: VALID_HASH, isSymlink: false },
+  });
+  const pairs = [[item("agents", "review"), item("claude", "review")], [item("agents", "review"), item("agents", "Review")], [item("claude", "notes"), item("profile:daily", "review", "profile")]];
+  const overlaps = (["active-duplicate", "shadowed", "symlink-alias"] as const).flatMap((classification) => (["claude", "codex"] as const).flatMap((harness) =>
+    ["", "same files"].flatMap((detail) => (["skill", "hook"] as const).flatMap((kind) => pairs.map((items) => overlapOf(items, { classification, harness, kind, detail: detail && `${detail} in ${harness}` }))))));
+  let cases = 0;
+  for (const first of overlaps) for (const second of overlaps) {
+    cases++;
+    const actual = buildSkillDuplicateMap(reportOf([first, second]), markedSkills, markedProfiles);
+    assert.deepEqual(new Map([...actual].sort()), new Map([...expectedMarks([first, second], markedSkills, markedProfiles)].sort()));
+  }
+  assert.equal(cases, 5_184);
+});
+
 test("bounded check: hook and agent profile members never falsely satisfy skill inProfile or whole-pack checks (24 cases)", () => {
   const memberKinds = [undefined, "skill", "hook", "agent"] as const;
   const skillNames = [undefined, "guard-guide", "other-skill"] as const;
