@@ -411,6 +411,48 @@ test("the main process's own work runs one at a time, in order, and one that fai
   assert.deepEqual(steps, ["install starts", "install ends", "status starts", "status ends", "remove starts", "remove ends"]);
 });
 
+// Intent: stopping the idle engine never cuts off work in progress. desktop-release-order.test.ts walks that rule over requests
+// and windows; this one covers the packdeck command's work, which the main process does itself, one piece after another.
+test("the idle engine is kept until the last of the main process's own work ends, also work that starts while the engine is asked, and then stops", async () => {
+  const { requests, resolveEnv, engines } = setup();
+  resolveEnv({});
+  requests.launch();
+  const [engine] = engines;
+  const ends: (() => void)[] = [];
+  const work = () => requests.finish(() => new Promise<void>((resolve) => { ends.push(resolve); }));
+  const release = () => requests.release(() => true);
+  const install = work(), remove = work();
+  await tick();
+  assert.equal(ends.length, 1, "remove waits for install");
+  assert.equal(await release(), false);
+  ends[0]();
+  await install;
+  assert.equal(await release(), false);
+  await tick();
+  ends[1]();
+  await remove;
+
+  const read = requests.request("packdeck.read", {});
+  await tick();
+  engine.answer(engine.sent[0].id, { ok: true, value: null });
+  await read;
+  const asked = release();
+  const late = work();
+  await tick();
+  const idle = () => engine.sent.filter((message) => message.name === "packdeck.idle");
+  engine.answer(idle()[0].id, { ok: true, value: true });
+  assert.equal(await asked, false);
+  assert.equal(engine.killed, false);
+  ends[2]();
+  await late;
+
+  const last = release();
+  await tick();
+  engine.answer(idle()[1].id, { ok: true, value: true });
+  assert.equal(await last, true);
+  assert.equal(engine.killed, true);
+});
+
 test("an engine that exits answers every waiting request and lets the quit go ahead", async () => {
   const { requests, resolveEnv, engines, quits } = setup();
   resolveEnv({});
