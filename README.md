@@ -101,7 +101,7 @@ You only see agents whose folder Packdeck found on this computer. In the hub, a 
 
 Each profile has its own switch, and several can be on at once. A profile can hold whole packs or individual skills, hooks, agents, MCP servers and slash commands. If two profiles that are on hold the same item, Packdeck names it. Switching a profile writes settings, registers plugins and names reload steps only for agents whose folder Packdeck found.
 
-If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. Every switch and Restore then name the skill left out, and the first switch once the file can be read puts it back.
+If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. Each skill or profile switch, All off and Restore then name the skill left out, and the first skill or profile switch once the file can be read puts it back.
 
 <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
