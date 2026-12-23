@@ -173,13 +173,27 @@ export function listSkillFiles(directory: string, links?: string[]): string[] {
 }
 
 // The file that holds an installed or library skill's text.
-export function skillTextFile(skill: SkillRecord): string {
+export function skillTextFile(skill: Pick<SkillRecord, "directory" | "textFile">): string {
   return skill.textFile ?? path.join(skill.directory, "SKILL.md");
+}
+
+// A look that fails, as it does below a plain file in a folder's place, answers "closed" instead of stopping its caller.
+function lookAt(place: string, read: typeof fs.statSync | typeof fs.lstatSync): fs.Stats | "missing" | "closed" {
+  try {
+    return read(place, { throwIfNoEntry: false }) ?? "missing";
+  } catch {
+    return "closed";
+  }
+}
+
+function isLink(place: string): boolean {
+  const info = lookAt(place, fs.lstatSync);
+  return typeof info === "object" && info.isSymbolicLink();
 }
 
 // Whether that file failed to open because the skill was deleted. A link that leads nowhere is one that cannot be read.
 export function isDeletedSkill(skill: SkillRecord, error: unknown): boolean {
-  return isGone(error) && !fs.lstatSync(path.join(skill.directory, "SKILL.md"), { throwIfNoEntry: false })?.isSymbolicLink();
+  return isGone(error) && !isLink(path.join(skill.directory, "SKILL.md"));
 }
 
 // Answers where a file led before switches moved skill folders or removed the links to them. A relative link in a moved
@@ -189,17 +203,6 @@ export function linksBefore(switchedOff: readonly QuarantineEntry[]): (file: str
   const folders = switchedOff.map((entry) => ({ before: path.resolve(entry.originalPath), now: path.resolve(entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath), linked: entry.isSymlink }));
   const inside = (place: string, folder: string) => place.startsWith(folder + path.sep);
   const movedWith = (place: string) => folders.find((folder) => !folder.linked && inside(place, folder.now));
-  const stat = (place: string, read: typeof fs.statSync | typeof fs.lstatSync) => {
-    try {
-      return read(place, { throwIfNoEntry: false }) ?? "missing";
-    } catch {
-      return "closed";
-    }
-  };
-  const isLink = (place: string) => {
-    const info = stat(place, fs.lstatSync);
-    return typeof info === "object" && info.isSymbolicLink();
-  };
   return (file) => {
     let target = file;
     // Links can lead in a circle, so no more are followed than Linux itself follows.
@@ -209,35 +212,32 @@ export function linksBefore(switchedOff: readonly QuarantineEntry[]): (file: str
       let link = parts.map((_, index) => path.join(within!.now, ...parts.slice(0, index + 1))).find(isLink);
       const from = within && link ? within.before + link.slice(within.now.length) : undefined;
       if (!link) {
-        if (stat(target, fs.statSync) !== "missing") break;
+        if (lookAt(target, fs.statSync) !== "missing") break;
         // The deepest part that is there: a link that leads nowhere, or else the folder that lacks the file.
         link = target;
-        while (stat(link, fs.lstatSync) === "missing" && link !== path.dirname(link)) link = path.dirname(link);
+        while (lookAt(link, fs.lstatSync) === "missing" && link !== path.dirname(link)) link = path.dirname(link);
         if (!isLink(link)) break;
       }
-      target = path.resolve(path.dirname(from ?? link), fs.readlinkSync(link), path.relative(link, target));
-      const into = stat(target, fs.statSync) === "missing" ? folders.find((folder) => inside(target, folder.before)) : undefined;
+      // A relative link starts from the folder that really holds it, which can be reached through a linked folder.
+      const start = from ? path.dirname(from) : fs.realpathSync(path.dirname(link));
+      target = path.resolve(start, fs.readlinkSync(link), path.relative(link, target));
+      const into = lookAt(target, fs.statSync) === "missing" ? folders.find((folder) => inside(target, folder.before)) : undefined;
       if (into) target = into.now + target.slice(into.before.length);
     }
     return target;
   };
 }
 
-// switchedOff answers the record of a skill that is switched off, asked only when the file is not found.
-export function readSkillFile(directory: string, relative: string, switchedOff?: () => QuarantineEntry | undefined): string {
-  let target = path.resolve(directory, relative);
+// ledTo answers where a link led before switches moved skill folders, as linksBefore does.
+export function readSkillFile(directory: string, relative: string, ledTo = (file: string) => file): string {
+  const target = path.resolve(directory, relative);
   const root = path.resolve(directory);
   if (target !== root && !target.startsWith(root + path.sep)) {
     throw new Error("that file is outside the skill");
   }
-  let found = fs.statSync(target, { throwIfNoEntry: false });
-  const record = found ? undefined : switchedOff?.();
-  if (record) {
-    target = linksBefore([record])(target);
-    found = fs.statSync(target, { throwIfNoEntry: false });
-  }
-  if (!found?.isFile()) throw new Error(`no file ${relative}`);
-  const bytes = fs.readFileSync(target);
+  const file = ledTo(target);
+  if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw new Error(`no file ${relative}`);
+  const bytes = fs.readFileSync(file);
   if (bytes.includes(0)) throw new Error(`${relative} is not text`);
   return bytes.toString("utf8");
 }

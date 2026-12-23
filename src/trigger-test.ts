@@ -4,7 +4,7 @@ import { tokens } from "./doctor.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
 import { readClaudeOverrides } from "./harness-state.ts";
-import { computeLoadout } from "./loadout.ts";
+import { computeLoadout, entryTextFile } from "./loadout.ts";
 import { insideSource } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
 import type { HarnessId, Homes } from "./types.ts";
@@ -186,8 +186,8 @@ const RULES: Partial<Record<HarnessId, SkillRules>> = {
   cursor: { call: "/", typedOnly: [DISABLED], uncallable: [] },
 };
 
-function readSkill(harness: HarnessId, folder: string, name: string, override: unknown): (TriggerSkill & { undescribed: boolean }) | null {
-  const text = readHead(path.join(folder, "SKILL.md"), SKILL_MD_BYTES);
+function readSkill(harness: HarnessId, folder: string, file: string, name: string, override: unknown): (TriggerSkill & { undescribed: boolean }) | null {
+  const text = readHead(file, SKILL_MD_BYTES);
   if (text === null) return null;
   const matter = readFrontMatter(text);
   const rules = RULES[harness] ?? { call: null, typedOnly: [], uncallable: [] };
@@ -233,11 +233,11 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     const entries = agent.entries.filter((entry) => entry.kind === "skill");
     const skills: TriggerSkill[] = [];
     // A listed skill whose file failed is named by itself, also when it is not active: the name that decided so may be out of date.
-    const listed = new Map(entries.map((entry) => [path.join(entry.sourcePath, "SKILL.md"), entry.sourceLabel]));
+    const listed = new Map(entries.map((entry) => [entryTextFile(entry), entry.sourceLabel]));
     const unread = new Set(agent.folderClosed ? ["its own folder"] : homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map((at) => listed.get(at) ?? `the ${root.id} skill folder`)));
     for (const entry of entries) {
       if (!entry.activeOnSession) continue;
-      const skill = readSkill(agent.harness, entry.sourcePath, entry.name, agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined);
+      const skill = readSkill(agent.harness, entry.sourcePath, entryTextFile(entry), entry.name, agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined);
       if (skill) {
         skills.push(skill);
         if (skill.undescribed) warnings.add(`${entry.sourceLabel} has no description that reads as YAML text, so ${entry.name} was compared by ${skill.description ? "its other words" : "its name"} only`);

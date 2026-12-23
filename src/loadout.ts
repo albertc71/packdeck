@@ -94,6 +94,7 @@ export interface RawLoadoutEntry {
   scope: LoadoutScope;
   sourceLabel: string;
   sourcePath: string;
+  textFile?: string;
   rootId: string;
   precedenceRank: number;
   eligible: boolean;
@@ -123,6 +124,8 @@ export interface LoadoutEntry {
   scope: LoadoutScope;
   sourceLabel: string;
   sourcePath: string;
+  // Where a switched-off skill's SKILL.md led while the skill was on, as in SkillRecord.
+  textFile?: string;
   rootId: string;
   precedenceRank: number;
   resolution: LoadoutResolution;
@@ -145,6 +148,11 @@ export interface LoadoutEntry {
   commandSummary?: string;
   reloadStatus: string;
   activeOnSession: boolean;
+}
+
+// The file that holds a listed skill's text.
+export function entryTextFile(entry: LoadoutEntry): string {
+  return skillTextFile({ directory: entry.sourcePath, textFile: entry.textFile });
 }
 
 export interface LoadoutKindTotals {
@@ -456,6 +464,7 @@ function toResolvedEntry(
     scope: raw.scope,
     sourceLabel: raw.sourceLabel,
     sourcePath: raw.sourcePath,
+    ...(raw.textFile ? { textFile: raw.textFile } : {}),
     rootId: raw.rootId,
     precedenceRank: raw.precedenceRank,
     resolution,
@@ -1236,6 +1245,7 @@ function buildProfileEntriesForHarness(
         scope: "profile",
         sourceLabel: `profile:${profile.name} (${skill.packId})`,
         sourcePath: skill.directory,
+        ...(skill.textFile ? { textFile: skill.textFile } : {}),
         rootId: `profile:${profile.name}`,
         precedenceRank: 40,
         eligible: !heldBack,
@@ -1589,6 +1599,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
         scope: "installed",
         sourceLabel: `${skill.rootId === "agents" ? "~/.agents/skills" : skill.rootId}/${skill.relativePath}`,
         sourcePath: skill.directory,
+        ...(skill.textFile ? { textFile: skill.textFile } : {}),
         rootId: skill.rootId,
         precedenceRank: installedSkillRank(harness, rootIdx),
         eligible,

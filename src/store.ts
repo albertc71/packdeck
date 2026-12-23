@@ -406,6 +406,17 @@ export function loadQuarantine(home: string): QuarantineEntry[] {
   return readJson<QuarantineEntry[]>(path.join(home, "disabled", "manifest.json")) ?? [];
 }
 
+// For work that a damaged record must not stop, such as Restore taking hooks out of generated plugins: it goes on as if
+// nothing were switched off. A switch uses loadQuarantine, so that it never writes over a record it could not read.
+export function readableQuarantine(home: string, damaged?: (record: string, error: Error) => void): QuarantineEntry[] {
+  try {
+    return loadQuarantine(home);
+  } catch (error) {
+    damaged?.(path.join(home, "disabled", "manifest.json"), error as Error);
+    return [];
+  }
+}
+
 export function saveQuarantine(home: string, entries: QuarantineEntry[]): void {
   const dir = path.join(home, "disabled");
   if (entries.length === 0) {
