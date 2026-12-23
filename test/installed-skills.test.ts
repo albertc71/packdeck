@@ -455,19 +455,29 @@ test("a switch whose settings cannot be written puts the moved folder back and l
   assert.deepEqual([copies("codex"), copies("claude")], [whole, []], "at the next switch");
 });
 
+// Leaves no room on the disk to write the saved profile again, which every switch does once a skill it holds is deleted.
+function noRoomForProfile(t: import("node:test").TestContext, claudeRoot: string) {
+  fs.rmSync(path.join(claudeRoot, "code-review"), { recursive: true });
+  const make = fs.mkdirSync;
+  t.mock.method(fs, "mkdirSync", ((folder: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
+    if (String(folder).includes("pd-daily.next")) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    return make(folder, options);
+  }) as typeof fs.mkdirSync);
+}
+
 // VISION.md: a switch's "error names each copy that still holds the change". Moving a folder needs nothing from the saved
-// profiles, so one that cannot be written, here because a skill it holds was deleted, is named and does not undo the move.
+// profiles, so one that cannot be written is named and does not undo the move.
 test("beside a saved profile that cannot be written, a switch that only moves a skill's folder stands and names the cause", (t) => {
   const scratch = setup(t);
   const { engine } = scratch;
   const { claudeRoot, copies, whole } = savedProfile(scratch);
-  fs.rmSync(path.join(claudeRoot, "code-review"), { recursive: true });
+  noRoomForProfile(t, claudeRoot);
   for (const enabled of [false, true]) {
     const said = engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "changelog", harness: "kimi", enabled }).effects;
     assert.deepEqual(fs.readdirSync(claudeRoot), enabled ? ["changelog"] : []);
     const named = said.filter((line) => line.startsWith("The switch went through, but Packdeck could not write the saved profiles again: "));
     assert.equal(named.length, 1, said.join("\n"));
-    assert.match(named[0], /no skill code-review in installed:claude/);
+    assert.match(named[0], /pd-daily was not written: ENOSPC/);
     assert.deepEqual(copies("codex"), whole, "the copy published before is kept");
   }
 });
@@ -477,8 +487,8 @@ test("beside a saved profile that cannot be written, a failed switch puts the mo
   const scratch = setup(t);
   const { engine } = scratch;
   const { claudeRoot, copies, whole } = savedProfile(scratch);
-  fs.rmSync(path.join(claudeRoot, "code-review"), { recursive: true });
-  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "changelog", enabled: false }), /pd-daily was not written: no skill code-review in installed:claude/);
+  noRoomForProfile(t, claudeRoot);
+  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "changelog", enabled: false }), /pd-daily was not written: ENOSPC/);
   assert.deepEqual(fs.readdirSync(claudeRoot), ["changelog"]);
   assert.deepEqual(copies("codex"), whole, "the copy published before is kept");
 });
