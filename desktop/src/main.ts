@@ -410,7 +410,8 @@ else {
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin" && !resting()) app.quit();
   });
-  // The engine bounds its git and agent commands, so a stuck command cannot hold the quit forever.
+  // The engine bounds its git and agent commands, and each program the packdeck command's PATH entry needs has 15
+  // seconds, so a stuck one cannot hold the quit forever.
   app.on("before-quit", (event) => {
     if (requests.beginQuit()) event.preventDefault();
   });
