@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildTrayMenuTemplate,
+  changesTrayMenu,
   createTrayController,
   escapeMenuLabel,
   switchNotice,
@@ -259,4 +260,26 @@ test("the notice of a switch with no window names a clash it made, the agents to
     body: "Clash: tdd is also in Review.\nStart a new Codex session\nLeft alone: a file you changed",
   });
   assert.deepEqual(switchNotice({ kind: "toggle", name: "Daily", enabled: false }, { clashes: [], effects: [] }), { title: "Daily is off", body: "" });
+});
+
+// Intent source: PACK-609, whose hidden window reads nothing, so the tray menu follows its files by its own small read.
+test("the tray menu follows its own small answer, which leaves the window's version in place", () => {
+  let menus = 0;
+  const controller = createTrayController({ showWindow() {}, sendIfReady: () => true, onMenuChange: () => { menus++; }, quit() {}, resting: () => false, switchQuietly: async () => ({ switched: false }) });
+  const headline = () => controller.menuTemplate()[0].label;
+  const profiles = (on: boolean) => [{ name: "Daily", on }];
+  const stamp = (version: number) => ({ session: "s1", version });
+  controller.updateSnapshot({ stamp: stamp(1), profiles: profiles(false), bindings: [], clashes: [] });
+  controller.updateState({ profiles: profiles(true), bindings: [], clashes: [] });
+  assert.equal(headline(), "1 profile on");
+  assert.equal(menus, 2);
+  assert.equal(controller.updateSnapshot({ stamp: stamp(2), from: 1, changes: { fields: [["profiles", { put: profiles(false) }]] } }), true, "the window's next partial answer still has its base");
+  assert.equal(headline(), "No profiles on");
+});
+
+test("only a change to profiles or folder bindings, or a report too full to name every path, reads the tray menu again", () => {
+  assert.equal(changesTrayMenu(["/home/dev/.packdeck/bindings.json"]), true);
+  assert.equal(changesTrayMenu(["/home/dev/.claude/settings.json", "/home/dev/.packdeck/profiles.json"]), true);
+  assert.equal(changesTrayMenu(["/home/dev/.packdeck/switches.json", "/home/dev/.claude/skills/tdd"]), false);
+  assert.equal(changesTrayMenu(Array.from({ length: 64 }, (_, i) => `/home/dev/.claude/skills/s${i}`)), true);
 });
