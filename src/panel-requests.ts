@@ -605,10 +605,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.setting.grokDedupe": ({ mode }: { mode: "smart-omission" | "disable-compat" }) => engine.setGrokDedupeMode(mode),
     "packdeck.dedupe": ({ fix, verifyGrok }: { fix?: boolean; verifyGrok?: boolean } = {}) => engine.dedupe({ fix, verifyGrok }),
     "packdeck.loadout": ({ workspaceDir, pendingReloads }: { workspaceDir?: string; pendingReloads?: string[] } = {}) =>
-      engine.loadout({
+      reads.during(() => engine.loadout({
         ...(typeof workspaceDir === "string" && workspaceDir.trim() ? { workspaceDir } : {}),
         ...(Array.isArray(pendingReloads) ? { pendingReloads: pendingReloads.filter((item): item is string => typeof item === "string") } : {}),
-      }),
+      }), { partial: true }),
     "packdeck.read": ({ pack, skill, file, relativePath, studioKey }: { pack: string; skill: string; studioKey?: string; file?: string; relativePath?: string }) =>
       withSkillDetails(engine.read(pack, skill, file, relativePath, studioKey), file),
     "packdeck.restore": () => ({ restored: true, effects: engine.restore(true) }),
