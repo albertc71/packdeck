@@ -36,8 +36,9 @@ async function main(): Promise<void> {
   const [command, ...rest] = args;
   // Antigravity asks the person for permissions during a Send, so only a person at a terminal may start one.
   if (command === "send" && options(rest, "send").get("--agent") === "antigravity" && !interactive()) throw new PackdeckError("an Antigravity Send asks you about its permissions; run it yourself in a terminal, not from a script or an agent");
-  // Refused before the engine opens, so nothing is made on disk for it.
+  // Both are refused before the engine opens, so nothing is made on disk for them.
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Packdeck does not sign in to Antigravity; run agy in a terminal and sign in there");
+  if (command === "skill") parseSkillArgs(rest);
   if (command === "plugins" && (["inspect", "deny"].includes(rest[0]) || (["on", "off"].includes(rest[0]) && rest[1]?.startsWith("code:")))) {
     if (rest.length !== 2) throw new PackdeckError("Expected exactly one code:name");
     const views = codeViews(homesFromEnv(process.env).packdeck);
@@ -926,15 +927,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "skill") {
-    const which = rest[0];
-    if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
-    const pack = flag(rest, "--pack");
-    const harness = flag(rest, "--harness") as import("./types.ts").HarnessId | "all" | undefined;
-    const relPath = flag(rest, "--path");
-    const names = positionalArgs(rest.slice(1));
+    const { enabled, names, pack, harness, relPath } = parseSkillArgs(rest);
     const first = required(names[0], "skill needs a name");
     if (names.length === 1 && harness !== "all") {
-      const report = engine.skillSwitch(first, which === "on", pack, {
+      const report = engine.skillSwitch(first, enabled, pack, {
         ...(harness ? { harness } : {}),
         ...(relPath ? { path: relPath } : {}),
       });
@@ -942,7 +938,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       printReport(report);
       return;
     }
-    const report = engine.toggleInstalledMany({ names, pack, path: relPath, harness, enabled: which === "on" });
+    const report = engine.toggleInstalledMany({ names, pack, path: relPath, harness, enabled });
     emit(report);
     printReport(report);
     return;
@@ -1441,6 +1437,31 @@ function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: 
     throw new PackdeckError("use cannot combine a profile name with --dir");
   }
   return { ...(profile !== undefined ? { profile } : {}), ...(dir !== undefined ? { dir } : {}), stack, dryRun };
+}
+
+// Every word is checked before any is read as a value: an option passed over here, such as --agent codex for --harness
+// codex, would switch the skill for every agent instead of the one meant.
+function parseSkillArgs(argv: string[]): { enabled: boolean; names: string[]; pack?: string; harness?: HarnessId | "all"; relPath?: string } {
+  const [which, ...words] = argv;
+  if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
+  const valued = ["--pack", "--harness", "--path"];
+  for (const word of words) {
+    if (!word.startsWith("-") || valued.includes(word)) continue;
+    const attached = valued.find((name) => word.startsWith(`${name}=`));
+    if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
+    throw new PackdeckError(`skill ${which} does not take ${word}; use --pack, --harness or --path`);
+  }
+  const names: string[] = [];
+  for (let index = 0; index < words.length; index += 1) {
+    if (!valued.includes(words[index])) {
+      names.push(words[index]);
+      continue;
+    }
+    const value = words[index + 1];
+    if (!value?.trim() || valued.includes(value)) throw new PackdeckError(`${words[index]} needs a value`);
+    index += 1;
+  }
+  return { enabled: which === "on", names, pack: flag(words, "--pack"), harness: flag(words, "--harness") as HarnessId | "all" | undefined, relPath: flag(words, "--path") };
 }
 
 function parseTriggerArgs(argv: string[]): { request: string; agent?: string; expect?: string } {
