@@ -62,7 +62,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unreadableDetail } from "./skills.ts";
+import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -897,7 +897,7 @@ export function openEngine(options: EngineOptions) {
   // but cannot substitute a new folder for the one the switch selected.
   const switchLookup = () => {
     const routes = switchRoutes();
-    const skills = scanInstalled(options.homes, options.home, routes.observe);
+    const skills = scanInstalled(options.homes, options.home, { observeDirectory: routes.observe });
     const missing = absentAgents(options.homes);
     return { routes, skills, inventory: () => buildInstalledInventory(options.homes, options.home, skills, missing) };
   };
@@ -2459,8 +2459,8 @@ export function openEngine(options: EngineOptions) {
       const { homes, all, specs } = registry(baseHomes, true);
       return harnessReports({ ...homes, skillRoots: all }, specs);
     },
-    installed(filters?: { harness?: string; status?: string }): InstalledSkillView[] {
-      const skills = scanInstalled(options.homes, options.home);
+    installed(filters?: { harness?: string; status?: string }, unopened?: DiscoverOptions["unopened"]): InstalledSkillView[] {
+      const skills = scanInstalled(options.homes, options.home, { unopened });
       let items = buildInstalledInventory(options.homes, options.home, skills, absentAgents(options.homes));
       if (filters?.harness && filters.harness !== "all") {
         items = items.filter((item) => item.harnesses.includes(filters.harness as HarnessId));

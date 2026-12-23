@@ -40,7 +40,7 @@ import { InstructionsView } from "./instructions-view"
 import { Library } from "./library"
 import { McpView } from "./mcp-view"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
-import { UnreadableSkills } from "./unreadable-skills"
+import { UnreadNotices } from "./unread-notices"
 import {
   agentList,
   grokOnly,
@@ -192,7 +192,7 @@ export function Skills() {
           )
         })}
       </div>
-      {hubTab === "skills" ? <UnreadableSkills /> : null}
+      {hubTab === "skills" ? <UnreadNotices /> : null}
       <DedupeBanner />
       {emptySkills ? (
         <Empty className="m-auto max-w-[380px] flex-none">
