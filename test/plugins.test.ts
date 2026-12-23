@@ -1462,7 +1462,7 @@ test("Undo restores a mixed removal and active-profile edit without re-enabling 
 
 // The captain's mixed Undo also restores both changes when the saved tree contains output for a deleted profile.
 test("mixed Undo keeps stale output from a deleted profile out of the marketplace", (t) => {
-  const { home, engine } = scratch(t);
+  const { dir, home, engine } = scratch(t);
   const pack = engine.add(path.join(fixtures, "toolkit"));
   for (const name of ["Daily", "Retired"]) {
     engine.createProfile(name);
@@ -1474,7 +1474,11 @@ test("mixed Undo keeps stale output from a deleted profile out of the marketplac
   engine.allowPart(part.id, part.hash);
   const retired = path.join(home, "generated", "marketplace", "plugins", "pd-retired");
   engine.plugins.apply({ operations: [{ op: "remove", id: "profile:Retired" }] });
+  // Put back after the denial, which takes the folder away, as one an earlier Packdeck left there would stand.
+  const saved = path.join(dir, "copy-before-withdrawal");
+  fs.cpSync(retired, saved, { recursive: true });
   engine.denyPart(part.id);
+  fs.renameSync(saved, retired);
   assert.match(fs.readFileSync(path.join(retired, "hooks", "hooks.json"), "utf8"), /PostToolUse/);
   const daily = engine.status().profiles[0];
   const set = engine.plugins.apply({ operations: [
