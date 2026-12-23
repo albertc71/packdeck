@@ -7,6 +7,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
 import { requireDenied } from './boundary.mjs';
+import { debuggerEndpoint } from './endpoint.mjs';
 import { complete, restore, verify } from './evidence.mjs';
 import { assertFilesIntact, defaultUserData, digest, snapshotFiles } from './packages.mjs';
 
@@ -59,12 +60,8 @@ async function windowCheck(action, dataName = scope + '-electron') {
   let main;
   async function check(child, connected) {
     const exit = once(child, 'exit');
-    for (let i = 0; !fs.existsSync(portFile); i++) {
-      assert.ok(i < 600 && child.exitCode === null && !child.signalCode, 'missing debugging endpoint');
-      await delay(100);
-    }
-    const [port, endpoint] = fs.readFileSync(portFile, 'utf8').split(/\r?\n/);
-    const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}${endpoint}`);
+    const browser = await chromium.connectOverCDP(
+      await debuggerEndpoint(portFile, () => child.exitCode === null && !child.signalCode));
     connected(browser);
     const session = await browser.newBrowserCDPSession();
     const { processInfo } = await session.send('SystemInfo.getProcessInfo');
