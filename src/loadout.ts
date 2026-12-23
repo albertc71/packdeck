@@ -1507,7 +1507,8 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     try {
       installedSkills.push(...rootSkills(root, quarantine, {
         knownName: recordedName(home, root),
-        // Whoever prints the warning puts its path first, unless the message already holds that path, as Node's own does.
+        // The part of Node's message that holds the path is cut: blind-spots and the loadout print the warning's path first
+        // and would show it twice, and the trigger test leaves its own path out when the message already holds it.
         unopened: (directory, error) => warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error.message.split(", ")[0]}` }),
       }));
     } catch (error) {

@@ -80,10 +80,13 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
     map.set(key, entry);
   };
   for (const profile of profiles.filter((item) => item.on)) {
-    // A member that is not on this computer now loads nothing, so it clashes with nothing. The app reads this to open, so
-    // refusing it here would hide every screen, the one naming a folder that cannot be opened included.
-    const avail = availableMembers(profile, packs, true);
-    for (const skill of profileSkills(avail, packs)) {
+    // The app reads this to open, so a skill whose folder is gone or closed must not throw here and hide every screen.
+    // It still counts under its recorded name: the copy published when the profile was switched on stays for agents to load.
+    const kept = availableMembers(profile, packs);
+    const avail = availableMembers(kept, packs, true);
+    const gone = kept.members.flatMap((member) =>
+      isSkillMember(member) && member.skillName && !avail.members.includes(member) ? [{ packId: member.packId, name: member.skillName }] : []);
+    for (const skill of [...profileSkills(avail, packs), ...gone]) {
       if (isSavedCopy(packsById.get(skill.packId), skill.name) && savedCopyHarnesses(switches, skill.packId, skill.name).length === 0) continue;
       const holders = names.get(skill.name) ?? [];
       if (!holders.includes(profile.name)) holders.push(profile.name);
