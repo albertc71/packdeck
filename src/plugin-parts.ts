@@ -1312,16 +1312,14 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
   const passed = new Set<string>();
   for (const skill of pack.skills) {
     const root = pluginRootOf(filesRoot, skill.directory, reader);
-    // A manifest that cannot be read marks no plugin root, so neither it nor that plugin's own configs are met below. The
-    // skill's own folder, when closed, is left to the caller, who finds the skill's text missing there.
-    const own = posix(path.relative(reader.filesRoot, path.resolve(skill.directory))) || ".";
+    // A manifest that cannot be read marks no plugin root, so neither it nor that plugin's own configs are met below.
     for (let folder = path.resolve(skill.directory); folder !== root && !passed.has(folder); folder = path.dirname(folder)) {
       passed.add(folder);
       const manifests = MANIFESTS.flatMap((file) => reader.unreadConfig(folder, file, PART_KINDS) ?? []);
       const configs = manifests.some((found) => found.is === "manifest")
         ? [reader.unreadConfig(folder, "hooks/hooks.json", ["hook"]) ?? [], reader.unreadConfig(folder, ".mcp.json", ["server"]) ?? []].flat()
         : [];
-      unreadConfigs.push(...[...manifests, ...configs].filter((found) => found.place !== own));
+      unreadConfigs.push(...manifests, ...configs);
       if (folder === reader.filesRoot) break;
     }
     if (root) skillsAt.get(root)?.push(posix(path.relative(root, path.join(skill.directory, "SKILL.md"))));
