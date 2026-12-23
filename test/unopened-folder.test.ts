@@ -114,20 +114,25 @@ test("a skill link or skills folder that lies behind a closed folder is named, a
   assert.deepEqual(installed.map((item) => item.name).sort(), ["code-review", "deploy-checks", "release-notes"]);
 });
 
-test("a profile that is on and holds a skill in a closed folder does not keep the app from opening and naming the folder", { skip: readsEverything }, (t) => {
+// The copy published when a profile was switched on stays for agents to load, so a clash with another profile stays true.
+test("a profile that is on and holds a skill in a closed folder keeps neither the app from opening and naming the folder nor a name clash from showing", { skip: readsEverything }, (t) => {
   const { engine, root, skill, snapshot } = setup(t);
   const review = skill(path.join(root("claude"), "code-review"), "code-review", "Reviews a pull request for regressions");
   skill(path.join(root("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
+  skill(path.join(root("agents"), "code-review"), "code-review", "Reviews a pull request against the house rules");
   snapshot();
-  engine.createProfile("Daily");
-  engine.addToProfile("Daily", "installed:claude", "code-review");
-  engine.on("Daily");
+  for (const [profile, pack] of [["Daily", "installed:claude"], ["Review", "installed:agents"]]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, pack, "code-review");
+    engine.on(profile);
+  }
 
   closed([review], () => {
-    const { installed, profiles, unopenedFolders } = snapshot();
+    const { installed, profiles, clashes, unopenedFolders } = snapshot();
     assert.deepEqual(unopenedFolders.map((folder) => folder.path), [review]);
-    assert.deepEqual(installed.map((item) => item.name), ["release-notes"]);
-    assert.deepEqual(profiles.map((profile) => [profile.name, profile.on, profile.members.map((member) => member.skillName)]), [["Daily", true, ["code-review"]]], "the profile still holds the skill");
+    assert.deepEqual(installed.map((item) => item.key).sort(), ["installed:agents:code-review", "installed:claude:release-notes"]);
+    assert.deepEqual(profiles.map((profile) => [profile.name, profile.on, profile.members.map((member) => member.skillName)]), [["Daily", true, ["code-review"]], ["Review", true, ["code-review"]]], "the profile still holds the skill");
+    assert.deepEqual(clashes, [{ name: "code-review", profiles: ["Daily", "Review"] }]);
   });
-  assert.deepEqual(snapshot().installed.map((item) => item.name).sort(), ["code-review", "release-notes"]);
+  assert.deepEqual(snapshot().installed.map((item) => item.key).sort(), ["installed:agents:code-review", "installed:claude:code-review", "installed:claude:release-notes"]);
 });
