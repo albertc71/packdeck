@@ -165,7 +165,7 @@ The rest of this file is a reference to the commands, the built-in checks, the A
 | [Review requests](docs/review-requests.md) | What a review request shares, leaves out and hides |
 | [Built-in checks in full](docs/built-in-checks.md) | The longer blocker rules, tool servers, how a scan reads files, the prompts |
 | [AI routes and Send in detail](docs/ai-routes.md) | Send limits, accounts, and the Claude Code route |
-| [Agent commands and Codex plugins](docs/agent-commands.md) | How agent commands are held and stopped, and which Codex plugins are Packdeck's |
+| [Agent commands and Codex plugins](docs/agent-commands.md) | When Packdeck runs agent commands, how it holds and stops them, and which Codex plugins are Packdeck's |
 | [Plugin parts](docs/plugin-parts.md) | What each agent gets of a plugin's commands, subagents, hooks and tool servers, each part's yes, and how Restore removes them |
 
 ### Agents and folders
@@ -1007,7 +1007,7 @@ Packdeck stops a command after five minutes and reports it as a failure. This co
 
 Set `PACKDECK_COMMAND_TIMEOUT_MS` to a whole number of milliseconds above zero to change the limit. Any other value stops Packdeck with an error before it does anything. `packdeck stage import` keeps its own two-minute limit for its git commands.
 
-[Agent commands and Codex plugins](docs/agent-commands.md) explains how Packdeck holds and stops these commands, and when a Codex plugin counts as Packdeck's.
+[Agent commands and Codex plugins](docs/agent-commands.md) explains when Packdeck runs these commands, how it holds and stops them, and when a Codex plugin counts as Packdeck's.
 
 ### Installed plugins
 
@@ -1017,9 +1017,9 @@ You may already have a pack installed as a plugin in Claude Code, Codex or Antig
 
 Turning the setting off restores the previous installed-plugin setting in Claude Code, Codex and Antigravity when no whole-pack profile still manages it. Removing a profile member also restores it when no profile still switches the pack. A JSON setting that changed since Packdeck wrote it is left alone.
 
-Packdeck asks Claude Code to enable or disable plugins when you turn a profile on or off, add a skill to a profile that is on, remove a profile member, switch a skill or set `single-skill-switch`. It does not run Antigravity commands.
+Packdeck turns plugins on and off in Claude Code through its settings only. It asks Claude Code to install a profile's plugin only when that profile [needs it](docs/agent-commands.md#when-packdeck-runs-an-agent-command), so most switches run no command. It does not run Antigravity commands.
 
-For Codex, Packdeck installs enabled profile plugins from its local marketplace and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed. Restoring Codex installs requires agent commands.
+For Codex, Packdeck installs enabled profile plugins from its local marketplace, also only when they need it, and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed. Restoring Codex installs requires agent commands.
 
 For Grok, Packdeck publishes each switched-on profile plugin to `$GROK_HOME/plugins/` and enables it in `config.toml` itself (see [Agents and folders](#agents-and-folders)). It does not remove any Grok plugins installed by an earlier version.
 
