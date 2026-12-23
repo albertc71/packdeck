@@ -8,6 +8,7 @@ import { deniedRoutes, requireNoAttempts, decoys, requireDenied, requireDrained 
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { failedOutput, roundDeadline, runStage, stageCap } from './stage.mjs';
+import { stoppedStep } from './steps.mjs';
 
 const [mode, port, revision, seconds] = process.argv.slice(2);
 const deadline = roundDeadline(seconds);
@@ -34,7 +35,8 @@ function run(label, args, env = process.env) {
     win && args[0] === 'npm' ? 'cmd.exe' : args[0],
     win && args[0] === 'npm' ? ['/d', '/c', 'npm.cmd', ...args.slice(1)] : args.slice(1),
     { env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }, deadline);
-  last = { label, stdout: result.stdout, stderr: result.stderr };
+  const journeyed = result.failed && args.includes('desktop/platform/journey.mjs');
+  last = { label, stdout: result.stdout, stderr: result.stderr, step: journeyed ? stoppedStep(result.stdout) : undefined };
   // A controller that passes no round length predates this record and refuses it, which would also drop the private
   // report that follows CHECK failed <stage>.
   if (result.timedOut && seconds !== undefined) console.log('CHECK timeout ' + label);
@@ -299,5 +301,7 @@ async function main() {
 main().then(() => console.log('CHECK complete'), () => {
   if (last?.label === phase) process.stderr.write(failedOutput(phase, last));
   console.log(`CHECK failed ${phase}`);
+  // Last, because a controller from before this record refuses it and reports nothing that follows.
+  if (last?.label === phase && last.step) console.log(`CHECK stopped ${phase} ${last.step}`);
   process.exitCode = 1;
 });
