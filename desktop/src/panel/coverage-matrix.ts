@@ -11,6 +11,7 @@ import type {
   SlashCommandRecord,
   SnapshotDrift,
 } from "../../../src/types.ts"
+import { ACTIVE_UNKNOWN } from "./hub-shared.ts"
 import type { CatalogSkill, HarnessSkillState } from "./model.ts"
 
 export type MatrixItemKind = "skill" | "hook" | "agent" | "mcp" | "command"
@@ -295,7 +296,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
         ? "In lib"
         : MATRIX_STATE_META.on.short
   const fallback = input.inLibrary && !input.activeInProfile
-    ? "In library (not active in a turned-on profile)"
+    ? input.activeInProfile === undefined ? `In library. ${ACTIVE_UNKNOWN}` : "In library (not active in a turned-on profile)"
     : input.inLibrary && input.activeInProfile
       ? "Active in profile"
       : input.rawStatus === "allowed"

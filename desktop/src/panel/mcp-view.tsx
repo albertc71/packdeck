@@ -20,6 +20,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import {
+  ACTIVE_UNKNOWN,
   mcpCanDirectToggle,
   mcpForAgent,
   mcpIsOn,
@@ -77,7 +78,7 @@ function McpStatusBadge({ mcp }: { mcp: McpServerRecord }) {
     if (mcp.effectiveActive) {
       return <Badge variant="success" className="gap-1" title={mcp.activeInProfiles?.length ? `Active in: ${mcp.activeInProfiles.join(", ")}` : "Active in agent copy"}><ShieldCheckIcon className="size-3" />{label}</Badge>
     }
-    return <Badge variant="outline" className="gap-1 text-success-foreground border-success-border" title="Approved, not active in any generated profile output"><ShieldCheckIcon className="size-3" />{label}</Badge>
+    return <Badge variant="outline" className="gap-1 text-success-foreground border-success-border" title={mcp.profilesUnread ? `Approved. ${ACTIVE_UNKNOWN}` : "Approved, not active in any generated profile output"}><ShieldCheckIcon className="size-3" />{label}</Badge>
   }
   return <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />{label}</Badge>
 }

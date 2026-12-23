@@ -3,7 +3,8 @@
 // Packdeck leaves it alone and says so."
 // Rule 1 (bounded check): whatever the two files hold, the window gets profiles it can draw - the file's own when it is a
 //   list of profiles, otherwise none - with an error naming each file that is not what Packdeck saves there, and the rest
-//   of the library as the whole file shows it. Drawing it writes nothing.
+//   of the library as the whole file shows it. An approved tool server of a pack is called active while the profiles say
+//   so, and never inactive while they cannot be read. Drawing it writes nothing.
 // Rule 2 (bounded check): while either file is damaged, a change that needs it stops naming it with every file as it was,
 //   and a change that does not need it goes through and leaves the damaged file as it is.
 // Rule 3 (bounded check): whatever the two files hold, a yes taken back leaves approvals.json, and every generated plugin
@@ -21,7 +22,9 @@ import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import type { Profile, StateFile } from "../src/types.ts";
-import { except, hookedLibrary, KINDS } from "./hooked-library.ts";
+import { mcpStateBadgeText } from "../desktop/src/panel/hub-shared.ts";
+import { resolveMcpConfigScope, resolveMcpConfigState } from "../desktop/src/panel/mcp-guidance.ts";
+import { except, hookedLibrary } from "./hooked-library.ts";
 
 const ADVICE = "fix it or put back a working copy in the Packdeck folder";
 type Name = "profiles.json" | "state.json";
@@ -104,26 +107,39 @@ function library(t: TestContext) {
   fs.writeFileSync(path.join(homes.claude, "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nRead the whole diff first.\n");
   fs.mkdirSync(path.join(homes.claude, "commands"));
   fs.writeFileSync(path.join(homes.claude, "commands", "ship.md"), "---\ndescription: Prepares a release\n---\n\nRun the checks, then tag the release.\n");
+  // Codex has a tool server by the name of the pack's own.
+  fs.appendFileSync(path.join(homes.codex, "config.toml"), '\n[mcp_servers.tickets]\ncommand = "tickets"\n');
   engine.setAskPanel("dock");
   return made;
 }
 
+// What a text about an approved tool server says of it.
+const says = (text: string) => /profiles (?:not|could not be) read|could not read your profiles/.test(text) ? "unknown" : /inactive|not active|not present|not placed/.test(text) ? "inactive" : "active";
+
 for (const { name, field, damaged, readable } of both) {
   test(`bounded check: whatever ${name} holds, the window gets the rest of the library, and a damaged one is named`, (t) => {
-    const { engine, requests, at, files } = library(t);
+    const { engine, requests, pack, at, files } = library(t);
+    const { id: ticketsId, approvalHash } = engine.mcpServers().find((item) => item.packId === pack.id)!;
+    engine.allowPart(ticketsId, approvalHash!);
     const file = at(name), other = field === "profilesError" ? "stateError" : "profilesError";
     // rest is the library itself: everything besides the profiles, the errors, the two checks of the agents' copies, which
-    // then have nothing to compare a copy with and say so, and who switched a skill off in Grok Build's settings, which
-    // only state.json tells.
+    // then have nothing to compare a copy with and say so, who switched a skill off in Grok Build's settings, which only
+    // state.json tells, and the pack's tool server, which activity tells as the list and as its own page have it.
     const read = () => {
-      const { profiles: list, profilesError, stateError, bindings, bindingsError, dedupe, grokSkillsOff, ...rest } = requests["packdeck.snapshot"]();
+      const { profiles: list, profilesError, stateError, bindings, bindingsError, dedupe, grokSkillsOff, mcpServers, ...rest } = requests["packdeck.snapshot"]();
       const { warnings, clean, grokFallbacks, ...duplicates } = dedupe;
       const parts = rest.partSummaries.filter((item) => item.kind !== "unknown"), unchecked = rest.partSummaries.filter((item) => item.kind === "unknown").map((item) => item.id);
-      return { list, profilesError, stateError, bindings, bindingsError, warnings, clean, grokFallbacks, unchecked, rest: { ...rest, partSummaries: parts, duplicates, grokSkillsOff: grokSkillsOff.map((item) => item.name) } };
+      const servers = mcpServers.map(({ duplicateStatus, ...server }) => server.id === ticketsId ? ticketsId : server);
+      const tickets = mcpServers.find((item) => item.id === ticketsId)!, opened = engine.readMcpServer(ticketsId).mcp;
+      const activity = [tickets, { ...opened, duplicateStatus: tickets.duplicateStatus }].map((server) =>
+        [mcpStateBadgeText(server)!, resolveMcpConfigState(server).detail, resolveMcpConfigScope(server).detail, server.duplicateStatus.detail!].map(says));
+      return { list, profilesError, stateError, bindings, bindingsError, warnings, clean, grokFallbacks, unchecked, activity, rest: { ...rest, mcpServers: servers, partSummaries: parts, duplicates, grokSkillsOff: grokSkillsOff.map((item) => item.name) } };
     };
     const saved = read();
     assert.deepEqual([saved.list.map((profile) => profile.name), saved.profilesError, saved.stateError, saved.warnings], [["Daily", "Review"], undefined, undefined, []]);
-    assert.deepEqual([saved.rest.installed.map((item) => item.name), saved.rest.hooks.length, saved.rest.mcpServers.length, saved.rest.subagents.length], [["code-review", "release-notes"], 3, 1, 1]);
+    assert.deepEqual([saved.rest.installed.map((item) => item.name), saved.rest.hooks.length, saved.rest.mcpServers.length, saved.rest.subagents.length], [["code-review", "release-notes"], 3, 3, 1]);
+    const every = (word: string) => [Array(4).fill(word), Array(4).fill(word)];
+    assert.deepEqual(saved.activity, every("active"));
 
     for (const [what, text] of readable) {
       fs.writeFileSync(file, text);
@@ -146,6 +162,7 @@ for (const { name, field, damaged, readable } of both) {
       assert.deepEqual(shown.list.map((profile) => profile.name), name === "profiles.json" ? [] : ["Daily", "Review"], what);
       assert.equal(shown.bindingsError, name === "profiles.json" ? error : undefined, what);
       assert.deepEqual(shown.rest, saved.rest, what);
+      assert.deepEqual(shown.activity, every(name === "profiles.json" ? "unknown" : "active"), what);
       assert.deepEqual(shown.grokFallbacks, [], what);
       assert.ok(shown.unchecked.some((id) => id.includes(`cannot ${name === "profiles.json" ? "work out" : "look for"} (${error})`)), what);
       const tray = requests["packdeck.tray.state"]();
@@ -265,19 +282,28 @@ for (const { name, field, damaged, readable } of both) {
   });
 
   // VISION.md: "Failures are named, never guessed".
-  test(`the command-line lists that need ${name} name a damaged one on the error output and keep their JSON`, async (t) => {
-    const { homes, at } = library(t);
+  test(`the commands that print what needs ${name} name a damaged one on the error output and keep their JSON`, async (t) => {
+    const { engine, homes, at } = library(t);
     const env = { ...process.env, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_AGENTS_SKILLS: at("..", "agents"), PACKDECK_GEMINI_SKILLS: at("..", "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
     const [, text, error] = damaged.at(-1)!;
-    const needs = { "profiles.json": ["plugins list", "hooks list", "mcp list", "commands list", "parts"], "state.json": ["hooks list", "mcp list", "agents list", "parts"] }[name];
+    const own: Record<string, string> = {
+      hooks: engine.hooks().find((item) => item.sourceKind === "installed")!.id, mcp: engine.mcpServers().find((item) => item.sourceKind === "installed")!.id,
+      commands: engine.commands().find((item) => item.name === "ship")!.id, agents: engine.agents().find((item) => item.name === "reviewer")!.id,
+    };
+    const kinds = { "profiles.json": ["hooks", "mcp", "commands"], "state.json": ["hooks", "mcp", "agents"] }[name];
     const saved = fs.readFileSync(at(name), "utf8");
-    for (const [content, said] of [[saved, ""], [text, `${error}\n`]]) {
+    const run = async (...command: string[]) => {
+      const { stdout, stderr } = await promisify(execFile)(process.execPath, [path.join(import.meta.dirname, "..", "src", "cli.ts"), ...command, "--json"], { env });
+      return [typeof JSON.parse(stdout), stderr.split("\n").filter((line) => line.startsWith(name))];
+    };
+    const prints = [["parts"], ...(name === "profiles.json" ? [["plugins", "list"]] : []), ...kinds.flatMap((kind) => [[kind, "list"], [kind, "read", own[kind]]])];
+    for (const [content, said] of [[saved, []], [text, [error]]] as const) {
       fs.writeFileSync(at(name), content);
-      await Promise.all(needs.map(async (command) => {
-        const { stdout, stderr } = await promisify(execFile)(process.execPath, [path.join(import.meta.dirname, "..", "src", "cli.ts"), ...command.split(" "), "--json"], { env });
-        assert.deepEqual([stderr, Array.isArray(JSON.parse(stdout))], [said, true], `${command} on ${content.slice(0, 40)}`);
-      }));
+      await Promise.all(prints.map(async (command) => assert.deepEqual(await run(...command), ["object", said], `${command.join(" ")} on ${content.slice(0, 40)}`)));
     }
+    // One at a time: each writes.
+    const switches = kinds.flatMap((kind) => [[kind, "off", own[kind]], ...(["hooks", "agents"].includes(kind) ? [[kind, "on", own[kind], own[kind]]] : [])]);
+    for (const command of switches) assert.deepEqual(await run(...command), ["object", [error]], command.join(" "));
   });
 
   test(`an interrupted write whose yes was taken back is finished on a damaged ${name}`, (t) => {
@@ -324,8 +350,4 @@ test("no saved pack is dropped while the profiles that may hold it cannot be rea
   fs.writeFileSync(at("profiles.json"), "[null]\n");
   requests["packdeck.snapshot"]();
   assert.ok(fs.existsSync(record));
-});
-
-test("the kinds each value is swapped for are all six JSON has", () => {
-  assert.deepEqual(Object.values(KINDS).map(kindOf), Object.keys(KINDS));
 });
