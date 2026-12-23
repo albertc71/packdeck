@@ -350,14 +350,28 @@ export function comparableMatcher(matcher: string): string {
 // (such as `"$PLUGIN_ROOT"'/parts/abc/guard.sh'` emitted by posixCommand).
 // Pass posixBlanks: true to split unquoted words on ASCII space, tab, CR, and LF rather than /\s/.
 export function splitShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
-  const words: string[] = [];
+  return quotedShellWords(command, options).map(unquoteShellWord);
+}
+
+function quotedShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
   const wordRe = options?.posixBlanks
     ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+)/g
     : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
-  for (const match of command.matchAll(wordRe)) {
-    words.push(match[0].replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? ""));
-  }
-  return words;
+  return command.match(wordRe) ?? [];
+}
+
+function unquoteShellWord(word: string): string {
+  return word.replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? "");
+}
+
+// The path a POSIX shell reads from a word that names the home folder, taking the word with its quotes still on because
+// they decide it: "~/a" and '$HOME/a' name no home folder. A home holding a space or a glob character makes an unquoted
+// $HOME more than one word, or another path, so that one is left as written.
+function expandHomeWord(word: string, userHome: string): string {
+  const named = (text: string) => text.replace(/\$HOME(?![A-Za-z0-9_])|\$\{HOME\}/g, () => userHome);
+  const bare = (text: string) => (/[ \t\n*?[]/.test(userHome) ? text : named(text));
+  return word.replace(/"([^"]*)"|'([^']*)'|[^"']+/g, (part, dq: string | undefined, sq: string | undefined, at: number) =>
+    dq !== undefined ? named(dq) : sq ?? (at === 0 && part.startsWith("~/") ? userHome + bare(part.slice(1)) : bare(part)));
 }
 
 const SHELL_KEYWORDS = new Set([
@@ -1444,6 +1458,7 @@ function extractHooksFromObject(
   filePath: string,
   items: DedupeItem[],
   baseDir: string,
+  userHome?: string,
   pluginRoot?: string,
   fromPlugin = pluginRoot !== undefined,
 ): void {
@@ -1474,7 +1489,7 @@ function extractHooksFromObject(
       ? [expandRoot(command), ...explicitArgs.map(expandRoot)]
       : null;
     const within = fromPlugin ? pluginRoot : undefined;
-    const identity = writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within });
+    const identity = writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, userHome });
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
@@ -1544,11 +1559,18 @@ export function resolveLocalScriptBytesFromTokens(
 export function resolveLocalScriptBytes(
   command: string,
   baseDir: string | null,
-  options?: { posixBlanks?: boolean; within?: string },
+  options?: { posixBlanks?: boolean; within?: string; userHome?: string },
 ): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
   // In POSIX mode, avoid .trim() so leading or trailing non-blank spaces such as U+00A0 stay part of their argument.
-  const input = options?.posixBlanks ? command : command.trim();
-  return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
+  const quoted = quotedShellWords(options?.posixBlanks ? command : command.trim(), options);
+  const words = quoted.map(unquoteShellWord);
+  // On Windows the agents start a hook through different shells, and cmd.exe reads neither ~ nor $HOME, so a path written
+  // that way may start nothing there.
+  const userHome = process.platform === "win32" ? undefined : options?.userHome;
+  if (!userHome) return resolveLocalScriptBytesFromTokens(words, baseDir, options?.within);
+  // Only the program and its script are read as paths. The arguments after them stay as written, on both sides alike.
+  const paths = words.length >= 2 && isInterpreterName(words[0]) ? 2 : 1;
+  return resolveLocalScriptBytesFromTokens(words.map((word, at) => (at < paths ? expandHomeWord(quoted[at], userHome) : word)), baseDir, options?.within);
 }
 
 // What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report
@@ -1556,13 +1578,13 @@ export function resolveLocalScriptBytes(
 export function writtenHookIdentity(
   hook: { event: string; matcher: string; hookType: string; target: string; argv: readonly string[] | null },
   baseDir: string | null,
-  options?: { within?: string; anyLauncher?: boolean },
+  options?: { within?: string; anyLauncher?: boolean; userHome?: string },
 ): CanonicalIdentity {
   const script = hook.hookType !== "command"
     ? null
     : hook.argv
       ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
-      : resolveLocalScriptBytes(hook.target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within });
+      : resolveLocalScriptBytes(hook.target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within, userHome: options?.userHome });
   return comparableHookIdentity(
     hook.event,
     hook.matcher,
@@ -1739,6 +1761,7 @@ function extractAntigravityHooksFromObject(
   filePath: string,
   items: DedupeItem[],
   baseDir: string,
+  userHome?: string,
 ): void {
   if (
     obj.hooks &&
@@ -1747,7 +1770,7 @@ function extractAntigravityHooksFromObject(
     Object.keys(obj).length === 1 &&
     !("enabled" in (obj.hooks as Record<string, unknown>))
   ) {
-    extractHooksFromObject(obj, rootId, filePath, items, baseDir);
+    extractHooksFromObject(obj, rootId, filePath, items, baseDir, userHome);
     return;
   }
   for (const [groupName, rawGroup] of Object.entries(obj)) {
@@ -1755,7 +1778,7 @@ function extractAntigravityHooksFromObject(
     const group = rawGroup as Record<string, unknown>;
     if (group.enabled === false) continue;
     const before = items.length;
-    extractHooksFromObject({ hooks: group }, rootId, filePath, items, baseDir);
+    extractHooksFromObject({ hooks: group }, rootId, filePath, items, baseDir, userHome);
     for (let i = before; i < items.length; i++) {
       items[i].id = `root:${rootId}:hook:${groupName}:${i - before}:${items[i].identity.sha256.slice(0, 12)}`;
     }
@@ -1768,6 +1791,7 @@ function extractTomlHooks(
   filePath: string,
   items: DedupeItem[],
   baseDir: string,
+  userHome?: string,
   disabledGrokNames?: ReadonlySet<string>,
   grokPrefix?: string,
 ): void {
@@ -1782,7 +1806,7 @@ function extractTomlHooks(
     const explicitArgv = parsed.type === "command" && parsed.command && parsed.args !== undefined
       ? [parsed.command, ...parsed.args]
       : null;
-    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir);
+    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir, { userHome });
     const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:toml:${idx++}:${identity.sha256.slice(0, 12)}`,
@@ -1904,7 +1928,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         const stem = entry.name.replace(/\.json$/i, "");
         if (grokDisabledHooks.has(`global/${stem}`) || grokDisabledHooks.has(stem)) continue;
         const before = items.length;
-        extractHooksFromObject(parsed, "grok", full, items, grokHooksDir);
+        extractHooksFromObject(parsed, "grok", full, items, grokHooksDir, homes.userHome);
         // Filter out individual handlers disabled in ~/.grok/disabled-hooks.
         if (grokDisabledHooks.size > 0 && parsed.hooks && typeof parsed.hooks === "object" && !Array.isArray(parsed.hooks)) {
           const disabledIndices = new Set<number>();
@@ -1939,23 +1963,23 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     }
   }
   const grokConfigText = readGrokConfigText(grokConfig, undefined, homeScope);
-  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, grokDisabledHooks, "config.toml");
+  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, homes.userHome, grokDisabledHooks, "config.toml");
 
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
     const parsed = readJsonSafe(file, warnings, "claude", homeScope);
-    if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude);
+    if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude, homes.userHome);
   }
   const cursorHooks = path.join(resolvedHomes.cursor, "hooks.json");
   const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor", homeScope);
-  if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks));
+  if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks), homes.userHome);
 
   const codexHooks = path.join(homes.codex, "hooks.json");
   const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope);
-  if (codexParsed) extractHooksFromObject(codexParsed, "codex", codexHooks, items, homes.codex);
+  if (codexParsed) extractHooksFromObject(codexParsed, "codex", codexHooks, items, homes.codex, homes.userHome);
 
   const geminiHooks = path.join(homes.gemini, "hooks.json");
   const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity", homeScope);
-  if (geminiParsed) extractAntigravityHooksFromObject(geminiParsed, "gemini", geminiHooks, items, homes.gemini);
+  if (geminiParsed) extractAntigravityHooksFromObject(geminiParsed, "gemini", geminiHooks, items, homes.gemini, homes.userHome);
 
   for (const [rootId, dir, harness] of [
     ["copilot", path.join(resolvedHomes.copilot, "hooks"), "copilot"],
@@ -1969,7 +1993,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         if (!entry.name.endsWith(".json")) continue;
         const full = path.join(dir, entry.name);
         const parsed = readJsonSafe(full, warnings, harness);
-        if (parsed) extractHooksFromObject(parsed, rootId, full, items, dir);
+        if (parsed) extractHooksFromObject(parsed, rootId, full, items, dir, homes.userHome);
       }
     } catch (error) {
       warnings.push({ code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
@@ -1982,7 +2006,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     if (!fs.existsSync(configFile)) continue;
     try {
       const stat = fs.statSync(configFile);
-      if (stat.isFile()) extractTomlHooks(fs.readFileSync(configFile, "utf8"), rootId, configFile, items, path.dirname(configFile));
+      if (stat.isFile()) extractTomlHooks(fs.readFileSync(configFile, "utf8"), rootId, configFile, items, path.dirname(configFile), homes.userHome);
     } catch (error) {
       warnings.push({ code: "unreadable-path", harness: "kimi", path: configFile, message: `${configFile} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     }
@@ -2504,7 +2528,7 @@ export function verifyGrokInspect(
         try {
           const fileObj = JSON.parse(fs.readFileSync(hook.target, "utf8")) as Record<string, unknown>;
           const tempItems: DedupeItem[] = [];
-          extractHooksFromObject(fileObj, pluginLabel, hook.target, tempItems, path.dirname(hook.target), pluginRoot, Boolean(hook.source?.plugin_name));
+          extractHooksFromObject(fileObj, pluginLabel, hook.target, tempItems, path.dirname(hook.target), userHome, pluginRoot, Boolean(hook.source?.plugin_name));
           for (const item of tempItems) {
             if (item.hookMeta) {
               expandedHooks.push({
@@ -2525,7 +2549,7 @@ export function verifyGrokInspect(
         const label = hook.source?.plugin_name ? `plugin:${hook.source.plugin_name}` : `${hook.source?.type ?? "user"}:${hook.source?.path ?? ""}`;
         const hookType = (hook.hookType ?? "command").trim().toLowerCase();
         const baseDir = hook.source?.path ? (fs.existsSync(hook.source.path) && fs.statSync(hook.source.path).isDirectory() ? hook.source.path : path.dirname(hook.source.path)) : userHome;
-        const identity = writtenHookIdentity({ event: hook.event ?? "", matcher: hook.matcher ?? "", hookType, target: hook.target, argv: null }, baseDir);
+        const identity = writtenHookIdentity({ event: hook.event ?? "", matcher: hook.matcher ?? "", hookType, target: hook.target, argv: null }, baseDir, { userHome });
         expandedHooks.push({
           event: normalizeHookEvent(hook.event ?? ""),
           matcher: (hook.matcher ?? "").trim(),
@@ -2686,7 +2710,7 @@ function scanPublishedPluginForHarness(
       const before = items.length;
       const file = path.join(skill.directory, "SKILL.md");
       const declared = gateFrontMatter(fs.readFileSync(file))?.values.get("hooks");
-      extractHooksFromObject({ hooks: declared }, `published:${slug}`, file, items, skill.directory, pluginDir);
+      extractHooksFromObject({ hooks: declared }, `published:${slug}`, file, items, skill.directory, undefined, pluginDir);
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";
         items[i].profileName = profile.name;
@@ -2705,7 +2729,7 @@ function scanPublishedPluginForHarness(
       const before = items.length;
       for (const value of Object.values(parsed)) {
         if (value && typeof value === "object" && !Array.isArray(value)) {
-          extractHooksFromObject({ hooks: value }, `published:${slug}`, agyHooksFile, items, pluginDir, pluginDir);
+          extractHooksFromObject({ hooks: value }, `published:${slug}`, agyHooksFile, items, pluginDir, undefined, pluginDir);
         }
       }
       for (let i = before; i < items.length; i++) {
@@ -2723,7 +2747,7 @@ function scanPublishedPluginForHarness(
     const parsed = readJsonSafe(hooksFile, warnings, harness);
     if (parsed) {
       const before = items.length;
-      extractHooksFromObject(parsed, `published:${slug}`, hooksFile, items, path.dirname(hooksFile), pluginDir);
+      extractHooksFromObject(parsed, `published:${slug}`, hooksFile, items, path.dirname(hooksFile), undefined, pluginDir);
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";
         items[i].profileName = profile.name;

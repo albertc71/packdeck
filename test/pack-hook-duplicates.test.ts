@@ -32,9 +32,9 @@ function declared(hooks: Hook[]): string {
 const installed = (bin: string, name: string) => path.join(bin, fs.readdirSync(bin).find((file) => path.parse(file).name === name)!);
 
 // The home's name holds a space, as a Windows account's often does, and "$&", which a text replacement reads as its match.
-function open(t: TestContext) {
+function open(t: TestContext, name = "First $& Last") {
   const root = scratchFolder(t, "packdeck-pack-duplicates-");
-  const home = path.join(root, "First $& Last");
+  const home = path.join(root, name);
   const bin = path.join(root, "bin");
   for (const name of ["sh", "node", "echo", "true"]) writeExecutableStandIn(bin, name);
   t.after(scopeExecutableSearch(bin));
@@ -158,6 +158,101 @@ test("bounded check: a pack's hook reads as running twice only for the agents gi
   assert.equal(checked, 20);
 });
 
+// Intent: a settings hook that names its script through the home folder runs beside the pack's copy just as one naming the
+// full path does, so all three places treat the two as one hook. Rule: they are one hook exactly when a shell given the
+// settings' command starts that script with those arguments. sh itself is asked, not the reader under test.
+test("bounded check: a settings hook that names its script through the home folder is the pack's hook exactly when sh would start that script (2 homes, 6 settings files, 49 commands)", { skip: process.platform === "win32" && "a command naming the home folder is compared as written on Windows" }, (t) => {
+  type Entry = { command: string; args?: string[] };
+  const at = ".claude/hooks/check.sh", ends = " --strict";
+  const words = [
+    `~/${at}`, `~/"${at}"`, `~/'${at}'`, `~/.claude/../${at}`, `"~/${at}"`, `'~/${at}'`, `~"/${at}"`, `""~/${at}`, `\\~/${at}`,
+    `$HOME/${at}`, `"$HOME/${at}"`, `"$HOME"/${at}`, `$HOME"/${at}"`, `'$HOME/${at}'`, `\\$HOME/${at}`, `"\\$HOME/${at}"`, `$HOMES/${at}`, `"$HOMES/${at}"`,
+    `\${HOME}/${at}`, `"\${HOME}/${at}"`, `"\${HOME}"'/${at}'`, `'\${HOME}/${at}'`,
+  ];
+  const others: Entry[] = [
+    { command: `sh ~/.claude/hooks/other.sh${ends}` }, { command: `sh ~/${at} --loose` }, { command: `sh ~/.claude/hooks/missing.sh${ends}` },
+    { command: "sh", args: [`~/${at}`, ends.trim()] }, { command: "sh", args: [`$HOME/${at}`, ends.trim()] },
+  ];
+  const commands = [...words.flatMap((word): Entry[] => [{ command: `sh ${word}${ends}` }, { command: `${word}${ends}` }]), ...others];
+  let checked = 0, same = 0;
+  for (const name of ["plain", "First $& Last"]) {
+    const { home, homes, panel, plugin, add, allowAll, profileOn } = open(t, name);
+    // The folder with an S after the home's name is where $HOMES would lead if it were read as $HOME.
+    for (const [folder, script, says] of [[home, "check", "ran"], [home, "other", "other"], [`${home}S`, "check", "ran"]]) write(path.join(folder, ".claude", "hooks", `${script}.sh`), `#!/bin/sh\necho "${says} $*"\n`);
+    const starts = ({ command, args }: Entry) => {
+      const [program, words] = args ? [`/bin/${command}`, args] : ["/bin/sh", ["-c", command]];
+      return spawnSync(program, words, { cwd: homes.claude, env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8" }).stdout === `ran${ends}\n`;
+    };
+    const entries = commands.map((entry, index) => ({ ...entry, matcher: `Tool${index}`, starts: starts(entry) }));
+    const matchers = (started: boolean) => entries.filter((entry) => entry.starts === started).map(({ matcher }) => matcher).sort();
+    const sorted = (hooks: { matcher: string }[]) => hooks.map(({ matcher }) => matcher).sort();
+    add("guard", entries.map(({ matcher, command }) => ({ matcher, command: `${command.startsWith("sh") ? "sh " : ""}"${ROOT}/check.sh"${ends}` })), { "check.sh": `#!/bin/sh\necho "ran $*"\n` });
+    allowAll();
+    profileOn();
+    const inPlugin = { claude: path.join(plugin, "hooks", "hooks.json"), codex: path.join(plugin, "hooks", "codex-hooks.json"), grok: path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json") };
+    const heldIn = (agent: keyof typeof inPlugin) => sorted(JSON.parse(fs.readFileSync(inPlugin[agent], "utf8")).hooks.PreToolUse);
+    const places: { file: string; runs: Agent[] }[] = [
+      { file: path.join(homes.claude, "settings.json"), runs: ["claude", "grok"] }, { file: path.join(homes.codex, "hooks.json"), runs: ["codex"] },
+      { file: path.join(homes.gemini, "hooks.json"), runs: ["antigravity"] }, { file: path.join(home, ".cursor", "hooks.json"), runs: ["grok"] },
+      { file: path.join(homes.grok, "config.toml"), runs: ["grok"] }, { file: path.join(homes.grok, "hooks", "own.json"), runs: ["grok"] },
+    ];
+    for (const { file, runs } of places) {
+      const where = `${path.relative(home, file)} in a home named ${name}`, was = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+      const settings = () => write(file, file.endsWith(".toml")
+        ? `${was ?? ""}\n${entries.map(({ matcher, command, args }) => `[[hooks.pre_tool_use]]\nmatcher = "${matcher}"\ncommand = ${JSON.stringify(command)}\n${args ? `args = ${JSON.stringify(args)}\n` : ""}`).join("\n")}`
+        : JSON.stringify({ ...JSON.parse(was ?? "{}"), hooks: { PreToolUse: entries.map(({ matcher, command, args }) => ({ matcher, hooks: [{ type: "command", command, args }] })) } }));
+      // Packdeck delivers no plugin to Antigravity, so the pack's copy never runs beside the settings there.
+      const delivered = runs.filter((agent) => agent !== "antigravity"), twice = delivered.length > 0;
+      // The matchers of the hooks marked for exactly these agents, then of those not marked at all.
+      const marks = () => {
+        const hooks = panel["packdeck.hooks.list"]({});
+        return (kind: "installed" | "library", status: string) => {
+          const mine = hooks.filter(({ sourceKind }) => sourceKind === kind);
+          return [mine.filter(({ duplicateStatus }) => duplicateStatus.status === status && duplicateStatus.harnesses!.join() === runs.join()), mine.filter(({ duplicateStatus }) => duplicateStatus.status === "unique")].map(sorted);
+        };
+      };
+      settings();
+      const beside = marks();
+      assert.deepEqual(beside("library", twice ? "active-duplicate" : "inactive-duplicate"), [matchers(true), matchers(false)], `the pack's hooks: ${where}`);
+      assert.deepEqual(beside("installed", "active-duplicate"), twice ? [matchers(true), matchers(false)] : [[], sorted(entries)], `the settings hooks: ${where}`);
+      const overlaps = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook");
+      for (const agent of runs) {
+        const reported = overlaps.filter(({ harness }) => harness === agent).map((overlap) => ({ matcher: overlap.name.split(":")[1] }));
+        assert.deepEqual(sorted(reported), twice ? matchers(true) : [], `packdeck dedupe for ${agent}: ${where}`);
+      }
+      panel["packdeck.dedupe"]({ fix: true });
+      for (const agent of delivered) {
+        assert.deepEqual(heldIn(agent), matchers(false), `held in ${agent}'s plugin: ${where}`);
+      }
+      assert.deepEqual(marks()("library", "inactive-duplicate"), [matchers(true), matchers(false)], `the pack's hooks once left out: ${where}`);
+      if (was === null) fs.rmSync(file);
+      else write(file, was);
+      panel["packdeck.dedupe"]({ fix: true });
+      for (const agent of delivered) assert.equal(heldIn(agent).length, entries.length, `held in ${agent}'s plugin once the settings hooks are gone: ${where}`);
+      checked += entries.length;
+      same += matchers(true).length;
+    }
+  }
+  // sh starts the script from 11 of the 22 spellings, and from 8 in a home whose name holds a space, which splits a bare
+  // $HOME. Each is tried with sh before it and without.
+  assert.deepEqual([checked, same], [2 * 6 * 49, 6 * 2 * (11 + 8)]);
+});
+
+// Intent: saved tags and CLI references name a settings hook by its id, so reading the home folder in its command must not
+// change it. These were read with the version before the home folder was read.
+test("a settings hook that names its script through the home folder keeps the id and fingerprint it had", (t) => {
+  const { homes, list } = open(t);
+  write(path.join(homes.claude, "hooks", "check.mjs"), "process.exit(0);\n");
+  const known = {
+    "/usr/bin/node ~/.claude/hooks/check.mjs": "11922a71ec8ae2247f84916b2b03560c363ce9283f0709debf377de49590bd92",
+    '/usr/bin/node "$HOME/.claude/hooks/check.mjs"': "a69048a59c04290ddb8f1dafd96ff29e0f2d146f6555f53ede93648ab2d25b01",
+    "/usr/bin/node ${HOME}/.claude/hooks/check.mjs": "aad6c574a92dc5fc35ccb0c57e952e824066a343f7c9eb3c127b9c4e22850c8c",
+  };
+  write(path.join(homes.claude, "settings.json"), declared(Object.keys(known).map((command, index) => ({ matcher: `Tool${index}`, command }))));
+  assert.deepEqual(list("installed").map(({ id, sha256, command }) => [command, sha256, id]),
+    Object.entries(known).map(([command, sha256]) => [command, sha256, `claude:settings.json:PreToolUse:${sha256.slice(0, 8)}`]));
+});
+
 test("a copy of the plugin installed in Antigravity earlier runs the hook twice until Antigravity's config disables it", (t) => {
   const { homes, panel, plugin, add, allowAll, profileOn, list, reported } = open(t);
   const script = "process.exit(0);\n", own = path.join(homes.userHome!, "check.mjs");
@@ -170,6 +265,10 @@ test("a copy of the plugin installed in Antigravity earlier runs the hook twice 
   const marks = () => [...list("library"), ...list("installed")].map(({ duplicateStatus: { status, harnesses } }) => [status, harnesses]);
   const twice = [["active-duplicate", ["antigravity"]], ["active-duplicate", ["antigravity"]]];
   assert.deepEqual([marks(), reported()], [twice, ["antigravity"]]);
+  if (process.platform !== "win32") {
+    write(path.join(homes.gemini, "hooks.json"), declared([{ command: "node ~/check.mjs" }]));
+    assert.deepEqual([marks(), reported()], [twice, ["antigravity"]], "with the script named through the home folder");
+  }
   panel["packdeck.dedupe"]({ fix: true });
   assert.deepEqual([marks(), reported()], [twice, ["antigravity"]], "Packdeck leaves that copy in place");
   write(path.join(homes.gemini, "config.json"), JSON.stringify({ plugins: { "pd-work": { enabled: false } } }));
