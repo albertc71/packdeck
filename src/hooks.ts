@@ -24,6 +24,7 @@ import {
   normalizeHookEvent,
   readGrokCompatState,
   readGrokDisabledHookNames,
+  localScriptPlace,
   resolveLocalScriptBytes,
   resolveLocalScriptBytesFromTokens,
   sameContent,
@@ -1846,6 +1847,39 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
 }
 
 export function scanHooks(homes: Homes, home: string): HookRecord[] {
+  const records = scanInstalledHooks(homes, home);
+  const library = scanLibraryHooks(homes, home, records);
+  appendQuarantinedAndStashedHooks(home, records);
+  annotateHookDuplicates(records, library);
+  return records;
+}
+
+// What a refresh looks up for the hooks in the agents' settings and those Packdeck took out of them, to tell equal hooks
+// apart. scripts: each file one would start, whether or not it is there. programFolders: where a program named by its
+// full path is, whose links are resolved.
+export function hookReads(homes: Homes, home: string): { scripts: string[]; programFolders: string[] } {
+  const records = scanInstalledHooks(homes, home);
+  appendQuarantinedAndStashedHooks(home, records);
+  const scripts = new Set<string>();
+  const programFolders = new Set<string>();
+  for (const hook of records) {
+    if (hook.kind !== "command" || hook.command === undefined || hook.quarantined) continue;
+    // The hook list and the lookup of overlaps each split the same command in their own way.
+    const ways = [
+      splitShellWords(hook.command.trim()),
+      splitShellWords(hook.command, { posixBlanks: process.platform !== "win32" }),
+      ...(hook.explicitArgv && hook.argv ? [hook.argv] : []),
+    ];
+    for (const words of ways) {
+      const script = localScriptPlace(words, path.dirname(hook.sourceFile));
+      if (script) scripts.add(script.file);
+      if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
+    }
+  }
+  return { scripts: [...scripts], programFolders: [...programFolders] };
+}
+
+function scanInstalledHooks(homes: Homes, home: string): HookRecord[] {
   const records: HookRecord[] = [];
   const seenIds = new Map<string, number>();
   const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
@@ -2115,10 +2149,6 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     reservedIds,
     records,
   });
-
-  const library = scanLibraryHooks(homes, home, records);
-  appendQuarantinedAndStashedHooks(home, records);
-  annotateHookDuplicates(records, library);
 
   return records;
 }

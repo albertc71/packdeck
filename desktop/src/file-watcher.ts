@@ -5,6 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { agentRegistry } from "../../src/agent-plugins.ts";
 import { CREW_ID } from "../../src/crew-reader-contract.ts";
+import { whileShowing } from "../../src/closed-folders.ts";
+import { hookReads } from "../../src/hooks.ts";
 import { homesFromEnv, withCustomSkillRoots } from "../../src/paths.ts";
 import { loadPlugins, type Plugin } from "../../src/plugins.ts";
 import { claudeServersDigest, rebuildReads, type RebuildReads } from "../../src/rebuild-reads.ts";
@@ -97,7 +99,8 @@ type Followed = { dir: string; dirs: Set<string>; names: Map<string, Listed>; ev
 
 const MAX_LINKS = 8;
 
-// Orders folders by priority: those that hold listed files, ~/.packdeck first, get handles before the rest.
+// Orders folders by priority: those that hold listed files, ~/.packdeck first, get handles before the rest, and those
+// that hold only a hook's script come last.
 function followedFolders(reads: RebuildReads, look: { lstat: (target: string) => StatLike; realpath: (target: string) => string; linksIn: (dir: string) => string[] }): Map<string, Followed & { stat: StatLike }> {
   const found = new Map<string, Followed & { stat: StatLike }>();
   const follow = (dir: string) => {
@@ -130,8 +133,8 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
   const leadsToFolder = (link: string) => {
     try { return look.lstat(look.realpath(link)).isDirectory(); } catch { return false; }
   };
-  const links = [...reads.files];
-  const parents = new Set(reads.files.map((file) => path.dirname(file)));
+  const links = [...reads.files, ...reads.scripts];
+  const parents = new Set(links.map((file) => path.dirname(file)));
 
   for (const file of reads.files) list(path.dirname(file), path.basename(file), file);
   for (const dir of reads.folders) {
@@ -142,6 +145,7 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
       for (const name of look.linksIn(folder.dir)) if (!shouldIgnoreChange(name)) links.push(path.join(dir, name));
     } catch { /* An unreadable folder has no links to follow. */ }
   }
+  for (const file of reads.scripts) list(path.dirname(file), path.basename(file), file);
   for (const dir of new Set([...reads.folders, ...parents])) {
     if (parents.has(path.dirname(dir))) list(path.dirname(dir), path.basename(dir), dir, true);
   }
@@ -209,7 +213,11 @@ export function readsForWatchEnv(env: NodeJS.ProcessEnv): RebuildReads {
     homes = registry.homes;
     checked = registry.specs.flatMap((spec) => spec.manifest ? [...spec.hooks ?? [], ...spec.agents ?? []] : []);
   } catch { /* The engine reads on without a broken plugin list too. */ }
-  return rebuildReads(homes, { crew: plugins.some(({ id, enabled }) => id === CREW_ID && enabled), checked });
+  let hooks: Partial<ReturnType<typeof hookReads>> = {};
+  try {
+    hooks = whileShowing(() => hookReads(homes, homes.packdeck));
+  } catch { /* The engine answers with the reason, and the file that would fix it is on the list by its own name. */ }
+  return rebuildReads(homes, { crew: plugins.some(({ id, enabled }) => id === CREW_ID && enabled), checked, ...hooks, searchPath: (env.PATH ?? "").split(path.delimiter).filter((folder) => path.isAbsolute(folder)) });
 }
 
 export function createLiveWatcher(options: LiveWatcherOptions) {

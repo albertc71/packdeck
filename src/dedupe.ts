@@ -1468,27 +1468,35 @@ function extractHooksFromObject(
   }
 }
 
+// Where a hook's words would start a local script, whether or not a file is there.
 // baseDir is null for words that start only an installed program or a full path, where a bare name is never a file.
 // within is the folder of the plugin that holds the hook, whose hooks start its own scripts or installed programs.
+export function localScriptPlace(
+  tokens: readonly string[],
+  baseDir: string | null,
+  within?: string,
+): { file: string; scriptIndex: number } | null {
+  const scriptIndex = tokens.length >= 2 && isInterpreterName(tokens[0]) ? 1 : 0;
+  const candidate = tokens[scriptIndex];
+  if (!candidate || candidate.startsWith("-") || candidate.includes("${")) return null;
+  if (baseDir === null && !path.isAbsolute(candidate)) return null;
+  const file = baseDir === null || path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
+  return within !== undefined && !insideRoot(file, [within]) ? null : { file, scriptIndex };
+}
+
 export function resolveLocalScriptBytesFromTokens(
   tokens: readonly string[],
   baseDir: string | null,
   within?: string,
 ): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
-  if (tokens.length === 0) return null;
-  const hasInterpreter = tokens.length >= 2 && isInterpreterName(tokens[0]);
-  const scriptIndex = hasInterpreter ? 1 : 0;
-  const candidate = tokens[scriptIndex];
-  if (!candidate || candidate.startsWith("-") || candidate.includes("${")) return null;
-  if (baseDir === null && !path.isAbsolute(candidate)) return null;
-  const resolved = baseDir === null || path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
-  if (within !== undefined && !insideRoot(resolved, [within])) return null;
+  const place = localScriptPlace(tokens, baseDir, within);
+  if (!place) return null;
   try {
-    const stat = fs.statSync(resolved);
+    const stat = fs.statSync(place.file);
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
-    const bytes = fs.readFileSync(resolved);
-    const argv = tokens.slice(scriptIndex + 1);
-    const launcher = hasInterpreter ? normalizeLauncher([tokens[0]]) : [];
+    const bytes = fs.readFileSync(place.file);
+    const argv = tokens.slice(place.scriptIndex + 1);
+    const launcher = place.scriptIndex === 1 ? normalizeLauncher([tokens[0]]) : [];
     return { bytes, args: argv.join(" "), argv, launcher };
   } catch {
     return null;

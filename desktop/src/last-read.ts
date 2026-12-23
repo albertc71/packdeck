@@ -46,7 +46,7 @@ export function createLastRead(reads: () => RebuildReads) {
       const list = reads();
       claudeJson = list.claudeJson;
       const startedAt = Date.now();
-      const before = [...list.files, claudeJson].map((file) => ({ file, print: printOf(file, claudeJson) }));
+      const before = [...list.files, ...list.scripts, claudeJson].map((file) => ({ file, print: printOf(file, claudeJson) }));
       const value = rebuild();
       for (const { file, print } of before) {
         if (!print || !sameTimes(file, print.times)) continue;
