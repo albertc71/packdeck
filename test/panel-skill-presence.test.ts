@@ -6,7 +6,7 @@ import { openEngine } from "../src/engine.ts";
 import { HARNESSES } from "../src/harness-registry.ts";
 import { LIBRARY_AGENTS } from "../desktop/src/panel/skill-switches.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { chooseFilter, fixtures, openAgentSwitches, setup, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, fixtures, openAgentSwitches, reloadSteps, setup, waitForDom } from "./panel-setup.ts";
 
 // Intent (skill switches and absent agents): a skill offers switches only for agents whose folder Packdeck found,
 // so its switch acts for them alone, and a folder no found agent reads says so instead of offering a switch. One Packdeck
@@ -41,8 +41,8 @@ test("on a computer with Claude Code alone, skills offer and switch Claude Code 
   assert.equal(shared.querySelector<HTMLButtonElement>('button[role="switch"]')!.disabled, true);
 
   claudeFolder.querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
-  await waitForDom(doc, "the reload steps", () => doc.querySelector("#messages .chip"));
-  const steps = [...doc.querySelectorAll("#messages .chip")].map((chip) => chip.childNodes[0].textContent);
+  await waitForDom(doc, "the switch to finish", () => doc.querySelector("#app[aria-busy=false]") && claudeFolder.querySelector('button[role="switch"][aria-checked="false"]'));
+  const steps = (await reloadSteps(doc)).map((step) => step.split(": ")[0]);
   assert.deepEqual(steps, [HARNESSES.find((spec) => spec.id === "claude")!.display]);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")).skillOverrides, { "ub-mode": "off" });
   assert.ok(fs.existsSync(path.join(homes.claude, "skills", "ub-mode", "SKILL.md")), "the folder stays where Claude Code reads it");

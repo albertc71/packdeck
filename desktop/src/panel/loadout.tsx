@@ -473,7 +473,7 @@ export function Loadout() {
             {activeAgent.profileImpacts.length === 0 ? (
               <p className="text-xs text-muted-foreground">
                 {report.profiles.length === 0
-                  ? "No profiles created yet. Create a profile in Profiles to preview context cost savings."
+                  ? "No profiles created yet. Create a profile on Home to preview context cost savings."
                   : `${activeAgent.display} does not apply Packdeck profiles directly.`}
               </p>
             ) : (

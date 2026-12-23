@@ -127,12 +127,9 @@ async function record(page) {
     await page.mouse.up();
   };
   const confirmImpactIfOpen = async (usePress = false) => {
-    const confirm = page.getByRole("button", { name: "Confirm switch", exact: true });
+    const confirm = page.locator('[role="dialog"] [data-focus-key="confirm-switch"]');
     if (await confirm.waitFor({ timeout: 1500 }).then(() => true, () => false)) {
-      await page.waitForFunction(() => {
-        const button = [...document.querySelectorAll("button")].find((el) => el.textContent?.trim() === "Confirm switch");
-        return Boolean(button && !button.disabled);
-      }, { timeout: 30_000 });
+      await page.locator('[role="dialog"] [data-focus-key="confirm-switch"]:not([disabled])').waitFor({ timeout: 30_000 });
       await wait(100);
       if (usePress) await press(confirm, 16);
       else await confirm.click();
@@ -140,8 +137,9 @@ async function record(page) {
     }
   };
   const section = (name) => page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: new RegExp(`^${name}`) });
+  const profileSwitch = (name) => page.locator(`[data-focus-key="profile-switch:${name}"]`);
   const skillsView = async (mode) => {
-    await section("Skills").click();
+    await section("Library").click();
     await page.getByRole("button", { name: mode, exact: true }).click();
   };
 
@@ -296,17 +294,13 @@ async function record(page) {
 
   await recordScene("stack-profiles", async () => {
     const started = Date.now();
-    await press(section("Profiles"), 20);
-    await wait(250);
-    await press(page.locator(".list .row-main", { hasText: "Daily" }), 20);
-    await wait(350);
-    await press(page.locator(".list").getByRole("switch", { name: "Switch Daily" }), 20);
+    await press(section("Home"), 20);
+    await wait(600);
+    await press(profileSwitch("Daily"), 20);
     await confirmImpactIfOpen(true);
     await idle();
     await wait(450);
-    await press(page.locator(".list .row-main", { hasText: "Review" }), 20);
-    await wait(250);
-    await press(page.locator(".list").getByRole("switch", { name: "Switch Review" }), 20);
+    await press(profileSwitch("Review"), 20);
     await confirmImpactIfOpen(true);
     await idle();
     await holdUntil(started, scene["stack-profiles"].duration, 0.3);
@@ -314,7 +308,8 @@ async function record(page) {
 
   await recordScene("add-a-pack", async () => {
     const started = Date.now();
-    // Add link or folder opens the Add pack modal to review and save the folder.
+    await press(section("Library"), 12);
+    // Add opens the Add pack modal to review and save the folder.
     await press(page.locator("#open-add"), 12);
     const field = page.locator("#input-source");
     await field.waitFor();
@@ -391,7 +386,8 @@ async function record(page) {
     await wait(300);
     await press(page.getByRole("button", { name: "Confirm restore", exact: true }));
     await idle();
-    await page.getByRole("complementary").getByText("No profiles on", { exact: true }).waitFor({ timeout: 5_000 });
+    await section("Home").click();
+    await page.getByRole("heading", { name: "Nothing is on", exact: true }).waitFor({ timeout: 5_000 });
     // The end card comes up in the narration's pause before "Packdeck is free and open source".
     await holdUntil(started, timing.endCardAt - scene["restore-and-end"].start);
     await overlay(endCard, cardCss);
@@ -400,18 +396,20 @@ async function record(page) {
   await clearOverlay();
   await page.evaluate(() => { document.getElementById("media-pointer").style.opacity = "0"; });
 
-  // README screenshots at 1280x800, with Daily switched on so the hub and Profiles show a working setup.
+  // README screenshots at 1280x800, with Daily switched on so the Library and Home show a working setup.
   const stills = path.join(out, "stills");
   fs.mkdirSync(stills, { recursive: true });
   await view(1280, 800, 1);
-  await section("Profiles").click();
-  await page.locator(".list").getByRole("switch", { name: "Switch Daily" }).click();
+  await section("Home").click();
+  await profileSwitch("Daily").click();
   await confirmImpactIfOpen(false);
   await idle();
-  await page.locator(".list .row-main", { hasText: "Daily" }).click();
-  // The reload reminder is dismissed so the screenshots show the views themselves.
-  const dismiss = page.getByRole("button", { name: "Dismiss reload notice" });
-  if (await dismiss.count()) await dismiss.click();
+  // The reload steps are marked done so the screenshots show the views themselves.
+  const steps = page.getByRole("button", { name: "Show how to tell your agents" });
+  if (await steps.count()) {
+    await steps.click();
+    await page.locator('[data-need="reload"]').getByRole("button", { name: "Done", exact: true }).click();
+  }
   await wait(500);
   await page.screenshot({ path: path.join(stills, "profiles.png") });
   await skillsView("All Skills");
@@ -445,9 +443,9 @@ async function record(page) {
     await press(toggle);
     await idle();
     await wait(900);
-    await press(section("Profiles"));
+    await press(section("Home"));
     await wait(700);
-    await press(page.locator(".list").getByRole("switch", { name: "Switch Review" }));
+    await press(profileSwitch("Review"));
     await confirmImpactIfOpen(true);
     await idle();
     await wait(1800);

@@ -7,8 +7,9 @@ import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { needsPreview } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
+import { homeNeeds, impactSwitches, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
@@ -29,7 +30,7 @@ function mcpPreviewFromRecord(mcp: McpSourceRead["mcp"]): McpSourceRead {
   }
   return { mcp, content: JSON.stringify({ [mcp.name]: preview }, null, 2) + "\n" }
 }
-// What AI Studio's composer starts: a build, a review of a link or folder, or a mix of profiles.
+// What Create's composer starts: a build, a review of a link or folder, or a mix of profiles.
 export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask" | "plan"
 
 // Whether a part of the app is switched on in Plugins (or in Settings for the default-off Loadout view).
@@ -67,6 +68,8 @@ export type ReaderTarget =
   | { kind: "mcp"; mcpId: string; from: View; key?: string }
   | { kind: "command"; commandId: string; from: View; key?: string }
 export type LinkedSkillOff = { pack: string; path: string; name: string; harness?: HarnessId | "all"; reason: string; warning: string }
+// The opposite switch goes through the same actions as any switch, so it meets the same preview and refusals.
+export type Undo = { text: string; back?: { profiles: ProfileSwitch[] } | { skill: { pack: string; name: string; relativePath?: string; installed: boolean }; enabled: boolean } }
 export type State = {
   data: Snapshot | null
   // data is the library from the last launch, whose files this one has not checked yet.
@@ -124,9 +127,21 @@ export type State = {
   readerRefreshing: boolean
   confirmPack: string
   confirmOff: "skills" | "profiles" | LinkedSkillOff | null
-  profileImpact: { name: string; enabled: boolean; exclusive?: boolean; notes?: string[] } | null
+  profileImpact: ProfileImpactRequest | null
   confirmRestore: boolean
   focusConnections: boolean
+  focusAgents: boolean
+  // The profile whose own page is open on Home, or none for the profiles themselves.
+  profileOpen: string
+  // What the last switch did, shown at the bottom for a few seconds with the switches that take it back.
+  undo: Undo | null
+  // The copies the last change left alone on purpose, which Home folds away.
+  skipped: string[]
+  // The profile the first minute just saved and turned on, until its last screen is done with.
+  firstDone: { name: string; skills: string[] } | null
+  restoreOpen: boolean
+  // The refusal a screen or dialog is showing itself.
+  refusalShown: string
   fingerprints: unknown
   // A draft's files, a hook, or an agent opens in the same slide-over inspector drawer.
   reader: ReaderTarget | null
@@ -163,12 +178,12 @@ export type State = {
   signIn: SignIn | null
   // The Improve or Fork the engine refused with its default name, so the reader can offer another name.
   copyFailed: { pack: string; skill: string; studioKey?: string; relativePath?: string; mode: "improve" | "fork" } | null
-  // The Library Organizer's request, reply and ticked tags, kept here so leaving AI Studio keeps them and a Send that
+  // The Library Organizer's request, reply and ticked tags, kept here so leaving Create keeps them and a Send that
   // finishes meanwhile still lands.
   organizer: { shown: OrganizerRequest; reply: OrganizerReply | null; picked: TagPick[] } | null
   organizerSelections: OrganizerSelections
   ask: AskState
-  // Ask Packdeck: its conversation and request, kept here so closing the dock or leaving AI Studio keeps them, and
+  // Ask Packdeck: its conversation and request, kept here so closing the dock or leaving Create keeps them, and
   // whether the dock is open beside the view.
   plan: PlanState
   askDock: boolean
@@ -229,7 +244,8 @@ const initial: State = {
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
-  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false,
+  name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false, focusAgents: false,
+  profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, refusalShown: "",
   fingerprints: null, reader: null, readerError: "", refusedChange: null, clipboardFailed: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
@@ -280,6 +296,13 @@ function profileSwitchLabel(name: string, nextEnabled: boolean, data: Snapshot |
     .map((h) => h.display)
   const list = agents.length > 1 ? `${agents.slice(0, -1).join(", ")} and ${agents.at(-1)}` : agents[0] ?? ""
   return `Switching ${name} ${nextEnabled ? "on" : "off"}${list ? ` for ${list}` : ""}`
+}
+
+// A set is applied only as it was just checked: the digest binds Apply to that check, and a refusal writes nothing.
+export async function applyChecked(change: ChangeSet) {
+  const checked = await request("packdeck.plugins.check", { set: change }) as Checked
+  if (!checked.ok) throw new Error(checked.refusals.map((refusal) => refusal.text).join("; "))
+  return await request("packdeck.plugins.apply", { set: checked.prepared ?? change, digest: checked.digest })
 }
 
 function usePanelState() {
@@ -441,7 +464,7 @@ function usePanelState() {
       ...(shouldResetHarness(s.commandHarness) ? { commandHarness: "all" } : {}),
     }
   }
-  const run = React.useCallback(async (action: () => unknown, activity = "Working…") => {
+  const run = React.useCallback(async (action: () => unknown, activity = "Working…", undo?: Undo) => {
     if (busy.current) return
     busy.current = true
     writeEpoch.current++
@@ -450,7 +473,7 @@ function usePanelState() {
     const active = document.activeElement
     focus.current = active && active !== document.body ? { node: active, key: active.getAttribute("data-focus-key") } : null
     const reader = currentReader.current
-    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null, clipboardFailed: null })
+    set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null, clipboardFailed: null, undo: null })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false, activity: "" }
     try {
@@ -458,6 +481,8 @@ function usePanelState() {
       const result = report(value, state.data?.agents)
       done.notice = result.notice
       done.reload = result.reload
+      done.skipped = result.skipped
+      if (undo) done.undo = undo
       // The snapshot asked for next is read after every change heard of so far, so it covers them.
       const heard = watchPending.current
       watchPending.current = false
@@ -679,7 +704,7 @@ function usePanelState() {
 
   React.useEffect(() => { if (!state.busy) void readDescription() }, [state.busy, readDescription])
 
-  // The routes check runs Claude Code, so AI Studio reuses the last answer; Settings, a sign-in and Disconnect ask
+  // The routes check runs Claude Code, so Create reuses the last answer; Settings, a sign-in and Disconnect ask
   // again. A second ask while one is in flight waits on that one, and a failed check is forgotten so the next ask
   // tries again.
   const historyRead = React.useRef(0)
@@ -786,7 +811,15 @@ function usePanelState() {
   const commands = React.useMemo(() => state.data?.commands ?? [], [state.data?.commands])
   const parts = state.parts
   const partsError = state.partsError
-  const dedupe = state.data?.dedupe
+  // The Library's notices name each file and folder it could not read, so the duplicate check's warning is not a second one,
+  // and a closed folder's name covers what is in it.
+  const unopened = state.data?.unopenedFolders
+  const dedupe = React.useMemo(() => {
+    const found = state.data?.dedupe
+    const unread = [...installed.filter((skill) => skill.unreadable).map(skillFile), ...(unopened ?? []).map((folder) => folder.path)]
+    const covers = (name: string, path: string) => path === name || path.startsWith(name + (name.includes("\\") ? "\\" : "/"))
+    return found && unread.length ? { ...found, warnings: found.warnings.filter(({ path }) => !path || !unread.some((name) => covers(name, path))) } : found
+  }, [state.data?.dedupe, installed, unopened])
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
     return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profiles)
@@ -809,6 +842,15 @@ function usePanelState() {
 
   const needsProfilePreview = (name: string, profile: Profile | undefined, exclusive = false) =>
     needsPreview({ confirmed: hasConfirmedProfileScope(name, profile), profile, clashes, parts, partsUnknown: Boolean(partsError), singleSkillSwitch: state.data?.singleSkillSwitch, exclusive })
+  const firstDoneShown = Boolean(state.firstDone && profileFor(state.firstDone.name)?.on)
+  // The first minute's last screen lists the reload steps itself, so they are not counted a second time.
+  const needs = React.useMemo(() => homeNeeds({
+    clashes: state.data?.clashes ?? [], parts, dedupe, reload: state.reload, packTitle: (id) => { const pack = packMap.get(id); return pack && packTitle(pack) }, reloadShown: firstDoneShown,
+  }), [state.data?.clashes, parts, dedupe, state.reload, firstDoneShown, packMap])
+  const undoOf = (text: string, switches: ProfileSwitch[]): Undo | undefined => {
+    const back = undoSwitches(switches, profiles)
+    return back.length ? { text, back: { profiles: back } } : undefined
+  }
 
   const askBeforeOff = (item: InstalledSkill, harness?: HarnessId | "all") => {
     const kept = keptByLink(item, harness)
@@ -826,21 +868,43 @@ function usePanelState() {
         confirmPack: "",
         confirmRestore: false,
         focusConnections: false,
+        focusAgents: false,
+        ...(view === "profiles" ? { profileOpen: "" } : {}),
       }))
     },
     setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "" }),
     toggleProfile: (name: string, nextEnabled: boolean, preview = false, notes?: string[]) => {
       const profile = profileFor(name)
       if (preview || needsProfilePreview(name, profile, false)) set({ profileImpact: { name, enabled: nextEnabled, notes } })
-      else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }), profileSwitchLabel(name, nextEnabled, state.data))
+      else void run(() => request("packdeck.profile.switch", { name, enabled: nextEnabled }), profileSwitchLabel(name, nextEnabled, state.data), undoOf(`${name} is ${nextEnabled ? "on" : "off"}`, [{ name, enabled: nextEnabled }]))
     },
     useProfile: (name: string, exclusive = true, preview = false, notes?: string[]) => {
       const profile = profileFor(name)
       const affectedNeedsPreview = preview || needsProfilePreview(name, profile, exclusive) ||
         (exclusive && profiles.some((other) => other.name !== name && other.on && needsProfilePreview(other.name, other, true)))
       if (affectedNeedsPreview) set({ profileImpact: { name, enabled: true, exclusive, notes } })
-      else void run(() => request("packdeck.profile.use", { name, exclusive }), exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data))
+      else void run(() => request("packdeck.profile.use", { name, exclusive }), exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data),
+        undoOf(exclusive ? `Only ${name} is on` : `${name} is on`, impactSwitches({ name, enabled: true, exclusive }, profiles)))
     },
+    undoLast: () => {
+      const back = state.undo?.back
+      if (!back) return
+      if ("skill" in back) {
+        const { pack, name, relativePath, installed: inFolder } = back.skill
+        if (inFolder) actions.toggleInstalled(pack, relativePath ?? name, back.enabled)
+        else if (enabled(pack, name, undefined, relativePath) !== back.enabled) actions.toggleSkill(pack, name, relativePath)
+        else set({ undo: null })
+        return
+      }
+      const [only, ...more] = back.profiles
+      if (!more.length) { set({ undo: null }); actions.toggleProfile(only.name, only.enabled); return }
+      // Several profiles move together, so they go as one checked set, previewed when any one of them would be.
+      const impact = { ...only, back: back.profiles }
+      if (back.profiles.some((item) => needsProfilePreview(item.name, profileFor(item.name)))) { set({ undo: null, profileImpact: impact }); return }
+      const change: ChangeSet = { operations: impactSwitches(impact, profiles).map((item) => ({ op: "switch", id: `profile:${item.name}`, enabled: item.enabled })) }
+      void run(() => applyChecked(change), "Undoing the switch", undoOf("Undone", back.profiles))
+    },
+    openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", confirmRestore: false }),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
       if (!target) { set({ error: "Create a profile first to add skills." }); return }
       const p = packFor(pack)
@@ -975,9 +1039,12 @@ function usePanelState() {
       }
       const nextEnabled = !enabled(pack, name, undefined, relativePath)
       if (folder && !nextEnabled && askBeforeOff(folder)) return
+      // An agent that already differed from the rest would not get its own setting back, so no Undo is offered then.
+      const uniform = enabled.active.every((agent) => enabled(pack, name, agent, relativePath) !== nextEnabled)
       void run(
         () => request("packdeck.skill.switch", { name, pack, enabled: nextEnabled }),
         `Switching ${name} ${nextEnabled ? "on" : "off"}`,
+        uniform ? { text: `${name} is ${nextEnabled ? "on" : "off"}`, back: { skill: { pack, name, relativePath, installed: false }, enabled: !nextEnabled } } : undefined,
       )
     },
     togglePack: (pack: string, nextEnabled: boolean) => {
@@ -992,9 +1059,12 @@ function usePanelState() {
       if (match && !nextEnabled && askBeforeOff(match, harness)) return
       const what = match?.name ?? path
       const forAgent = harness && harness !== "all" ? ` for ${labels[harness] ?? harness}` : ""
+      const switchable = match?.states.filter((item) => item.canToggle) ?? []
+      const uniform = !harness && switchable.length > 0 && switchable.every((item) => (item.status === "on" || item.status === "custom-external") !== nextEnabled)
       void run(
         () => request("packdeck.installed.toggle", { pack, path, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
         `Switching ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
+        uniform ? { text: `${what} is ${nextEnabled ? "on" : "off"}`, back: { skill: { pack, name: what, relativePath: path, installed: true }, enabled: !nextEnabled } } : undefined,
       )
     },
     toggleSkillsBatch: (
@@ -1228,7 +1298,7 @@ function usePanelState() {
     closeTerminalTest: () => {
       set({ terminalTarget: null })
     },
-    // AI Studio opens on its composer, or on a thread.
+    // Create opens on its composer, or on a thread.
     studio: (compose?: Compose) => set((s) => ({ view: "studio", thread: "", compose: compose ?? s.compose, reader: null, confirmPack: "", confirmRestore: false })),
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
@@ -1239,7 +1309,7 @@ function usePanelState() {
     refreshSendHistory,
     updatePlan,
     refreshPlan,
-    // Ctrl+J and the top bar's button: the dock beside the view, or AI Studio's Ask Packdeck thread, as Settings chose.
+    // Ctrl+J and Ask Packdeck: the dock beside the view, or Create's Ask Packdeck thread, as Settings chose.
     toggleAskPackdeck: () => {
       if (!viewOn(state.data, "ask-packdeck")) {
         set({ notice: "Ask Packdeck is switched off in Plugins; switch view:ask-packdeck on to use it" })
@@ -1247,7 +1317,7 @@ function usePanelState() {
       }
       if (state.data?.askPanel === "studio") {
         if (!viewOn(state.data, "studio")) {
-          set({ notice: "AI Studio is switched off in Plugins; switch view:studio on, or dock Ask Packdeck in Settings" })
+          set({ notice: "Create is switched off in Plugins; switch view:studio on, or dock Ask Packdeck in Settings" })
           return
         }
         set({ view: "studio", thread: "", compose: "plan", reader: null, confirmPack: "", confirmRestore: false, askDock: false })
@@ -1444,19 +1514,14 @@ function usePanelState() {
       if (!session) return
       void request("packdeck.account.connect.paste", { session, address: address.trim() }).catch((error) => set({ error: (error as Error)?.message || String(error) }))
     },
-    startCreate: () => set({ view: "profiles", reader: null, create: true }),
+    startCreate: () => set({ reader: null, create: true, name: "", error: "" }),
     cancelCreate: () => {
       set({ create: false, name: "", ...(state.error === "Enter a profile name." ? { error: "" } : {}) })
-      const back = document.querySelector<HTMLElement>('[data-focus-key="first-profile"], [data-focus-key="new-profile"]')
-        // The palette can open the form while Create first profile is folded away.
-        ?? document.querySelector<HTMLElement>('[data-focus-key="other-ways"]')
-      back?.focus()
     },
     startAdd: () => set({ addOpen: true, addThread: "", reader: null }),
-    startCaptureProfile: () => set({ view: "profiles", captureProfileOpen: true, create: false, reader: null }),
+    startCaptureProfile: () => set({ view: "profiles", captureProfileOpen: true, profileOpen: "", create: false, reader: null }),
     scan: () => void run(async () => { forgetDescriptions(); const result = await request("packdeck.scan"); set({ view: "skills", hubTab: "skills", selectedKeys: [], reader: null }); return result }, "Scanning agent skill folders"),
     refresh: () => void run(async () => { forgetDescriptions(); return await request("packdeck.scan") }, "Refreshing and scanning agent skill folders"),
-    restore: () => void run(() => request("packdeck.restore"), "Restoring settings"),
   }
 
   // Cached rows and commands must dispatch through the last committed snapshot, even when their labels did not change.
@@ -1514,7 +1579,7 @@ function usePanelState() {
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
     state, set, keep, run, showLastLibrary, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
-    agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
+    agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, needs, needsProfilePreview, undoOf, recentRoutes,
   }
 }
 

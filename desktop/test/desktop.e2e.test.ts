@@ -329,14 +329,57 @@ async function click(page: Page, name: string | RegExp): Promise<void> {
   await idle(page);
 }
 
-// With installed skills on, the first screen leads with saving them and folds Create first profile behind Other ways to start.
+// Reads the agents' folders again from the Library, where Refresh stands, and leaves the window there.
+async function rescan(page: Page): Promise<void> {
+  await page.locator('#nav [data-focus-key="nav:skills"]').click();
+  await click(page, "Refresh");
+}
+
+// Opens the new profile's dialog from Home. The first screen offers it itself when no skill is found, and among Other
+// ways to start when some are on.
 async function startProfile(page: Page): Promise<void> {
-  if (await page.getByLabel("New profile name").isVisible()) return;
-  const create = page.getByRole("button", { name: /^(Create first profile|New profile)$/ });
+  await tab(page, "Home");
+  const create = page.locator('[data-focus-key="new-profile-tile"], [data-focus-key="first-profile"]');
   const ways = page.getByRole("button", { name: "Other ways to start", exact: true });
   await create.or(ways).first().waitFor();
-  if (!(await create.isVisible())) await ways.click();
-  await create.click();
+  if (await create.isVisible()) await create.click();
+  else {
+    await ways.click();
+    await page.getByRole("dialog").getByRole("button", { name: "Create", exact: true }).click();
+  }
+  await page.getByRole("form", { name: "Create profile" }).waitFor();
+}
+
+async function createProfile(page: Page, name: string): Promise<void> {
+  await startProfile(page);
+  await page.getByLabel("Profile name").fill(name);
+  await page.getByRole("form", { name: "Create profile" }).getByRole("button", { name: "Create", exact: true }).click();
+  await page.getByRole("dialog").waitFor({ state: "detached" });
+  await idle(page);
+}
+
+// The profiles on Home, and opening one's own page.
+async function profileNames(page: Page): Promise<string[]> {
+  await tab(page, "Home");
+  await page.locator('ul[aria-label="Profiles"]').waitFor();
+  return page.locator('ul[aria-label="Profiles"] [data-focus-key^="profile:"] > span:first-child').allInnerTexts();
+}
+
+async function openProfile(page: Page, name: string): Promise<Locator> {
+  await tab(page, "Home");
+  await page.locator(`[data-focus-key="profile:${name}"]`).click();
+  const found = page.getByTestId("profile-page").filter({ has: page.getByRole("heading", { name, exact: true }) });
+  await found.waitFor();
+  return found;
+}
+
+// What Home's heading says is on.
+const profilesOn = (page: Page): Promise<string> => page.locator("#content h1").innerText();
+
+async function chooseMenu(page: Page, trigger: string | RegExp, item: string): Promise<void> {
+  await page.getByRole("button", { name: trigger, exact: typeof trigger === "string" }).click();
+  await page.getByRole("menuitem", { name: item, exact: true }).click();
+  await idle(page);
 }
 
 async function openAdvancedSettings(page: Page): Promise<void> {
@@ -348,7 +391,7 @@ async function openAdvancedSettings(page: Page): Promise<void> {
 
 async function tab(page: Page, name: string): Promise<void> {
   if (name === "Library" || name === "Installed") {
-    await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: /^Skills/ }).click();
+    await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: /^Library/ }).click();
     const sub = name === "Library" ? "By agent / pack" : "All Skills";
     await page.getByRole("button", { name: sub, exact: true }).click();
     return;
@@ -363,12 +406,9 @@ async function tab(page: Page, name: string): Promise<void> {
 }
 
 async function confirmImpactIfOpen(page: Page): Promise<void> {
-  const confirm = page.getByRole("dialog").getByRole("button", { name: "Confirm switch", exact: true });
+  const confirm = page.locator('[role="dialog"] [data-focus-key="confirm-switch"]');
   if (await confirm.count()) {
-    await page.waitForFunction(() => {
-      const btn = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent?.trim() === "Confirm switch");
-      return Boolean(btn && !btn.disabled);
-    });
+    await page.locator('[role="dialog"] [data-focus-key="confirm-switch"]:not([disabled])').waitFor();
     await confirm.click();
     await page.getByRole("dialog").waitFor({ state: "detached" });
   }
@@ -390,13 +430,12 @@ async function addGitHubPack(page: Page, root: string, link: string): Promise<vo
   try { from = fs.statSync(trace).size; } catch {}
   const refusal = await page.evaluate((source) => (window as any).packdeckRequest("packdeck.add", { source, folders: [] }).then(() => null, (error: { message?: string }) => String(error?.message ?? error)), link);
   if (refusal !== null) assert.fail(`${refusal}; git said: ${gitErrors(trace, from).join(" | ") || "nothing"}`);
-  await click(page, "Refresh");
+  await rescan(page);
   await tab(page, "Library");
 }
 
 // A local folder goes through Add link or folder as a person would: stage, check the choices, save, back to the Library.
 async function addPack(page: Page, source: string): Promise<void> {
-  // Add link or folder sits in the top bar of every view but AI Studio itself, opening the separate Add pack dialog.
   await tab(page, "Library");
   await page.click("#open-add");
   const dialog = page.getByRole("dialog");
@@ -404,8 +443,10 @@ async function addPack(page: Page, source: string): Promise<void> {
   await dialog.locator("#input-source").fill(source);
   await click(page, "Stage for review");
   const save = dialog.getByRole("button", { name: "Save to library", exact: true });
-  await page.waitForFunction(() => document.querySelector("#messages .error") || [...document.querySelectorAll('[role="dialog"] button')].some((node) => node.textContent?.trim() === "Save to library"));
-  if (await page.locator("#messages .error").count()) {
+  // The dialog says why it refused; the page says it too once the dialog is closed.
+  const refused = dialog.getByRole("alert").first();
+  await save.or(refused).first().waitFor();
+  if (await refused.isVisible()) {
     await dialog.locator('[data-slot="dialog-close"]').click();
     await dialog.waitFor({ state: "detached" });
     return;
@@ -420,7 +461,7 @@ async function addPack(page: Page, source: string): Promise<void> {
   await tab(page, "Library");
 }
 
-// The names in the list pane of Profiles or Library, and selecting one to show it in the detail pane.
+// The names in the list pane of the Library or Create, and selecting one to show it in the detail pane.
 async function rows(page: Page): Promise<string[]> {
   return page.locator(".list .row-main b").allInnerTexts();
 }
@@ -446,9 +487,9 @@ function plugins(settings: string): Record<string, boolean> {
   return Object.fromEntries(Object.entries(enabled).filter(([id]) => id.endsWith("@packdeck")));
 }
 
-// A profile's switch appears in its list row and, once selected, in the detail pane; the row's is read and pressed.
+// A profile's own switch, on its deck or its page. Its name says what a press does, so it is found by its key.
 function profileSwitch(page: Page, name: string) {
-  return page.locator(".list").getByRole("switch", { name: `Switch ${name}` });
+  return page.locator(`[data-focus-key="profile-switch:${name}"]`);
 }
 
 async function on(page: Page, name: string): Promise<boolean> {
@@ -568,8 +609,12 @@ journey("desktop window drives every panel action through the shared engine", { 
 
   // Errors reach the panel: the panel's own check, and the engine's message without Electron's wording.
   await startProfile(page);
-  await click(page, "Create");
-  assert.equal(await errorText(page), "Enter a profile name.");
+  const naming = page.getByRole("form", { name: "Create profile" });
+  await naming.getByRole("button", { name: "Create", exact: true }).click();
+  assert.equal(await naming.getByRole("alert").innerText(), "Enter a profile name.");
+  assert.equal(await page.locator("#messages .error").count(), 0, "a refusal stands on its own dialog only");
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "detached" });
   await addPack(page, path.join(root, "missing-folder"));
   assert.doesNotMatch(await errorText(page), /^$|Error invoking remote method/);
 
@@ -578,7 +623,7 @@ journey("desktop window drives every panel action through the shared engine", { 
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
-  await click(page, "Refresh");
+  await rescan(page);
   const library = await rows(page);
   for (const pack of ["matt", "example/ponytail", "Claude Code"]) assert.ok(library.includes(pack), `${pack} is in the library: ${library}`);
   // Part 1: no purple left stripe on selected row, harness SVG icon present, no Installed badge, Ctrl zoom + Settings Display
@@ -586,7 +631,6 @@ journey("desktop window drives every panel action through the shared engine", { 
   assert.equal(selectedBoxShadow, "none", "selected row has no purple inset border");
   assert.equal(await page.locator('.list [data-focus-key="pack:installed:claude"] svg').count(), 1, "Claude Code row has harness SVG icon");
   assert.equal(await page.locator('.list [data-slot="badge"]', { hasText: "Installed" }).count(), 0, "no redundant Installed badge");
-  assert.equal(await page.locator('#nav [data-focus-key="nav:skills"] .count').innerText(), "4");
   await tab(page, "Installed");
   assert.match(await page.locator("#content").innerText(), /ub-mode/);
   const ubMode = page.locator('.skill-card[data-skill-key="installed:claude:ub-mode"]').getByRole("switch");
@@ -640,12 +684,7 @@ journey("desktop window drives every panel action through the shared engine", { 
   await click(page, "Discard");
 
   // Profiles: a single skill in one, a whole pack in another, each with its own switch.
-  await tab(page, "Profiles");
-  for (const name of ["Daily", "Review"]) {
-    await startProfile(page);
-    await page.getByLabel("New profile name").fill(name);
-    await click(page, "Create");
-  }
+  for (const name of ["Daily", "Review"]) await createProfile(page, name);
   await tab(page, "Library");
   await select(page, "matt");
   await page.getByLabel("Profile to add to").selectOption("Daily");
@@ -653,11 +692,9 @@ journey("desktop window drives every panel action through the shared engine", { 
   await select(page, "example/ponytail");
   await page.getByLabel("Profile to add to").selectOption("Review");
   await click(page, "Add whole pack to Review");
-  await tab(page, "Profiles");
-  await select(page, "Daily");
-  assert.match(await page.locator(".detail").innerText(), /SINGLE SKILLS\ntdd\s*matt/i);
-  await select(page, "Review");
-  assert.match(await page.locator(".detail").innerText(), /WHOLE PACKS\nexample\/ponytail/i);
+  assert.deepEqual(await (await openProfile(page, "Daily")).locator('ul[aria-label="In Daily"] .font-semibold').allInnerTexts(), ["tdd"]);
+  assert.deepEqual(await (await openProfile(page, "Review")).locator('ul[aria-label="In Review"] .font-semibold').allInnerTexts(), ["ponytail"]);
+  await tab(page, "Home");
 
   // Each profile is its own Claude Code plugin; its switch sets only its own entry.
   assert.deepEqual(plugins(claude), {}, "the fixture starts with no Packdeck plugins");
@@ -665,12 +702,12 @@ journey("desktop window drives every panel action through the shared engine", { 
   await confirmImpactIfOpen(page);
   await profileSwitch(page, "Review").click();
   await confirmImpactIfOpen(page);
-  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "2 profiles on");
+  assert.equal(await profilesOn(page), "2 profiles on");
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": true, "pd-review@packdeck": true });
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
-  assert.deepEqual([await on(page, "Switch Daily"), await on(page, "Switch Review")], [false, true]);
-  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "1 profile on");
+  assert.deepEqual([await profileSwitch(page, "Daily").getAttribute("aria-checked"), await profileSwitch(page, "Review").getAttribute("aria-checked")], ["false", "true"]);
+  assert.equal(await profilesOn(page), "1 profile on");
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true }, "Review stays on with Daily off");
   await shot(page, "profiles-review-on");
 
@@ -690,14 +727,14 @@ journey("desktop window drives every panel action through the shared engine", { 
   await click(page, "Undo");
   await page.waitForFunction((n) => document.querySelectorAll('[data-testid="plugin-history"] [data-set]').length === n, historyBefore);
   assert.deepEqual(fs.readFileSync(claude), settingsBefore);
-  await tab(page, "Profiles");
+  const reviewPage = await openProfile(page, "Review");
 
   // Removing the whole pack from Review takes its skill out of Review's plugin and leaves Daily's alone.
   const reviewSkills = path.join(root, "packdeck", "generated", "marketplace", "plugins", "pd-review", "skills");
   const dailySkills = path.join(root, "packdeck", "generated", "marketplace", "plugins", "pd-daily", "skills");
   assert.deepEqual(fs.readdirSync(reviewSkills), ["ponytail"]);
-  await click(page, "Remove example/ponytail from Review");
-  assert.match(await page.locator(".detail").innerText(), /No packs or skills in this profile yet/);
+  await chooseMenu(page, "More for ponytail", "Remove example/ponytail from Review");
+  assert.match(await reviewPage.innerText(), /No skills in this profile yet/);
   assert.deepEqual(fs.readdirSync(reviewSkills), []);
   assert.deepEqual(fs.readdirSync(dailySkills), ["tdd"]);
   assert.deepEqual(plugins(claude), { "pd-daily@packdeck": false, "pd-review@packdeck": true });
@@ -727,22 +764,23 @@ journey("desktop window drives every panel action through the shared engine", { 
   assert.equal(await on(page, "Single-skill plugin takeover"), true);
   await click(page, "Inspect skill fingerprints");
   assert.notEqual(await page.locator(".fingerprints").innerText(), "");
-  await tab(page, "Profiles");
+  await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
   assert.notEqual(fs.readFileSync(claude, "utf8"), original);
   await tab(page, "Settings");
   await click(page, "Restore settings");
   await click(page, "Confirm restore");
-  assert.equal(await page.locator("[data-slot=packdeck-brand] [data-slot=badge]").innerText(), "No profiles on");
-  assert.match(await page.locator("#messages .info").innerText(), /Claude Code\s+\/reload-plugins/, "restore says which agents to reload");
+  await tab(page, "Home");
+  assert.equal(await profilesOn(page), "Nothing is on");
+  await click(page, "Show how to tell your agents");
+  assert.match(await page.locator('[data-need="reload"]').innerText(), /Claude Code\s*run \/reload-plugins/, "restore says which agents to reload");
   assert.equal(fs.readFileSync(claude, "utf8"), original, "restore puts Claude Code's settings back");
   await shot(page, "after-restore");
 
   // A pack leaves the library once no profile holds it.
-  await tab(page, "Profiles");
-  await select(page, "Daily");
-  await click(page, "Remove tdd from Daily");
+  await openProfile(page, "Daily");
+  await chooseMenu(page, "More for tdd", "Remove from Daily");
   await tab(page, "Library");
   await select(page, "matt");
   await page.locator(".detail").getByRole("button", { name: "Remove pack" }).click();
@@ -1710,23 +1748,21 @@ journey("with a short inherited PATH the app finds git and agent commands throug
   await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
-  await tab(page, "Profiles");
-  await startProfile(page);
-  await page.getByLabel("New profile name").fill("Daily");
-  await click(page, "Create");
+  await createProfile(page, "Daily");
   await tab(page, "Library");
   await select(page, "example/ponytail");
   await page.getByLabel("Profile to add to").selectOption("Daily");
   await click(page, "Add whole pack to Daily");
   assert.equal(await page.getByRole("button", { name: "Whole pack added to Daily" }).count(), 1, "the pack is in Daily before Daily is switched on");
-  await tab(page, "Profiles");
+  await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   // The stand-in codex reports an install but leaves no copy, so the engine warns; that warning is not a reload step.
-  const chips = await page.locator("#messages .notice.info .chip").evaluateAll((items) =>
-    items.map((chip) => `${chip.firstChild?.textContent}: ${chip.getAttribute("title")}`));
-  assert.deepEqual(chips, [
+  await click(page, "Show how to tell your agents");
+  const steps = await page.locator('[data-need="reload"] li').evaluateAll((items) =>
+    items.map((item) => [...item.querySelectorAll("span")].find((node) => node.querySelector("span"))!).map((node) => `${node.firstChild!.textContent}: ${node.querySelector("span")!.textContent}`));
+  assert.deepEqual(steps, [
     "Claude Code: run /reload-plugins",
     "Codex: start a new session",
     "Antigravity: start a new conversation",
@@ -2574,7 +2610,7 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   fs.writeFileSync(registry, JSON.stringify({ version: 2, plugins: {
     "pd-daily@packdeck": [{ scope: "user", installPath: path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-daily") }],
   } }));
-  await click(page, "Refresh");
+  await rescan(page);
   await tab(page, "Installed");
   const search = page.getByRole("searchbox", { name: "Search skills" });
   await search.fill("grill-with-docs");
@@ -2600,7 +2636,8 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
     assert.ok(fs.readFileSync(calls, "utf8").trim().split("\n").every((line) => line === `api ${channel} --json`));
   }
   fs.writeFileSync(reply, "error: Infinitary not open\ncode: NO_CHANNEL\n");
-  await click(page, "Refresh");
+  await rescan(page);
+  await tab(page, "Settings");
   await row.getByText("Infinitary's switch unknown").waitFor();
   await tab(page, "Installed");
   await claude.getByText("Infinitary crew: switch unknown").waitFor();
@@ -2609,7 +2646,7 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   await setBadge(false);
   const before = fs.existsSync(calls) ? fs.readFileSync(calls, "utf8") : null;
   await tab(page, "Installed");
-  await click(page, "Refresh");
+  await rescan(page);
   assert.equal(await badge.count(), 0);
   assert.equal(fs.existsSync(calls) ? fs.readFileSync(calls, "utf8") : null, before, "disabled badges never ask Infinitary");
   t.diagnostic("Both source choices and read-only badges worked; moving the winning folder handed the name to the second copy.");
@@ -2629,7 +2666,7 @@ test("a skill shows its tick box and Test only when pointed at or reached by key
   const { page } = app;
   await page.setViewportSize({ width: 1180, height: 760 });
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await click(page, "Refresh");
+  await rescan(page);
   await tab(page, "Installed");
   await idle(page);
   const skill = (name: string) => page.locator(`[data-skill-key="installed:claude:${name}"]`);
@@ -2711,7 +2748,7 @@ journey("the compact list scrolls to its last skill in a narrow window", { timeo
   }
   const app = await launch(root, env);
   const { page } = app;
-  await click(page, "Refresh");
+  await rescan(page);
   await tab(page, "Installed");
   await idle(page);
   await page.setViewportSize({ width: 720, height: 700 });
@@ -2731,21 +2768,15 @@ journey("the compact list scrolls to its last skill in a narrow window", { timeo
   await quit(t, app);
 });
 
-test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
+test("unified Skills hub persists tags across restart, renders Inspector drawer, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
   const { page } = app1;
 
   await addPack(page, path.join(root, "matt"));
-  await click(page, "Refresh");
-  await tab(page, "Profiles");
-  for (const name of ["Daily", "Review"]) {
-    await startProfile(page);
-    await page.getByLabel("New profile name").fill(name);
-    await click(page, "Create");
-    await idle(page);
-  }
+  await rescan(page);
+  for (const name of ["Daily", "Review"]) await createProfile(page, name);
   await tab(page, "Library");
   await select(page, "matt");
   await page.getByLabel("Profile to add to").selectOption("Daily");
@@ -2753,13 +2784,14 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await page.getByLabel("Profile to add to").selectOption("Review");
   await click(page, "Add whole pack to Review");
 
+  // Both profiles hold the whole pack, so turning both on asks which version of each skill to use
+  await tab(page, "Home");
+  for (const name of ["Daily", "Review"]) {
+    await profileSwitch(page, name).click();
+    await confirmImpactIfOpen(page);
+  }
+  assert.match(await page.locator('[data-need="clash"]').first().innerText(), /Two versions of/);
   await tab(page, "Installed");
-  // Quick Profile Pills toggle both on -> clash badge appears
-  await page.locator('[data-focus-key="quick-profile:Daily"]').click();
-  await confirmImpactIfOpen(page);
-  await page.locator('[data-focus-key="quick-profile:Review"]').click();
-  await confirmImpactIfOpen(page);
-  assert.match(await page.locator('[data-focus-key="quick-profile:Daily"]').innerText(), /clash/);
 
   // Card Grid -> Compact List -> Card Grid
   assert.ok((await page.locator(".skill-card").count()) >= 3);
@@ -3028,8 +3060,8 @@ async function sendMenu(page: Page): Promise<string[]> {
 // A mix named Combined from the first profile, with the words the request carries, staged in the window; it waits for
 // the request card.
 async function stageMixInWindow(page: Page): Promise<void> {
-  await tab(page, "Profiles");
-  await click(page, "Mix with AI");
+  await tab(page, "Home");
+  await chooseMenu(page, "New", "Mix a profile with AI");
   await page.getByLabel("New profile name").fill("Combined");
   await page.locator('form[aria-label="New thread"] fieldset [role=checkbox]').first().click();
   await page.locator('form[aria-label="New thread"] textarea').fill("Reviewing pull requests");
@@ -3051,7 +3083,7 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
   for (const file of [installed, duplicate]) fs.writeFileSync(file, screened);
   openAccounts(env.PACKDECK_ACCOUNTS_HOME!, env.PACKDECK_HOME!).save({ route: "codex", access: "unused-access", refresh: "unused-refresh", expires: Date.now() + 3_600_000, accountId: "4f0c2d1e-9a8b-4c7d-8e6f-5a4b3c2d1e0f", connectedAt: Date.now() });
   const open = async (page: Page) => {
-    await tab(page, "AI Studio");
+    await tab(page, "Create");
     await click(page, "Organize library");
     await click(page, "Show request");
     return page.locator('[aria-label="Library organizer"]');
@@ -3098,7 +3130,7 @@ test("Organizer refreshes an audit-only library and restores a checked reply and
 // the answer and shows its change set on a change card (each operation, the checks, the raw reply folded), Apply
 // changes the plugin list and Undo takes it back, a refused set names its reason, and Settings' Talk panel moves it
 // into an AI Studio thread. Claude Code is the local stand-in.
-test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoes its change card, and moves to AI Studio", { timeout: 240_000 + 2 * CLAUDE_CHECK_MS + 14 * SHOT_ROOM_MS }, async (t) => {
+test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoes its change card, and moves to Create", { timeout: 240_000 + 2 * CLAUDE_CHECK_MS + 14 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const replyFile = path.join(root, "plan-answer.json");
   const env: NodeJS.ProcessEnv = { ...scratch(root), CLAUDE_STAND_IN_REPLY_FILE: replyFile };
@@ -3133,7 +3165,7 @@ test("Ask Packdeck docks on Ctrl+J, sends through Claude Code, applies and undoe
   await sweep("ask-before-skills");
   await page.keyboard.press("Control+j");
   await dock.waitFor();
-  for (const view of ["Profiles", "Plugins", "Settings", "AI Studio", "Library"]) {
+  for (const view of ["Home", "Plugins", "Settings", "Create", "Library"]) {
     await tab(page, view);
     assert.equal(await dock.isVisible(), true, `the dock stays beside ${view}`);
   }
@@ -3347,7 +3379,7 @@ journey("the window sends and cancels with Claude Code, never offers a review to
   await page.locator(".list .row-main", { hasText: "Mix: Combined" }).getByText(/Saved/).waitFor({ timeout: 30_000 });
 
   // A build offers Antigravity; its security review names it and does not offer it.
-  await tab(page, "AI Studio");
+  await tab(page, "Create");
   await click(page, "New thread");
   await click(page, "Build skill");
   await page.locator('form[aria-label="New thread"] textarea').fill("A skill that writes release notes from the git log");
@@ -3405,7 +3437,7 @@ journey("the window sends and cancels with Claude Code, never offers a review to
   await row("Codex").getByRole("button", { name: "Connect", exact: true }).waitFor({ timeout: ROUTES_CHECK_MS });
 
   // With Codex disconnected, the security review request no longer offers it.
-  await tab(page, "AI Studio");
+  await tab(page, "Create");
   await page.locator(".list .row-main", { hasText: "A skill that writes release notes" }).click();
   // A review request is shown only until the thread is left, so it is asked for again.
   await click(page, "AI security review");
@@ -3582,11 +3614,11 @@ journey("a set your coding agent stages waits on the Plugins view's change card 
   await idle(page);
 
   // Discard drops a staged set and changes nothing else.
-  const studio = stage("studio-set.json", { title: "Hide AI Studio", operations: [{ op: "switch", id: "view:studio", enabled: false }] });
+  const studio = stage("studio-set.json", { title: "Hide Create", operations: [{ op: "switch", id: "view:studio", enabled: false }] });
   assert.equal(studio.status, 0, studio.stderr);
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await card.getByRole("button", { name: "Discard", exact: true }).waitFor();
-  assert.equal(await card.getAttribute("aria-label"), "Staged set Hide AI Studio");
+  assert.equal(await card.getAttribute("aria-label"), "Staged set Hide Create");
   await card.getByRole("button", { name: "Discard", exact: true }).click();
   await card.waitFor({ state: "detached" });
   await idle(page);
@@ -4160,7 +4192,7 @@ test("the window shows a running Send's reply as it is written, in the thread or
   await shot(page, "live-reply-tab");
   await page.locator('[aria-label^="Live Send for"]').getByRole("button", { name: "Cancel" }).click();
   await page.getByText(/No Send is running/).waitFor({ timeout: 30_000 });
-  await tab(page, "AI Studio");
+  await tab(page, "Create");
   await page.locator('[aria-label="Thread history"]').getByText(/Partial reply, never checked/).waitFor({ timeout: 30_000 });
   const mix = (await page.evaluate(() => (window as any).packdeckRequest("packdeck.draft.list"))).find((draft: { kind: string }) => draft.kind === "mix");
   assert.equal(engine.inspectDraft(mix.id).selection, null, "the cancelled Send applied nothing");
@@ -4186,7 +4218,7 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   const reply = JSON.stringify({ name: "release-notes", description: "Writes release notes from the git log.", files: [{ path: "release-notes/SKILL.md", text: body }] });
   const cut = reply.indexOf("Group the git log") + 900;
 
-  await tab(page, "AI Studio");
+  await tab(page, "Create");
   await click(page, "Build skill");
   await page.locator('form[aria-label="New thread"] textarea').fill("A skill that writes release notes from the git log");
   await click(page, "Make request");
@@ -4199,8 +4231,8 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   assert.equal(await thought.getAttribute("open"), null, "thinking is folded");
   assert.match((await page.locator('[aria-label="Files in the reply"]').textContent())!, /release-notes\/SKILL\.md.*writing/);
 
-  await tab(page, "Profiles");
-  await tab(page, "AI Studio");
+  await tab(page, "Home");
+  await tab(page, "Create");
   await file.waitFor({ timeout: 30_000 });
   assert.match((await page.locator('[aria-label="Send progress"]').textContent())!, /Writing the reply/);
 
@@ -4215,7 +4247,7 @@ test("the window shows a build Send's reply as it is written, holds the reader's
       if (width === 760) {
         const mark = (await rail.boundingBox())!;
         const item = (await page.locator('#nav [data-focus-key="nav:studio"]').boundingBox())!;
-        assert.ok(mark.width > 0 && mark.x >= item.x && mark.x + mark.width <= item.x + item.width + 1 && mark.y >= item.y - 1, `the mark sits on the AI Studio item: ${JSON.stringify({ mark, item })}`);
+        assert.ok(mark.width > 0 && mark.x >= item.x && mark.x + mark.width <= item.x + item.width + 1 && mark.y >= item.y - 1, `the mark sits on the Create item: ${JSON.stringify({ mark, item })}`);
       }
       await shot(page, `live-build-thread-${colorScheme}-${width}`);
     }
@@ -4250,7 +4282,7 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   write({ delta: ["reply", reply.slice(cut + 400)] });
   write({ result: reply });
   await page.getByText(/No Send is running/).waitFor({ timeout: 60_000 });
-  await tab(page, "AI Studio");
+  await tab(page, "Create");
   await page.locator('[aria-label="Send result"]').getByText("Sent to Claude Code · reply checked · build-skill request").waitFor({ timeout: 30_000 });
   const history = page.locator('[aria-label="Thread history"]');
   await history.getByText("Reply checked", { exact: true }).click();
@@ -4369,17 +4401,12 @@ if (payload.includes("rm -rf")) {
 
   const { page } = await launch(root, env);
   await addPack(page, guardPack);
-  await click(page, "Refresh");
+  await rescan(page);
 
   // 1. Offline SVG icons + live-detected harnesses in Sidebar & Settings (plain-English switching explanations)
-  for (const id of ["copilot", "kimi", "opencode"]) {
-    const sideRow = page.locator(`[data-sidebar-agent="${id}"]`);
-    await sideRow.waitFor();
-    assert.equal(await sideRow.locator("svg").count(), 1, `Sidebar renders inline SVG for ${id}`);
-    assert.match((await sideRow.getAttribute("title")) ?? "", /moves skill folders/i);
-    assert.match(await sideRow.innerText(), /\.agents/);
-  }
-  await tab(page, "Settings");
+  const ready = page.getByRole("button", { name: /^\d+ agents ready$/ });
+  assert.equal(await ready.locator("svg").count(), 4, "the sidebar shows the first four agents");
+  await ready.click();
   const agentsPanel = page.locator('[data-testid="settings-agents-panel"]');
   await agentsPanel.scrollIntoViewIfNeeded();
   for (const id of ["copilot", "kimi", "opencode"]) {
@@ -4397,16 +4424,14 @@ if (payload.includes("rm -rf")) {
   await grokDedupeSelect.selectOption("smart-omission");
   await idle(page);
 
-  // 2. Unified Skills | Hooks | Subagents hub + Deduplicate banner
-  await page.locator('#nav [data-focus-key="nav:skills"]').click();
-  await idle(page);
-  const banner = page.locator('[data-testid="dedupe-banner"]');
-  await banner.waitFor();
-  assert.match(await banner.innerText(), /shadowed item/);
+  // 2. Home names the shadowed copy and offers Deduplicate, then the Library's Hooks tab
+  await tab(page, "Home");
+  assert.match(await page.locator('[data-need="duplicates"]').innerText(), /hidden by another/);
   await page.locator('[data-focus-key="dedupe-details-toggle"]').click();
   assert.match(await page.locator('[data-testid="dedupe-details"]').innerText(), /shared-review/);
   await page.locator('[data-focus-key="dedupe-fix"]').click();
   await idle(page);
+  await page.locator('#nav [data-focus-key="nav:skills"]').click();
 
   // 3. Hooks tab: library hook Approve/Deny + installed hook interactive Test Run
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
@@ -4574,12 +4599,12 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
 
   await page.locator('[data-focus-key="nav:profiles"]').click();
   await page.locator('[data-focus-key="profile:Legacy"]').click();
-  const saved = page.getByRole("row").filter({ hasText: "/branch-summary" });
+  const saved = page.locator('ul[aria-label="In Legacy"] > li').filter({ hasText: "/branch-summary" });
   await saved.waitFor();
   await shot(page, "retired-command-member");
   assert.match(await saved.innerText(), /Unavailable/);
-  assert.equal(await saved.getByRole("button", { name: "/branch-summary" }).count(), 0);
-  await saved.getByRole("button", { name: "Remove branch-summary from Legacy" }).click();
+  assert.equal(await saved.getByRole("button", { name: "/branch-summary", exact: true }).count(), 0);
+  await chooseMenu(page, "More for /branch-summary", "Remove from Legacy");
   await saved.waitFor({ state: "detached" });
   assert.equal(fs.readFileSync(prompt, "utf8"), retired);
   await quit(t, app);
@@ -4611,7 +4636,7 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
   );
 
   const { page } = await launch(root, env);
-  await click(page, "Refresh");
+  await rescan(page);
   await page.locator('#nav [data-focus-key="nav:skills"]').click();
   await idle(page);
 
@@ -4878,7 +4903,7 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   // Hand-edited shim must be left untouched and flagged as Blocked in Settings.
   const edited = Buffer.concat([ownedBytes, Buffer.from(windows ? "rem user edit\r\n" : "# user edit\n")]);
   fs.writeFileSync(shimPath, edited);
-  await click(page, "Profiles");
+  await click(page, "Home");
   await click(page, "Settings");
   await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
@@ -4888,7 +4913,7 @@ journey("Settings packdeck command installs a working headless shim, runs built-
 
   // Restore exact owned bytes and remove cleanly through Settings.
   fs.writeFileSync(shimPath, ownedBytes);
-  await click(page, "Profiles");
+  await click(page, "Home");
   await click(page, "Settings");
   await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Installed" }).waitFor();
@@ -4903,7 +4928,7 @@ journey("Settings packdeck command installs a working headless shim, runs built-
   const foreign = Buffer.from(windows ? "@echo off\r\necho foreign\r\n" : "#!/bin/sh\necho foreign\n");
   fs.mkdirSync(shimDir, { recursive: true });
   fs.writeFileSync(shimPath, foreign);
-  await click(page, "Profiles");
+  await click(page, "Home");
   await click(page, "Settings");
   await openAdvancedSettings(page);
   await section.locator('[data-testid="cli-shim-badge"]', { hasText: "Blocked" }).waitFor();
@@ -5062,13 +5087,10 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   }, null, 2);
 
   const { page } = await launch(root, env);
-  await page.waitForSelector(".detail-head", { timeout: 30_000 });
-  await idle(page);
-  await page.getByRole("button", { name: "Export" }).waitFor({ timeout: 10_000 });
-  await page.getByRole("button", { name: "Import" }).waitFor({ timeout: 10_000 });
+  await openProfile(page, "Daily");
   await shot(page, "after-profiles");
 
-  await page.getByRole("button", { name: "Export" }).click();
+  await chooseMenu(page, "More for this profile", "Export");
   const exportBox = page.locator("#profile-export-json");
   await exportBox.waitFor({ timeout: 10_000 });
   await page.waitForFunction(() => Boolean(document.querySelector<HTMLTextAreaElement>("#profile-export-json")?.value.includes("packdeck-profiles")));
@@ -5080,7 +5102,8 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   await shot(page, "after-export-dialog");
   await page.getByRole("button", { name: "Close" }).first().click();
 
-  await page.getByRole("button", { name: "Import" }).click();
+  await tab(page, "Home");
+  await chooseMenu(page, "New", "Import profiles");
   const importBox = page.locator("#profile-import-json");
   await importBox.waitFor({ timeout: 10_000 });
   const applyBtn = page.getByRole("button", { name: "Import profiles" });
@@ -5152,9 +5175,9 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   // Waiting for the dialog to close before idle avoids matching preview text while apply is still writing profiles.json.
   await page.getByRole("dialog").waitFor({ state: "hidden", timeout: 30_000 });
   await idle(page);
-  const profileRows = await rows(page);
-  assert.ok(profileRows.includes("Synced Review"), "Synced Review appears in the Profiles list");
-  assert.ok(profileRows.includes("Synced Writing"), "Synced Writing appears in the Profiles list");
+  const profileRows = await profileNames(page);
+  assert.ok(profileRows.includes("Synced Review"), "Synced Review appears on Home");
+  assert.ok(profileRows.includes("Synced Writing"), "Synced Writing appears on Home");
 
   const savedProfiles = JSON.parse(fs.readFileSync(path.join(packdeckHome, "profiles.json"), "utf8"));
   const imported = savedProfiles.find((p: { name: string }) => p.name === "Synced Review");
@@ -5184,7 +5207,7 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
       { packId: "acme/missing-pack", kind: "command", memberId: "library:acme/missing-pack:.:commands/review.md", memberName: "review" },
     ],
   });
-  await page.getByRole("button", { name: "Import" }).click();
+  await chooseMenu(page, "New", "Import profiles");
   await importBox.waitFor({ timeout: 10_000 });
   await importBox.fill(JSON.stringify(againBundle, null, 2));
   await page.getByRole("button", { name: "Preview import" }).click();
@@ -5200,7 +5223,7 @@ test("Profiles UI exports deterministic JSON and imports after preview without a
   await applyBtn.click();
   await page.getByRole("dialog").waitFor({ state: "hidden", timeout: 30_000 });
   await idle(page);
-  assert.ok((await rows(page)).includes("Synced Later"), "Synced Later appears in the Profiles list");
+  assert.ok((await profileNames(page)).includes("Synced Later"), "Synced Later appears on Home");
   const notice = await page.locator("#messages").innerText();
   assert.match(notice, /Synced Writing already uses acme\/starter first for slash command review/);
   assert.match(notice, /Synced Later reads acme\/missing-pack first for slash command review: Synced Later cannot be turned on until acme\/missing-pack is on this computer/);
@@ -5245,11 +5268,10 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
   fs.writeFileSync(path.join(packdeckHome, "profiles.json"), JSON.stringify([{ name: "Daily", on: false, members: [{ packId: "acme/suite" }] }], null, 2) + "\n");
 
   const { page } = await launch(root, env);
-  await page.waitForSelector(".detail-head", { timeout: 30_000 });
-  await idle(page);
   const dialog = page.getByRole("dialog");
   const exportJson = async () => {
-    await page.getByRole("button", { name: "Export" }).click();
+    await openProfile(page, "Daily");
+    await chooseMenu(page, "More for this profile", "Export");
     await page.waitForFunction(() => Boolean(document.querySelector<HTMLTextAreaElement>("#profile-export-json")?.value.includes("packdeck-profiles")));
     return page.locator("#profile-export-json").inputValue();
   };
@@ -5282,7 +5304,8 @@ test("Profiles UI names a pack folder Packdeck could not list, in Export's warni
     await shot(page, "after-export-warning");
     await dialog.getByRole("button", { name: "Close" }).first().click();
 
-    await page.getByRole("button", { name: "Import" }).click();
+    await tab(page, "Home");
+    await chooseMenu(page, "New", "Import profiles");
     await page.locator("#profile-import-json").fill(whole);
     await page.getByRole("button", { name: "Preview import" }).click();
     const preview = page.getByTestId("profile-import-preview");
@@ -5448,7 +5471,7 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   await quit(t, app);
 });
 
-test("PACK-417 manages folder bindings in Profiles, keeps repos clean, and switches via quick switcher and palette", { timeout: 120_000 + 4 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+test("PACK-417 manages folder bindings on a profile's page, keeps repos clean, and switches via its menu and palette", { timeout: 120_000 + 4 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const alphaRepo = path.join(root, "work", "alpha-api");
@@ -5474,10 +5497,10 @@ test("PACK-417 manages folder bindings in Profiles, keeps repos clean, and switc
     await req("packdeck.profile.add", { name: "Review", pack: "matt", skill: "grill-with-docs" });
     await req("packdeck.bindings.set", { profile: "Review", directory: betaPath });
   }, [path.join(root, "matt"), betaRepo]);
-  await click(page, "Refresh");
-  await page.locator(".list .row-main b", { hasText: "Daily" }).click();
+  await rescan(page);
+  await openProfile(page, "Daily");
   const bindingsCard = page.getByTestId("profile-folder-bindings");
-  await bindingsCard.waitFor();
+  await bindingsCard.locator("summary").click();
   await page.getByLabel("Directory to bind to Daily").fill(alphaRepo);
   await bindingsCard.getByRole("button", { name: "Bind folder", exact: true }).click();
   await bindingsCard.getByText(alphaRepo, { exact: true }).waitFor();
@@ -5488,7 +5511,7 @@ test("PACK-417 manages folder bindings in Profiles, keeps repos clean, and switc
   assert.ok(fs.existsSync(path.join(env.PACKDECK_HOME!, "bindings.json")));
 
   // Switch exclusively to Daily and confirm both UI and engine state update cleanly.
-  await bindingsCard.getByRole("button", { name: "Switch to Daily only", exact: true }).click();
+  await chooseMenu(page, "More for this profile", "Use only this profile");
   await confirmImpactIfOpen(page);
   const activeAfterUse = await page.evaluate(async () => {
     const snap = await (window as any).packdeckRequest("packdeck.snapshot");
@@ -5511,7 +5534,7 @@ test("PACK-417 manages folder bindings in Profiles, keeps repos clean, and switc
   await shot(page, "profiles-bindings-after-light-1040");
 
   // Command Palette lists bound folders for quick exclusive switching.
-  await page.getByRole("button", { name: "Open command palette" }).click();
+  await page.getByRole("button", { name: "Search or ask" }).click();
   await page.getByLabel("Command palette search").fill("beta-web");
   await page.waitForFunction(() => !document.querySelector('.command-palette [role="listbox"][aria-busy="true"]'));
   const paletteOption = page.locator('.command-palette [role="listbox"] button', { hasText: "beta-web → Review" });
@@ -5526,7 +5549,8 @@ test("PACK-417 manages folder bindings in Profiles, keeps repos clean, and switc
   assert.deepEqual(activeAfterPalette, ["Review"]);
 
   // Unbind alpha-api from Daily and verify bindings.json updates without touching the repo.
-  await page.locator(".list .row-main b", { hasText: "Daily" }).click();
+  await openProfile(page, "Daily");
+  await bindingsCard.locator("summary").click();
   await bindingsCard.getByRole("button", { name: `Unbind ${alphaRepo}` }).click();
   await idle(page);
   const remaining = await page.evaluate(() => (window as any).packdeckRequest("packdeck.bindings.list"));

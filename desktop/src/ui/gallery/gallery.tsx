@@ -113,7 +113,7 @@ function Showcase() {
           <PackdeckLogo className="size-12" />
           <PackdeckLogo className="size-7" />
           <PackdeckLogo />
-          <PackdeckBrand active={2} className="ml-2" />
+          <PackdeckBrand className="ml-2" />
         </Row>
       </Section>
 
@@ -440,7 +440,7 @@ function Gallery() {
       <SidebarProvider className="h-svh">
         <Sidebar>
           <SidebarHeader>
-            <PackdeckBrand active={2} />
+            <PackdeckBrand />
           </SidebarHeader>
           <SidebarContent>
             <SidebarGroup>

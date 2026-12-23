@@ -77,11 +77,11 @@ Local code views stay off on macOS. [Local code plugins](docs/plugins.md#local-c
 
 The screenshots show the desktop app with sample skills, profiles and packs in a scratch home folder.
 
-### The Skills hub
+### The Library
 
-Skills, hooks, subagents, MCP servers and supported custom commands all live in one place. A switcher at the top moves between Skills, Hooks, Subagents, MCP, Commands, Third-party plugins and Instructions. Subagents, MCP and Commands appear once you have one. MCP also stays while Packdeck cannot read its record of the servers it switched off. You can view items as a grid of cards or a compact list, narrow them with the collapsible Filters popovers, tag them, use the Quick Profile Pills and act on several at once. If an agent would load the same item twice, or one copy shadows another, the hub warns you and offers a one-click Deduplicate.
+Skills, hooks, subagents, MCP servers and supported custom commands all live in one place. A switcher at the top moves between Skills, Hooks, Subagents, MCP, Commands, Third-party plugins and Instructions. Subagents, MCP and Commands appear once you have one. MCP also stays while Packdeck cannot read its record of the servers it switched off. You can view items as a grid of cards or a compact list, narrow them with the collapsible Filters popovers, tag them and act on several at once. If an agent would load the same item twice, or one copy shadows another, Home says so under **Needs you** and offers a one-click Deduplicate.
 
-<img src="docs/media/screenshot-skills-hub.png" alt="The Skills hub showing agent filters, profiles and skill cards" width="760">
+<img src="docs/media/screenshot-skills-hub.png" alt="The Library showing agent filters and skill cards" width="760">
 
 Some tabs have rules of their own:
 
@@ -95,11 +95,19 @@ Some tabs have rules of their own:
 
 Open a skill installed for an agent and choose **Agents & Security**. Each agent has its own switch there, which switches the skill for that agent alone. The exception is a switch marked with a warning. It moves a shared folder, which also turns the skill off for every other agent that reads that folder.
 
-You only see agents whose folder Packdeck found on this computer. In the hub, a skill names an agent only when that agent does not follow the skill's main switch. After a switch, a notice above the page tells you which agent needs a reload.
+You only see agents whose folder Packdeck found on this computer. In the Library, a skill names an agent only when that agent does not follow the skill's main switch. After a switch, **Needs you** on Home tells you which open agents need a reload.
 
-### Profiles
+### Home and your profiles
 
-Each profile has its own switch, and several can be on at once. A profile can hold whole packs or individual skills, hooks, agents, MCP servers and slash commands. If two profiles that are on hold the same item, Packdeck names it. Switching a profile writes settings, registers plugins and names reload steps only for agents whose folder Packdeck found.
+**The first minute.** If your agents already have skills, the first screen shows which agent has which skill. **Save my current setup** shows what the new profile will hold, and **Turn on** saves it and turns it on, so every agent a profile can reach gets the same skills. Agents a profile cannot reach, such as Pi and Cursor, are named under the grid. Nothing is written before Turn on. **Other ways to start** adds a link or folder, imports profiles or starts an empty profile. With no skills found, the first screen leads with adding a link or folder and creating a profile.
+
+**Home** shows each profile as a card with its own switch. **Needs you** lists what waits for you, each thing once: two versions of the same skill, code waiting for your yes, duplicates, and agents to reload. The sidebar shows the same count beside Home. A switch shows **Undo** for 6 seconds, and Undo passes the same checks as any switch. A first, changed or risky switch opens a read-only preview that names the hooks and tool servers waiting for you.
+
+Press a profile to open its own page, with everything in it as one list. Its menu renames, duplicates, exports or deletes it, or uses only that profile. **New** on Home creates a profile, adds a link or folder, mixes a profile with AI, saves what is on now, or imports profiles.
+
+**Hooks and approvals** and **Restore agent settings** stay in the sidebar on every screen.
+
+Several profiles can be on at once. A profile can hold whole packs or individual skills, hooks, agents, MCP servers and slash commands. If two profiles that are on hold the same item, Packdeck names it. Switching a profile writes settings, registers plugins and names reload steps only for agents whose folder Packdeck found.
 
 If a profile holds an installed skill that is gone, because its folder was deleted or cannot be opened or its `SKILL.md` is a link to a deleted file, your other skills and profiles still switch. The profile loads without that skill. Each skill or profile switch, All off and Restore then name it and where it was, and the first skill or profile switch after Packdeck finds it again puts it back. A profile that holds skills of an Agent you added cannot be turned on while that Agent's skill folder is missing or is a link. If only one of its skills was replaced by a link, that lasts until Packdeck looks at the folder again; the profile then turns on without that skill and names it.
 
@@ -111,11 +119,11 @@ If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile lo
 
 A `SKILL.md` that is a link loads with the text of the file it leads to, also after switching the skill off has moved its folder. If that file is gone, the skill is left out and named. Other links in a skill's folder are not followed, so the files they lead to are not in the profile. Each skill or profile switch and All off then name the links left out. To include such a file, put a copy of it in the skill's folder in place of the link. Anything in a skill's folder named `.git`, `node_modules`, `.trash` or `.staging` is always left out, and no switch names it.
 
-<img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
+<img src="docs/media/screenshot-profiles.png" alt="Home with the Daily profile turned on" width="760">
 
-**Save current setup** (**Save my current setup** on the first screen) turns what you have on now into a new profile, which starts switched off. Before it creates the profile, it shows the active items it can include and anything that stays local, such as installed MCP servers, installed hooks, per-agent overrides or duplicate names. If a profile that is on holds an installed skill that is gone, the preview names that skill and the new profile goes without it. If the profile holds the whole skill folder of an Agent you added, and that folder is missing or is a link, the preview names the folder. If a library pack that the profile holds lost its folder, the preview names what the new profile goes without, and it keeps everything from the packs that are there.
+**Save what is on now**, under New on Home, turns what you have on now into a new profile, which starts switched off. Before it creates the profile, it shows the active items it can include and anything that stays local, such as installed MCP servers, installed hooks, per-agent overrides or duplicate names. If a profile that is on holds an installed skill that is gone, the preview names that skill and the new profile goes without it. If the profile holds the whole skill folder of an Agent you added, and that folder is missing or is a link, the preview names the folder. If a library pack that the profile holds lost its folder, the preview names what the new profile goes without, and it keeps everything from the packs that are there.
 
-**Folder bindings** tie a local directory to a profile. You can also set them with `packdeck bind`. They are kept in `~/.packdeck/bindings.json`, so nothing is written into your project repositories. `packdeck use` looks for a binding on the directory you are in, then on each one above it, and switches to the first profile it finds in one step. It turns other profiles off unless you add `--stack`. Exact-byte approvals and `packdeck restore` work as before. Bindings stay on this computer and are never part of a profile export. Renaming or deleting a profile that is off updates or clears its bindings.
+**Folder bindings** tie a local directory to a profile, on the profile's own page. You can also set them with `packdeck bind`. They are kept in `~/.packdeck/bindings.json`, so nothing is written into your project repositories. `packdeck use` looks for a binding on the directory you are in, then on each one above it, and switches to the first profile it finds in one step. It turns other profiles off unless you add `--stack`. Exact-byte approvals and `packdeck restore` work as before. Bindings stay on this computer and are never part of a profile export. Renaming or deleting a profile that is off updates or clears its bindings.
 
 **Export** and **Import** move profiles between computers as portable JSON. The commands are `packdeck profile export` and `packdeck profile import`. The same profiles always export to the same file. It holds the pack sources with their pinned commits, the profile members and the tags. It never holds `approvals.json`, `plugin-history.json`, `state.json`, `.code-views`, local paths or accounts. If Packdeck cannot read a pack's `plugin.json`, `hooks/hooks.json` or `.mcp.json`, or the file is broken, linked or too large as described above, the export goes ahead without the hooks and tool servers that need that file. A warning names the file, the reason and what is left out.
 
@@ -139,7 +147,7 @@ Point at a skill, or reach it with Tab, to show its tick box. Tick several skill
 
 Open a skill to read its files, rendered, in a drawer beside the hub. If its `SKILL.md` is a link, the drawer shows the text of the file it leads to, also while the skill is switched off. It does not list other links in the skill's folder. Open an agent to see its Agent Overview, with its front matter, model, tools and raw prompt.
 
-<img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Skills hub" width="760">
+<img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Library" width="760">
 
 Opening a hook gives you:
 
@@ -152,11 +160,11 @@ Agent cards, and the Inspector drawers of skills and agents, also have a **Test 
 
 ### The rest of the app
 
-- **Command palette:** Ctrl+K searches skills, hooks, subagents, packs, profiles and actions, including Deduplicate and Plugins/History. Choose a result to open its inspector or run the action.
-- **Add link or folder:** Adds a pack from a link or a folder in its own review dialog, separate from AI Studio, where you can browse for the folder. Check choices runs the checks on the skills you chose, and Save to library then adds them.
-- **AI Studio:** Writes a request for a new skill or plugin and shows it to you in full, so you can copy it into your own AI app. Paste the reply back and AI Studio checks it. It can also send the request for you, as [AI routes and Send](#ai-routes-and-send) describes.
+- **Search or ask:** The search box in the sidebar, or Ctrl+K, searches skills, hooks, subagents, packs, profiles and actions, including Deduplicate and Plugins/History. Choose a result to open its inspector or run the action.
+- **Add a link or folder:** Adds a pack from a link or a folder in its own review dialog, separate from Create. It is **Add** in the Library, and is also under New on Home, where you can browse for the folder. Check choices runs the checks on the skills you chose, and Save to library then adds them.
+- **Create:** Writes a request for a new skill or plugin and shows it to you in full, so you can copy it into your own AI app. Paste the reply back and Packdeck checks it. It can also send the request for you, as [AI routes and Send](#ai-routes-and-send) describes.
 - **Plugins and History:** Open it from **Settings → Advanced** or with Ctrl+K. It lists what Packdeck is made of, including its locked core and local views. Switch a view off and press Apply, and Change set history lists the change with an Undo, next to the Direct switch receipts.
-- **Settings:** The basic settings are Display, Pack updates, Custom skill folders (with folder browsing), the detected Agents with a plain explanation of how each is switched, and Restore settings, which puts Packdeck's settings changes back. Advanced holds Packdeck modules (Plugins and History), Command line, Switching, AI Studio, AI connections and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
+- **Settings:** The basic settings are Display, Pack updates, Custom skill folders (with folder browsing), the detected Agents with a plain explanation of how each is switched, and Restore settings, which puts Packdeck's settings changes back as Restore agent settings in the sidebar does. Advanced holds Packdeck modules (Plugins and History), Command line, Switching, Create, AI connections and Diagnostics. Infinitary badges appear only when the Infinitary crew plugin is enabled.
 
 ## Keys
 
@@ -299,7 +307,7 @@ When Restore puts back an MCP server entry, it keeps your unrelated edits elsewh
 Restore also:
 
 - turns saved profiles off
-- releases individual switches that changed agent settings, but keeps your local enablement choices for saved AI Studio copies
+- releases individual switches that changed agent settings, but keeps your local enablement choices for saved Create copies
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins))
 - uninstalls the Claude Code profile plugins it has on record for the Claude home it uses now, with Claude Code's own command, and keeps what they saved. It leaves the others and names each one Claude Code still lists, with the command that removes it (see [When Restore uninstalls a Claude Code plugin](docs/agent-commands.md#when-restore-uninstalls-a-claude-code-plugin))
 - takes Packdeck's own marketplace out of the list Claude Code keeps in `plugins/known_marketplaces.json`. It leaves an entry named `packdeck` that points to another folder. It also leaves Packdeck's own entry if `settings.json` named the same folder before Packdeck changed it, because Claude Code would add it again. It names each entry it leaves, with the command that removes it: `claude plugin marketplace remove packdeck`. That command also uninstalls that marketplace's plugins and deletes what they saved. If only `settings.json` names the folder, it tells you which line to take out. If it cannot read one of the files, it names the file for you to repair.
@@ -324,17 +332,17 @@ Free code signing provided by [SignPath.io](https://signpath.io), certificate by
 
 The desktop app in `desktop` runs on Windows, macOS and Linux and follows the system's light or dark theme. [desktop/README.md](desktop/README.md) explains how to run it and build its installers.
 
-The sidebar has Profiles, Skills, AI Studio and Settings. Plugins and History open from Settings → Advanced or with Ctrl+K. Loadout is hidden until you enable it under Settings → Display → Loadout view.
+The sidebar has Home, Library, Create and Settings, with the agents Packdeck found, Hooks and approvals, and Restore agent settings below them. Plugins and History open from Settings → Advanced or with Ctrl+K. Loadout is hidden until you enable it under Settings → Display → Loadout view.
 
-The Skills hub shows your skills By agent / pack or as All Skills, in a card grid or a compact list, with Filters popovers and overflow actions. The batch toolbar, Quick Profile Pills and command palette work as described under [What it does](#what-it-does). The Inspector drawer slides over the hub to show skill files, agents, security and tags.
+The Library shows your skills By agent / pack or as All Skills, in a card grid or a compact list, with Filters popovers and overflow actions. The batch toolbar and command palette work as described under [What it does](#what-it-does). The Inspector drawer slides over the Library to show skill files, agents, security and tags.
 
-When the app opens, it shows your library as you last saw it, with **Checking…** in the top bar, while it reads the files again. Until that ends you can look around and search, but every switch is locked, and skill cards show their folder in place of their description. The checked library then replaces the saved one. If the check fails, the saved one is taken away and the error is shown. The first time the app opens, and after an update, it shows a loading screen instead.
+When the app opens, it shows your library as you last saw it, with **Checking…** at the bottom of the window, while it reads the files again. Until that ends you can look around and search, but every switch is locked, and skill cards show their folder in place of their description. The checked library then replaces the saved one. If the check fails, the saved one is taken away and the error is shown. The first time the app opens, and after an update, it shows a loading screen instead.
 
 The app keeps that copy in `last-library.json` in its own settings folder, which only your account can read. It holds what the app's lists show, such as skill names, folder paths and hook commands. The environment values, headers and secret arguments of MCP servers are hidden in it, as they are in the app, but a hook command is kept as you wrote it, with any secret typed into it. Delete the file while the app is closed to start without it.
 
-[Ask Packdeck](#ask-packdeck) opens with Ctrl+J or the Ask Packdeck button in the top bar. It docks beside every view, or opens as a thread in AI Studio if you set **Talk panel** to **Thread in AI Studio** in Settings.
+[Ask Packdeck](#ask-packdeck) opens with Ctrl+J, the Ask Packdeck button in Create, or the search box. It docks beside every view, or opens as a thread in Create if you set **Talk panel** to **Thread in Create** in Settings.
 
-Press Ctrl+F in Skills to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. **Refresh** in the top bar reloads the library and scans your agents' skill folders again. While a change runs, a status line names it. You can still move around, search and use the inspector, and only actions that write have to wait. Turning off all skills or all profiles asks you to confirm, including from the command palette.
+Press Ctrl+F in the Library to search the current view. On macOS, use Command in place of Ctrl. **Clear filters** resets the search and filters. **Refresh** in the Library's heading, or in the search box, reloads the library and scans your agents' skill folders again. While a change runs, a line at the bottom of the window names it. You can still move around, search and use the inspector, and only actions that write have to wait. Turning off all skills or all profiles asks you to confirm, including from the command palette.
 
 `Batch switch library skills` in Settings (`batchLibrarySwitch` in `settings.json`) controls whether batch Enable and Disable also switch skills from library packs.
 
@@ -357,11 +365,11 @@ You can add and remove packs, refresh and scan the skills your agents already ha
 
 Before you remove a pack, take its members out of your profiles. If Packdeck manages an agent settings switch for a skill from that pack, also restore settings.
 
-### AI Studio
+### Create
 
-AI Studio holds [Ask](#ask), which is a private conversation, and the [Library Organizer](#improve-fork-and-the-library-organizer), where you review duplicates, drift and suggested tags. [Ask Packdeck](#ask-packdeck) is there too if Settings puts it there. [Improve and Fork](#improve-fork-and-the-library-organizer) in the Inspector start a copy of a skill without changing the original.
+The Create screen holds [Ask](#ask), which is a private conversation, and the [Library Organizer](#improve-fork-and-the-library-organizer), where you review duplicates, drift and suggested tags. [Ask Packdeck](#ask-packdeck) is there too if Settings puts it there. [Improve and Fork](#improve-fork-and-the-library-organizer) in the Inspector start a copy of a skill without changing the original.
 
-Building a skill or plugin with AI starts a draft thread, and so does mixing a profile (Mix with AI, beside New profile). **Add link or folder** goes through the same review in its own dialog, separate from AI Studio. There you can browse for a local folder, or type a full path or one that starts with `~`.
+Building a skill or plugin with AI starts a draft thread, and so does mixing a profile (**Mix a profile with AI**, under New on Home). **Add a link or folder** goes through the same review in its own dialog, separate from Create. There you can browse for a local folder, or type a full path or one that starts with `~`.
 
 Each draft thread:
 
@@ -697,7 +705,7 @@ An update reads the original folder or link again, following the branch you sele
 
 Before you update, turn off the profiles that use the pack and withdraw its hook and tool server approvals. An update changes the library, not agent settings. Review the new files before you approve parts and turn profiles back on. If a selected skill is missing, a file was edited locally or the fetch fails, the pack is left alone.
 
-Older copies without a saved fingerprint need a matching source or a reproducible Git revision. If the older copy is a direct Git checkout, Packdeck keeps the original in backups the first time it updates it. If Packdeck cannot verify a copy, keep any local edits separately and import it again. Sources chosen by a code parser need a fresh review through Add link or folder.
+Older copies without a saved fingerprint need a matching source or a reproducible Git revision. If the older copy is a direct Git checkout, Packdeck keeps the original in backups the first time it updates it. If Packdeck cannot verify a copy, keep any local edits separately and import it again. Sources chosen by a code parser need a fresh review through Add a link or folder.
 
 ### Importing from a link or folder
 
@@ -936,9 +944,9 @@ With `packdeck send` you do not have to copy a request into your own AI app and 
 | A build draft's review requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 | An import's review requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 | An import's own request | No: it is a list of choices with no prompt to send |
-| AI Studio's revise requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity, because a revised skill's files may be untrusted |
-| AI Studio's Library Organizer request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
-| AI Studio's Ask request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| Create's revise requests | Yes, through Claude Code, Codex or Grok Build; never Antigravity, because a revised skill's files may be untrusted |
+| Create's Library Organizer request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
+| Create's Ask request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 | Ask Packdeck's request | Yes, through Claude Code, Codex or Grok Build; never Antigravity |
 
 ### Ask
@@ -953,7 +961,7 @@ Ask can suggest switching off an installed skill when a Codex setting identifies
 
 ### Ask Packdeck
 
-In Ask Packdeck you change the [plugin list](#plugins) by talking. Press Ctrl+J (Command+J on macOS) or the **Ask Packdeck** button in the top bar to open or close it. It docks beside every view. In a window 1100 px wide or less it floats over the right of the view, and if **Talk panel** in Settings is set to **Thread in AI Studio**, it opens as a thread there. Its conversations are kept in the same private folder as Ask's, and each lists only its own.
+In Ask Packdeck you change the [plugin list](#plugins) by talking. Press Ctrl+J (Command+J on macOS) or the **Ask Packdeck** button in Create to open or close it. It docks beside every view. In a window 1100 px wide or less it floats over the right of the view, and if **Talk panel** in Settings is set to **Thread in Create**, it opens as a thread there. Its conversations are kept in the same private folder as Ask's, and each lists only its own.
 
 Each message is a request you can read in full before Copy prompt or Send. The request, prompt `change-plan` version 1, holds your message, the conversation so far, each plugin's id, kind, state and one-line description, and the change-set format. It holds no skill file. As in Ask, local paths are screened out and possible credentials are refused. The reply is an answer in plain text and at most one change set, within 64 KB. Any other reply is refused and nothing is kept.
 
@@ -969,7 +977,7 @@ Save adds the result as a new local `built:` pack, switched off, without changin
 
 If the files still match the copy Packdeck prepared, the pack says **Local copy**. If a reply changed them, **Built with AI** credits the reply that produced the saved version, not reviews, earlier versions or byte-identical replies. For a pasted Revise, Packdeck records the verified request digest without attributing it to a provider.
 
-**Organize library** in AI Studio suggests tags and looks for duplicates. Each request covers one batch of at most 300 skills and 100 KB, with one line per skill. The line has an id local to the request, the name, agents, tags, a description of at most 160 characters with local paths removed, and a 16-hex fingerprint. No skill file leaves your computer. Previous batch and Next batch choose which batch is tagged. Batches can be smaller for skills with many files, so that Packdeck can recheck the selected files just before it saves a reply or applies tags.
+**Organize library** in Create suggests tags and looks for duplicates. Each request covers one batch of at most 300 skills and 100 KB, with one line per skill. The line has an id local to the request, the name, agents, tags, a description of at most 160 characters with local paths removed, and a 16-hex fingerprint. No skill file leaves your computer. Previous batch and Next batch choose which batch is tagged. Batches can be smaller for skills with many files, so that Packdeck can recheck the selected files just before it saves a reply or applies tags.
 
 Packdeck first shows an audit it makes offline, which scans the library whatever batch you are on. Skills with the same fingerprint are duplicates, and skills with the same name but different fingerprints have drifted. If Packdeck could not scan an installed root completely, it names the root and continues with the others. A skill with a link, or with an unreadable or oversized file, gets no fingerprint and is left out of the audit.
 
