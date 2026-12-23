@@ -1123,7 +1123,8 @@ export function isWholePackMember(member: Profile["members"][number]): boolean {
 }
 
 // What a profile holds from packs that have no record in the library, as after their folders there were deleted. An
-// installed subagent or command never has such a record, so it is not one of them.
+// installed subagent or command is read from its own folder, and its Agent may have no record while it is switched off,
+// so it is not one of them.
 export function lostMembers(profile: Profile, packs: PackRecord[]): ProfileMember[] {
   return profile.members.filter((member) =>
     !packs.some((pack) => pack.id === member.packId) && (isSkillMember(member) || !member.packId.startsWith("installed:")));

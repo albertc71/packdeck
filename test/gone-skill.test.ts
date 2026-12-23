@@ -717,11 +717,11 @@ test("after the whole library was lost, each pack of a profile that is on can be
   engine.addCustomSkillRoot(team);
   engine.addToProfile("Daily", packId);
   engine.addToProfile("Daily", "installed:custom-team", "standup", "standup");
-  fs.mkdirSync(path.join(homes.cursor, "commands"), { recursive: true });
-  fs.writeFileSync(path.join(homes.cursor, "commands", "changelog.md"), "---\ndescription: Writes the changelog\n---\n\nList the merged changes.\n");
+  fs.mkdirSync(path.join(homes.opencode!, "commands"), { recursive: true });
+  fs.writeFileSync(path.join(homes.opencode!, "commands", "changelog.md"), "---\ndescription: Writes the changelog\n---\n\nList the merged changes.\n");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "agent:opencode", enabled: false }] });
   const changelog = engine.commands().find((command) => command.name === "changelog")!;
   engine.addToProfile("Daily", changelog.packId, undefined, undefined, { kind: "command", memberId: changelog.id, memberName: changelog.name });
-  engine.plugins.apply({ operations: [{ op: "switch", id: "agent:cursor", enabled: false }] });
   engine.on("Daily");
   engine.removeCustomSkillRoot("custom-team");
   fs.rmSync(skills, { recursive: true });
@@ -729,7 +729,7 @@ test("after the whole library was lost, each pack of a profile that is on can be
   engine.scan();
   for (const pack of heldPacks) engine.add(path.join(root, pack));
   assert.deepEqual(capture(), {
-    saved: [...librarySaved, "runbooks/deploy", "installed:cursor/changelog", ...[...places.keys()].map((name) => `installed:claude/${name}`)].sort(),
+    saved: [...librarySaved, "runbooks/deploy", "installed:opencode/changelog", ...[...places.keys()].map((name) => `installed:claude/${name}`)].sort(),
     leftOut: [
       ["lost-pack", packId, "Daily holds this pack, but Packdeck could not find or open it in the library."],
       ["lost-pack", "standup", "Daily holds it from installed:custom-team, but Packdeck could not find or open that pack in the library."],
