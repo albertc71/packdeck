@@ -324,6 +324,8 @@ export interface McpServerRecord {
   activeIn?: string[];
   activeInProfiles?: string[];
   effectiveActive?: boolean;
+  // Set on an approved library server while profiles.json cannot be read: whether a profile runs it is then not known.
+  profilesUnread?: true;
   declaredIn?: string;
   loadedBy?: string[];
   sourceFile: string;

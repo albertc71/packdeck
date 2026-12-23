@@ -65,7 +65,7 @@ test("bounded check: the window gets the switches of a readable list, and for an
 
   const empty = read("[]").rest;
   assert.deepEqual(empty.installed.map((item) => item.name), ["code-review", "release-notes"]);
-  assert.deepEqual([empty.profiles.length, empty.hooks.length, empty.mcpServers.length], [2, 3, 1]);
+  assert.deepEqual([empty.profiles.length, empty.hooks.length, empty.mcpServers.length], [2, 3, 2]);
   for (const [what, text, error] of damaged) {
     const shown = read(text);
     assert.deepEqual([shown.list, shown.switchesError, shown.clean], [[], error, false], what);

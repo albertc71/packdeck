@@ -789,8 +789,8 @@ function usePanelState() {
   const dedupe = state.data?.dedupe
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
-    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profiles)
-  }, [packs, installed, enabled, tags, labels, crew, profiles])
+    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profilesError ? null : profiles)
+  }, [packs, installed, enabled, tags, labels, crew, profiles, profilesError])
   const getSkillDuplicates = React.useMemo(() => {
     let map: Map<string, DuplicateStatus> | undefined
     return () => {
@@ -837,7 +837,7 @@ function usePanelState() {
       else void run(() => request("packdeck.profile.use", { name, exclusive }), exclusive ? `Switching to ${name} only` : profileSwitchLabel(name, true, state.data))
     },
     addMember: (pack: string, skill?: string, relativePath?: string) => {
-      if (!target) { set({ error: "Create a profile first to add skills." }); return }
+      if (!target) { set({ error: profilesError ? "Your profiles could not be read." : "Create a profile first to add skills." }); return }
       const p = packFor(pack)
       const what = skill ?? (p ? packTitle(p) : pack)
       void run(

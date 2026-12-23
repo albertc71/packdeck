@@ -816,6 +816,7 @@ function libraryServerRecord(
   active: { id: string; where: string; claude?: true; reader?: HarnessId }[],
   native: { agent: string; pluginId: string }[],
   profiles: Profile[],
+  profilesError: string | undefined,
 ): McpServerRecord {
   const agreed = approvals.some((approval) => approval.id === part.id);
   const { activeIn, activeFor, oldCopies } = placesOf(active, part.id);
@@ -883,6 +884,7 @@ function libraryServerRecord(
     ...(oldCopies.length > 0 ? { oldCopies } : {}),
     ...(activeInProfiles.length > 0 ? { activeInProfiles } : {}),
     effectiveActive,
+    ...(isApproved && !part.refused && profilesError !== undefined ? { profilesUnread: true as const } : {}),
     ...(part.inText ? { declaredIn: part.config } : {}),
     loadedBy: part.ignored ? [] : part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES.server,
     sourceFile: part.config,
@@ -947,7 +949,7 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
           status: "shadowed",
           harnesses: overlappingHarnesses.length ? overlappingHarnesses : otherHarnesses,
           detail: approvedInactive
-            ? `Approved in library (not active in any running profile); same name also appears in ${others.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`
+            ? `Approved in library (${current.profilesUnread ? "Packdeck could not read your profiles to tell whether it is active" : "not active in any running profile"}); same name also appears in ${others.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`
             : `Same server name also appears in ${others.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`,
         };
       }
@@ -980,6 +982,7 @@ export interface RedactedPartSummary {
 export interface McpAuditContext {
   packs: ReturnType<typeof loadPacks>;
   profiles: Profile[];
+  profilesError?: string;
   approvals: ReturnType<typeof loadApprovals>;
   inventory: Inventory;
   audited: ReturnType<typeof activeCopies>;
@@ -988,12 +991,12 @@ export interface McpAuditContext {
 
 export function createMcpAuditContext(homes: Homes, home: string): McpAuditContext {
   const packs = loadPacks(home);
-  const { profiles } = readProfiles(home);
+  const { profiles, error: profilesError } = readProfiles(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
   const audited = activeCopies(home, homes, approvals, inventory);
   const takeovers = discoverTakeovers({ ...homes, inactiveAgents: [] }, packs);
-  return { packs, profiles, approvals, inventory, audited, takeovers };
+  return { packs, profiles, profilesError, approvals, inventory, audited, takeovers };
 }
 
 export function scanMcpAndPartSummaries(
@@ -1143,7 +1146,7 @@ export function scanMcpAndPartSummaries(
       const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
       for (const server of parts.servers) {
         listed.add(server.id);
-        const rec = libraryServerRecord(generatedIndex, server, audit.approvals, active, native, audit.profiles);
+        const rec = libraryServerRecord(generatedIndex, server, audit.approvals, active, native, audit.profiles, audit.profilesError);
         records.push(rec);
         if (includeSummaries) {
           partSummaries.push({
@@ -2426,7 +2429,7 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
   if (!mcp) {
     // Check library packs directly and return as soon as the matching server part is found (skipping installed config scans).
     const packs = loadPacks(home);
-    const { profiles } = readProfiles(home);
+    const { profiles, error: profilesError } = readProfiles(home);
     const approvals = loadApprovals(home);
     const generatedIndex = buildGeneratedMcpIndex(home, homes, profiles);
     const inventory: Inventory = new Map();
@@ -2436,7 +2439,7 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
       for (const parts of packParts(filesRoot, pack, inventory, { allowPackageRunners })) {
         const found = parts.servers.find((s) => s.id === id);
         if (found) {
-          mcp = libraryServerRecord(generatedIndex, found, approvals, [], [], profiles);
+          mcp = libraryServerRecord(generatedIndex, found, approvals, [], [], profiles, profilesError);
           break outer;
         }
       }

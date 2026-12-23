@@ -9,6 +9,9 @@ import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerReco
 import type { CatalogSkill, HarnessSkillState, InstalledSkill, Member, Pack, PartItem, Profile } from "./model"
 import type { HubTab } from "./panel-state"
 
+// Said wherever the window would otherwise call a pack's part inactive: with no profiles read, that is not known.
+export const ACTIVE_UNKNOWN = "Your profiles could not be read, so Packdeck cannot tell whether it is active."
+
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
 export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>
@@ -524,7 +527,7 @@ export function mcpStateBadgeText(mcp: McpServerRecord): string | null {
   }
   if (mcp.refused || mcp.approvalStatus === "refused") return "Refused"
   if (mcp.approvalStatus === "allowed") {
-    return mcp.effectiveActive ? "Approved · active" : "Approved · inactive"
+    return mcp.effectiveActive ? "Approved · active" : mcp.profilesUnread ? "Approved · profiles not read" : "Approved · inactive"
   }
   if (mcp.approvalStatus === "changed") return "Changed · re-approve"
   if (mcp.approvalStatus === "still-active") return "Still active"

@@ -27,6 +27,7 @@ import { DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 
 import {
+  ACTIVE_UNKNOWN,
   canAddMcpToProfile,
   canApproveMcp,
   canDenyMcp,
@@ -266,7 +267,9 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
                     <div className="text-[11px] text-muted-foreground">
                       {mcp.activeInProfiles?.length
                         ? `Active in generated profile output: ${mcp.activeInProfiles.join(", ")}.`
-                        : "Approved, but not present in any generated profile output."}
+                        : mcp.profilesUnread
+                          ? `Approved. ${ACTIVE_UNKNOWN}`
+                          : "Approved, but not present in any generated profile output."}
                     </div>
                   ) : null}
                   {mcp.activeIn?.length ? (

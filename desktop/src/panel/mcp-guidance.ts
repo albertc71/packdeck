@@ -1,7 +1,7 @@
 // Pure, side-effect-free MCP connection troubleshooting guidance for the MCP Inspector.
 // Never launches an agent, probes endpoints, reads credentials, persists results, or infers live status.
 import type { HarnessId, McpServerRecord, McpTransportKind } from "../../../src/types.ts"
-import { mcpForAgent } from "./hub-shared.ts"
+import { ACTIVE_UNKNOWN, mcpForAgent } from "./hub-shared.ts"
 
 export const CONNECTION_NOT_CHECKED_LABEL = "Connection not checked" as const
 
@@ -92,7 +92,7 @@ function resolveAgentLabel(agent: HarnessId, labels?: Record<string, string>): s
 
 export function resolveMcpConfigScope(mcp: Pick<
   McpServerRecord,
-  "id" | "sourceKind" | "relativePath" | "declaredIn" | "activeInProfiles"
+  "id" | "sourceKind" | "relativePath" | "declaredIn" | "activeInProfiles" | "profilesUnread"
 >): McpConfigScope {
   if (mcp.sourceKind === "library") {
     if (mcp.declaredIn) {
@@ -110,7 +110,9 @@ export function resolveMcpConfigScope(mcp: Pick<
       label: "Library pack",
       detail: profiles.length > 0
         ? `Stored in a library pack. Packdeck emits approved entries into generated profile plugin output for: ${profiles.join(", ")} (not directly into ~/.claude.json, .mcp.json, or config.toml).`
-        : "Stored in a library pack, not placed in a user or project MCP config file or active profile plugin output.",
+        : mcp.profilesUnread
+          ? `Stored in a library pack, not placed in a user or project MCP config file. ${ACTIVE_UNKNOWN}`
+          : "Stored in a library pack, not placed in a user or project MCP config file or active profile plugin output.",
     }
   }
 
@@ -157,7 +159,7 @@ export function resolveMcpConfigScope(mcp: Pick<
 
 export function resolveMcpConfigState(mcp: Pick<
   McpServerRecord,
-  "sourceKind" | "enabled" | "stashed" | "readOnlyReason" | "approvalStatus" | "refused" | "effectiveActive" | "activeInProfiles"
+  "sourceKind" | "enabled" | "stashed" | "readOnlyReason" | "approvalStatus" | "refused" | "effectiveActive" | "activeInProfiles" | "profilesUnread"
 >): McpConfigState {
   if (mcp.sourceKind === "library") {
     if (mcp.refused || mcp.approvalStatus === "refused") {
@@ -191,6 +193,9 @@ export function resolveMcpConfigState(mcp: Pick<
             ? `Exact bytes approved and emitted into active profile output (${profiles.join(", ")}). The agent's live connection has not been checked.`
             : "Exact bytes approved and emitted into active output. The agent's live connection has not been checked.",
         }
+      }
+      if (mcp.profilesUnread) {
+        return { configured: false, label: "Approved · profiles not read", detail: `Exact bytes approved. ${ACTIVE_UNKNOWN}` }
       }
       return {
         configured: false,
