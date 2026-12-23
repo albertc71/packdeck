@@ -287,7 +287,7 @@ export function CoverageMatrixView({
     else actions.toggleCommand(target.id, nextEnabled)
   }
 
-  const undetectedCount = agents.filter((a) => !a.paused && !a.folderFound && a.id !== "custom").length
+  const undetectedCount = agents.filter((a) => !a.paused && !a.folderFound && !a.folderClosed && a.id !== "custom").length
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="coverage-matrix-view">
@@ -388,19 +388,19 @@ export function CoverageMatrixView({
                       key={col.id}
                       scope="col"
                       data-matrix-harness={col.id}
-                      title={`${col.display}${col.detected ? " (detected)" : " (not found)"}`}
+                      title={`${col.display}${col.detected ? " (detected)" : col.closed ? " (Packdeck cannot open its folder)" : " (not found)"}`}
                       className="min-w-[84px] border-b border-l px-2 py-2 text-center align-middle"
                     >
                       <div className="flex flex-col items-center gap-1">
                         <div className="flex items-center gap-1">
                           <i
                             aria-hidden="true"
-                            className={`size-1.5 shrink-0 rounded-full ${col.detected ? "bg-success" : "bg-muted-foreground/35"}`}
+                            className={`size-1.5 shrink-0 rounded-full ${col.detected ? "bg-success" : col.closed ? "bg-warning" : "bg-muted-foreground/35"}`}
                           />
                           <HarnessIcon harness={col.id} className="size-3.5 shrink-0" />
                           <span className="text-[11px] font-semibold text-foreground">{col.label}</span>
                         </div>
-                        {!col.detected ? <span className="text-[9.5px] font-normal text-muted-foreground">Not found</span> : null}
+                        {!col.detected ? <span className="text-[9.5px] font-normal text-muted-foreground">{col.closed ? "Can't open" : "Not found"}</span> : null}
                       </div>
                     </th>
                   ))}
@@ -439,7 +439,7 @@ export function CoverageMatrixView({
                         </div>
                       </th>
                       {columns.map((col) => {
-                        const cell = row.cells[col.id] ?? notApplicableCell(col.display)
+                        const cell = row.cells[col.id] ?? notApplicableCell(col.display, col.closed)
                         return (
                           <MatrixCellView
                             key={col.id}

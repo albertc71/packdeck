@@ -5,6 +5,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES } from "./harness-registry.ts";
 import { readClaudeOverrides } from "./harness-state.ts";
 import { computeLoadout } from "./loadout.ts";
+import { insideSource } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
@@ -215,14 +216,16 @@ function readSkill(harness: HarnessId, folder: string, name: string, override: u
 
 export function computeTriggerTest(homes: Homes, home: string, request: string, options: { agent?: string; expect?: string } = {}): TriggerReport {
   const loadout = computeLoadout(homes, home);
-  const usable = loadout.agents.filter((agent) => agent.folderFound && !agent.paused);
+  // An agent whose folder is closed stays in, so its skills count as unread and fail an expectation instead of letting
+  // it pass on another agent.
+  const usable = loadout.agents.filter((agent) => (agent.folderFound || agent.folderClosed) && !agent.paused);
   if (options.agent !== undefined && !usable.some((agent) => agent.harness === options.agent)) {
     const known = HARNESSES.some((spec) => spec.id === options.agent);
     throw new PackdeckError(`${known ? `${options.agent} is not set up here, or is paused` : `no agent is called ${options.agent}`}; agents to test here: ${usable.map((agent) => agent.harness).join(", ") || "none"}`);
   }
   const overrides = readClaudeOverrides(path.join(homes.claude, "settings.json"));
   const warnings = new Set(loadout.warnings.map(({ path: at, message }) => (at === undefined || message.includes(at) ? message : `${at}: ${message}`)));
-  const failedIn = (root: string): string[] => loadout.warnings.flatMap(({ path: at }) => at !== undefined && (at === root || at.startsWith(root + path.sep)) ? [at] : []);
+  const failedIn = (root: string): string[] => loadout.warnings.flatMap(({ path: at }) => at !== undefined && (insideSource(at, root) || insideSource(root, at)) ? [at] : []);
   const agents: TriggerAgent[] = [];
   const expectation: ExpectationInput[] = [];
   for (const agent of usable) {
@@ -231,7 +234,7 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     const skills: TriggerSkill[] = [];
     // A listed skill whose file failed is named by itself, also when it is not active: the name that decided so may be out of date.
     const listed = new Map(entries.map((entry) => [path.join(entry.sourcePath, "SKILL.md"), entry.sourceLabel]));
-    const unread = new Set(homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map((at) => listed.get(at) ?? `the ${root.id} skill folder`)));
+    const unread = new Set(agent.folderClosed ? ["its own folder"] : homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map((at) => listed.get(at) ?? `the ${root.id} skill folder`)));
     for (const entry of entries) {
       if (!entry.activeOnSession) continue;
       const skill = readSkill(agent.harness, entry.sourcePath, entry.name, agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined);
