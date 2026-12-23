@@ -108,8 +108,7 @@ function linkedSkills(t: TestContext) {
 // every switch and Restore a profile that holds the skill publishes it for each agent that lacks it, with the text its
 // SKILL.md leads to now and no hook that text declares, or names it as left out when that text cannot be read. Every
 // combination of the nine ways to reach a SKILL.md, a plain or linked skill folder, with or without another file, with or
-// without a hook, readable or not. A link whose file was deleted is outside the rule and not tried: the scan lists no
-// skill there, so a profile meets it as a deleted skill.
+// without a hook, readable or not. The next test also takes away the file a link leads to.
 test("whether a skill's SKILL.md is a file or a link to one that exists, every switch and Restore publishes its current text without its hooks, or names the skill left out", (t) => {
   const { root, homes, installed, put, text, skills } = linkedSkills(t);
   put(path.join(installed, "code-review", "SKILL.md"), text("code-review", 0));
@@ -166,16 +165,13 @@ test("whether a skill's SKILL.md is a file or a link to one that exists, every s
 
 // Intent: a report that a saved profile published a skill without its SKILL.md, and did not say so, once a switch had moved
 // the skill's folder and its SKILL.md was a relative link. README.md, Profiles: a SKILL.md that is a link loads with the
-// text of the file it leads to, also after switching the skill off has moved its folder, and is named if that file is gone
-// while the skill is switched off.
+// text of the file it leads to, also after switching the skill off has moved its folder, and is named if that file is gone.
 //
 // Bounded check of one rule on the real engine: wherever switches, All off and Restore have put a skill's folder, each
 // saved profile that holds the skill publishes the text its SKILL.md led to while the skill was on, as that file is now,
-// or names the skill as left out when that file cannot be read or, while the skill is switched off, is gone, and calls no
-// link broken whose file is there. It covers every combination linkedSkills makes, in a profile that is on and one that is
-// off, through every step below. Switching a skill on or restoring it while its file is gone is outside the rule and not
-// tried: the scan lists no skill whose folder is in place and whose link leads nowhere.
-test("wherever a switch or Restore puts a skill's folder, each saved profile publishes the text its SKILL.md led to, or names the skill left out when that file cannot be read or is gone while the skill is off", (t) => {
+// or names the skill as left out when that file cannot be read or is gone, and calls no link broken whose file is there.
+// It covers every combination linkedSkills makes, in a profile that is on and one that is off, through every step below.
+test("wherever a switch or Restore puts a skill's folder, each saved profile publishes the text its SKILL.md led to, or names the skill left out when that file cannot be read or is gone", (t) => {
   const { root, homes, installed, put, text, skills } = linkedSkills(t);
   put(path.join(installed, "code-review", "SKILL.md"), text("code-review", 0));
   // Where a relative link would lead if it were followed from the place its folder is moved to.
@@ -190,18 +186,26 @@ test("wherever a switch or Restore puts a skill's folder, each saved profile pub
 
   const items = skills.map(({ name }) => ({ packId: "installed:claude", relativePath: name }));
   const codeReview = (enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled }).effects;
+  const switchThem = (enabled: boolean) => engine.toggleInstalledMany({ items, enabled }).effects;
   const steps: { what: string; act: () => string[]; away: boolean; gone?: boolean }[] = [
-    { what: "switch them off", act: () => engine.toggleInstalledMany({ items, enabled: false }).effects, away: true },
+    { what: "switch them off", act: () => switchThem(false), away: true },
     { what: "turn another profile on", act: () => engine.on("Empty").effects, away: true },
     { what: "turn it off with the linked files gone", act: () => engine.off("Empty").effects, away: true, gone: true },
     { what: "turn it on with them back", act: () => engine.on("Empty").effects, away: true },
     { what: "switch another skill off with them gone", act: () => codeReview(false), away: true, gone: true },
     { what: "switch it on with them back", act: () => codeReview(true), away: true },
-    { what: "switch them on", act: () => engine.toggleInstalledMany({ items, enabled: true }).effects, away: false },
+    { what: "switch them on", act: () => switchThem(true), away: false },
     { what: "switch them off for Kimi Code alone", act: () => engine.toggleInstalledMany({ items: items.map((item) => ({ ...item, harness: "kimi" as const })), enabled: false }).effects, away: true },
     { what: "switch all skills off", act: () => engine.allPacksOff().effects, away: true },
     { what: "restore", act: () => engine.restore(), away: false },
     { what: "turn the profile on after it", act: () => engine.on("Daily").effects, away: false },
+    { what: "switch another skill off with them gone and the skills on", act: () => codeReview(false), away: false, gone: true },
+    { what: "switch them off with them back", act: () => switchThem(false), away: true },
+    { what: "switch them on with them gone", act: () => switchThem(true), away: false, gone: true },
+    { what: "switch another skill on with them back", act: () => codeReview(true), away: false },
+    { what: "switch them off again", act: () => switchThem(false), away: true },
+    { what: "restore with them gone", act: () => engine.restore(), away: false, gone: true },
+    { what: "turn the profile on once Packdeck finds them again", act: () => { engine.scan(); return engine.on("Daily").effects; }, away: false },
   ];
   const moved = (name: string) => path.join(homes.packdeck, "disabled", "claude", name);
   // A file inside a plain skill folder moves with it.
@@ -209,11 +213,11 @@ test("wherever a switch or Restore puts a skill's folder, each saved profile pub
   for (const [index, { what, act, away: moves, gone }] of steps.entries()) {
     // Packdeck moves no skill it cannot read, so these files are closed once their folders are away.
     if (index === 1) for (const skill of skills) if (!skill.readable) denyRead(now(skill));
-    const taken = gone ? skills.map(now).filter((file) => path.basename(file) !== "SKILL.md") : [];
+    const taken = gone ? skills.filter((skill) => path.basename(skill.target) !== "SKILL.md") : [];
     for (const skill of skills) if (skill.readable || index === 0) fs.writeFileSync(now(skill), text(skill.name, index, skill.hook));
-    for (const file of taken) fs.renameSync(file, `${file}.gone`);
+    for (const skill of taken) fs.renameSync(now(skill), `${now(skill)}.gone`);
     const said = act();
-    for (const file of taken) fs.renameSync(`${file}.gone`, file);
+    for (const skill of taken) fs.renameSync(`${now(skill)}.gone`, now(skill));
     assert.deepEqual(said.filter((line) => line.includes("did not add") || (!gone && line.includes("broken symbolic link"))), [], what);
     for (const skill of skills) {
       const { name, script } = skill;
@@ -221,20 +225,23 @@ test("wherever a switch or Restore puts a skill's folder, each saved profile pub
       const away = moves && (skill.readable || index < 6);
       const file = now(skill);
       assert.equal(fs.existsSync(path.join(installed, name)), !away, `${name}, ${what}`);
-      const missing = taken.includes(file);
+      const missing = taken.includes(skill);
       for (const profile of ["Daily", "Weekly"]) {
         const label = `${name} in ${profile}, ${what}`;
         const lines = said.filter((line) => line.startsWith(`${profile}: left out the skill ${name} from installed:claude; `));
         if (readable && !missing) assert.deepEqual(lines, [], label);
         else {
           assert.equal(lines.length, 1, label);
-          // SKILL.md, the file that holds the text, or the link between them.
+          // SKILL.md, the file that holds the text, or the link between them; or, for a skill the scan no longer lists, the
+          // folder the profile holds it from.
           const shown = [file, path.join(root, "dotfiles", `${name}-current.md`), ...[installed, path.join(homes.packdeck, "disabled", "claude"), path.join(root, "shared")].map((folder) => path.join(folder, name, "SKILL.md"))];
-          assert.ok(shown.some((place) => lines[0].includes(`could not read ${place} (`)), `${label}: ${lines[0]}`);
+          assert.ok(shown.some((place) => lines[0].includes(`could not read ${place} (`)) || (missing && !away && lines[0].includes(`could not find or open it in ${installed}. `)), `${label}: ${lines[0]}`);
         }
         const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", `pd-${profile.toLowerCase()}`);
         for (const agent of ["codex", "antigravity", ...(away ? ["claude"] : [])]) {
-          const folders = ["skills", `${agent}-skills`].map((folder) => path.join(plugin, folder, name)).filter((folder) => fs.existsSync(folder));
+          const folders = ["skills", `${agent}-skills`].map((folder) => path.join(plugin, folder, name))
+            // Restore empties a folder it takes a skill out of, and leaves it.
+            .filter((folder) => fs.existsSync(folder) && fs.readdirSync(folder, { recursive: true, withFileTypes: true }).some((entry) => !entry.isDirectory()));
           assert.equal(folders.length, readable && !missing ? 1 : 0, `${label}, ${agent}`);
           for (const folder of folders) {
             const published = path.join(folder, "SKILL.md");
