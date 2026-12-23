@@ -10,7 +10,7 @@ import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError, readSwitches } from "./store.ts";
+import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, tomlMcpServerDefinition } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
@@ -990,7 +990,7 @@ export function createMcpAuditContext(homes: Homes, home: string): McpAuditConte
   const profiles = loadProfiles(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
-  const audited = activeCopies(home, homes, approvals, inventory, undefined, readSwitches(home));
+  const audited = activeCopies(home, homes, approvals, inventory);
   const takeovers = discoverTakeovers({ ...homes, inactiveAgents: [] }, packs);
   return { packs, profiles, approvals, inventory, audited, takeovers };
 }

@@ -3141,7 +3141,7 @@ export function openEngine(options: EngineOptions) {
       }
       const approvals = loadApprovals(options.home);
       const inventory: Inventory = new Map();
-      const audited = activeCopies(options.home, options.homes, approvals, inventory, undefined, readSwitches(options.home));
+      const audited = activeCopies(options.home, options.homes, approvals, inventory);
       const active = audited.filter((item) => !item.kept);
       // Pausing Packdeck’s editor does not turn off a separately installed native plugin.
       const takeovers = discoverTakeovers({ ...options.homes, inactiveAgents: [] }, packs);
