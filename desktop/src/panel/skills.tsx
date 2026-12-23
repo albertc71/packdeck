@@ -48,6 +48,7 @@ import {
   count,
   followsSwitch,
   hubTabShown,
+  keptInPlace,
   packSwitchState,
   NO_READER_NOTE,
   readerless,
@@ -431,6 +432,10 @@ function BatchToolbar({
   const unreadTargets = selectedItems
     .filter((item) => item.installed?.unreadable && !item.system && item.states.some((s) => !activeHarness || s.harness === activeHarness))
     .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
+  // The same for a skill whose folder Disable would have to move while a folder inside it is closed.
+  const heldTargets = selectedItems
+    .filter((item) => item.installed && keptInPlace(item.installed, activeHarness) && !installedItems.includes(item))
+    .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath, ...(activeHarness ? { harness: activeHarness } : {}) }))
   const batchLibraryOn = state.data?.batchLibrarySwitch !== "off"
   const libraryItems = selectedItems
     .filter((item) => !item.installed && !item.pack.libraryOnly && !item.system && (!activeHarness || item.harnesses.includes(activeHarness)))
@@ -515,7 +520,7 @@ function BatchToolbar({
           variant="outline"
           size="xs"
           disabled={busy || (installedTargets.length === 0 && activeLibraryTargets.length === 0)}
-          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...unreadTargets], activeLibraryTargets, false)}
+          onClick={() => actions.toggleSkillsBatch([...installedTargets, ...unreadTargets, ...heldTargets], activeLibraryTargets, false)}
         >
           Disable
         </Button>

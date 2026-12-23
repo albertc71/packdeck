@@ -3,7 +3,7 @@ import path from "node:path";
 import { HARNESSES } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { skillRootMeta } from "./paths.ts";
-import { unreadableDetail } from "./skills.ts";
+import { unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, loadSwitches } from "./store.ts";
 import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
 import type {
@@ -312,6 +312,9 @@ function quarantineState(
       canToggle: false,
     };
   }
+  // Said before the other reasons, because what the closed folder holds is not known. The agent still loads the skill.
+  const held = unopenedInsideDetail(skill);
+  if (held) return { harness, status: "on", detail: held, canToggle: false };
   if (linkedBy?.length) {
     return {
       harness,
