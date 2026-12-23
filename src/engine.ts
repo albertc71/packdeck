@@ -2314,6 +2314,11 @@ export function openEngine(options: EngineOptions) {
       const packs = loadPacks(options.home);
       const libraryPacks = packs.filter((p) => !p.id.startsWith("installed:") && !p.libraryOnly);
       if (libraryPacks.some((p) => p.skills.length)) libraryReaders();
+      const libraryOff = libraryPacks.flatMap((p) =>
+        p.skills.filter((s) => !s.system).map((s) => ({ name: s.name, packId: p.id, enabled: false })),
+      );
+      // The library half cannot be written without this file, and by then the installed half has moved its folders.
+      if (libraryOff.length > 0) loadState(options.home);
       const lookup = switchLookup();
       const inventory = lookup.inventory();
       const installedItems = inventory
@@ -2327,9 +2332,6 @@ export function openEngine(options: EngineOptions) {
         ? { clashes: clashes(options.home), commands: [], ...switched, effects: [...new Set([...(switched?.effects ?? []), ...left])] }
         : switched;
       const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
-      const libraryOff = libraryPacks.flatMap((p) =>
-        p.skills.filter((s) => !s.system).map((s) => ({ name: s.name, packId: p.id, enabled: false })),
-      );
       if (libraryOff.length === 0) {
         return installedReport ?? { clashes: clashes(options.home), effects: [], commands: [] };
       }
@@ -2373,7 +2375,11 @@ export function openEngine(options: EngineOptions) {
       }
       const installedTargets = skills.filter((skill) => skill.packId.startsWith("installed:"));
       const libraryTargets = skills.filter((skill) => !skill.packId.startsWith("installed:"));
-      if (libraryTargets.length) libraryReaders();
+      if (libraryTargets.length) {
+        libraryReaders();
+        // As in allPacksOff: the installed half moves folders before the library half needs this file.
+        loadState(options.home);
+      }
       const items = installedTargets.map((skill) => ({
         packId: skill.packId,
         relativePath: skill.relativePath ?? path.basename(skill.directory),
