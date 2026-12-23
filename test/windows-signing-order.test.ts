@@ -35,7 +35,7 @@ test('Windows signing accepts only the next allowlisted executable and skips kno
       if (index === next) assert.equal(classify(files[index], output, '0.2.0', next), names[index]);
       else assert.throws(() => classify(files[index], output, '0.2.0', next), /out-of-order/i);
     }
-    // The DLLs in Electron 45.6.1's win32-x64 archive. electron-builder passes each to the hook, and one unnamed here
+    // The DLLs in Electron 45.8.2's win32-x64 archive. electron-builder passes each to the hook, and one unnamed here
     // stops every release before the first signing request.
     for (const dll of ['d3dcompiler_47.dll', 'dxcompiler.dll', 'electron_wer.dll', 'ffmpeg.dll', 'vk_swiftshader.dll', 'vulkan-1.dll']) {
       assert.equal(classify(path.join(output, 'win-unpacked', dll), output, '0.2.0', next), 'skip');
