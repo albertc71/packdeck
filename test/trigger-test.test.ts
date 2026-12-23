@@ -146,13 +146,14 @@ test("a skill Codex may not pick by itself is not its route, though typing its n
   assert.equal(typed.expected?.passed, true);
 });
 
-test("an unreadable SKILL.md or skill folder is named, and --expect fails for the agent that reads it instead of passing on another", {
+test("an unreadable SKILL.md, skill folder or agent's own folder is named, and --expect fails for the agent that reads it instead of passing on another", {
   skip: (process.platform === "win32" && "POSIX access bits to deny reads") || (process.getuid?.() === 0 && "root reads files whatever their permissions"),
 }, (t) => {
   for (const [locked, unread, warning] of [
     ["release-notes/SKILL.md", "claude/release-notes", /^warning: \S+release-notes\/SKILL\.md: Could not read SKILL\.md: EACCES/m],
     ["release-notes", "the claude skill folder", /^warning: \S+skills\/release-notes: Could not open a folder in claude skills: EACCES/m],
     [".", "the claude skill folder", /^warning: \S+\.claude\/skills: Could not open a folder in claude skills: EACCES/m],
+    ["..", "the claude skill folder", /^warning: \S+\.claude: Could not open an agent's folder: EACCES/m],
   ] as const) {
     const home = scratch(t);
     fs.mkdirSync(path.join(home, ".codex"));

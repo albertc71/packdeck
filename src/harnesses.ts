@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { closedBy, closedWhileShowing, isShowing } from "./closed-folders.ts";
 import { blockedByPlainFile } from "./paths.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
@@ -44,6 +45,8 @@ export interface HarnessReport {
   // True when the harness's own folder, or a skill folder only it reads, is a folder on this computer; for an agent added
   // from a manifest, any skill folder the manifest names. Packdeck does not look for the program itself.
   folderFound: boolean;
+  // The folder that decides folderFound is closed, so Packdeck cannot tell what this agent has.
+  folderClosed?: true;
   settingsFile?: string;
   // switch says how Packdeck turns a skill in that root off for this harness: through the harness's settings, or by moving
   // the folder, which every harness that reads the root sees.
@@ -56,16 +59,22 @@ export const isFolder = (dir: string): boolean => {
   try {
     return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR" || isShowing()) return false;
     throw error;
   }
 };
 
+// While showing, a folder Packdeck cannot look inside does not make its agent found: what is shown for an agent comes
+// from the settings in there.
+export const isOpenFolder = (dir: string): boolean => isFolder(dir) && !closedWhileShowing(dir);
+
+const geminiCliFolder = (homes: Homes): string => homes.geminiCli ?? path.join(homes.userHome ?? path.dirname(homes.claude), ".gemini");
+
 // Antigravity keeps its own settings under ~/.gemini as well, so that folder alone does not show Gemini CLI was used
 // here; Gemini CLI's own settings.json or GEMINI.md beside it does.
 export function geminiCliFound(homes: Homes): boolean {
-  const folder = homes.geminiCli ?? path.join(homes.userHome ?? path.dirname(homes.claude), ".gemini");
-  return isFolder(folder) && ["settings.json", "GEMINI.md"].some((name) => fs.statSync(path.join(folder, name), { throwIfNoEntry: false })?.isFile() ?? false);
+  const folder = geminiCliFolder(homes);
+  return isOpenFolder(folder) && ["settings.json", "GEMINI.md"].some((name) => fs.statSync(path.join(folder, name), { throwIfNoEntry: false })?.isFile() ?? false);
 }
 
 // Harness-owned home directories outside settings-backed harnesses so hook-only or agent-only
@@ -95,6 +104,9 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
       return root ? [{ id, path: root.path, exists: isFolder(root.path), shared: shared.has(id), switch: spec.configRoots.includes(id) ? ("settings" as const) : ("folders" as const) }] : [];
     });
     const home = spec.settings && homes[spec.settings.home];
+    const deciding = spec.id === "gemini-cli" ? [geminiCliFolder(homes)] : spec.manifest ? roots.map((root) => path.dirname(root.path)) : ownHomeDirs(spec, homes);
+    // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
+    const folderFound = !blocked.has(spec.id) && !(home && closedWhileShowing(home)) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isOpenFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))));
     return {
       id: spec.id,
       label: spec.label,
@@ -103,8 +115,8 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
       hooks: spec.hooks, agents: spec.agents,
       infinitary: spec.infinitary,
       ...(spec.command ? { command: spec.command } : {}),
-      // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
-      folderFound: !blocked.has(spec.id) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest)))),
+      folderFound,
+      ...(!folderFound && deciding.some(closedBy) ? { folderClosed: true as const } : {}),
       ...(home && spec.settings ? { settingsFile: path.join(home, spec.settings.file) } : {}),
       roots,
     };

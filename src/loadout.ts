@@ -7,6 +7,7 @@ import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
+import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
@@ -188,9 +189,10 @@ export interface AgentLoadout {
   short: string;
   display: string;
   folderFound: boolean;
+  folderClosed?: true;
   paused: boolean;
   reload: string;
-  reloadStatus: "active" | "pending" | "paused" | "not-detected";
+  reloadStatus: "active" | "pending" | "paused" | "closed" | "not-detected";
   reloadDetail: string;
   reads: string[];
   workspaceDirsRead: string[];
@@ -1473,7 +1475,16 @@ function textPartToCommandEntry(
 
 // Strictly local, read-only calculation of every coding agent's effective session loadout and context cost.
 export function computeLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions = {}): LoadoutReport {
-  const warnings: LoadoutWarning[] = [];
+  return whileShowing(() => readLoadout(homes, home, options));
+}
+
+// The part of Node's message that holds the path is cut: blind-spots and the loadout print a warning's path first and
+// would show it twice, and the trigger test leaves its own path out when the message already holds it.
+const withoutPath = (error: Error): string => error.message.split(", ")[0];
+
+function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions): LoadoutReport {
+  const closed = closedAgentFolders(homes);
+  const warnings: LoadoutWarning[] = closed.map(({ path: folder, error }) => ({ path: folder, scope: "user", message: `Could not open an agent's folder: ${withoutPath(error)}` }));
   const readSkillCost = makeSkillCostReader(warnings);
   const paused = new Set(homes.inactiveAgents ?? []);
   const pendingSet = new Set(options.pendingReloads ?? []);
@@ -1509,16 +1520,15 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     try {
       installedSkills.push(...rootSkills(root, quarantine, {
         knownName: recordedName(home, root),
-        // The part of Node's message that holds the path is cut: blind-spots and the loadout print the warning's path first
-        // and would show it twice, and the trigger test leaves its own path out when the message already holds it.
-        unopened: (directory, error) => warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error.message.split(", ")[0]}` }),
+        unopened: (directory, error) => {
+          if (!insideClosed(closed, directory)) warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${withoutPath(error)}` });
+        },
       }));
     } catch (error) {
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
     }
   }
   const installedInventory = buildInstalledInventory(homes, home, installedSkills);
-  // An agent's own folder that cannot be opened still stops the hook scan.
   let hooks: ReturnType<typeof scanHooks> = [];
   try {
     hooks = scanHooks(homes, home);
@@ -1541,14 +1551,18 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
         ? "pending"
         : report.folderFound
           ? "active"
-          : "not-detected";
+          : report.folderClosed
+            ? "closed"
+            : "not-detected";
     const reloadDetail = isPaused
       ? "Paused in Plugins"
       : pendingReload
         ? `Pending: ${report.reload}`
         : report.folderFound
           ? `Ready (${report.reload} after changes)`
-          : "Agent folder not detected on this computer";
+          : report.folderClosed
+            ? "Packdeck could not open this agent's folder"
+            : "Agent folder not detected on this computer";
 
     const baseRaw: RawLoadoutEntry[] = [];
 
@@ -1708,6 +1722,7 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
       short: report.short,
       display: report.display,
       folderFound: report.folderFound,
+      ...(report.folderClosed ? { folderClosed: true as const } : {}),
       paused: isPaused,
       reload: report.reload,
       reloadStatus,

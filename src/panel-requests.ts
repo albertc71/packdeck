@@ -11,6 +11,7 @@ import type { RequestAsk } from "./threads.ts";
 import type { HookDialect, HookGuardrailInput } from "./hook-runner.ts";
 import { hookReach, mcpReach, skillDetails } from "./checks.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
+import { insideClosed } from "./closed-folders.ts";
 import { createSharedReads } from "./dedupe.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from "./types.ts";
@@ -296,10 +297,13 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
   };
   const { reads, snapshots } = options.memory ?? createSnapshotMemory();
   const readSnapshot = () => {
+    const closed = engine.closedAgentFolders();
     // Two skill roots can hold the same folder, which is named once.
-    const unopened = new Map<string, UnopenedFolder>();
+    const unopened = new Map<string, UnopenedFolder>(closed.map(({ path, error }) => [path, { path, code: error.code ?? "error", agentFolder: true }]));
     // Outside the shared reads, because taking the write lock can first finish an interrupted write.
-    const installed = engine.installed(undefined, (folder, { code }) => unopened.set(folder, { path: folder, code: code ?? "error" }));
+    const installed = engine.installed(undefined, (folder, { code }) => {
+      if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error" });
+    });
     return reads.during(() => {
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];

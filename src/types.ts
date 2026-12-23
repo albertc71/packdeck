@@ -18,10 +18,12 @@ export interface SkillRecord {
   unreadable?: string;
 }
 
-// A folder the skill scan could not look inside, with the system's error code.
+// A folder Packdeck could not look inside, with the system's error code.
 export interface UnopenedFolder {
   path: string;
   code: string;
+  // An agent's own folder, such as ~/.claude, rather than a skill folder inside one.
+  agentFolder?: true;
 }
 
 export interface PackRecord {

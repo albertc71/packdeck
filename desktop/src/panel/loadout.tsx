@@ -79,6 +79,7 @@ function reloadBadge(status: AgentLoadout["reloadStatus"]): { label: string; var
     case "active": return { label: "Current", variant: "success" }
     case "pending": return { label: "Reload needed", variant: "warning" }
     case "paused": return { label: "Paused", variant: "secondary" }
+    case "closed": return { label: "Can't open its folder", variant: "warning" }
     case "not-detected": return { label: "Not detected", variant: "outline" }
   }
 }
