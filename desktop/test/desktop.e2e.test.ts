@@ -935,7 +935,7 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
 
   const { page } = await launch(root, env);
   await addPack(page, team);
-  await tab(page, "Profiles");
+  await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
@@ -971,8 +971,9 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   await confirmImpactIfOpen(page);
   await leftOut("turning the profile that holds the skill off");
   assert.deepEqual(await states(), ["false", "true"]);
-  await page.getByRole("button", { name: "Profile actions" }).click();
-  await page.getByRole("menuitem", { name: "Turn off all profiles" }).click();
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("Turn off all profiles");
+  await page.getByRole("option", { name: /^Turn off all profiles/ }).click();
   await click(page, "Turn off profiles");
   await leftOut("turning all profiles off");
   assert.deepEqual(await states(), ["false", "false"]);
