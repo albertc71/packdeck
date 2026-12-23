@@ -394,6 +394,41 @@ test('a stage that outlives its limit fails even if it exits 0, and one with no 
   assert.deepEqual([control.timedOut, control.failed, control.status, fs.readFileSync(marker, 'utf8')], [false, false, 0, 'started']);
 });
 
+// A Windows round failed with EBUSY on the installed app's second start: the journey read the port file as soon as it
+// existed, while it was still open. The rule: whatever part of the file is written so far, and while Windows refuses to
+// share it, the journey keeps waiting, and it connects only to the address the app wrote in full.
+test('the journey takes the debugging address only once the port file is whole and can be read', async t => {
+  const { debuggerEndpoint } = await import('./endpoint.mjs');
+  const { tmpdir } = await import('node:os');
+  const folder = fs.mkdtempSync(`${tmpdir()}/endpoint-`);
+  t.after(() => fs.rmSync(folder, { recursive: true }));
+  const win = process.platform === 'win32';
+  // Chromium 156 opens the file with no sharing on Windows. libuv's UV_FS_O_EXLOCK does the same there, and Node has no
+  // name for it.
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | (win ? 0x10000000 : 0);
+  const written = '43481\n/devtools/browser/f3ae8531-8c80-4380-8eb4-3d3d677dbcd1'; // as Electron 45.6.1 wrote it
+  for (let cut = 0; cut <= written.length; cut++) {
+    const file = path.join(folder, `${cut}`);
+    let held;
+    const steps = [
+      () => {
+        held = fs.openSync(file, flags);
+        fs.writeSync(held, written.slice(0, cut));
+        if (win) assert.throws(() => fs.readFileSync(file), { code: 'EBUSY' });
+      },
+      () => {
+        fs.writeSync(held, written.slice(cut));
+        fs.closeSync(held);
+        held = undefined;
+      },
+    ];
+    // The wait asks whether the app still runs after each look that found no address, so the writer moves on exactly then.
+    const endpoint = await debuggerEndpoint(file, () => { steps.shift()(); return true; }, 1)
+      .finally(() => { if (held !== undefined) fs.closeSync(held); });
+    assert.equal(endpoint, 'ws://127.0.0.1:43481/devtools/browser/f3ae8531-8c80-4380-8eb4-3d3d677dbcd1', `cut at ${cut}`);
+  }
+});
+
 test('staged reads optional upgradeFrom only for Windows exe manifests', async t => {
   const { staged } = await import('./packages.mjs');
   const { tmpdir } = await import('node:os');
