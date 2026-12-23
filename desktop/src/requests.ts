@@ -8,6 +8,8 @@ export function shellLimit(env: NodeJS.ProcessEnv): number {
 
 export type Answer = { ok: true; value: unknown; notes?: string[] } | { ok: false; message: string; notes?: string[] };
 
+// How many paths one report names at most; a report that full may have left some out.
+export const MAX_PENDING_PATHS = 64;
 // What the engine process sends: an answer to a request, whether a program its AI work started may still run,
 // or a debounced filesystem change notification from the live watcher.
 export type FsChangeEvent = { paths: string[]; at: number; limited?: boolean; warning?: string };
