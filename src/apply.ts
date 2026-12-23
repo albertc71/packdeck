@@ -15,7 +15,7 @@ import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
-import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
+import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandResult, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -618,6 +618,8 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     const absent = (slug: string) => resolvedPlace(home) === homePlace && missingPlainly(path.join(plugins, slug), homePlace);
     const skipped: string[] = [];
     try {
+      // First, since it reads no pack: a pack that cannot be read stops the rewrite of the plugins still in use.
+      unrouted.push(...removeOrphanPlugins(homePlace, profiles, allows));
       writeProfilePlugins(homePlace, [], inventory, kept, { allows, absent, skipped, unverified, unfinished, notices: unrouted, profiles }, options.homes);
       rewritten = true;
     } finally {
@@ -2373,6 +2375,74 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
     });
 }
 
+// Takes away each generated plugin whose profile was deleted or renamed. Nothing writes such a plugin again, and Claude
+// Code runs the hooks it holds once a person turns it on there, whatever yeses stand. Called when a yes is taken back and
+// by Restore, never by a switch. Returns a line for each plugin removed or left. A failure is named and does not stop the
+// caller, except inside a change set, which has to roll back a removal it began. A file added to a plugin while it is
+// checked is seen by one more look just before the plugin moves; like Restore's, that look is not a lock.
+export function removeOrphanPlugins(home: string, profiles: Profile[] = loadProfiles(home), allows?: (slug: string, place: string) => RouteCause | null): string[] {
+  const base = placeKey(home);
+  const plugins = path.join(base, "generated", "marketplace", "plugins");
+  const plain = plainUnder(base);
+  const route = (slug: string, place: string): RouteCause | null => {
+    if (allows) return allows(slug, place);
+    try {
+      plain(place);
+      return null;
+    } catch {
+      return "link";
+    }
+  };
+  let names: string[];
+  try {
+    const cause = route("", plugins);
+    if (cause !== null) throw new RouteChanged("", cause);
+    names = fs.readdirSync(plugins);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    return [`Packdeck did not look for plugins of deleted profiles in ${plugins}: ${error instanceof RouteChanged ? ROUTE_CAUSES[error.cause] : errorMessage(error)}`];
+  }
+  const used = new Set(profiles.map((profile) => pluginSlug(profile.name)));
+  const orphans = names.filter((name) => isPluginSlug(name) && !used.has(name));
+  if (orphans.length === 0) return [];
+  return changeForUndo(base, path.join(base, "generated"), () => orphans.map((slug) => {
+    const folder = path.join(plugins, slug);
+    const left = (cause: RouteCause) => `Packdeck left ${folder} as it is: no profile uses it any more, but ${ROUTE_CAUSES[cause]}, so it may still hold hooks or tool servers`;
+    const check = (place: string) => {
+      const refused = route(slug, place);
+      if (refused !== null) throw new RouteChanged(slug, refused);
+    };
+    const observed = new Map<string, string>();
+    const cause = orphanTrouble(base, slug, folder, check, observed);
+    if (cause !== null) return left(cause);
+    const confirm = () => {
+      if (!unchangedSince(observed, check)) throw new RouteChanged(slug, "foreign");
+    };
+    if (pluginWriteActive()) {
+      replacePluginPath(folder, undefined, { confirm });
+      replacePluginPath(publishedRecord(base, slug));
+    } else {
+      // Moved out of the marketplace in one step: a folder deleted in place and stopped part way no longer matches its
+      // record, so no later run would take the rest.
+      const aside = path.join(base, "generated", `.${slug}.removed-${randomBytes(6).toString("hex")}`);
+      try {
+        confirm();
+        fs.renameSync(folder, aside);
+      } catch (error) {
+        if (error instanceof RouteChanged) return left(error.cause);
+        return `Packdeck could not remove ${folder}, which no profile uses any more (${errorMessage(error)}), so it may still hold hooks or tool servers`;
+      }
+      try {
+        replacePluginPath(publishedRecord(base, slug));
+        removeTree(aside, true);
+      } catch (error) {
+        return `Packdeck took ${folder}, which no profile uses any more, out of its marketplace but could not delete all of it (${errorMessage(error)}); what is left is in ${aside}, where no agent looks for plugins`;
+      }
+    }
+    return `Packdeck removed ${folder}, the plugin it generated for a profile that was deleted or renamed`;
+  }));
+}
+
 // Whether a path is a plugin output an agent may load: a generated plugin's folder, or a folder in Grok Build's plugins.
 export function pluginOutput(home: string, options: ApplyOptions, file: string): boolean {
   const place = path.resolve(file);
@@ -2937,6 +3007,28 @@ function publishedAsWritten(home: string, slug: string, folder: string, check: (
     return true;
   } catch {
     return false;
+  }
+}
+
+// Why the folder at the plugin name of a deleted profile cannot be taken as what Packdeck published there, or null when it
+// can. Names and bytes decide, not the identities the record also lists: a change set puts a copy in place of the whole
+// generated folder, and a plugin no profile writes again keeps the copy's identities. Removing a folder that holds exactly
+// the bytes Packdeck wrote loses nothing else. Fills observed as checkPublished does.
+function orphanTrouble(home: string, slug: string, folder: string, check: (place: string) => void, observed: Map<string, string>): RouteCause | null {
+  try {
+    const record = loadPublished(home, slug, check);
+    if (record === null) return "foreign";
+    const files: Published["files"] = new Map();
+    for (const [name, alternatives] of record.files) {
+      const stat = fs.lstatSync(path.join(folder, ...name.split("/")), { bigint: true, throwIfNoEntry: false });
+      // A Restore stopped part way lists what a name held beside what it was to hold.
+      files.set(name, stat === undefined ? alternatives : alternatives.filter((one) => !isWrote(one) || BigInt(one.len) === stat.size).map((one) => (isWrote(one) ? { ...one, made: madeOf(stat) } : one)));
+    }
+    const unknown: string[] = [];
+    checkPublished(folder, { instance: null, files, dirs: new Map([...record.dirs.keys()].map((dir) => [dir, null])) }, check, observed, unknown);
+    return unknown.length === 0 ? null : "foreign";
+  } catch (error) {
+    return error instanceof RouteChanged ? error.cause : error instanceof OverBudget ? "budget" : "foreign";
   }
 }
 
