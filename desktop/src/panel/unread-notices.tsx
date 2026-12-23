@@ -1,7 +1,7 @@
 // Names each folder Packdeck could not open and each installed SKILL.md it could not read, above what it could.
 import { TriangleAlertIcon } from "@/components/icons"
 
-import { count, type InstalledSkill } from "./model"
+import { count, keptInPlace, type InstalledSkill } from "./model"
 import { usePanel } from "./panel-state"
 
 export const skillFile = (skill: Pick<InstalledSkill, "directory">) =>
@@ -9,7 +9,7 @@ export const skillFile = (skill: Pick<InstalledSkill, "directory">) =>
 
 const reason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
 
-function UnreadNotice({ label, title, detail, items }: { label: string; title: string; detail: string; items: Array<{ key: string; path: string; code: string }> }) {
+function UnreadNotice({ label, title, detail, items }: { label: string; title: string; detail: string; items: Array<{ key: string; path: string; code: string; keeps?: string }> }) {
   return (
     <section
       aria-label={label}
@@ -25,7 +25,7 @@ function UnreadNotice({ label, title, detail, items }: { label: string; title: s
           {items.map((item) => (
             <li key={item.key} className="[overflow-wrap:anywhere]">
               <span className="font-mono">{item.path}</span>
-              <span className="text-muted-foreground">{` (${reason(item.code)})`}</span>
+              <span className="text-muted-foreground">{` (${reason(item.code)})${item.keeps ? `, so Packdeck does not move ${item.keeps}` : ""}`}</span>
             </li>
           ))}
         </ul>
@@ -53,6 +53,7 @@ export function UnreadNotices() {
   const { state, installed } = usePanel()
   const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder)
   const skills = installed.filter((skill) => skill.unreadable)
+  const held = installed.filter((skill) => keptInPlace(skill))
   return (
     <>
       {folders.length ? (
@@ -60,7 +61,11 @@ export function UnreadNotices() {
           label="Skill folders Packdeck could not open"
           title={`${count(folders.length, "skill folder")} could not be opened.`}
           detail={`Any skill inside ${folders.length === 1 ? "it" : "them"} is missing from this list.`}
-          items={folders.map((folder) => ({ key: folder.path, ...folder }))}
+          items={folders.map((folder) => ({
+            key: folder.path,
+            ...folder,
+            keeps: held.filter((skill) => skill.unopenedInside!.some((inside) => inside.path === folder.path)).map((skill) => skill.name).join(" and "),
+          }))}
         />
       ) : null}
       {skills.length ? (

@@ -5,7 +5,7 @@ import { activeLinkTargets } from "./harness-state.ts";
 import { insideRoot, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
-import { listSkillFiles, unreadableDetail } from "./skills.ts";
+import { listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, QuarantineEntry, SkillRecord } from "./types.ts";
 
@@ -80,6 +80,8 @@ export function quarantineSkill(
   confirm();
   const targets = activeLinkTargets(allSkills);
   if (!skill.isSymlink) {
+    const held = unopenedInsideDetail(skill);
+    if (held) throw new PackdeckError(held);
     const norm = process.platform === "win32" ? path.resolve(skill.directory).toLowerCase() : path.resolve(skill.directory);
     const linkedBy = targets.get(norm);
     if (linkedBy?.length) {
