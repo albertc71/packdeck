@@ -171,9 +171,9 @@ async function main(): Promise<void> {
   }
 }
 
-// Each list names the saved files it depends on that could not be read: without the switches or state.json it cannot tell
-// what Packdeck switched off from what someone else did, and without the profiles it leaves out what they hold. Its JSON
-// has no place for the reason, so it goes to the error output.
+// Each command that prints a list, or one item's record, names the saved files it depends on that could not be read:
+// without the switches or state.json it cannot tell what Packdeck switched off from what someone else did, and without the
+// profiles it leaves out what they hold. The JSON has no place for the reason, so it goes to the error output.
 function nameUnread(...reads: Array<(home: string) => { error?: string }>): void {
   const home = homesFromEnv(process.env).packdeck;
   for (const read of reads) {
@@ -675,11 +675,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(ids[0], `hooks ${action} needs a hook id`);
       if (ids.length === 1) {
         const result = engine.toggleHook(id, action === "on", harness);
+        nameUnread(readProfiles, readState);
         emit(result);
         printReport({ effects: [...result.effects, ...result.notices] });
         return;
       }
       const result = engine.toggleHooksMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
+      nameUnread(readProfiles, readState);
       emit(result);
       printReport({ effects: [...result.effects, ...result.notices] });
       return;
@@ -688,6 +690,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(positionalArgs(rest.slice(1))[0], "hooks read needs a hook id");
       const result = engine.readHook(id);
       if (asJson) {
+        nameUnread(readProfiles, readState);
         emit(result);
       } else {
         process.stdout.write(result.content.endsWith("\n") ? result.content : `${result.content}\n`);
@@ -825,7 +828,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     if (action === "read") {
-      emit(engine.readMcpServer(required(rest[1], "mcp read needs an MCP server id")));
+      const result = engine.readMcpServer(required(rest[1], "mcp read needs an MCP server id"));
+      nameUnread(readProfiles, readState);
+      emit(result);
       return;
     }
     if (action === "on" || action === "off") {
@@ -839,6 +844,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         throw new PackdeckError(`cannot toggle library MCP server ${id} via mcp ${action}; use \`packdeck parts ${action === "on" ? "allow" : "deny"} ${id}\` instead`);
       }
       const res = engine.toggleMcpServer(id, action === "on", flag(rest, "--harness") as HarnessId | undefined);
+      nameUnread(readProfiles, readState);
       emit(res);
       return;
     }
@@ -871,12 +877,16 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     if (action === "read") {
-      emit(engine.readCommand(required(rest[1], "commands read needs a command id")));
+      const result = engine.readCommand(required(rest[1], "commands read needs a command id"));
+      nameUnread(readProfiles);
+      emit(result);
       return;
     }
     if (action === "on" || action === "off") {
       const id = required(rest[1], `commands ${action} needs a command id`);
-      emit(engine.toggleCommand(id, action === "on"));
+      const result = engine.toggleCommand(id, action === "on");
+      nameUnread(readProfiles);
+      emit(result);
       return;
     }
     throw new PackdeckError("commands needs list, read <id>, on <id>, or off <id>");
@@ -916,11 +926,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(ids[0], `agents ${action} needs an agent id`);
       if (ids.length === 1) {
         const result = engine.toggleAgent(id, action === "on", harness);
+        nameUnread(readState);
         emit(result);
         printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
         return;
       }
       const result = engine.toggleAgentsMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
+      nameUnread(readState);
       emit(result);
       printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
       return;
@@ -929,6 +941,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(positionalArgs(rest.slice(1))[0], "agents read needs an agent id");
       const result = engine.readAgent(id);
       if (asJson) {
+        nameUnread(readState);
         emit(result);
       } else {
         process.stdout.write(result.content.endsWith("\n") ? result.content : `${result.content}\n`);

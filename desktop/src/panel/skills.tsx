@@ -657,6 +657,7 @@ function SkillSwitch({ item, latestActions }: SkillProps) {
       <PanelSwitch
         checked={item.isOn}
         allowedOnly={!item.installed && item.isOn && !item.activeInProfile}
+        profilesUnread={item.activeInProfile === undefined}
         focusKey={`skill-switch:${item.key}`}
         label={item.canToggle ? switchLabel(`Toggle ${item.name}`, item.copies, item.packId, item.reach) : `Toggle ${item.name}`}
         disabled={busy || !item.canToggle}

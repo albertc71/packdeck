@@ -283,6 +283,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
             {r.draft ? null : <PanelSwitch
               checked={skillEnabled}
               allowedOnly={librarySkill && skillEnabled && !activeInProfile}
+              profilesUnread={Boolean(profilesError)}
               label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill), r.pack, reach)}
               disabled={busy || Boolean(installedMatch?.system) || Boolean(installedMatch && readerless(installedMatch) && !installedMatch.quarantined)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
