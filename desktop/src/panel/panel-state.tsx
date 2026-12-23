@@ -7,8 +7,9 @@ import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
+import { NO_FILTERS, type LibraryFilters } from "./library-model"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
@@ -50,18 +51,6 @@ export const shownView = (state: { view: View; confirmRestore: boolean; data: { 
 export type HubTab = "skills" | "hooks" | "agents" | "mcp" | "commands" | "native-plugins" | "instructions"
 export type SkillsMode = "packs" | "all"
 export type SkillsLayout = "grid" | "list" | "matrix"
-export type Filter = "all" | "github" | "installed" | "overrides"
-export type InstalledStatusFilter = "all" | "on" | "off" | "external-off" | "quarantined"
-export type SkillsSourceFilter = "all" | "installed" | "github" | "local"
-export type HookSourceFilter = "all" | "installed" | "library" | "policy"
-export type HookStatusFilter = "all" | "on" | "off" | "needs-approval" | "quarantined-or-stashed" | "enforced" | "duplicate"
-export type AgentSourceFilter = "all" | "installed" | "library"
-export type AgentStatusFilter = "all" | "on" | "off" | "quarantined" | "duplicate"
-export type McpSourceFilter = "all" | "installed" | "library"
-export type McpTransportFilter = "all" | McpTransportKind
-export type McpStatusFilter = "all" | "on" | "off" | "needs-approval" | "refused" | "stashed" | "duplicate"
-export type CommandSourceFilter = "all" | "installed" | "library"
-export type CommandStatusFilter = "all" | "on" | "quarantined" | "duplicate" | "collision"
 export type InspectorTab = "rendered" | "raw" | "files" | "agents" | "tags" | "overview" | "test-run" | "source" | "config"
 export type ReaderTarget =
   | { kind?: "skill"; pack: string; skill: string; studioKey?: string; relativePath?: string; from: View; key?: string; draft?: string }
@@ -87,32 +76,20 @@ export type State = {
   skillsMode: SkillsMode
   skillsLayout: SkillsLayout
   selected: string
-  pack: string
   target: string
-  search: string
-  filter: Filter
-  installedHarness: string
-  installedStatus: InstalledStatusFilter
-  skillsSource: SkillsSourceFilter
-  skillsTag: string
-  hookHarness: string
-  hookSource: HookSourceFilter
-  hookEvent: string
-  hookStatus: HookStatusFilter
-  hookTag: string
-  agentHarness: string
-  agentSource: AgentSourceFilter
-  agentStatus: AgentStatusFilter
-  agentTag: string
-  mcpHarness: string
-  mcpSource: McpSourceFilter
-  mcpTransport: McpTransportFilter
-  mcpStatus: McpStatusFilter
-  mcpTag: string
-  commandHarness: string
-  commandSource: CommandSourceFilter
-  commandStatus: CommandStatusFilter
-  commandTag: string
+  // What narrows the Library's list. They last while one type is open; another type has other tags and events.
+  filters: LibraryFilters
+  filtersOpen: boolean
+  // These stay as chosen when another type is opened.
+  onlyOn: boolean
+  picking: boolean
+  // The profile whose page sent the person here to add things to it.
+  addTo: string
+  showDetails: boolean
+  // How many plugins and instruction files the agents have, once read; the rest of the Library is in the snapshot.
+  typeCounts: { generation: number; plugins: number | null; instructions: number | null } | null
+  // The pack whose heading the Library scrolls to next, set by a control that names one pack.
+  packAim: string
   parts: PartItem[]
   partsError: string
   selectedKeys: string[]
@@ -238,14 +215,9 @@ export type SignIn = {
 
 // The panel counts as busy until its first snapshot arrives.
 const initial: State = {
-  data: null, unchecked: false, view: "profiles", hubTab: "skills", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "grid",
-  selected: "", pack: "", target: "", search: "", filter: "all",
-  installedHarness: "all", installedStatus: "all",
-  skillsSource: "all", skillsTag: "all",
-  hookHarness: "all", hookSource: "all", hookEvent: "all", hookStatus: "all", hookTag: "all",
-  agentHarness: "all", agentSource: "all", agentStatus: "all", agentTag: "all",
-  mcpHarness: "all", mcpSource: "all", mcpTransport: "all", mcpStatus: "all", mcpTag: "all",
-  commandHarness: "all", commandSource: "all", commandStatus: "all", commandTag: "all",
+  data: null, unchecked: false, view: "profiles", hubTab: "skills", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "list",
+  selected: "", target: "",
+  filters: NO_FILTERS, filtersOpen: false, onlyOn: false, picking: false, addTo: "", typeCounts: null, showDetails: false, packAim: "",
   parts: [],
   partsError: "",
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
@@ -257,6 +229,24 @@ const initial: State = {
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
   ask: { current: null, list: [], text: "", library: true, attachment: "", shown: null, pasted: "", refused: "" }, routeHistory: null,
   plan: { current: null, list: [], text: "", shown: null, pasted: "", refused: "" }, askDock: false,
+}
+
+const SHOW_DETAILS_KEY = "packdeck-show-details"
+function savedShowDetails() {
+  try { return localStorage.getItem(SHOW_DETAILS_KEY) === "on" } catch { return false }
+}
+
+const openType = (s: State, hubTab: HubTab): Partial<State> =>
+  hubTab === s.hubTab ? {} : { hubTab, selectedKeys: [], filters: NO_FILTERS, filtersOpen: false }
+
+function createTextStore() {
+  let text = ""
+  const listeners = new Set<() => void>()
+  return {
+    get: () => text,
+    set: (next: string) => { text = next; for (const listener of listeners) listener() },
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+  }
 }
 
 type Patch = Partial<State> | ((state: State) => Partial<State>)
@@ -312,9 +302,9 @@ export async function applyChecked(change: ChangeSet) {
 }
 
 function usePanelState() {
-  const [state, setState] = React.useState(initial)
-  // The input owns keystrokes locally. Remember them across navigation without flushing the entire panel.
-  const installedSearch = React.useRef("")
+  const [state, setState] = React.useState<State>(() => ({ ...initial, showDetails: savedShowDetails() }))
+  // Kept outside React's state, so typing in the search box draws the Library alone, and leaving it keeps the words.
+  const [librarySearch] = React.useState(createTextStore)
   const readSeq = React.useRef(0)
   const refreshSeq = React.useRef(0)
   // Every change is drawn before the event that made it returns, as the hand-built panel did: a button that opens a
@@ -463,11 +453,7 @@ function usePanelState() {
     return {
       ...s,
       ...patch,
-      ...(shouldResetHarness(s.installedHarness) ? { installedHarness: "all" } : {}),
-      ...(shouldResetHarness(s.hookHarness) ? { hookHarness: "all" } : {}),
-      ...(shouldResetHarness(s.agentHarness) ? { agentHarness: "all" } : {}),
-      ...(shouldResetHarness(s.mcpHarness) ? { mcpHarness: "all" } : {}),
-      ...(shouldResetHarness(s.commandHarness) ? { commandHarness: "all" } : {}),
+      ...(shouldResetHarness(s.filters.agent) ? { filters: { ...s.filters, agent: "all" } } : {}),
     }
   }
   const run = React.useCallback(async (action: () => unknown, activity = "Working…", undo?: Undo, undoText?: (data: Snapshot) => string) => {
@@ -877,7 +863,7 @@ function usePanelState() {
       set((s) => ({
         view,
         ...(mode ? { skillsMode: mode } : {}),
-        ...(nextHubTab ? { hubTab: nextHubTab, ...(nextHubTab !== s.hubTab ? { selectedKeys: [] } : {}) } : {}),
+        ...(nextHubTab ? openType(s, nextHubTab) : {}),
         reader: null,
         confirmPack: "",
         confirmRestore: false,
@@ -886,7 +872,19 @@ function usePanelState() {
         ...(view === "profiles" ? { profileOpen: "" } : {}),
       }))
     },
-    setHubTab: (hubTab: HubTab) => set({ hubTab, selectedKeys: [], confirmPack: "" }),
+    setHubTab: (hubTab: HubTab) => set((s) => ({ ...openType(s, hubTab), confirmPack: "" })),
+    // Opens the Library at one pack's heading. Whatever narrows the list could hide that pack, so it is cleared.
+    showPack: (pack: string, also: Partial<State> = {}) => {
+      librarySearch.set("")
+      set((s) => ({
+        view: "skills", hubTab: "skills", selectedKeys: [], picking: false, addTo: "", skillsMode: "packs", skillsLayout: s.skillsLayout === "matrix" ? "list" : s.skillsLayout,
+        filters: NO_FILTERS, filtersOpen: false, onlyOn: false, packAim: pack, confirmPack: "", reader: null, ...also,
+      }))
+    },
+    setShowDetails: (showDetails: boolean) => {
+      try { localStorage.setItem(SHOW_DETAILS_KEY, showDetails ? "on" : "off") } catch { /* It lasts until the window closes. */ }
+      set({ showDetails })
+    },
     toggleProfile: (name: string, nextEnabled: boolean, preview = false, notes?: string[]) => {
       const profile = profileFor(name)
       const projected = switchClashes(profiles, [{ name, enabled: nextEnabled }], allClashes, clashes, false)
@@ -1553,7 +1551,7 @@ function usePanelState() {
     },
     startAdd: () => set({ addOpen: true, addThread: "", reader: null }),
     startCaptureProfile: () => set({ view: "profiles", captureProfileOpen: true, profileOpen: "", create: false, reader: null }),
-    scan: () => void run(async () => { forgetDescriptions(); const result = await request("packdeck.scan"); set({ view: "skills", hubTab: "skills", selectedKeys: [], reader: null }); return result }, "Scanning agent skill folders"),
+    scan: () => void run(async () => { forgetDescriptions(); const result = await request("packdeck.scan"); set((s) => ({ view: "skills", ...openType(s, "skills"), selectedKeys: [], reader: null })); return result }, "Scanning agent skill folders"),
     refresh: () => void run(async () => { forgetDescriptions(); return await request("packdeck.scan") }, "Refreshing and scanning agent skill folders"),
   }
 
@@ -1611,7 +1609,7 @@ function usePanelState() {
   }, [state.busy, state.data, state.profileImpact, state.confirmOff, dispatchTrayCommand])
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
-    state, set, keep, run, showLastLibrary, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
+    state, set, keep, run, showLastLibrary, actions, latestActions, librarySearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
     agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, skillsLoaded: state.data?.skillsLoaded, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, allClashes, needs, needsProfilePreview, undoOf, recentRoutes,
   }
 }
@@ -1631,16 +1629,6 @@ export function PanelProvider({ children }: { children: React.ReactNode }) {
     </PanelContext.Provider>
   )
 }
-// A list that shows its first row because the chosen one is hidden or gone makes that row the choice, as the
-// hand-built panel did, so clearing a search or filter later does not jump back to the hidden one. A choice missing
-// from the snapshot while a request runs is the pack or profile that request just added, which only its new snapshot
-// carries, so it is left alone until the request is in; a choice the snapshot has is settled at once, busy or not.
-export function useKeepShown(field: "pack" | "selected", shown: string | undefined, known: boolean) {
-  const { state, keep } = usePanel()
-  const chosen = state[field], waiting = state.busy && !known
-  React.useLayoutEffect(() => { if (!waiting && shown !== undefined && chosen !== shown) keep({ [field]: shown }) }, [field, shown, chosen, waiting, keep])
-}
-
 // The description a Library row shows for a skill, once its read has answered.
 export function useDescription(pack: string, skill: string, relativePath?: string, studioKey?: string): string | undefined {
   const { descriptions, subscribeDescriptions } = React.useContext(DescriptionContext)!

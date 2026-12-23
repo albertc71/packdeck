@@ -21,7 +21,7 @@ import { Plugins } from "./plugins"
 import { ProfileImpact } from "./profile-impact"
 import { Live } from "./live-reply"
 import { PanelSidebar, ViewHead } from "./shell"
-import { Skills } from "./skills"
+import { Library } from "./library"
 import { BottomMessage } from "./undo"
 import { SwitchOffAnyway } from "./switch-off-anyway"
 
@@ -129,7 +129,7 @@ function CommandPalette() {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff || state.terminalTarget) return
       if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen && !state.terminalTarget) {
-        const search = document.querySelector<HTMLInputElement>("#skills-search, #input-search")
+        const search = document.querySelector<HTMLInputElement>("#skills-search")
         if (search) {
           event.preventDefault()
           search.focus()
@@ -255,7 +255,7 @@ function Panel() {
           <main id="content" className="flex min-h-0 min-w-0 flex-1">
             {state.busy && !state.data ? (
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
-            ) : shown === "profiles" ? <Home /> : shown === "skills" ? <Skills /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
+            ) : shown === "profiles" ? <Home /> : shown === "skills" ? <Library /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
           </main>
           {docked && state.data ? <AskDock /> : null}
         </div>

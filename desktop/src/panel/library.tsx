@@ -1,279 +1,253 @@
-// Library: the packs, filtered and searched, beside the chosen pack's skills.
+// Library: one search box, one View button and one button for each type the person has, above the rows.
 import * as React from "react"
 
-import { HarnessIcon } from "@/components/harness-icons"
-import { LockIcon, PlusIcon } from "@/components/icons"
-import { Badge } from "@/components/ui/badge"
+import { LayoutGridIcon, LibraryIcon, ListIcon, PlusIcon, RefreshCwIcon, SearchIcon, SlidersHorizontalIcon, Table2Icon, TagIcon, XIcon } from "@/components/icons"
+import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import { Card } from "@/components/ui/card"
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
-import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
+import {
+  DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
 
-import { installedOn, isUpdatablePack, lockReasons, omissionLabel, omissionReason, profileActivity } from "./hub-shared"
-import { agentName } from "../../../src/harness-registry"
-import { agentList, count, grokOnly, inProfile, installedPackInfo, isWholePackMember, keptWhy, NO_READER_NOTE, packSearchHaystack, packSwitchState, packTitle, readerless, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
-import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
-import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
+import { CoverageMatrixView } from "./coverage-matrix-view"
+import { contentsOf } from "./home-model"
+import { MEDIUM, MENU, MENU_ITEM, ScreenHeading } from "./home-parts"
+import { agentTagKey, commandTagKey, hookTagKey, mcpTagKey } from "./hub-shared"
+import { InstructionsView } from "./instructions-view"
+import { SelectionBar } from "./library-batch"
+import {
+  agentEntry, anyFilter, commandEntry, filterOptions, hookEntry, isLibraryKind, NO_FILTERS, serverEntry, shownEntries, skillEntry, typeButtons, typeLabel, waitsForYes,
+  type LibraryEntry, type LibraryFilters, type LibraryKind,
+} from "./library-model"
+import { LibraryList } from "./library-rows"
+import { packSearchHaystack, packSwitchState, request } from "./model"
+import { PackHeading } from "./pack-care"
+import { usePanel, type HubTab, type SkillsLayout, type State } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
-import { ContentsSummary } from "./contents-summary"
+import { ThirdPartyPluginsView } from "./third-party-plugins-view"
+import { ClosedAgentFolders, UnreadNotices } from "./unread-notices"
+
+const focusSoon = (selector: string) => setTimeout(() => document.querySelector<HTMLElement>(selector)?.focus())
+
+export function useLibraryEntries(kind: LibraryKind): LibraryEntry[] {
+  const { state, getCatalog, getSkillDuplicates, hooks, subagents, mcpServers, commands, tags, labels, profiles } = usePanel()
+  const catalog = getCatalog(), duplicates = getSkillDuplicates()
+  const unwritable = Boolean(state.data?.mcpStashError)
+  // A subagent from a pack has no state of its own: a profile that is on is what brings it to the agents.
+  const inUse = React.useMemo(() => kind !== "agents" ? null : new Set(profiles.filter((profile) => profile.on)
+    .flatMap((profile) => contentsOf(profile, { memberSkills: () => [], hooks: [], subagents, mcpServers: [], commands: [], parts: [] }).subagents.map((agent) => agent.id))),
+  [kind, profiles, subagents])
+  return React.useMemo(() => {
+    const entries = kind === "skills" ? catalog.map((item) => skillEntry(item, duplicates.get(item.key)))
+      : kind === "hooks" ? hooks.map((hook) => hookEntry(hook, tags[hookTagKey(hook.id)] ?? [], labels))
+      : kind === "agents" ? subagents.map((agent) => agentEntry(agent, tags[agentTagKey(agent.id)] ?? [], labels, inUse!.has(agent.id)))
+      : kind === "mcp" ? mcpServers.map((server) => serverEntry(server, tags[mcpTagKey(server.id)] ?? [], labels, unwritable))
+      : commands.map((command) => commandEntry(command, tags[commandTagKey(command.id)] ?? [], labels))
+    // What waits for a yes comes first, so the mark on its type leads straight to it.
+    return entries.some((entry) => entry.waits) ? [...entries.filter((entry) => entry.waits), ...entries.filter((entry) => !entry.waits)] : entries
+  }, [kind, catalog, duplicates, hooks, subagents, mcpServers, commands, tags, labels, inUse, unwritable])
+}
+
+// How many plugins and instruction files there are is read from the disk, so it is asked only once the Library is open,
+// and again when a refresh has read everything else anew.
+function useTypeCounts() {
+  const { state: { typeCounts }, set, generation } = usePanel()
+  const known = typeCounts?.generation === generation
+  React.useEffect(() => {
+    if (known) return
+    let live = true
+    const tally = (method: string, of: (value: any) => number) => request(method).then(of, () => null)
+    void Promise.all([
+      tally("packdeck.nativePlugins.list", (value) => value.summary.thirdParty),
+      tally("packdeck.instructions.list", (value) => value.files.filter((file: { exists: boolean }) => file.exists).length),
+    ]).then(([plugins, instructions]) => { if (live) set({ typeCounts: { generation, plugins, instructions } }) })
+    return () => { live = false }
+  }, [known, generation, set])
+  return typeCounts
+}
 
 export function Library() {
-  const { state, set, packs, installed, profiles, packFor, enabled, actions } = usePanel()
-  // With no agent found there is no agent to be off for, so a library skill counts by its saved switch, which its main
-  // switch shows. With every agent switched off in Plugins no switch is saved, and an installed folder saves none.
-  const hasOverride = React.useCallback((pack: string, skill: Skill) => enabled.agents.length
-    ? enabled.agents.some((agent) => !enabled(pack, skill.name, agent, skill.relativePath))
-    : enabled.active.length > 0 && !pack.startsWith("installed:") && !enabled(pack, skill.name, undefined, skill.relativePath), [enabled])
-  const counts = React.useMemo(() => ({
-    github: packs.filter((p) => p.commit).length,
-    installed: packs.filter((p) => p.id.startsWith("installed:")).length,
-    overrides: packs.filter((p) => p.skills.some((skill) => hasOverride(p.id, skill))).length,
-  }), [packs, hasOverride])
-  const query = state.search.toLowerCase().trim()
-  const shown: Array<{ pack: Pack; skills: Skill[] }> = []
-  for (const p of packs) {
-    const isInstalled = p.id.startsWith("installed:"), github = Boolean(p.commit)
-    if ((state.filter === "installed" && !isInstalled) || (state.filter === "github" && !github)) continue
-    const packHay = packSearchHaystack(p)
-    const packMatch = !query || packHay.includes(query)
-    const matches = p.skills.filter((s) => (state.filter !== "overrides" || hasOverride(p.id, s)) && (packMatch || s.name.toLowerCase().includes(query)))
-    if ((state.filter === "overrides" && !matches.length) || (query && !packMatch && !matches.length)) continue
-    shown.push({ pack: p, skills: query || state.filter === "overrides" ? matches : p.skills })
+  const { state, set, packs, installed, hooks, subagents, mcpServers, commands, enabled, librarySearch, actions } = usePanel()
+  const { hubTab, filters, onlyOn, skillsLayout: layout } = state
+  const query = React.useSyncExternalStore(librarySearch.subscribe, librarySearch.get)
+  const deferred = React.useDeferredValue(query)
+  const typeCounts = useTypeCounts()
+  const kind = isLibraryKind(hubTab) ? hubTab : null
+  const matrix = kind !== null && layout === "matrix"
+  const entries = useLibraryEntries(kind ?? "skills")
+  const shown = React.useMemo(() => shownEntries(entries, { query: deferred, filters, onlyOn }), [entries, deferred, filters, onlyOn])
+  const narrowed = Boolean(query.trim() || onlyOn || anyFilter(filters))
+  const clear = () => {
+    librarySearch.set("")
+    set({ filters: NO_FILTERS, onlyOn: false, filtersOpen: false })
   }
-  const selected = shown.find((x) => x.pack.id === state.pack) ?? shown[0]
-  useKeepShown("pack", selected?.pack.id, Boolean(packFor(state.pack)))
-  if (!packs.length) return <EmptyView />
-  const active = Boolean(state.search || state.filter !== "all")
-  const clear = () => set({ search: "", filter: "all" })
-  const head = (
-    <div className="flex flex-wrap items-center justify-between gap-1">
-      <FilterSelect<Filter>
-        label="Filter packs"
-        focusKey="filter"
-        value={state.filter}
-        options={[["all", "All packs"], ["github", "GitHub", counts.github], ["installed", "Installed", counts.installed], ["overrides", "Overrides", counts.overrides]]}
-        onChange={(filter) => set({ filter })}
-      />
-      <span role="status" className="text-xs text-muted-foreground tabular-nums">
-        {active ? `${shown.length} of ` : ""}{count(packs.length, "pack")}
-      </span>
-      {active && shown.length > 0 ? <ClearFilters onClear={clear} /> : null}
+
+  const types = typeButtons({
+    counts: {
+      skills: packs.reduce((n, pack) => n + pack.skills.length, 0), hooks: hooks.length, agents: subagents.length, mcp: mcpServers.length, commands: commands.length,
+      // Until they are read these two take no button, so none comes and goes.
+      "native-plugins": typeCounts ? typeCounts.plugins : 0, instructions: typeCounts ? typeCounts.instructions : 0,
+    },
+    waits: { hooks: hooks.filter(waitsForYes).length, mcp: mcpServers.filter(waitsForYes).length },
+    failed: { mcp: Boolean(state.data?.mcpStashError) },
+    open: hubTab,
+  })
+
+  const grouped = state.skillsMode === "packs"
+  const groups = React.useMemo(() => {
+    if (!grouped) return null
+    if (kind !== "skills") return []
+    // Every pack has its heading, with skills or without, so its update and Remove can always be reached.
+    const words = deferred.trim().toLowerCase()
+    return packs.filter((pack) => words ? packSearchHaystack(pack).includes(words) : !onlyOn && !anyFilter(filters)).map((pack) => pack.id)
+  }, [grouped, kind, packs, deferred, onlyOn, filters])
+  const open = state.reader
+  const openKey = !open ? undefined
+    : open.kind === "hook" ? open.hookId : open.kind === "agent" ? open.agentId : open.kind === "mcp" ? open.mcpId : open.kind === "command" ? open.commandId : open.key
+  const onAimed = React.useCallback(() => set({ packAim: "" }), [set])
+  const heading = React.useCallback((packId: string, size: number) => <PackHeading packId={packId} size={size} kind={kind ?? "skills"} />, [kind])
+  const picking = kind !== null && !matrix && (state.picking || state.selectedKeys.length > 0)
+
+  return (
+    <div className="skills-hub flex min-h-0 min-w-0 flex-1 flex-col">
+      <div className="shrink-0 overflow-hidden [scrollbar-gutter:stable]">
+        <div className="mx-auto w-full max-w-[900px] px-8 pt-[26px] pb-3 max-[700px]:pr-4">
+          <div className="flex items-center gap-2">
+            <ScreenHeading className="mr-auto text-2xl">Library</ScreenHeading>
+            <Button id="open-add" variant="brand" className={MEDIUM} aria-label="Add link or folder" title="Review a link or local folder" onClick={actions.startAdd}><PlusIcon data-icon="inline-start" />Add</Button>
+          </div>
+          <div className="mt-4 flex gap-2">
+            <SearchBox kind={hubTab} pending={query !== deferred} />
+            <ViewMenu kind={kind} anyPackOn={() => packs.some((pack) => packSwitchState(pack, installed, enabled).onCount > 0)} />
+          </div>
+          <div className="mt-3 flex min-h-8 flex-wrap items-center gap-x-3 gap-y-1.5">
+            <div role="group" aria-label="Types" className="flex flex-wrap gap-1.5">
+              {types.map(({ id, label, count, waits }) => (
+                <button key={id} type="button" aria-pressed={id === hubTab} data-focus-key={`hub-tab:${id}`} onClick={() => actions.setHubTab(id)}
+                  className="flex h-8 items-center gap-1.5 rounded-full px-3 text-[13px] font-medium text-muted-foreground outline-none hover:bg-secondary hover:text-foreground focus-visible:outline-2 focus-visible:outline-brand aria-pressed:bg-foreground aria-pressed:text-background">
+                  {label}
+                  {count !== null && (id === hubTab || state.showDetails) ? <span className="tabular-nums opacity-70">{count}</span> : null}
+                  {waits ? <span role="img" aria-label={`${waits} ${waits === 1 ? "needs" : "need"} your yes`} title={`${waits} ${waits === 1 ? "needs" : "need"} your yes`} className="size-[7px] rounded-full bg-warning" /> : null}
+                </button>
+              ))}
+            </div>
+            {kind && !matrix ? (
+              <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
+                <span role="status" className={narrowed ? "tabular-nums" : "sr-only"}>{narrowed ? `${shown.length} of ${entries.length}` : `${entries.length} ${typeLabel(kind).toLowerCase()}`}</span>
+                {narrowed && shown.length ? <ClearFilters onClear={clear} /> : null}
+              </div>
+            ) : null}
+          </div>
+          {kind && !matrix && (state.filtersOpen || anyFilter(filters)) ? <FilterStrip kind={kind} entries={entries} /> : null}
+        </div>
+        <ClosedAgentFolders />
+        {kind === "skills" ? <UnreadNotices /> : null}
+        {kind === "mcp" && state.data?.mcpStashError ? (
+          <div className="mx-auto w-full max-w-[900px] px-8 pb-3 max-[700px]:pr-4">
+            <Alert variant="destructive"><AlertDescription className="[overflow-wrap:anywhere]">{`Packdeck cannot read its record of the tool servers it switched off: ${state.data.mcpStashError}. Switches for installed tool servers stay locked until this is repaired.`}</AlertDescription></Alert>
+          </div>
+        ) : null}
+      </div>
+      {!kind ? (hubTab === "native-plugins" ? <ThirdPartyPluginsView search={deferred} setSearch={librarySearch.set} /> : <InstructionsView search={deferred} setSearch={librarySearch.set} />)
+        : matrix ? <CoverageMatrixView search={deferred} setSearch={librarySearch.set} />
+        : !shown.length && !groups?.length ? <Nothing kind={kind} query={query} narrowed={narrowed} onClear={clear} />
+        : (
+          <LibraryList kind={kind} entries={shown} groups={groups} heading={heading} tiles={layout === "grid"}
+            resetKey={JSON.stringify([kind, deferred.trim().toLowerCase(), filters, onlyOn, grouped, layout])} openKey={openKey} aim={state.packAim} onAimed={onAimed} />
+        )}
+      {picking ? <SelectionBar kind={kind} entries={entries} shown={shown} /> : null}
     </div>
   )
+}
+
+function SearchBox({ kind, pending }: { kind: HubTab; pending: boolean }) {
+  const { librarySearch } = usePanel()
+  const query = React.useSyncExternalStore(librarySearch.subscribe, librarySearch.get)
+  const label = `Search ${typeLabel(kind).toLowerCase()}`
   return (
-    <>
-      <ListPane head={head}>
-        {shown.length ? (
-          <Rows label="Packs" shows={`library\n${shown.map((x) => `${x.pack.id}:${x.skills.length}`).join(" ")}`}>
-            {shown.map(({ pack: q }) => {
-              const info = installedPackInfo(q)
-              const sw = packSwitchState(q, installed, enabled, profiles)
-              const title = packTitle(q)
-              return (
-                <Row
-                  key={q.id}
-                  selected={q.id === selected?.pack.id}
-                  title={title}
-                  icon={q.id.startsWith("installed:") ? <HarnessIcon packId={q.id} className="size-4 text-muted-foreground" /> : undefined}
-                  sub={info ? `${count(q.skills.length, "skill")} · ${info.compactPath}` : `${q.author} · ${count(q.skills.length, "skill")}`}
-                  focusKey={`pack:${q.id}`}
-                  onSelect={() => set({ pack: q.id, confirmPack: "" })}
-                >
-                  {sw.total > 0 ? (
-                    <PanelSwitch checked={sw.checked} allowedOnly={!q.id.startsWith("installed:") && sw.checked && sw.activeCount === 0} label={`Switch ${title}`} disabled={state.busy} onChange={() => actions.togglePack(q.id, !sw.checked)} />
-                  ) : null}
-                </Row>
-              )
-            })}
-          </Rows>
-        ) : (
-          <div className="rows flex flex-col items-start gap-2 p-3 text-xs">
-            No packs or skills match your search or filters.
-            <ClearFilters onClear={clear} />
-          </div>
-        )}
-      </ListPane>
-      <div key={`library\n${selected?.pack.id ?? ""}`} className="detail flex min-w-0 flex-1 flex-col gap-3 overflow-auto px-4 py-3 max-[680px]:px-2 *:shrink-0">
-        {selected ? <PackDetail pack={selected.pack} skills={selected.skills} switchInfo={packSwitchState(selected.pack, installed, enabled, profiles)} /> : null}
-      </div>
-    </>
+    <InputGroup className="h-9 min-w-0 flex-1 rounded-[9px]">
+      <InputGroupAddon><SearchIcon /></InputGroupAddon>
+      <InputGroupInput id="skills-search" type="search" className="text-sm" placeholder={label} aria-label={label} value={query} aria-busy={pending} onChange={(event) => librarySearch.set(event.target.value)} />
+    </InputGroup>
   )
 }
 
-function PackDetail({ pack: p, skills, switchInfo }: {
-  pack: Pack
-  skills: Skill[]
-  switchInfo: ReturnType<typeof packSwitchState>
-}) {
-  const { state, set, run, labels, profiles, target, memberSkills, enabled, installed, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts, partsError } = usePanel()
-  const busy = state.busy
-  // Only the rows on screen are read; another pack, search or view replaces the list, and Refresh, Scan or Add
-  // reads them afresh.
-  React.useLayoutEffect(() => {
-    wantMany(p.libraryOnly ? [] : skills.map((s) => ({ pack: p.id, skill: s.name, relativePath: s.relativePath, studioKey: s.studioKey })))
-    return () => wantMany([])
-  }, [p.id, p.libraryOnly, skills, generation, wantMany])
-  const memberNames = new Set(target ? memberSkills(target).map((s) => s.name) : [])
-  const holders = profiles.filter((profile) => profile.members.some((m) => m.packId === p.id))
-  const switched = state.data?.switches.some((s) => s.packId === p.id && !p.disabledOnSave?.includes(s.name))
-  const activePack = switchInfo.activeCount > 0
-  let add: React.ReactNode
-  if (grokOnly(p)) add = <Note><LockIcon />{`These skills are in ~/.grok/skills. Switch them here; Packdeck turns them off in ~/.grok/config.toml and moves the folder of any that ${agentName("cursor")} reads too.`}</Note>
-  else if (p.libraryOnly) add = <Note>This pack is available in the library only.</Note>
-  else if (target) {
-    const whole = target.members.some((m) => isWholePackMember(m) && m.packId === p.id)
-    add = (
-      <Note brand>
-        <span className="font-medium">Add to</span>
-        <NativeSelect size="sm" className="min-w-20 max-w-full flex-1 [&_select]:truncate [&_select]:bg-background [&_select]:text-[13px]" title={target.name} aria-label="Profile to add to" value={target.name} onChange={(e) => set({ target: e.target.value })}>
-          {profiles.map((q) => <NativeSelectOption key={q.name} value={q.name}>{q.name}</NativeSelectOption>)}
-        </NativeSelect>
-        <Button variant="ghost" size="sm" data-focus-key="view-profile"
-          onClick={() => set({ view: "profiles", profileOpen: target.name, selected: target.name, create: false, confirmPack: "" })}>
-          View profile
-        </Button>
-        <Button variant={whole ? "outline" : "brand"} size="sm" aria-label={whole ? `Whole pack added to ${target.name}` : `Add whole pack to ${target.name}`} data-focus-key={`pack-add:${p.id}`} disabled={busy || whole} onClick={() => actions.addMember(p.id)}>
-          {whole ? "Whole pack added" : <><PlusIcon data-icon="inline-start" />Add whole pack</>}
-        </Button>
-      </Note>
-    )
-  } else {
-    add = (
-      <Note>
-        Create a profile to add skills from this pack.
-        <Button variant="outline" size="sm" onClick={actions.startCreate}><PlusIcon data-icon="inline-start" />New profile</Button>
-      </Note>
-    )
-  }
-  const info = installedPackInfo(p)
-  const title = packTitle(p)
+const LAYOUTS: Array<[SkillsLayout, string, React.ComponentType]> = [["list", "List", ListIcon], ["grid", "Tiles", LayoutGridIcon], ["matrix", "Who has what", Table2Icon]]
+
+function ViewMenu({ kind, anyPackOn }: { kind: LibraryKind | null; anyPackOn: () => boolean }) {
+  const { state, set, actions } = usePanel()
+  const toFilters = React.useRef(false)
+  const rows = kind !== null && state.skillsLayout !== "matrix"
+  const check = (label: string, checked: boolean, patch: Partial<State>, disabled = !rows) => (
+    <DropdownMenuCheckboxItem className={MENU_ITEM} checked={checked} disabled={disabled} onCheckedChange={() => set(patch)}>{label}</DropdownMenuCheckboxItem>
+  )
   return (
-    <>
-      <div className="detail-head flex flex-wrap items-start gap-2">
-        <div className="min-w-36 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            {p.id.startsWith("installed:") ? <HarnessIcon packId={p.id} className="size-5 text-foreground" /> : null}
-            <h2 className="text-[17px] font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</h2>
-          </div>
-          <div className="sub mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]" title={p.source}>
-            {info ? `${info.compactPath}${switchInfo.systemCount ? ` · ${switchInfo.systemCount} system kept on` : ""}` : `${p.author} · ${p.source}`}
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {isUpdatablePack(p) ? (
-            state.data?.packUpdates === "on" ? (
-              <Button variant="outline" size="sm" disabled={busy} title="Fetch an update from this pack's source" onClick={() => void run(() => request("packdeck.update", { id: p.id }), `Updating ${title}`)}>Update pack</Button>
-            ) : (
-              <Button variant="outline" size="sm" disabled={busy} title="Pack updates are off by default; open Settings to allow manual pack updates" onClick={() => actions.go("settings")}>Enable pack updates</Button>
-            )
-          ) : null}
-          <PackBadge pack={p} />
-          {switchInfo.total > 0 ? (
-            <div className="flex max-w-full items-center gap-2">
-              <Badge className="h-auto min-w-0 shrink whitespace-normal" variant={switchInfo.leftOut ? "warning" : switchInfo.checked && (p.id.startsWith("installed:") || activePack) ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
-              <PanelSwitch checked={switchInfo.checked} allowedOnly={!p.id.startsWith("installed:") && switchInfo.checked && !activePack} label={`Switch ${title}`} disabled={busy} onChange={() => actions.togglePack(p.id, !switchInfo.checked)} />
-            </div>
-          ) : null}
-        </div>
-      </div>
-      {add}
-      <ContentsSummary
-        label="Contents"
-        focusKey={`pack-contents-toggle:${p.id}`}
-        skillsCount={p.skills.length}
-        hooks={hooks.filter((h) => h.packId === p.id)}
-        agents={subagents.filter((a) => a.packId === p.id)}
-        mcpServers={mcpServers.filter((m) => m.packId === p.id)}
-        commands={commands.filter((c) => c.packId === p.id)}
-        parts={parts.filter((part) => part.packId === p.id)}
-        partsError={partsError}
-      />
-      {skills.length !== p.skills.length ? (
-        <span className="text-xs text-muted-foreground">{`Showing ${skills.length} of ${count(p.skills.length, "skill")}`}</span>
-      ) : null}
-      {!p.libraryOnly && skills.length ? (
-        <Card size="sm" className="py-0">
-          <Table>
-            <TableBody>
-              {skills.map((s) => {
-                const inside = inProfile(target, p.id, s.name)
-                const taken = !inside && memberNames.has(s.name)
-                const library = !p.id.startsWith("installed:")
-                const folder = library ? undefined : installed.find((item) => item.packId === p.id && item.relativePath === (s.relativePath ?? s.name))
-                const noReader = Boolean(folder && readerless(folder))
-                const offFor = library ? enabled.agents.filter((agent) => !enabled(p.id, s.name, agent, s.relativePath)) : []
-                const kept = library ? enabled.kept(p.id, s.name) : []
-                const grokSettings = library ? enabled.grokSettingsOff(p.id, s.name) : undefined
-                const elsewhere = library ? enabled.offElsewhere(p.id, s.name, s.relativePath) : []
-                const locked = folder ? lockReasons(folder, labels) : []
-                const isOn = folder && locked.length ? installedOn(folder) : enabled(p.id, s.name, undefined, s.relativePath)
-                const { activeInProfile: activeSkill, omissions } = profileActivity(profiles, s)
-                const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, enabled.agents, !isOn) : []
-                const offWhy = [
-                  ...elsewhere.map((where) => `the switch of ${skillIn(where)} for ${agentList(where.agents)}`),
-                  grokSettings === "off-external" ? "~/.grok/config.toml, which switching it on here leaves as it is" : grokSettings === "off-packdeck" ? "an entry Packdeck wrote in ~/.grok/config.toml, which switching it on here takes out" : "",
-                ].filter(Boolean)
-                return (
-                  <TableRow key={s.studioKey ?? `${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">
-                    <TableCell className="px-3 whitespace-normal max-[680px]:px-1.5">
-                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
-                        <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} onClick={() => actions.openReader(p.id, s.name, s.relativePath, "rendered", undefined, s.studioKey)}>{s.name}</Button>
-                        {s.system ? <Badge variant="secondary">system</Badge> : null}
-                        {noReader ? <Badge variant="secondary" title={NO_READER_NOTE}>No agent</Badge> : null}
-                        {locked.length ? <Badge variant="secondary" title={locked.join("\n")}>Locked</Badge> : !isOn ? <Badge variant="secondary">{library ? "Excluded" : "off"}</Badge> : library && activeSkill ? <Badge variant="success">Active in profile</Badge> : library ? <Badge variant="secondary">In library</Badge> : null}
-                        {omissions?.map((row) => <Badge key={row.profile} variant="warning" className="h-auto max-w-full rounded-lg whitespace-normal [overflow-wrap:anywhere]" title={omissionReason(row)}>{omissionLabel(row)}</Badge>)}
-                        {isOn && offFor.length ? (
-                          <Badge variant="secondary" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
-                        ) : null}
-                        {kept.length ? <Badge variant="secondary" title={`Kept on: ${kept.map((agent) => keptWhy(s.name, agentList([agent]), enabled.keptPlugin(p.id, s.name, agent))).join("; ")}.`}>{`${agentList(kept)} kept on`}</Badge> : null}
-                      </div>
-                      <SkillDescription pack={p.id} skill={s.name} relativePath={s.relativePath} studioKey={s.studioKey} />
-                    </TableCell>
-                    <TableCell className="w-px px-2 text-right max-[680px]:px-1">
-                      {grokOnly(p) || !target ? null : inside ? (
-                        <Badge variant={omissions?.some((row) => row.profile === target.name) ? "secondary" : "success"} className="h-auto w-max max-w-32 text-left max-[680px]:max-w-20 whitespace-normal [overflow-wrap:anywhere]">{`In ${target.name}`}</Badge>
-                      ) : taken ? (
-                        <Badge variant="warning" title="This profile already holds a skill with this name">Name taken</Badge>
-                      ) : (
-                        <Button variant="outline" size="xs" aria-label={`Add ${s.name} to ${target.name}`} data-focus-key={`skill-add:${p.id}:${s.name}`} disabled={busy} onClick={() => actions.addMember(p.id, s.name)}>
-                          <PlusIcon data-icon="inline-start" />Add
-                        </Button>
-                      )}
-                    </TableCell>
-                    <TableCell className="w-px px-2 text-right max-[680px]:px-1">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <SharedSwitchBadge pack={p.id} name={s.name} copies={switchedCopies(p, s.name)} reach={reach} />
-                        <PanelSwitch checked={isOn} allowedOnly={library && isOn && !activeSkill} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), p.id, reach)} disabled={busy || locked.length > 0 || (noReader && !folder!.quarantined)} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                )
-              })}
-            </TableBody>
-          </Table>
-        </Card>
-      ) : null}
-      {state.confirmPack === p.id ? (
-        <div className="flex flex-col items-start gap-2 text-xs">
-          <p>{`Remove ${title} from the library? Its source files stay.`}</p>
-          {holders.length ? <div className="flex flex-wrap items-center gap-2"><span>First remove this pack from each profile:</span>{holders.map((profile) => <Button key={profile.name} variant="outline" size="xs" onClick={() => set({ view: "profiles", profileOpen: profile.name, selected: profile.name, target: profile.name, create: false, confirmPack: "" })}>{`Open ${profile.name}`}</Button>)}</div> : null}
-          {switched ? <div className="flex flex-wrap items-center gap-2"><span>Restore settings before removing this pack.</span><Button variant="outline" size="xs" onClick={() => set({ restoreOpen: true })}>Review Restore</Button></div> : null}
-          <div className="flex flex-wrap gap-2">
-            <Button variant="destructive" size="sm" disabled={busy || Boolean(holders.length || switched)} onClick={() => void run(async () => { const removed = await request("packdeck.pack.remove", { pack: p.id }); set({ confirmPack: "", pack: "" }); return removed }, `Removing ${title}`)}>Confirm remove</Button>
-            <Button variant="outline" size="sm" onClick={() => set({ confirmPack: "" })}>Cancel</Button>
-          </div>
-        </div>
-      ) : (
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{p.source}</span>
-          <Button variant="destructive" size="sm" data-focus-key={`pack-remove:${p.id}`} disabled={busy} onClick={() => set({ confirmPack: p.id })}>Remove pack</Button>
-        </div>
-      )}
-    </>
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button id="library-view" variant="outline" className={MEDIUM} data-focus-key="library-view" />}><SlidersHorizontalIcon data-icon="inline-start" />View</DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className={MENU} finalFocus={() => {
+        if (!toFilters.current) return true
+        toFilters.current = false
+        return document.querySelector<HTMLElement>('[data-focus-key="library-filter:tag"] select')
+      }}>
+        {kind ? (
+          <>
+            <DropdownMenuRadioGroup aria-label="Layout" value={state.skillsLayout} onValueChange={(skillsLayout: SkillsLayout) => set({ skillsLayout, ...(skillsLayout === "matrix" ? { selectedKeys: [], picking: false } : {}) })}>
+              {LAYOUTS.map(([id, label, Icon]) => <DropdownMenuRadioItem key={id} value={id} closeOnClick className={MENU_ITEM}><Icon />{label}</DropdownMenuRadioItem>)}
+            </DropdownMenuRadioGroup>
+            <DropdownMenuSeparator />
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="px-2.5 text-xs">Show</DropdownMenuLabel>
+              {check("Only what is on", state.onlyOn, { onlyOn: !state.onlyOn })}
+              {check("Group by agent or pack", state.skillsMode === "packs", { skillsMode: state.skillsMode === "packs" ? "all" : "packs" })}
+              <DropdownMenuItem className={MENU_ITEM} disabled={!rows} onClick={() => { toFilters.current = true; set({ filtersOpen: true }) }}><TagIcon />Filter by tag…</DropdownMenuItem>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
+            {check("Select several", state.picking, { picking: !state.picking, ...(state.picking ? { selectedKeys: [] } : {}) })}
+          </>
+        ) : null}
+        <DropdownMenuItem className={MENU_ITEM} disabled={state.busy} title="Read the agents' skill folders again" data-focus-key="refresh" onClick={actions.refresh}><RefreshCwIcon />Refresh</DropdownMenuItem>
+        {kind === "skills" ? <DropdownMenuItem className={MENU_ITEM} disabled={state.busy || !anyPackOn()} onClick={actions.allPacksOff}><XIcon />Turn off all skills</DropdownMenuItem> : null}
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
 
-function SkillDescription({ pack, skill, relativePath, studioKey }: { pack: string; studioKey?: string; skill: string; relativePath?: string }) {
-  const description = useDescription(pack, skill, relativePath, studioKey)
-  return description ? <div className="sub mt-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere]">{description}</div> : null
+const FILTERS: Array<[keyof LibraryFilters, string, LibraryKind?]> = [["tag", "Filter by tag"], ["agent", "Filter by agent"], ["source", "Filter by source"], ["status", "Filter by status"], ["event", "Filter by event", "hooks"], ["transport", "Filter by connection", "mcp"]]
+
+function FilterStrip({ kind, entries }: { kind: LibraryKind; entries: LibraryEntry[] }) {
+  const { state: { filters }, set, labels } = usePanel()
+  const options = React.useMemo(() => filterOptions(kind, entries, filters, labels), [kind, entries, filters, labels])
+  return (
+    <div role="group" aria-label="Filters" className="mt-3 flex flex-wrap items-center gap-2">
+      {FILTERS.filter(([, , only]) => !only || only === kind).map(([id, label]) => (
+        <FilterSelect key={id} label={label} focusKey={`library-filter:${id}`} value={filters[id]} options={options[id]} onChange={(value) => set({ filters: { ...filters, [id]: value } })} />
+      ))}
+      <Button variant="ghost" size="icon" className="size-8 rounded-lg text-muted-foreground" aria-label="Close filters" title="Close filters" onClick={() => { set({ filters: NO_FILTERS, filtersOpen: false }); focusSoon("#library-view") }}><XIcon /></Button>
+    </div>
+  )
+}
+
+const NONE: Record<LibraryKind, string> = {
+  skills: "No skills yet. Look for the ones your agents have, or add a pack.",
+  hooks: "No hooks yet. A hook is code that runs by itself. Each one stays off until you say yes.",
+  agents: "No subagents here yet. Add a pack to bring some in.",
+  mcp: "No tool servers here yet. Add a pack to bring some in.",
+  commands: "No commands here yet. Add a pack to bring some in.",
+}
+
+function Nothing({ kind, query, narrowed, onClear }: { kind: LibraryKind; query: string; narrowed: boolean; onClear: () => void }) {
+  const { state, actions } = usePanel()
+  const words = query.trim()
+  return (
+    <div className="flex min-h-0 flex-1 flex-col items-center gap-3 overflow-auto px-8 py-14 text-center text-muted-foreground">
+      <LibraryIcon aria-hidden="true" className="size-6" />
+      <p className="max-w-[46ch] [overflow-wrap:anywhere]">{!narrowed ? NONE[kind] : words && !state.onlyOn && !anyFilter(state.filters) ? `Nothing matches “${words}”.` : `Nothing here matches what you chose to see${words ? ` and “${words}”` : ""}.`}</p>
+      {narrowed ? <ClearFilters onClear={onClear} /> : kind === "skills" ? (
+        <div className="flex flex-wrap justify-center gap-2">
+          <Button variant="outline" className={MEDIUM} disabled={state.busy} onClick={actions.scan}><RefreshCwIcon data-icon="inline-start" />Look for skills</Button>
+          <Button variant="outline" className={MEDIUM} onClick={actions.startAdd}><PlusIcon data-icon="inline-start" />Add pack</Button>
+        </div>
+      ) : null}
+    </div>
+  )
 }

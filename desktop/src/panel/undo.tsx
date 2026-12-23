@@ -10,7 +10,7 @@ const pill = "pointer-events-auto flex max-w-full items-center gap-3 rounded-xl 
 export function BottomMessage() {
   const { state } = usePanel()
   return (
-    <div className="pointer-events-none absolute inset-x-4 bottom-5 z-30 flex justify-center">
+    <div className="pointer-events-none absolute inset-x-4 bottom-[calc(var(--bottom-bar,0px)+20px)] z-30 flex justify-center">
       {state.busy && state.data && state.activity ? (
         <div role="status" data-testid="activity-status" title={state.unchecked ? "This is your library as you last saw it. Switches unlock once Packdeck has checked the files." : undefined}
           className={`${pill} pr-[18px]`}><span className="min-w-0 truncate">{state.unchecked ? "Checking…" : state.activity}</span></div>

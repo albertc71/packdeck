@@ -41,7 +41,7 @@ import {
 } from "./model"
 import { usePanel, viewOn, type InspectorTab, type ReaderTarget } from "./panel-state"
 import { PanelMessage } from "./undo"
-import { movesSharedFolder } from "./virtual"
+import { movesSharedFolder } from "./hub-shared"
 import { builtLabel, builtTitle, Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 
 // Inline Markdown: code, bold, italic, and links shown as text with their address, since the panel opens no pages.

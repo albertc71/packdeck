@@ -1,0 +1,258 @@
+// The Library's rows and tiles: a name, one line, the agents and one switch. The tick box and Test in terminal keep
+// their space and show under the pointer or the keyboard, so nothing moves.
+import * as React from "react"
+
+import { LockIcon } from "@/components/icons"
+import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+
+import { AgentStack } from "./home-parts"
+import { firstToggleableAgentHarness, firstToggleableHookHarness } from "./hub-shared"
+import { EntryFacts } from "./library-facts"
+import { tileHeight, useLibraryColumns, useVisibleLines } from "./library-lines"
+import { libraryLines, typeLabel, type LibraryEntry, type LibraryKind } from "./library-model"
+import { useDescription, usePanel, type Panel } from "./panel-state"
+import { PanelSwitch, switchLabel } from "./parts"
+
+type Actions = Panel["actions"]
+type Shared = Pick<Panel, "set" | "latestActions" | "labels"> & { details: boolean }
+
+// Rows are not redrawn when a request starts or ends. Only their controls, which it locks, are.
+const Busy = React.createContext(false)
+
+export const PREFIX: Record<LibraryKind, string> = { skills: "skill", hooks: "hook", agents: "agent", mcp: "mcp", commands: "command" }
+const ITEM_ATTRIBUTE: Record<LibraryKind, string> = { skills: "data-skill-key", hooks: "data-hook-id", agents: "data-agent-id", mcp: "data-mcp-id", commands: "data-command-id" }
+
+export const readerKeyOf = (entry: Pick<LibraryEntry, "kind" | "key">) => entry.kind === "skills" ? entry.key : `${PREFIX[entry.kind]}:${entry.key}`
+
+export function openEntry(actions: Actions, entry: LibraryEntry) {
+  if (entry.kind === "skills") actions.openReader(entry.packId, entry.name, entry.record.relativePath, "rendered", entry.key, entry.record.skill.studioKey)
+  else if (entry.kind === "hooks") actions.openHookInspector(entry.key)
+  else if (entry.kind === "agents") actions.openAgentInspector(entry.key)
+  else if (entry.kind === "mcp") actions.openMcpInspector(entry.key)
+  else actions.openCommandInspector(entry.key)
+}
+
+export function switchEntry(actions: Actions, entry: LibraryEntry) {
+  if (entry.control.type !== "switch") return
+  const next = !entry.control.on
+  if (entry.kind === "skills") {
+    if (entry.record.installed) actions.toggleInstalled(entry.packId, entry.record.installed.relativePath, next)
+    else actions.toggleSkill(entry.packId, entry.name, entry.record.relativePath)
+  } else if (entry.kind === "hooks") actions.toggleHook(entry.key, next, firstToggleableHookHarness(entry.record))
+  else if (entry.kind === "agents") actions.toggleAgentEntity(entry.key, next, firstToggleableAgentHarness(entry.record))
+  else if (entry.kind === "mcp") actions.toggleMcp(entry.key, next)
+  else actions.toggleCommand(entry.key, next)
+}
+
+export function testEntry(actions: Actions, entry: LibraryEntry) {
+  if (entry.kind === "agents") actions.openTerminalTest({ kind: "agent", id: entry.key })
+  if (entry.kind !== "skills") return
+  const { installed, relativePath, skill } = entry.record
+  const path = installed?.relativePath ?? relativePath
+  actions.openTerminalTest({ kind: "skill", packId: entry.packId, name: entry.name, ...(path ? { relativePath: path } : {}), ...(skill.studioKey ? { studioKey: skill.studioKey } : {}) })
+}
+
+export function entrySwitchLabel(entry: LibraryEntry) {
+  if (entry.kind === "skills") {
+    const { canToggle, copies, reach } = entry.record
+    return canToggle ? switchLabel(`Toggle ${entry.name}`, copies, entry.packId, reach) : `Toggle ${entry.name}`
+  }
+  return `Toggle ${({ hooks: "hook", agents: "subagent", mcp: "tool server", commands: "command" } as const)[entry.kind]} ${entry.name}`
+}
+
+const PILL = "shrink-0 truncate rounded-full px-[9px] py-[3px] text-[13px] leading-[18px] font-medium"
+export const TONE = { warn: "bg-warning-soft text-warning-foreground", ok: "bg-success-soft text-success-foreground", bad: "bg-destructive/10 text-destructive-foreground", plain: "bg-secondary text-muted-foreground" }
+export function Pill({ tone, title, className = "", children }: { tone: keyof typeof TONE; title?: string; className?: string; children: React.ReactNode }) {
+  return <span title={title} className={`${PILL} ${TONE[tone]} ${className}`}>{children}</span>
+}
+
+const above = "relative z-10"
+// Hidden by opacity alone, so the space stays, Tab still reaches the control and a screen reader still names it.
+// Without a pointer that hovers, such as a touch screen, there is no way to ask, so it always shows.
+const onRequest = "opacity-0 group-hover/item:opacity-100 group-has-focus-visible/item:opacity-100 [@media(hover:none)]:opacity-100"
+
+function EntryControl({ entry, latestActions }: { entry: LibraryEntry } & Pick<Shared, "latestActions">) {
+  const busy = React.useContext(Busy)
+  const { control } = entry
+  if (control.type === "switch") {
+    const toggle = <PanelSwitch checked={control.on} allowedOnly={control.idle} focusKey={`${PREFIX[entry.kind]}-switch:${entry.key}`} label={entrySwitchLabel(entry)} disabled={busy || control.locked} onChange={() => switchEntry(latestActions.current, entry)} />
+    return <span title={control.locked ? control.why : undefined} className={`${above} flex shrink-0 items-center gap-1.5`}>{control.locked ? <LockIcon aria-hidden="true" className="size-3.5 text-muted-foreground" /> : null}{toggle}</span>
+  }
+  if (control.type === "waits") {
+    return (
+      <>
+        <Pill tone="warn">{control.text}</Pill>
+        <Button variant="outline" size="sm" className={`${above} h-8 rounded-lg px-3 text-[13px] font-[550]`} aria-label={`Review ${entry.name}`} data-focus-key={`${PREFIX[entry.kind]}-review:${entry.key}`} onClick={() => openEntry(latestActions.current, entry)}>Review</Button>
+      </>
+    )
+  }
+  if (control.type === "allowed") return <Pill tone="ok">Allowed</Pill>
+  if (control.type === "refused") return <Pill tone="bad" title={control.why}>Refused</Pill>
+  return <Pill tone="plain" title={control.why}>{control.text}</Pill>
+}
+
+type ItemProps = Shared & { entry: LibraryEntry; tile: boolean; selected: boolean; open: boolean; position: number; size: number }
+
+function Line({ entry, id, tile }: { entry: LibraryEntry; id: string; tile: boolean }) {
+  return <span id={id} title={entry.line} className={`${LINE} ${tile ? "line-clamp-2 [overflow-wrap:anywhere]" : "truncate"}`}>{entry.line}</span>
+}
+const LINE = "block min-h-[18px] text-[13px] leading-[18px] text-muted-foreground"
+
+// A skill's own description is read when its row is drawn. Until then, and when it has none, the row says where it is.
+function SkillLine({ entry, id, tile }: { entry: Extract<LibraryEntry, { kind: "skills" }>; id: string; tile: boolean }) {
+  const said = useDescription(entry.packId, entry.name, entry.record.relativePath, entry.record.skill.studioKey)
+  return <Line entry={said ? { ...entry, line: said } : entry} id={id} tile={tile} />
+}
+
+const Item = React.memo(function Item({ entry, tile, details, selected, open, position, size, set, latestActions, labels }: ItemProps) {
+  const id = React.useId()
+  const testable = entry.kind === "skills" || entry.kind === "agents"
+  const agents = entry.agents.map((agent) => ({ id: agent, display: labels[agent] ?? agent }))
+  const tick = (
+    <Checkbox
+      checked={selected}
+      aria-label={`Select ${entry.name}`}
+      data-focus-key={`${PREFIX[entry.kind]}-select:${entry.key}`}
+      onCheckedChange={() => set((s) => ({ selectedKeys: s.selectedKeys.includes(entry.key) ? s.selectedKeys.filter((key) => key !== entry.key) : [...s.selectedKeys, entry.key] }))}
+      // The pointer can cross from the row to the box in the margin without leaving either.
+      className={`z-10 size-[17px] before:absolute before:-inset-x-2 before:-inset-y-5 data-checked:border-brand data-checked:bg-brand data-checked:text-background dark:data-checked:bg-brand ${onRequest} group-data-picking/list:opacity-100 ${tile ? "absolute! top-3.5 right-3.5 before:-inset-2" : "absolute! top-5 -left-[25px]"}`}
+    />
+  )
+  const name = (
+    <span className={`block min-w-0 flex-1 ${tile ? "w-full" : ""}`}>
+      <button
+        type="button"
+        title={entry.name}
+        aria-describedby={`${id}-line`}
+        aria-expanded={open}
+        data-focus-key={`${PREFIX[entry.kind]}-inspect:${entry.key}`}
+        onClick={() => openEntry(latestActions.current, entry)}
+        className={`block max-w-full truncate text-left text-sm font-semibold outline-none after:absolute after:inset-0 after:rounded-[inherit] focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-brand ${tile ? "pr-6" : ""}`}
+      >
+        {entry.name}
+      </button>
+      {entry.kind === "skills" ? <SkillLine entry={entry} id={`${id}-line`} tile={tile} /> : <Line entry={entry} id={`${id}-line`} tile={tile} />}
+      {details ? <EntryFacts entry={entry} labels={labels} /> : null}
+    </span>
+  )
+  const trouble = entry.trouble ? <Pill tone="warn" title={entry.trouble.why}>{entry.trouble.text}</Pill> : null
+  const test = testable ? (
+    <Button
+      variant="outline"
+      size="sm"
+      aria-label={`Test ${entry.name} in terminal`}
+      title={`Test ${entry.name} in terminal`}
+      data-focus-key={`${PREFIX[entry.kind]}-terminal:${entry.key}`}
+      data-testid={`${PREFIX[entry.kind]}-terminal:${entry.key}`}
+      onClick={() => testEntry(latestActions.current, entry)}
+      className={`${above} h-8 rounded-lg px-3 text-[13px] font-[550] ${onRequest}`}
+    >
+      Test
+    </Button>
+  ) : null
+  const control = <EntryControl entry={entry} latestActions={latestActions} />
+  const place = { [ITEM_ATTRIBUTE[entry.kind]]: entry.key, "data-item": entry.key, "aria-setsize": size, "aria-posinset": position }
+  return tile ? (
+    <div role="listitem" {...place} style={{ height: tileHeight(details) }}
+      className={`group/item relative flex min-w-0 flex-col rounded-xl border p-3.5 ${open || selected ? "border-brand-border bg-brand-soft" : "bg-card hover:bg-surface"}`}>
+      {tick}
+      {name}
+      <span className="flex min-h-8 min-w-0 items-center gap-2">
+        <AgentStack agents={agents} off={!entry.on} max={trouble ? 3 : 5} className="mr-auto" />
+        {trouble}{test}{control}
+      </span>
+    </div>
+  ) : (
+    <div role="listitem" {...place}
+      className={`group/item relative flex h-full items-center gap-3.5 border-b px-1 ${open || selected ? "bg-surface" : "hover:bg-surface"}`}>
+      {tick}
+      {name}
+      {trouble}{test}
+      <AgentStack agents={agents} off={!entry.on} max={4} className="w-[90px] justify-end @max-[520px]/list:hidden" />
+      {control}
+    </div>
+  )
+}, (a, b) => a.entry.signature === b.entry.signature && a.entry.key === b.entry.key && a.tile === b.tile && a.details === b.details && a.selected === b.selected && a.open === b.open &&
+  a.position === b.position && a.size === b.size && a.set === b.set && a.latestActions === b.latestActions && a.labels === b.labels)
+
+export function LibraryList({ kind, entries, groups, heading, tiles, resetKey, openKey, aim, onAimed }: {
+  kind: LibraryKind
+  entries: LibraryEntry[]
+  groups: string[] | null
+  heading: (packId: string, size: number) => React.ReactNode
+  tiles: boolean
+  resetKey: string
+  openKey?: string
+  aim: string
+  onAimed: () => void
+}) {
+  const { state, set, latestActions, labels, wantMany, generation } = usePanel()
+  const details = state.showDetails
+  const { columns, inner, count } = useLibraryColumns()
+  const across = tiles ? columns : 1
+  const lines = React.useMemo(() => libraryLines(entries, { groups, tiles, columns: across }), [entries, groups, tiles, across])
+  const { ref, measure, shown, startOf, total, scrollTo } = useVisibleLines({ lines, details, columns: across, onMeasure: count, inner, resetKey, openKey })
+  const selected = React.useMemo(() => new Set(state.selectedKeys), [state.selectedKeys])
+
+  React.useLayoutEffect(() => {
+    if (kind !== "skills") return
+    wantMany(shown.flatMap((index) => {
+      const line = lines[index]
+      const drawn = !line || line.type === "group" ? [] : line.type === "row" ? [line.entry] : line.entries
+      return drawn.flatMap((entry) => entry.kind === "skills" ? [{ pack: entry.packId, skill: entry.name, relativePath: entry.record.relativePath, studioKey: entry.record.skill.studioKey }] : [])
+    }))
+    return () => wantMany([])
+  }, [kind, shown, lines, generation, wantMany])
+
+  React.useLayoutEffect(() => {
+    if (!aim || !scrollTo(`group:${aim}`)) return
+    onAimed()
+  }, [aim, scrollTo, onAimed])
+  // The heading is drawn only once the list has scrolled to it, so the keyboard goes to it a drawing later.
+  const aimed = React.useRef("")
+  if (aim) aimed.current = aim
+  React.useEffect(() => {
+    if (!aimed.current) return
+    const target = [...ref.current!.querySelectorAll<HTMLElement>("[data-pack-heading]")].find((node) => node.dataset.packHeading === aimed.current)
+    if (!target) return
+    aimed.current = ""
+    target.focus({ preventScroll: true })
+  })
+
+  const size = entries.length + (groups ? lines.filter((line) => line.type === "group").length : 0)
+  // Headings are items of the list as well, so each place counts the headings before it.
+  const places = React.useMemo(() => {
+    let place = 1
+    return lines.map((line) => { const at = place; place += line.type === "tiles" ? line.entries.length : 1; return at })
+  }, [lines])
+  const item = (entry: LibraryEntry, position: number) => (
+    <Item key={entry.key} entry={entry} tile={tiles} details={details} selected={selected.has(entry.key)} open={openKey === entry.key} position={position} size={size}
+      set={set} latestActions={latestActions} labels={labels} />
+  )
+  return (
+    <Busy.Provider value={state.busy}>
+      <div ref={ref} onScroll={measure} data-picking={state.picking || selected.size ? "" : undefined}
+        className="library-list group/list @container/list relative min-h-0 flex-1 overflow-auto [overflow-anchor:none] [scrollbar-gutter:stable]">
+        <div className="mx-auto w-full max-w-[900px] px-8 pb-12 max-[700px]:pr-4">
+          <div ref={inner} role="list" aria-label={typeLabel(kind)} className="relative" style={{ height: total }}>
+            {shown.map((index) => {
+              const line = lines[index]
+              if (!line) return null
+              const at = { top: startOf(index), height: (startOf(index + 1) || total) - startOf(index) }
+              if (line.type === "group") {
+                return <div key={line.key} role="listitem" aria-setsize={size} aria-posinset={places[index]} data-item={line.key} className="absolute inset-x-0" style={at}>{heading(line.packId, line.size)}</div>
+              }
+              if (line.type === "row") return <div key={line.key} role="presentation" className="absolute inset-x-0" style={at}>{item(line.entry, places[index])}</div>
+              return (
+                <div key={line.key} role="presentation" className="absolute inset-x-0 grid items-start gap-3.5" style={{ ...at, gridTemplateColumns: `repeat(${across}, minmax(0, 1fr))` }}>
+                  {line.entries.map((entry, column) => item(entry, places[index] + column))}
+                </div>
+              )
+            })}
+          </div>
+        </div>
+      </div>
+    </Busy.Provider>
+  )
+}
