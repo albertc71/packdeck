@@ -1043,9 +1043,10 @@ journey("an agent's own folder the app cannot open is named while every other ag
 });
 
 // Intent: a report that a folder without permission inside an agent's agents folder, such as ~/.claude/agents/reviewer, left
-// the app showing only the error. The app must show everything else and name that folder.
-journey("a subagent folder the app cannot open is named on every tab while everything else shows, and it is no longer named once it opens again", {
-  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
+// the app showing only the error. The app must show everything else and name that folder. A review then found that every
+// hook was listed but opened on the error alone, so what is listed must also open.
+journey("a subagent folder the app cannot open is named on every tab while everything else shows and opens, and it is no longer named once it opens again", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 4 * SHOT_ROOM_MS,
 }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
@@ -1056,6 +1057,7 @@ journey("a subagent folder the app cannot open is named on every tab while every
     fs.writeFileSync(file, `---\nname: ${name}\ndescription: ${description}\n---\n\nName each file you read.\n`);
   }
   fs.appendFileSync(path.join(root, "codex", "config.toml"), '\n[mcp_servers.docs]\ncommand = "docs-server"\n');
+  fs.writeFileSync(path.join(root, "codex", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run check-command" }] }] } }));
 
   // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
   let reopen = denyRead(reviewer);
@@ -1067,19 +1069,47 @@ journey("a subagent folder the app cannot open is named on every tab while every
       assert.match(await notice.innerText(), /1 subagent folder could not be opened/, where);
       assert.deepEqual(await notice.getByRole("listitem").allInnerTexts(), [`${folder} (permission denied, EACCES)`], where);
     };
+    const inspector = page.locator(".inspector-drawer");
+    const opens = async (item: ReturnType<typeof page.locator>, inspectorTab: string, text: string) => {
+      await item.click();
+      await inspector.getByRole("tab", { name: inspectorTab, exact: true }).click();
+      await inspector.getByText(text).or(inspector.getByRole("alert")).first().waitFor();
+      assert.ok(await inspector.getByText(text).count(), `opens with its text: ${await inspector.innerText()}`);
+    };
+    const close = async () => {
+      await page.getByRole("button", { name: "Close inspector" }).click();
+      await inspector.waitFor({ state: "detached" });
+    };
     assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
     await tab(page, "Installed");
     await page.locator('[data-skill-key="installed:claude:ub-mode"]').waitFor();
     await names(reviewer, "the Skills tab");
     assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
     await shot(page, "closed-subagent-folder-skills");
+    await opens(page.locator('[data-focus-key="skill-inspect:installed:claude:ub-mode"]'), "Raw", "name: ub-mode");
+    await close();
+    await hub("hooks").click();
+    await opens(page.locator('[data-hook-id] [data-focus-key^="hook-inspect:"]'), "Source", '"matcher":"Bash"');
+    await shot(page, "closed-subagent-folder-hook-source");
+    await inspector.getByRole("tab", { name: "Test Run", exact: true }).click();
+    const guardrails = inspector.getByRole("region", { name: "Saved guardrails" });
+    await guardrails.getByText("No guardrails saved for this hook.").or(guardrails.getByRole("alert")).first().waitFor();
+    assert.equal(await guardrails.getByRole("alert").count(), 0, "the hook's saved guardrails load");
+    await close();
+    await names(reviewer, "the Hooks tab");
     await hub("agents").click();
     await page.locator("#content").getByText("planner").first().waitFor();
     await names(reviewer, "the Subagents tab");
     await shot(page, "closed-subagent-folder-subagents");
+    await opens(page.locator('[data-focus-key^="agent-inspect:"]', { hasText: "planner" }), "Raw", "Name each file you read.");
+    await close();
     await hub("mcp").click();
     await page.locator("#content").getByText("docs-server").first().waitFor();
     await names(reviewer, "the MCP tab");
+    await page.locator("[data-mcp-id]", { hasText: "docs-server" }).click();
+    await inspector.locator('[data-focus-key="mcp-tab:config"]').click();
+    assert.match(await inspector.getByTestId("mcp-config").innerText(), /"command": "docs-server"/);
+    await close();
 
     reopen();
     await click(page, "Refresh");

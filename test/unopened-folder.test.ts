@@ -570,3 +570,37 @@ test("a linked skill is still switched off while a folder it leads to holds a cl
     assert.ok(fs.existsSync(path.join(linked, "SKILL.md")));
   });
 });
+
+// Intent: a review found that with one of these folders closed the app listed every hook, but opening any of them, also one
+// of another agent, showed only the error, and so did the guardrails saved for it. What the app lists must also open.
+test("with an agent's own folder or a folder inside its agents folder closed, every hook and subagent outside it opens with its text and saved guardrails, and the pack parts load", { skip: readsEverything || passesThrough }, (t) => {
+  const { home, engine } = agentFolders(t);
+  const at = (file: string) => path.join(home, file);
+  fs.mkdirSync(at(".claude/agents/release-notes"));
+  fs.writeFileSync(at(".claude/agents/release-notes/agent.md"), "---\nname: release-notes\ndescription: Drafts release notes\n---\n\nList each merged change.\n");
+  fs.mkdirSync(at(".codex/hooks"));
+  fs.writeFileSync(at(".codex/hooks/guard.mjs"), 'import fs from "node:fs";\nconst call = JSON.parse(fs.readFileSync(0, "utf8"));\nprocess.exit(call.tool_input.command === "git push --force" ? 2 : 0);\n');
+  fs.writeFileSync(at(".codex/hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `node ${JSON.stringify(at(".codex/hooks/guard.mjs"))}` }] }] } }));
+  const ask = createPanelRequests(engine);
+  const guarded = ask["packdeck.snapshot"]().hooks.find((hook) => hook.sourceFile === at(".codex/hooks.json"))!;
+  ask["packdeck.hook.guardrail.save"]({ id: guarded.id, input: { name: "Block force push", expect: "deny", stdinJson: '{"tool_name":"Bash","tool_input":{"command":"git push --force"}}' } });
+
+  const files = [
+    ".agents/agents/researcher.md", ".agents/hooks.json", ".agents/hooks/notify.sh", ".claude/agents/reviewer.md", ".claude/settings.json",
+    ".codex/hooks.json", ".codex/hooks/guard.mjs", ".cursor/agents/planner.md", ".cursor/hooks.json",
+  ];
+  const texts = files.map((file) => [file, fs.readFileSync(at(file), "utf8")]);
+  for (const folder of [".claude/agents/release-notes", ".claude", ".agents", ".codex", ".cursor", ".grok", ".gemini", ".config"]) {
+    closed([at(folder)], () => {
+      const { hooks, subagents } = ask["packdeck.snapshot"]();
+      const opened = [
+        ...hooks.map(({ id, sourceFile }) => [path.relative(home, sourceFile), ask["packdeck.hooks.read"]({ id }).content]),
+        ...subagents.map(({ id, sourceFile }) => [path.relative(home, sourceFile), ask["packdeck.agents.read"]({ id }).content]),
+      ].sort(([a], [b]) => a < b ? -1 : 1);
+      assert.deepEqual(opened, texts.filter(([file]) => !file.startsWith(`${folder}/`)), `closed: ${folder}`);
+      const saved = hooks.flatMap(({ id }) => ask["packdeck.hook.guardrails"]({ id }).map((item) => item.name));
+      assert.deepEqual(saved, folder === ".codex" ? [] : ["Block force push"], `the saved guardrails, closed: ${folder}`);
+      assert.doesNotThrow(() => ask["packdeck.parts"](), `the pack parts, closed: ${folder}`);
+    });
+  }
+});
