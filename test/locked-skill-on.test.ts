@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { packSwitchState } from "../desktop/src/panel/hub-shared.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 import type { HarnessId } from "../src/types.ts";
@@ -21,68 +22,76 @@ const link = (target: string, at: string) => {
   fs.symlinkSync(target, at, process.platform === "win32" ? "junction" : "dir");
 };
 
-// Bounded check on the real engine: each way a skill's folder can be kept in place, in each kind of skills folder, with
-// every set of the agents that have a setting of their own for skills switched off for it.
-test("whatever keeps a skill's folder in place, each agent that loads the skill shows it as on, and saving the current setup keeps the skill or names it", (t) => {
-  type Listed = { root: string; path: string };
-  // What each layout adds beside the skill suite, and the other skills the list then has. team is a folder the person
-  // added, which no agent's own setting reaches.
-  const layouts: Array<{ what: string; make: (skills: string, team: string) => Listed[] | (() => void) }> = [
-    { what: "nothing", make: () => [] },
-    { what: "a skill inside it", make: (skills) => {
-      skill(path.join(skills, "suite", "lint"), "Runs the linter alone");
-      return [{ root: "", path: "suite/lint" }];
-    } },
-    { what: "a skill inside it that a link beside it leads to", make: (skills) => {
-      skill(path.join(skills, "suite", "lint"), "Runs the linter alone");
-      link(path.join(skills, "suite", "lint"), path.join(skills, "a-lint"));
-      return [{ root: "", path: "a-lint" }];
-    } },
-    { what: "a link elsewhere that leads to it", make: (skills, team) => {
-      link(path.join(skills, "suite"), path.join(team, "suite"));
-      return [{ root: "team", path: "suite" }];
-    } },
-    { what: "a link in it to another skill", make: (skills) => {
-      skill(path.join(skills, "lint"), "Runs the linter alone");
-      link(path.join(skills, "lint"), path.join(skills, "suite", "related"));
-      return [{ root: "", path: "lint" }];
-    } },
-    ...(readsEverything ? [] : [{ what: "a folder in it that cannot be opened", make: (skills: string) => {
-      const folder = path.join(skills, "suite", "private");
-      fs.mkdirSync(folder);
-      return denyRead(folder);
-    } }]),
-  ];
-  // The agents found here that read each skills folder: those that switch a skill in their own settings, then those that
-  // can only have its folder moved.
-  const places: Array<{ root: string; settings: HarnessId[]; folders: HarnessId[] }> = [
-    { root: "cursor", settings: ["grok"], folders: ["cursor"] },
-    { root: "claude", settings: ["claude", "grok"], folders: ["kimi"] },
-    { root: "agents", settings: ["codex", "grok"], folders: ["kimi"] },
-    { root: "grok", settings: ["grok"], folders: [] },
-  ];
+type Listed = { root: string; path: string };
+// Each way a skill's folder can be kept in place: what the layout adds beside the skill suite, and the other skills the
+// list then has. team is a folder the person added, which no agent's own setting reaches.
+const layouts: Array<{ what: string; make: (skills: string, team: string) => Listed[] | (() => void) }> = [
+  { what: "nothing", make: () => [] },
+  { what: "a skill inside it", make: (skills) => {
+    skill(path.join(skills, "suite", "lint"), "Runs the linter alone");
+    return [{ root: "", path: "suite/lint" }];
+  } },
+  { what: "a skill inside it that a link beside it leads to", make: (skills) => {
+    skill(path.join(skills, "suite", "lint"), "Runs the linter alone");
+    link(path.join(skills, "suite", "lint"), path.join(skills, "a-lint"));
+    return [{ root: "", path: "a-lint" }];
+  } },
+  { what: "a link elsewhere that leads to it", make: (skills, team) => {
+    link(path.join(skills, "suite"), path.join(team, "suite"));
+    return [{ root: "team", path: "suite" }];
+  } },
+  { what: "a link in it to another skill", make: (skills) => {
+    skill(path.join(skills, "lint"), "Runs the linter alone");
+    link(path.join(skills, "lint"), path.join(skills, "suite", "related"));
+    return [{ root: "", path: "lint" }];
+  } },
+  ...(readsEverything ? [] : [{ what: "a folder in it that cannot be opened", make: (skills: string) => {
+    const folder = path.join(skills, "suite", "private");
+    fs.mkdirSync(folder);
+    return denyRead(folder);
+  } }]),
+];
+// The agents found here that read each skills folder: those that switch a skill in their own settings, then those that
+// can only have its folder moved.
+const places: Array<{ root: string; settings: HarnessId[]; folders: HarnessId[] }> = [
+  { root: "cursor", settings: ["grok"], folders: ["cursor"] },
+  { root: "claude", settings: ["claude", "grok"], folders: ["kimi"] },
+  { root: "agents", settings: ["codex", "grok"], folders: ["kimi"] },
+  { root: "grok", settings: ["grok"], folders: [] },
+];
 
+function lay(t: TestContext, place: typeof places[number], layout: typeof layouts[number]) {
+  const home = scratchFolder(t, "packdeck-locked-"), team = path.join(home, "team");
+  const homes = withCustomSkillRoots(defaultHomes(home), [{ id: "team", path: team }]);
+  for (const folder of [homes.claude, homes.codex, homes.grok, homes.cursor!, path.join(home, ".kimi"), team]) fs.mkdirSync(folder, { recursive: true });
+  const skills = homes.skillRoots.find((item) => item.id === place.root)!.path;
+  skill(path.join(skills, "suite"), "Runs every check the project has");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
+  const made = layout.make(skills, team);
+  // The agents each listed skill is on for.
+  const shown = () => new Map(engine.installed()
+    .map((item) => [item.key, item.states.filter((state) => state.status === "on").map((state) => state.harness).sort()] as const)
+    .toSorted(([a], [b]) => a < b ? -1 : 1));
+  return { engine, shown, others: typeof made === "function" ? [] : made, reopen: typeof made === "function" ? made : () => {} };
+}
+
+// Bounded check on the real engine: each layout, in each kind of skills folder, with every set of the agents that have a
+// setting of their own for skills switched off for suite.
+test("whatever keeps a skill's folder in place, each agent that loads the skill shows it as on, and saving the current setup keeps the skill or names it", (t) => {
   let tried = 0;
   for (const place of places) for (const layout of layouts) for (let step = 0; step < 2 ** place.settings.length; step += 1) {
     const off = place.settings.filter((_, index) => step & (1 << index));
     const label = `${place.root}, ${layout.what}, off for ${off.join(" and ") || "none"}`;
-    const home = scratchFolder(t, "packdeck-locked-"), team = path.join(home, "team");
-    const homes = withCustomSkillRoots(defaultHomes(home), [{ id: "team", path: team }]);
-    for (const folder of [homes.claude, homes.codex, homes.grok, homes.cursor!, path.join(home, ".kimi"), team]) fs.mkdirSync(folder, { recursive: true });
-    const skills = homes.skillRoots.find((item) => item.id === place.root)!.path;
-    skill(path.join(skills, "suite"), "Runs every check the project has");
-    const made = layout.make(skills, team);
+    const { engine, shown, others, reopen } = lay(t, place, layout);
     try {
-      const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
       engine.scan();
       for (const harness of off) engine.toggleInstalledSkill({ packId: `installed:${place.root}`, relativePath: "suite", harness, enabled: false });
 
-      const loaders = new Map([{ root: "", path: "suite" }, ...(typeof made === "function" ? [] : made)].map((item) => [
+      const loaders = new Map([{ root: "", path: "suite" }, ...others].map((item) => [
         `installed:${item.root || place.root}:${item.path}`,
         item.root === "team" ? ["custom"] : [...place.settings.filter((agent) => item.path !== "suite" || !off.includes(agent)), ...place.folders].sort(),
       ]));
-      const shown = engine.installed().map((item) => [item.key, item.states.filter((state) => state.status === "on").map((state) => state.harness).sort()] as const);
-      assert.deepEqual(new Map(shown.toSorted(([a], [b]) => a < b ? -1 : 1)), new Map([...loaders].toSorted(([a], [b]) => a < b ? -1 : 1)), `on: ${label}`);
+      assert.deepEqual(shown(), new Map([...loaders].toSorted(([a], [b]) => a < b ? -1 : 1)), `on: ${label}`);
 
       const loaded = [...loaders].filter(([, agents]) => agents.length).map(([key]) => key).sort();
       const preview = engine.previewCurrentStateProfile();
@@ -91,10 +100,32 @@ test("whatever keeps a skill's folder in place, each agent that loads the skill 
       assert.deepEqual([...kept, ...named].sort(), loaded, `kept or named: ${label}`);
       tried += 1;
     } finally {
-      if (typeof made === "function") made();
+      reopen();
     }
   }
   assert.equal(tried, layouts.length * (2 + 4 + 4 + 2));
+});
+
+// Intent: a review of this change found that a folder's switch stayed on, and every press switched off again, once a
+// skill in it was off for each agent that has a setting for it but still on for an agent that only moving it would reach.
+test("a folder's switch reads off once it has switched off all it can, and the next press switches the skill back on", (t) => {
+  const locks = layouts.filter(({ what }) => what === "a link elsewhere that leads to it" || what === "a folder in it that cannot be opened");
+  for (const place of places.filter(({ folders }) => folders.length)) for (const layout of locks) {
+    const { engine, shown, reopen } = lay(t, place, layout);
+    const id = `installed:${place.root}`, everyone = [...place.settings, ...place.folders].sort();
+    const drawn = () => packSwitchState({ id, author: "", source: "", skills: [] }, engine.installed(), () => assert.fail("a found folder is read from its skills"));
+    const press = () => {
+      engine.packSwitch(id, !drawn().checked);
+      return [drawn().checked, drawn().statusText, shown().get(`${id}:suite`)];
+    };
+    try {
+      engine.scan();
+      assert.deepEqual(press(), [false, "Off", place.folders], `first press: ${place.root}, ${layout.what}`);
+      assert.deepEqual(press(), [true, "1/1 on", everyone], `second press: ${place.root}, ${layout.what}`);
+    } finally {
+      reopen();
+    }
+  }
 });
 
 test("a skill no switch reaches is drawn as its agents load it, and its inspector's switch cannot be pressed and says why on every tab", async (t) => {

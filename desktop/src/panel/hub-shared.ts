@@ -553,7 +553,9 @@ export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile
 export const readerless = (item: Pick<InstalledSkill, "states">) => !item.states.length
 export const restorable = (item: Pick<InstalledSkill, "states" | "quarantined">) => readerless(item) && item.quarantined
 
-// Whether an installed skill's one switch is drawn as on, in the list and in the inspector.
+// Whether an installed skill counts as on for its switch in the list, for its folder's switch, and for the inspector's
+// switch when the skill is locked. An agent no switch reaches counts only when that is every agent: counted beside the
+// others, it would hold a switch on that has nothing left to switch off.
 export const installedOn = (item: Pick<InstalledSkill, "states" | "quarantined">) => {
   if (readerless(item)) return !item.quarantined
   const toggleable = item.states.filter((s) => s.canToggle)
@@ -584,7 +586,7 @@ export function packSwitchState(
     const items = installed.filter((item) => item.packId === p.id)
     if (items.length > 0) {
       const toggleable = items.filter((item) => !item.system && (item.states.some((s) => s.canToggle) || restorable(item)))
-      const onCount = toggleable.filter((item) => item.states.some((s) => s.status === "on" || s.status === "custom-external")).length
+      const onCount = toggleable.filter((item) => installedOn(item)).length
       const systemCount = items.filter((item) => item.system).length
       const total = toggleable.length
       return {
