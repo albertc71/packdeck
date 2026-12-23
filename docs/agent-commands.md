@@ -33,7 +33,7 @@ After it has put the settings back, `packdeck restore` runs `claude plugin unins
 - Claude Code lists it as installed for the user, not only for a project;
 - agent commands are on, and this is the Claude home Packdeck uses now, since a command reaches only that one.
 
-Packdeck then reads Claude Code's list again rather than trust the command's answer. It names every plugin from its marketplace that is still listed, with the exact command that removes it. That includes the plugins an earlier Restore left, because Packdeck's record of them is gone by then.
+Packdeck then reads Claude Code's list again rather than trust the command's answer. It names every plugin from its marketplace that is still listed, with the exact command that removes it, and for one installed for a project, the folder to run it in. That includes the plugins an earlier Restore left, because Packdeck's record of them is gone by then.
 
 A failed uninstall never stops the Restore. Packdeck stops at the first one that fails, since each could take the whole time limit, and names the rest.
 
@@ -45,7 +45,7 @@ An agent command runs with everything it starts held together, in its own proces
 
 - Packdeck treats the command as finished only once everything it started has stopped.
 - At the time limit it stops all of it and waits for it before it reads or restores that agent's settings.
-- If it cannot confirm they stopped, Packdeck stops with an error instead, and a restore leaves that agent's settings files as they are while it rolls back the others.
+- If it cannot confirm they stopped, Packdeck stops with an error instead, and a restore leaves that agent's settings files as they are while it rolls back the others. The one exception is the [uninstall of a Claude Code plugin](#when-restore-uninstalls-a-claude-code-plugin), which comes after the settings are restored: Restore says the command may still be running, names the plugins left and goes on. The next switch or restore refuses until that command has stopped.
 - Stopping the `packdeck` command, such as with Ctrl+C, also interrupts a running agent command and any program it left running, and kills what is still running five seconds later.
 
 While an agent command an earlier Packdeck started may still be running, including one started in another Windows sign-in session, which Packdeck cannot check, Packdeck refuses to apply or restore settings. Its record is a folder under `commands` in the Packdeck home, which the error names.
