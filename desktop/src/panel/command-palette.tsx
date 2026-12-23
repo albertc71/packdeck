@@ -336,7 +336,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       icon: pack.id.startsWith("installed:")
         ? <HarnessIcon packId={pack.id} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); set({ view: "skills", hubTab: "skills", selectedKeys: [], skillsMode: "packs", pack: pack.id, search: "", filter: "all", confirmPack: "", reader: null }) },
+      run: () => { close(); latestActions.current.showPack(pack.id) },
     })
   }
 

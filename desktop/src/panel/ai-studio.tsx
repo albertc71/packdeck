@@ -625,7 +625,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
 }
 
 function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: string; libraryOnly?: boolean } | null; text: string; addOnly: boolean }) {
-  const { state, set, run, profiles } = usePanel()
+  const { state, set, run, profiles, actions } = usePanel()
   const [profile, setProfile] = React.useState(profiles[0]?.name ?? "")
   const [newProfile, setNewProfile] = React.useState(saved?.id ?? "")
   const added = saved?.id ? profiles.find((p) => p.name === profile)?.members.some((m) => isWholePackMember(m) && m.packId === saved.id) : false
@@ -657,7 +657,7 @@ function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: stri
         </form>
       ) : null}
       {saved?.id ? (
-        <div><Button variant="outline" size="sm" onClick={() => set({ view: "skills", hubTab: "skills", selectedKeys: [], skillsMode: "packs", pack: saved.id!, ...(addOnly ? { addOpen: false, addThread: "" } : { thread: "" }), reader: null })}>Show in Skills</Button></div>
+        <div><Button variant="outline" size="sm" onClick={() => actions.showPack(saved.id!, addOnly ? { addOpen: false, addThread: "" } : { thread: "" })}>Show in Library</Button></div>
       ) : null}
     </Card>
   )

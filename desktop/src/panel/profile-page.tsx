@@ -259,7 +259,7 @@ function AddSkills({ profile: p, lead }: { profile: Profile; lead?: boolean }) {
                 {picked.skills.map((skill) => <Button key={skill.relativePath ?? skill.name} variant="ghost" className={`${SMALL} justify-start font-normal`} disabled={state.busy || p.members.some((member) => isSkillMember(member) && member.packId === picked.id && (!member.skillName || member.skillName === skill.name))} onClick={() => void run(() => request("packdeck.profile.add", { name: p.name, pack: picked.id, skill: skill.name, ...(skill.relativePath ? { relativePath: skill.relativePath } : {}) }), `Adding ${skill.name} to ${p.name}`)}><span className="truncate">{skill.name}</span></Button>)}
               </div>
             ) : null}
-            <Button variant="ghost" className={`${SMALL} justify-start text-muted-foreground`} onClick={() => { set({ target: p.name, search: "", filter: "all" }); actions.go("skills", "packs", "skills") }}><LibraryIcon data-icon="inline-start" />Browse the library</Button>
+            <Button variant="ghost" className={`${SMALL} justify-start text-muted-foreground`} onClick={() => { set({ target: p.name, addTo: p.name, picking: true }); actions.go("skills", "packs", "skills") }}><LibraryIcon data-icon="inline-start" />Browse the library</Button>
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>

@@ -59,7 +59,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
   const [tagDraft, setTagDraft] = React.useState("")
   const { copiedKey, copyText } = useInspectorCopy()
   const [guidanceAgent, setGuidanceAgent] = React.useState<string | null>(
-    state.mcpHarness !== "all" ? state.mcpHarness : null,
+    state.hubTab === "mcp" && state.filters.agent !== "all" ? state.filters.agent : null,
   )
 
   const mcp = state.data ? (mcpServers.find((item) => item.id === mcpId) ?? null) : (state.mcpRead?.mcp ?? null)
