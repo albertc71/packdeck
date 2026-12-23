@@ -1854,9 +1854,17 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
 
   await tab(page, "Settings");
   assert.equal(await page.evaluate(() => (window as any).packdeckZoom.get()), 1);
+  // The note leaves after 1.5 seconds, which on a busy computer can be before the click returns, so the page records it.
+  await page.evaluate(() => {
+    new MutationObserver((_, observer) => {
+      const note = document.querySelector<HTMLElement>('[data-testid="zoom-hud"]');
+      if (!note?.checkVisibility({ visibilityProperty: true })) return;
+      (window as any).zoomNote = note.innerText;
+      observer.disconnect();
+    }).observe(document.body, { childList: true, subtree: true });
+  });
   await page.getByRole("button", { name: "Zoom in" }).click();
-  await page.waitForSelector('[data-testid="zoom-hud"]');
-  assert.equal(await page.locator('[data-testid="zoom-hud"]').innerText(), "110%");
+  assert.equal(await (await page.waitForFunction(() => (window as any).zoomNote)).jsonValue(), "110%");
   await waitZoom(1.1);
 
   for (let i = 0; i < 4; i += 1) await page.getByRole("button", { name: "Zoom in" }).click();
