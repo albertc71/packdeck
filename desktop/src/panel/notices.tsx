@@ -22,7 +22,7 @@ export function Notices() {
   const unread = [
     { file: "switches", error: state.data?.switchesError, until: "Packdeck cannot tell which skills it switched off, and it will not switch a skill or a profile." },
     { file: "profiles", error: state.data?.profilesError, until: "Packdeck cannot show your profiles or tell which are on, and it will not change a profile, a pack or a skill's switch." },
-    { file: "state", error: state.data?.stateError, until: "Packdeck cannot tell the agent settings it changed from your own, so it will not switch a skill or a profile, and Restore settings cannot put them back." },
+    { file: "state", error: state.data?.stateError, until: "Packdeck cannot tell the agent settings it changed from your own, so it will not switch a profile or a skill that needs them, and Restore settings cannot put them back." },
   ].filter(({ error }) => error)
   const dismiss = (label: string, patch: Parameters<typeof set>[0]) => (
     <AlertAction className="top-1.5 right-1.5">
