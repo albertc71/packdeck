@@ -1,7 +1,7 @@
 // Intent: a report that a set of plugin changes which removes an agent whose skill folders Packdeck had moved away, and then
-// switches or edits a profile, published that profile without its skills. The rule: after every such set, whatever the order of
-// its steps, each agent has every skill of the profile and no other from it, each with its text, and Codex's and Pi's off
-// settings name the skill's own folder, once.
+// switches or edits a profile, published that profile without its skills. The rule: after a set that removes one agent or two and
+// has one such profile step, in any order, Claude Code and Codex each have every skill of the profile and no other from it, each
+// with its text, and Codex's and Pi's off settings name the skill's own folder, once.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -30,14 +30,16 @@ function setup(root: string, { moved, link }: Start, { on, holds }: { on: boolea
   const engine = openEngine(config);
   const rootPath = (id: string) => homes.skillRoots.find((item) => item.id === id)!.path;
   const places = Object.fromEntries(SKILLS.map(({ name, root: id }) => [name, path.join(rootPath(id), name)])) as Record<Name, string>;
+  const teamFolder = path.join(root, "team", "deploy-checks");
+  const linkTeamFolder = () => fs.symlinkSync(teamFolder, places["deploy-checks"], process.platform === "win32" ? "junction" : "dir");
   const text = (name: string) => `---\nname: ${name}\ndescription: How this team does ${name}\n---\n\nSteps for ${name}.\n`;
   for (const { name } of SKILLS) {
     const linked = link && name === "deploy-checks";
-    const folder = linked ? path.join(root, "team", name) : places[name];
+    const folder = linked ? teamFolder : places[name];
     fs.mkdirSync(folder, { recursive: true });
     fs.writeFileSync(path.join(folder, "SKILL.md"), text(name));
     fs.mkdirSync(path.dirname(places[name]), { recursive: true });
-    if (linked) fs.symlinkSync(folder, places[name], process.platform === "win32" ? "junction" : "dir");
+    if (linked) linkTeamFolder();
   }
   const shared = ["claude", "agents"].map((id) => ({ path: rootPath(id), switch: "quarantine" }));
   engine.plugins.apply({ operations: [{ op: "add", id: "agent:orbit", manifest: { id: "orbit", name: "Orbit", reload: "open a fresh session", skills: shared } }] });
@@ -58,12 +60,12 @@ function setup(root: string, { moved, link }: Start, { on, holds }: { on: boolea
     codex: [...fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8").matchAll(/^path = ['"](.*)['"]$/gm)].map((match) => match[1].replaceAll("\\\\", "\\")),
     pi: JSON.parse(fs.readFileSync(path.join(homes.pi!, "settings.json"), "utf8")).skills,
   });
-  return { homes, config, places, text, copies, offSettings };
+  return { homes, config, places, linkTeamFolder, text, copies, offSettings };
 }
 
 const removal = (agent: string) => ({ op: "remove", id: `agent:${agent}` });
 const ORDERS = [
-  ["kimi", "profile"], ["orbit", "profile"],
+  ["kimi", "profile"], ["profile", "kimi"], ["orbit", "profile"], ["profile", "orbit"],
   ["kimi", "orbit", "profile"], ["kimi", "profile", "orbit"], ["orbit", "kimi", "profile"],
   ["orbit", "profile", "kimi"], ["profile", "kimi", "orbit"], ["profile", "orbit", "kimi"],
 ];
@@ -71,16 +73,20 @@ const OWNERS = [undefined, "kimi", "orbit"] as const;
 const STARTS: Start[] = [false, true].flatMap((link) => OWNERS.flatMap((changelog) => OWNERS.map((deploy) => ({ link, moved: { ...(changelog ? { changelog } : {}), ...(deploy ? { "deploy-checks": deploy } : {}) } }))));
 
 for (const [what, change] of Object.entries(PROFILE_STEPS)) {
-  test(`a set that removes one agent or two and ${what} publishes the profile's skills and names their own folders, in every order and wherever the folders were moved`, (t) => {
+  test(`a set that removes one agent or two and ${what} publishes the profile's skills for Claude Code and Codex and names their own folders in Codex's and Pi's settings, in every order and wherever the folders were moved`, (t) => {
     const scratch = scratchFolder(t, "packdeck-removal-");
     // Packdeck's records name absolute paths, so every order starts from a copy of the same state at the same place.
     const [root, start] = ["home", "start"].map((name) => path.join(scratch, name));
     for (const from of STARTS) {
       const { moved } = from;
-      const { homes, config, places, text, copies, offSettings } = setup(root, from, change);
+      const { homes, config, places, linkTeamFolder, text, copies, offSettings } = setup(root, from, change);
+      // Node's copy leaves out a Windows junction whose target is missing, as the team's folder is while the start is copied.
+      const linked = from.link && !moved["deploy-checks"];
+      if (linked) fs.unlinkSync(places["deploy-checks"]);
       fs.renameSync(root, start);
       for (const order of ORDERS) {
-        fs.cpSync(start, root, { recursive: true, verbatimSymlinks: true });
+        fs.cpSync(start, root, { recursive: true });
+        if (linked) linkTeamFolder();
         const label = `${JSON.stringify(from)}, steps ${order.join(", ")}`;
         const said = openEngine(config).plugins.apply({ operations: order.map((step) => step === "profile" ? change.step : removal(step)) }).effects;
         const inPlace = (name: Name) => moved[name] === undefined || order.includes(moved[name]);
