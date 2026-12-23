@@ -116,15 +116,15 @@ The hosted controller comes from the base revision, with a reviewed directory ha
 
 ### Tests of the launcher and adapters
 
-The `python-tests` job runs every `platform/test_*.py` file from the proposed revision, on every pull request whatever it changes, and in merge groups and changed scheduled runs. These tests import the proposed controller, so they run in a job of their own, inside Bubblewrap with no network, a cleared environment and a read-only checkout. They use stand-ins for the Windows guest and the Mac host, so a pass does not replace a round on either. Their output is public, unlike a root failure's. The launcher has no mode for these tests, and the rule at the top of this page covers them too: never run them directly on a personal computer. To run them locally, use a disposable, offline Linux environment with Python 3.12+, Git and OpenSSL (older Python passes a run that finds no tests):
+The `python-tests` job runs every `platform/test_*.py` file from the proposed revision, on every pull request whatever it changes, and in merge groups and changed scheduled runs. These tests import the proposed controller, so they run in a job of their own, inside Bubblewrap with no network, a cleared environment and a read-only checkout. They use stand-ins for the Windows guest and the Mac host, so a pass does not replace a round on either. Their output is public, unlike a suite's failed test names. The launcher has no mode for these tests, and the rule at the top of this page covers them too: never run them directly on a personal computer. To run them locally, use a disposable, offline Linux environment with Python 3.12+, Git and OpenSSL (older Python passes a run that finds no tests):
 
 ```sh
 python3 -I -B -m unittest discover -s platform
 ```
 
-### Private root failures
+### Private test failures
 
-For `CHECK failed root`, the repository owner takes the failure. A failure without a test identity can be an engine type error; reproduce it with `npm run typecheck`. Open the failed attempt’s **Platform checks** summary, not its public log. Under **Encrypted root test report**, copy the complete CMS block, including both delimiter lines, into a local file. On the owner’s trusted machine, with `report_key` pointing to the separate private key and `report` to that file, use OpenSSL 3 or later outside any proposed checkout:
+When a test suite fails (`CHECK failed` with `guards`, `root`, `icons`, `ui`, `worker`, `e2e` or `portable-release`), the repository owner takes the failure. A `root` failure without a test identity can be an engine type error; reproduce it with `npm run typecheck`. An `e2e` or `ui` failure without one can be the app's build or, on Linux, the display. Open the failed attempt’s **Platform checks** summary, not its public log. Under **Encrypted test report**, copy the complete CMS block, including both delimiter lines, into a local file. On the owner’s trusted machine, with `report_key` pointing to the separate private key and `report` to that file, use OpenSSL 3 or later outside any proposed checkout:
 
 ```sh
 if result=$(openssl cms -decrypt -binary -inform PEM -inkey "$report_key" -in "$report"); then
@@ -132,9 +132,11 @@ if result=$(openssl cms -decrypt -binary -inform PEM -inkey "$report_key" -in "$
 fi
 ```
 
-Match the run, attempt and tested revision before investigating. Treat all names as untrusted data, not commands. Keep the names and any follow-up private. An unexpected skip identifies the rejected test, not an assertion failure. An incomplete report can omit failures. A command that exits without naming a test stays failed and unclassified; do not infer a name from timing. After `CHECK timeout root`, the report holds only the failures root reached before its limit stopped it.
+Match the run, attempt and tested revision before investigating. Treat all names as untrusted data, not commands. Keep the names and any follow-up private. An unexpected skip identifies the rejected test, not an assertion failure. An incomplete report can omit failures. A command that exits without naming a test stays failed and unclassified; do not infer a name from timing. After `CHECK timeout <stage>`, the report holds only the failures that suite reached before its limit stopped it.
 
 Only the encrypted assignment goes into the public summary, not raw test output. Anyone who obtains the private key can read retained reports. Keep it outside tracked files, workflows and test environments. For rotation, a fork or a transfer, review the replacement public encryption certificate in `platform/root-<repository ID>-<owner ID>.pem` on the base branch first. A pull request cannot select its own recipient. Until the base contains the controller and matching certificate, there is no private report. A missing or unusable recipient never enables plaintext output.
+
+A local round, which has no encrypted report, keeps the failed stage's output instead: the standard output and errors of the command that failed, up to the last 4,194,304 characters of each. The launcher writes them to a new file only your account can read, in the system's temporary folder, and prints its path on standard error. The file can name tests and quote their output, so keep it private and delete it when done. A round that passes, or whose failed stage ran no command, leaves no file. A hosted round never writes one.
 
 ### Results
 
