@@ -65,7 +65,7 @@ type Counted = ReturnType<typeof programCount>["counted"];
 // The panel asks in single requests, so a sign-in is a session: start answers with the link or device code,
 // paste hands over an address from the browser, wait answers once the account is saved, cancel stops it.
 function signInSessions(engine: Engine) {
-  const sessions = new Map<string, { controller: AbortController; done: Promise<unknown>; paste: (address: string) => void }>();
+  const sessions = new Map<string, { controller: AbortController; done: Promise<unknown>; paste: (address: string) => void; settled: boolean }>();
   const find = (id: string) => {
     const session = sessions.get(id);
     if (!session) throw new PackdeckError("no such sign-in");
@@ -92,8 +92,9 @@ function signInSessions(engine: Engine) {
           pasted: () => new Promise<string>((give) => { paste = give; }),
         }).then((account) => ({ connected: account.route, account: account.label ?? null }));
         // A finished session stays a minute for a late wait; the timer never holds the process open.
-        done.catch(reject).finally(() => setTimeout(() => sessions.delete(session), 60_000).unref());
-        sessions.set(session, { controller, done, paste: (address) => paste(address) });
+        const entry = { controller, done, paste: (address: string) => paste(address), settled: false };
+        done.catch(reject).finally(() => { entry.settled = true; setTimeout(() => sessions.delete(session), 60_000).unref(); });
+        sessions.set(session, entry);
       });
     },
     // Settles once every stopped sign-in has finished its own cleanup, such as closing its return address.
@@ -108,6 +109,7 @@ function signInSessions(engine: Engine) {
     wait(id: string) {
       return find(id).done;
     },
+    running: () => [...sessions.values()].some((session) => !session.settled),
     cancel(id: string) {
       find(id).controller.abort();
       return { cancelled: true };
@@ -211,6 +213,7 @@ function importSessions(engine: Engine, counted: Counted) {
       await running.get(id);
       return engine.inspectDraft(id);
     },
+    running: () => running.size > 0 || choosing.size > 0,
     stopAll(): Promise<unknown> {
       for (const id of running.keys()) try { engine.cancelDraft(id); } catch { /* already gone */ }
       for (const controller of choosing.keys()) controller.abort();
@@ -341,10 +344,14 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.plugins.list": () => engine.plugins.list(),
     // The worker drains plugin recovery notes and lock-release warnings once, outside the request data.
     "packdeck.recoveryNotes": () => engine.recoveryNotices(),
-    "packdeck.plugins.check": async ({ set }: { set: unknown }) => {
+    // With profile, the answer carries the scope that profile's preview was shown with, for packdeck.profile.previewed.
+    "packdeck.plugins.check": async ({ set, profile }: { set: unknown; profile?: string }) => {
+      // Read before the check, so a file changed in between leaves a scope that no longer matches, never one unseen.
+      let scope: string | undefined;
+      try { if (profile !== undefined) scope = engine.profileScope(profile); } catch { /* without a scope nothing is remembered, and the check names the trouble */ }
       try {
         const prepared = await engine.plugins.prepare(set);
-        return { ...engine.plugins.check(prepared), prepared };
+        return { ...engine.plugins.check(prepared), prepared, ...(scope === undefined ? {} : { scope }) };
       } catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
     },
     "packdeck.plugins.apply": ({ set, digest }: { set: unknown; digest?: string }) => engine.plugins.apply(set, digest),
@@ -580,6 +587,19 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.profile.allOff": () => engine.allProfilesOff(),
     "packdeck.profile.use": ({ name, exclusive }: { name: string; exclusive?: boolean }) =>
       engine.useProfile(name, { exclusive: exclusive !== false }),
+    "packdeck.profile.previewed": ({ name, scope }: { name: string; scope: string }) => { engine.markProfilePreviewed(name, scope); return { remembered: true }; },
+    "packdeck.profile.switchPreviewed": ({ name, enabled, exclusive }: { name: string; enabled?: boolean; exclusive?: boolean }) =>
+      engine.switchPreviewed({ name, enabled: enabled === true, exclusive: exclusive === true }),
+    // The part of the snapshot the tray menu draws, without the scan of every agent folder.
+    "packdeck.tray.state": () => {
+      const { profiles, clashes } = engine.status();
+      let bindings: ReturnType<typeof engine.bindings> = [];
+      try { bindings = engine.bindings(); } catch { /* the window's Profiles screen names a damaged bindings file */ }
+      return { profiles, clashes, bindings };
+    },
+    // Whether stopping this process now would cut off nothing: no Send, sign-in, import or test runs, and no program
+    // whose stop went unconfirmed waits to be told at the quit.
+    "packdeck.idle": () => sends.size === 0 && !signIns.running() && !imports.running() && unconfirmed === null,
     "packdeck.bindings.list": () => engine.bindings(),
     "packdeck.bindings.set": ({ profile, directory }: { profile: string; directory: string }) =>
       engine.bindFolder(directory, profile),
