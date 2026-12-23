@@ -45,8 +45,10 @@ function setup(t: TestContext) {
     run(command, args) {
       if (command !== "codex" || args[1] !== "add") return { code: 0, stdout: "", stderr: "" };
       if (codex.fails) return { code: 1, stdout: "", stderr: "Error: failed to install plugin" };
-      fs.rmSync(cache, { recursive: true, force: true });
-      fs.cpSync(plugin, codex.copy, { recursive: true });
+      const [slug] = args[2].split("@");
+      const kept = path.join(cache, "..", slug);
+      fs.rmSync(kept, { recursive: true, force: true });
+      fs.cpSync(path.join(plugin, "..", slug), path.join(kept, "installed"), { recursive: true });
       return { code: 0, stdout: "", stderr: "" };
     },
   };
@@ -175,6 +177,34 @@ test("when Codex cannot install the profile again, switching your own hook on re
   assert.deepEqual([given(codex.copy), named()], [[], {}]);
 });
 
+// VISION.md: a switch that fails part way is undone, or its error names each copy that still holds the change.
+test("when a later hook in a batch is refused, the error says what the hooks switched before it left to do", (t) => {
+  const { engine, ids, codex } = setup(t);
+  engine.on("Work");
+  engine.toggleHook(ids.codex, false);
+  codex.fails = true;
+  assert.throws(() => engine.toggleHooksMany([{ id: ids.codex, enabled: true }, { id: "claude:gone", enabled: false }]), ({ message }: Error) => {
+    const said = message.split("; ");
+    assert.equal(said[0], "no hook found with id claude:gone");
+    for (const line of ["Codex: start a new session", "codex plugin add pd-work@packdeck failed: Error: failed to install plugin", `hook on PostToolUse beyond what Packdeck writes there is still in ${path.join(codex.copy, "hooks", "codex-hooks.json")}`]) assert.ok(said.includes(line), `${line}: ${message}`);
+    return true;
+  });
+});
+
+// packdeck hooks off prints what the switch returns, and it once told a person who named two hooks, but not one who named
+// a single hook, about the skills two of their profiles both hold.
+test("switching one hook or two reports the profiles' agent commands, and nothing about skills two profiles both hold", (t) => {
+  const { engine, ids } = setup(t);
+  engine.duplicateProfile("Work", "Review");
+  engine.on("Work");
+  assert.ok(engine.on("Review").clashes.length > 0, "the two profiles hold the same skills");
+  const switches = [engine.toggleHook(ids.codex, false), engine.toggleHooksMany([{ id: ids.claude, enabled: false }, { id: ids.codex, enabled: true }])];
+  for (const result of switches) {
+    assert.deepEqual(result.commands?.filter(({ command }) => command.startsWith("codex")).map(({ command }) => command), ["codex plugin add pd-work@packdeck", "codex plugin add pd-review@packdeck"]);
+    assert.equal("clashes" in result, false);
+  }
+});
+
 // A person's switch must not be lost, or silently leave the profile behind, because of something else on the computer.
 test("an own hook stays switched and the message says so when a profile cannot be written, also when a later hook in the batch is refused", (t) => {
   const { homes, engine, settings, ids, plugin, given } = setup(t);
@@ -189,7 +219,7 @@ test("an own hook stays switched and the message says so when a profile cannot b
   assert.equal(holds(settings.claude), false);
 
   fs.writeFileSync(broken, whole);
-  assert.throws(() => engine.toggleHooksMany([{ id: ids.claude, enabled: true }, { id: "claude:gone", enabled: false }]), /^PackdeckError: no hook found with id claude:gone$|^no hook found with id claude:gone$/);
+  assert.throws(() => engine.toggleHooksMany([{ id: ids.claude, enabled: true }, { id: "claude:gone", enabled: false }]), (error: Error) => error.message.startsWith("no hook found with id claude:gone") && !unwritten.test(error.message));
   assert.deepEqual([holds(settings.claude), given(plugin)], [true, ["codex"]]);
 });
 

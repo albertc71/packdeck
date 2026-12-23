@@ -2138,16 +2138,15 @@ export function toggleHook(...args: Parameters<typeof switchHook>): HookToggleRe
   const [home, options] = args;
   const result = switchHook(...args);
   if (!ownHookSwitched(result)) return result;
-  const { effects, commands } = withProfiles(home, options, result.effects);
-  return { ...result, effects, commands };
+  return { ...result, ...withProfiles(home, options, result.effects) };
 }
 
 // A pack's hook is switched by its yes, which writes the profiles itself.
 const ownHookSwitched = ({ changed, hook }: HookToggleResult) => changed && hook.sourceKind !== "library";
 
-function withProfiles(home: string, options: ApplyOptions, effects: string[]): ReturnType<typeof applyAfterHookSwitch> {
+function withProfiles(home: string, options: ApplyOptions, effects: string[]): Pick<HookToggleResult, "effects" | "commands"> {
   const after = applyAfterHookSwitch(home, options);
-  return { ...after, effects: [...new Set([...effects, ...after.effects, ...(after.unwritten ? [after.unwritten] : [])])] };
+  return { effects: [...new Set([...effects, ...after.effects])], commands: after.commands };
 }
 
 function switchHook(
@@ -2316,7 +2315,8 @@ export function toggleHooksMany(
   const done: HookToggleResult[] = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];
-    return done.some(ownHookSwitched) ? withProfiles(home, options, effects) : { effects, unwritten: null };
+    const settled: Pick<HookToggleResult, "effects" | "commands"> = done.some(ownHookSwitched) ? withProfiles(home, options, effects) : { effects };
+    return { ...settled, notices: [...new Set(done.flatMap((item) => item.notices))] };
   };
   try {
     for (const item of items) {
@@ -2330,18 +2330,15 @@ export function toggleHooksMany(
       ));
     }
   } catch (error) {
-    // The hooks switched before this one stay switched, so the profiles must match them.
-    const { unwritten } = settle();
-    if (unwritten && error instanceof Error) error.message += `; ${unwritten}`;
+    // The hooks switched before this one stay switched, so the profiles must match them, and no report follows to say what
+    // those switches left to do.
+    const { effects, notices, commands = [] } = settle();
+    const said = [...effects, ...notices, ...commands.filter(({ code }) => code !== 0).map(({ command, stderr, stdout }) => `${command} failed: ${stderr || stdout}`)];
+    if (said.length > 0 && error instanceof Error) error.message += `; ${said.join("; ")}`;
     throw error;
   }
-  const { unwritten: _, ...settled } = settle();
-  return {
-    hooks: scanHooks(options.homes, home),
-    changed: done.some((item) => item.changed),
-    notices: [...new Set(done.flatMap((item) => item.notices))],
-    ...settled,
-  };
+  const settled = settle();
+  return { hooks: scanHooks(options.homes, home), changed: done.some((item) => item.changed), ...settled };
 }
 
 export interface HookSourceRead {

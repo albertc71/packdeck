@@ -2736,19 +2736,20 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 
 // Writes the saved profiles again after a switch of a person's own hook. An agent that loads a hook from its own settings
 // gets no second copy of it from a profile, so that switch changes what the profiles' plugins hold. The switch stands on
-// its own: profiles that cannot be written are named in unwritten and do not undo it. With no profile on, only the plugins
-// are written, since apply() would put Packdeck's marketplace into the settings of someone who never switched a profile on.
-export function applyAfterHookSwitch(home: string, options: ApplyOptions): { effects: string[]; commands: ApplyReport["commands"]; unwritten: string | null } {
+// its own: profiles that cannot be written do not undo it, and a line in effects says so. With no profile on, only the
+// plugins are written, since apply() would put Packdeck's marketplace into the settings of someone who never switched a
+// profile on.
+export function applyAfterHookSwitch(home: string, options: ApplyOptions): Pick<ApplyReport, "effects" | "commands"> {
   try {
     const profiles = loadProfiles(home);
     const approvals = loadApprovals(home);
     // Only a yes puts a pack's hook in a plugin, so without one no plugin changes.
-    if (profiles.length === 0 || approvals.length === 0) return { effects: [], commands: [], unwritten: null };
-    if (profiles.some((profile) => profile.on)) return { ...apply(home, options), unwritten: null };
+    if (profiles.length === 0 || approvals.length === 0) return { effects: [], commands: [] };
+    if (profiles.some((profile) => profile.on)) return apply(home, options);
     const inventory: Inventory = new Map();
-    return { effects: [...writeProfilePlugins(home, approvals, inventory, undefined, undefined, options.homes), ...stillActive(home, options.homes, approvals, inventory)], commands: [], unwritten: null };
+    return { effects: [...writeProfilePlugins(home, approvals, inventory, undefined, undefined, options.homes), ...stillActive(home, options.homes, approvals, inventory)], commands: [] };
   } catch (error) {
-    return { effects: [], commands: [], unwritten: `The switch went through, but Packdeck could not write the saved profiles again: ${errorMessage(error)}` };
+    return { effects: [`The switch went through, but Packdeck could not write the saved profiles again: ${errorMessage(error)}`], commands: [] };
   }
 }
 
@@ -3017,8 +3018,10 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // Each copy of a generated plugin an agent may load that holds a hook or tool server beyond what Packdeck writes for
 // its profile now - one without a current yes for the part as the pack holds it today, which also covers a part whose
 // files changed since, or one in another place or more times than Packdeck writes it - or whose list of parts cannot be
-// read: Packdeck's own folder, Codex's and Claude Code's cached versions and Antigravity's installed copy. Copies are looked for under
-// every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
+// read. A hook with a yes that Packdeck leaves out now, because an agent runs the person's own copy, counts only in a copy
+// an agent runs. The copies are Packdeck's own folder, Codex's and Claude Code's cached versions and Antigravity's
+// installed copy. They are looked for under every name Packdeck has used, not only the plugins written now, and a place
+// that cannot be read is named.
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
 // reader, on a row for a part, is the agent that loads the folder holding it.
