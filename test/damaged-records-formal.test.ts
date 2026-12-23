@@ -3,7 +3,7 @@
 // Packdeck leaves it alone and says so."
 // Rule 1 (bounded check): whatever the two files hold, the window gets profiles it can draw - the file's own when it is a
 //   list of profiles, otherwise none - with an error naming each file that is not what Packdeck saves there, and the rest
-//   of the library as the whole file shows it. An approved tool server of a pack is called active while the profiles say
+//   of the library as the whole file shows it. A file holding null has nothing saved in it and is no damage. An approved tool server of a pack is called active while the profiles say
 //   so, and never inactive while they cannot be read; nor is a pack's hook that an agent's settings run too then called
 //   not loaded, or its second run left out. Drawing it writes nothing.
 // Rule 2 (bounded check): while either file is damaged, a change that needs it stops naming it with every file as it was,
@@ -60,7 +60,7 @@ const state: StateFile = {
 // The fields a file may leave out: those added after the first version. Every other field is needed.
 const later: Record<Name, string[]> = {
   "profiles.json": ["skillName", "relativePath", "kind", "memberId", "memberName"],
-  "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "codexInstalls", "codexCopies", "antigravityCopies", "agentHomes", "grok", "claude", "grokPlugins"],
+  "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "codexInstalls", "codexCopies", "antigravityCopies", "agentHomes", "codex", "gemini", "grok", "claude", "grokPlugins"],
 };
 // Kinds a value may also be: the version is not read, a backup is null for a file Packdeck made, a flag may be off, and an
 // Antigravity copy was once a bare hash.
@@ -85,7 +85,7 @@ function cases(name: Name, file: unknown, what: string): { damaged: Damage[]; re
   for (const [at, value] of nodes(file)) {
     const field = at.at(-1), optional = field !== undefined && later[name].includes(field);
     for (const [kind, other] of except(kindOf(value))) {
-      if (field === undefined) add(false, `the file is ${kind}`, JSON.stringify(other));
+      if (field === undefined) add(kind === "null", `the file is ${kind}`, JSON.stringify(other));
       else add(alsoRead(at, kind), `${at.join(".")} is ${kind}`, changed(file, at, (parent, key) => { parent[key] = other; }));
     }
     // A list's or a record's own items are no fields: leaving one out is another good file.
@@ -146,7 +146,7 @@ for (const { name, field, damaged, readable } of both) {
       fs.writeFileSync(file, text);
       const shown = read();
       assert.deepEqual([shown.profilesError, shown.stateError, shown.warnings.filter((warning) => warning.path === file)], [undefined, undefined, []], what);
-      if (name === "profiles.json") assert.deepEqual(shown.list, JSON.parse(text), what);
+      if (name === "profiles.json") assert.deepEqual(shown.list, JSON.parse(text) ?? [], what);
     }
 
     for (const [what, text, error] of damaged) {
