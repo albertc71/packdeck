@@ -351,35 +351,29 @@ function buildHookIdentity(
   return { sha256: identity.sha256, ...(argv && argv.length > 0 ? { argv } : {}) };
 }
 
-// The fingerprint a settings hook running the same script gets, so the two compare alike. It is read from the pack's
-// own words, since the installed command names a folder only a written plugin has. The root goes into each word after
-// the split, since a library path can hold a space.
+// Read from the pack's own words, since the installed command names a folder only a written plugin has. The root goes
+// into each word after the split, since a library path can hold a space.
 function packHookFingerprint(hook: ExecPart, matcher: string, kind: HookKind, root: string): string {
   const rooted = (text: string) => text.replaceAll(ROOT_WORD, () => root);
   const script = kind === "command" ? resolveLocalScriptBytesFromTokens(splitShellWords(hook.command).map(rooted), null) : null;
   return canonicalHookIdentity(hook.event ?? "", matcher, kind, rooted(hook.command), null, script?.bytes ?? null, script?.args ?? "").sha256;
 }
 
-// What the list compares two hooks on one event and matcher by: what packdeck dedupe compares, and the command line as
-// written, which pairs two hooks whose words Packdeck cannot read. A hook's sha256 is not it: that tells one program
-// under two spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it.
-type Compared = { identity: CanonicalIdentity; line?: string };
-
 const isHookFile = (hook: HookRecord) => hook.storage === "standalone-file" || hook.storage === "extension";
 
-function comparedBy(hook: HookRecord, part: ExecPart | undefined): Compared {
-  if (isHookFile(hook)) return { identity: { realPath: null, sha256: hook.sha256, isSymlink: false } };
+// What the list compares hooks by, as packdeck dedupe does. A hook's sha256 is not it: that tells one program under two
+// spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it.
+function comparedBy(hook: HookRecord, part: ExecPart | undefined): CanonicalIdentity {
+  if (isHookFile(hook)) return { realPath: null, sha256: hook.sha256, isSymlink: false };
   // The pack's own words, since the installed command names a folder only a written plugin has.
   const rooted = (text: string) => text.replaceAll(ROOT_WORD, () => hook.pluginRoot!);
   const target = part ? rooted(part.command) : hook.command ?? hook.url ?? "";
   const argv = hook.kind !== "command" ? null : part ? (part.launch ?? splitShellWords(part.command)).map(rooted) : hook.explicitArgv ? hook.argv! : null;
-  const identity = writtenHookIdentity(
+  return writtenHookIdentity(
     { event: hook.rawEvent ?? hook.event, matcher: hook.matcher, hookType: hook.kind, target, argv },
     part ? null : path.dirname(hook.sourceFile),
     { anyLauncher: true, within: part && hook.pluginRoot },
   );
-  // An args list reaches the program without a shell, so its words joined are not a command line.
-  return { identity, ...(hook.explicitArgv ? {} : { line: `${hook.kind} ${target.trim()}` }) };
 }
 
 const KNOWN_HOOK_HANDLER_FIELDS = new Set([
@@ -1791,13 +1785,12 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
   // Only hooks that share an event and a matcher can be the same, so no other hook's script is read again.
   const placeOf = (hook: HookRecord) => (isHookFile(hook) ? "" : JSON.stringify([normalizeHookEvent(hook.rawEvent ?? hook.event), comparableMatcher(hook.matcher)]));
   const byPlace = new Map<string, HookRecord[]>();
-  const compared = new Map<HookRecord, Compared>();
+  const compared = new Map<HookRecord, CanonicalIdentity>();
   const read = (hook: HookRecord) => {
     const known = compared.get(hook) ?? comparedBy(hook, parts.get(hook.id));
     compared.set(hook, known);
     return known;
   };
-  const isSame = (left: Compared, right: Compared) => sameContent(left.identity, right.identity) || (left.line !== undefined && left.line === right.line);
   const byRealPath = new Map<string, HookRecord[]>();
 
   for (const hook of active) {
@@ -1833,7 +1826,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
       }
     }
 
-    const same = byPlace.get(placeOf(hook))!.filter((other) => other.id !== hook.id && isSame(read(hook), read(other)));
+    const same = byPlace.get(placeOf(hook))!.filter((other) => other.id !== hook.id && sameContent(read(hook), read(other)));
     const hookIds = same.map((other) => other.id);
     const others = same.map((other) => ({ rootId: other.rootId, harnesses: runsIn(other) }));
     const alsoIn = (mine: HarnessId[]) => {

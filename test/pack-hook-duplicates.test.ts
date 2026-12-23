@@ -217,13 +217,13 @@ test("of two packs with the same hook in one profile, only the one the plugin le
   }
 });
 
-test("the Hooks list tells arguments apart as the program gets them, and pairs one command line written twice even where Packdeck cannot read its words", (t) => {
-  const { homes, add, allowAll, profileOn, list } = open(t);
+test("the Hooks list and the report tell hooks apart by the arguments and the script each one gets, also where both command lines are written alike", (t) => {
+  const { homes, add, allowAll, profileOn, list, reported } = open(t);
   const pairs: { pack: string; own: { command: string; args?: string[] }; same: boolean }[] = [
     { pack: "echo 'a  b'", own: { command: "echo 'a b'" }, same: false },
     { pack: "echo 'one two'", own: { command: "echo", args: ["one two"] }, same: true },
     { pack: "echo three four", own: { command: "echo", args: ["three four"] }, same: false },
-    { pack: 'echo "a\\b"', own: { command: 'echo "a\\b"' }, same: true },
+    { pack: "echo ~/notes", own: { command: "echo ~/notes" }, same: false },
   ];
   add("guard", pairs.map(({ pack }, index) => ({ matcher: `Tool${index}`, command: pack })));
   allowAll();
@@ -231,6 +231,12 @@ test("the Hooks list tells arguments apart as the program gets them, and pairs o
   write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: pairs.map(({ own }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", ...own }] })) } }));
   const packs = list("library");
   for (const [index, { pack, own, same }] of pairs.entries()) assert.equal(packs.find((hook) => hook.matcher === `Tool${index}`)!.duplicateStatus.status, same ? "active-duplicate" : "unique", `${pack} beside ${JSON.stringify(own)}`);
+  assert.deepEqual(reported().sort(), ["claude", "grok"]);
+  // Grok Build reads both files, and each agent's line names the script beside its own settings.
+  for (const [agent, text] of [[homes.claude, "one\n"], [homes.grok, "two\n"]]) write(path.join(agent, "check.sh"), text);
+  write(path.join(homes.claude, "settings.json"), declared([{ command: "sh ./check.sh && true" }]));
+  write(path.join(homes.grok, "config.toml"), '[[hooks.PreToolUse]]\ncommand = "sh ./check.sh && true"\n');
+  assert.deepEqual([list("installed").map((hook) => hook.duplicateStatus.status), reported()], [["unique", "unique"], []]);
 });
 
 // Intent: saved hook ids do not change. Saved tags and command line references hold them, so each is typed here as an
