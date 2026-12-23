@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { verifyGrokInspect } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
@@ -32,7 +33,7 @@ function open(t: TestContext) {
   const root = scratchFolder(t, "packdeck-pack-duplicates-");
   const home = path.join(root, "First $& Last");
   const bin = path.join(root, "bin");
-  for (const name of ["sh", "node", "echo"]) writeExecutableStandIn(bin, name);
+  for (const name of ["sh", "node", "echo", "true"]) writeExecutableStandIn(bin, name);
   t.after(scopeExecutableSearch(bin));
   const homes = defaultHomes(home);
   for (const agent of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(agent, { recursive: true });
@@ -40,7 +41,7 @@ function open(t: TestContext) {
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
   const list = (sourceKind: "installed" | "library") => panel["packdeck.hooks.list"]({ sourceKind });
   return {
-    home, homes, panel, plugin, list,
+    root, home, homes, bin, panel, plugin, list,
     add(name: string, hooks: Hook[], files: Record<string, string> = {}) {
       const pack = path.join(root, name);
       write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name, version: "1.0.0" }));
@@ -52,10 +53,10 @@ function open(t: TestContext) {
       for (const { id, approvalHash } of list("library")) panel["packdeck.part.allow"]({ id, hash: approvalHash! });
       assert.deepEqual([...new Set(list("library").map((hook) => hook.approvalStatus))], ["allowed"]);
     },
-    profileOn() {
-      panel["packdeck.profile.create"]({ name: "Work" });
-      for (const pack of new Set(list("library").map((hook) => hook.packId!))) panel["packdeck.profile.add"]({ name: "Work", pack });
-      panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+    profileOn(name = "Work") {
+      panel["packdeck.profile.create"]({ name });
+      for (const pack of new Set(list("library").map((hook) => hook.packId!))) panel["packdeck.profile.add"]({ name, pack });
+      panel["packdeck.profile.switch"]({ name, enabled: true });
     },
     // How many of the hooks in the profile's plugin name this text, in the copy the agent loads. Packdeck delivers the
     // plugin to Claude Code, Codex and Grok Build, but not Antigravity (docs/plugin-parts.md).
@@ -244,4 +245,178 @@ test("packdeck hooks prints whether a pack's hook runs twice or is not loaded", 
   assert.deepEqual(ends(), ["active-duplicate", "active-duplicate"]);
   panel["packdeck.dedupe"]({ fix: true });
   assert.deepEqual(ends(), ["inactive-duplicate", ""]);
+});
+
+// Intent of the tests below: packdeck dedupe lists a pack hook as an active duplicate exactly for the agents that run it
+// twice, an installed program's hook included, and never for an agent Packdeck gives no plugin to.
+const AGENTS: Agent[] = ["claude", "codex", "antigravity", "grok"];
+// Grok Build also reads the hooks in Claude Code's settings.
+const READ_BY: Record<Agent, Agent[]> = { claude: ["claude", "grok"], codex: ["codex"], antigravity: ["antigravity"], grok: ["grok"] };
+
+function settingsOf({ homes }: ReturnType<typeof open>, owner: Agent) {
+  const file = { claude: path.join(homes.claude, "settings.json"), codex: path.join(homes.codex, "hooks.json"), antigravity: path.join(homes.gemini, "hooks.json"), grok: path.join(homes.grok, "config.toml") }[owner];
+  const kept = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  return (hooks: Hook[]) => write(file, owner === "grok"
+    ? `${kept}\n${hooks.map(({ event = "PreToolUse", matcher = "", command }) => `[[hooks.${event}]]\nmatcher = ${JSON.stringify(matcher)}\ncommand = ${JSON.stringify(command)}\n`).join("\n")}`
+    : JSON.stringify({ ...JSON.parse(kept || "{}"), ...JSON.parse(declared(hooks)) }));
+}
+
+test("bounded check: packdeck dedupe lists a pack's hook once for each copy an agent loads beyond the first (4 agents' settings, 5 sets of plugins, 8 ways to spell the settings hook, 5 hooks)", (t) => {
+  const own = (s: ReturnType<typeof open>, file: string) => path.join(s.homes.userHome!, "my hooks", file);
+  // The word that starts each settings hook. The other program has the same bytes, so only its name tells it apart.
+  const program = (name: string, other: string) => (s: ReturnType<typeof open>, way: string) => {
+    const at = (folder: string, item: string) => `"${path.join(s.root, folder, path.basename(installed(s, item)))}"`;
+    return way === "full path" ? at("bin", name) : way === "linked folder" ? at("linked", name) : way === "another program" ? at("bin", other) : name;
+  };
+  const installed = (s: ReturnType<typeof open>, name: string) => path.join(s.bin, fs.readdirSync(s.bin).find((file) => path.parse(file).name === name)!);
+  const rows: { matcher: string; agy: string; pack: string; starts: ReturnType<typeof program>; rest: (s: ReturnType<typeof open>) => string; leftOut?: Agent[] }[] = [
+    { matcher: "Bash", agy: "run_command", pack: "echo hi", starts: program("echo", "true"), rest: () => " hi" },
+    { matcher: "Grep", agy: "grep_search", pack: `sh "${ROOT}/check.sh" --strict`, starts: program("sh", "node"), rest: (s) => ` "${own(s, "check.sh")}" --strict` },
+    // Codex's plugin leaves out a command with a double quote, and Antigravity's one with words that need quoting.
+    { matcher: "Glob", agy: "find_by_name", pack: `echo 'say "hi"'`, starts: program("echo", "true"), rest: () => ` 'say "hi"'`, leftOut: ["codex", "antigravity"] },
+    // A script started directly is told by its bytes, wherever the person keeps a copy. Windows starts none by its first line.
+    ...(process.platform === "win32" ? [] : [{ matcher: "Read", agy: "view_file|read_file", pack: `"${ROOT}/check.sh" --strict`, starts: (s: ReturnType<typeof open>, way: string) => `"${own(s, way === "full path" ? "copy.sh" : way === "another program" ? "other.sh" : "check.sh")}"`, rest: () => " --strict" }]),
+    // Never in the settings: each plugin holds its own copy of the file this program reads.
+    { matcher: "WebFetch", agy: "read_url_content", pack: `echo -f "${ROOT}/list.txt"`, starts: () => "", rest: () => "" },
+  ];
+  // Whether the settings hook is the pack's own hook, spelled this way.
+  const ways: Record<string, boolean> = { "bare name": true, "full path": true, "linked folder": true, "another program": false, "one more argument": false, "another matcher": false, "another event": false, "no settings hook": false };
+  // How many plugins with the pack's hooks each agent loads.
+  const sets: { profiles: string[]; disabledInGrok?: string; copiesInAntigravity?: true; loads: Record<Agent, number> }[] = [
+    { profiles: ["Work"], loads: { claude: 1, codex: 1, antigravity: 0, grok: 1 } },
+    { profiles: ["Work", "Home"], loads: { claude: 2, codex: 2, antigravity: 0, grok: 2 } },
+    { profiles: ["Work", "Home"], disabledInGrok: "pd-home", loads: { claude: 2, codex: 2, antigravity: 0, grok: 1 } },
+    { profiles: ["Work"], copiesInAntigravity: true, loads: { claude: 1, codex: 1, antigravity: 1, grok: 1 } },
+    { profiles: ["Work", "Home"], copiesInAntigravity: true, loads: { claude: 2, codex: 2, antigravity: 2, grok: 2 } },
+  ];
+  let checked = 0;
+  for (const { profiles, disabledInGrok, copiesInAntigravity, loads } of sets) for (const owner of AGENTS) {
+    const s = open(t);
+    fs.symlinkSync(s.bin, path.join(s.root, "linked"), "junction");
+    // One file under many names, as the programs of a multi-call package are. Links to files need a right on Windows.
+    if (process.platform !== "win32") for (const [name, other] of [["echo", "true"], ["sh", "node"]]) {
+      fs.rmSync(path.join(s.bin, other));
+      fs.symlinkSync(name, path.join(s.bin, other));
+    }
+    const script = "#!/bin/sh\nexit 0\n";
+    for (const file of ["check.sh", "copy.sh"]) write(own(s, file), script);
+    write(own(s, "other.sh"), `${script}\n`);
+    s.add("guard", rows.map(({ matcher, pack }) => ({ matcher, command: pack })), { "check.sh": script, "list.txt": "a\n" });
+    s.allowAll();
+    for (const name of profiles) s.profileOn(name);
+    if (disabledInGrok) write(path.join(s.homes.grok, "config.toml"), `[plugins]\ndisabled = ["${disabledInGrok}"]\n`);
+    if (copiesInAntigravity) for (const name of profiles) fs.cpSync(path.join(s.plugin, "..", `pd-${name.toLowerCase()}`), path.join(s.homes.gemini, "plugins", `pd-${name.toLowerCase()}`), { recursive: true });
+    const settings = settingsOf(s, owner);
+    for (const [way, same] of Object.entries(ways)) {
+      // Packdeck follows no folder link on Windows, where looking up a share that is away can take minutes.
+      if (way === "linked folder" && process.platform === "win32") continue;
+      settings(way === "no settings hook" ? [] : rows.filter(({ pack }) => !pack.includes("list.txt")).map(({ matcher, agy, starts, rest }) => ({
+        event: way === "another event" ? "PostToolUse" : "PreToolUse",
+        matcher: way === "another matcher" ? "Other" : owner === "antigravity" ? agy : matcher,
+        command: `${starts(s, way)}${rest(s)}${way === "one more argument" ? " more" : ""}`,
+      })));
+      const listed = s.panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, items }) => `${harness} ${items[1].hookMeta!.matcher}`).sort();
+      const wanted = AGENTS.flatMap((agent) => rows.flatMap(({ matcher, agy, pack, leftOut }) => {
+        const copies = (leftOut?.includes(agent) ? 0 : loads[agent]) + (same && !pack.includes("list.txt") && READ_BY[owner].includes(agent) ? 1 : 0);
+        checked++;
+        return Array.from({ length: Math.max(0, copies - 1) }, () => `${agent} ${agent === "antigravity" ? agy : matcher}`);
+      })).sort();
+      assert.deepEqual(listed, wanted, `${owner}'s settings, ${way}; ${JSON.stringify({ profiles, disabledInGrok, copiesInAntigravity })}`);
+    }
+  }
+  assert.equal(checked, process.platform === "win32" ? 2240 : 3200);
+});
+
+test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program, and nothing is listed after it", (t) => {
+  for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder"])]) {
+    const { root, bin, homes, panel, add, allowAll, profileOn, held, reported } = open(t);
+    fs.symlinkSync(bin, path.join(root, "linked"), "junction");
+    const file = fs.readdirSync(bin).find((name) => path.parse(name).name === "echo")!;
+    add("guard", [{ matcher: "Bash", command: "echo hi" }]);
+    allowAll();
+    profileOn();
+    const settings = path.join(homes.claude, "settings.json"), hooks = () => JSON.parse(fs.readFileSync(settings, "utf8")).hooks;
+    const command = `${word === "bare name" ? "echo" : `"${path.join(word === "full path" ? bin : path.join(root, "linked"), file)}"`} hi`;
+    write(settings, JSON.stringify({ ...JSON.parse(fs.readFileSync(settings, "utf8")), ...JSON.parse(declared([{ matcher: "Bash", command }])) }));
+    const before = hooks();
+    assert.deepEqual([held("claude", "echo"), held("codex", "echo"), held("grok", "echo"), reported()], [1, 1, 1, ["claude", "grok"]], word);
+    panel["packdeck.dedupe"]({ fix: true });
+    assert.deepEqual([held("claude", "echo"), held("codex", "echo"), held("grok", "echo"), reported()], [0, 1, 0, []], `${word}, after --fix`);
+    assert.deepEqual(hooks(), before);
+  }
+});
+
+test("a plugin that holds one hook twice, as an earlier version wrote two packs' spellings of one program, is listed until --fix", { skip: process.platform === "win32" && "Packdeck follows no folder link on Windows" }, (t) => {
+  const { root, bin, plugin, panel, add, allowAll, profileOn, held, reported } = open(t);
+  const file = path.join(root, "linked", "echo");
+  fs.symlinkSync(bin, path.dirname(file));
+  add("first", [{ matcher: "Bash", command: "echo hi" }]);
+  add("second", [{ matcher: "Bash", command: `"${file}" hi` }]);
+  allowAll();
+  profileOn();
+  assert.deepEqual([held("claude", "echo"), reported()], [1, []]);
+  const hooks = path.join(plugin, "hooks", "hooks.json"), written = JSON.parse(fs.readFileSync(hooks, "utf8"));
+  written.hooks.PreToolUse.push(JSON.parse(declared([{ matcher: "Bash", command: `${file} hi` }])).hooks.PreToolUse[0]);
+  write(hooks, JSON.stringify(written, null, 2));
+  assert.deepEqual([held("claude", "echo"), reported()], [2, ["claude"]]);
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.deepEqual([held("claude", "echo"), reported()], [1, []]);
+});
+
+test("a hook a pack's skill declares is listed for Claude Code beside each always-on copy, never beside the same skill in another profile", (t) => {
+  const { homes, panel, add, allowAll, profileOn, list } = open(t);
+  add("release", [], { "skills/ship/SKILL.md": "---\nname: ship\ndescription: Ships a release.\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: echo hi\n---\nShip it.\n" });
+  allowAll();
+  profileOn("Work");
+  profileOn("Home");
+  const listed = () => panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, items: [, copy], detail }) => [harness, copy.slug, /runs twice while the skill is in use; Packdeck leaves both in place$/.test(detail)]);
+  assert.deepEqual(listed(), []);
+  write(path.join(homes.claude, "settings.json"), declared([{ matcher: "Bash", command: "echo hi" }]));
+  const twice = [["claude", "pd-home", true], ["claude", "pd-work", true]];
+  assert.deepEqual(listed().sort(), twice);
+  assert.equal(list("library")[0].duplicateStatus.status, "active-duplicate");
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.deepEqual(listed().sort(), twice, "Packdeck leaves the skill's hook in place");
+  write(path.join(homes.claude, "settings.json"), "{}");
+  add("guard", [{ matcher: "Bash", command: "echo hi" }]);
+  allowAll();
+  profileOn("Always");
+  assert.deepEqual(listed().sort(), [["claude", "pd-always", true], ...twice], "one plugin's hooks.json holds it too");
+});
+
+test("a skill and a subagent in two switched-on profiles are listed for the agents given both plugins, and for Antigravity only while it holds both copies", (t) => {
+  const { homes, plugin, panel, add, profileOn } = open(t);
+  add("team", [{ command: "echo hi" }], { "skills/ship/SKILL.md": "---\nname: ship\ndescription: Ships a release.\n---\nShip it.\n", "agents/reviewer.md": "---\nname: reviewer\ndescription: Reviews a change.\n---\nReview it.\n" });
+  profileOn("Work");
+  profileOn("Home");
+  const listed = () => panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, kind }) => `${harness} ${kind}`).sort();
+  // Codex reads no subagent from a plugin.
+  const given = ["claude agent", "claude skill", "codex skill", "grok agent", "grok skill"];
+  assert.deepEqual(listed(), given);
+  const copy = (slug: string) => fs.cpSync(path.join(plugin, "..", slug), path.join(homes.gemini, "plugins", slug), { recursive: true });
+  copy("pd-work");
+  assert.deepEqual(listed(), given);
+  copy("pd-home");
+  assert.deepEqual(listed(), ["antigravity agent", "antigravity skill", ...given]);
+});
+
+test("packdeck dedupe --verify-grok pairs a plugin's hooks with a settings hook that names the installed program and with a hook file of the person's own that runs the same script", (t) => {
+  const { root, homes, add, allowAll, profileOn } = open(t);
+  const script = "exit 0\n", own = path.join(homes.userHome!, "my hooks", "check.sh"), mine = path.join(homes.grok, "hooks", "mine.json");
+  add("guard", [{ matcher: "Bash", command: "echo hi" }, { matcher: "Grep", command: `sh "${ROOT}/check.sh"` }], { "check.sh": script });
+  allowAll();
+  profileOn();
+  write(own, script);
+  write(mine, declared([{ matcher: "Grep", command: `sh "${own}"` }]));
+  const plugin = path.join(homes.grok, "plugins", "pd-work"), said = path.join(root, "inspect.json"), grok = path.join(root, process.platform === "win32" ? "grok.cmd" : "grok.sh");
+  write(said, JSON.stringify({
+    hooks: [
+      { event: "pre_tool_use", matcher: "Bash", hookType: "command", target: "echo hi", source: { type: "user", path: homes.claude } },
+      { event: "(plugin)", matcher: null, hookType: "file", target: path.join(plugin, "hooks", "hooks.json"), source: { type: "plugin", plugin_name: "pd-work" } },
+      { event: "(file)", matcher: null, hookType: "file", target: mine, source: { type: "user", path: homes.grok } },
+    ],
+    plugins: [{ name: "pd-work", enabled: true, path: plugin }],
+  }));
+  write(grok, process.platform === "win32" ? `@echo off\r\ntype "${said}"\r\n` : `#!/bin/sh\nwhile IFS= read -r line || [ -n "$line" ]; do printf '%s\\n' "$line"; done < '${said}'\n`);
+  assert.deepEqual(verifyGrokInspect(homes, { grokBin: grok }).duplicateHooks.map(({ matcher, sources }) => [matcher, sources]), [["Bash", [`user:${homes.claude}`, "plugin:pd-work"]], ["Grep", ["plugin:pd-work", `file:${mine}`]]]);
 });
