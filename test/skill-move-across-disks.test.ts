@@ -51,6 +51,7 @@ const obstacles: Record<string, Obstacle | undefined> = {
   "an unreadable file": deny("templates/minor.md"),
   "two unreadable files, one where the scan does not look": deny(".git/config", "templates/minor.md"),
   "a folder that cannot be opened": deny("templates"),
+  "a SKILL.md that cannot be read": deny("SKILL.md"),
   "the partial copy an earlier version left": (_, place) => {
     fs.mkdirSync(place, { recursive: true });
     fs.writeFileSync(path.join(place, "SKILL.md"), "partial");
@@ -66,11 +67,11 @@ const obstacles: Record<string, Obstacle | undefined> = {
 };
 
 // Bounded check of one rule on the real engine: whatever keeps the folders of two skills from being copied to another
-// disk, All off, a whole pack and several picked skills go through. Each skill in the way stays on, whole and in place, and
-// is named once with the agents that still load it and what was in the way; every other one is moved whole, and nothing
-// else is in Packdeck's folder. A switch of picked skills that can change nothing says the same as an error. Every pair of
-// obstacles is tried with every action, once where Codex's settings also switch the skills and once where only moving the
-// folder does.
+// disk, All off, a whole pack and several picked skills go through, also when they can change nothing. Each skill in the
+// way stays on, whole and in place, and is named once with what was in the way and the agents that still load it, or, when
+// its SKILL.md cannot be read, as left alone. Every other one is moved whole, and nothing else is in Packdeck's folder. A
+// switch of one skill that can change nothing says the same as an error. Every pair of obstacles is tried with every
+// action, once where Codex's settings also switch the skills and once where only moving the folder does.
 for (const { packId, agents, readers } of [
   { packId: "installed:agents", agents: ["codex", "kimi", "opencode"], readers: "Kimi Code CLI and OpenCode" },
   { packId: "installed:cursor", agents: ["cursor"], readers: "Cursor" },
@@ -87,6 +88,7 @@ for (const { packId, agents, readers } of [
     "all skills off": { asked: names, run: () => engine.allPacksOff() },
     "the pack off": { asked: names, run: () => engine.packSwitch(packId, false) },
     "both skills off": { asked: names, run: () => engine.toggleInstalledMany({ items, enabled: false }) },
+    "one skill off": { asked: ["changelog"], run: () => engine.skillSwitch("changelog", false) },
     "one skill off for one agent": { asked: ["changelog"], run: () => engine.toggleInstalledSkill({ packId, relativePath: "changelog", harness: single, enabled: false }) },
   };
 
@@ -101,31 +103,33 @@ for (const { packId, agents, readers } of [
     const staying = asked.filter((name) => met.has(name));
     const moving = asked.filter((name) => !met.has(name));
     try {
-      // Codex's settings give a switch of several something to do even when no folder can be moved.
-      const refused = moving.length === 0 && (action.startsWith("one") || id === "cursor" && action === "both skills off");
+      const locked = (name: string) => met.get(name)?.named[0] === path.join(skills, name, "SKILL.md");
+      // Codex's settings switch a skill whose folder cannot be moved, unless its SKILL.md cannot be read.
+      const configured = id === "agents" && !action.endsWith("for one agent") ? asked.filter((name) => !locked(name)) : [];
+      const refused = action.startsWith("one") && moving.length === 0 && configured.length === 0;
       let said: string[];
       if (refused) {
         let message = "";
         assert.throws(run, (error: Error) => { message = error.message; return true; }, label);
-        said = message.split(/(?<=\S)\. (?=\S+ stays on)/);
+        said = [message];
       } else said = run().effects;
 
       for (const name of names) {
-        const lines = said.filter((line) => line.startsWith(`${name} stays on for `));
+        const lines = said.filter((line) => line.startsWith(`${name} stays on for `) || line.startsWith(`Packdeck could not read ${path.join(skills, name)}`));
         assert.equal(lines.length, staying.includes(name) ? 1 : 0, `${name}, ${label}:\n${said.join("\n")}`);
         if (!staying.includes(name)) continue;
         const { named, more } = met.get(name)!;
-        assert.ok(lines[0].startsWith(`${name} stays on for ${action.startsWith("one") ? (id === "agents" ? "Kimi Code CLI" : "Cursor") : readers}: `), `${label}: ${lines[0]}`);
+        const kept = action.endsWith("for one agent") ? (id === "agents" ? "Kimi Code CLI" : "Cursor") : readers;
+        assert.ok(lines[0].startsWith(locked(name) ? `Packdeck could not read ${named[0]} (` : `${name} stays on for ${kept}: `), `${label}: ${lines[0]}`);
         assert.ok(named.some((file) => lines[0].includes(file)), `${label}: ${lines[0]}`);
         assert.equal(lines[0].includes(" and 1 more, "), Boolean(more), `${label}: ${lines[0]}`);
       }
       assert.deepEqual(fs.readdirSync(skills).sort(), names.filter((name) => !moving.includes(name)), label);
       const earlier = names.filter((name) => met.get(name)?.named[0] === place(name));
       assert.deepEqual(under(path.join(disabled, id)), [...moving.flatMap((name) => whole.map((file) => `${name}/${file}`)), ...earlier.map((name) => `${name}/SKILL.md`)].sort(), label);
-      if (id === "agents" && !action.startsWith("one")) {
-        const settings = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8").split("[[skills.config]]").slice(1);
-        assert.deepEqual(settings.map((entry) => [names.find((name) => entry.includes(name)), /^enabled = false$/m.test(entry)]).sort(), asked.map((name) => [name, true]).sort(), label);
-      }
+      const config = path.join(homes.codex, "config.toml");
+      const settings = fs.existsSync(config) ? fs.readFileSync(config, "utf8").split("[[skills.config]]").slice(1) : [];
+      assert.deepEqual(settings.map((entry) => [names.find((name) => entry.includes(name)), /^enabled = false$/m.test(entry)]).sort(), configured.map((name) => [name, true]).sort(), label);
     } finally {
       for (const { clear } of met.values()) clear();
     }
@@ -133,7 +137,7 @@ for (const { packId, agents, readers } of [
     for (const name of names) assert.deepEqual(under(path.join(skills, name)), whole, `${name} after Restore, ${label}`);
     tried += 1;
   }
-  assert.equal(tried, Object.keys(obstacles).length ** 2 * 4);
+  assert.equal(tried, Object.keys(obstacles).length ** 2 * Object.keys(actions).length);
 });
 
 // Intent: "other switches still go through", for a name an installed skill shares with one in the library.
@@ -151,28 +155,29 @@ test("switching a name off switches the library's skill when the installed one o
   assert.ok(fs.existsSync(path.join(homes.cursor!, "skills", "changelog", "SKILL.md")));
 });
 
-// Intent: "leave no partial copy behind", and VISION.md: "A switch that fails part way is undone". A full disk is not a file
-// that cannot be read, so the switch stops; it must leave nothing in the next one's way.
-test("a disk that fills while a skill's folder is copied stops the switch, puts back what moved and leaves nothing in the way of the next one", (t) => {
+// Intent: "leave no partial copy behind", and VISION.md: "A switch that fails part way is undone". A copy that cannot be
+// written, as on a full disk, stops the switch, which must leave nothing in the next one's way. The failure is real: the
+// skill's deepest folder is as long as a path may be, and its copy's path is longer. On Node 22.18 the copy Node makes in
+// C++ ends the whole process there.
+test("a copy that fails part way stops the switch, puts back what moved and leaves nothing in the way of the next one", { skip: process.platform === "win32" && "Windows takes longer paths, so the copy would not fail there" }, (t) => {
   const { engine, disabled, skill, skillRoot } = setup(t, "cursor");
   const skills = skillRoot("cursor");
-  for (const name of ["changelog", "release-notes"]) skill(path.join(skills, name), name);
+  const names = ["changelog", "release-notes"];
+  for (const name of names) skill(path.join(skills, name), name);
+  const longest = process.platform === "darwin" ? 1023 : 4095;
+  const top = path.join(skills, "release-notes", "examples");
+  let deepest = top;
+  while (longest - deepest.length > 250) deepest = path.join(deepest, "n".repeat(200));
+  deepest = path.join(deepest, "n".repeat(longest - deepest.length - 1));
+  fs.mkdirSync(deepest, { recursive: true });
   engine.scan();
-  const copy = fs.cpSync;
-  const full = t.mock.method(fs, "cpSync", (from: string, to: string, options: fs.CopySyncOptions) => {
-    if (path.basename(from) === "release-notes") {
-      fs.mkdirSync(to);
-      fs.copyFileSync(path.join(from, "SKILL.md"), path.join(to, "SKILL.md"));
-      throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
-    }
-    copy(from, to, options);
-  });
-  assert.throws(() => engine.allPacksOff(), /ENOSPC/);
-  for (const name of ["changelog", "release-notes"]) assert.deepEqual(under(path.join(skills, name)), whole, name);
+  assert.throws(() => engine.allPacksOff(), { code: "ENAMETOOLONG" });
+  for (const name of names) assert.deepEqual(under(path.join(skills, name)), whole, name);
+  assert.ok(fs.existsSync(deepest));
   assert.deepEqual(under(path.join(disabled, "cursor")), []);
 
-  full.mock.restore();
+  fs.rmSync(top, { recursive: true });
   engine.allPacksOff();
   assert.deepEqual(fs.readdirSync(skills), []);
-  assert.deepEqual(under(path.join(disabled, "cursor")), ["changelog", "release-notes"].flatMap((name) => whole.map((file) => `${name}/${file}`)));
+  assert.deepEqual(under(path.join(disabled, "cursor")), names.flatMap((name) => whole.map((file) => `${name}/${file}`)));
 });

@@ -908,15 +908,6 @@ export function openEngine(options: EngineOptions) {
     return detail ? [`${detail}.`] : [];
   }))];
   const agentNames = new Intl.ListFormat("en-GB");
-  // For All off, a whole pack and a name the library holds too, which go through even when no installed skill can be moved.
-  const orLeftOn = (run: () => ApplyReport): ApplyReport => {
-    try {
-      return run();
-    } catch (error) {
-      if (!(error instanceof SkillStaysOnError)) throw error;
-      return { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
-    }
-  };
   // The selection and the move share the first lookup. Later inventory checks can veto a switch,
   // but cannot substitute a new folder for the one the switch selected.
   const switchLookup = () => {
@@ -2163,10 +2154,10 @@ export function openEngine(options: EngineOptions) {
           );
         });
         if (targets.length === 0) return { clashes: clashes(options.home), effects: left, commands: [] };
-        const report = orLeftOn(() => engine.toggleInstalledMany({
+        const report = engine.toggleInstalledMany({
           items: targets.map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" })),
           enabled,
-        }, lookup));
+        }, lookup);
         return { ...report, effects: [...new Set([...report.effects, ...left])] };
       }
       if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`);
@@ -2186,7 +2177,7 @@ export function openEngine(options: EngineOptions) {
         .map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" as const }));
       const left = leftOut(inventory.filter((item) => item.states.length && !item.system).map((item) => ({ item })), false);
       const switched = installedItems.length > 0
-        ? orLeftOn(() => engine.toggleInstalledMany({ items: installedItems, enabled: false }, lookup))
+        ? engine.toggleInstalledMany({ items: installedItems, enabled: false }, lookup)
         : null;
       const installedReport = left.length > 0
         ? { clashes: clashes(options.home), commands: [], ...switched, effects: [...new Set([...(switched?.effects ?? []), ...left])] }
@@ -2236,16 +2227,14 @@ export function openEngine(options: EngineOptions) {
       const installedTargets = skills.filter((skill) => skill.packId.startsWith("installed:"));
       const libraryTargets = skills.filter((skill) => !skill.packId.startsWith("installed:"));
       if (libraryTargets.length) libraryReaders();
-      const switchInstalled = () => engine.toggleInstalledMany({
-        items: installedTargets.map((skill) => ({
-          packId: skill.packId,
-          relativePath: skill.relativePath ?? path.basename(skill.directory),
-          harness: "all",
-        })),
-        enabled,
-      }, lookup);
-      if (libraryTargets.length === 0) return switchInstalled();
-      const installedReport = installedTargets.length > 0 ? orLeftOn(switchInstalled) : null;
+      const items = installedTargets.map((skill) => ({
+        packId: skill.packId,
+        relativePath: skill.relativePath ?? path.basename(skill.directory),
+        harness: "all" as const,
+      }));
+      if (libraryTargets.length === 0 && items.length === 1) return engine.toggleInstalledSkill({ ...items[0], enabled }, lookup);
+      const installedReport = items.length > 0 ? engine.toggleInstalledMany({ items, enabled }, lookup) : null;
+      if (libraryTargets.length === 0 && installedReport) return installedReport;
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
       const report = switchLibrary(packs, (item) => item.name === name && libraryPackIds.has(item.packId),
         [...libraryPackIds].map((id) => ({ name, packId: id, enabled })));
@@ -2550,8 +2539,7 @@ export function openEngine(options: EngineOptions) {
       }
       return items;
     },
-    toggleInstalledSkill(input: { packId: string; relativePath: string; harness?: HarnessId | "all"; enabled: boolean }): ApplyReport {
-      const lookup = switchLookup();
+    toggleInstalledSkill(input: { packId: string; relativePath: string; harness?: HarnessId | "all"; enabled: boolean }, lookup = switchLookup()): ApplyReport {
       const items = lookup.inventory();
       const item = items.find((entry) => entry.packId === input.packId && entry.relativePath === input.relativePath);
       if (!item) throw new PackdeckError(`no installed skill at ${input.packId}:${input.relativePath}`);
@@ -2613,7 +2601,14 @@ export function openEngine(options: EngineOptions) {
         }
         return { clashes: clashes(options.home), effects: leftOut(asked, input.enabled), commands: [] };
       }
-      const report = engine.skillSwitchMany(ops, lookup);
+      let report: ApplyReport;
+      try {
+        report = engine.skillSwitchMany(ops, lookup);
+      } catch (error) {
+        // Not an error here: All off, a pack and the app's selection have library skills to switch after these.
+        if (!(error instanceof SkillStaysOnError)) throw error;
+        report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
+      }
       return { ...report, effects: [...report.effects, ...leftOut(asked, input.enabled)] };
     },
     addCustomSkillRoot(folderPath: string) {
