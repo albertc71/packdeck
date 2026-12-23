@@ -1445,23 +1445,16 @@ function parseSkillArgs(argv: string[]): { enabled: boolean; names: string[]; pa
   const [which, ...words] = argv;
   if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
   const valued = ["--pack", "--harness", "--path"];
-  for (const word of words) {
-    if (!word.startsWith("-") || valued.includes(word)) continue;
-    const attached = valued.find((name) => word.startsWith(`${name}=`));
-    if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
-    throw new PackdeckError(`skill ${which} does not take ${word}; use --pack, --harness or --path`);
+  const unknown = words.find((word) => word.startsWith("-") && !valued.includes(word));
+  if (unknown) {
+    const attached = valued.find((name) => unknown.startsWith(`${name}=`));
+    throw new PackdeckError(attached ? `${attached} takes its value as the next argument, after a space` : `skill ${which} does not take ${unknown}; use --pack, --harness or --path`);
   }
-  const names: string[] = [];
-  for (let index = 0; index < words.length; index += 1) {
-    if (!valued.includes(words[index])) {
-      names.push(words[index]);
-      continue;
-    }
+  for (const [index, word] of words.entries()) {
     const value = words[index + 1];
-    if (!value?.trim() || valued.includes(value)) throw new PackdeckError(`${words[index]} needs a value`);
-    index += 1;
+    if (valued.includes(word) && (!value?.trim() || valued.includes(value))) throw new PackdeckError(`${word} needs a value`);
   }
-  return { enabled: which === "on", names, pack: flag(words, "--pack"), harness: flag(words, "--harness") as HarnessId | "all" | undefined, relPath: flag(words, "--path") };
+  return { enabled: which === "on", names: positionalArgs(words), pack: flag(words, "--pack"), harness: flag(words, "--harness") as HarnessId | "all" | undefined, relPath: flag(words, "--path") };
 }
 
 function parseTriggerArgs(argv: string[]): { request: string; agent?: string; expect?: string } {

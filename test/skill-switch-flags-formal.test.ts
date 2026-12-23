@@ -12,8 +12,9 @@ import { scratchFolder } from "./scratch-folder.ts";
 (globalThis as { __packdeckDesktopCli?: boolean }).__packdeckDesktopCli = true;
 const { runCli } = await import("../src/cli.ts");
 
-// A home where Codex and Grok Build both read ~/.agents/skills, and the command as a person runs it there. The whole
-// environment is replaced: a variable such as CODEX_HOME left from the outside would lead a switch to real settings.
+// The command as a person runs it in a home where Codex and Grok Build both read ~/.agents/skills, and Codex alone reads
+// the copy of review in ~/.codex/skills. The whole environment is replaced: a variable such as CODEX_HOME left from the
+// outside would lead a switch to real settings.
 function setup(t: TestContext) {
   const home = scratchFolder(t, "packdeck-skill-flags-");
   const outside = { ...process.env };
@@ -24,10 +25,10 @@ function setup(t: TestContext) {
   t.after(() => use(outside));
   use({ ...fileOnlyEnv(home), PACKDECK_HOME: path.join(home, ".packdeck"), PACKDECK_GROK_SYSTEM_DIR: "" });
   for (const agent of [".claude", ".codex", ".grok"]) fs.mkdirSync(path.join(home, agent));
-  for (const folder of ["tidy", "review", "drafts/tidy"]) {
-    const skill = path.join(home, ".agents", "skills", folder);
-    fs.mkdirSync(skill, { recursive: true });
-    fs.writeFileSync(path.join(skill, "SKILL.md"), `---\nname: ${path.basename(folder)}\ndescription: Used for ${folder}.\n---\n\nRead the project's instructions first.\n`);
+  for (const folder of [".agents/skills/tidy", ".agents/skills/review", ".agents/skills/drafts/tidy", ".codex/skills/review"]) {
+    const name = path.basename(folder);
+    fs.mkdirSync(path.join(home, folder), { recursive: true });
+    fs.writeFileSync(path.join(home, folder, "SKILL.md"), `---\nname: ${name}\ndescription: Used for ${name}.\n---\n\nRead the project's instructions first.\n`);
   }
   let out: string[] = [];
   let err: string[] = [];
@@ -45,7 +46,7 @@ function setup(t: TestContext) {
   // What each agent's own settings switch off: Codex by folder, Grok Build by name.
   const off = () => ({
     codex: [...read(".codex/config.toml").matchAll(/^path = '(.*)'\nenabled = false$/gm)]
-      .map((match) => path.relative(path.join(home, ".agents", "skills"), path.dirname(match[1])).replaceAll("\\", "/")).sort(),
+      .map((match) => path.relative(home, path.dirname(match[1])).replaceAll("\\", "/")).sort(),
     grok: [...(/^disabled = \[(.*)\]$/m.exec(read(".grok/config.toml"))?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((match) => match[1]).sort(),
   });
   return { home, packdeck, files, off };
@@ -106,13 +107,15 @@ test("packdeck skill switches the skills, agents, pack and folder its own flags 
   const { packdeck, off } = setup(t);
   assert.equal((await packdeck("scan")).status, 0);
   const everything = ["skill", "on", "tidy", "review", "--harness", "all"];
+  const [drafts, review, tidy, codexReview] = [".agents/skills/drafts/tidy", ".agents/skills/review", ".agents/skills/tidy", ".codex/skills/review"];
   const forms: Array<[string, { codex: string[]; grok: string[] }]> = [
-    ["skill off review --harness codex", { codex: ["review"], grok: [] }],
+    ["skill off review --harness codex", { codex: [review, codexReview], grok: [] }],
     ["skill off --harness grok review", { codex: [], grok: ["review"] }],
-    ["skill off review --pack installed:agents --json", { codex: ["review"], grok: ["review"] }],
-    ["skill off tidy --path drafts/tidy --harness codex", { codex: ["drafts/tidy"], grok: [] }],
-    ["skill off tidy review --harness codex", { codex: ["drafts/tidy", "review", "tidy"], grok: [] }],
-    ["skill off tidy review --harness all", { codex: ["drafts/tidy", "review", "tidy"], grok: ["review", "tidy"] }],
+    ["skill off review --pack installed:agents --json", { codex: [review], grok: ["review"] }],
+    ["skill off review --pack installed:codex", { codex: [codexReview], grok: [] }],
+    ["skill off tidy --path drafts/tidy --harness codex", { codex: [drafts], grok: [] }],
+    ["skill off tidy review --harness codex", { codex: [drafts, review, tidy, codexReview], grok: [] }],
+    ["skill off tidy review --harness all", { codex: [drafts, review, tidy, codexReview], grok: ["review", "tidy"] }],
   ];
   for (const [line, expected] of forms) {
     const result = await packdeck(...line.split(" "));
