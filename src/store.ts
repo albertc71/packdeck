@@ -1021,7 +1021,7 @@ export function withoutGoneSkills(profile: Profile, packs: PackRecord[], onGone?
   return { ...profile, members };
 }
 
-export type LeaveOut = (what: string, pack: PackRecord, them: string, folder: string) => void;
+export type LeaveOut = (what: string, pack: PackRecord, them: string, folder: string, name?: string) => void;
 
 // A saved profile without its installed skills that are gone, those of an added Agent's folder that cannot be used among
 // them, and the packs to read the rest from. Each one left out is told to leaveOut.
@@ -1031,17 +1031,23 @@ export function presentSkills(profile: Profile, packs: PackRecord[], leaveOut: L
     if (profile.members.some((member) => member.packId === pack.id && isWholePackMember(member))) leaveOut("one or more skills", pack, "them", pack.source);
     return { ...pack, libraryOnly: false };
   });
-  return { profile: withoutGoneSkills(profile, usable, (name, pack, folder) => leaveOut(`the skill ${name}`, pack, "it", folder)), packs: usable };
+  return { profile: withoutGoneSkills(profile, usable, (name, pack, folder) => leaveOut(`the skill ${name}`, pack, "it", folder, name)), packs: usable };
 }
 
-// A skill the profile already holds takes its name even while it is gone: one added under that name would clash with it
-// once it is back. What is added has to be there.
-export function assertCanAdd(profile: Profile, added: ProfileMember[], packs: PackRecord[]): void {
+// A skill the profile already holds takes its name even while it is gone: another one under that name would clash with it
+// once it is back.
+function heldSkills(profile: Profile, packs: PackRecord[]): { present: SkillRecord[]; gone: { packId: string; name: string }[] } {
   const held = presentSkills(profile, packs);
   const gone = profile.members.flatMap((member) => (held.profile.members.includes(member) ? [] : [{ packId: member.packId, name: member.skillName! }]));
+  return { present: profileSkills(held.profile, held.packs), gone };
+}
+
+// What is added has to be there.
+export function assertCanAdd(profile: Profile, added: ProfileMember[], packs: PackRecord[]): void {
+  const { present, gone } = heldSkills(profile, packs);
   const whole = new Set(added.filter(isWholePackMember).map((member) => member.packId));
   assertUniqueNames([
-    ...profileSkills(held.profile, held.packs), ...gone,
+    ...present, ...gone,
     ...profileSkills({ ...profile, members: added }, packs), ...gone.filter((skill) => whole.has(skill.packId)),
   ], profile.name);
 }
@@ -1068,8 +1074,8 @@ export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord)
   const packs = [...loadPacks(home).filter((item) => item.id !== pack.id), pack];
   for (const profile of loadProfiles(home)) {
     if (!profile.members.some((member) => member.packId === pack.id)) continue;
-    const checked = profile.on ? profile : availableMembers(profile, packs, true);
-    assertUniqueNames(profileSkills(checked, packs), profile.name);
+    const { present, gone } = profile.on ? heldSkills(profile, packs) : { present: profileSkills(availableMembers(profile, packs, true), packs), gone: [] };
+    assertUniqueNames([...present, ...gone], profile.name);
   }
 }
 
@@ -1079,6 +1085,11 @@ export function isSkillMember(member: Profile["members"][number]): boolean {
 
 export function isWholePackMember(member: Profile["members"][number]): boolean {
   return isSkillMember(member) && member.skillName === undefined;
+}
+
+// The skills a profile takes from library packs, whatever has become of the installed ones it holds.
+export function librarySkills(profile: Profile, packs: PackRecord[]): SkillRecord[] {
+  return profileSkills({ ...profile, members: profile.members.filter((member) => !member.packId.startsWith("installed:")) }, packs);
 }
 
 // With within, a copy reached through a link from its pack's boundary is never read to compare duplicates; it
