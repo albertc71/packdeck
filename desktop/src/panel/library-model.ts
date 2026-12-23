@@ -131,7 +131,7 @@ export function hookEntry(hook: HookRecord, tags: string[], labels: Record<strin
   return {
     kind: "hooks", record: hook, key: hook.id, name: hook.name, packId: hook.packId, line: hookLine(hook),
     agents: agentsShown(hook.harnesses, hook.states, on), on,
-    control: hook.enforced ? { type: "fixed", text: "Enforced", ...(hook.policyReason ? { why: hook.policyReason } : {}) }
+    control: hook.enforced ? { type: "fixed", text: "Always on", ...(hook.policyReason ? { why: hook.policyReason } : {}) }
       : hook.sourceKind === "library" ? approvalControl(hook)
       : { type: "switch", on, locked: !hookCanDirectToggle(hook), idle: false, ...(hookCanDirectToggle(hook) ? {} : { why: hook.states.find((s) => s.detail)?.detail }) },
     waits: waitsForYes(hook), trouble: loadsTwice(hook.duplicateStatus), duplicate: hook.duplicateStatus,
@@ -237,11 +237,11 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
 }
 
 const STATUSES: Record<LibraryKind, Array<[string, string]>> = {
-  skills: [["on", "On"], ["idle", "No profile uses it"], ["off", "Off"], ["external-off", "Off in the agent's settings"], ["quarantined", "Moved away"], ["duplicate", "Loads twice"]],
-  hooks: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved away"], ["enforced", "Enforced"], ["duplicate", "Duplicate"]],
-  agents: [["on", "On"], ["off", "Off"], ["quarantined", "Moved away"], ["duplicate", "Duplicate"]],
-  mcp: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved away"], ["duplicate", "Duplicate"]],
-  commands: [["on", "On"], ["off", "Off"], ["quarantined", "Moved away"], ["duplicate", "Duplicate"], ["collision", "Same name as a skill"]],
+  skills: [["on", "On"], ["idle", "No profile uses it"], ["off", "Off"], ["external-off", "Off in the agent's settings"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"]],
+  hooks: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["enforced", "Always on"], ["duplicate", "Loads twice"]],
+  agents: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"]],
+  mcp: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["duplicate", "Loads twice"]],
+  commands: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"], ["collision", "Same name as a skill"]],
 }
 const SOURCES: Record<LibraryKind, Array<[string, string]>> = {
   skills: [["installed", "Installed"], ["github", "GitHub"], ["local", "Local"]],

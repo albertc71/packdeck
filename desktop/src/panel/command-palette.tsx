@@ -353,7 +353,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       icon: skill.sourceHarness
         ? <HarnessIcon harness={skill.sourceHarness} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openReader(skill.packId, skill.name, skill.relativePath, "rendered", skill.key, skill.skill.studioKey) },
+      run: () => { close(); latestActions.current.openReader(skill.packId, skill.name, skill.relativePath, skill.key, skill.skill.studioKey) },
     })
   }
 
@@ -368,7 +368,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       words: oldAgentNames(hook.harnesses).join(" "),
       badge: `Hook · ${hookStatusLabel(hook)}`,
       icon: <WebhookIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openHookInspector(hook.id, "overview") },
+      run: () => { close(); latestActions.current.openHookInspector(hook.id) },
     })
   }
 
@@ -383,7 +383,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       words: oldAgentNames(agent.harnesses).join(" "),
       badge: `Subagent · ${agentStatusLabel(agent)}`,
       icon: <BotIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openAgentInspector(agent.id, "overview") },
+      run: () => { close(); latestActions.current.openAgentInspector(agent.id) },
     })
   }
 
@@ -419,7 +419,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       words: oldAgentNames(mcp.harnesses).join(" "),
       badge: `MCP · ${stateBadge ?? status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openMcpInspector(mcp.id, "overview") },
+      run: () => { close(); latestActions.current.openMcpInspector(mcp.id) },
     })
   }
 
@@ -442,7 +442,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       words: oldAgentNames(cmd.harnesses).join(" "),
       badge: `Cmd · ${status}`,
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
-      run: () => { close(); latestActions.current.openCommandInspector(cmd.id, "overview") },
+      run: () => { close(); latestActions.current.openCommandInspector(cmd.id) },
     })
   }
 

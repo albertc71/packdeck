@@ -88,7 +88,7 @@ export function ContentsSummary({
                     variant="outline"
                     size="xs"
                     className="h-auto gap-1.5 py-1 text-left font-normal"
-                    onClick={() => actions.openMcpInspector(m.id, "overview")}
+                    onClick={() => actions.openMcpInspector(m.id)}
                   >
                     <ServerIcon className="size-3 text-muted-foreground" />
                     <span>{m.name}</span>
@@ -116,7 +116,7 @@ export function ContentsSummary({
                     variant="outline"
                     size="xs"
                     className="h-auto gap-1.5 py-1 font-mono text-[11px] font-normal"
-                    onClick={() => actions.openCommandInspector(c.id, "overview")}
+                    onClick={() => actions.openCommandInspector(c.id)}
                   >
                     <CommandIcon className="size-3 text-muted-foreground" />
                     <span>{c.slashName}</span>
@@ -137,7 +137,7 @@ export function ContentsSummary({
                     variant="outline"
                     size="xs"
                     className="h-auto gap-1.5 py-1 text-left font-normal"
-                    onClick={() => actions.openHookInspector(h.id, "overview")}
+                    onClick={() => actions.openHookInspector(h.id)}
                   >
                     <WebhookIcon className="size-3 text-muted-foreground" />
                     <span>{h.name}</span>
@@ -165,7 +165,7 @@ export function ContentsSummary({
                     variant="outline"
                     size="xs"
                     className="h-auto gap-1.5 py-1 text-left font-normal"
-                    onClick={() => actions.openAgentInspector(a.id, "overview")}
+                    onClick={() => actions.openAgentInspector(a.id)}
                   >
                     <BotIcon className="size-3 text-muted-foreground" />
                     <span>{a.name}</span>

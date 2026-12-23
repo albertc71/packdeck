@@ -14,8 +14,10 @@ import { TooltipProvider } from "@/components/ui/tooltip"
 import type { PaletteResultsProps } from "./command-palette"
 import { Home } from "./home"
 import { CreateProfileDialog, RestoreDialog } from "./home-dialogs"
+import { ItemPanel } from "./item-panel"
 import { request } from "./model"
 import { Notices } from "./notices"
+import { RemovePack } from "./pack-care"
 import { acting, PanelProvider, usePanel, shownView, viewOn, type State as PanelState } from "./panel-state"
 import { Plugins } from "./plugins"
 import { ProfileImpact } from "./profile-impact"
@@ -29,7 +31,7 @@ declare const INLINE_PANEL: boolean
 
 // React 19 can delay revealing a suspended screen even after its module has loaded.
 // A screen whose file cannot load says so and applies `failed`, so nothing stays open unseen.
-function onFirstOpen<P extends object>(load: () => Promise<React.ComponentType<P>>, failed: Partial<PanelState> = {}, Pending?: React.ComponentType) {
+function onFirstOpen<P extends object>(load: () => Promise<React.ComponentType<P>>, failed: Partial<PanelState> = {}) {
   let loaded: React.ComponentType<P> | undefined
   async function get() {
     loaded ??= await load()
@@ -46,27 +48,16 @@ function onFirstOpen<P extends object>(load: () => Promise<React.ComponentType<P
         () => set({ ...failed, error: "Packdeck could not load this screen. Restart Packdeck and try again." }),
       )
     }, [open, Component, set])
-    if (Component) return <Component {...(props as unknown as P)} />
-    return open && Pending ? <Pending /> : null
+    return Component ? <Component {...(props as unknown as P)} /> : null
   }
-}
-
-// The reader's dialog answers Escape itself once loaded. Until then this does, unless a newer dialog took the key.
-function ReaderPending() {
-  const { actions } = usePanel()
-  React.useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) actions.closeReader() }
-    window.addEventListener("keydown", onKeyDown)
-    return () => window.removeEventListener("keydown", onKeyDown)
-  }, [actions])
-  return null
 }
 
 const Studio = onFirstOpen(() => import("./ai-studio").then((m) => m.Studio))
 const AddPackReview = onFirstOpen(() => import("./ai-studio").then((m) => m.AddPackReview), { addOpen: false })
 const Loadout = onFirstOpen(() => import("./loadout").then((m) => m.Loadout))
 const Settings = onFirstOpen(() => import("./settings").then((m) => m.Settings))
-const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null }, ReaderPending)
+const Reader = onFirstOpen(() => import("./reader").then((m) => m.Reader), { reader: null })
+const DraftFiles = onFirstOpen(() => import("./draft-files").then((m) => m.DraftFiles), { reader: null })
 const TerminalLaunchDialog = onFirstOpen(() => import("./terminal-launch-dialog").then((m) => m.TerminalLaunchDialog), { terminalTarget: null })
 const AskDock = onFirstOpen(() => import("./ask-packdeck").then((m) => m.AskDock), { askDock: false })
 // Memoized: the results tell the dialog which one is highlighted, and drawing that must not rank them all again.
@@ -106,13 +97,13 @@ function PaletteDialog() {
             aria-controls={resultsId}
             aria-activedescendant={active}
             aria-label="Command palette search"
-            placeholder="Search skills, hooks, subagents, MCP servers, commands, packs, profiles or actions…"
+            placeholder="Search skills, hooks, subagents, tool servers, commands, packs, profiles or actions…"
             className="h-7 border-0 bg-transparent px-0 text-sm shadow-none focus-visible:ring-0"
             value={query}
             onChange={(e) => { setQuery(e.target.value); select(0) }}
             onKeyDown={(e) => keys.current?.(e)}
           />
-          <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">Esc</kbd>
+          <kbd className="rounded border bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">Esc</kbd>
         </div>
         <PaletteResults id={resultsId} query={query} activeIndex={activeIndex} highlighted={highlighted} select={select} input={input} keys={keys} onActive={setActive} />
       </DialogContent>
@@ -128,7 +119,7 @@ function CommandPalette() {
     if (!on) return
     const onKeyDown = (event: KeyboardEvent) => {
       if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || state.confirmOff || state.terminalTarget) return
-      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.reader && !state.paletteOpen && !state.terminalTarget) {
+      if (event.key.toLowerCase() === "f" && state.view === "skills" && !state.paletteOpen && !state.terminalTarget) {
         const search = document.querySelector<HTMLInputElement>("#skills-search")
         if (search) {
           event.preventDefault()
@@ -143,7 +134,7 @@ function CommandPalette() {
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [set, state.view, state.confirmOff, state.reader, state.paletteOpen, state.terminalTarget, on])
+  }, [set, state.view, state.confirmOff, state.paletteOpen, state.terminalTarget, on])
 
   return state.paletteOpen && on ? <PaletteDialog /> : null
 }
@@ -242,6 +233,7 @@ function Panel() {
   const narrow = useNarrow()
   const shown = shownView(state)
   useAskShortcut()
+  const draft = Boolean(state.reader && "draft" in state.reader && state.reader.draft)
   const docked = state.askDock && state.data?.askPanel !== "studio" && viewOn(state.data, "ask-packdeck")
   return (
     <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy || state.readerRefreshing} className="h-svh min-h-0 overflow-hidden">
@@ -257,11 +249,10 @@ function Panel() {
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
             ) : shown === "profiles" ? <Home /> : shown === "skills" ? <Library /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
           </main>
-          {docked && state.data ? <AskDock /> : null}
+          {/* One panel stands beside the screen at a time: the open item, or Ask Packdeck. */}
+          {state.reader && !draft ? <ItemPanel><Reader /></ItemPanel> : docked && state.data ? <AskDock /> : null}
         </div>
-        <Reader open={!!state.reader} />
-        {/* Nested inside Reader's Dialog while the Inspector is open so Base UI transfers focus and Escape cleanly. */}
-        {state.terminalTarget && !state.reader ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
+        {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
         <CommandPalette />
         {state.addOpen ? <Dialog open onOpenChange={(open) => { if (!open && !acting(state)) set({ addOpen: false, addThread: "" }) }}>
           <DialogContent className="flex max-h-[90vh] max-w-[760px] flex-col overflow-auto">
@@ -270,7 +261,10 @@ function Panel() {
             <AddPackReview />
           </DialogContent>
         </Dialog> : null}
-        {typeof state.confirmOff === "string" ? <ConfirmOff what={state.confirmOff} /> : state.confirmOff && !state.reader ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
+        {/* After Add pack, which can open a draft's files over itself. */}
+        {draft ? <DraftFiles /> : null}
+        {state.confirmPack ? <RemovePack /> : null}
+        {typeof state.confirmOff === "string" ? <ConfirmOff what={state.confirmOff} /> : state.confirmOff ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
         {state.profileImpact ? <ProfileImpact /> : null}
         {state.create ? <CreateProfileDialog /> : null}
         {state.restoreOpen ? <RestoreDialog /> : null}

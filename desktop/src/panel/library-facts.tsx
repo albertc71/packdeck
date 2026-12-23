@@ -10,7 +10,7 @@ import { agentStatusText, followsSwitch, NO_READER_NOTE, packTitle, readerless, 
 import { usePanel } from "./panel-state"
 import { builtLabel, builtTitle, SharedSwitchBadge } from "./parts"
 
-const MOVED = { text: "Moved away", why: "Packdeck keeps its files and puts them back when you switch it on." }
+const MOVED = { text: "Moved aside", why: "Packdeck keeps its files and puts them back when you switch it on." }
 
 function Fact({ text, why, warn }: { text: string; why?: string; warn?: boolean }) {
   return <Badge variant={warn ? "warning" : "secondary"} title={why ?? text} className="max-w-56 shrink-0 font-normal"><span className="truncate">{text}</span></Badge>
