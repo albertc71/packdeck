@@ -828,9 +828,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     notices.push(`Antigravity's copy at ${copy} still holds hooks or tool servers; Packdeck did not run agy or replace it`);
   }
   const declaring = () => Object.values(state.files).filter((journal) => journal.entries.some((entry) => entry.pointer === CLAUDE_MARKETPLACE)).map((journal) => path.dirname(journal.path));
+  // Read before the journals below are cleared: they are the only record of the profile plugins this library switched.
+  const claudePlugins = recordedClaudePlugins(state);
   // Claude Code's home now is looked at without a record too: the entry outlives it when a Restore could not take it out,
   // or was run by Packdeck 0.3.0 or earlier.
-  const claudeHomes = new Set([placeKey(options.homes.claude), ...declaring()]);
+  const claudeHomes = new Set([placeKey(options.homes.claude), ...declaring(), ...claudePlugins.keys()]);
   settingsTransaction(home, options, (writeOptions) => {
     const moved: StateFile["files"] = {};
     for (const [key, journal] of Object.entries(state.files)) {
@@ -987,8 +989,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     saveState(home, state);
   });
   // Settings Restore could not reach still declare the marketplace, and Claude Code would list it again from them.
-  for (const claude of declaring()) claudeHomes.delete(claude);
+  // Their journals stay, so a Restore that reaches them later uninstalls and names their plugins too.
+  for (const claude of [...declaring(), ...recordedClaudePlugins(state).keys()]) claudeHomes.delete(claude);
   for (const claude of claudeHomes) {
+    // Before the marketplace entry goes, since that entry is what shows the plugins came from this library's folder.
+    notices.push(...uninstallClaudePlugins(home, options, claude, claudePlugins.get(claude) ?? new Set()));
     const notice = unlistClaudeMarketplace(home, options, claude);
     if (notice) notices.push(notice);
   }
@@ -1008,6 +1013,96 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   return [...new Set([...notices, ...stillActive(home, options.homes, [], inventory, profiles, true, unverified, unfinished)])];
 }
 
+// The profile plugins the settings journals hold, by the Claude Code home whose settings switched them.
+function recordedClaudePlugins(state: StateFile): Map<string, Set<string>> {
+  const homes = new Map<string, Set<string>>();
+  for (const journal of Object.values(state.files)) {
+    for (const { pointer } of journal.entries) {
+      const id = pointer.startsWith("json:enabledPlugins/") ? pointer.slice("json:enabledPlugins/".length) : "";
+      if (!isClaudeProfilePlugin(id)) continue;
+      const claude = path.dirname(journal.path);
+      homes.set(claude, (homes.get(claude) ?? new Set()).add(id));
+    }
+  }
+  return homes;
+}
+
+const isClaudeProfilePlugin = (id: string) => id.endsWith("@packdeck") && isPluginSlug(id.slice(0, -"@packdeck".length));
+
+const withClaudeHome = (options: ApplyOptions, claude: string) =>
+  placeKey(path.join(options.homes.userHome ?? os.homedir(), ".claude")) === claude ? "" : ` with CLAUDE_CONFIG_DIR set to ${claude}`;
+
+// Uninstalls the profile plugins this library recorded for a Claude Code home, and returns lines for what stays. Nothing
+// here throws: the settings are already restored and on record, and no plugin command may undo that.
+// It runs after the settings are restored, since Claude Code lays out settings.json anew when it uninstalls a plugin the
+// file still names, and leaves the file alone when it does not. --keep-data keeps what the plugin saved.
+function uninstallClaudePlugins(home: string, options: ApplyOptions, claude: string, recorded: Set<string>): string[] {
+  const file = path.join(claude, "plugins", "installed_plugins.json");
+  const reachable = options.registerWithCli && placeKey(options.homes.claude) === claude ? options.runner : undefined;
+  let failure = "";
+  try {
+    const atUser = (id: string) => (claudePluginEntries(file).get(id) ?? []).some((entry) => isRecord(entry) && entry.scope === "user");
+    for (const id of recorded) {
+      if (!reachable || !atUser(id) || !releasedClaudePlugin(home, claude, id)) continue;
+      let said: string;
+      try {
+        const result = reachable.run("claude", ["plugin", "uninstall", id, "--scope", "user", "--keep-data"]);
+        said = result.stderr.trim() || result.stdout.trim();
+      } catch (error) {
+        said = error instanceof CommandStillRunning ? "the command may still be running" : errorMessage(error);
+      }
+      // Claude Code's list decides, not the exit code. The first failure ends it, since each further command could take
+      // the whole time limit too.
+      if (atUser(id)) {
+        failure = `, since uninstalling ${id} failed${said ? ` (${said.replace(/\s+/g, " ").slice(0, 200)})` : ""}`;
+        break;
+      }
+    }
+    const listed = claudePluginEntries(file);
+    const left = [...listed].filter(([id]) => isClaudeProfilePlugin(id));
+    if (left.length > 0) {
+      const commands = left.flatMap(([id, entries]) => entries.map((entry) => {
+        const { scope, projectPath } = isRecord(entry) ? entry : {};
+        const own = scope === "project" || scope === "local" ? scope : "user";
+        return `claude plugin uninstall ${id} --scope ${own} --keep-data${own !== "user" && typeof projectPath === "string" ? ` in ${projectPath}` : ""}`;
+      }));
+      return [`Claude Code still lists ${left.map(([id]) => id).join(", ")}${failure}; to take ${left.length === 1 ? "it" : "them"} out${withClaudeHome(options, claude)}, run ${[...new Set(commands)].join("; ")}`];
+    }
+    const copies = path.join(claude, "plugins", "cache", "packdeck");
+    if (listed.size > 0 || !isFolder(copies) || fs.readdirSync(copies).length === 0) return [];
+    return [`Claude Code clears old plugin copies only while it has a plugin installed, and it has none, so Packdeck's copies stay in ${copies}; you can delete that folder`];
+  } catch (error) {
+    return [`Packdeck could not read ${file} or the plugin copies beside it (${errorMessage(error)}), so Claude Code may still list Packdeck's plugins; repair that file, then run packdeck restore again to have them named`];
+  }
+}
+
+// Whether Claude Code still leads packdeck to this library's folder and its restored settings no longer name the plugin.
+// A file that cannot be read shows neither, so the plugin is left and named.
+function releasedClaudePlugin(home: string, claude: string, id: string): boolean {
+  try {
+    const folder = packdeckFolder(readIf(path.join(claude, "plugins", "known_marketplaces.json")), []);
+    return folder !== null && placeKey(folder) === placeKey(path.join(home, "generated", "marketplace"))
+      && jsonValue(readIf(path.join(claude, "settings.json")), ["enabledPlugins"], id) === undefined;
+  } catch {
+    return false;
+  }
+}
+
+// What Claude Code's own list holds for each installed plugin, one entry per scope; empty when there is no list.
+function claudePluginEntries(file: string): Map<string, unknown[]> {
+  let text: string;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return new Map();
+    throw error;
+  }
+  const value: unknown = JSON.parse(text);
+  const plugins = isRecord(value) ? value.plugins ?? {} : null;
+  if (!isRecord(plugins)) throw new PackdeckError("it is not a list of plugins");
+  return new Map(Object.entries(plugins).map(([id, entries]): [string, unknown[]] => [id, Array.isArray(entries) ? entries : [entries]]).filter(([, entries]) => entries.length > 0));
+}
+
 // Takes this library's marketplace out of the list Claude Code keeps for itself, and returns a line for one that
 // stays or would come back. Claude Code adds the entry when Packdeck runs `claude plugin marketplace add`, and at a
 // session start that finds the marketplace in settings.json, and never takes it out by itself.
@@ -1018,8 +1113,7 @@ function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: st
   const file = path.join(claude, "plugins", "known_marketplaces.json");
   const settings = path.join(claude, "settings.json");
   const own = placeKey(path.join(home, "generated", "marketplace"));
-  const usual = placeKey(path.join(options.homes.userHome ?? os.homedir(), ".claude")) === claude;
-  const remove = `to take it out, run claude plugin marketplace remove packdeck${usual ? "" : ` with CLAUDE_CONFIG_DIR set to ${claude}`}, which also uninstalls that marketplace's plugins and deletes what they saved`;
+  const remove = `to take it out, run claude plugin marketplace remove packdeck${withClaudeHome(options, claude)}, which also uninstalls that marketplace's plugins and deletes what they saved`;
   let reading = settings;
   let declared: string | null;
   let text: string;
