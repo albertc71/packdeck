@@ -300,8 +300,9 @@ export function TagsPart({ tagKey }: { tagKey: string }) {
   return <Part id="tags" title="Tags" note={own.join(", ")}><Tags key={tagKey} tagKey={tagKey} /></Part>
 }
 
-export function PackPart({ packId }: { packId: string }) {
-  return <Part id="pack" title="Pack"><PackCare packId={packId} /></Part>
+// Where an item came from: its pack, with what a person can do to all of it, then the item's own file.
+export function SourcePart({ packId, title = "Where it came from", note, children }: { packId: string; title?: string; note?: string; children: React.ReactNode }) {
+  return <Part id="files" title={title} note={note}><div className="border-b pb-3"><PackCare packId={packId} /></div>{children}</Part>
 }
 
 const DUPLICATE = { "active-duplicate": "Loads twice", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "symlink-alias": "Same folder as another" }
