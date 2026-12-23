@@ -86,15 +86,14 @@ export function agentName(id: HarnessId): string {
   return harnessSpec(id)?.display ?? id;
 }
 
-// Every word a search for this agent may use: its id, its names now and the names it had.
-export function agentSearchWords(id: HarnessId): string[] {
-  const spec = harnessSpec(id);
-  return spec ? [...new Set([spec.id, spec.label, spec.short, spec.display, ...(spec.oldNames ?? [])])] : [id];
-}
+// The earlier names of these agents, for a list whose search text already holds the names they have now.
+export const oldAgentNames = (ids: readonly string[]): string[] => ids.flatMap((id) => harnessSpec(id)?.oldNames ?? []);
 
-// An agent asked for by name on the command line: its id or any name it has or had, in any case.
+// An agent asked for by its whole id or any whole name it has or had, in any case.
 export function isAgentNamed(id: HarnessId, asked: string): boolean {
-  return agentSearchWords(id).some((word) => word.toLowerCase() === asked.toLowerCase());
+  const spec = harnessSpec(id);
+  const names = spec ? [spec.id, spec.label, spec.short, spec.display, ...(spec.oldNames ?? [])] : [id];
+  return names.some((name) => name.toLowerCase() === asked.toLowerCase());
 }
 
 // relativePath is the skill's folder inside the root, with either separator.

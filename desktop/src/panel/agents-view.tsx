@@ -21,7 +21,7 @@ import {
   entityStateLabel,
   firstToggleableAgentHarness,
 } from "./hub-shared"
-import { agentSearchWords } from "../../../src/harness-registry"
+import { oldAgentNames } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type AgentRecord, type HarnessId } from "./model"
 import { usePanel, type AgentSourceFilter, type AgentStatusFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
@@ -76,7 +76,8 @@ export function AgentsView({ search, setSearch }: { search: string; setSearch: (
       ...(agent.tools ?? []),
       agent.packId,
       agent.relativePath,
-      ...agent.harnesses.flatMap(agentSearchWords),
+      ...agent.harnesses,
+      ...oldAgentNames(agent.harnesses),
       ...agent.harnesses.map((h) => labels[h] ?? h),
       ...agentTags,
     ].join(" ").toLowerCase()

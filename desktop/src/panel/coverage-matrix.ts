@@ -1,7 +1,7 @@
 // Pure, side-effect-free Coverage Matrix classification and row builder.
 // Kept free of DOM, React, and path-alias imports so bounded and property checks can test it directly.
 
-import { HARNESSES, agentSearchWords } from "../../../src/harness-registry.ts"
+import { HARNESSES, oldAgentNames } from "../../../src/harness-registry.ts"
 import type {
   AgentRecord,
   DuplicateStatus,
@@ -524,7 +524,7 @@ function hookRow(hook: HookRecord, labels: Record<string, string>): MatrixRow {
     name: hook.name,
     subtitle: `${hook.event} · ${hook.sourceKind}`,
     sourceKind: hook.sourceKind,
-    searchText: [hook.name, hook.event, hook.matcher, hook.kind, hook.packId, hook.relativePath, "hook", ...hook.harnesses.flatMap(agentSearchWords), ...hook.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    searchText: [hook.name, hook.event, hook.matcher, hook.kind, hook.packId, hook.relativePath, "hook", ...hook.harnesses, ...oldAgentNames(hook.harnesses), ...hook.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
     inspect: { kind: "hook", hookId: hook.id },
     ...(hook.sourceKind === "installed" && !hook.enforced ? { toggle: { kind: "hook" as const, id: hook.id } } : {}),
     cells,
@@ -552,7 +552,7 @@ function agentRow(agent: AgentRecord, labels: Record<string, string>): MatrixRow
     name: agent.name,
     subtitle: `${agent.agentKind === "persona" ? "Persona" : "Subagent"} · ${agent.sourceKind}`,
     sourceKind: agent.sourceKind,
-    searchText: [agent.name, agent.agentKind, agent.description ?? "", agent.model ?? "", agent.packId, "subagent agent", ...agent.harnesses.flatMap(agentSearchWords), ...agent.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    searchText: [agent.name, agent.agentKind, agent.description ?? "", agent.model ?? "", agent.packId, "subagent agent", ...agent.harnesses, ...oldAgentNames(agent.harnesses), ...agent.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
     inspect: { kind: "agent", agentId: agent.id },
     ...(agent.sourceKind === "installed" ? { toggle: { kind: "agent" as const, id: agent.id } } : {}),
     cells,
@@ -589,7 +589,7 @@ function mcpRow(
     name: mcp.name,
     subtitle: `${mcp.transport.toUpperCase()} · ${mcp.sourceKind}`,
     sourceKind: mcp.sourceKind,
-    searchText: [mcp.name, mcp.transport, mcp.host ?? "", mcp.packId, mcp.relativePath, "mcp server", ...mcp.harnesses.flatMap(agentSearchWords), ...mcp.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    searchText: [mcp.name, mcp.transport, mcp.host ?? "", mcp.packId, mcp.relativePath, "mcp server", ...mcp.harnesses, ...oldAgentNames(mcp.harnesses), ...mcp.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
     inspect: { kind: "mcp", mcpId: mcp.id },
     ...(mcp.sourceKind === "installed" && !mcp.readOnlyReason ? { toggle: { kind: "mcp" as const, id: mcp.id } } : {}),
     cells,
@@ -618,7 +618,7 @@ function commandRow(cmd: SlashCommandRecord, labels: Record<string, string>): Ma
     name: cmd.slashName || cmd.name,
     subtitle: `${cmd.sourceKind}${cmd.skillCollision ? " · collides" : ""}`,
     sourceKind: cmd.sourceKind,
-    searchText: [cmd.name, cmd.slashName, cmd.description ?? "", cmd.packId, "command slash prompt", ...cmd.harnesses.flatMap(agentSearchWords), ...cmd.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    searchText: [cmd.name, cmd.slashName, cmd.description ?? "", cmd.packId, "command slash prompt", ...cmd.harnesses, ...oldAgentNames(cmd.harnesses), ...cmd.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
     inspect: { kind: "command", commandId: cmd.id },
     ...(cmd.sourceKind === "installed" ? { toggle: { kind: "command" as const, id: cmd.id } } : {}),
     cells,

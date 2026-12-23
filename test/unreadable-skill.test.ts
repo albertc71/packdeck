@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
@@ -134,7 +135,7 @@ test("other skills, profiles and All off still switch beside a SKILL.md that can
 
   engine.skillSwitch("sql-tuning", false, pack.id);
   const held = engine.skillSwitch("release-notes", false, pack.id);
-  assert.ok(held.effects.some((line) => line.startsWith("Packdeck did not switch release-notes off for Grok Build: another skill with that name")), held.effects.join("\n"));
+  assert.ok(held.effects.some((line) => line.startsWith(`Packdeck did not switch release-notes off for ${agentName("grok")}: another skill with that name`)), held.effects.join("\n"));
   engine.on("Daily");
   engine.off("Daily");
 
@@ -400,7 +401,7 @@ const waysToSwitch = [
 // Intent: a profile that holds an unreadable skill must not stop other switches, All off or Restore, which say which
 // skill was left out.
 for (const { where, kimi } of waysToSwitch) test(`${where}whichever skills of two saved profiles cannot be read, every switch goes through, publishes the readable ones and names the rest, warning once about each file`, { skip: readsEverything }, (t) => {
-  const scratch = setup(t);
+  const scratch = setup(t, false);
   const { homes, engine, rootPath, skill } = scratch;
   if (kimi) fs.mkdirSync(homes.kimi!);
   const files = {
@@ -425,7 +426,7 @@ for (const { where, kimi } of waysToSwitch) test(`${where}whichever skills of tw
 // in one place whatever can be read, while an installed skill's copy moves once Packdeck cannot tell which agents load the
 // original, so only the library's template stays where Restore could keep its earlier copy.
 for (const { where, kimi } of waysToSwitch) test(`${where}whichever of a skill's files and a subagent's file cannot be read, every switch goes through, publishes the readable ones and names the rest`, { skip: readsEverything }, (t) => {
-  const scratch = setup(t);
+  const scratch = setup(t, false);
   const { root, homes, engine, rootPath, skill } = scratch;
   if (kimi) fs.mkdirSync(homes.kimi!);
   const folder = path.join(rootPath("claude"), "release-notes");

@@ -12,7 +12,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 
-import { agentName, agentSearchWords } from "../../../src/harness-registry"
+import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import type { NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
 import { request } from "./model"
 import { usePanel } from "./panel-state"
@@ -241,7 +241,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           p.name,
           p.pluginId,
           p.agentLabel,
-          ...agentSearchWords(p.agent),
+          ...oldAgentNames([p.agent]),
           p.marketplace ?? "",
           p.description ?? "",
           p.installPath ?? "",

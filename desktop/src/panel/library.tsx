@@ -210,7 +210,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                 const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, enabled.agents, !isOn) : []
                 const offWhy = [
                   ...elsewhere.map((where) => `the switch of ${skillIn(where)} for ${agentList(where.agents)}`),
-                  grokSettings === "off-external" ? "~/.grok/config.toml, which switching it on here leaves as they are" : grokSettings === "off-packdeck" ? "an entry Packdeck wrote in ~/.grok/config.toml, which switching it on here takes out" : "",
+                  grokSettings === "off-external" ? "~/.grok/config.toml, which switching it on here leaves as it is" : grokSettings === "off-packdeck" ? "an entry Packdeck wrote in ~/.grok/config.toml, which switching it on here takes out" : "",
                 ].filter(Boolean)
                 return (
                   <TableRow key={s.studioKey ?? `${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">

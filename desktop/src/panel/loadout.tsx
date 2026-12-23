@@ -35,7 +35,7 @@ import type {
   LoadoutReport,
   LoadoutResolution,
 } from "../../../src/loadout"
-import { agentSearchWords, harnessSpec } from "../../../src/harness-registry"
+import { harnessSpec, isAgentNamed } from "../../../src/harness-registry"
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
 
@@ -167,7 +167,7 @@ export function Loadout() {
   const filteredEntries = React.useMemo(() => {
     if (!activeAgent) return []
     const q = search.trim().toLowerCase()
-    const named = agentSearchWords(activeAgent.harness).some((word) => word.toLowerCase().includes(q))
+    const named = isAgentNamed(activeAgent.harness, q)
     return activeAgent.entries.filter((entry) => {
       if (kindFilter !== "all" && entry.kind !== kindFilter) return false
       if (!matchesStatusFilter(entry, statusFilter)) return false
