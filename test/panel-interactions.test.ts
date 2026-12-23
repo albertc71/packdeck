@@ -12,7 +12,7 @@ import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
 import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
-import { chooseFilter, chooseMenu, closePanel, confirmProfileImpact, fixtures, itemPanel, markProfileConfirmed, nameProfile, openAgentSwitches, openItem, openPart, openProfile, panel, panelWindow, profileSwitch, profileTitle, reloadSteps, root, setup, showDetails, skillRow, tick, type Answer, waitForResults } from './panel-setup.ts';
+import { chooseFilter, chooseMenu, closePanel, confirmProfileImpact, fixtures, itemPanel, markProfileConfirmed, nameProfile, openAgentSwitches, openItem, openPart, openProfile, panel, panelWindow, profileSwitch, profileTitle, reloadSteps, root, setup, showDetails, skillRow, tick, type Answer, waitForDom, waitForResults } from './panel-setup.ts';
 
 const GROK = agentName('grok');
 
