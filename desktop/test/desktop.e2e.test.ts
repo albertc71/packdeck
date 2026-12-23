@@ -1168,7 +1168,8 @@ journey("a command switched off in the window stays in the saved profile that ho
 });
 
 // Intent: a report that an agent's own folder without permission, such as ~/.claude, left the app showing only the error.
-// The app must show every other agent and name that folder.
+// The app must show every other agent and name that folder. A later finding: every switch and Restore still refused for the
+// other agents too. They must go on, name the folder and keep Packdeck's record of what it wrote there.
 journey("an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again", {
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
 }, async (t) => {
@@ -1180,7 +1181,18 @@ journey("an agent's own folder the app cannot open is named while every other ag
     fs.mkdirSync(path.join(folder, name), { recursive: true });
     fs.writeFileSync(path.join(folder, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\nRead the project's instructions first.\n`);
   }
-  fs.appendFileSync(path.join(root, "codex", "config.toml"), '\n[mcp_servers.docs]\ncommand = "docs-server"\n');
+  const codexSettings = path.join(root, "codex", "config.toml");
+  fs.appendFileSync(codexSettings, '\n[mcp_servers.docs]\ncommand = "docs-server"\n');
+  const claudeSettings = path.join(closed, "settings.json");
+  const original = [codexSettings, claudeSettings].map((file) => fs.readFileSync(file, "utf8"));
+  const engine = engineFromEnv(env);
+  const { id: pack } = engine.add(path.join(root, "matt")) as { id: string };
+  for (const [profile, skill] of [["Daily", "tdd"], ["Review", "grill-with-docs"]]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, pack, skill);
+  }
+  engine.on("Daily");
+  const written = fs.readFileSync(claudeSettings, "utf8");
 
   // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
   const reopen = denyRead(closed);
@@ -1190,6 +1202,13 @@ journey("an agent's own folder the app cannot open is named while every other ag
   const notice = page.getByRole("region", { name: "Agent folders Packdeck could not open" });
   const agentsRow = page.getByRole("complementary").getByRole("button", { name: /^\d+ agents? ready, 1 can't open: Claude Code$/ });
   const said = async (agent: string) => { await tab(page, "Settings"); return page.locator(`[data-settings-agent="${agent}"]`).innerText(); };
+  const goesOn = async (did: string, what: string) => {
+    await idle(page);
+    const said = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `${what}: ${said}`);
+    assert.ok(said.includes(`Packdeck could not open ${closed} (EACCES), so it ${did} nothing there`), `${what} names the folder: ${said}`);
+    await click(page, "Dismiss notice");
+  };
   try {
     assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
     await tab(page, "Installed");
@@ -1206,18 +1225,37 @@ journey("an agent's own folder the app cannot open is named while every other ag
     await tab(page, "Installed");
 
     await skills.getByRole("switch", { name: /^Toggle deploy-checks/ }).click();
-    await idle(page);
-    assert.ok((await page.locator("#messages").innerText()).includes(closed), "a switch refuses, naming the folder");
-    assert.equal(await skills.getByRole("switch", { name: /^Toggle deploy-checks/ }).getAttribute("aria-checked"), "true", "the refused switch stays on");
+    await goesOn("changed", "a skill switch");
+    assert.equal(await skills.getByRole("switch", { name: /^Toggle deploy-checks/ }).getAttribute("aria-checked"), "false");
 
     await page.locator('[data-focus-key="hub-tab:mcp"]').click();
     await page.locator("#content").getByText("docs-server").first().waitFor();
     assert.ok((await notice.innerText()).includes(closed), "the other tabs name the folder too");
-    await page.locator('[data-focus-key="hub-tab:skills"]').click();
+
+    await tab(page, "Home");
+    await profileSwitch(page, "Review").click();
+    await page.getByRole("dialog").getByText(`Packdeck could not open ${closed}`).waitFor();
+    await shot(page, "closed-agent-folder-profile");
+    await confirmImpactIfOpen(page);
+    await goesOn("changed", "a profile switch");
+    assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "true");
+    assert.match(fs.readFileSync(codexSettings, "utf8"), /pd-review@packdeck/, "Codex loads the profile");
+
+    await tab(page, "Settings");
+    await click(page, "Restore settings");
+    await click(page, "Confirm restore");
+    await goesOn("restored", "Restore");
+    assert.equal(fs.readFileSync(codexSettings, "utf8"), original[0]);
   } finally {
     reopen();
   }
-  await click(page, "Refresh");
+  assert.equal(fs.readFileSync(claudeSettings, "utf8"), written, "nothing in the closed folder changed");
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  await idle(page);
+  assert.equal(fs.readFileSync(claudeSettings, "utf8"), original[1], "Restore still knows what Packdeck wrote there");
+
+  await tab(page, "Installed");
   await skills.filter({ hasText: "release-notes" }).waitFor();
   assert.deepEqual(await keys(), ["installed:claude:release-notes", "installed:codex:deploy-checks"]);
   assert.equal(await notice.count(), 0, "a folder that opens again is no longer named");

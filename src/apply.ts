@@ -11,6 +11,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
+import { isLeftOut } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
@@ -727,7 +728,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   const holding = (copy: string, slug: string) => unexpectedPayload(readPayload(folderSource(copy)), keptFor(slug).expected, true);
   // Check each retained copy under the Antigravity home's place as Restore starts.
   const gemini = placeKey(options.homes.gemini);
-  for (const profile of blockedByPlainFile(options.homes.gemini, options.homes.userHome ?? "") ? [] : (profiles ?? loadProfiles(home))) {
+  for (const profile of blockedByPlainFile(options.homes.gemini, options.homes.userHome ?? "") || isLeftOut(options.homes.gemini) ? [] : (profiles ?? loadProfiles(home))) {
     const slug = pluginSlug(profile.name);
     // Read only a copy whose route has no link; name one that cannot be checked without following it.
     const copy = plainCopy(options.homes.gemini, gemini, slug);
@@ -879,6 +880,11 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   settingsTransaction(home, options, (writeOptions) => {
     const moved: StateFile["files"] = {};
     for (const [key, journal] of Object.entries(state.files)) {
+      // The caller names the folder once for everything in it.
+      if (isLeftOut(journal.path)) {
+        moved[key] = journal;
+        continue;
+      }
       const trouble = restoreTrouble(journal.path, options.allowRoots);
       if (trouble) {
         notices.push(trouble);
@@ -1043,7 +1049,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   // Each plugin folder Packdeck published for Grok Build goes only while it is still exactly what Packdeck left there.
   for (const dest of Object.keys(state.grokPlugins ?? {})) {
     // Keep the custody record while a plain file temporarily blocks the path so a later Restore can still clean it up once the folder returns.
-    if (blockedByPlainFile(path.dirname(dest))) continue;
+    if (blockedByPlainFile(path.dirname(dest)) || isLeftOut(dest)) continue;
     const existed = pathExists(dest);
     const taken = removeGrokPlugin(options, state, dest);
     if (taken.notice) notices.push(taken.notice);
@@ -1341,6 +1347,23 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
       }
     }
   };
+  const stat = (file: string) => {
+    try {
+      return fs.statSync(file, { bigint: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  };
+  // Grok's own file cannot be looked at in a folder left out. A link that leads there fails to resolve, and a hard link
+  // to it shows only as a second name.
+  if (isLeftOut(options.homes.grok)) {
+    for (const file of files) {
+      identity(file);
+      if ((stat(file)?.nlink ?? 1n) > 1n) throw new PackdeckError(`Grok settings are protected; ${file} has a second name on disk, and Packdeck could not open ${options.homes.grok} to check that it is not Grok's settings file`);
+    }
+    return;
+  }
   try {
     const grokHome = fs.statSync(options.homes.grok, { throwIfNoEntry: false });
     if (grokHome && !grokHome.isDirectory()) {
@@ -1356,14 +1379,6 @@ export function assertGrokSettingsProtected(options: ApplyOptions, files: string
   }
   const grokFile = path.join(options.homes.grok, "config.toml");
   const grok = identity(grokFile);
-  const stat = (file: string) => {
-    try {
-      return fs.statSync(file, { bigint: true });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
-    }
-  };
   const grokStat = stat(grokFile);
   if (files.some((file) => {
     if (identity(file) === grok) return true;
@@ -3208,12 +3223,12 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   // earlier ones are the places they were when written to, taken as they are rather than looked up again.
   const known = (now: string, before: string[] = []) => {
     const kept = new Map<string, string>();
-    if (!blockedByPlainFile(now, homes.userHome ?? "")) {
+    if (!blockedByPlainFile(now, homes.userHome ?? "") && !isLeftOut(now)) {
       const place = placeKey(now);
       kept.set(place, place);
     }
     for (const item of before) {
-      if (kept.has(item)) continue;
+      if (kept.has(item) || isLeftOut(item)) continue;
       // A saved home now reached through a link that was not on its way then is another place: what is there is named,
       // not read as that home's copies.
       if (resolvedPlace(item) !== item) {
@@ -3316,7 +3331,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     // A copy Packdeck recorded is audited where it was put, which a plugins folder reached through an allowed link, or a
     // home no longer in use, makes another place than the ones above.
     for (const recorded of Object.keys(state.grokPlugins ?? {})) {
-      if (path.basename(recorded) !== slug || folders.some(({ folder }) => placeKey(folder) === recorded)) continue;
+      if (path.basename(recorded) !== slug || isLeftOut(recorded) || folders.some(({ folder }) => placeKey(folder) === recorded)) continue;
       // The route is checked from the Grok home down, so a link anywhere on the way is named, not followed.
       const within = grokHomes.find((grokHome) => insideRoot(recorded, [grokHome]));
       // With no Grok home to anchor the route, a link higher up could lead anywhere, so the copy is named, not audited.

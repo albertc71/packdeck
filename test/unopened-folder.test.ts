@@ -15,7 +15,8 @@ import { agentName, HARNESSES } from "../src/harness-registry.ts";
 import { computeLoadout, formatLoadoutText } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
+import { readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { switchOffWays } from "./switch-off-ways.ts";
 
@@ -39,19 +40,6 @@ function setup(t: TestContext) {
   const snapshot = () => createPanelRequests(engine)["packdeck.snapshot"]();
   const auditNames = () => computeBlindSpots(homes, homes.packdeck).warnings.filter((warning) => /^Could not open a folder in \S+ skills: /.test(warning.message)).map((warning) => warning.path).sort();
   return { homes, engine, shared, root, skill, link, snapshot, auditNames };
-}
-
-// Closes the given folders while check runs. The innermost is closed first and the outermost opened first, because a
-// folder inside a closed one cannot be reached to change it.
-function closed(folders: string[], check: () => void): void {
-  const inner = [...folders].sort((a, b) => b.length - a.length);
-  const reopen: Array<() => void> = [];
-  try {
-    for (const folder of inner) reopen.unshift(denyRead(folder));
-    check();
-  } finally {
-    for (const open of reopen) open();
-  }
 }
 
 // Bounded check of one rule on the real scan: whichever skill folders cannot be opened, the app and packdeck blind-spots
@@ -143,43 +131,6 @@ test("a profile that is on and holds a skill in a closed folder keeps neither th
   });
   assert.deepEqual(snapshot().installed.map((item) => item.key).sort(), ["installed:agents:code-review", "installed:claude:code-review", "installed:claude:release-notes"]);
 });
-
-// Every agent folder in a home folder, each with something of its own inside. A closed folder also closes those in it.
-function agentFolders(t: TestContext) {
-  const home = scratchFolder(t, "packdeck-agent-folders-");
-  const homes = defaultHomes(home);
-  const write = (file: string, text: string) => {
-    fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
-    fs.writeFileSync(path.join(home, file), text);
-  };
-  const skill = (folder: string, description: string) => write(`${folder}/SKILL.md`, `---\nname: ${path.basename(folder)}\ndescription: ${description}\n---\n\nRead the project's instructions first.\n`);
-  skill(".claude/skills/code-review", "Reviews a pull request for regressions");
-  write(".claude/settings.json", JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "npm run lint" }] }] } }));
-  write(".claude/agents/reviewer.md", "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nReport each problem with its line.\n");
-  write(".claude.json", JSON.stringify({ mcpServers: { tracker: { command: "tracker-server" } } }));
-  skill(".agents/skills/house-style", "Applies the team's writing style");
-  write(".agents/hooks.json", JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run check-command" }] }] } }));
-  write(".agents/hooks/notify.sh", "#!/bin/sh\nprintf 'done\\n'\n");
-  write(".agents/agents/researcher.md", "---\nname: researcher\ndescription: Finds where a feature is built\n---\n\nName each file you read.\n");
-  skill(".codex/skills/deploy-checks", "Runs the checks a deploy needs");
-  write(".codex/config.toml", '[mcp_servers.docs]\ncommand = "docs-server"\n');
-  skill(".grok/skills/release-notes", "Drafts release notes from merged pull requests");
-  write(".gemini/settings.json", "{}\n");
-  skill(".gemini/config/skills/screenshots", "Compares screenshots before and after a change");
-  skill(".cursor/skills/refactor", "Splits a large module into smaller ones");
-  write(".cursor/hooks.json", JSON.stringify({ version: 1, hooks: { afterFileEdit: [{ command: "npm run format" }] } }));
-  write(".cursor/agents/planner.md", "---\nname: planner\ndescription: Plans a change before it is written\n---\n\nList the files the change touches.\n");
-  skill(".pi/agent/skills/changelog", "Keeps the changelog in order");
-  skill(".copilot/skills/issue-triage", "Labels new issues");
-  skill(".kimi/skills/translate", "Translates the interface texts");
-  skill(".kimi-code/skills/benchmarks", "Runs the benchmarks and compares them with the last release");
-  skill(".config/agents/skills/onboarding", "Explains the project to a new teammate");
-  skill(".config/opencode/skills/migrations", "Writes database migrations");
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false });
-  return { home, homes, engine, skill, snapshot: () => createPanelRequests(engine)["packdeck.snapshot"]() };
-}
-
-const passesThrough = process.platform === "win32" && "Windows lets a path pass through a folder it may not list";
 
 // Bounded check of one rule on the real scan: whichever agent folders cannot be opened, the app and packdeck blind-spots
 // both name exactly those, one inside another only by the outer and one linked into a closed folder by its link, show
@@ -532,9 +483,10 @@ test("a closed folder that holds what an added agent's manifest names is named, 
   assert.deepEqual(snapshot().unopenedFolders, []);
 });
 
-// Showing what else is there must not let a switch go on without the folder: Packdeck could then drop its record of what
-// it wrote inside.
-test("with an agent's own folder or a folder inside its agents folder closed, the app still shows every profile, and every switch refuses and changes no agent's files", { skip: readsEverything || passesThrough }, (t) => {
+// test/closed-folder-switches.test.ts owns what a switch does beside an agent's own closed folder. Beside a closed folder
+// inside an agents folder no switch goes on, also not while another agent's own folder is closed and left out: Packdeck
+// could then drop its record of what it wrote inside.
+test("with an agent's own folder or a folder inside its agents folder closed, the app still shows every profile, and with the second closed every switch refuses and changes no agent's files", { skip: readsEverything || passesThrough }, (t) => {
   const { home, engine, snapshot } = agentFolders(t);
   fs.mkdirSync(path.join(home, ".claude/agents/release-notes"));
   fs.writeFileSync(path.join(home, ".claude/agents/release-notes/agent.md"), "---\nname: release-notes\ndescription: Drafts release notes\n---\n\nList each merged change.\n");
@@ -552,17 +504,22 @@ test("with an agent's own folder or a folder inside its agents folder closed, th
   const before = { profiles: profiles(), files: agentFiles() };
   assert.deepEqual(before.profiles, [["Daily", true, ["code-review"]], ["Release", false, ["release-notes"]]]);
 
-  for (const folder of [".claude", ".agents", ".codex", ".config", ".claude/agents/release-notes"]) {
-    closed([path.join(home, folder)], () => {
-      assert.deepEqual(profiles(), before.profiles, `the profiles, closed: ${folder}`);
+  for (const folder of [".claude", ".agents", ".codex", ".config"]) {
+    closed([path.join(home, folder)], () => assert.deepEqual(profiles(), before.profiles, `the profiles, closed: ${folder}`));
+  }
+  const inner = path.join(home, ".claude/agents/release-notes");
+  for (const beside of [[], [".codex"], [".cursor", ".grok"]]) {
+    const label = `closed: ${[".claude/agents/release-notes", ...beside].join(", ")}`;
+    closed([inner, ...beside.map((folder) => path.join(home, folder))], () => {
+      assert.deepEqual(profiles(), before.profiles, `the profiles, ${label}`);
       for (const [name, turn] of Object.entries({
         "a profile on": () => engine.on("Release"),
         "a profile off": () => engine.off("Daily"),
         "All off": () => engine.allProfilesOff(),
-        "a skill off": () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "refactor", enabled: false }),
-      })) assert.throws(turn, (error: Error) => error.message.includes(path.join(home, folder)), `${name}, closed: ${folder}`);
+        ...(beside.includes(".cursor") ? {} : { "a skill off": () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "refactor", enabled: false }) }),
+      })) assert.throws(turn, (error: Error) => error.message.includes(inner), `${name}, ${label}`);
     });
-    assert.deepEqual({ profiles: profiles(), files: agentFiles() }, before, `opened again: ${folder}`);
+    assert.deepEqual({ profiles: profiles(), files: agentFiles() }, before, `opened again, ${label}`);
   }
 });
 
