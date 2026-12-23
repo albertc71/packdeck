@@ -2571,7 +2571,7 @@ function scanPublishedPluginForHarness(
         targetHarnesses: [harness],
       });
       // Claude Code alone reads the hooks a skill's front matter declares.
-      if (harness !== "claude") continue;
+      if (harness !== "claude" || skill.unreadable) continue;
       const before = items.length;
       const file = path.join(skill.directory, "SKILL.md");
       const declared = gateFrontMatter(fs.readFileSync(file))?.values.get("hooks");
