@@ -165,7 +165,7 @@ The rest of this file is a reference to the commands, the built-in checks, the A
 | [Review requests](docs/review-requests.md) | What a review request shares, leaves out and hides |
 | [Built-in checks in full](docs/built-in-checks.md) | The longer blocker rules, tool servers, how a scan reads files, the prompts |
 | [AI routes and Send in detail](docs/ai-routes.md) | Send limits, accounts, and the Claude Code route |
-| [Agent commands and Codex plugins](docs/agent-commands.md) | How agent commands are held and stopped, and which Codex plugins are Packdeck's |
+| [Agent commands and Codex plugins](docs/agent-commands.md) | When Packdeck runs agent commands, how it holds and stops them, and which Codex plugins are Packdeck's |
 | [Plugin parts](docs/plugin-parts.md) | What each agent gets of a plugin's commands, subagents, hooks and tool servers, each part's yes, and how Restore removes them |
 
 ### Agents and folders
@@ -1007,7 +1007,7 @@ Packdeck stops a command after five minutes and reports it as a failure. This co
 
 Set `PACKDECK_COMMAND_TIMEOUT_MS` to a whole number of milliseconds above zero to change the limit. Any other value stops Packdeck with an error before it does anything. `packdeck stage import` keeps its own two-minute limit for its git commands.
 
-[Agent commands and Codex plugins](docs/agent-commands.md) explains how Packdeck holds and stops these commands, and when a Codex plugin counts as Packdeck's.
+[Agent commands and Codex plugins](docs/agent-commands.md) explains when Packdeck runs these commands, how it holds and stops them, and when a Codex plugin counts as Packdeck's.
 
 ### Installed plugins
 

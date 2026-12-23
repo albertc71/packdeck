@@ -2,47 +2,51 @@ import fs from "node:fs";
 import path from "node:path";
 import { checkWriteRoute } from "./plugin-writes.ts";
 
-type Agent = "claude" | "codex";
-
 const place = (home: string) => path.join(home, "agent-installs.json");
 
-// The profile plugins, by id, each agent reported installed since their files and their on or off setting last changed.
-// Claude Code gives every version of a profile's plugin the same number, so its own records cannot show that an install
-// failed or was never sent. An id that is not listed is asked for again, and so is every one when the file is missing or
-// unreadable. It stands apart from the settings journal, which History compares byte for byte.
-function done(home: string): Record<Agent, string[]> {
+// The profile plugins, by id, that each agent reported installed since their files and their on or off setting last
+// changed, listed under the agent's settings file, since one library can serve several homes of an agent and each keeps
+// its own copies. Claude Code's records cannot show that an install failed or was never sent: Packdeck writes 0.0.0 as
+// the version of every Claude Code plugin, and keeps it fixed because a version that followed the files would still show
+// nothing when an install that repairs unchanged files fails. An id that is not listed is asked for again, and so is
+// every one when the file is missing or unreadable. It stands apart from the settings journal, which History compares
+// byte for byte.
+function done(home: string): Map<string, string[]> {
   try {
     const value: unknown = JSON.parse(fs.readFileSync(place(home), "utf8"));
-    const ids = (agent: Agent) => (isObject(value) && Array.isArray(value[agent]) ? value[agent].filter((id) => typeof id === "string") : []);
-    return { claude: ids("claude"), codex: ids("codex") };
+    if (!isObject(value)) return new Map();
+    return new Map(Object.entries(value).map(([settings, ids]) => [settings, Array.isArray(ids) ? ids.filter((id) => typeof id === "string") : []]));
   } catch {
-    return { claude: [], codex: [] };
+    return new Map();
   }
 }
 
-function write(home: string, installs: Record<Agent, string[]>): void {
+function write(home: string, installs: Map<string, string[]>): void {
   const file = place(home);
   checkWriteRoute(file);
-  fs.writeFileSync(`${file}.next`, JSON.stringify(installs, null, 2) + "\n");
+  fs.writeFileSync(`${file}.next`, JSON.stringify(Object.fromEntries(installs), null, 2) + "\n");
   fs.renameSync(`${file}.next`, file);
 }
 
-export const installsDone = (home: string, agent: Agent): Set<string> => new Set(done(home)[agent]);
+export const installsDone = (home: string, settings: string): Set<string> => new Set(done(home).get(settings));
 
-export function rememberInstall(home: string, agent: Agent, id: string): void {
+export function rememberInstall(home: string, settings: string, id: string): void {
   const installs = done(home);
-  if (!installs[agent].includes(id)) write(home, { ...installs, [agent]: [...installs[agent], id].sort() });
+  const ids = installs.get(settings) ?? [];
+  if (!ids.includes(id)) write(home, installs.set(settings, [...ids, id].sort()));
 }
 
-// Without an agent and id, every install.
-export function forgetInstall(home: string, agent?: Agent, id?: string): void {
-  if (agent === undefined) {
-    checkWriteRoute(place(home));
-    fs.rmSync(place(home), { force: true });
-    return;
-  }
+// Without a settings file, in every home of every agent.
+export function forgetInstall(home: string, id: string, settings?: string): void {
   const installs = done(home);
-  if (installs[agent].some((item) => item === id)) write(home, { ...installs, [agent]: installs[agent].filter((item) => item !== id) });
+  const listed = [...installs].filter(([file, ids]) => (settings === undefined || file === settings) && ids.includes(id));
+  for (const [file, ids] of listed) installs.set(file, ids.filter((item) => item !== id));
+  if (listed.length > 0) write(home, installs);
+}
+
+export function forgetInstalls(home: string): void {
+  checkWriteRoute(place(home));
+  fs.rmSync(place(home), { force: true });
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);

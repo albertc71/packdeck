@@ -9,11 +9,13 @@ A switch turns plugins on and off through each agent's settings, never through a
 After writing the settings, Packdeck reads each agent's own records from disk and skips a profile's install only when all of these hold:
 
 - this switch changed neither the profile's on or off state nor its plugin's files;
-- the agent reported success the last time Packdeck asked for that install, which Packdeck keeps in `agent-installs.json` in its home;
+- the agent reported success the last time Packdeck asked for that install, which Packdeck keeps in `agent-installs.json` in its home, for each home of an agent;
 - the agent's settings and records name this library's marketplace;
 - the installed copy is where it belongs: for Claude Code, its install record and that folder; for Codex, exactly one version folder, of the version Packdeck generates now and the very copy its install left.
 
-Anything missing, unreadable or different runs the install. So the next switch of any kind repeats an install that failed, and the first switch after an Undo installs every profile's plugin again. Several changes applied as one set are decided once, after the last of them.
+Anything missing or different runs the install, and so does an unreadable `agent-installs.json`. So the next switch of any kind repeats an install that failed, and the first switch after an Undo that put settings back installs every profile's plugin again. Several changes applied as one set are decided once, after the last of them.
+
+Two of Claude Code's own files need mending by hand when they are not valid JSON. With such an `installed_plugins.json` the switch stops with an error that names the file. With such a `known_marketplaces.json` Claude Code refuses the commands, so every switch sends them again and reports that they failed until the file is mended or removed.
 
 Packdeck does not compare the files inside an installed copy. If one is damaged, turn its profile off and on again, which always installs it anew.
 
