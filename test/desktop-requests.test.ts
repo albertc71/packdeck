@@ -393,6 +393,24 @@ test("a quit waits for the main process's own work, whether it succeeds or fails
   }
 });
 
+// Intent: after a forced end the next start lets the person remove the packdeck command from the app. The command counts as
+// Packdeck's from the start of its install, so Settings, opened again meanwhile, could remove it before its PATH entry is in.
+test("the main process's own work runs one at a time, in order, and one that fails does not stop the next", async () => {
+  const { requests } = setup();
+  const steps: string[] = [];
+  const work = (name: string, fails = false) => requests.finish(async () => {
+    steps.push(`${name} starts`);
+    await tick();
+    steps.push(`${name} ends`);
+    if (fails) throw new Error(`${name} failed`);
+    return name;
+  });
+  const install = work("install", true), status = work("status"), remove = work("remove");
+  await assert.rejects(install, /install failed/);
+  assert.deepEqual([await status, await remove], ["status", "remove"]);
+  assert.deepEqual(steps, ["install starts", "install ends", "status starts", "status ends", "remove starts", "remove ends"]);
+});
+
 test("an engine that exits answers every waiting request and lets the quit go ahead", async () => {
   const { requests, resolveEnv, engines, quits } = setup();
   resolveEnv({});
