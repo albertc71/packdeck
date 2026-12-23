@@ -1431,42 +1431,50 @@ journey("the first minute shares installed skills by keyboard alone, and the fir
     }
     await page.setViewportSize({ width: 1180, height: 760 });
   };
+  // Reaches a control as a person at the keyboard does, one Tab at a time.
+  const tabTo = async (key: string) => {
+    for (let presses = 0; presses < 40; presses++) {
+      await page.keyboard.press("Tab");
+      if (await page.evaluate(() => document.activeElement?.getAttribute("data-focus-key")) === key) return;
+    }
+    assert.fail(`Tab never reaches ${key}`);
+  };
   const save = page.getByRole("button", { name: "Save my current setup", exact: true });
   await save.waitFor();
   await steady(12);
 
   // Escape closes a dialog and gives the keyboard back to the button that opened it.
-  await page.locator('[data-focus-key="other-ways"]').focus();
+  await tabTo("other-ways");
   await page.keyboard.press("Enter");
   await page.getByRole("dialog", { name: "Other ways to start" }).waitFor();
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => document.activeElement?.getAttribute("data-focus-key") === "other-ways");
 
   const claude = path.join(root, "claude", "settings.json"), before = fs.readFileSync(claude, "utf8");
-  await save.focus();
+  await tabTo("save-current-profile");
   await page.keyboard.press("Enter");
   const turnOn = page.locator('[data-focus-key="first-turn-on"]:enabled');
   await turnOn.waitFor();
   assert.equal(fs.readFileSync(claude, "utf8"), before, "the preview writes nothing");
   await steady(12);
-  await turnOn.focus();
+  await tabTo("first-turn-on");
   await page.keyboard.press("Enter");
   await page.getByTestId("first-done").waitFor();
   assert.notEqual(fs.readFileSync(claude, "utf8"), before);
   await shot(page, "first-minute");
-  await page.getByRole("button", { name: "Done", exact: true }).focus();
+  await tabTo("first-finish");
   await page.keyboard.press("Enter");
   await profileSwitch(page, "Current setup").waitFor();
   await steady(20);
 
   // Undo is reached by keyboard too, and a person who asked for less motion sees none.
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await profileSwitch(page, "Current setup").focus();
+  await tabTo("profile-switch:Current setup");
   await page.keyboard.press("Space");
   await page.locator('[data-focus-key="undo"]').waitFor();
   const moving = await page.evaluate(() => document.getAnimations().filter((item) => Number(item.effect?.getComputedTiming().duration) > 1).map((item) => (item as CSSAnimation).animationName ?? (item as CSSTransition).transitionProperty));
   assert.deepEqual(moving, []);
-  await page.locator('[data-focus-key="undo"]').focus();
+  await tabTo("undo");
   await page.keyboard.press("Enter");
   await idle(page);
   assert.equal(await profilesOn(page), "1 profile on");
@@ -2859,13 +2867,13 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await page.getByLabel("Profile to add to").selectOption("Review");
   await click(page, "Add whole pack to Review");
 
-  // Both profiles hold the whole pack, so turning both on asks which version of each skill to use
+  // Both profiles hold the whole pack, so turning both on asks which one keeps each skill
   await tab(page, "Home");
   for (const name of ["Daily", "Review"]) {
     await profileSwitch(page, name).click();
     await confirmImpactIfOpen(page);
   }
-  assert.match(await page.locator('[data-need="clash"]').first().innerText(), /Two versions of/);
+  assert.match(await page.locator('[data-need="clash"]').first().innerText(), /Two profiles hold/);
   await tab(page, "Installed");
 
   // Card Grid -> Compact List -> Card Grid

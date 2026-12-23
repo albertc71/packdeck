@@ -3,8 +3,8 @@
 import type { AgentIdentity } from "@/components/harness-icons"
 
 // Named with its extension so Node can load this file for the bounded checks.
-import { count, dedupeIssueCounts, harnessCapabilities, isSkillMember } from "./hub-shared.ts"
-import type { Clash, HarnessId, InstalledSkill, Pack, PartItem, Profile, Reload, Snapshot } from "./model"
+import { count, dedupeIssueCounts, harnessCapabilities, isSkillMember, isWholePackMember } from "./hub-shared.ts"
+import type { AgentRecord, Clash, SlashCommandRecord, HarnessId, HookRecord, InstalledSkill, McpServerRecord, Pack, PartItem, Profile, ProfileMemberKind, Reload, Skill, Snapshot } from "./model"
 import type { ChangeOperation } from "./panel-state"
 
 export type ProfileSwitch = { name: string; enabled: boolean }
@@ -27,8 +27,49 @@ export function undoSwitches(switches: ProfileSwitch[], profiles: Profile[]): Pr
   })
 }
 
+type Records = { memberSkills: (p: Profile) => Skill[]; hooks: HookRecord[]; subagents: AgentRecord[]; mcpServers: McpServerRecord[]; commands: SlashCommandRecord[]; parts: PartItem[] }
+
+// Everything a profile brings: its own members, and what its whole packs hold.
+export function contentsOf(p: Profile, { memberSkills, hooks, subagents, mcpServers, commands, parts }: Records) {
+  const whole = new Set(p.members.filter(isWholePackMember).map((member) => member.packId))
+  const single = p.members.filter((member) => !isSkillMember(member))
+  const names = (kind: string, record: { id: string; packId: string; name?: string }) => single.some((m) => m.kind === kind &&
+    (m.memberId ? m.memberId === record.id : m.packId === record.packId && m.memberName?.toLowerCase() === record.name?.toLowerCase()))
+  return {
+    whole,
+    skills: memberSkills(p),
+    hooks: hooks.filter((item) => whole.has(item.packId) || single.some((m) => m.kind === "hook" && m.memberId === item.id)),
+    servers: mcpServers.filter((item) => whole.has(item.packId) || names("mcp", item)),
+    subagents: subagents.filter((item) => whole.has(item.packId) || names("agent", item)),
+    commands: commands.filter((item) => whole.has(item.packId) || names("command", item)),
+    parts: parts.filter((part) => (part.packId && whole.has(part.packId)) || single.some((m) => (m.kind === "hook" || m.kind === "mcp") && m.memberId === part.id)),
+  }
+}
+
+// The names a clash may give a hook: its own, or its event, matcher and command as the engine joins them.
+export const hookNames = (hook: HookRecord) => [hook.name ?? hook.id, `${hook.event}:${(hook.matcher ?? "").trim() || "*"}:${((hook.kind === "http" ? hook.url : hook.command) ?? "").trim()}`]
+
+// How many different items a clash is between. The engine compares names only, so two profiles that hold the same skill
+// of the same pack clash over one version. When a profile's item cannot be told, each profile counts as a version.
+export function clashVersions(clash: Clash, profiles: Profile[], records: Records): number {
+  const same = (...names: string[]) => names.some((name) => name.toLowerCase() === clash.name.toLowerCase())
+  const held: Record<ProfileMemberKind, (items: ReturnType<typeof contentsOf>) => string[]> = {
+    skill: (items) => items.skills.filter((skill) => same(skill.name)).map((skill) => `${skill.packId}\n${skill.relativePath ?? skill.name}`),
+    hook: (items) => items.hooks.filter((hook) => same(...hookNames(hook))).map((hook) => hook.id),
+    mcp: (items) => items.servers.filter((server) => same(server.name)).map((server) => server.id),
+    agent: (items) => items.subagents.filter((agent) => same(agent.name)).map((agent) => agent.id),
+    command: (items) => items.commands.filter((command) => same(command.name)).map((command) => command.id),
+  }
+  const versions = clash.profiles.map((name) => {
+    const profile = profiles.find((item) => item.name === name)
+    return profile ? held[clash.kind ?? "skill"](contentsOf(profile, records)) : []
+  })
+  return versions.every((ids) => ids.length) ? new Set(versions.flat()).size : clash.profiles.length
+}
+
+export type ClashNeed = { id: string; kind: "clash"; title: string; detail: string; clash: Clash; versions: number }
 export type Need =
-  | { id: string; kind: "clash"; title: string; detail: string; clash: Clash }
+  | ClashNeed
   | { id: string; kind: "approval"; title: string; detail: string; parts: PartItem[] }
   | { id: string; kind: "duplicates"; title: string; detail: string }
   | { id: string; kind: "reload"; title: string; detail: string; steps: Reload[] }
@@ -38,10 +79,11 @@ export { list as nameList }
 
 const CLASH_NOUN = { skill: "", hook: "hook ", agent: "subagent ", mcp: "tool server ", command: "command " } as const
 const NUMBER = ["No", "One", "Two", "Three", "Four", "Five"]
+export const versionsText = (n: number) => `${NUMBER[n] ?? n} versions`
 
 // Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
 // Reload steps are left out while the first minute's last screen is showing them.
-export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; reloadShown?: boolean }): Need[] {
+export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean }): Need[] {
   const needs: Need[] = []
   const clashes = new Map<string, Clash>()
   for (const clash of input.clashes) {
@@ -50,11 +92,12 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
     clashes.set(key, seen ? { ...seen, profiles: [...new Set([...seen.profiles, ...clash.profiles])] } : clash)
   }
   for (const [key, clash] of clashes) {
-    const n = clash.profiles.length
+    const n = clash.profiles.length, versions = input.versions?.(clash) ?? n
+    const what = `${CLASH_NOUN[clash.kind ?? "skill"]}${clash.name}`
     needs.push({
-      id: `clash:${key}`, kind: "clash", clash,
-      title: `${NUMBER[n] ?? n} versions of ${CLASH_NOUN[clash.kind ?? "skill"]}${clash.name}`,
-      detail: `${list(clash.profiles)} each have one. Agents use only one.`,
+      id: `clash:${key}`, kind: "clash", clash, versions,
+      title: versions === 1 ? `${(NUMBER[n] ?? `${n}`)} profiles hold ${what}` : `${versionsText(versions)} of ${what}`,
+      detail: versions === 1 ? `${list(clash.profiles)} hold the same one. Agents need it once.` : `${list(clash.profiles)} each have one. Agents use only one.`,
     })
   }
   const waiting = new Map<string, PartItem[]>()

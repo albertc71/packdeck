@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { defaultHomes } from "../src/paths.ts";
-import { chooseMenu, confirmButton, confirmProfileImpact, openProfile, profileSwitch, reloadSteps, setup, waitForDom } from "./panel-setup.ts";
+import { chooseMenu, confirmButton, confirmProfileImpact, openProfile, profileSwitch, reloadSteps, setup, waitForDom, type Answer } from "./panel-setup.ts";
 
 // The approved plan for a calmer app gives the intent of every test here: its new Home, its two-press first minute, and
 // its list of where each feature goes.
@@ -21,14 +21,16 @@ function writeSkill(root: string, name: string) {
 }
 
 // Someone's computer with six agents, whose skills sit in three of their folders. Profiles reach the first four agents.
-async function withSkills(t: TestContext) {
+async function withSkills(t: TestContext, answer?: Answer) {
   const found: { agents: string } = { agents: "" };
-  const panel = await setup(t, undefined, (dir) => {
+  const panel = await setup(t, answer, (dir) => {
     const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
     for (const home of [homes.claude, homes.codex, homes.gemini, homes.grok, homes.pi!, homes.cursor!]) fs.mkdirSync(home, { recursive: true });
     writeSkill(path.join(homes.claude, "skills"), "commit-message");
     writeSkill(path.join(homes.claude, "skills"), "release-notes");
     writeSkill(path.join(homes.codex, "skills"), "api-review");
+    fs.mkdirSync(path.join(homes.claude, "agents"));
+    fs.writeFileSync(path.join(homes.claude, "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Reviews a change.\n---\n\nRead the staged changes first.\n");
     found.agents = path.join(dir, "home");
     return { homes };
   });
@@ -65,7 +67,7 @@ test("two presses share installed skills with every agent a profile reaches, and
   await waitForDom(doc, "the last screen", () => doc.querySelector('#app[aria-busy=false] [data-testid="first-done"]'));
   assert.equal(doc.querySelector("#content h1")!.textContent, "All 3 skills now work in all 4 agents");
   assert.deepEqual(new Set(Object.values(dots(doc)).flat()), new Set(["has it"]));
-  assert.deepEqual(requests["packdeck.snapshot"]().profiles.map((profile) => [profile.name, profile.on, profile.members.length]), [["Current setup", true, 3]]);
+  assert.deepEqual(requests["packdeck.snapshot"]().profiles.map((profile) => [profile.name, profile.on, profile.members.length]), [["Current setup", true, 4]]);
 });
 
 test("after the first switch the gain comes first, then the agents to reload, then what was skipped in a fold", async (t) => {
@@ -97,11 +99,75 @@ test("with no skills found the first screen leads with Add a link or folder and 
   assert.deepEqual([...doc.querySelectorAll('[data-testid="first-open"] button')].map((node) => node.textContent), ["Add a link or folder", "Create a profile", "Other ways to start"]);
 });
 
+// The review of this first minute asked for the tests below: what it says when no agent can be reached, when its second
+// write is refused, and how often it checks a name.
+test("with only an agent no profile can reach, the first screen promises no sharing", async (t) => {
+  const { doc, requests, refresh } = await setup(t, undefined, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    fs.mkdirSync(homes.pi!, { recursive: true });
+    writeSkill(path.join(homes.pi!, "skills"), "commit-message");
+    return { homes };
+  });
+  for (const pack of ["matt", "pstack"]) requests["packdeck.pack.remove"]({ pack });
+  refresh();
+  await waitForDom(doc, "the first screen", () => doc.querySelector('#app[aria-busy=false] [data-testid="first-open"] h1')?.textContent === "You already have 1 skill");
+  assert.match(doc.querySelector("#content")!.textContent!, /no agent that a profile can reach yet/);
+  assert.match(doc.querySelector("#content")!.textContent!, /Profiles do not reach Pi\./);
+  assert.deepEqual([...doc.querySelectorAll('[data-testid="first-open"] button')].map((node) => node.textContent), ["Add a link or folder", "Create a profile", "Other ways to start"]);
+});
+
+test("the last screen claims no agent when none can be reached any more", async (t) => {
+  let gone = false;
+  const { doc, button } = await withSkills(t, (name, result) => (name === "packdeck.snapshot" && gone ? { ...result, agents: result.agents.map((agent: object) => ({ ...agent, profile: "none" })) } : result));
+  button("Save my current setup").click();
+  await waitForDom(doc, "the read-only preview", () => doc.querySelector<HTMLButtonElement>('[data-focus-key="first-turn-on"]:not([disabled])'));
+  gone = true;
+  button("Turn on").click();
+  await waitForDom(doc, "the last screen", () => doc.querySelector('#app[aria-busy=false] [data-testid="first-done"]'));
+  assert.equal(doc.querySelector("#content h1")!.textContent, "Current setup is on");
+  assert.doesNotMatch(doc.querySelector('[data-testid="first-done"]')!.textContent!, /now work|are shared|pick them up/);
+});
+
+test("a refused second write is named beside the reload steps of the first, and the profile stays on", async (t) => {
+  const { doc, button, requests } = await withSkills(t, (name, result) => {
+    if (name === "packdeck.profile.addMany") throw new Error("the profiles file is locked");
+    return result;
+  });
+  button("Save my current setup").click();
+  await waitForDom(doc, "the read-only preview", () => doc.querySelector<HTMLButtonElement>('[data-focus-key="first-turn-on"]:not([disabled])'));
+  assert.match(doc.querySelector("#content")!.textContent!, /Also saved: subagent reviewer\./);
+  button("Turn on").click();
+  await waitForDom(doc, "the last screen", () => doc.querySelector('#app[aria-busy=false] [data-testid="first-done"]'));
+  assert.equal(requests["packdeck.snapshot"]().profiles[0].on, true);
+  assert.match(doc.querySelector('[data-testid="first-done"]')!.textContent!, /\/reload-plugins/);
+  assert.match(doc.querySelector("#messages .notice")!.textContent!, /Current setup is on, but subagent reviewer did not join it: the profiles file is locked/);
+});
+
+test("quick typing in the name asks for one check", async (t) => {
+  const asked: string[] = [];
+  const { doc, button, type } = await withSkills(t, (name, result, input) => {
+    if (name === "packdeck.plugins.check") asked.push(input.set.operations[0].id);
+    return result;
+  });
+  button("Save my current setup").click();
+  const ready = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="first-turn-on"]:not([disabled])');
+  await waitForDom(doc, "the read-only preview", ready);
+  asked.length = 0;
+  const name = doc.querySelector<HTMLInputElement>('input[aria-label="Profile name"]')!;
+  for (const value of ["W", "Wo", "Wor", "Work"]) {
+    type(name, value);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(!ready(), "Turn on waits for the check of the new name");
+  await waitForDom(doc, "the check of the new name", ready);
+  assert.deepEqual(asked, ["profile:Work"]);
+});
+
 // Holds the panel's six-second timer, so the test fires it instead of waiting for it.
 function holdUndoTimer(window: Window & typeof globalThis) {
   const real = window.setTimeout.bind(window);
   const waiting: Array<() => void> = [];
-  window.setTimeout = ((run: () => void, ms?: number) => (ms === 6000 ? waiting.push(run) : real(run, ms))) as typeof window.setTimeout;
+  window.setTimeout = ((run: () => void, ms?: number) => (ms! > 5000 && ms! <= 6000 ? waiting.push(run) : real(run, ms))) as typeof window.setTimeout;
   return () => { for (const run of waiting.splice(0)) run(); };
 }
 
@@ -126,6 +192,57 @@ test("a switch shows Undo for 6 seconds, and Undo is the opposite switch", async
 
   sixSeconds();
   await waitForDom(doc, "the message leaves", () => !message());
+});
+
+async function skillCard(t: TestContext, key: string) {
+  const panel = await setup(t, undefined, (dir) => {
+    writeSkill(path.join(dir, "claude", "skills"), "commit-message");
+    return { homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"),
+      skillRoots: [{ id: "claude", path: path.join(dir, "claude", "skills"), harnesses: ["claude"], configHarnesses: ["claude"] }] } };
+  });
+  const sixSeconds = holdUndoTimer(panel.dom.window as unknown as Window & typeof globalThis);
+  panel.refresh();
+  panel.nav("installed");
+  const card = () => panel.doc.querySelector(`#app[aria-busy=false] .skill-card[data-skill-key="${key}"]`)!;
+  await waitForDom(panel.doc, "the skill's card", card);
+  return { ...panel, sixSeconds, card };
+}
+
+test("Undo in a library skill's open panel puts it back, and its 6 seconds run on when the panel closes", async (t) => {
+  const { doc, dom, button, requests, card } = await skillCard(t, "matt:skills/tdd");
+  const off = () => requests["packdeck.snapshot"]().switches.some((item) => item.packId === "matt" && item.name === "tdd" && !item.enabled);
+  card().querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+  // The open panel keeps the keyboard inside it, so the message must be in there with it.
+  const drawer = () => doc.querySelector(".inspector-drawer");
+  const message = () => doc.querySelector("#app[aria-busy=false]") && drawer()?.querySelector('[data-testid="undo-message"]')?.textContent;
+  await waitForDom(doc, "the skill's panel", () => doc.querySelector("#app[aria-busy=false]") && drawer()?.querySelector('button[role="switch"]'));
+  assert.equal(off(), false);
+  drawer()!.querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  await waitForDom(doc, "Undo inside the panel", () => message() === "tdd is offUndo");
+  assert.equal(off(), true);
+  drawer()!.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
+  await waitForDom(doc, "the undone switch", () => message() === "tdd is onUndo");
+  assert.equal(off(), false);
+
+  const now = dom.window.Date.now;
+  dom.window.Date.now = () => now() + 6000;
+  button("Close inspector").click();
+  await waitForDom(doc, "the message leaves with its time over", () => !drawer() && !doc.querySelector('[data-testid="undo-message"]'));
+});
+
+test("Undo of an installed skill's switch puts it back", async (t) => {
+  const { doc, requests, sixSeconds, card } = await skillCard(t, "installed:claude:commit-message");
+  const status = () => requests["packdeck.snapshot"]().installed.find((item) => item.name === "commit-message")!.states.map((state) => state.status);
+  const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
+  assert.deepEqual(status(), ["on"]);
+  card().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  await waitForDom(doc, "Undo", () => message() === "commit-message is offUndo");
+  assert.deepEqual(status(), ["off-packdeck"]);
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
+  await waitForDom(doc, "the undone switch", () => message() === "commit-message is onUndo");
+  assert.deepEqual(status(), ["on"]);
+  sixSeconds();
+  await waitForDom(doc, "the message leaves", () => !doc.querySelector('[data-testid="undo-message"]'));
 });
 
 test("Undo of Use only this profile turns the others back on together", async (t) => {
@@ -184,24 +301,24 @@ test("a profile that brings a hook and a tool server names both as waiting, on e
 
 test("Hooks and approvals and Restore agent settings are in the sidebar on every screen and open what they name", async (t) => {
   const { doc, button, nav, requests, refresh } = await setup(t);
-  const both = (where: string) => {
+  const both = async (where: string) => {
     for (const name of ["Hooks and approvals", "Restore agent settings"]) assert.ok(button(name).closest('[role="complementary"]') && !button(name).closest("[hidden]"), `${name} is in the sidebar on ${where}`);
+    button("Restore agent settings").click();
+    await waitForDom(doc, `the restore dialog on ${where}`, () => doc.querySelector('[role="dialog"] h2')?.textContent === "Restore agent settings?");
+    button("Cancel").click();
+    await waitForDom(doc, "the dialog closes", () => !doc.querySelector('[role="dialog"]'));
   };
-  both("the first screen");
+  await both("the first screen");
   requests["packdeck.profile.create"]({ name: "Daily" });
   refresh();
   await waitForDom(doc, "Home", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
   for (const view of ["profiles", "skills", "studio", "settings"]) {
     nav(view);
     await waitForDom(doc, view, () => doc.querySelector(`#nav [data-focus-key="nav:${view}"][aria-current=page]`));
-    both(view);
+    await both(view);
   }
   await openProfile(doc, "Daily");
-  both("a profile's page");
-  button("Restore agent settings").click();
-  await waitForDom(doc, "the restore dialog", () => doc.querySelector('[role="dialog"] h2')?.textContent === "Restore agent settings?");
-  button("Cancel").click();
-  await waitForDom(doc, "the dialog closes", () => !doc.querySelector('[role="dialog"]'));
+  await both("a profile's page");
   button("Hooks and approvals").click();
   await waitForDom(doc, "the hooks", () => doc.querySelector('[data-focus-key="hub-tab:hooks"][aria-selected=true], [data-focus-key="hub-tab:hooks"][aria-pressed=true]'));
 });
@@ -221,4 +338,75 @@ test("reload steps wait in Needs you until Done, and the sidebar's count follows
   button("Done").click();
   await waitForDom(doc, "the row leaves", () => !doc.querySelector('[data-need="reload"]'));
   assert.equal(count(), undefined);
+});
+
+test("Restore says settings are back only when nothing was left undone", async (t) => {
+  const left = "Packdeck could not restore stashed MCP servers: the file changed";
+  let trouble = true;
+  const { doc, button } = await setup(t, (name, result) => (name === "packdeck.restore" && trouble ? { ...result, effects: [...result.effects, left] } : result));
+  const restore = async () => {
+    button("Restore agent settings").click();
+    await waitForDom(doc, "the restore dialog", () => doc.querySelector('[data-focus-key="confirm-restore"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="confirm-restore"]')!.click();
+    await waitForDom(doc, "the restore ends", () => doc.querySelector("#app[aria-busy=false]") && !doc.querySelector('[role="dialog"]'));
+  };
+  await restore();
+  assert.match(doc.querySelector("#messages .notice")!.textContent!, /could not restore stashed MCP servers/);
+  assert.ok(!doc.querySelector('[data-testid="undo-message"]'), "no message says all is back");
+  trouble = false;
+  await restore();
+  assert.equal(doc.querySelector('[data-testid="undo-message"]')?.textContent, "Agent settings are back to before Packdeck");
+});
+
+async function clashing(t: TestContext, daily: string, review: string) {
+  const panel = await setup(t);
+  for (const [name, pack] of [["Daily", daily], ["Review", review]]) {
+    panel.requests["packdeck.profile.create"]({ name });
+    panel.requests["packdeck.profile.add"]({ name, pack });
+    panel.requests["packdeck.profile.switch"]({ name, enabled: true });
+  }
+  panel.refresh();
+  await waitForDom(panel.doc, "the clash", () => panel.doc.querySelector('#app[aria-busy=false] [data-need="clash"]'));
+  return panel;
+}
+const badges = (doc: Document) => [...doc.querySelectorAll('[data-testid="profile-page"] [data-slot="badge"]')].map((node) => node.textContent);
+
+test("one skill in two profiles asks which keeps it, and names the whole pack the choice takes apart", async (t) => {
+  const { doc, button, requests } = await clashing(t, "pstack", "pstack");
+  button("Choose which profile keeps tdd").click();
+  await waitForDom(doc, "the choice", () => doc.querySelector('[role="dialog"] h2')?.textContent === "Which profile should keep tdd?");
+  const words = doc.querySelector('[role="dialog"]')!.textContent!;
+  assert.doesNotMatch(words, /version|the other one/i);
+  assert.match(words, /A profile that lets go of it keeps the pack's other skills, but no longer gets new ones: pstack in Daily and Review\./);
+  button("Keep tdd in Daily").click();
+  await waitForDom(doc, "the choice is made", () => doc.querySelector("#app[aria-busy=false]") && !doc.querySelector('[role="dialog"]'));
+  assert.deepEqual(requests["packdeck.snapshot"]().profiles.map((profile) => [profile.name, profile.members.map((member) => member.skillName ?? "whole pack")]), [["Daily", ["whole pack"]], ["Review", ["blast-radius"]]]);
+});
+
+test("two different skills with one name are named as versions", async (t) => {
+  const { doc, button } = await clashing(t, "matt", "pstack");
+  assert.deepEqual([...doc.querySelectorAll('[data-need="clash"] p')].map((node) => node.textContent), ["Two versions of tddDaily and Review each have one. Agents use only one."]);
+  button("Choose a version of tdd").click();
+  await waitForDom(doc, "the choice", () => doc.querySelector('[role="dialog"] h2')?.textContent === "Which tdd should your agents use?");
+  assert.ok(button("Use the one from Daily") && button("Use the one from Review"));
+  button("Decide later").click();
+  await waitForDom(doc, "the dialog closes", () => !doc.querySelector('[role="dialog"]'));
+  await openProfile(doc, "Daily");
+  assert.deepEqual(badges(doc), ["Two versions"]);
+});
+
+test("a whole pack that brings nothing still has a row that can remove it", async (t) => {
+  const { dir, doc, requests, refresh } = await setup(t);
+  const pack = path.join(dir, "bare-kit");
+  fs.mkdirSync(path.join(pack, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "bare-kit", version: "1.0.0" }));
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "bare-kit" });
+  refresh();
+  await openProfile(doc, "Daily");
+  assert.deepEqual([...doc.querySelectorAll('[aria-label="In Daily"] > li')].map((row) => row.querySelector(".font-semibold")!.textContent), ["bare-kit"]);
+  await chooseMenu(doc, "More for bare-kit", "Remove bare-kit from Daily");
+  await waitForDom(doc, "the pack leaves", () => doc.querySelector("#app[aria-busy=false]") && !doc.querySelector('[aria-label="In Daily"]'));
+  assert.deepEqual(requests["packdeck.snapshot"]().profiles[0].members, []);
 });

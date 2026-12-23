@@ -1,13 +1,13 @@
-// Needs you: the one list of what waits for the person, and the dialog that settles two versions of one skill.
+// Needs you: the one list of what waits for the person, and the dialog that settles a skill that two profiles hold.
 import * as React from "react"
 
 import { GitCompareIcon, RefreshCwIcon, ShieldCheckIcon, TriangleAlertIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 
 import { DedupeDetails } from "./dedupe-details"
-import { clashChoice, type Need } from "./home-model"
+import { clashChoice, nameList, type ClashNeed, type Need } from "./home-model"
 import { ReloadSteps, Refusal, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
-import { isWholePackMember, type Clash } from "./model"
+import { isWholePackMember, packTitle } from "./model"
 import { applyChecked, useDescription, usePanel, viewOn } from "./panel-state"
 
 const ICONS = { clash: TriangleAlertIcon, approval: ShieldCheckIcon, duplicates: GitCompareIcon, reload: RefreshCwIcon }
@@ -15,7 +15,7 @@ const ICONS = { clash: TriangleAlertIcon, approval: ShieldCheckIcon, duplicates:
 export function NeedsYou() {
   const { state, set, needs, actions } = usePanel()
   const [open, setOpen] = React.useState("")
-  const [clash, setClash] = React.useState<Clash | null>(null)
+  const [clash, setClash] = React.useState<ClashNeed | null>(null)
   if (!needs.length) return null
   const review = (need: Extract<Need, { kind: "approval" }>) => {
     const part = need.parts.find((item) => item.id && (item.kind === "hook" || item.kind === "server"))
@@ -24,8 +24,8 @@ export function NeedsYou() {
     else actions.openMcpInspector(part.id!)
   }
   const button = (need: Need) => {
-    if (need.kind === "clash") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Choose a version of ${need.clash.name}`}
-      onClick={() => ((need.clash.kind ?? "skill") === "skill" ? setClash(need.clash) : actions.openProfile(need.clash.profiles[0]))}>Choose</Button>
+    if (need.kind === "clash") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={need.versions === 1 ? `Choose which profile keeps ${need.clash.name}` : `Choose a version of ${need.clash.name}`}
+      onClick={() => ((need.clash.kind ?? "skill") === "skill" ? setClash(need) : actions.openProfile(need.clash.profiles[0]))}>Choose</Button>
     if (need.kind === "approval") return <Button variant="outline" className={SMALL} data-focus-key={need.id} aria-label={`Review ${need.title}`} onClick={() => review(need)}>Review</Button>
     if (need.kind === "duplicates") return <Button variant="outline" className={SMALL} data-focus-key="dedupe-details-toggle" aria-label="Show duplicates" aria-expanded={open === need.id} onClick={() => setOpen(open === need.id ? "" : need.id)}>{open === need.id ? "Hide" : "Show"}</Button>
     return open === need.id
@@ -48,12 +48,12 @@ export function NeedsYou() {
           )
         })}
       </ul>
-      {clash ? <ClashDialog clash={clash} onClose={() => setClash(null)} /> : null}
+      {clash ? <ClashDialog need={clash} onClose={() => setClash(null)} /> : null}
     </>
   )
 }
 
-function ClashDialog({ clash, onClose }: { clash: Clash; onClose: () => void }) {
+function ClashDialog({ need: { clash, versions: different }, onClose }: { need: ClashNeed; onClose: () => void }) {
   const { state, run, profiles, packFor, memberSkills, hooks, subagents, mcpServers, commands, wantMany, generation, actions } = usePanel()
   const [refused, setRefused] = React.useState("")
   const holdsOtherParts = (packId: string) => [hooks, subagents, mcpServers, commands].some((items) => items.some((item) => item.packId === packId))
@@ -68,17 +68,26 @@ function ClashDialog({ clash, onClose }: { clash: Clash; onClose: () => void }) 
     wantMany(JSON.parse(key))
     return () => wantMany([])
   }, [key, generation, wantMany])
+  const same = different === 1, others = clash.profiles.length > 2
+  const choices = new Map(versions.map(({ name }) => [name, clashChoice(name, clash, profiles, packFor, holdsOtherParts)]))
+  // The whole packs a choice takes apart, each with the profiles that hold it.
+  const split = new Map<string, string[]>()
+  const taken = [...choices.values()].flatMap(({ operations }) => operations.flatMap((op) => (op.op === "remove-member" && !op.skill ? [op] : [])))
+  for (const name of clash.profiles) for (const id of new Set(taken.filter((op) => op.profile === `profile:${name}`).map((op) => op.pack.slice("pack:".length)))) {
+    const pack = packFor(id), title = pack ? packTitle(pack) : id
+    split.set(title, [...(split.get(title) ?? []), name])
+  }
   const held = clash.profiles.find((name) => profiles.find((item) => item.name === name)?.members.some((member) => isWholePackMember(member) && holdsOtherParts(member.packId)))
   return (
-    <Sheet title={`Which ${clash.name} should your agents use?`} onClose={onClose} busy={state.busy}>
+    <Sheet title={same ? `Which profile should keep ${clash.name}?` : `Which ${clash.name} should your agents use?`} description={same ? `${nameList(clash.profiles)} hold the same skill, and your agents need it once.` : undefined} onClose={onClose} busy={state.busy}>
       <ul className="mt-3.5 list-none p-0">
         {versions.map(({ name, skill }) => {
-          const choice = clashChoice(name, clash, profiles, packFor, holdsOtherParts)
+          const choice = choices.get(name)!
           return (
-            <SheetRow key={name} title={`From ${name}`} detail={<Said pack={skill.packId} name={skill.name} relativePath={skill.relativePath} studioKey={skill.studioKey} />}>
+            <SheetRow key={name} title={same ? name : `From ${name}`} detail={same ? undefined : <Said pack={skill.packId} name={skill.name} relativePath={skill.relativePath} studioKey={skill.studioKey} />}>
               {choice.open
-                ? <Button variant="outline" className={SMALL} aria-label={`Open ${choice.open} to use the one from ${name}`} onClick={() => { onClose(); actions.openProfile(choice.open!) }}>Open {choice.open}</Button>
-                : <Button variant="outline" className={SMALL} aria-label={`Use the one from ${name}`} disabled={state.busy} onClick={() => void run(async () => {
+                ? <Button variant="outline" className={SMALL} aria-label={same ? `Open ${choice.open} to keep ${clash.name} in ${name}` : `Open ${choice.open} to use the one from ${name}`} onClick={() => { onClose(); actions.openProfile(choice.open!) }}>Open {choice.open}</Button>
+                : <Button variant="outline" className={SMALL} aria-label={same ? `Keep ${clash.name} in ${name}` : `Use the one from ${name}`} disabled={state.busy} onClick={() => void run(async () => {
                     setRefused("")
                     const result = await applyChecked({ operations: choice.operations }).catch((error: unknown) => {
                       setRefused((error as Error)?.message || String(error))
@@ -86,15 +95,16 @@ function ClashDialog({ clash, onClose }: { clash: Clash; onClose: () => void }) 
                     })
                     onClose()
                     return result
-                  }, `Using ${clash.name} from ${name}`, { text: `Agents now use the one from ${name}` })}>Use this</Button>}
+                  }, same ? `Keeping ${clash.name} in ${name}` : `Using ${clash.name} from ${name}`, { text: same ? `Only ${name} holds ${clash.name} now` : `Agents now use the one from ${name}` })}>{same ? "Keep here" : "Use this"}</Button>}
             </SheetRow>
           )
         })}
       </ul>
       {refused ? <Refusal>{refused}</Refusal> : null}
       <p className="mt-2 text-[13px] text-muted-foreground">
-        The other one leaves its profile. Its files stay in your library.
-        {held ? ` ${held} holds its version inside a whole pack that also brings hooks, tool servers, subagents or commands, so you change it there.` : ""}
+        {same ? `It leaves the other ${others ? "profiles" : "profile"}.` : others ? "The others leave their profiles." : "The other one leaves its profile."} {same ? "Its" : others ? "Their" : "Its"} files stay in your library.
+        {split.size ? ` A profile that lets go of it keeps the pack's other skills, but no longer gets new ones: ${nameList([...split].map(([title, names]) => `${title} in ${nameList(names)}`))}.` : ""}
+        {held ? ` ${held} holds ${clash.name} inside a whole pack that also brings hooks, tool servers, subagents or commands, so you change it there.` : ""}
       </p>
       <SheetEnd><Button variant="outline" className="h-9 rounded-[9px] px-3.5" disabled={state.busy} onClick={onClose}>Decide later</Button></SheetEnd>
     </Sheet>

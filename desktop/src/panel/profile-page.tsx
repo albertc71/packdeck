@@ -9,16 +9,16 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
-import { agentReach } from "./home-model"
+import { agentReach, hookNames, nameList, versionsText } from "./home-model"
 import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded } from "./home-parts"
-import { count, isSkillMember, isWholePackMember, packSwitchState, packTitle, request, type CatalogSkill, type HookRecord, type Member, type PartItem, type Profile } from "./model"
+import { count, isSkillMember, isWholePackMember, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile } from "./model"
 import { useDescription, usePanel } from "./panel-state"
 import { PanelSwitch, switchLabel } from "./parts"
 
 type RowMenu = Array<{ label: string; run: () => void; focusKey?: string }>
 
 export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExport: () => void }) {
-  const { state, set, run, agents, profiles, packs, installed, parts, partsError, clashes, enabled, packFor, getCatalog, wantMany, generation, actions } = usePanel()
+  const { state, set, run, agents, profiles, packs, installed, parts, partsError, needs, enabled, packFor, getCatalog, wantMany, generation, actions } = usePanel()
   const [action, setAction] = React.useState<"rename" | "duplicate" | "delete" | null>(null)
   const all = useContents()(p)
   const { reached } = agentReach(agents)
@@ -44,8 +44,12 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
       ...(m.memberName ? { memberName: m.memberName } : {}),
     }), `Removing ${what} from ${p.name}`)
   }
-  const clashIn = (kind: string, ...names: string[]) => clashes.some((c) => (c.kind ?? "skill") === kind && c.profiles.includes(p.name) && names.some((name) => name.toLowerCase() === c.name.toLowerCase()))
-  const hookNames = (hook: HookRecord | undefined, label: string) => [label, ...(hook ? [`${hook.event}:${(hook.matcher ?? "").trim() || "*"}:${((hook.kind === "http" ? hook.url : hook.command) ?? "").trim()}`] : [])]
+  const clashIn = (kind: string, ...names: string[]) => {
+    for (const need of needs) {
+      if (need.kind !== "clash" || (need.clash.kind ?? "skill") !== kind || !need.clash.profiles.includes(p.name) || !names.some((name) => name.toLowerCase() === need.clash.name.toLowerCase())) continue
+      return need.versions === 1 ? `Also in ${nameList(need.clash.profiles.filter((name) => name !== p.name))}` : versionsText(need.versions)
+    }
+  }
   // A part that came with a whole pack leaves only with that pack.
   const packMenu = (packId: string): RowMenu => {
     const member = p.members.find((m) => isWholePackMember(m) && m.packId === packId)
@@ -74,6 +78,8 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
     const found: { id: string; packId: string; name?: string }[] = m.kind === "hook" ? all.hooks : m.kind === "mcp" ? all.servers : m.kind === "agent" ? all.subagents : all.commands
     return !found.some((item) => named(item.id, item.name ?? "")(m) && (Boolean(m.memberId) || item.packId === m.packId))
   })
+  // A whole pack kept only for its manifest brings nothing to list, so the pack itself takes the row that can remove it.
+  const bare = p.members.filter((m) => isWholePackMember(m) && packFor(m.packId) && ![all.skills, all.hooks, all.servers, all.subagents, all.commands].some((items) => items.some((item) => item.packId === m.packId)))
   const empty = !p.members.length
 
   return (
@@ -123,7 +129,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
           })}
           {all.hooks.map((hook) => {
             const name = hook.name ?? hook.id
-            return <CodeRow key={hook.id} name={name} detail={`Hook, runs on ${hook.event}`} part={partFor(hook.id)} status={hook.approvalStatus} clash={clashIn("hook", ...hookNames(hook, name))}
+            return <CodeRow key={hook.id} name={name} detail={`Hook, runs on ${hook.event}`} part={partFor(hook.id)} status={hook.approvalStatus} clash={clashIn("hook", ...hookNames(hook))}
               onOpen={() => actions.openHookInspector(hook.id)} menu={menuFor(hook.packId, "hook", named(hook.id, name))} />
           })}
           {all.servers.map((server) => (
@@ -138,6 +144,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
             <ItemRow key={command.id} name={`/${command.name}`} detail={command.description || "Command"} clash={clashIn("command", command.name)} onOpen={() => actions.openCommandInspector(command.id)}
               menu={menuFor(command.packId, "command", named(command.id, command.name))}><Kind>Command</Kind></ItemRow>
           ))}
+          {bare.map((m) => <ItemRow key={`bare:${m.packId}`} name={packTitle(packFor(m.packId)!)} detail="Whole pack. It has nothing a profile can turn on." menu={packMenu(m.packId)}><Kind>Pack</Kind></ItemRow>)}
           {lost.map((m, index) => {
             const label = m.memberName ?? m.skillName ?? m.memberId ?? m.packId
             return <ItemRow key={`lost:${index}`} name={m.kind === "command" ? `/${label}` : label} detail={`From ${packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}, no longer in your library`}
@@ -154,11 +161,11 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
 
 const Kind = ({ children }: { children: string }) => <span className="shrink-0 text-[13px] text-muted-foreground">{children}</span>
 
-function ItemRow({ name, detail, clash, onOpen, focusKey, menu, children }: { name: string; detail?: React.ReactNode; clash?: boolean; onOpen?: () => void; focusKey?: string; menu: RowMenu; children?: React.ReactNode }) {
+function ItemRow({ name, detail, clash, onOpen, focusKey, menu, children }: { name: string; detail?: React.ReactNode; clash?: string; onOpen?: () => void; focusKey?: string; menu: RowMenu; children?: React.ReactNode }) {
   const { state } = usePanel()
   const words = (
     <>
-      <span className="flex items-center gap-2"><span className="truncate font-semibold">{name}</span>{clash ? <Badge variant="warning">Two versions</Badge> : null}</span>
+      <span className="flex items-center gap-2"><span className="truncate font-semibold">{name}</span>{clash ? <Badge variant="warning">{clash}</Badge> : null}</span>
       <span className="block truncate text-[13px] text-muted-foreground">{detail}</span>
     </>
   )
@@ -183,7 +190,7 @@ function ItemRow({ name, detail, clash, onOpen, focusKey, menu, children }: { na
   )
 }
 
-function SkillRow({ name, packId, relativePath, studioKey, item, focusKey, clash, off, has, menu }: { name: string; packId: string; relativePath?: string; studioKey?: string; item?: CatalogSkill; focusKey: string; clash: boolean; off: boolean; has?: Set<string>; menu: RowMenu }) {
+function SkillRow({ name, packId, relativePath, studioKey, item, focusKey, clash, off, has, menu }: { name: string; packId: string; relativePath?: string; studioKey?: string; item?: CatalogSkill; focusKey: string; clash?: string; off: boolean; has?: Set<string>; menu: RowMenu }) {
   const { state, agents, actions } = usePanel()
   const description = useDescription(packId, name, relativePath, studioKey)
   const { reached } = agentReach(agents)
@@ -199,7 +206,7 @@ function SkillRow({ name, packId, relativePath, studioKey, item, focusKey, clash
   )
 }
 
-function CodeRow({ name, detail, part, status, clash, onOpen, menu }: { name: string; detail: string; part?: PartItem; status?: string; clash: boolean; onOpen: () => void; menu: RowMenu }) {
+function CodeRow({ name, detail, part, status, clash, onOpen, menu }: { name: string; detail: string; part?: PartItem; status?: string; clash?: string; onOpen: () => void; menu: RowMenu }) {
   const now = part?.status ?? status
   const waits = now === "needs-yes" || now === "changed"
   return (

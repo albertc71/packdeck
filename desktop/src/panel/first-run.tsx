@@ -69,6 +69,7 @@ export function FirstRun({ onImport }: { onImport: () => void }) {
   const { reached, unreached } = agentReach(agents)
   const rows = React.useMemo(() => installedCoverage(installed), [installed])
   if (step === "check") return <CheckStep rows={rows} reached={reached} unreached={unreached} onBack={() => setStep("found")} />
+  const share = rows.length > 0 && reached.length > 0
   const inLibrary = new Set(packs.flatMap((pack) => pack.skills.map((skill) => skill.name))).size
   const everywhere = rows.every((row) => reached.every((agent) => row.have.has(agent.id)))
   const captures = installed.length > 0 || hooks.length > 0 || subagents.length > 0 || mcpServers.length > 0 || commands.length > 0
@@ -76,10 +77,10 @@ export function FirstRun({ onImport }: { onImport: () => void }) {
   return (
     <div className={page} data-testid="first-open">
       <div className={column}>
-        {rows.length ? (
+        {share ? (
           <>
             <ScreenHeading className="text-[28px]">{`You already have ${count(rows.length, "skill")}`}</ScreenHeading>
-            <p className={sub}>{!reached.length ? "Packdeck found no agent that a profile can reach yet." : everywhere ? `${rows.length === 1 ? "It already works" : "They already work"} in ${reached.length === 1 ? reached[0].display : "all your agents"}.` : rows.length === 1 ? "It works in only some of your agents." : rows.every((row) => reached.some((agent) => !row.have.has(agent.id))) ? "Each works in only some of your agents." : "Some work in only some of your agents."}</p>
+            <p className={sub}>{everywhere ? `${rows.length === 1 ? "It already works" : "They already work"} in ${reached.length === 1 ? reached[0].display : "all your agents"}.` : rows.length === 1 ? "It works in only some of your agents." : rows.every((row) => reached.some((agent) => !row.have.has(agent.id))) ? "Each works in only some of your agents." : "Some work in only some of your agents."}</p>
             <Coverage rows={rows} agents={reached} />
             <div className={acts}>
               <Button variant="brand" className={BIG} data-focus-key="save-current-profile" disabled={state.busy} onClick={() => setStep("check")}>Save my current setup</Button>
@@ -88,8 +89,8 @@ export function FirstRun({ onImport }: { onImport: () => void }) {
           </>
         ) : (
           <>
-            <ScreenHeading className="text-[28px]">{inLibrary ? `You have ${count(inLibrary, "skill")}, none on yet` : "No skills found yet"}</ScreenHeading>
-            <p className={sub}>{inLibrary ? "Put the ones you want in a profile, then turn it on for every agent." : "Bring in a pack someone shared, or start with an empty profile."}</p>
+            <ScreenHeading className="text-[28px]">{rows.length ? `You already have ${count(rows.length, "skill")}` : inLibrary ? `You have ${count(inLibrary, "skill")}, none on yet` : "No skills found yet"}</ScreenHeading>
+            <p className={sub}>{rows.length ? "Packdeck found no agent that a profile can reach yet." : inLibrary ? "Put the ones you want in a profile, then turn it on for every agent." : "Bring in a pack someone shared, or start with an empty profile."}</p>
             <div className={acts}>
               <Button variant={inLibrary ? "outline" : "brand"} className={`${BIG} ${inLibrary ? "order-2" : ""}`} data-focus-key="first-add" onClick={actions.startAdd}>Add a link or folder</Button>
               <Button variant={inLibrary ? "brand" : "outline"} className={BIG} data-focus-key="first-profile" onClick={actions.startCreate}>Create a profile</Button>
@@ -106,7 +107,7 @@ export function FirstRun({ onImport }: { onImport: () => void }) {
             <SheetRow title="Add a link or folder" detail="Bring in a pack someone shared"><Button variant="outline" className={SMALL} onClick={() => { setOther(false); actions.startAdd() }}>Add</Button></SheetRow>
             <SheetRow title="Import profiles" detail="From another computer"><Button variant="outline" className={SMALL} data-focus-key="profiles-import" onClick={() => { setOther(false); onImport() }}>Import</Button></SheetRow>
             <SheetRow title="Empty profile" detail="Pick skills yourself"><Button variant="outline" className={SMALL} onClick={() => { setOther(false); actions.startCreate() }}>Create</Button></SheetRow>
-            {captures && !rows.length ? <SheetRow title="Save what is on now" detail="Hooks, subagents and commands you use"><Button variant="outline" className={SMALL} onClick={() => { setOther(false); actions.startCaptureProfile() }}>Save</Button></SheetRow> : null}
+            {captures && !share ? <SheetRow title="Save what is on now" detail={rows.length ? "Skills and other parts you use" : "Hooks, subagents and commands you use"}><Button variant="outline" className={SMALL} onClick={() => { setOther(false); actions.startCaptureProfile() }}>Save</Button></SheetRow> : null}
             <SheetRow title="Look for skills again" detail="Reads your agents' skill folders"><Button variant="outline" className={SMALL} disabled={state.busy} onClick={() => { setOther(false); actions.refresh() }}>Look</Button></SheetRow>
             <SheetRow title="Just look around"><Button variant="outline" className={SMALL} onClick={() => { setOther(false); actions.go("skills", "all", "skills") }}>Open</Button></SheetRow>
           </ul>
@@ -126,8 +127,12 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
   const [left, setLeft] = React.useState<Set<string>>(() => new Set())
   const [name, setName] = React.useState(() => defaultCaptureName(profiles.map((item) => item.name)))
   const [refused, setRefused] = React.useState("")
-  // The check runs on the settled name, not on each key.
-  const settled = React.useDeferredValue(name.trim())
+  // The engine reads the whole library for a check, so a name is checked once its typing pauses, not on each key.
+  const [settled, setSettled] = React.useState(name.trim())
+  React.useEffect(() => {
+    const timer = setTimeout(() => setSettled(name.trim()), 250)
+    return () => clearTimeout(timer)
+  }, [name])
   React.useEffect(() => {
     let live = true
     request("packdeck.profile.capture.preview").then(
@@ -139,6 +144,7 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
   const found = new Map(rows.map((row) => [row.name, row.have]))
   const skills = (capture?.included ?? []).filter((item) => item.kind === "skill")
   const others = (capture?.included ?? []).filter((item) => item.kind !== "skill")
+  const otherNames = nameList(others.map((item) => `${(KIND[item.kind] ?? item.kind).toLowerCase()} ${item.name}`))
   const shown = skills.map((item) => ({ name: item.name, have: found.get(item.name) ?? new Set<string>() })).sort((a, b) => a.name.localeCompare(b.name))
   const picked = skills.filter((item) => !left.has(item.name))
   const id = `profile:${settled}`
@@ -162,11 +168,16 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
       throw error
     }
     set({ firstDone: { name: settled, skills: picked.map((item) => item.name) }, selected: settled, target: settled })
-    // The set format carries skills only, so the other parts the person already allowed join the profile right after.
-    const more = others.length ? await request("packdeck.profile.addMany", { name: settled, items: others.map((item) => item.member) }) as { effects?: string[]; report?: { effects?: string[] } } : undefined
-    const after = await request("packdeck.snapshot") as Snapshot
-    markProfileImpactSeen(settled, after.profiles.find((item) => item.name === settled))
-    const said = (value: typeof more) => value?.report?.effects ?? value?.effects ?? []
+    type Said = { effects?: string[]; report?: { effects?: string[] } }
+    // The set format carries skills only, so the installed subagents and commands, which need no yes, join right after.
+    // The profile is on by then: a refusal of this second write is told beside what the first one did, never instead.
+    const more = others.length ? await request("packdeck.profile.addMany", { name: settled, items: others.map((item) => item.member) }).catch((error: unknown): Said => ({
+      effects: [`${settled} is on, but ${otherNames} did not join it: ${(error as Error)?.message || String(error)}`],
+    })) as Said : undefined
+    // Without this reading the next switch only asks once more, and run() reads the snapshot again and names a failure.
+    const after = await request("packdeck.snapshot").catch(() => undefined) as Snapshot | undefined
+    if (after) markProfileImpactSeen(settled, after.profiles.find((item) => item.name === settled))
+    const said = (value?: Said) => value?.report?.effects ?? value?.effects ?? []
     return { ...result, effects: [...new Set([...said(result), ...said(more)])] }
   }, `Turning on ${settled}`)
   return (
@@ -183,7 +194,7 @@ function CheckStep({ rows, reached, unreached, onBack }: { rows: CoverageRow[]; 
           <span className="flex items-center gap-2"><i className={`size-3.5 rounded-full border-[1.5px] ${DOT.have[0]}`} />Has it now</span>
           <span className="flex items-center gap-2"><i className={`size-3.5 rounded-full ${DOT.will[0]}`} />Will get it</span>
         </div>
-        {others.length ? <p className="mt-3 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{`Also saved: ${nameList(others.map((item) => `${(KIND[item.kind] ?? item.kind).toLowerCase()} ${item.name}`))}.`}</p> : null}
+        {others.length ? <p className="mt-3 text-[13px] text-muted-foreground [overflow-wrap:anywhere]">{`Also saved: ${otherNames}.`}</p> : null}
         <label className="mt-[18px] flex max-w-[290px] items-center gap-3 text-sm font-medium">Name
           <Input aria-label="Profile name" className="h-[38px] rounded-[9px] px-3 font-normal" value={name} aria-invalid={!name.trim()} disabled={state.busy} onChange={(event) => setName(event.target.value)} />
         </label>
@@ -211,13 +222,13 @@ export function FirstDone({ done }: { done: { name: string; skills: string[] } }
   const { state, set, dedupe, installed, agents, actions } = usePanel()
   const { reached, unreached } = agentReach(agents)
   const rows = React.useMemo(() => loadedCoverage([...done.skills].sort((a, b) => a.localeCompare(b)), dedupe, installed), [done, dedupe, installed])
-  const all = rows.length > 0 && rows.every((row) => reached.every((agent) => row.have.has(agent.id)))
+  const all = rows.length > 0 && reached.length > 0 && rows.every((row) => reached.every((agent) => row.have.has(agent.id)))
   return (
     <div className={page} data-testid="first-done">
       <div className={column}>
-        <ScreenHeading className="text-[28px]">{all ? `${rows.length === 1 ? `${rows[0].name} now works` : `All ${rows.length} skills now work`} in ${reached.length === 1 ? reached[0].display : `all ${reached.length} agents`}` : "Your skills are shared"}</ScreenHeading>
-        <p className={sub}>{state.reload.length ? "One step left: tell your open agents." : "New agent sessions pick them up."}</p>
-        <Coverage rows={rows} agents={reached} />
+        <ScreenHeading className="text-[28px]">{all ? `${rows.length === 1 ? `${rows[0].name} now works` : `All ${rows.length} skills now work`} in ${reached.length === 1 ? reached[0].display : `all ${reached.length} agents`}` : reached.length ? "Your skills are shared" : `${done.name} is on`}</ScreenHeading>
+        <p className={sub}>{state.reload.length ? "One step left: tell your open agents." : reached.length ? "New agent sessions pick them up." : "Packdeck finds no agent that a profile can reach now."}</p>
+        {reached.length ? <Coverage rows={rows} agents={reached} /> : null}
         {state.reload.length ? <div className="mt-5"><ReloadSteps steps={state.reload} /></div> : null}
         <div className={acts}>
           <Button variant="brand" className={BIG} data-focus-key="first-finish" onClick={() => set({ firstDone: null, reload: [], notice: "" })}>Done</Button>

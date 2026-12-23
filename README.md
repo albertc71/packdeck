@@ -101,7 +101,7 @@ You only see agents whose folder Packdeck found on this computer. In the Library
 
 **The first minute.** If your agents already have skills, the first screen shows which agent has which skill. **Save my current setup** shows what the new profile will hold, and **Turn on** saves it and turns it on, so every agent a profile can reach gets the same skills. Agents a profile cannot reach, such as Pi and Cursor, are named under the grid. Nothing is written before Turn on. **Other ways to start** adds a link or folder, imports profiles or starts an empty profile. With no skills found, the first screen leads with adding a link or folder and creating a profile.
 
-**Home** shows each profile as a card with its own switch. **Needs you** lists what waits for you, each thing once: two versions of the same skill, code waiting for your yes, duplicates, and agents to reload. The sidebar shows the same count beside Home. A switch shows **Undo** for 6 seconds, and Undo passes the same checks as any switch. A first, changed or risky switch opens a read-only preview that names the hooks and tool servers waiting for you.
+**Home** shows each profile as a card with its own switch. **Needs you** lists what waits for you, each thing once: a skill that two profiles both bring, code waiting for your yes, duplicates, and agents to reload. The sidebar shows the same count beside Home. A switch shows **Undo** for 6 seconds, and Undo passes the same checks as any switch. A first, changed or risky switch opens a read-only preview that names the hooks and tool servers waiting for you.
 
 Press a profile to open its own page, with everything in it as one list. Its menu renames, duplicates, exports or deletes it, or uses only that profile. **New** on Home creates a profile, adds a link or folder, mixes a profile with AI, saves what is on now, or imports profiles.
 
@@ -145,7 +145,7 @@ Point at a skill, or reach it with Tab, to show its tick box. Tick several skill
 
 ### The Inspector
 
-Open a skill to read its files, rendered, in a drawer beside the hub. If its `SKILL.md` is a link, the drawer shows the text of the file it leads to, also while the skill is switched off. It does not list other links in the skill's folder. Open an agent to see its Agent Overview, with its front matter, model, tools and raw prompt.
+Open a skill to read its files, rendered, in a panel beside the Library. If its `SKILL.md` is a link, the panel shows the text of the file it leads to, also while the skill is switched off. It does not list other links in the skill's folder. Open an agent to see its Agent Overview, with its front matter, model, tools and raw prompt.
 
 <img src="docs/media/screenshot-inspector.png" alt="A skill open in the inspector, with its rendered instructions beside the Library" width="760">
 

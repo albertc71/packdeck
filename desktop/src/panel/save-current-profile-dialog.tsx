@@ -83,7 +83,7 @@ export function SaveCurrentProfileDialog({ onClose }: { onClose: () => void }) {
     void run(async () => {
       try {
         await request("packdeck.profile.capture.save", { name: trimmed, digest: preview.digest })
-        set({ view: "profiles", profileOpen: "", selected: trimmed, target: trimmed, create: false })
+        set({ view: "profiles", profileOpen: trimmed, selected: trimmed, target: trimmed, create: false })
         onClose()
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
