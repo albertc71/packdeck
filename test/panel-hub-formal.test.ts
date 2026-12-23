@@ -9,8 +9,10 @@ import {
   canDenyHook,
   canRunHookTest,
   firstToggleableHookHarness,
+  followsSwitch,
   harnessCapabilities,
   hookTestInputKey,
+  hubTabShown,
   inProfile,
   isAlwaysBlockedHookEnv,
   isWholePackMember,
@@ -18,7 +20,8 @@ import {
   type HookTestGateState,
   type HookTestInputState,
 } from "../desktop/src/panel/hub-shared.ts";
-import type { CatalogSkill, Member, Profile } from "../desktop/src/panel/model.ts";
+import type { CatalogSkill, HarnessSkillState, HarnessSkillStateKind, Member, Profile } from "../desktop/src/panel/model.ts";
+import type { HubTab } from "../desktop/src/panel/panel-state.tsx";
 import type { DedupeOverlap, DedupeReport } from "../src/dedupe.ts";
 import type { HookTestPreview } from "../src/hook-runner.ts";
 import type { HookRecord } from "../src/types.ts";
@@ -624,4 +627,42 @@ test("bounded check: hook and agent profile members never falsely satisfy skill 
     }
   }
   assert.equal(cases, 24);
+});
+
+// User request (fewer controls on Skills; VISION.md keeps Hooks visible): only an empty Subagents, MCP or Commands
+// section that is not open and has no failure to report loses its tab.
+test("bounded check: only an empty Subagents, MCP or Commands section, not open and with no failure to report, has no tab (238 cases)", () => {
+  const tabs: HubTab[] = ["skills", "hooks", "agents", "mcp", "commands", "native-plugins", "instructions"];
+  let cases = 0;
+  const hidden = new Set<string>();
+  for (const id of tabs) for (const open of tabs) for (const entries of id === "native-plugins" || id === "instructions" ? [null] : [0, 1, 40]) for (const failed of [false, true]) {
+    cases++;
+    if (!hubTabShown(id, entries, open, failed)) hidden.add(`${id} ${entries} while ${open}${failed ? ", failed" : ""}`);
+  }
+  const expected = ["agents", "mcp", "commands"].flatMap((id) => tabs.filter((open) => open !== id).map((open) => `${id} 0 while ${open}`));
+  assert.deepEqual([...hidden].sort(), expected.sort());
+  assert.equal(cases, 238);
+});
+
+// User request (fewer controls on Skills): a skill's agent buttons leave its card, so the card itself must name every
+// agent that does not do what the skill's one switch shows.
+test("bounded check: a skill names an agent exactly when that agent does not follow the skill's switch (48 cases)", () => {
+  // What each status means beside a switch that is on, and beside one that is off.
+  const follows: Record<HarnessSkillStateKind, { on: boolean; off: boolean }> = {
+    "on": { on: true, off: false },
+    "off-packdeck": { on: false, off: true },
+    "quarantined": { on: false, off: true },
+    "off-external": { on: false, off: false },
+    "custom-external": { on: false, off: false },
+    "read-only": { on: false, off: false },
+  };
+  let cases = 0;
+  for (const status of Object.keys(follows) as HarnessSkillStateKind[]) for (const isOn of [true, false]) for (const canToggle of [true, false]) for (const kept of [true, false]) {
+    cases++;
+    const state: HarnessSkillState = { harness: "codex", status, canToggle };
+    const locked = status === "read-only" && !isOn && !canToggle;
+    assert.equal(followsSwitch({ isOn, canToggle, kept: kept ? ["codex"] : ["grok"] }, state), !kept && (locked || follows[status][isOn ? "on" : "off"]),
+      `${status}, switch ${isOn ? "on" : "off"}, ${canToggle ? "switchable" : "locked"}, ${kept ? "kept on" : "not kept"}`);
+  }
+  assert.equal(cases, 48);
 });

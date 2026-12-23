@@ -279,13 +279,13 @@ async function record(page) {
     await wait(1100);
     await press(page.getByRole("button", { name: "Close inspector" }), 20);
     await wait(200);
-    const claude = page.getByRole("button", { name: /^Toggle commit-message for Claude: currently/ });
-    await press(claude, 20);
+    const toggle = page.locator(".skill-card", { hasText: "commit-message" }).getByRole("switch");
+    await press(toggle, 20);
     await idle();
     // Switched back on only when the scene has time left to show it.
     if (Date.now() - started < (scene["skills-hub-and-toggle"].duration - 4) * 1000) {
       await wait(700);
-      await press(claude, 20);
+      await press(toggle, 20);
       await idle();
     }
     await holdUntil(started, scene["skills-hub-and-toggle"].duration, 0.3);
@@ -438,7 +438,7 @@ async function record(page) {
   await page.evaluate(() => { document.getElementById("media-pointer").style.opacity = "1"; });
   await recordScene("teaser", async () => {
     await wait(1200);
-    const toggle = page.getByRole("button", { name: /^Toggle release-notes for Claude: currently/ });
+    const toggle = page.locator(".skill-card", { hasText: "release-notes" }).getByRole("switch");
     await press(toggle);
     await idle();
     await wait(900);
