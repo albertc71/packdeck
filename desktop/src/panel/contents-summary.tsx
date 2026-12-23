@@ -1,4 +1,4 @@
-// Expandable Contents counts card shared by Library packs and Profiles, surfacing needs-approval and refused counts.
+// Expandable Contents counts card shared by Library packs and Profiles, with how many wait for a yes or were refused.
 import * as React from "react"
 
 import { BotIcon, ChevronDownIcon, ChevronRightIcon, CommandIcon, ServerIcon, ShieldAlertIcon, WebhookIcon } from "@/components/icons"
@@ -54,12 +54,12 @@ export function ContentsSummary({
         <span className="font-semibold">{label}</span>
         <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.skills, "skill")}</Badge>
         {counts.hooks > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.hooks, "hook")}</Badge> : null}
-        {counts.agents > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.agents, "agent")}</Badge> : null}
-        {counts.mcp > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{counts.mcp} MCP</Badge> : null}
+        {counts.agents > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.agents, "subagent")}</Badge> : null}
+        {counts.mcp > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.mcp, "tool server")}</Badge> : null}
         {counts.commands > 0 ? <Badge variant="secondary" className="font-normal tabular-nums">{count(counts.commands, "command")}</Badge> : null}
         {counts.needsApproval > 0 ? (
           <Badge variant="warning" className="gap-1 tabular-nums">
-            <ShieldAlertIcon className="size-3" />{counts.needsApproval} needs approval
+            <ShieldAlertIcon className="size-3" />{`${counts.needsApproval} ${counts.needsApproval === 1 ? "needs" : "need"} your yes`}
           </Badge>
         ) : null}
         {counts.refused > 0 ? (
@@ -79,7 +79,7 @@ export function ContentsSummary({
           ) : null}
           {mcpServers.length > 0 ? (
             <div className="flex flex-col gap-1">
-              <div className="text-[11px] font-semibold text-muted-foreground uppercase">MCP servers</div>
+              <div className="text-xs font-semibold text-muted-foreground">Tool servers</div>
               <div className="flex flex-wrap gap-1.5">
                 {mcpServers.map((m) => (
                   <Button
@@ -93,11 +93,11 @@ export function ContentsSummary({
                     <ServerIcon className="size-3 text-muted-foreground" />
                     <span>{m.name}</span>
                     {m.refused || m.approvalStatus === "refused" ? (
-                      <Badge variant="destructive" className="h-4 px-1 py-0 text-[9.5px]">Refused</Badge>
+                      <Badge variant="destructive" >Refused</Badge>
                     ) : m.approvalStatus === "allowed" ? (
-                      <Badge variant="success" className="h-4 px-1 py-0 text-[9.5px]">Approved</Badge>
+                      <Badge variant="success" >Allowed</Badge>
                     ) : m.sourceKind === "library" ? (
-                      <Badge variant="warning" className="h-4 px-1 py-0 text-[9.5px]">Needs approval</Badge>
+                      <Badge variant="warning" >Needs your yes</Badge>
                     ) : null}
                   </Button>
                 ))}
@@ -107,7 +107,7 @@ export function ContentsSummary({
 
           {commands.length > 0 ? (
             <div className="flex flex-col gap-1">
-              <div className="text-[11px] font-semibold text-muted-foreground uppercase">Commands</div>
+              <div className="text-xs font-semibold text-muted-foreground">Commands</div>
               <div className="flex flex-wrap gap-1.5">
                 {commands.map((c) => (
                   <Button
@@ -115,7 +115,7 @@ export function ContentsSummary({
                     type="button"
                     variant="outline"
                     size="xs"
-                    className="h-auto gap-1.5 py-1 font-mono text-[11px] font-normal"
+                    className="h-auto gap-1.5 py-1 font-mono text-xs font-normal"
                     onClick={() => actions.openCommandInspector(c.id)}
                   >
                     <CommandIcon className="size-3 text-muted-foreground" />
@@ -128,7 +128,7 @@ export function ContentsSummary({
 
           {hooks.length > 0 ? (
             <div className="flex flex-col gap-1">
-              <div className="text-[11px] font-semibold text-muted-foreground uppercase">Hooks</div>
+              <div className="text-xs font-semibold text-muted-foreground">Hooks</div>
               <div className="flex flex-wrap gap-1.5">
                 {hooks.map((h) => (
                   <Button
@@ -142,11 +142,11 @@ export function ContentsSummary({
                     <WebhookIcon className="size-3 text-muted-foreground" />
                     <span>{h.name}</span>
                     {h.refused || h.approvalStatus === "refused" ? (
-                      <Badge variant="destructive" className="h-4 px-1 py-0 text-[9.5px]">Refused</Badge>
+                      <Badge variant="destructive" >Refused</Badge>
                     ) : h.approvalStatus === "allowed" ? (
-                      <Badge variant="success" className="h-4 px-1 py-0 text-[9.5px]">Approved</Badge>
+                      <Badge variant="success" >Allowed</Badge>
                     ) : h.sourceKind === "library" ? (
-                      <Badge variant="warning" className="h-4 px-1 py-0 text-[9.5px]">Needs approval</Badge>
+                      <Badge variant="warning" >Needs your yes</Badge>
                     ) : null}
                   </Button>
                 ))}
@@ -156,7 +156,7 @@ export function ContentsSummary({
 
           {agents.length > 0 ? (
             <div className="flex flex-col gap-1">
-              <div className="text-[11px] font-semibold text-muted-foreground uppercase">Agents</div>
+              <div className="text-xs font-semibold text-muted-foreground">Subagents</div>
               <div className="flex flex-wrap gap-1.5">
                 {agents.map((a) => (
                   <Button

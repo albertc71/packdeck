@@ -11,7 +11,7 @@ function UnreadNotice({ label, title, detail, items }: { label: string; title: s
   return (
     <section
       aria-label={label}
-      className="mx-[18px] mt-2.5 flex max-h-40 shrink-0 gap-2 overflow-auto rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground"
+      className="mx-auto mb-3 flex max-h-40 w-[calc(100%-64px)] max-w-[836px] shrink-0 gap-2 overflow-auto rounded-xl border border-warning-border bg-warning-soft px-3.5 py-2.5 text-[13px] text-warning-foreground max-[700px]:w-[calc(100%-48px)]"
     >
       <TriangleAlertIcon className="mt-px size-3.5 shrink-0" />
       <div className="min-w-0 flex-1">
