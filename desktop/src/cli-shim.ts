@@ -311,7 +311,7 @@ async function readWinUserPath(env: NodeJS.ProcessEnv, run: RunProgram, node: st
 // Reads and changes only HKCU\Environment\Path. The change uses a cmdlet, since PowerShell under Constrained Language Mode
 // refuses .NET calls; nothing can then tell open programs about the change, so only programs started after the next
 // sign-in are sure to see it.
-// PACKDECK_WIN_PATH_FILE directs reads/writes to a scratch file so automated tests never touch the runner's registry.
+// PACKDECK_WIN_PATH_FILE directs reads/writes to a scratch file so automated tests never touch the runner's own user PATH.
 export function defaultWinPathAdapter(env: NodeJS.ProcessEnv = process.env, run = runProgram, node = carriedNode()): WinUserPathAdapter {
   const file = env.PACKDECK_WIN_PATH_FILE?.trim();
   if (file) {
