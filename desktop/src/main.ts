@@ -59,7 +59,7 @@ if (invocation.mode === "cli") {
   void (async () => {
     let code = 1;
     try {
-      const cli = (await import("./cli.mjs")) as { runCli: (argv: string[], options?: { workerDir?: string }) => Promise<number> };
+      const cli = await import("./cli.mjs");
       code = await cli.runCli(invocation.args, { workerDir: runner });
     } catch (error) {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);

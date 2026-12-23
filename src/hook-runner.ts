@@ -1261,7 +1261,7 @@ function readHttpHeadersFromSource(homes: Homes, home: string, hook: HookRecord)
   if (!parsed || !isRecord(parsed.value)) return {};
   const doc = parsed.value;
   const container = hook.groupName && isRecord(doc[hook.groupName])
-    ? doc[hook.groupName]
+    ? doc[hook.groupName] as Record<string, unknown>
     : isRecord(doc.hooks)
       ? doc.hooks
       : null;
