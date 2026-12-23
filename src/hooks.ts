@@ -368,7 +368,7 @@ const isHookFile = (hook: HookRecord) => hook.storage === "standalone-file" || h
 
 // What the list compares hooks by, as packdeck dedupe does. A hook's sha256 is not it: that tells one program under two
 // spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it.
-function comparedBy(hook: HookRecord, part: ExecPart | undefined): CanonicalIdentity {
+function comparedBy(hook: HookRecord, part: ExecPart | undefined, userHome: string | undefined): CanonicalIdentity {
   if (isHookFile(hook)) return { realPath: null, sha256: hook.sha256, isSymlink: false };
   // The pack's own words, since the installed command names a folder only a written plugin has.
   const rooted = (text: string) => text.replaceAll(ROOT_WORD, () => hook.pluginRoot!);
@@ -377,7 +377,7 @@ function comparedBy(hook: HookRecord, part: ExecPart | undefined): CanonicalIden
   return writtenHookIdentity(
     { event: hook.rawEvent ?? hook.event, matcher: hook.matcher, hookType: hook.kind, target, argv },
     part ? null : path.dirname(hook.sourceFile),
-    { anyLauncher: true, within: part && hook.pluginRoot },
+    { anyLauncher: true, within: part && hook.pluginRoot, userHome: part ? undefined : userHome },
   );
 }
 
@@ -1786,7 +1786,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: ReturnType<typeof scanLibraryHooks>): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: ReturnType<typeof scanLibraryHooks>, userHome: string | undefined): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -1799,7 +1799,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
   const byPlace = new Map<string, HookRecord[]>();
   const compared = new Map<HookRecord, CanonicalIdentity>();
   const read = (hook: HookRecord) => {
-    const known = compared.get(hook) ?? comparedBy(hook, parts.get(hook.id));
+    const known = compared.get(hook) ?? comparedBy(hook, parts.get(hook.id), userHome);
     compared.set(hook, known);
     return known;
   };
@@ -1862,7 +1862,7 @@ export function scanHooks(homes: Homes, home: string, { unopened }: Pick<Discove
   const records = scanInstalledHooks(homes, home, [], unopened);
   const library = scanLibraryHooks(homes, home, records);
   appendQuarantinedAndStashedHooks(home, records);
-  annotateHookDuplicates(records, library);
+  annotateHookDuplicates(records, library, homes.userHome);
   return records;
 }
 

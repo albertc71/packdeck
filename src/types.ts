@@ -171,7 +171,7 @@ export interface DuplicateStatus {
   status: DuplicateStatusKind;
   harnesses?: HarnessId[];
   // The ids of the other active hooks that are the same as this one, for any agent. Their sha256 can differ, since it
-  // keeps the way each hook spells its program and its matcher.
+  // keeps the way each hook spells its program, its script and its matcher.
   hookIds?: string[];
   detail?: string;
 }

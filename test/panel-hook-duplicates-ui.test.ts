@@ -1,5 +1,6 @@
 // Intent: the Hooks list and the Inspector mark a pack's hook that an agent's own settings already run, where they used to
-// call it unique, and offer Deduplicate only where it changes something.
+// call it unique, and offer Deduplicate only where it changes something. That holds too where the settings name the
+// script through the home folder, which gives the pair two fingerprints.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,17 +12,21 @@ installStandIns("sh", "echo");
 const echo = process.env.PATH!.split(path.delimiter).map((folder) => path.join(folder, process.platform === "win32" ? "echo.exe" : "echo")).find((file) => fs.existsSync(file));
 
 test("pack hooks show Duplicate, not loaded until their plugin runs them beside the same settings hooks, however those name the program or every tool, then Duplicate load, with Deduplicate only where it leaves one out", async (t) => {
-  const { dir, requests, doc, button, until } = await setup(t);
+  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+    homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
+  }));
   const declared = (commands: Record<string, string>) => JSON.stringify({ hooks: { PreToolUse: Object.entries(commands).map(([matcher, command]) => ({ matcher, hooks: [{ type: "command", command }] })) } });
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };
   const pack = path.join(dir, "guard"), own = path.join(dir, "own", "check.sh"), script = "#!/usr/bin/env sh\nexit 0\n";
   const claude = path.join(dir, "claude", "settings.json"), codex = path.join(dir, "codex", "hooks.json"), antigravity = path.join(dir, "gemini", "hooks.json");
   write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
-  write(path.join(pack, "hooks", "hooks.json"), declared({ Bash: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', Edit: "echo hi", Read: "echo hi", Write: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', "*": '"${CLAUDE_PLUGIN_ROOT}/check.sh"' }));
+  write(path.join(pack, "hooks", "hooks.json"), declared({ Bash: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', Edit: "echo hi", Read: "echo hi", Write: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', Glob: 'sh "${CLAUDE_PLUGIN_ROOT}/check.sh"', Grep: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', "*": '"${CLAUDE_PLUGIN_ROOT}/check.sh"' }));
   for (const file of [path.join(pack, "check.sh"), own]) write(file, script);
   const before = { Write: `sh "${own}"` };
+  // On Windows a command that names the home folder is compared as written, so there the settings give the full path.
+  const fromHome = process.platform === "win32" ? `"${own}"` : "~/own/check.sh";
   const addSettings = () => {
-    write(claude, declared({ ...before, Bash: `"${own}"`, Edit: `"${echo}" hi`, "": `"${own}"` }));
+    write(claude, declared({ ...before, Bash: `"${own}"`, Edit: `"${echo}" hi`, Glob: `sh ${fromHome}`, Grep: fromHome, "": `"${own}"` }));
     write(codex, declared({ Write: `"${own}"` }));
     write(antigravity, declared({ Read: "echo hi" }));
   };
@@ -57,9 +62,9 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   addSettings();
   button("Refresh").click();
   // The plugin starts the pack's script through sh, so Deduplicate keeps it beside settings that start it directly: Claude
-  // Code's for Bash and for every tool, which the pack writes as *, and Codex's for Write, which the switch left out for
-  // Claude Code alone. It never changes Antigravity's copy.
-  const offers: Record<string, boolean> = { "*": false, Bash: false, Edit: true, Read: false, Write: false };
+  // Code's for Bash, for Grep and for every tool, which the pack writes as *, and Codex's for Write, which the switch left
+  // out for Claude Code alone. It never changes Antigravity's copy.
+  const offers: Record<string, boolean> = { "*": false, Bash: false, Edit: true, Glob: true, Grep: false, Read: false, Write: false };
   const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
   assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${matcher}`)));
   for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher || "*"]);
