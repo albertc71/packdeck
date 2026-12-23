@@ -382,7 +382,7 @@ function usePanelState() {
   const watchInFlight = React.useRef(false)
   const watchTimer = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   const warnedWatch = React.useRef<string | null>(null)
-  const readOpenInspectorPatch = React.useCallback(async (data: Snapshot | undefined, isCurrent: () => boolean): Promise<Partial<State>> => {
+  const readOpenInspectorPatch = React.useCallback(async (data: Snapshot | null | undefined, isCurrent: () => boolean): Promise<Partial<State>> => {
     const open = currentReader.current
     if (!open || !data) return {}
     if (open.kind === "hook") {
