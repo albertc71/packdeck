@@ -1583,9 +1583,12 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       for (const harness of harnesses) skillNames.get(harness)!.add(skillLinkName(skill.name).toLowerCase());
       // All agents can scan the conventional skills/ folder. A scoped copy must live outside it.
       const roots = harnesses.length === COPY_HARNESSES.length ? ["skills"] : harnesses.map(scopedSkillRoot);
-      const files = dry ? [] : listSkillFiles(skill.directory);
+      const links: string[] = [];
+      const files = dry ? [] : listSkillFiles(skill.directory, links);
       // The list passes over links, and a SKILL.md can be one. Its text was read above, through the link, and is what is written.
       if (text && !files.includes("SKILL.md")) files.push("SKILL.md");
+      const leftOut = links.filter((link) => link !== "SKILL.md").sort();
+      if (leftOut.length > 0) notices.push(`${profile.name}: left out ${leftOut.join(", ")} of the skill ${skill.name} from ${skill.packId}; ${leftOut.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`);
       for (const root of roots) {
         const folder = `${root}/${skillLinkName(skill.name)}`;
         if (dry) {

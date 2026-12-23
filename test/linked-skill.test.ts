@@ -119,3 +119,107 @@ test("whether a skill's SKILL.md is a file or a link to one that exists, every s
   }
   assert.equal(skills.length, (links ? 5 : 1) * (readsEverything ? 8 : 16));
 });
+
+// Intent: a report that a profile published a skill for Codex and Antigravity without its template.md, which was a link,
+// and that no message said so. README.md, Profiles: a link other than SKILL.md is not followed, and each skill or profile
+// switch and All off names it.
+//
+// Bounded check of one rule on the real engine: whatever is linked in a skill's folder, each skill or profile switch and
+// All off publishes the skill's plain files, nothing from the place another link than SKILL.md leads to, and names each
+// such link once. Every combination of the eight things a name in the folder can be, at the top or in a subfolder, beside
+// another link or not, with SKILL.md and the skill's folder plain or linked. Each switch meets every one of the eight, as
+// the name turns into the next one before each switch.
+test("each switch and All off publishes a skill's plain files, nothing from a link other than SKILL.md, and names each such link once", (t) => {
+  const root = scratchFolder(t, "packdeck-linked-files-");
+  const links = canLinkFiles(t, root);
+  const homes = defaultHomes(root);
+  for (const home of [homes.packdeck, homes.claude, homes.codex]) fs.mkdirSync(home, { recursive: true });
+  const installed = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  const shared = path.join(root, "dotfiles");
+  const put = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+  const text = (name: string) => `---\nname: ${name}\ndescription: Drafts release notes from merged pull requests\n---\n\nFill in the template.\n`;
+  const plain = (draft: number) => `Release ${draft}\n`;
+  put(path.join(shared, "template.md"), "Shared template\n");
+  put(path.join(shared, "templates", "short.md"), "Shared short template\n");
+  if (links) fs.symlinkSync(path.join(shared, "template.md"), path.join(shared, "current.md"), "file");
+
+  const linkTo = (target: (file: string, folder: string) => string) => (file: string, folder: string) => fs.symlinkSync(target(file, folder), file, "file");
+  const forms: Record<string, (file: string, folder: string, draft: number) => void> = {
+    plain: (file, _folder, draft) => fs.writeFileSync(file, plain(draft)),
+    folder: (file) => fs.symlinkSync(path.join(shared, "templates"), file, "junction"),
+    ...(links ? {
+      absolute: linkTo(() => path.join(shared, "template.md")),
+      relative: linkTo((file) => path.relative(path.dirname(file), path.join(shared, "template.md"))),
+      twice: linkTo(() => path.join(shared, "current.md")),
+      beside: linkTo((_file, folder) => path.join(folder, "scripts", "list.sh")),
+      gone: linkTo(() => path.join(shared, "deleted.md")),
+      loop: linkTo((file) => file),
+    } : {}),
+  };
+  const kinds = Object.keys(forms);
+  const skills: { name: string; folder: string; at: string; first: number; another: boolean }[] = [];
+  fs.mkdirSync(installed, { recursive: true });
+  for (const [first, kind] of kinds.entries()) for (const at of ["template.md", "reference/template.md"]) for (const another of [false, true]) for (const linkedText of links ? [false, true] : [false]) for (const linkedFolder of [false, true]) {
+    const name = [kind, at === "template.md" ? "top" : "sub", another && "another", linkedText && "text", linkedFolder && "folder"].filter(Boolean).join("-");
+    const folder = path.join(linkedFolder ? path.join(root, "skills") : installed, name);
+    put(path.join(folder, "scripts", "list.sh"), "git log --merges\n");
+    if (linkedFolder) fs.symlinkSync(folder, path.join(installed, name), "junction");
+    if (linkedText) {
+      put(path.join(shared, `${name}.md`), text(name));
+      fs.symlinkSync(path.join(shared, `${name}.md`), path.join(folder, "SKILL.md"), "file");
+    } else put(path.join(folder, "SKILL.md"), text(name));
+    if (another) fs.symlinkSync(path.join(shared, "templates"), path.join(folder, "examples"), "junction");
+    fs.mkdirSync(path.join(folder, path.dirname(at)), { recursive: true });
+    skills.push({ name, folder, at, first, another });
+  }
+  put(path.join(installed, "code-review", "SKILL.md"), text("code-review"));
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.createProfile("Empty");
+  for (const { name } of skills) engine.addToProfile("Daily", "installed:claude", name);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  const codeReview = (enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled }).effects;
+  const actions: [string, () => string[]][] = [
+    ["turn the profile on", () => engine.on("Daily").effects],
+    ["switch another skill off", () => codeReview(false)],
+    ["turn another profile on", () => engine.on("Empty").effects],
+    ["turn the profile off", () => engine.off("Daily").effects],
+    ["switch another skill on", () => codeReview(true)],
+    ["All off", () => engine.allProfilesOff().effects],
+  ];
+  for (const [draft, [what, act]] of actions.entries()) {
+    const kindOf = (first: number) => kinds[(first + draft) % kinds.length];
+    for (const { folder, at, first } of skills) {
+      const file = path.join(folder, at);
+      if (draft > 0) fs.unlinkSync(file);
+      forms[kindOf(first)](file, folder, draft);
+    }
+    const said = act();
+    for (const { name, at, first, another } of skills) {
+      const kind = kindOf(first);
+      const label = `${name}, now ${kind}, ${what}`;
+      const named = [...(another ? ["examples"] : []), ...(kind === "plain" ? [] : [at])];
+      assert.deepEqual(said.filter((line) => line.includes(` the skill ${name} from installed:claude`)), named.length === 0 ? [] : [
+        `Daily: left out ${named.join(", ")} of the skill ${name} from installed:claude; ${named.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`,
+      ], label);
+      for (const agent of ["codex", "antigravity"]) {
+        const folder = path.join(plugin, `${agent}-skills`, name);
+        const published = fs.readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isDirectory()).map((entry) => {
+          const file = path.join(entry.parentPath, entry.name);
+          return [path.relative(folder, file).replaceAll("\\", "/"), fs.readFileSync(file, "utf8")];
+        });
+        assert.deepEqual(Object.fromEntries(published), {
+          "SKILL.md": text(name),
+          "scripts/list.sh": "git log --merges\n",
+          ...(kind === "plain" ? { [at]: plain(draft) } : {}),
+        }, `${label}, ${agent}`);
+      }
+    }
+  }
+  assert.equal(skills.length, links ? 128 : 16);
+});
