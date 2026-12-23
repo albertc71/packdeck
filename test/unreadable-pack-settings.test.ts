@@ -69,7 +69,7 @@ const message = (profile: string, what: string, ...files: string[]) =>
 // be read, every switch, All off and Restore goes through and names each such file once for each profile holding the pack,
 // or once for each part a profile picked from it that the file may hold, publishes the parts that need none of them, and
 // says nothing for a profile holding only a skill. All 8 combinations of the files are tried with each of the 4 on and off
-// states of two profiles and each of 6 actions.
+// states of two profiles and each of 7 actions.
 test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json cannot be read, every switch goes through and names each file once for each profile written without what it holds", { skip: readsEverything }, (t) => {
   const { homes, engine, pack, at, switchSkill, published } = library(t, {
     ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }),
@@ -101,6 +101,11 @@ test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json
     "switch a skill": () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: true }).effects,
     "switch Daily": () => flip("Daily"),
     "switch Picked": () => flip("Picked"),
+    // As the app does for a profile whose preview has not been confirmed yet.
+    "confirm the preview of switching Daily": () => {
+      const set = { operations: [{ op: "switch", id: "profile:Daily", enabled: !isOn("Daily") }] };
+      return engine.plugins.apply(set, engine.plugins.check(set).digest).effects;
+    },
     "turn all profiles off": () => engine.allProfilesOff().effects,
     restore: () => engine.restore(),
   };
@@ -138,7 +143,7 @@ test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json
     assert.deepEqual(leftOut(switchSkill()), [], `once ${closed.join(", ")} can be read`);
     assert.deepEqual([published("Daily"), published("Picked")], [every, every], `once ${closed.join(", ")} can be read`);
   }
-  assert.equal(tried, 8 * 4 * 6);
+  assert.equal(tried, 8 * 4 * 7);
 });
 
 // The same ask, in the other places a pack can keep what it sets up.
@@ -221,4 +226,21 @@ test("a hook picked from a pack that is one skill is named by Restore and by a s
   } finally {
     reopen();
   }
+});
+
+// Intent: confirming a preview must never apply what it did not show, so one shown while a file could not be read ends once
+// the file can be, and the other way round.
+test("a profile's preview shown before a pack's hooks.json closed or opened again applies nothing, and a new one goes through", { skip: readsEverything }, (t) => {
+  const { engine, at } = library(t, { ...SCRIPTS, "skills/sql-tuning/SKILL.md": SQL, "plugin.json": JSON.stringify({ name: "team-pack" }), "hooks/hooks.json": GUARD });
+  const isOn = () => engine.status().profiles[0].on;
+  const off = { operations: [{ op: "switch", id: "profile:Daily", enabled: false }] };
+  const shownOpen = engine.plugins.check(off).digest;
+  const reopen = denyRead(at("hooks/hooks.json"));
+  assert.throws(() => engine.plugins.apply(off, shownOpen), /differs from what was shown/);
+  const shownClosed = engine.plugins.check(off).digest;
+  reopen();
+  assert.throws(() => engine.plugins.apply(off, shownClosed), /differs from what was shown/);
+  assert.equal(isOn(), true);
+  engine.plugins.apply(off, engine.plugins.check(off).digest);
+  assert.equal(isOn(), false);
 });

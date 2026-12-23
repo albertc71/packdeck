@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { removeTree } from "./remove-tree.ts";
+import { isGone } from "./skills.ts";
 
 const ABSENT = "-";
 
@@ -12,14 +13,14 @@ function stat(file: string): fs.Stats | undefined {
 
 type Tree = string | Map<string, Tree>;
 
-function readTree(file: string): Tree {
+function readTree(file: string, readChild: (file: string) => Tree = readTree): Tree {
   const info = stat(file);
   if (!info) return ABSENT;
   const hash = createHash("sha256");
   if (info.isSymbolicLink()) return `l:${hash.update(fs.readlinkSync(file)).digest("hex")}`;
   if (info.isFile()) return `f:${hash.update(fs.readFileSync(file)).digest("hex")}`;
   if (!info.isDirectory()) throw new Error(`Packdeck cannot verify the file type at ${file}`);
-  return new Map(fs.readdirSync(file).map((name) => [name, readTree(path.join(file, name))]));
+  return new Map(fs.readdirSync(file).map((name) => [name, readChild(path.join(file, name))]));
 }
 
 function treeDigest(tree: Tree): string {
@@ -37,6 +38,21 @@ export function treeDigests(file: string, below: string[][]): { whole: string; b
 
 export function writeDigest(file: string): string {
   return treeDigest(readTree(file));
+}
+
+// The digest of a folder a set reads and does not write. A file or folder in it that refuses to be read counts as that
+// refusal, so the set can still be shown, and one shown before the file could be read again no longer matches.
+export function readDigest(file: string): string {
+  const read = (at: string): Tree => {
+    try {
+      return readTree(at, read);
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (!code || isGone(error)) throw error;
+      return `x:${code}`;
+    }
+  };
+  return treeDigest(read(file));
 }
 
 function samePath(a: string, b: string): boolean {
