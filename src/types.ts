@@ -495,6 +495,9 @@ export interface Homes {
   cursor?: string;
   agents?: string;
   skillRoots: SkillRoot[];
+  // The folders that hold what an added agent's manifest names, when Packdeck could not use that manifest. One of them
+  // may be closed, so they are only for closedAgentFolders to name, never for scanning or a write.
+  unresolvedParents?: string[];
 }
 
 export interface McpDriftRecord {

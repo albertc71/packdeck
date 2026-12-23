@@ -43,7 +43,7 @@ export function ClosedAgentFolders() {
     <UnreadNotice
       label="Agent folders Packdeck could not open"
       title={`${count(folders.length, "agent folder")} could not be opened.`}
-      detail={`Anything inside ${it} is missing here, and Packdeck refuses to switch skills and profiles until you can open ${it} again.`}
+      detail={`Anything inside ${it} is missing here, and Packdeck may refuse to switch skills and profiles until you can open ${it} again.`}
       items={folders.map((folder) => ({ key: folder.path, ...folder }))}
     />
   )

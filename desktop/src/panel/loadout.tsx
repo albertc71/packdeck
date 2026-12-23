@@ -153,7 +153,7 @@ export function Loadout() {
     if (!report) return []
     if (showAllAgents) return report.agents
     const active = report.agents.filter(
-      (a) => a.folderFound || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.totals.shadowed > 0 || a.totals.needsApproval > 0 || a.totals.refused > 0,
+      (a) => a.folderFound || a.folderClosed || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.totals.shadowed > 0 || a.totals.needsApproval > 0 || a.totals.refused > 0,
     )
     return active.length > 0 ? active : report.agents
   }, [report, showAllAgents])
@@ -361,7 +361,7 @@ export function Loadout() {
                     <HarnessIcon harness={agent.harness} className="size-3.5 shrink-0" />
                     <span>{agent.display}</span>
                     <span className="rounded-full bg-background/80 px-1.5 py-px font-mono text-[10.5px] font-normal tabular-nums text-muted-foreground">
-                      {agent.totals.loaded} · ~{agent.totals.descriptionTokens} tok
+                      {agent.folderClosed ? "Can't open" : `${agent.totals.loaded} · ~${agent.totals.descriptionTokens} tok`}
                     </span>
                   </Button>
                 )
@@ -406,7 +406,7 @@ export function Loadout() {
                   </p>
                 </div>
               </div>
-              <div className="text-right">
+              {activeAgent.folderClosed ? null : <div className="text-right">
                 <div className="text-base font-semibold tabular-nums" data-testid="loadout-agent-tokens">
                   ~{activeAgent.totals.descriptionTokens.toLocaleString()} tok
                 </div>
@@ -414,11 +414,11 @@ export function Loadout() {
                   {fmtBytes(activeAgent.totals.descriptionBytes)} desc · {fmtBytes(activeAgent.totals.totalFileBytes)} full
                   {activeAgent.totals.configOnlyBytes > 0 ? ` · ${fmtBytes(activeAgent.totals.configOnlyBytes)} config-only` : ""}
                 </div>
-              </div>
+              </div>}
             </div>
 
             {/* Per-kind breakdown pills */}
-            <div className="flex flex-wrap items-center gap-1.5">
+            {activeAgent.folderClosed ? null : <div className="flex flex-wrap items-center gap-1.5">
               <Button
                 type="button"
                 variant={kindFilter === "all" ? "secondary" : "outline"}
@@ -453,11 +453,11 @@ export function Loadout() {
                   </Button>
                 )
               })}
-            </div>
+            </div>}
           </Card>
 
           {/* Profile toggle impact table */}
-          <Card size="sm" className="gap-2.5 p-4" data-testid="loadout-profile-impacts">
+          {activeAgent.folderClosed ? null : <Card size="sm" className="gap-2.5 p-4" data-testid="loadout-profile-impacts">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <LayersIcon className="size-4 text-muted-foreground" />
@@ -528,10 +528,10 @@ export function Loadout() {
                 </Table>
               </div>
             )}
-          </Card>
+          </Card>}
 
           {/* Effective entries table */}
-          <Card size="sm" className="gap-3 p-4">
+          {activeAgent.folderClosed ? null : <Card size="sm" className="gap-3 p-4">
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex flex-wrap items-center gap-1">
                 {([
@@ -687,7 +687,7 @@ export function Loadout() {
                 </Table>
               </div>
             )}
-          </Card>
+          </Card>}
 
           {/* Named warnings (if any) */}
           {report.warnings.length > 0 ? (

@@ -51,6 +51,22 @@ export function parseManifest(value: unknown): Manifest {
 
 export const manifestRootId = (id: string, index: number) => `agent-${id}-${index}`;
 
+function folderPath(name: string, home: string): string {
+  if (name.split(/[\\/]/).includes("..")) throw new PackdeckError(`Agent paths must not use ..: ${name}`);
+  if (!name.startsWith("~/") && !path.isAbsolute(name)) throw new PackdeckError(`expected ~/ or an absolute path: ${name}`);
+  const dir = name.startsWith("~/") ? path.resolve(home, name.slice(2)) : path.resolve(name);
+  if (dir === home || !insideSource(dir, home)) throw new PackdeckError(`${name} must be below the home folder`);
+  return dir;
+}
+
+// The folders that hold what a manifest names. A path that resolveManifest refuses as written has none.
+export function manifestParents(manifest: Manifest, homes: Homes): string[] {
+  const home = path.resolve(homes.userHome ?? os.homedir());
+  return [...manifest.skills, ...manifest.hooks, ...manifest.agents].flatMap((folder) => {
+    try { return [path.dirname(folderPath(folder.path, home))]; } catch { return []; }
+  });
+}
+
 // Validate on every use, not just on registration. A previously safe folder can become a link between launches.
 export function resolveManifest(manifest: Manifest, homes: Homes, existing: SkillRoot[]) {
   const home = path.resolve(homes.userHome ?? os.homedir());
@@ -58,10 +74,7 @@ export function resolveManifest(manifest: Manifest, homes: Homes, existing: Skil
   const stamps: string[] = [];
   const folder = (entry: Folder) => {
     const name = entry.path;
-    if (name.split(/[\\/]/).includes("..")) throw new PackdeckError(`Agent paths must not use ..: ${name}`);
-    if (!name.startsWith("~/") && !path.isAbsolute(name)) throw new PackdeckError(`expected ~/ or an absolute path: ${name}`);
-    const dir = name.startsWith("~/") ? path.resolve(home, name.slice(2)) : path.resolve(name);
-    if (dir === home || !insideSource(dir, home)) throw new PackdeckError(`${name} must be below the home folder`);
+    const dir = folderPath(name, home);
     const info = routeLeaf(dir, home);
     if (!info?.isDirectory() || !path.relative(fs.realpathSync(home), fs.realpathSync(dir))) throw new PackdeckError(`${name} must exist as a plain folder without links`);
     if (pathsOverlap(dir, homes.packdeck)) throw new PackdeckError(`${name} overlaps the Packdeck library`);
