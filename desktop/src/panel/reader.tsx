@@ -116,15 +116,23 @@ const TABS: Array<[InspectorTab, string]> = [
 // A draft's files are read before it is saved, so it has no switches, profiles or tags to show yet.
 const DRAFT_TABS: InspectorTab[] = ["rendered", "raw", "files"]
 
-// Goes below the inspector's scrolling part, so no switch moves under the pointer when the reason appears.
-function RefusedChange({ reader }: { reader: ReaderTarget }) {
-  const { state } = usePanel()
-  if (state.refusedChange?.reader !== reader) return null
+function InspectorAlert({ children }: { children: string }) {
   return (
     <Alert variant="destructive" className="max-h-[35vh] shrink-0 overflow-auto rounded-none border-x-0 border-b-0 border-destructive/30 bg-destructive/10 px-4">
       <TriangleAlertIcon />
-      <AlertDescription className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{state.refusedChange.reason}</AlertDescription>
+      <AlertDescription className="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{children}</AlertDescription>
     </Alert>
+  )
+}
+
+// Goes below the inspector's scrolling part, so no control moves under the pointer when an alert appears.
+function InspectorAlerts({ reader }: { reader: ReaderTarget }) {
+  const { state } = usePanel()
+  return (
+    <>
+      {state.refusedChange?.reader === reader ? <InspectorAlert>{state.refusedChange.reason}</InspectorAlert> : null}
+      {state.clipboardFailed === reader ? <InspectorAlert>Couldn’t copy to the clipboard. Select the text and copy it manually.</InspectorAlert> : null}
+    </>
   )
 }
 
@@ -152,7 +160,7 @@ export function Reader() {
             : r.kind === "agent" ? <AgentInspector key={r.agentId} agentId={r.agentId} />
             : r.kind === "mcp" ? <McpInspector key={r.mcpId} mcpId={r.mcpId} />
             : <CommandInspector key={r.commandId} commandId={r.commandId} />}
-          <RefusedChange reader={r} />
+          <InspectorAlerts reader={r} />
         </DialogContent>
         {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
       </Dialog>
@@ -590,7 +598,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
             </div>
           ) : null}
         </div>
-        <RefusedChange reader={r} />
+        <InspectorAlerts reader={r} />
       </DialogContent>
       {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
     </Dialog>

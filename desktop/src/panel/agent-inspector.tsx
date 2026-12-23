@@ -31,6 +31,7 @@ import {
   entityStateLabel,
   firstToggleableAgentHarness,
 } from "./hub-shared"
+import { useInspectorCopy } from "./inspector-copy"
 import { tagBadgeClass } from "./model"
 import { usePanel, type InspectorTab } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
@@ -60,15 +61,7 @@ function formatFrontmatterValue(value: unknown): React.ReactNode {
 export function AgentInspector({ agentId }: { agentId: string }) {
   const { state, set, subagents, tags, profiles, target, labels, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
-  const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
-  const mounted = React.useRef(true)
-  const latestCopy = React.useRef(0)
-  const copyTimer = React.useRef<number | null>(null)
-  React.useEffect(() => () => {
-    mounted.current = false
-    latestCopy.current++
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-  }, [])
+  const { copiedKey, copyText } = useInspectorCopy()
 
   const agent = state.data ? (subagents.find((item) => item.id === agentId) ?? null) : (state.agentRead?.agent ?? null)
   const tab: InspectorTab = AGENT_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
@@ -79,23 +72,6 @@ export function AgentInspector({ agentId }: { agentId: string }) {
     [tab, tags],
   )
   const busy = state.busy
-
-  const copyText = async (which: string, value: string) => {
-    const attempt = ++latestCopy.current
-    try {
-      await navigator.clipboard.writeText(value)
-      if (!mounted.current || attempt !== latestCopy.current) return
-      setCopiedKey(which)
-      set({ notice: "Copied" })
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => {
-        if (mounted.current && attempt === latestCopy.current) setCopiedKey((curr) => (curr === which ? null : curr))
-      }, 2000)
-    } catch {
-      if (!mounted.current || attempt !== latestCopy.current) return
-      set({ error: "Couldn’t copy to the clipboard." })
-    }
-  }
 
   if (!agent) {
     return (

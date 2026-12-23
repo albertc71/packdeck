@@ -56,6 +56,7 @@ import {
   isAlwaysBlockedHookEnv,
   type HookTestInputState,
 } from "./hub-shared"
+import { useInspectorCopy } from "./inspector-copy"
 import {
   findOpenHook,
   request,
@@ -99,15 +100,7 @@ function verdictStyle(kind: HookTestResult["verdict"]["kind"]): {
 export function HookInspector({ hookId }: { hookId: string }) {
   const { state, set, hooks, tags, profiles, target, labels, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
-  const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
-  const mounted = React.useRef(true)
-  const latestCopy = React.useRef(0)
-  const copyTimer = React.useRef<number | null>(null)
-  React.useEffect(() => () => {
-    mounted.current = false
-    latestCopy.current++
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-  }, [])
+  const { copiedKey, copyText } = useInspectorCopy()
 
   const hook = state.data ? findOpenHook(hooks, hookId, state.hookRead?.hook) : (state.hookRead?.hook ?? null)
   const tab: InspectorTab = HOOK_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
@@ -118,23 +111,6 @@ export function HookInspector({ hookId }: { hookId: string }) {
     [tab, tags],
   )
   const busy = state.busy
-
-  const copyText = async (which: string, value: string) => {
-    const attempt = ++latestCopy.current
-    try {
-      await navigator.clipboard.writeText(value)
-      if (!mounted.current || attempt !== latestCopy.current) return
-      setCopiedKey(which)
-      set({ notice: "Copied" })
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => {
-        if (mounted.current && attempt === latestCopy.current) setCopiedKey((curr) => (curr === which ? null : curr))
-      }, 2000)
-    } catch {
-      if (!mounted.current || attempt !== latestCopy.current) return
-      set({ error: "Couldn’t copy to the clipboard." })
-    }
-  }
 
   if (!hook) {
     return (
@@ -714,7 +690,6 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
 }
 
 function HookTestRunTab({ hook }: { hook: HookRecord }) {
-  const { set } = usePanel()
   const [dialect, setDialect] = React.useState<HookDialect | undefined>(undefined)
   const [event, setEvent] = React.useState<string | undefined>(undefined)
   // null means use the active dialect/event preset returned by preview; non-null tracks user edits without feedback loops.
@@ -736,20 +711,14 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const [stopping, setStopping] = React.useState(false)
   const [runError, setRunError] = React.useState("")
   const [result, setResult] = React.useState<HookTestResult | null>(null)
-  const [copiedStream, setCopiedStream] = React.useState<"stdout" | "stderr" | null>(null)
+  const { copiedKey: copiedStream, copyText: copyStream } = useInspectorCopy()
 
   const previewSeq = React.useRef(0)
   const activeRunId = React.useRef<string | null>(null)
   const runCounter = React.useRef(0)
-  const mounted = React.useRef(true)
-  const latestCopy = React.useRef(0)
-  const copyTimer = React.useRef<number | null>(null)
 
-  // Cancel any still-running test and invalidate pending clipboard updates when the inspector closes or switches hooks.
+  // Cancel any still-running test when the inspector closes or switches hooks.
   React.useEffect(() => () => {
-    mounted.current = false
-    latestCopy.current++
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
     if (activeRunId.current) {
       const id = activeRunId.current
       activeRunId.current = null
@@ -867,23 +836,6 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const toggleOptIn = (name: string) => {
     if (isAlwaysBlockedHookEnv(name)) return
     setEnvOptIn((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]))
-  }
-
-  const copyStream = async (which: "stdout" | "stderr", text: string) => {
-    const attempt = ++latestCopy.current
-    try {
-      await navigator.clipboard.writeText(text)
-      if (!mounted.current || attempt !== latestCopy.current) return
-      setCopiedStream(which)
-      set({ notice: "Copied" })
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => {
-        if (mounted.current && attempt === latestCopy.current) setCopiedStream((c) => (c === which ? null : c))
-      }, 2000)
-    } catch {
-      if (!mounted.current || attempt !== latestCopy.current) return
-      set({ error: "Couldn’t copy to the clipboard." })
-    }
   }
 
   const activeDialect = dialect ?? preview?.dialect ?? "claude"
