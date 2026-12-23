@@ -449,7 +449,9 @@ async function on(page: Page, name: string): Promise<boolean> {
 }
 
 // On a private display, run only independent profiles together. Copy needs exclusive
-// focus, and the quit-during-sign-in check must not share port 1455 with Settings.
+// focus, the quit-during-sign-in check must not share port 1455 with Settings, and
+// the skill hover and Ctrl+K palette checks lose Playwright's pointer to the display's
+// own when another window opens or closes.
 // Register those as ordinary top-level tests, outside the concurrent suite.
 // The concurrent suite reads this list once, at the end of this file, and node:test runs a describe callback as soon as
 // it is declared, so a journey declared after it would never register. journey() refuses one in either display mode.
@@ -662,8 +664,9 @@ journey("desktop window drives every panel action through the shared engine", { 
 });
 
 // Intent: a report that one SKILL.md without read permission left the app showing only the error, with a setting switched
-// on in Settings never taking effect on screen. The app must show everything else and name the file it could not read.
-journey("one SKILL.md the app cannot read is named and locked while everything else shows and settings still take effect", { skip: readsEverything, timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
+// on in Settings never taking effect on screen. The app must show everything else and name the file it could not read. A
+// later report: a skill folder it could not open was missing from the list and named nowhere.
+journey("one SKILL.md the app cannot read is named and locked and a skill folder it cannot open is named while everything else shows and settings still take effect", { skip: readsEverything, timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
@@ -689,6 +692,28 @@ journey("one SKILL.md the app cannot read is named and locked while everything e
   assert.equal(await skills.filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).isEnabled(), true);
   assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the file is not named a second time as a duplicate check's warning");
   await shot(page, "unreadable-skill-skills");
+
+  // A whole agent's skills folder, because the duplicate check warns about that one too.
+  const closed = env.PACKDECK_CODEX_SKILLS!;
+  fs.mkdirSync(path.join(closed, "deploy-checks"));
+  fs.writeFileSync(path.join(closed, "deploy-checks", "SKILL.md"), "---\nname: deploy-checks\ndescription: Runs the checks a deploy needs\n---\n\nRun the smoke tests first.\n");
+  const folderNotice = page.getByRole("region", { name: "Skill folders Packdeck could not open" });
+  // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
+  const reopen = denyRead(closed);
+  try {
+    await click(page, "Refresh");
+    assert.match(await folderNotice.innerText(), /1 skill folder could not be opened/);
+    assert.ok((await folderNotice.innerText()).includes(closed), "the notice names the folder");
+    assert.deepEqual(await skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).sort()), ["installed:claude:release-notes", "installed:claude:ub-mode"]);
+    assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
+    await shot(page, "unopened-folder-skills");
+  } finally {
+    reopen();
+  }
+  await click(page, "Refresh");
+  await skills.filter({ hasText: "deploy-checks" }).waitFor();
+  assert.equal(await folderNotice.count(), 0, "a folder that opens again is no longer named");
+
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
   await page.locator("#content").getByText("npm run lint").first().waitFor();
   await page.locator('[data-focus-key="hub-tab:mcp"]').click();
@@ -710,6 +735,72 @@ journey("one SKILL.md the app cannot read is named and locked while everything e
   await idle(page);
   assert.equal(await skills.filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).getAttribute("aria-checked"), "false", "the skill it can read is switched off");
   assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not read ${notes} (`), "the report names the file of the skill it left out");
+});
+
+// Intent: a saved profile holding a skill whose SKILL.md cannot be read stopped every switch, All off and Restore with an
+// error. Each must go through and say on screen which skill was left out.
+journey("a saved profile holding a skill whose SKILL.md cannot be read stops no switch, All off or Restore, and each says which skill was left out", { skip: readsEverything, timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
+  fs.mkdirSync(path.dirname(notes));
+  fs.writeFileSync(notes, "---\nname: release-notes\ndescription: Drafts release notes from merged pull requests\n---\n\nList each merged pull request.\n");
+  const settings = path.join(root, "claude", "settings.json");
+  const original = fs.readFileSync(settings, "utf8");
+  fs.mkdirSync(env.PACKDECK_HOME!);
+  const member = (skillName: string) => ({ packId: "installed:claude", skillName, relativePath: skillName });
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [member("release-notes"), member("ub-mode")] }, { name: "Review", on: false, members: [member("ub-mode")] }], null, 2)}\n`);
+
+  const { page } = await launch(root, env);
+  await tab(page, "Profiles");
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+  assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
+  denyRead(notes);
+
+  const messages = page.locator("#messages");
+  const leftOut = async (step: string) => {
+    await idle(page);
+    assert.equal(await messages.locator(".error").count(), 0, `${step}: ${await messages.innerText()}`);
+    assert.ok((await messages.innerText()).includes(`Daily: left out the skill release-notes from installed:claude; Packdeck could not read ${notes} (`), `${step}: ${await messages.innerText()}`);
+    await click(page, "Dismiss notice");
+  };
+  const states = () => Promise.all(["Daily", "Review"].map((name) => profileSwitch(page, name).getAttribute("aria-checked")));
+  await profileSwitch(page, "Review").click();
+  await confirmImpactIfOpen(page);
+  await shot(page, "left-out-skill-profile-on");
+  await leftOut("turning another profile on");
+  assert.deepEqual(await states(), ["true", "true"]);
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+  await leftOut("turning the profile that holds the skill off");
+  assert.deepEqual(await states(), ["false", "true"]);
+  await page.getByRole("button", { name: "Profile actions" }).click();
+  await page.getByRole("menuitem", { name: "Turn off all profiles" }).click();
+  await click(page, "Turn off profiles");
+  await leftOut("turning all profiles off");
+  assert.deepEqual(await states(), ["false", "false"]);
+
+  await tab(page, "Installed");
+  const toggle = page.locator("[data-skill-key]").filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ });
+  await toggle.click();
+  await leftOut("switching another skill off");
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  await toggle.click();
+  await leftOut("switching another skill on");
+  assert.equal(await toggle.getAttribute("aria-checked"), "true");
+  await page.getByRole("button", { name: "Skill actions" }).click();
+  await page.getByRole("menuitem", { name: "Turn off all skills" }).click();
+  await click(page, "Turn off skills");
+  await leftOut("turning all skills off");
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+
+  await tab(page, "Settings");
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  await shot(page, "left-out-skill-restore");
+  await leftOut("restoring the settings");
+  assert.equal(fs.readFileSync(settings, "utf8"), original, "restore puts Claude Code's settings back");
 });
 
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
@@ -1932,7 +2023,7 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
 
 // User request (fewer controls on Skills): a skill shows its name, description and one switch. The tick box and Test show
 // when someone points at the skill or reaches it by keyboard, in space kept for them; the rest is in its inspector.
-journey("a skill shows its tick box and Test only when pointed at or reached by keyboard, and nothing moves", { timeout: 120_000 + 2 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+test("a skill shows its tick box and Test only when pointed at or reached by keyboard, and nothing moves", { timeout: 120_000 + 2 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-quiet-");
   const env = scratch(root);
   for (const name of ["commit-message", "release-notes"]) {
@@ -2045,7 +2136,7 @@ journey("the compact list scrolls to its last skill in a narrow window", { timeo
   await quit(t, app);
 });
 
-journey("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
+test("unified Skills hub persists tags across restart, renders Inspector drawer, Quick Profile Pills, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -4996,6 +5087,120 @@ test("after the engine stops, and after changes that do not fit, the panel gets 
   assert.equal(seen[refused + 1]?.since, null, "the whole library was asked for instead");
   assert.equal(seen[refused + 1].partial, false);
   assert.deepEqual(held, fresh);
+  await quit(t, app);
+});
+
+// PACK-611: crew badges, Loadout, a long Codex settings file and a set of tool servers each read the disk far less, and
+// still show what a fresh read of the same files gives.
+test("crew badges, Loadout, Codex states and servers switched together show what a fresh read of the files gives", { skip: packaged && "records in a built file of the unpacked app", timeout: 240_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  env.PACKDECK_AGENTS_SKILLS = path.join(root, ".agents", "skills");
+  env.PACKDECK_CLAUDE_HOME = path.join(root, ".claude");
+  env.PACKDECK_CLAUDE_SKILLS = path.join(env.PACKDECK_CLAUDE_HOME, "skills");
+  const folder = appCopy(root);
+  recordSnapshots(folder);
+  const codexSkills = env.PACKDECK_CODEX_SKILLS!;
+  const twoDigits = (index: number) => String(index).padStart(2, "0");
+  for (let index = 0; index < 40; index++) {
+    helperSkill(path.join(env.PACKDECK_AGENTS_SKILLS, `shared-${twoDigits(index)}`), `shared-${twoDigits(index)}`, 1);
+    helperSkill(path.join(codexSkills, `codex-${twoDigits(index)}`), `codex-${twoDigits(index)}`, 1);
+  }
+  // The crew reads the shared copy of one and Claude's own copy of the other.
+  helperSkill(path.join(env.PACKDECK_CLAUDE_SKILLS, "shared-00"), "shared-00", 1);
+  helperSkill(path.join(env.PACKDECK_CLAUDE_SKILLS, "claude-only"), "claude-only", 1);
+  const codexFile = path.join(env.PACKDECK_CODEX_HOME!, "config.toml");
+  const blocks = Array.from({ length: 20 }, (_, index) => `[[skills.config]]\npath = ${JSON.stringify(path.join(codexSkills, `codex-${twoDigits(index)}`, "SKILL.md"))}\nenabled = ${index % 2 === 1}\n`);
+  const tables = Array.from({ length: 120 }, (_, index) => `[projects."/work/project-${index}"]\ntrust_level = "trusted"\n`);
+  fs.appendFileSync(codexFile, `\n${[...blocks, ...tables].join("\n")}`);
+  assert.ok(fs.readFileSync(codexFile, "utf8").split("\n").length > 400);
+  const servers = ["github", "postgres", "sentry", "docs"];
+  const claudeJson = path.join(root, ".claude.json");
+  fs.writeFileSync(claudeJson, `${JSON.stringify({ mcpServers: Object.fromEntries(servers.map((name) => [name, { command: `${name}-mcp`, args: ["stdio"] }])) }, null, 2)}\n`);
+  fs.mkdirSync(env.PACKDECK_HOME!, { recursive: true });
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "plugins.json"), JSON.stringify({ version: 1, plugins: [{ id: "agent:infinitary-crew", kind: "agent", enabled: true, settings: { source: "your-word" } }] }));
+  const pack = path.join(root, "release-kit");
+  helperSkill(path.join(pack, "skills", "changelog"), "changelog", 1);
+  fs.mkdirSync(path.join(pack, ".claude-plugin"));
+  fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "release-kit" }));
+  fs.writeFileSync(path.join(pack, ".mcp.json"), JSON.stringify({ mcpServers: { runner: { command: "npx", args: ["-y", "some-package"] } } }));
+
+  const app = await launch(root, env, folder);
+  const { page } = app;
+  await idle(page);
+  await addPack(page, pack);
+  await page.evaluate(() => (window as any).packdeckRequest("packdeck.setting.loadoutView", { enabled: true }));
+  await tab(page, "Installed");
+  await click(page, "Refresh");
+  await idle(page);
+  const read = snapshotReader(t, page, env);
+  const same = async (what: string) => {
+    await idle(page);
+    const { seen, held, fresh } = await read(what);
+    assert.ok(seen.length, `${what}: the panel asked again`);
+    assert.deepEqual(held, fresh, `${what}: what the panel holds is what a fresh read gives`);
+    return held;
+  };
+  const opened = await same("opened");
+
+  const card = (agent: string, name: string) => page.locator(`[data-skill-key="installed:${agent}:${name}"]`);
+  const find = async (agent: string, name: string) => {
+    await page.locator("#skills-search").fill(name);
+    await card(agent, name).waitFor();
+    return card(agent, name);
+  };
+  assert.equal(await (await find("agents", "shared-07")).getByTestId("crew-badge").innerText(), "Infinitary crew: reads this copy");
+  assert.match((await (await agentSwitch(page, card("agents", "shared-07"), "Kimi")).getAttribute("aria-label"))!, /also turns off .*Infinitary crew/);
+  await closeInspector(page);
+  assert.equal(await (await find("claude", "shared-00")).getByTestId("crew-badge").innerText(), "Infinitary crew: reads the copy in ~/.agents/skills");
+  assert.match((await (await agentSwitch(page, card("agents", "shared-00"), "Kimi")).getAttribute("aria-label"))!, /also turns off (?!.*Infinitary crew)/, "Claude's copy takes over");
+  await closeInspector(page);
+  await shot(page, "rare-crew-badges");
+  const codexState = (name: string) => opened.installed.find((item: any) => item.name === name).states.find((state: any) => state.harness === "codex").status;
+  assert.deepEqual(["codex-06", "codex-07", "codex-30"].map(codexState), ["off-external", "on", "on"]);
+  await page.locator("#skills-search").fill("");
+
+  await page.locator('[data-focus-key="nav:loadout"]').click();
+  await page.getByTestId("loadout-summary-loaded").waitFor();
+  const report = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+    const { createPanelRequests } = await import(${JSON.stringify(new URL("../../src/panel-requests.ts", import.meta.url).href)});
+    process.stdout.write(JSON.stringify(createPanelRequests()["packdeck.loadout"]({})));
+  `], { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
+  assert.ok(report.summary.totalLoadedItems > 80);
+  // The page's text joins the two counts without a space.
+  assert.ok((await page.getByTestId("loadout-summary-loaded").innerText()).startsWith(`${report.summary.totalLoadedItems}${report.summary.totalShadowed} shadowed`));
+  // The page groups digits as the computer's language does.
+  const tokens = await page.evaluate((count) => count.toLocaleString(), report.summary.totalDescriptionTokens as number);
+  assert.ok((await page.getByTestId("loadout-summary-tokens").innerText()).startsWith(`~${tokens} tok`));
+  const { generatedAt: _shown, ...inApp } = await page.evaluate(() => (window as any).packdeckRequest("packdeck.loadout", {}));
+  const { generatedAt: _fresh, ...onDisk } = report;
+  assert.deepEqual(inApp, onDisk);
+  await shot(page, "rare-loadout");
+
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+  const listed = () => Object.keys(JSON.parse(fs.readFileSync(claudeJson, "utf8")).mcpServers).sort();
+  const choose = async () => { for (const name of servers) await page.getByRole("checkbox", { name: `Select MCP server ${name}`, exact: true }).check(); };
+  await choose();
+  await page.getByRole("button", { name: "Disable (4)", exact: true }).click();
+  for (const name of servers) await page.locator(`[role="switch"][aria-label="Switch MCP server ${name}"][aria-checked="false"]`).waitFor();
+  await same("four servers off");
+  assert.deepEqual(listed(), []);
+  await shot(page, "rare-servers-off");
+  await page.getByRole("button", { name: "Enable (4)", exact: true }).click();
+  for (const name of servers) await page.locator(`[role="switch"][aria-label="Switch MCP server ${name}"][aria-checked="true"]`).waitFor();
+  const back = await same("four servers on");
+  assert.deepEqual(listed(), [...servers].sort());
+
+  // The panel offers no switch for a refused server, so the set that holds one is sent over its bridge.
+  const runner = back.mcpServers.find((server: any) => server.name === "runner");
+  const id = (name: string) => back.mcpServers.find((server: any) => server.name === name).id;
+  const mixed = await page.evaluate((items) => (window as any).packdeckRequest("packdeck.mcp.toggleMany", { items }), [
+    { id: id("github"), enabled: false }, { id: runner.id, enabled: true, approvalHash: runner.approvalHash }, { id: id("docs"), enabled: false },
+  ]);
+  assert.deepEqual(mixed.errors.map((error: any) => error.id), [runner.id]);
+  assert.match(mixed.errors[0].error, /refused/);
+  assert.deepEqual(listed(), ["postgres", "sentry"]);
   await quit(t, app);
 });
 

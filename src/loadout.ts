@@ -1221,8 +1221,10 @@ function buildProfileEntriesForHarness(
       listedSkillDirs.add(dirKey);
       const rel = skill.relativePath ?? path.basename(skill.directory);
       const costs = readSkillCost(path.join(skill.directory, "SKILL.md"), skill.name, "library");
-      profileSkillNames.add(costs.name.toLowerCase());
+      // A profile is written without a skill whose SKILL.md cannot be read, so that skill keeps no command's name either.
+      if (!costs.unreadable) profileSkillNames.add(costs.name.toLowerCase());
       const switchedOff = disabledBySwitch(skill.packId, skill.name, skill.relativePath);
+      const heldBack = switchedOff ? "Switched off in Packdeck" : costs.unreadable ? "SKILL.md could not be read" : null;
       out.push({
         id: `profile:${profile.name}:skill:${skill.packId}:${rel}`,
         identityKey: `skill:${costs.name.toLowerCase()}`,
@@ -1233,8 +1235,8 @@ function buildProfileEntriesForHarness(
         sourcePath: skill.directory,
         rootId: `profile:${profile.name}`,
         precedenceRank: 40,
-        eligible: !switchedOff,
-        ...(!switchedOff ? {} : { ineligibleResolution: "disabled" as const, statusDetail: "Switched off in Packdeck" }),
+        eligible: !heldBack,
+        ...(heldBack ? { ineligibleResolution: "disabled" as const, statusDetail: heldBack } : {}),
         contentHash: costs.contentHash,
         profileName: profile.name,
         packId: skill.packId,
@@ -1507,14 +1509,9 @@ export function computeLoadout(homes: Homes, home: string, options: ComputeLoado
     try {
       installedSkills.push(...rootSkills(root, quarantine, {
         knownName: recordedName(home, root),
-        // The walk passes over a folder it cannot open, so it is named here.
-        observeDirectory: (directory) => {
-          try {
-            fs.opendirSync(directory).closeSync();
-          } catch (error) {
-            warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
-          }
-        },
+        // The part of Node's message that holds the path is cut: blind-spots and the loadout print the warning's path first
+        // and would show it twice, and the trigger test leaves its own path out when the message already holds it.
+        unopened: (directory, error) => warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${error.message.split(", ")[0]}` }),
       }));
     } catch (error) {
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });

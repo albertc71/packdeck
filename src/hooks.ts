@@ -4,6 +4,7 @@ import path from "node:path";
 import { loadApprovals } from "./approvals.ts";
 import {
   activeCopies,
+  PARTS_RECORD,
   placesOf,
   editAntigravityHookGroup,
   editGrokDisabledHook,
@@ -17,19 +18,21 @@ import { programKind } from "./checks.ts";
 import {
   canonicalHookIdentity,
   isGrokHookDisabled,
+  loadedPlugins,
   normalizeHookEvent,
   readGrokCompatState,
   readGrokDisabledHookNames,
   resolveLocalScriptBytes,
+  resolveLocalScriptBytesFromTokens,
   splitShellWords,
 } from "./dedupe.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { entityAllowRoots, insideRoot, isDirectory, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
-import { MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { entityAllowRoots, insideRoot, isDirectory, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
+import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
@@ -326,27 +329,29 @@ function buildHookIdentity(
   command: string | undefined,
   url: string | undefined,
   baseDir: string,
-  pluginRoot?: string,
 ): { sha256: string; argv?: string[] } {
-  const rawTarget = command ?? url ?? "";
-  const expandedTarget = pluginRoot
-    ? rawTarget
-        .replaceAll("${CLAUDE_PLUGIN_ROOT}", pluginRoot)
-        .replaceAll("${PLUGIN_ROOT}", pluginRoot)
-        .replace(/\$PLUGIN_ROOT(?![A-Za-z0-9_])/g, () => pluginRoot)
-    : rawTarget;
-  const script = kind === "command" && expandedTarget ? resolveLocalScriptBytes(expandedTarget, baseDir) : null;
+  const target = command ?? url ?? "";
+  const script = kind === "command" && target ? resolveLocalScriptBytes(target, baseDir) : null;
   const identity = canonicalHookIdentity(
     event,
     matcher,
     kind,
-    expandedTarget,
+    target,
     null,
     script?.bytes ?? null,
     script?.args ?? "",
   );
   const argv = command ? splitShellWords(command) : undefined;
   return { sha256: identity.sha256, ...(argv && argv.length > 0 ? { argv } : {}) };
+}
+
+// The fingerprint a settings hook running the same script gets, so the two compare alike. It is read from the pack's
+// own words, since the installed command names a folder only a written plugin has. The root goes into each word after
+// the split, since a library path can hold a space.
+function packHookFingerprint(hook: ExecPart, matcher: string, kind: HookKind, root: string): string {
+  const rooted = (text: string) => text.replaceAll(ROOT_WORD, () => root);
+  const script = kind === "command" ? resolveLocalScriptBytesFromTokens(splitShellWords(hook.command).map(rooted), null) : null;
+  return canonicalHookIdentity(hook.event ?? "", matcher, kind, rooted(hook.command), null, script?.bytes ?? null, script?.args ?? "").sha256;
 }
 
 const KNOWN_HOOK_HANDLER_FIELDS = new Set([
@@ -1501,7 +1506,59 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[]): void 
   }
 }
 
-function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): void {
+// The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
+// for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
+// same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
+function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): Map<string, HarnessId[]> {
+  const loaded = new Map<string, HarnessId[]>();
+  if (hooks.size === 0) return loaded;
+  const json = (file: string): Record<string, unknown> => {
+    const value = parseJsonOrJsonc(safeReadText(file) ?? "")?.value;
+    return isRecord(value) ? value : {};
+  };
+  for (const { harness, folder } of loadedPlugins(home, homes, loadProfiles(home)).plugins) {
+    const form = harness === "grok" ? "claude" : harness;
+    const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
+    const uncounted = new Map<string, Map<string, string[]>>();
+    const eventsIn = (file: string) => {
+      const known = uncounted.get(file);
+      if (known) return known;
+      const full = path.join(folder, file);
+      const value = !file.endsWith(".md") ? json(full) : { hooks: gateFrontMatter(Buffer.from(safeReadText(full) ?? ""))?.values.get("hooks") };
+      const events = form === "antigravity" ? value : isRecord(value.hooks) ? value.hooks : {};
+      const read = new Map(Object.entries(events).map(([key, groups]): [string, string[]] => [key, Array.isArray(groups) ? groups.map((group) => JSON.stringify(group)) : []]));
+      uncounted.set(file, read);
+      return read;
+    };
+    const written = json(path.join(folder, PARTS_RECORD)).parts;
+    for (const row of Array.isArray(written) ? written : []) {
+      const hook = isRecord(row) && typeof row.id === "string" ? hooks.get(row.id) : undefined;
+      if (!hook || row.hash !== hook.part.hash) continue;
+      const holds = () => {
+        // Antigravity's file names each hook by its id.
+        if (form === "antigravity") return eventsIn(config).has(hook.part.id);
+        const entry = targetEntry(hook.part, form);
+        if ("reason" in entry) return false;
+        const text = JSON.stringify({ ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}), hooks: [entry.entry] });
+        // Claude Code alone reads the hooks a skill's front matter declares, from the skill's own file: in skills/ when
+        // every agent gets the skill, in claude-skills/ when some do not.
+        const files = !hook.part.inText ? [config] : harness === "claude" && hook.skill ? ["skills", "claude-skills"].map((root) => `${root}/${hook.skill}/SKILL.md`) : [];
+        return files.some((file) => {
+          const groups = eventsIn(file).get(hook.part.event ?? "") ?? [];
+          const at = groups.indexOf(text);
+          if (at >= 0) groups.splice(at, 1);
+          return at >= 0;
+        });
+      };
+      if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), harness]);
+    }
+  }
+  return loaded;
+}
+
+// Returns the agents that load each approved hook.
+function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): Map<string, HarnessId[]> {
+  const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
@@ -1535,7 +1592,12 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
           : undefined;
         const normEvent = displayHookEvent(hook.event ?? "Hook");
         const matcher = entry?.matcher ?? hook.matcher ?? "";
-        const identity = buildHookIdentity(hook.event ?? "", matcher, kind, command, url, parts.root, parts.root);
+        const argv = hook.launch ?? (command ? splitShellWords(command) : []);
+        if (on) {
+          const declaredIn = path.resolve(parts.root, hook.config);
+          const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
+          approved.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
+        }
         const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
         const unsupportedConditions = [
@@ -1557,7 +1619,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
           rawEvent: hook.event,
           matcher,
           ...(command !== undefined ? { command } : {}),
-          ...(hook.launch ? { argv: hook.launch } : identity.argv ? { argv: identity.argv } : {}),
+          ...(hook.launch || argv.length > 0 ? { argv } : {}),
           ...(url !== undefined ? { url, host: hook.host } : {}),
           sourceFile: path.join(parts.root, hook.config),
           relativePath: hook.config,
@@ -1579,12 +1641,13 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): vo
           refused: hook.refused,
           ...(files.length > 0 ? { files } : {}),
           ...(unsupportedConditions.length > 0 ? { unsupportedConditions: [...new Set(unsupportedConditions)] } : {}),
-          sha256: identity.sha256,
+          sha256: packHookFingerprint(hook, matcher, kind, parts.root),
           duplicateStatus: { status: "unique" },
         });
       }
     }
   }
+  return loadedPackHooks(home, homes, approved);
 }
 
 function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): void {
@@ -1687,10 +1750,13 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[]): void {
+function annotateHookDuplicates(records: HookRecord[], loaded: ReadonlyMap<string, HarnessId[]>): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
+  // A yes alone runs nothing, so a pack hook's "allowed" state counts only where a written plugin holds the hook.
+  const runsIn = (hook: HookRecord) =>
+    hook.states.filter((s) => (s.status === "allowed" ? loaded.get(hook.id)?.includes(s.harness) : isActiveStatus(s.status))).map((s) => s.harness);
   const active = records.filter(isActive);
   const byHash = new Map<string, HookRecord[]>();
   const byRealPath = new Map<string, HookRecord[]>();
@@ -1731,31 +1797,20 @@ function annotateHookDuplicates(records: HookRecord[]): void {
       }
     }
 
-    const group = byHash.get(hook.sha256) ?? [];
-    if (group.length > 1) {
-      const activeHarnesses = new Set(hook.states.filter((s) => isActiveStatus(s.status)).map((s) => s.harness));
-      const overlapping: HarnessId[] = [];
-      for (const other of group) {
-        if (other.id === hook.id) continue;
-        for (const s of other.states) {
-          if (isActiveStatus(s.status) && activeHarnesses.has(s.harness)) {
-            if (!overlapping.includes(s.harness)) overlapping.push(s.harness);
-          }
-        }
-      }
-      if (overlapping.length > 0) {
-        const others = group.filter((h) => h.id !== hook.id).map((h) => h.rootId);
-        hook.duplicateStatus = {
-          status: "active-duplicate",
-          harnesses: overlapping,
-          detail: `Also active from ${[...new Set(others)].join(", ")} in ${overlapping.join(", ")}`,
-        };
-      } else {
-        hook.duplicateStatus = { status: "unique" };
-      }
-    } else {
-      hook.duplicateStatus = { status: "unique" };
-    }
+    const others = (byHash.get(hook.sha256) ?? []).filter((other) => other.id !== hook.id).map((other) => ({ rootId: other.rootId, harnesses: runsIn(other) }));
+    const alsoIn = (mine: HarnessId[]) => {
+      const harnesses = mine.filter((harness) => others.some((other) => other.harnesses.includes(harness)));
+      const from = others.filter((other) => other.harnesses.some((harness) => harnesses.includes(harness))).map((other) => other.rootId);
+      return { harnesses, from: [...new Set(from)].join(", ") };
+    };
+    const running = runsIn(hook);
+    const twice = alsoIn(running);
+    const elsewhere = alsoIn(hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness));
+    hook.duplicateStatus = twice.harnesses.length > 0
+      ? { status: "active-duplicate", harnesses: twice.harnesses, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
+      : elsewhere.harnesses.length > 0
+        ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
+        : { status: "unique" };
   }
 }
 
@@ -2030,9 +2085,9 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     records,
   });
 
-  scanLibraryHooks(homes, home, records);
+  const loaded = scanLibraryHooks(homes, home, records);
   appendQuarantinedAndStashedHooks(home, records);
-  annotateHookDuplicates(records);
+  annotateHookDuplicates(records, loaded);
 
   return records;
 }

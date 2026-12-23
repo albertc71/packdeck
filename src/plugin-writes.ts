@@ -455,6 +455,25 @@ export function onPluginReturned(run: (home: string, set: string, file: string, 
 export function onPluginRebound(run: (home: string, file: string, from: string, to: string) => void): void {
   rebound = run;
 }
+// Makes a change below folder that no set made, and has the sets History holds follow it, so that a set which left folder as
+// it was before the change can still be undone. A set that saved folder itself puts it back whole and needs none of this.
+export function changeForUndo<T>(home: string, folder: string, change: () => T): T {
+  if (current && isPluginTracked(folder)) return change();
+  let from: string | undefined;
+  try {
+    from = writeDigest(folder);
+  } catch { /* No set can have saved a folder that cannot be read whole. */ }
+  const result = change();
+  const follow = () => {
+    // When History cannot be read or written, Undo refuses that set, as it does after any other change to folder.
+    try {
+      const to = writeDigest(folder);
+      if (from !== undefined && from !== to) rebound?.(home, folder, from, to);
+    } catch { /* The change itself is done. */ }
+  };
+  if (!afterPluginCommit(`follow ${folder}`, follow)) follow();
+  return result;
+}
 // plugins is the folder of generated plugins; a saved tree that holds one is rebuilt from the yeses that stand, never put back as saved.
 export function onWithdrawnRecovery(home: string, refresh: (withheld: string[]) => string[], managed: (file: string) => boolean, plugins: string, owns?: (folder: string, name: string, root: string) => boolean, unsafe?: (folder: string, name: string, root: string, withdrawn: string[] | "all") => boolean): void {
   refreshers.set(fs.realpathSync.native(home), { refresh, managed, plugins, owns, unsafe });

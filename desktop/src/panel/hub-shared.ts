@@ -135,8 +135,9 @@ export function entityStateLabel(status: string): string {
 const DUPLICATE_RANK: Record<DuplicateStatus["status"], number> = {
   unique: 0,
   "symlink-alias": 1,
-  shadowed: 2,
-  "active-duplicate": 3,
+  "inactive-duplicate": 2,
+  shadowed: 3,
+  "active-duplicate": 4,
 }
 
 export function firstToggleableHookHarness(hook: HookRecord, harness?: HarnessId): HarnessId | undefined {
@@ -435,6 +436,14 @@ export const DIALECT_LABELS: Record<HookDialect, string> = {
   codex: "Codex",
   cursor: "Cursor",
   copilot: "GitHub Copilot CLI",
+}
+
+// A server as one agent has it, or the whole record for "all". A copy one agent loads keeps a library server still active
+// for that agent alone. effectiveActive is also true for another agent's copy, so any other agent answers from the profiles.
+export function mcpForAgent(mcp: McpServerRecord, harness: string): McpServerRecord {
+  const own = mcp.sourceKind === "library" ? mcp.states.find((s) => s.harness === harness)?.status : undefined
+  if (own === undefined || own === mcp.approvalStatus) return mcp
+  return { ...mcp, approvalStatus: own as McpServerRecord["approvalStatus"], effectiveActive: Boolean(mcp.activeInProfiles?.length) }
 }
 
 export function mcpIsOn(mcp: McpServerRecord): boolean {

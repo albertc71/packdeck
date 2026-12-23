@@ -9,16 +9,17 @@ import { Button } from "@/components/ui/button"
 import { dedupeIssueCounts } from "./hub-shared"
 import { count } from "./model"
 import { usePanel } from "./panel-state"
-import { skillFile } from "./unreadable-skills"
+import { skillFile } from "./unread-notices"
 
 export function DedupeBanner() {
   const { state, dedupe: report, installed, labels, actions } = usePanel()
   const [expanded, setExpanded] = React.useState(false)
-  // UnreadableSkills names these files already.
+  const unopened = state.data?.unopenedFolders
+  // UnreadNotices names these files and folders already.
   const dedupe = React.useMemo(() => {
-    const named = new Set(installed.filter((skill) => skill.unreadable).map(skillFile))
+    const named = new Set([...installed.filter((skill) => skill.unreadable).map(skillFile), ...(unopened ?? []).map((folder) => folder.path)])
     return report && named.size ? { ...report, warnings: report.warnings.filter((warning) => !warning.path || !named.has(warning.path)) } : report
-  }, [report, installed])
+  }, [report, installed, unopened])
   const counts = dedupeIssueCounts(dedupe)
   if (!dedupe || !counts.hasIssues) return null
 

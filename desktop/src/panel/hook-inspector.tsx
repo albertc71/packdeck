@@ -56,6 +56,7 @@ import {
   isAlwaysBlockedHookEnv,
   type HookTestInputState,
 } from "./hub-shared"
+import { useInspectorCopy } from "./inspector-copy"
 import {
   findOpenHook,
   request,
@@ -97,17 +98,9 @@ function verdictStyle(kind: HookTestResult["verdict"]["kind"]): {
 }
 
 export function HookInspector({ hookId }: { hookId: string }) {
-  const { state, set, hooks, tags, profiles, target, labels, actions } = usePanel()
+  const { state, set, hooks, tags, profiles, target, labels, actions, dedupe } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
-  const [copiedKey, setCopiedKey] = React.useState<string | null>(null)
-  const mounted = React.useRef(true)
-  const latestCopy = React.useRef(0)
-  const copyTimer = React.useRef<number | null>(null)
-  React.useEffect(() => () => {
-    mounted.current = false
-    latestCopy.current++
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-  }, [])
+  const { copiedKey, copyText } = useInspectorCopy()
 
   const hook = state.data ? findOpenHook(hooks, hookId, state.hookRead?.hook) : (state.hookRead?.hook ?? null)
   const tab: InspectorTab = HOOK_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
@@ -118,23 +111,6 @@ export function HookInspector({ hookId }: { hookId: string }) {
     [tab, tags],
   )
   const busy = state.busy
-
-  const copyText = async (which: string, value: string) => {
-    const attempt = ++latestCopy.current
-    try {
-      await navigator.clipboard.writeText(value)
-      if (!mounted.current || attempt !== latestCopy.current) return
-      setCopiedKey(which)
-      set({ notice: "Copied" })
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => {
-        if (mounted.current && attempt === latestCopy.current) setCopiedKey((curr) => (curr === which ? null : curr))
-      }, 2000)
-    } catch {
-      if (!mounted.current || attempt !== latestCopy.current) return
-      set({ error: "Couldn’t copy to the clipboard." })
-    }
-  }
 
   if (!hook) {
     return (
@@ -160,6 +136,11 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const inTarget = Boolean(target && holders.some((p) => p.name === target.name))
   const approveAllowed = canApproveHook(hook, busy)
   const denyAllowed = canDenyHook(hook, busy)
+  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers. It leaves alone two starts of one script by
+  // different programs, which this list still counts as one hook, and any copy installed in Antigravity.
+  const packCopies = hooks.filter((item) => item.storage === "library-part" && item.sha256 === hook.sha256 && item.duplicateStatus.status === "active-duplicate")
+  const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && (packCopies.length === 0 || packCopies.some(({ id, duplicateStatus }) =>
+    dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness))))
 
   return (
     <>
@@ -174,6 +155,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
             {hook.stashed ? <Badge variant="warning">Stashed</Badge> : null}
             {hook.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
             {hook.duplicateStatus.status === "active-duplicate" ? <Badge variant="destructive">Duplicate load</Badge> : null}
+            {hook.duplicateStatus.status === "inactive-duplicate" ? <Badge variant="warning">Duplicate, not loaded</Badge> : null}
             {hook.duplicateStatus.status === "shadowed" ? <Badge variant="warning">Shadowed</Badge> : null}
           </div>
           <div className="sub mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={hook.sourceFile}>
@@ -320,12 +302,14 @@ export function HookInspector({ hookId }: { hookId: string }) {
                 <Cap>Duplicate / shadow status</Cap>
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft p-3 text-xs text-warning-foreground">
                   <div className="min-w-0 flex-1">
-                    <b className="font-semibold">{hook.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : hook.duplicateStatus.status === "shadowed" ? "Shadowed hook" : "Symlink alias"}</b>
+                    <b className="font-semibold">{hook.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : hook.duplicateStatus.status === "inactive-duplicate" ? "Duplicate, not loaded" : hook.duplicateStatus.status === "shadowed" ? "Shadowed hook" : "Symlink alias"}</b>
                     {hook.duplicateStatus.detail ? <div className="mt-0.5 text-foreground">{hook.duplicateStatus.detail}</div> : null}
                   </div>
-                  <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
-                    <GitCompareIcon data-icon="inline-start" />Deduplicate
-                  </Button>
+                  {offersDeduplicate ? (
+                    <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
+                      <GitCompareIcon data-icon="inline-start" />Deduplicate
+                    </Button>
+                  ) : null}
                 </div>
               </section>
             ) : null}
@@ -714,7 +698,6 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
 }
 
 function HookTestRunTab({ hook }: { hook: HookRecord }) {
-  const { set } = usePanel()
   const [dialect, setDialect] = React.useState<HookDialect | undefined>(undefined)
   const [event, setEvent] = React.useState<string | undefined>(undefined)
   // null means use the active dialect/event preset returned by preview; non-null tracks user edits without feedback loops.
@@ -736,20 +719,14 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const [stopping, setStopping] = React.useState(false)
   const [runError, setRunError] = React.useState("")
   const [result, setResult] = React.useState<HookTestResult | null>(null)
-  const [copiedStream, setCopiedStream] = React.useState<"stdout" | "stderr" | null>(null)
+  const { copiedKey: copiedStream, copyText: copyStream } = useInspectorCopy()
 
   const previewSeq = React.useRef(0)
   const activeRunId = React.useRef<string | null>(null)
   const runCounter = React.useRef(0)
-  const mounted = React.useRef(true)
-  const latestCopy = React.useRef(0)
-  const copyTimer = React.useRef<number | null>(null)
 
-  // Cancel any still-running test and invalidate pending clipboard updates when the inspector closes or switches hooks.
+  // Cancel any still-running test when the inspector closes or switches hooks.
   React.useEffect(() => () => {
-    mounted.current = false
-    latestCopy.current++
-    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
     if (activeRunId.current) {
       const id = activeRunId.current
       activeRunId.current = null
@@ -867,23 +844,6 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const toggleOptIn = (name: string) => {
     if (isAlwaysBlockedHookEnv(name)) return
     setEnvOptIn((prev) => (prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]))
-  }
-
-  const copyStream = async (which: "stdout" | "stderr", text: string) => {
-    const attempt = ++latestCopy.current
-    try {
-      await navigator.clipboard.writeText(text)
-      if (!mounted.current || attempt !== latestCopy.current) return
-      setCopiedStream(which)
-      set({ notice: "Copied" })
-      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current)
-      copyTimer.current = window.setTimeout(() => {
-        if (mounted.current && attempt === latestCopy.current) setCopiedStream((c) => (c === which ? null : c))
-      }, 2000)
-    } catch {
-      if (!mounted.current || attempt !== latestCopy.current) return
-      set({ error: "Couldn’t copy to the clipboard." })
-    }
   }
 
   const activeDialect = dialect ?? preview?.dialect ?? "claude"

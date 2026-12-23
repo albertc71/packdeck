@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, unlistedParts, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
@@ -62,7 +62,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unreadableDetail } from "./skills.ts";
+import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -897,7 +897,7 @@ export function openEngine(options: EngineOptions) {
   // but cannot substitute a new folder for the one the switch selected.
   const switchLookup = () => {
     const routes = switchRoutes();
-    const skills = scanInstalled(options.homes, options.home, routes.observe);
+    const skills = scanInstalled(options.homes, options.home, { observeDirectory: routes.observe });
     const missing = absentAgents(options.homes);
     return { routes, skills, inventory: () => buildInstalledInventory(options.homes, options.home, skills, missing) };
   };
@@ -2054,7 +2054,8 @@ export function openEngine(options: EngineOptions) {
     ): { profile: Profile; report: ApplyReport | null } {
       return removeProfileMember(name, packId, skillName, member);
     },
-    // Returns notices for agent copies that still hold one of its hooks or tool servers.
+    // Returns notices for generated plugins it removed or left, and for agent copies that still hold one of its hooks or
+    // tool servers.
     removePack(packId: string): string[] {
       const pack = loadPacks(options.home).find((item) => item.id === packId);
       if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
@@ -2070,10 +2071,14 @@ export function openEngine(options: EngineOptions) {
       if (ownSwitches.length) saveSwitches(options.home, switches.filter((item) => item.packId !== packId));
       const standing = loadApprovals(options.home);
       const approvals = standing.filter((approval) => approval.packId !== packId);
-      if (approvals.length !== standing.length) saveApprovals(options.home, approvals);
+      const effects: string[] = [];
+      if (approvals.length !== standing.length) {
+        saveApprovals(options.home, approvals);
+        effects.push(...removeOrphanPlugins(options.home));
+      }
       if (inventory) retireInventory(options.home, packId);
       else removeCopy(options.home, packId);
-      return stillActive(options.home, options.homes, approvals);
+      return [...effects, ...stillActive(options.home, options.homes, approvals)];
     },
     on(name: string): ApplyReport {
       return setProfile(options, name, true);
@@ -2459,8 +2464,8 @@ export function openEngine(options: EngineOptions) {
       const { homes, all, specs } = registry(baseHomes, true);
       return harnessReports({ ...homes, skillRoots: all }, specs);
     },
-    installed(filters?: { harness?: string; status?: string }): InstalledSkillView[] {
-      const skills = scanInstalled(options.homes, options.home);
+    installed(filters?: { harness?: string; status?: string }, unopened?: DiscoverOptions["unopened"]): InstalledSkillView[] {
+      const skills = scanInstalled(options.homes, options.home, { unopened });
       let items = buildInstalledInventory(options.homes, options.home, skills, absentAgents(options.homes));
       if (filters?.harness && filters.harness !== "all") {
         items = items.filter((item) => item.harnesses.includes(filters.harness as HarnessId));
@@ -4135,8 +4140,13 @@ function refreshWithdrawnApprovals(
   saveApprovals(options.home, approvals);
   let effects: string[] = [];
   try {
-    effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes);
-    if (holds) return apply(options.home, options, { approvals });
+    const orphans = removeOrphanPlugins(options.home);
+    effects = [...orphans];
+    effects.push(...writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes));
+    if (holds) {
+      const report = apply(options.home, options, { approvals });
+      return { ...report, effects: [...orphans, ...report.effects] };
+    }
   } catch (error) {
     return { effects: [...effects, `${failPrefix}: ${message(error)}`, ...stillActive(options.home, options.homes, approvals)] };
   }
