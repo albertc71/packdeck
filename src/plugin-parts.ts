@@ -6,6 +6,7 @@ import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNN
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { missingPlainly, reachedThroughLink } from "./paths.ts";
+import { isGone } from "./skills.ts";
 import { DEEPEST, WIDEST, beyondLimits, readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -144,7 +145,12 @@ export interface PluginParts {
   // Folders of commands or subagents, relative to the pack's files, that refused listing. Their readable neighbours
   // are still read, so only what such a folder holds is left out, and the caller names it.
   unlisted: string[];
+  // Commands and subagents that are there but could not be read, for the caller to name.
+  unread: UnreadPart[];
 }
+
+// name and file are what the part's TextPart would have.
+export type UnreadPart = { kind: TextPart["kind"]; name: string; file: string; error: unknown };
 
 function posix(value: string): string {
   return value.replaceAll("\\", "/");
@@ -174,6 +180,8 @@ export class PackReader {
   readonly filesRoot: string;
   private names = new Map<string, Set<string> | null>();
   private bytes = new Map<string, Buffer | null>();
+  // Why read gave null for a file that may well be there, by its full path.
+  readonly unread = new Map<string, unknown>();
   private step: () => void;
 
   constructor(filesRoot: string, step: () => void = () => {}) {
@@ -210,20 +218,32 @@ export class PackReader {
     return true;
   }
 
+  // The error of a folder on the way to target that cannot be entered, where exact sees nothing.
+  private outOfReach(target: string): unknown {
+    try {
+      fs.lstatSync(target);
+      return null;
+    } catch (error) {
+      return ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "") ? error : null;
+    }
+  }
+
   // A regular file within the size limit, or null.
   read(file: string): Buffer | null {
     const full = path.resolve(file);
     if (!this.bytes.has(full)) {
       this.step();
       let found: Buffer | null = null;
+      let failed: unknown = null;
       if (this.exact(full)) {
         try {
           const stat = fs.lstatSync(full);
           if (stat.isFile() && stat.size <= LIMITS.fileBytes) found = fs.readFileSync(full);
-        } catch {
-          found = null;
+        } catch (error) {
+          if (!isGone(error)) failed = error;
         }
-      }
+      } else failed = this.outOfReach(full);
+      if (failed) this.unread.set(full, failed);
       this.bytes.set(full, found);
     }
     return this.bytes.get(full)!;
@@ -259,11 +279,11 @@ export class PackReader {
     return this.folder(folder) ? fs.readdirSync(folder, { withFileTypes: true }).sort(byName) : [];
   }
 
-  // As list, but null for a plain folder that refuses listing, so the caller can name it instead of failing whole. A
-  // reader that guards list overrides this too.
+  // As list, but null for a plain folder that refuses listing or cannot be reached, so the caller can name it instead of
+  // failing whole. A reader that guards list overrides this too.
   listFolder(folder: string): fs.Dirent[] | null {
     this.step();
-    if (!this.folder(folder)) return [];
+    if (!this.folder(folder)) return this.outOfReach(folder) ? null : [];
     try {
       return fs.readdirSync(folder, { withFileTypes: true }).sort(byName);
     } catch {
@@ -1051,14 +1071,16 @@ export function declareIn(written: Buffer, declarations: Record<string, unknown>
   return read.bytes.equals(written) ? result : null;
 }
 
-function textParts(kind: "command" | "agent", context: RootContext, declared: unknown, inText: ExecPart[]): TextPart[] {
+function textParts(kind: "command" | "agent", context: RootContext, declared: unknown, inText: ExecPart[], unread: UnreadPart[]): TextPart[] {
   const folder = kind === "command" ? "commands" : "agents";
   const places = [...listed(declared).map(underRoot).filter((item): item is string => item !== null), folder];
   const parts = new Map<string, TextPart>();
+  const failed = new Map<string, UnreadPart>();
+  const errorOf = (file: string) => context.reader.unread.get(path.resolve(context.root, file));
   for (const place of places) {
     const start = path.join(context.root, place);
     const found: { name: string; file: string }[] = [];
-    if (place.endsWith(".md") && context.reader.read(start)) found.push({ name: path.posix.basename(place), file: place });
+    if (place.endsWith(".md") && (context.reader.read(start) || errorOf(place))) found.push({ name: path.posix.basename(place), file: place });
     else {
       const visit = (current: string) => {
         const entries = context.reader.listFolder(current);
@@ -1076,10 +1098,13 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
     }
     for (const { name, file } of found) {
       const bytes = context.reader.read(path.join(context.root, file));
+      const error = errorOf(file);
+      if (error && !failed.has(file)) failed.set(file, { kind, name, file, error });
       if (!bytes || parts.has(file)) continue;
       parts.set(file, { kind, packId: context.packId, name, bytes, ...textFile(context, file, bytes, inText, kind) });
     }
   }
+  unread.push(...failed.values());
   return [...parts.values()];
 }
 
@@ -1103,12 +1128,13 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     const bytes = reader.read(path.join(root, file));
     return bytes ? [textFile(context, file, bytes, inText, "skill")] : [];
   });
-  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [] };
+  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [], unread: [] };
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
   const configs = new Set<string>(MANIFESTS.filter((file) => keeps.takes(file) && reader.read(path.join(root, file))));
-  const commands = textParts("command", context, record.commands, inText);
-  const agents = textParts("agent", context, record.agents, inText);
+  const unread: UnreadPart[] = [];
+  const commands = textParts("command", context, record.commands, inText, unread);
+  const agents = textParts("agent", context, record.agents, inText, unread);
   const hooks: ExecPart[] = inText.filter((part) => part.kind === "hook");
   const servers: ExecPart[] = inText.filter((part) => part.kind === "server");
   const hookFiles = new Set<string>();
@@ -1173,7 +1199,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     }
   }
   const declarations = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
-  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: [...new Set(context.unlisted)] };
+  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: [...new Set(context.unlisted)], unread };
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
