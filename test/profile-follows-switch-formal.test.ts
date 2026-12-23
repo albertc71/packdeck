@@ -206,6 +206,46 @@ test("profiles that are on follow Ask's Switch off at once", async (t) => {
   }
 });
 
+// Ask reads the skill folders itself, while a switch's settings are written from the record of the last scan. A skill the
+// record lacks would be called switched off with Codex still loading it.
+for (const [what, earlier] of [["added", null], ["renamed", "release-notes"]] as const) {
+  test(`Ask's Switch off reaches a skill ${what} since the last scan, in a folder of another name`, async (t) => {
+    const { homes, engine, own, team, write, given, askSwitchOff } = setup(t, "codex");
+    const md = (name: string) => SKILL_MD.replaceAll("NAME", name);
+    if (earlier) write(own, "release-log", md(earlier));
+    write(path.join(team, "skills"), "changelog");
+    engine.scan();
+    engine.createProfile("Release work");
+    engine.addToProfile("Release work", engine.add(team).id, "changelog");
+    engine.on("Release work");
+    write(own, "release-log", md("changelog"));
+    const { warning } = await askSwitchOff("installed:codex:release-log");
+    assert.equal(warning, undefined);
+    assert.deepEqual(switchedOffInCodex(homes.codex), [path.join(own, "release-log", "SKILL.md")]);
+    assert.deepEqual(given("pd-release-work", "changelog"), PLUGIN_AGENTS);
+  });
+}
+
+// A scan records a skill once, where it meets it first. Whichever of these two folders it reads first, that one's link
+// is met before the other's own skill.
+test("Ask's Switch off refuses, by name, a skill recorded only under a link to its folder", async (t) => {
+  const { homes, engine, own, write, given, askSwitchOff } = setup(t, "codex");
+  write(own, "changelog");
+  const skills = { "home/release-log": "work/release-log", "work/code-review": "home/code-review" };
+  for (const folder of Object.keys(skills)) write(path.join(own, path.dirname(folder)), path.basename(folder));
+  for (const [folder, link] of Object.entries(skills)) fs.symlinkSync(path.join(own, folder), path.join(own, link), "junction");
+  const recorded = engine.scan().map((skill) => skill.relativePath);
+  const [missed, ...more] = Object.keys(skills).filter((folder) => !recorded.includes(folder));
+  assert.deepEqual([typeof missed, more], ["string", []]);
+  engine.createProfile("Release work");
+  engine.addToProfile("Release work", "installed:codex", "changelog");
+  engine.on("Release work");
+  const before = given("pd-release-work", "changelog");
+  assert.match((await askSwitchOff(`installed:codex:${missed}`)).warning!, new RegExp(`no skill ${path.basename(missed)} is recorded at ${missed} in installed:codex`));
+  assert.deepEqual(switchedOffInCodex(homes.codex), []);
+  assert.deepEqual(given("pd-release-work", "changelog"), before);
+});
+
 // The press writes the profiles' plugins before Codex's setting, so whatever stops it in between must take them back.
 for (const [what, changed, why] of [
   ["another agent's settings cannot be written", "settings", /config\.toml/],
