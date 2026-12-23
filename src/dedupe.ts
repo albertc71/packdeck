@@ -14,7 +14,7 @@ import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, res
 import { gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { profileAgentFile } from "./quarantine.ts";
 import { discoverSkills, linksBefore } from "./skills.ts";
-import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills, readableQuarantine } from "./store.ts";
+import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
@@ -2754,11 +2754,12 @@ export function runDedupeCheck(
   const profiles = loadProfiles(home);
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
-  const switches = loadSwitches(home);
+  const { switches, error: switchesError } = readSwitches(home);
   const state = loadState(home);
   const inventory: Inventory = new Map();
 
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode);
+  if (switchesError) warnings.push({ code: "unreadable-path", path: path.join(home, SWITCHES_FILE), message: switchesError });
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes);
 
   const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings);

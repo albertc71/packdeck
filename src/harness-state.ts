@@ -4,7 +4,7 @@ import { HARNESSES } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { skillRootMeta } from "./paths.ts";
 import { unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { loadQuarantine, loadSwitches } from "./store.ts";
+import { loadQuarantine, readSwitches } from "./store.ts";
 import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
 import type {
   HarnessId,
@@ -90,7 +90,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
   const grokDisabled = paused.has("grok") ? { disabled: new Set<string>(), ignored: new Set<string>() } : readGrokDisabled(path.join(homes.grok, "config.toml"), read);
   const codexHasArrayTables = codexText.includes("[[");
   const piExcluded = readPiExcluded(homes.pi && !paused.has("pi") ? path.join(homes.pi, "settings.json") : "", read);
-  const switches = loadSwitches(home);
+  const { switches } = readSwitches(home);
   const quarantine = loadQuarantine(home);
   const quarantineByKey = new Map(quarantine.map((entry) => [skillKey(entry.packId, entry.relativePath), entry]));
   const linkTargets = activeLinkTargets(skills);

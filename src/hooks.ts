@@ -39,7 +39,7 @@ import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError, readSwitches } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
@@ -1602,7 +1602,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): { 
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
-  const audited = activeCopies(home, homes, approvals, inventory).filter((item) => !item.kept);
+  const audited = activeCopies(home, homes, approvals, inventory, undefined, readSwitches(home)).filter((item) => !item.kept);
 
   const allowPackageRunners = packageRunnersAllowed(home);
   for (const pack of packs) {
