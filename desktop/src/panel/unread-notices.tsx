@@ -64,7 +64,7 @@ export function UnreadNotices() {
           items={folders.map((folder) => ({
             key: folder.path,
             ...folder,
-            keeps: held.filter((skill) => skill.unopenedInside!.some((inside) => inside.path === folder.path)).map((skill) => skill.name).join(" and "),
+            keeps: held.filter((skill) => skill.unopenedInside?.some((inside) => inside.path === folder.path)).map((skill) => skill.name).join(" and "),
           }))}
         />
       ) : null}

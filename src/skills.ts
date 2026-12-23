@@ -105,7 +105,7 @@ export function discoverSkills(
       ...(unreadable ? { unreadable } : {}),
       ...(unopenedInside.length ? { unopenedInside } : {}),
       ...(holdsSkill ? { holdsSkill } : {}),
-      ...(linked ? { linksToSkill: path.relative(root, linked.path).split(path.sep).join("/") } : {}),
+      ...(linked ? { linksToSkill: path.relative(root, linked.path).split(path.sep).join("/") || "." } : {}),
     });
   }
   skills.sort((left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory));
