@@ -65,7 +65,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { gateFrontMatter, packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -109,7 +109,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, Homes, HookRecord, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
+import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -894,8 +894,18 @@ export function openEngine(options: EngineOptions) {
     return new PackdeckError(`Packdeck found no ${display} folder on this computer, so it does not switch skills for ${display}`);
   };
   const noReader = (name: string) => new PackdeckError(`no agent Packdeck found on this computer reads ${name}, so there is nothing to switch`);
-  // One line for each skill a switch of several leaves out because its file could not be read.
-  const leftOut = (items: InstalledSkillView[]) => [...new Set(items.filter((item) => item.unreadable).map((item) => `${unreadableDetail(item)}.`))];
+  // Why a skill's own folder stays in place, when a closed folder inside it is what stops one of these agents' switch.
+  const heldBy = (item: InstalledSkillView, states = item.states) => {
+    const detail = unopenedInsideDetail(item);
+    return detail && states.some((state) => !state.canToggle && state.detail === detail) ? detail : undefined;
+  };
+  const readOnly = (item: InstalledSkillView) => new PackdeckError(heldBy(item) ?? item.states[0]?.detail ?? `${item.name} is read-only`);
+  // One line for each skill a switch of several leaves out because its file could not be read, or leaves on for an agent
+  // because its folder holds one that could not be opened.
+  const leftOut = (asked: Array<{ item: InstalledSkillView; states?: HarnessSkillState[] }>, enabled: boolean) => [...new Set(asked.flatMap(({ item, states }) => {
+    const detail = item.unreadable ? unreadableDetail(item) : enabled ? undefined : heldBy(item, states);
+    return detail ? [`${detail}.`] : [];
+  }))];
   // The selection and the move share the first lookup. Later inventory checks can veto a switch,
   // but cannot substitute a new folder for the one the switch selected.
   const switchLookup = () => {
@@ -2130,7 +2140,7 @@ export function openEngine(options: EngineOptions) {
       if (pack.id.startsWith("installed:")) {
         const lookup = switchLookup();
         const inventory = lookup.inventory().filter((item) => item.packId === packId);
-        const unread = leftOut(inventory.filter((item) => item.states.length && (enabled || !item.system)));
+        const left = leftOut(inventory.filter((item) => item.states.length && (enabled || !item.system)).map((item) => ({ item })), enabled);
         const targets = inventory.filter((item) => {
           if (!enabled && item.system) return false;
           if (enabled && !item.states.length && item.quarantined) return true;
@@ -2140,12 +2150,12 @@ export function openEngine(options: EngineOptions) {
               : s.status === "on" || s.status === "custom-external"),
           );
         });
-        if (targets.length === 0) return { clashes: clashes(options.home), effects: unread, commands: [] };
+        if (targets.length === 0) return { clashes: clashes(options.home), effects: left, commands: [] };
         const report = engine.toggleInstalledMany({
           items: targets.map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" })),
           enabled,
         }, lookup);
-        return { ...report, effects: [...report.effects, ...unread] };
+        return { ...report, effects: [...new Set([...report.effects, ...left])] };
       }
       if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`);
       const changed = pack.skills
@@ -2162,12 +2172,12 @@ export function openEngine(options: EngineOptions) {
       const installedItems = inventory
         .filter((item) => !item.system && item.states.some((s) => s.canToggle && (s.status === "on" || s.status === "custom-external")))
         .map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" as const }));
-      const unread = leftOut(inventory.filter((item) => item.states.length && !item.system));
+      const left = leftOut(inventory.filter((item) => item.states.length && !item.system).map((item) => ({ item })), false);
       const switched = installedItems.length > 0
         ? engine.toggleInstalledMany({ items: installedItems, enabled: false }, lookup)
         : null;
-      const installedReport = unread.length > 0
-        ? { clashes: clashes(options.home), commands: [], ...switched, effects: [...(switched?.effects ?? []), ...unread] }
+      const installedReport = left.length > 0
+        ? { clashes: clashes(options.home), commands: [], ...switched, effects: [...new Set([...(switched?.effects ?? []), ...left])] }
         : switched;
       const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
       const libraryOff = libraryPacks.flatMap((p) =>
@@ -2528,13 +2538,12 @@ export function openEngine(options: EngineOptions) {
         return engine.skillSwitchMany([{ packId: item.packId, relativePath: item.relativePath, name: item.name, enabled: true }], lookup);
       }
       if (!item.states.length) throw noReader(item.name);
-      if (toggleable.length === 0) {
-        throw new PackdeckError(item.states[0]?.detail ?? `${item.name} is read-only`);
-      }
-      return engine.skillSwitchMany(
+      if (toggleable.length === 0) throw readOnly(item);
+      const report = engine.skillSwitchMany(
         toggleable.map((s) => ({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled })),
         lookup,
       );
+      return { ...report, effects: [...report.effects, ...leftOut([{ item }], input.enabled)] };
     },
     toggleInstalledMany(input:
       | { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean }
@@ -2552,7 +2561,7 @@ export function openEngine(options: EngineOptions) {
       const missing = absentAgents(options.homes);
       for (const req of items) if (req.harness && req.harness !== "all" && missing.has(req.harness)) throw notFound(req.harness);
       const ops: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId; enabled: boolean }> = [];
-      const asked: InstalledSkillView[] = [];
+      const asked: Array<{ item: InstalledSkillView; states: HarnessSkillState[] }> = [];
       for (const req of items) {
         const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
         if (!item) continue;
@@ -2562,7 +2571,7 @@ export function openEngine(options: EngineOptions) {
           continue;
         }
         const states = req.harness && req.harness !== "all" ? item.states.filter((s) => s.harness === req.harness) : item.states;
-        if (states.length) asked.push(item);
+        if (states.length) asked.push({ item, states });
         for (const s of states) if (s.canToggle) {
           ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled });
         }
@@ -2571,12 +2580,12 @@ export function openEngine(options: EngineOptions) {
         if (items.length === 1 && items[0].harness === "all") {
           const single = inventory.find((entry) => entry.packId === items[0].packId && entry.relativePath === items[0].relativePath);
           if (single && !single.states.length) throw noReader(single.name);
-          if (single) throw new PackdeckError(single.states[0]?.detail ?? `${single.name} is read-only`);
+          if (single) throw readOnly(single);
         }
-        return { clashes: clashes(options.home), effects: leftOut(asked), commands: [] };
+        return { clashes: clashes(options.home), effects: leftOut(asked, input.enabled), commands: [] };
       }
       const report = engine.skillSwitchMany(ops, lookup);
-      return { ...report, effects: [...report.effects, ...leftOut(asked)] };
+      return { ...report, effects: [...report.effects, ...leftOut(asked, input.enabled)] };
     },
     addCustomSkillRoot(folderPath: string) {
       const resolved = path.resolve(folderPath);

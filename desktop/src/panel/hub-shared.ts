@@ -620,6 +620,11 @@ export function followsSwitch(item: Pick<CatalogSkill, "isOn" | "canToggle" | "k
   return state.status === "off-packdeck" || state.status === "quarantined" || (!item.canToggle && state.status === "read-only")
 }
 
+// Whether a closed folder inside an installed skill's own folder keeps it on for this agent, or for any without one: the
+// agent is switched off only by moving that folder.
+export const keptInPlace = (item: Pick<InstalledSkill, "states" | "unopenedInside">, harness?: HarnessId) =>
+  Boolean(item.unopenedInside) && item.states.some((s) => s.status === "on" && !s.canToggle && (!harness || s.harness === harness))
+
 // An empty section takes no tab, except Hooks, which VISION.md keeps visible, the section already on screen, which the
 // command palette can open while it is empty, and one that could not be read, whose notice shows only inside it. A null
 // count is a section that is never counted.
