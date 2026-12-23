@@ -1017,9 +1017,9 @@ You may already have a pack installed as a plugin in Claude Code, Codex or Antig
 
 Turning the setting off restores the previous installed-plugin setting in Claude Code, Codex and Antigravity when no whole-pack profile still manages it. Removing a profile member also restores it when no profile still switches the pack. A JSON setting that changed since Packdeck wrote it is left alone.
 
-Packdeck asks Claude Code to enable or disable plugins when you turn a profile on or off, add a skill to a profile that is on, remove a profile member, switch a skill or set `single-skill-switch`. It does not run Antigravity commands.
+Packdeck turns plugins on and off in Claude Code through its settings only. It asks Claude Code to install a profile's plugin only when that profile [needs it](docs/agent-commands.md#when-packdeck-runs-an-agent-command), so most switches run no command. It does not run Antigravity commands.
 
-For Codex, Packdeck installs enabled profile plugins from its local marketplace and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed. Restoring Codex installs requires agent commands.
+For Codex, Packdeck installs enabled profile plugins from its local marketplace, also only when they need it, and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed. Restoring Codex installs requires agent commands.
 
 For Grok, Packdeck publishes each switched-on profile plugin to `$GROK_HOME/plugins/` and enables it in `config.toml` itself (see [Agents and folders](#agents-and-folders)). It does not remove any Grok plugins installed by an earlier version.
 
