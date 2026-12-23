@@ -900,6 +900,59 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   assert.equal(fs.readFileSync(settings, "utf8"), original, "restore puts Claude Code's settings back");
 });
 
+// Intent: a report that an agent's own folder without permission, such as ~/.claude, left the app showing only the error.
+// The app must show every other agent and name that folder.
+journey("an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const closed = env.PACKDECK_CLAUDE_HOME!;
+  env.PACKDECK_CLAUDE_SKILLS = path.join(closed, "skills");
+  for (const [folder, name, description] of [[env.PACKDECK_CLAUDE_SKILLS, "release-notes", "Drafts release notes from merged pull requests"], [env.PACKDECK_CODEX_SKILLS!, "deploy-checks", "Runs the checks a deploy needs"]]) {
+    fs.mkdirSync(path.join(folder, name), { recursive: true });
+    fs.writeFileSync(path.join(folder, name, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\nRead the project's instructions first.\n`);
+  }
+  fs.appendFileSync(path.join(root, "codex", "config.toml"), '\n[mcp_servers.docs]\ncommand = "docs-server"\n');
+
+  // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
+  const reopen = denyRead(closed);
+  const { page } = await launch(root, env).catch((error) => { reopen(); throw error; });
+  const skills = page.locator("[data-skill-key]");
+  const keys = () => skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).sort());
+  const notice = page.getByRole("region", { name: "Agent folders Packdeck could not open" });
+  const claude = page.locator('[data-sidebar-agent="claude"]');
+  try {
+    assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
+    await tab(page, "Installed");
+    await skills.first().waitFor();
+    assert.deepEqual(await keys(), ["installed:codex:deploy-checks"]);
+    assert.match(await notice.innerText(), /1 agent folder could not be opened/);
+    assert.ok((await notice.innerText()).includes(closed), "the notice names the folder");
+    assert.match(await claude.innerText(), /Can't open/);
+    assert.doesNotMatch(await page.locator('[data-sidebar-agent="codex"]').innerText(), /Can't open|Not found/);
+    assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
+    await shot(page, "closed-agent-folder-skills");
+
+    await skills.getByRole("switch", { name: /^Toggle deploy-checks/ }).click();
+    await idle(page);
+    assert.ok((await page.locator("#messages").innerText()).includes(closed), "a switch refuses, naming the folder");
+    assert.equal(await skills.getByRole("switch", { name: /^Toggle deploy-checks/ }).getAttribute("aria-checked"), "true", "the refused switch stays on");
+
+    await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+    await page.locator("#content").getByText("docs-server").first().waitFor();
+    assert.ok((await notice.innerText()).includes(closed), "the other tabs name the folder too");
+    await page.locator('[data-focus-key="hub-tab:skills"]').click();
+  } finally {
+    reopen();
+  }
+  await click(page, "Refresh");
+  await skills.filter({ hasText: "release-notes" }).waitFor();
+  assert.deepEqual(await keys(), ["installed:claude:release-notes", "installed:codex:deploy-checks"]);
+  assert.equal(await notice.count(), 0, "a folder that opens again is no longer named");
+  assert.doesNotMatch(await claude.innerText(), /Can't open|Not found/);
+});
+
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
 // clipboard is the system's, so its check runs only on Linux with an X display of the test's own named in
 // PACKDECK_TEST_DISPLAY (such as a scratch Xvfb). The platform guard keeps a display variable left over on Windows or
