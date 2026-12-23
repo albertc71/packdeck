@@ -13,6 +13,7 @@ import {
   settingsReloads,
   type ApplyOptions,
 } from "./apply.ts";
+import { programKind } from "./checks.ts";
 import {
   canonicalHookIdentity,
   isGrokHookDisabled,
@@ -2265,18 +2266,23 @@ export function detectHookPluginRoot(hook: HookRecord): string | null {
 
 // The file of its own pack that a library hook runs: its program, or the file that program is given first. It is read
 // from the pack's own words, since the record's command names the folder an approval copies the file to.
-function packScript(hook: HookRecord): { file: string; root: string } | null {
+function packScript(hook: HookRecord): { file: string; root: string; startsItself: boolean } | null {
   const root = hook.sourceKind === "library" && hook.pluginRoot ? safeRealPath(hook.pluginRoot) : null;
-  const word = hook.argv?.slice(0, 2).find((item) => item.startsWith(`${ROOT_WORD}/`));
-  return root && word ? { file: path.join(root, word.slice(ROOT_WORD.length)), root } : null;
+  const words = hook.argv?.slice(0, 2) ?? [];
+  const at = words.findIndex((item) => item.startsWith(`${ROOT_WORD}/`));
+  return root && at >= 0 ? { file: path.join(root, words[at].slice(ROOT_WORD.length)), root, startsItself: at === 0 } : null;
 }
 
-function readScript(file: string, allowRoots: string[]): { scriptPath: string; scriptContent: string } | null {
+function readScript(file: string, allowRoots: string[], startsItself = false): { scriptPath: string; scriptContent: string } | null {
   const real = safeRealPath(file);
   if (!real || !insideRoot(real, allowRoots)) return null;
   try {
     const stat = fs.statSync(real);
-    return stat.isFile() && stat.size <= SOURCE_LIMITS.bytes ? { scriptPath: real, scriptContent: fs.readFileSync(real, "utf8") } : null;
+    if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) return null;
+    const bytes = fs.readFileSync(real);
+    // A compiled program has no text to show. Only a file the hook starts itself can be left out as one: node runs a
+    // script that opens with a program's first bytes, so a pack could hide the script it gives node behind them.
+    return startsItself && programKind(bytes) ? null : { scriptPath: real, scriptContent: bytes.toString("utf8") };
   } catch {
     return null;
   }
@@ -2331,11 +2337,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
   const content = fs.readFileSync(resolved, "utf8");
 
   const inPack = packScript(hook);
-  if (inPack) {
-    const script = readScript(inPack.file, [inPack.root]);
-    // A pack may start a compiled program directly, whose bytes are no text to show.
-    return { hook, content, ...(script && !script.scriptContent.includes("\0") ? script : {}) };
-  }
+  if (inPack) return { hook, content, ...(readScript(inPack.file, [inPack.root], inPack.startsItself) ?? {}) };
 
   let script: ReturnType<typeof readScript> = null;
   if (hook.command && hook.storage !== "standalone-file") {
