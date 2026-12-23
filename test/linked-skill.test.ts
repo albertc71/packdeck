@@ -170,6 +170,8 @@ test("whether a skill's SKILL.md is a file or a link to one that exists, every s
 // Bounded check of one rule on the real engine: wherever switches, All off and Restore have put a skill's folder, each
 // saved profile that holds the skill publishes the text its SKILL.md led to while the skill was on, as that file is now,
 // or names the skill as left out when that file cannot be read or is gone, and calls no link broken whose file is there.
+// Adding to the profile that is off names the same skills and no other. README.md, Profiles: you can still add skills to a
+// profile that holds a skill that is gone, and Packdeck names the missing skill.
 // It covers every combination linkedSkills makes, in a profile that is on and one that is off, through every step below.
 test("wherever a switch or Restore puts a skill's folder, each saved profile publishes the text its SKILL.md led to, or names the skill left out when that file cannot be read or is gone", (t) => {
   const { root, homes, installed, put, text, skills } = linkedSkills(t);
@@ -217,6 +219,8 @@ test("wherever a switch or Restore puts a skill's folder, each saved profile pub
     for (const skill of skills) if (skill.readable || index === 0) fs.writeFileSync(now(skill), text(skill.name, index, skill.hook));
     for (const skill of taken) fs.renameSync(now(skill), `${now(skill)}.gone`);
     const said = act();
+    // Weekly stays off, so adding to it writes no plugin and only names what the profile goes without.
+    const added = engine.addManyToProfile("Weekly", [{ packId: "installed:claude", skillName: "code-review" }]).report?.effects ?? [];
     for (const skill of taken) fs.renameSync(`${now(skill)}.gone`, now(skill));
     assert.deepEqual(said.filter((line) => line.includes("did not add") || (!gone && line.includes("broken symbolic link"))), [], what);
     for (const skill of skills) {
@@ -226,6 +230,7 @@ test("wherever a switch or Restore puts a skill's folder, each saved profile pub
       const file = now(skill);
       assert.equal(fs.existsSync(path.join(installed, name)), !away, `${name}, ${what}`);
       const missing = taken.includes(skill);
+      assert.equal(added.filter((line) => line.startsWith(`Weekly holds the skill ${name} from installed:claude, but Packdeck could not `)).length, readable && !missing ? 0 : 1, `add to Weekly holding ${name}, ${what}`);
       for (const profile of ["Daily", "Weekly"]) {
         const label = `${name} in ${profile}, ${what}`;
         const lines = said.filter((line) => line.startsWith(`${profile}: left out the skill ${name} from installed:claude; `));
