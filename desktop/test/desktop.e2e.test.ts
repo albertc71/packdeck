@@ -883,11 +883,7 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   await confirmImpactIfOpen(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
   for (const file of [notes, template, reviewer, ship]) denyRead(file);
-  const reopenAssets = denyRead(assets);
-  // Turning all skills off can move house-style, so a journey that fails after that has it put back first.
-  const away = path.join(env.PACKDECK_HOME!, "disabled", "claude");
-  const styleAway = path.join(away, "house-style");
-  reopen = () => { if (fs.existsSync(styleAway)) fs.renameSync(styleAway, style); reopenAssets(); };
+  reopen = denyRead(assets);
   // The app rescans when a file changes, and refuses a switch whose preview is older than what that rescan recorded. So the
   // first switch waits until the app shows the skill it can no longer read.
   await tab(page, "Installed");
@@ -895,11 +891,9 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   await tab(page, "Profiles");
 
   const messages = page.locator("#messages");
-  const missing = new Map([["the skill release-notes", notes], ["a file of the skill changelog", template], ["the subagent reviewer", reviewer], ["the command ship", ship]].map(([what, file]) => [what, `Packdeck could not read ${file} (`]));
-  // Whether a skill's folder moves while a folder in it is closed is not checked here, so that folder is named where it is.
+  const missing = new Map([["the skill release-notes", notes], ["a file of the skill changelog", template], ["a folder of the skill house-style", assets], ["the subagent reviewer", reviewer], ["the command ship", ship]].map(([what, file]) => [what, `Packdeck could not read ${file} (`]));
   const leftOut = async (step: string) => {
     await idle(page);
-    missing.set("a folder of the skill house-style", `Packdeck could not read ${path.join(fs.existsSync(styleAway) ? styleAway : style, "assets")} (`);
     assert.equal(await messages.locator(".error").count(), 0, `${step}: ${await messages.innerText()}`);
     for (const [what, why] of missing) assert.ok((await messages.innerText()).includes(`Daily: left out ${what} from installed:claude; ${why}`), `${step}, ${what}: ${await messages.innerText()}`);
     await click(page, "Dismiss notice");
@@ -931,8 +925,9 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   await page.getByRole("button", { name: "Skill actions" }).click();
   await page.getByRole("menuitem", { name: "Turn off all skills" }).click();
   await click(page, "Turn off skills");
-  // Beside Kimi Code, turning a skill off moves its folder away; release-notes, which Packdeck cannot read, stays.
-  missing.set("a file of the skill changelog", `Packdeck could not read ${path.join(away, "changelog", "template.md")} (`);
+  // Beside Kimi Code, turning a skill off moves its folder away; release-notes and house-style, which hold what Packdeck
+  // cannot read, stay.
+  missing.set("a file of the skill changelog", `Packdeck could not read ${path.join(env.PACKDECK_HOME!, "disabled", "claude", "changelog", "template.md")} (`);
   await leftOut("turning all skills off");
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
 
