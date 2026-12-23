@@ -12,10 +12,11 @@ export interface ClosedFolder {
 
 let showing = false;
 
-// For work that only shows what is on this computer: an agent's folder Packdeck cannot look inside then reads as empty
-// and the other agents still show, so whoever uses this also names closedAgentFolders. Every write runs outside it and
-// stops at such a folder, because taking it for empty could drop Packdeck's record of what it wrote there. work is
-// synchronous, so no write in this process runs meanwhile.
+// For work that only shows what is on this computer: an agent's own folder, or a folder inside its agents folder, that
+// Packdeck cannot look inside then reads as empty and everything else still shows. So whoever lists things in this also
+// names closedAgentFolders and each folder scanAgents reports through unopened. Every write runs outside it and stops at
+// such a folder, because taking it for empty could drop Packdeck's record of what it wrote there. work is synchronous,
+// so no write in this process runs meanwhile.
 export function whileShowing<T>(work: () => T): T {
   const outer = showing;
   showing = true;
