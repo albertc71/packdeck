@@ -44,18 +44,18 @@ export function discoverSkills(
     return skills;
   }
   let metClosed = false;
-  const metAgain: string[] = [];
+  const folders = new Map<string, MetFolder>();
   const files = walk(root, followLinks, check, {
     ...options,
     unopened: (directory, error) => {
       metClosed = true;
       options?.unopened?.(directory, error);
     },
-    metAgain: (directory) => metAgain.push(directory),
-  });
+    folders,
+  }).filter((file) => path.basename(file) === "SKILL.md");
+  noteSkillsInside(files.map((file) => folders.get(path.dirname(file))!));
   for (const file of files) {
     check?.();
-    if (!isSkillFile(file)) continue;
     const directory = path.dirname(file);
     const folderName = path.basename(directory);
     const relativePath = path.relative(root, directory).split(path.sep).join("/") || ".";
@@ -80,16 +80,12 @@ export function discoverSkills(
     const link = linkInfo(root, directory);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
     // Only a skill installed in a root is ever moved, and switching a linked one off takes away its link alone.
-    // Its folder is walked by itself, because the walk above lists and reports a folder only under the first path that
-    // leads there. When that is a link beside this skill, nothing else says that the folder lies in here.
+    // Its folder is walked by itself, because the walk above reports a folder that two skills reach under only one of them.
     const unopenedInside: UnopenedFolder[] = [];
-    let holdsSkill = false;
-    if (options?.rootId && !link.isSymlink && (metClosed || metAgain.some((folder) => folder.startsWith(directory + path.sep)))) {
-      holdsSkill = walk(directory, followLinks, check, {
-        keepUnreadable: options.keepUnreadable,
-        unopened: (folder, error) => unopenedInside.push({ path: folder, code: error.code ?? "error" }),
-      }).some((inner) => inner !== file && isSkillFile(inner));
+    if (metClosed && options?.rootId && !link.isSymlink) {
+      walk(directory, followLinks, check, { unopened: (folder, error) => unopenedInside.push({ path: folder, code: error.code ?? "error" }) });
     }
+    const holdsSkill = Boolean(options?.rootId) && !link.isSymlink && folders.get(directory)!.skills.length > 1;
     skills.push({
       packId,
       name,
@@ -111,8 +107,22 @@ export function discoverSkills(
   return skills;
 }
 
-function isSkillFile(file: string): boolean {
-  return path.basename(file) === "SKILL.md";
+// A folder the scan walked, with each folder that holds or links to it. Those are kept for every path that leads to it,
+// though the scan lists it only under the first.
+interface MetFolder {
+  outer: MetFolder[];
+  // Skill folders reached from here, itself included. Two are enough to say that a skill's folder leads to another skill.
+  skills: MetFolder[];
+}
+
+function noteSkillsInside(skillFolders: MetFolder[]): void {
+  const reached = skillFolders.map((folder) => ({ folder, skill: folder }));
+  // Grows while it runs. A folder passes on at most two skills, so links that lead back to where they are end too.
+  for (const { folder, skill } of reached) {
+    if (folder.skills.length > 1 || folder.skills.includes(skill)) continue;
+    folder.skills.push(skill);
+    for (const outer of folder.outer) reached.push({ folder: outer, skill });
+  }
 }
 
 export function isGone(error: unknown): boolean {
@@ -304,15 +314,15 @@ function walk(
   root: string,
   followLinks = false,
   check?: () => void,
-  { observeDirectory, keepUnreadable, unopened, passedOver, metAgain }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened"> & {
+  { observeDirectory, keepUnreadable, unopened, passedOver, folders }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened"> & {
     passedOver?: (link: string) => void;
-    // Told of each path to a folder already walked under another path. What lies there is not listed a second time.
-    metAgain?: (directory: string) => void;
+    // Filled with every folder walked, by path.dirname of the files listed in it: the root may be given another way.
+    folders?: Map<string, MetFolder>;
   } = {},
 ): string[] {
   const files: string[] = [];
-  const visited = new Set<string>();
-  const visit = (directory: string, knownReal?: string) => {
+  const visited = new Map<string, MetFolder>();
+  const visit = (directory: string, outer?: MetFolder, knownReal?: string) => {
     let real: string;
     try {
       real = knownReal ?? fs.realpathSync(directory);
@@ -320,8 +330,13 @@ function walk(
       if (!isGone(error)) unopened?.(directory, error as NodeJS.ErrnoException);
       return;
     }
-    if (visited.has(real)) return metAgain?.(directory);
-    visited.add(real);
+    const known = visited.get(real);
+    if (known) {
+      if (outer) known.outer.push(outer);
+      return;
+    }
+    const met: MetFolder = { outer: outer ? [outer] : [], skills: [] };
+    visited.set(real, met);
     observeDirectory?.(directory);
     let entries: fs.Dirent[];
     try {
@@ -333,11 +348,12 @@ function walk(
     }
     // Joined once per folder: an entry's name needs no normalizing of its own.
     const prefix = path.join(directory, "_").slice(0, -1);
+    folders?.set(path.dirname(`${prefix}_`), met);
     for (const entry of entries) {
       check?.();
       if (SKIP.has(entry.name)) continue;
       const full = prefix + entry.name;
-      if (entry.isDirectory()) visit(full, path.join(real, entry.name));
+      if (entry.isDirectory()) visit(full, met, path.join(real, entry.name));
       else if (entry.isFile()) files.push(full);
       else if (followLinks && entry.isSymbolicLink()) {
         let stat: fs.Stats;
@@ -354,7 +370,7 @@ function walk(
           }
           continue;
         }
-        if (stat.isDirectory()) visit(full);
+        if (stat.isDirectory()) visit(full, met);
         else if (stat.isFile()) files.push(full);
       } else if (entry.isSymbolicLink()) passedOver?.(full);
     }
