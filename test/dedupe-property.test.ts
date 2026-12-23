@@ -51,12 +51,14 @@ const SPEC_SKILL_ROOTS: Record<string, string[]> = {
   claude: ["claude"],
   codex: ["agents", "codex"],
   antigravity: ["agents", "gemini"],
-  cursor: ["cursor", "cursor-system"],
+  cursor: ["cursor", "claude", "codex", "grok", "agents", "cursor-system"],
   copilot: ["copilot", "agents"],
   kimi: ["kimi", "kimi-code", "config-agents", "agents", "claude", "codex"],
   pi: ["pi", "agents"],
   opencode: ["opencode", "agents"],
 };
+// This app loads a skill from every folder it reads, same name or not; folders that resolve to one place load once.
+const SPEC_LOADS_EVERY_SKILL_COPY: HarnessId[] = ["cursor"];
 const SPEC_HOOK_ROOTS: Record<string, string[]> = {
   grok: ["grok", "claude", "cursor"],
   claude: ["claude"],
@@ -105,6 +107,11 @@ function specActiveRoots(
         if (item.kind !== kind || item.root !== rootId || item.disabledIn?.includes(harness)) continue;
         if (kind === "hook") {
           active.push(item);
+          continue;
+        }
+        if (kind === "skill" && SPEC_LOADS_EVERY_SKILL_COPY.includes(harness)) {
+          const { realPath } = item.identity;
+          if (realPath === null || !active.some((prior) => prior.kind === kind && prior.identity.realPath === realPath)) active.push(item);
           continue;
         }
         const key = item.name.toLowerCase();
