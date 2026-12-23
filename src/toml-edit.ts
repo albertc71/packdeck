@@ -535,58 +535,83 @@ function* statementLines(text: string) {
   }
 }
 
-type SkillConfigBlock = { start: number; headerEnd: number; end: number; path?: string; enabled?: { value: string; start: number } };
+type SkillConfigBlock = { readonly start: number; readonly headerEnd: number; readonly end: number; readonly path: string; readonly enabled?: { readonly value: string; readonly start: number } };
+// trouble is what stopped the reading; the blocks before it still count, since one of them may be refused first.
+type SkillConfig = { readonly blocks: readonly SkillConfigBlock[]; readonly trouble: CodexSkillConfigError | null };
+
+// Every installed skill asks the same settings text, so its last reading is kept. The key is the whole text, so a
+// changed file is always read again, before a write as well.
+let lastSkillConfig: { text: string; config: SkillConfig } | null = null;
+
+function skillConfig(text: string): SkillConfig {
+  if (lastSkillConfig?.text !== text) lastSkillConfig = { text, config: readSkillConfig(text) };
+  return lastSkillConfig!.config;
+}
 
 function findSkillConfig(text: string, skillPath: string): SkillConfigBlock | null {
+  const { blocks, trouble } = skillConfig(text);
+  let match: SkillConfigBlock | null = null;
+  for (const block of blocks) {
+    if (!pathsEqual(block.path, skillPath)) continue;
+    if (match) throw new CodexSkillConfigError("more than one Codex setting names this skill file");
+    match = block;
+  }
+  if (trouble) throw new CodexSkillConfigError(trouble.message);
+  return match;
+}
+
+function readSkillConfig(text: string): SkillConfig {
   const unverified = () => new CodexSkillConfigError("the Codex skills configuration could not be checked for this file");
   const keys = (dotted: string) => Array.from(dotted.matchAll(headerKey), ([key]) => {
     try { return unquote(key); } catch { throw unverified(); }
   });
-  let match: SkillConfigBlock | null = null;
-  let block: SkillConfigBlock | undefined;
+  const blocks: SkillConfigBlock[] = [];
+  let block: { start: number; headerEnd: number; path?: string; enabled?: { value: string; start: number } } | undefined;
   let table: string[] = [];
   const finish = (end: number) => {
     if (!block) return;
     if (block.path === undefined) throw unverified();
-    if (pathsEqual(block.path, skillPath)) {
-      if (match) throw new CodexSkillConfigError("more than one Codex setting names this skill file");
-      match = { ...block, end };
-    }
+    blocks.push({ ...block, path: block.path, end });
   };
-  for (const { line, start, end } of statementLines(text)) {
-    const header = headerLine.exec(line);
-    if (header) {
-      finish(start);
-      block = undefined;
-      table = keys(header[1] ?? header[2]);
-      if (table[0] === "skills" && table[1] === "config") {
-        if (!header[1] || table.length !== 2) throw unverified();
-        block = { start, headerEnd: end, end: text.length };
-      } else if (table[0] === "skills" && table.length === 1 && header[1]) throw unverified();
-      continue;
+  try {
+    for (const { line, start, end } of statementLines(text)) {
+      const header = headerLine.exec(line);
+      if (header) {
+        finish(start);
+        block = undefined;
+        table = keys(header[1] ?? header[2]);
+        if (table[0] === "skills" && table[1] === "config") {
+          if (!header[1] || table.length !== 2) throw unverified();
+          block = { start, headerEnd: end };
+        } else if (table[0] === "skills" && table.length === 1 && header[1]) throw unverified();
+        continue;
+      }
+      const assignment = assignmentLine.exec(line);
+      if (!assignment) continue;
+      const key = keys(assignment[1]);
+      if (!block) {
+        const full = [...table, ...key];
+        // Appending an array table would conflict with an inline or dotted definition of the same setting.
+        if (full[0] === "skills" && (full.length === 1 || full[1] === "config")) throw unverified();
+        continue;
+      }
+      const raw = line.slice(assignment[0].length).trimEnd();
+      if (key[0] === "path") {
+        const literal = raw.match(/^("(?:\\.|[^"\\])*"|'[^']*')[ \t]*(?:#.*)?$/)?.[1];
+        if (!literal || key.length !== 1 || block.path !== undefined) throw unverified();
+        try { block.path = unquote(literal); } catch { throw unverified(); }
+      } else if (key[0] === "enabled") {
+        const value = /^(true|false)[ \t]*(?:#.*)?$/.exec(raw)?.[1];
+        if (!value || key.length !== 1 || block.enabled) throw unverified();
+        block.enabled = { value, start: start + assignment[0].length };
+      }
     }
-    const assignment = assignmentLine.exec(line);
-    if (!assignment) continue;
-    const key = keys(assignment[1]);
-    if (!block) {
-      const full = [...table, ...key];
-      // Appending an array table would conflict with an inline or dotted definition of the same setting.
-      if (full[0] === "skills" && (full.length === 1 || full[1] === "config")) throw unverified();
-      continue;
-    }
-    const raw = line.slice(assignment[0].length).trimEnd();
-    if (key[0] === "path") {
-      const literal = raw.match(/^("(?:\\.|[^"\\])*"|'[^']*')[ \t]*(?:#.*)?$/)?.[1];
-      if (!literal || key.length !== 1 || block.path !== undefined) throw unverified();
-      try { block.path = unquote(literal); } catch { throw unverified(); }
-    } else if (key[0] === "enabled") {
-      const value = /^(true|false)[ \t]*(?:#.*)?$/.exec(raw)?.[1];
-      if (!value || key.length !== 1 || block.enabled) throw unverified();
-      block.enabled = { value, start: start + assignment[0].length };
-    }
+    finish(text.length);
+  } catch (error) {
+    if (!(error instanceof CodexSkillConfigError)) throw error;
+    return { blocks, trouble: error };
   }
-  finish(text.length);
-  return match;
+  return { blocks, trouble: null };
 }
 
 function unquote(literal: string): string {

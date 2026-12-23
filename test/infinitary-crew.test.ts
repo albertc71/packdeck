@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { crewState, readCrewSkills } from "../src/infinitary-crew.ts";
+import { crewScanner, crewState, readCrewSkills } from "../src/infinitary-crew.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 const skillText = "---\nname: release-notes\ndescription: Write release notes from reviewed changes.\n---\nGroup changes by what readers notice.\n";
@@ -47,6 +47,54 @@ test("crew name precedence is consistent across all 81 four-copy layouts", (t) =
     assert.deepEqual([...readCrewSkills(home)].map(([name, copy]) => [name, copy.dir]), expected ? [["release-notes", path.join(home, expected)]] : [], JSON.stringify([a, b, c, d]));
   }
   t.diagnostic("81 layouts: first personal folder claims the name before its file is read; readable plugins only fill free names in plugin id order.");
+});
+
+// Intent: PACK-611 - crew badges read each skill folder once per refresh, and say the same as before.
+// Rule (bounded check): what the crew is said to read without some folders is what it reads once they are gone.
+// Every layout of one shared name over two personal roots, a marketplace plugin and a plugin in Claude's skills folder,
+// each with every set of the seven folders that can go, one of them holding a whole plugin. The winner is worked out from the layout, never by the scanner.
+test("bounded check: without any set of folders, the crew reads what the remaining copies give, from one reading of the disk", (t) => {
+  const home = homeOf(t);
+  const agents = ".agents/skills/release-notes", claude = ".claude/skills/release-notes";
+  const toolkit = "plugins/toolkit", writers = ".claude/skills/writers";
+  const copies = [agents, claude, `${toolkit}/skills/release-notes`, `${writers}/skills/release-notes`];
+  const folders = [...copies, toolkit, writers, "plugins"];
+  plugin(home, toolkit, { name: "toolkit" });
+  plugin(home, writers, { name: "writers" });
+  put(home, ".claude/plugins/installed_plugins.json", JSON.stringify({ version: 2, plugins: {
+    "toolkit@marketplace": [{ scope: "user", installPath: path.join(home, toolkit) }],
+  } }));
+  // A folder whose name starts like one that goes.
+  skill(home, ".agents/skills/release-notes-archive");
+  const opened = new Map<string, number>();
+  const count = (file: unknown) => opened.set(String(file), (opened.get(String(file)) ?? 0) + 1);
+  const { readdirSync, openSync, readFileSync } = fs;
+  t.mock.method(fs, "readdirSync", ((dir: never, ...rest: never[]) => { count(dir); return readdirSync(dir, ...rest); }) as typeof fs.readdirSync);
+  t.mock.method(fs, "openSync", ((file: never, ...rest: [never]) => { count(file); return openSync(file, ...rest); }) as typeof fs.openSync);
+  t.mock.method(fs, "readFileSync", ((file: never, ...rest: never[]) => { if (typeof file === "string") count(file); return readFileSync(file, ...rest); }) as typeof fs.readFileSync);
+  const tooLarge = skillText.padEnd(129 * 1024);
+  let cases = 0;
+  for (let layout = 0; layout < 81; layout++) {
+    const states = [27, 9, 3, 1].map((unit) => Math.floor(layout / unit) % 3);
+    states.forEach((state, index) => {
+      fs.rmSync(path.join(home, copies[index]), { recursive: true, force: true });
+      if (state) skill(home, copies[index], state === 1 ? skillText : tooLarge);
+    });
+    opened.clear();
+    const scan = crewScanner(home);
+    for (let set = 0; set < 128; set++) {
+      const gone = folders.filter((_, index) => set & (1 << index));
+      const [a, b, c, d] = states.map((state, index) => gone.some((folder) => `${copies[index]}/`.startsWith(`${folder}/`)) ? 0 : state);
+      const expected = a === 1 ? agents : a === 0 && b === 1 ? claude : c === 1 ? copies[2] : d === 1 ? copies[3] : undefined;
+      const read = scan(new Set(gone.map((folder) => path.join(home, folder))));
+      assert.equal(read.get("release-notes")?.dir, expected && path.join(home, expected), JSON.stringify({ states, gone }));
+      assert.ok(read.has("release-notes-archive"));
+      cases++;
+    }
+    assert.ok(opened.size > 4);
+    assert.deepEqual([...opened].filter(([, times]) => times > 1), [], "each folder and file is read once for all the questions");
+  }
+  assert.equal(cases, 10368);
 });
 
 // PACK-312: reserved, hidden and nested folders cannot take a slot. Unreadable-size slots still count toward 256.
