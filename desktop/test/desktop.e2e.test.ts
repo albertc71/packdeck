@@ -737,6 +737,72 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not read ${notes} (`), "the report names the file of the skill it left out");
 });
 
+// Intent: a saved profile holding a skill whose SKILL.md cannot be read stopped every switch, All off and Restore with an
+// error. Each must go through and say on screen which skill was left out.
+journey("a saved profile holding a skill whose SKILL.md cannot be read stops no switch, All off or Restore, and each says which skill was left out", { skip: readsEverything, timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
+  fs.mkdirSync(path.dirname(notes));
+  fs.writeFileSync(notes, "---\nname: release-notes\ndescription: Drafts release notes from merged pull requests\n---\n\nList each merged pull request.\n");
+  const settings = path.join(root, "claude", "settings.json");
+  const original = fs.readFileSync(settings, "utf8");
+  fs.mkdirSync(env.PACKDECK_HOME!);
+  const member = (skillName: string) => ({ packId: "installed:claude", skillName, relativePath: skillName });
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [member("release-notes"), member("ub-mode")] }, { name: "Review", on: false, members: [member("ub-mode")] }], null, 2)}\n`);
+
+  const { page } = await launch(root, env);
+  await tab(page, "Profiles");
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+  assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
+  denyRead(notes);
+
+  const messages = page.locator("#messages");
+  const leftOut = async (step: string) => {
+    await idle(page);
+    assert.equal(await messages.locator(".error").count(), 0, `${step}: ${await messages.innerText()}`);
+    assert.ok((await messages.innerText()).includes(`Daily: left out the skill release-notes from installed:claude; Packdeck could not read ${notes} (`), `${step}: ${await messages.innerText()}`);
+    await click(page, "Dismiss notice");
+  };
+  const states = () => Promise.all(["Daily", "Review"].map((name) => profileSwitch(page, name).getAttribute("aria-checked")));
+  await profileSwitch(page, "Review").click();
+  await confirmImpactIfOpen(page);
+  await shot(page, "left-out-skill-profile-on");
+  await leftOut("turning another profile on");
+  assert.deepEqual(await states(), ["true", "true"]);
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+  await leftOut("turning the profile that holds the skill off");
+  assert.deepEqual(await states(), ["false", "true"]);
+  await page.getByRole("button", { name: "Profile actions" }).click();
+  await page.getByRole("menuitem", { name: "Turn off all profiles" }).click();
+  await click(page, "Turn off profiles");
+  await leftOut("turning all profiles off");
+  assert.deepEqual(await states(), ["false", "false"]);
+
+  await tab(page, "Installed");
+  const toggle = page.locator("[data-skill-key]").filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ });
+  await toggle.click();
+  await leftOut("switching another skill off");
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  await toggle.click();
+  await leftOut("switching another skill on");
+  assert.equal(await toggle.getAttribute("aria-checked"), "true");
+  await page.getByRole("button", { name: "Skill actions" }).click();
+  await page.getByRole("menuitem", { name: "Turn off all skills" }).click();
+  await click(page, "Turn off skills");
+  await leftOut("turning all skills off");
+  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+
+  await tab(page, "Settings");
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  await shot(page, "left-out-skill-restore");
+  await leftOut("restoring the settings");
+  assert.equal(fs.readFileSync(settings, "utf8"), original, "restore puts Claude Code's settings back");
+});
+
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
 // clipboard is the system's, so its check runs only on Linux with an X display of the test's own named in
 // PACKDECK_TEST_DISPLAY (such as a scratch Xvfb). The platform guard keeps a display variable left over on Windows or

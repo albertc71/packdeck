@@ -556,11 +556,11 @@ export function canonicalFileIdentity(
     if (isSymlink) symlinkTarget = realPath;
     const stat = fs.statSync(realPath);
     if (!stat.isFile()) {
-      warnings.push({ code: "unreadable-path", harness, path: filePath, message: `${filePath} is not a regular file` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} is not a regular file` });
       return null;
     }
     if (stat.size > MAX_FILE_BYTES) {
-      warnings.push({ code: "unreadable-path", harness, path: filePath, message: `${filePath} exceeds the deduplication file size limit` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} exceeds the deduplication file size limit` });
       return null;
     }
     const bytes = fs.readFileSync(realPath);
@@ -570,7 +570,7 @@ export function canonicalFileIdentity(
     return { realPath, sha256: hash.digest("hex"), isSymlink, ...(symlinkTarget ? { symlinkTarget } : {}) };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    warnings.push({
+    pushWarningOnce(warnings, {
       code: isSymlink && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
       harness,
       path: filePath,
@@ -609,12 +609,12 @@ export function canonicalSkillIdentity(
     realRoot = fs.realpathSync(directory);
     if (isSymlink) symlinkTarget = realRoot;
     if (!fs.statSync(realRoot).isDirectory()) {
-      warnings.push({ code: "unreadable-path", harness, path: directory, message: `${directory} is not a directory` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} is not a directory` });
       return null;
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    warnings.push({
+    pushWarningOnce(warnings, {
       code: isSymlink && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
       harness,
       path: directory,
@@ -633,7 +633,7 @@ export function canonicalSkillIdentity(
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (error) {
-      warnings.push({ code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
       return;
     }
     for (const entry of entries) {
@@ -650,7 +650,7 @@ export function canonicalSkillIdentity(
         files.push({ rel, real: full });
         if (files.length > MAX_DIR_FILES) {
           limitHit = true;
-          warnings.push({ code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
+          pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
           return;
         }
       } else if (entry.isSymbolicLink()) {
@@ -660,13 +660,13 @@ export function canonicalSkillIdentity(
           target = fs.realpathSync(full);
           stat = fs.statSync(target);
         } catch {
-          warnings.push({ code: "broken-symlink", harness, path: full, message: `${full} is a broken symbolic link` });
+          pushWarningOnce(warnings, { code: "broken-symlink", harness, path: full, message: `${full} is a broken symbolic link` });
           continue;
         }
         if (stat.isDirectory()) {
           const key = normalizePath(target);
           if (activeAncestors.has(key)) {
-            warnings.push({ code: "symlink-cycle", harness, path: full, message: `${full} forms a symbolic link cycle` });
+            pushWarningOnce(warnings, { code: "symlink-cycle", harness, path: full, message: `${full} forms a symbolic link cycle` });
             continue;
           }
           activeAncestors.add(key);
@@ -676,7 +676,7 @@ export function canonicalSkillIdentity(
           files.push({ rel, real: target });
           if (files.length > MAX_DIR_FILES) {
             limitHit = true;
-            warnings.push({ code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
+            pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
             return;
           }
         }
@@ -703,12 +703,12 @@ export function canonicalSkillIdentity(
     try {
       bytes = fs.readFileSync(item.real);
     } catch (error) {
-      warnings.push({ code: "unreadable-path", harness, path: item.real, message: `${item.real} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: item.real, message: `${item.real} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
       return null;
     }
     totalBytes += bytes.length;
     if (totalBytes > MAX_DIR_BYTES) {
-      warnings.push({ code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication total byte limit` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication total byte limit` });
       return null;
     }
     hashText(hash, item.rel);
@@ -883,6 +883,7 @@ export function readGrokCompatStateFromText(text: string): GrokCompatState {
   };
 }
 
+// The installed scan and every saved profile that holds a file each read it, and one line about it is enough.
 function pushWarningOnce(warnings: DedupeWarning[] | undefined, warning: DedupeWarning): void {
   if (!warnings) return;
   if (warnings.some((existing) => existing.code === warning.code && existing.path === warning.path && existing.message === warning.message)) return;

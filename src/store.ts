@@ -1037,7 +1037,7 @@ function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string)
   const named = pack.skills.filter((skill) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath));
   if (named.length === 0) throw new PackdeckError(`no skill ${skillName} in ${pack.id}`);
   if (named.length === 1) return named;
-  // An unreadable copy cannot be compared, so a readable one is meant. With none, publishing refuses the first by its path.
+  // An unreadable copy cannot be compared, so a readable one is meant. With none, publishing leaves the first out and names its file.
   const boundary = within?.(pack.id);
   const matches = named.filter((skill) => !unreadableCopy(skill, boundary));
   if (matches.length === 0) return [named[0]];

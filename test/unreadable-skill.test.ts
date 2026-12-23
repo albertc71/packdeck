@@ -252,3 +252,139 @@ test("whichever of six SKILL.md files cannot be read, every readable skill keeps
   assert.equal(tried, 64);
   assert.equal(denied.size, 1, "the last combination leaves one file unreadable");
 });
+
+// Intent: a profile that holds an unreadable skill must not stop other switches, All off or Restore, which say which
+// skill was left out. Bounded check of one rule on the real engine: whichever SKILL.md files cannot be read and whichever
+// profiles are on, each of these goes through, every profile's plugin holds exactly its readable skills (after Restore, no
+// other), and each skill left out is named once per profile with its file. For every combination of the three files, every action is taken from
+// every combination of the two profiles, and the steps between them are held to the same rule.
+test("whichever skills of two saved profiles cannot be read, every switch goes through, publishes the readable ones and names the rest, warning once about each file", { skip: readsEverything }, (t) => {
+  const { homes, engine, rootPath, skill } = setup(t);
+  const files = new Map([
+    ["release-notes", skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests")],
+    ["sql-tuning", skill(path.join(rootPath("claude"), "sql-tuning"), "sql-tuning", "Finds slow queries")],
+    ["deploy-checks", skill(path.join(rootPath("agents"), "deploy-checks"), "deploy-checks", "Runs the checks a deploy needs")],
+  ]);
+  skill(path.join(rootPath("claude"), "code-review"), "code-review", "Reviews a pull request for regressions");
+  engine.scan();
+  const holds: Record<string, string[]> = { Daily: ["release-notes", "sql-tuning"], Release: ["deploy-checks", "release-notes"] };
+  for (const [profile, names] of Object.entries(holds)) {
+    engine.createProfile(profile);
+    for (const name of names) engine.addToProfile(profile, name === "deploy-checks" ? "installed:agents" : "installed:claude", name);
+  }
+  const settings = path.join(homes.claude, "settings.json");
+  type State = { on: string[]; codeReview: "on" | "off" };
+  const state = (): State => ({
+    on: engine.status().profiles.filter((profile) => profile.on).map((profile) => profile.name).sort(),
+    codeReview: (fs.existsSync(settings) ? JSON.parse(fs.readFileSync(settings, "utf8")).skillOverrides?.["code-review"] : undefined) ?? "on",
+  });
+  const published = (profile: string) => {
+    const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", `pd-${profile.toLowerCase()}`);
+    const skills = (fs.readdirSync(plugin, { recursive: true }) as string[]).filter((file) => path.basename(file) === "SKILL.md");
+    return [...new Set(skills.map((file) => path.basename(path.dirname(file))))].sort();
+  };
+  const flipProfile = (name: string) => ({
+    run: (was: State) => (was.on.includes(name) ? engine.off(name) : engine.on(name)).effects,
+    next: (was: State): State => ({ ...was, on: was.on.includes(name) ? was.on.filter((item) => item !== name) : [...was.on, name].sort() }),
+  });
+  const actions: Record<string, { run: (was: State) => string[]; next: (was: State) => State }> = {
+    // First, while code-review is still on: with nothing left to switch off, no profile is written.
+    "turn all skills off": { run: () => engine.allPacksOff().effects, next: (was) => ({ ...was, codeReview: "off" }) },
+    "switch code-review": {
+      run: (was) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: was.codeReview === "off" }).effects,
+      next: (was) => ({ ...was, codeReview: was.codeReview === "off" ? "on" : "off" }),
+    },
+    "switch Daily": flipProfile("Daily"),
+    "switch Release": flipProfile("Release"),
+    "turn all profiles off": { run: () => engine.allProfilesOff().effects, next: (was) => ({ ...was, on: [] }) },
+    restore: { run: () => engine.restore(), next: () => ({ on: [], codeReview: "on" }) },
+  };
+
+  let tried = 0;
+  for (let denied = 0; denied < 2 ** files.size; denied += 1) {
+    const unreadable = [...files.keys()].filter((_, index) => denied & (1 << index));
+    let now: State = { on: ["Daily", "Release"], codeReview: "on" };
+    const step = (what: string) => {
+      const label = `${what} with ${now.on.join(" and ") || "no profile"} on, unreadable: ${unreadable.join(", ") || "none"}`;
+      let said: string[];
+      try {
+        said = actions[what].run(now);
+      } catch (error) {
+        throw new Error(`${label}: ${(error as Error).message}`);
+      }
+      now = actions[what].next(now);
+      assert.deepEqual(state(), now, label);
+      for (const [name, file] of files) {
+        const warned = said.filter((line) => line.startsWith(`Dedupe warning: ${file} could not be read (`));
+        // Restore looks for no duplicates.
+        assert.equal(warned.length, what !== "restore" && unreadable.includes(name) ? 1 : 0, `${name}, ${label}:\n${said.join("\n")}`);
+      }
+      for (const [profile, names] of Object.entries(holds)) {
+        const readable = names.filter((name) => !unreadable.includes(name));
+        const held = published(profile);
+        // Restore adds nothing to a published plugin, so a copy for an agent that lacked one waits for the next switch.
+        if (what === "restore") assert.deepEqual(held.filter((name) => !readable.includes(name)), [], `${profile}, ${label}`);
+        else assert.deepEqual(held, readable, `${profile}, ${label}`);
+        for (const [name, file] of files) {
+          const named = said.filter((line) => line.startsWith(`${profile}: left out the skill ${name} from installed:`) && line.includes(`could not read ${file} (`));
+          assert.equal(named.length, names.includes(name) && unreadable.includes(name) ? 1 : 0, `${name} in ${profile}, ${label}:\n${said.join("\n")}`);
+        }
+      }
+    };
+    // Both profiles are published whole before the files turn unreadable, and Restore, which rewrites a published plugin
+    // in place, is the first to meet the earlier copies.
+    engine.restore();
+    for (const profile of now.on) engine.on(profile);
+    const allowRead = unreadable.map((name) => denyRead(files.get(name)!));
+    step("restore");
+    for (const from of [[], ["Daily"], ["Release"], ["Daily", "Release"]]) {
+      for (const what of Object.keys(actions)) {
+        for (const profile of Object.keys(holds)) if (now.on.includes(profile) !== from.includes(profile)) step(`switch ${profile}`);
+        step(what);
+        tried += 1;
+      }
+    }
+    for (const allow of allowRead) allow();
+  }
+  assert.equal(tried, 8 * 4 * 6);
+});
+
+test("a skill left out of a saved profile is shown as not loaded, stays in the profile, and is published again once it can be read", { skip: readsEverything }, (t) => {
+  const { root, homes, engine, rootPath, skill } = setup(t);
+  const file = skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
+  skill(path.join(rootPath("claude"), "code-review"), "code-review", "Reviews a pull request for regressions");
+  engine.scan();
+  engine.createProfile("Daily");
+  for (const name of ["release-notes", "code-review"]) engine.addToProfile("Daily", "installed:claude", name);
+  // Codex gets a command as a skill of the same name, but only while no skill in the profile has that name.
+  skill(path.join(root, "team-pack", "sql-tuning"), "sql-tuning", "Finds slow queries");
+  for (const folder of ["commands", ".claude-plugin"]) fs.mkdirSync(path.join(root, "team-pack", folder));
+  fs.writeFileSync(path.join(root, "team-pack", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "team-pack" }));
+  fs.writeFileSync(path.join(root, "team-pack", "commands", "release-notes.md"), "---\ndescription: Drafts the team's release notes\n---\n\nList each merged pull request.\n");
+  engine.addToProfile("Daily", engine.add(path.join(root, "team-pack")).id);
+  engine.createProfile("Empty");
+  engine.on("Daily");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  const codexCopy = path.join(plugin, "codex-skills", "release-notes", "SKILL.md");
+  const command = path.join(plugin, "command-skills", "release-notes", "SKILL.md");
+  const text = fs.readFileSync(codexCopy, "utf8");
+  const members = () => engine.status().profiles.find((profile) => profile.name === "Daily")!.members;
+  const saved = members();
+  const loaded = () => engine.loadout().agents.find((agent) => agent.harness === "codex")!.entries
+    .filter((entry) => entry.scope === "profile")
+    .map((entry) => [entry.kind, entry.name, entry.resolution, entry.statusDetail]).sort();
+  const others = [["skill", "code-review", "active", undefined], ["skill", "sql-tuning", "active", undefined]];
+  assert.deepEqual(loaded(), [others[0], ["skill", "release-notes", "active", undefined], others[1]]);
+  assert.equal(fs.existsSync(command), false);
+
+  const allowRead = denyRead(file);
+  engine.on("Empty");
+  assert.deepEqual([fs.existsSync(codexCopy), fs.existsSync(command)], [false, true]);
+  assert.deepEqual(loaded(), [["command", "release-notes", "active", undefined], others[0], ["skill", "release-notes", "disabled", "SKILL.md could not be read"], others[1]]);
+  assert.deepEqual(members(), saved);
+
+  allowRead();
+  const { effects } = engine.off("Empty");
+  assert.deepEqual(effects.filter((line) => line.includes("left out the skill release-notes")), []);
+  assert.equal(fs.readFileSync(codexCopy, "utf8"), text);
+});
