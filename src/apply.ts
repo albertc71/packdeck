@@ -690,7 +690,17 @@ export function stillActive(home: string, homes: Homes, approvals: Approval[], i
   });
   try {
     const items = activeCopies(home, homes, approvals, inventory, profiles, undefined, run);
-    if (!restoring) return items.filter((item) => !alreadyNamed(item, skipClosed)).map(activeLine);
+    if (!restoring) {
+      const unnamed = items.filter((item) => !alreadyNamed(item, skipClosed));
+      // Compared with nothing, all a copy holds looks wrong, an approved part included, so such copies are only said not
+      // to be checked; a part on a copy's own list without a yes is a row of its own and is still named.
+      const uncompared = new Map<string, Set<string>>();
+      for (const { copy, uncompared: reason } of unnamed) if (copy !== undefined && reason !== undefined) uncompared.set(reason, (uncompared.get(reason) ?? new Set()).add(copy));
+      return [
+        ...unnamed.filter((item) => item.uncompared === undefined).map(activeLine),
+        ...[...uncompared].map(([reason, copies]) => `Packdeck could not fully check ${[...copies].join(", ")}: ${reason}`),
+      ];
+    }
     return [...restoreLines(items, unverified, unfinished, run, skipClosed), ...unfinishedLines];
   } catch (error) {
     // The audit failed, so no previously recorded cache or copy folder may be marked safe to remove.
@@ -5164,9 +5174,10 @@ export function refreshWithdrawnGrokCopies(
 // Each copy or part looked for in there would be a row of its own, there or not, and a copy may be Packdeck's own with only
 // its permissions wrong. A row for a parent folder above profile slugs names no copy.
 // Without the saved switches, a copy for a profile they decide is unverified and everything it holds is named; every other
-// profile is audited in full. Without the saved profiles that goes for every copy. Without state.json, only the homes in
-// use now are looked in, and one row, marked unlisted, says so.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[], readSettings?: SettingsReader, restore?: RestoreRun): { id: string; where: string; copy?: string; unverified?: true; unopened?: true; unlisted?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId; observed?: RestoreLeftoverObserved; closed?: ClosedPluginNotice }[] {
+// profile is audited in full. Without the saved profiles that goes for every copy. A row found by comparing a copy with
+// nothing, since what Packdeck writes there could not be worked out, holds the reason in uncompared. Without state.json,
+// only the homes in use now are looked in, and one row, marked unlisted, says so.
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[], readSettings?: SettingsReader, restore?: RestoreRun): { id: string; where: string; copy?: string; unverified?: true; unopened?: true; uncompared?: string; unlisted?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId; observed?: RestoreLeftoverObserved; closed?: ClosedPluginNotice }[] {
   const found: ReturnType<typeof activeCopies> = [];
   let marking: "antigravity" | "claude" | undefined;
   const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
@@ -5416,6 +5427,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     let whole = expected;
     let unsure: (typeof found)[number] | undefined;
     let unrecorded = false;
+    let uncompared: string | undefined;
     try {
       const { dedupe, unknown = profilesError, unrecorded: missing } = withoutSwitches(home, profile, packs, switchesError, dedupePlan.bySlug.get(slug), inventory);
       unrecorded = missing === true;
@@ -5424,7 +5436,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       whole = dedupe?.omitHooks.size ? payloads({ ...dedupe, omitHooks: new Map() }) : now;
       expected = now;
     } catch (error) {
-      unsure = { id: `what Packdeck writes for ${profile?.name ?? slug}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true };
+      uncompared = errorMessage(error);
+      unsure = { id: `what Packdeck writes for ${profile?.name ?? slug}, which it cannot work out (${uncompared})`, where: path.join(generated, slug), unverified: true, uncompared };
     }
     // Claude Code keeps the copy its first install made while the plugin stays on, so that copy's manifest falls behind on
     // any change of skills. Only the hooks, tool servers and part files the copy
@@ -5490,7 +5503,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       for (const { what, file, observed } of unexpectedPayload(copy, isGrok ? expected.grok : claude ? expectedClaude : expected.plugin, moved, { layouts: isGrok ? "grok" : "plugin", whole: isGrok ? whole.grok : whole.plugin, idle: claude === true || profile?.on !== true, closed: (file) => closedFor(file) !== undefined })) {
         const row = { id: what, where: path.join(folder, file) };
         if (unreadable.has(`${what}\0${file}`)) unread(row, file);
-        else found.push({ ...row, copy: folder, reader, ...agent, ...(observed ? { observed } : {}) });
+        else found.push({ ...row, copy: folder, reader, ...agent, ...(observed ? { observed } : {}), ...(uncompared !== undefined ? { uncompared } : {}) });
       }
       const record = source.read(PARTS_RECORD);
       if (record === null) continue;
