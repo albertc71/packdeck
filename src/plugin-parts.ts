@@ -5,7 +5,7 @@ import path from "node:path";
 import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNNERS, programKind, setsRunnerEnv, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { missingPlainly, reachedThroughLink } from "./paths.ts";
+import { missingPlainly, reachedThroughLink, routeLeaf } from "./paths.ts";
 import { isGone } from "./skills.ts";
 import { DEEPEST, WIDEST, beyondLimits, readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
@@ -179,6 +179,8 @@ export function digestOf(bytes: Buffer): string {
 export class PackReader {
   readonly filesRoot: string;
   private names = new Map<string, Set<string> | null>();
+  // Why a folder in names has no listing, by its full path.
+  private refused = new Map<string, unknown>();
   private bytes = new Map<string, Buffer | null>();
   // Why read gave null for a file that may well be there, by its full path.
   readonly unread = new Map<string, unknown>();
@@ -199,8 +201,9 @@ export class PackReader {
       this.step();
       try {
         this.names.set(folder, new Set(fs.readdirSync(folder)));
-      } catch {
+      } catch (error) {
         this.names.set(folder, null);
+        this.refused.set(folder, error);
       }
     }
     return this.names.get(folder)!;
@@ -218,14 +221,15 @@ export class PackReader {
     return true;
   }
 
-  // The error of a folder on the way to target that cannot be entered, where exact sees nothing.
-  private outOfReach(target: string): unknown {
-    try {
-      fs.lstatSync(target);
-      return null;
-    } catch (error) {
-      return ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "") ? error : null;
-    }
+  // Why exact sees nothing at target though a file or folder is or may be there: a folder on the way cannot be entered, or
+  // refuses the listing that shows how target is spelled. Null for one that is gone, is a link or is reached through one.
+  private outOfReach(target: string, kind: "isFile" | "isDirectory"): unknown {
+    const full = path.resolve(target);
+    let blocked: unknown = null;
+    const leaf = routeLeaf(full, this.filesRoot, undefined, (error) => { blocked = error; });
+    if (blocked) return ["EACCES", "EPERM"].includes((blocked as NodeJS.ErrnoException).code ?? "") ? blocked : null;
+    if (!leaf?.[kind]()) return null;
+    return [...this.refused].find(([folder]) => full.startsWith(folder + path.sep))?.[1] ?? null;
   }
 
   // A regular file within the size limit, or null.
@@ -242,7 +246,7 @@ export class PackReader {
         } catch (error) {
           if (!isGone(error)) failed = error;
         }
-      } else failed = this.outOfReach(full);
+      } else failed = this.outOfReach(full, "isFile");
       if (failed) this.unread.set(full, failed);
       this.bytes.set(full, found);
     }
@@ -283,7 +287,7 @@ export class PackReader {
   // failing whole. A reader that guards list overrides this too.
   listFolder(folder: string): fs.Dirent[] | null {
     this.step();
-    if (!this.folder(folder)) return this.outOfReach(folder) ? null : [];
+    if (!this.folder(folder)) return this.outOfReach(folder, "isDirectory") ? null : [];
     try {
       return fs.readdirSync(folder, { withFileTypes: true }).sort(byName);
     } catch {

@@ -505,14 +505,18 @@ for (const { where, kimi } of waysToSwitch) test(`${where}whichever folders of t
 });
 
 // Intent: the same ask, "each switch and Restore name what the profile lacks", in the shapes the check above leaves out.
-test("a file beside a closed folder, a skill's own folder, folders of commands or subagents and a pack's subagent that cannot be read are each named once by Restore and by a switch", { skip: readsEverything }, (t) => {
+test("a file beside a closed folder, a skill's own folder, folders of commands or subagents, a pack's subagent and what its manifest names in a folder that cannot be listed are each named once by Restore and by a switch", { skip: readsEverything }, (t) => {
   const { root, homes, engine, rootPath, write, skill } = setup(t);
   const source = path.join(root, "team-pack");
   skill(path.join(source, "skills", "sql-tuning"), "sql-tuning", "Finds slow queries");
   for (const file of ["order.md", "queries/slowest.md", "examples/join.md"]) write(path.join(source, "skills", "sql-tuning", file), "Order the statements by total time.\n");
   write(path.join(source, "commands", "deploy.md"), "---\ndescription: Deploys the branch to staging\n---\n\nDeploy the branch.\n");
   write(path.join(source, "agents", "tester.md"), "---\nname: tester\ndescription: Runs the tests a change needs\n---\n\nRun the tests.\n");
-  write(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "team-pack" }));
+  // The pack's manifest names these, so Packdeck looks for each by its path instead of finding it in a listing.
+  write(path.join(source, "ops", "rollback.md"), "---\ndescription: Puts the last release back\n---\n\nPut the last release back.\n");
+  write(path.join(source, "ops", "db", "vacuum.md"), "---\ndescription: Reclaims space in the database\n---\n\nRun vacuum on each table.\n");
+  write(path.join(source, "ops", "auditor.md"), "---\nname: auditor\ndescription: Checks who can reach production\n---\n\nList each account.\n");
+  write(path.join(source, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "team-pack", commands: ["./ops/rollback.md", "./ops/db"], agents: ["./ops/auditor.md"] }));
   const tidy = write(path.join(homes.claude, "commands", "git", "tidy.md"), "---\ndescription: Deletes merged branches\n---\n\nDelete the merged branches.\n");
   const reviewer = write(path.join(homes.claude, "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Reviews a pull request before it is merged\n---\n\nList each problem.\n");
   skill(path.join(rootPath("claude"), "code-review"), "code-review", "Reviews a pull request for regressions");
@@ -530,7 +534,7 @@ test("a file beside a closed folder, a skill's own folder, folders of commands o
   const leftOut = (said: string[]) => said.filter((line) => /^Daily: .*\bleft out\b/.test(line));
   engine.on("Daily");
   const whole = published();
-  assert.deepEqual(whole, ["agents/reviewer.md", "agents/tester.md", "command-skills/deploy/SKILL.md", "command-skills/git-tidy/SKILL.md", "commands/deploy.md", "commands/git/tidy.md", "skills/sql-tuning/SKILL.md", "skills/sql-tuning/examples/join.md", "skills/sql-tuning/order.md", "skills/sql-tuning/queries/slowest.md"]);
+  assert.deepEqual(whole, ["agents/auditor.md", "agents/reviewer.md", "agents/tester.md", "command-skills/deploy/SKILL.md", "command-skills/git-tidy/SKILL.md", "command-skills/rollback/SKILL.md", "command-skills/vacuum/SKILL.md", "commands/deploy.md", "commands/git/tidy.md", "commands/rollback.md", "commands/vacuum.md", "skills/sql-tuning/SKILL.md", "skills/sql-tuning/examples/join.md", "skills/sql-tuning/order.md", "skills/sql-tuning/queries/slowest.md"]);
 
   const inSkill = (name: string) => path.join(tuning, name);
   const cannotRead = (what: string, from: string, ...files: string[]) => ({ start: `Daily: left out ${what} from ${from}; Packdeck could not read `, files });
@@ -541,6 +545,8 @@ test("a file beside a closed folder, a skill's own folder, folders of commands o
     { close: [[denyList, tuning]], lacks: ["skills/sql-tuning/examples/join.md", "skills/sql-tuning/order.md", "skills/sql-tuning/queries/slowest.md"], says: [cannotRead("the files beside SKILL.md of the skill sql-tuning", pack.id, tuning)] },
     { close: [[denyRead, path.join(files, "agents", "tester.md")]], lacks: ["agents/tester.md"], says: [cannotRead("the subagent tester.md", pack.id, path.join(files, "agents", "tester.md"))] },
     { close: [[denyRead, path.join(files, "commands")]], lacks: ["command-skills/deploy/SKILL.md", "commands/deploy.md"], says: [{ start: `Daily: a plugin or part in ${pack.id} may be left out; Packdeck could not list commands `, files: [] }] },
+    { close: [[denyList, path.join(files, "ops")]], lacks: ["agents/auditor.md", "command-skills/rollback/SKILL.md", "command-skills/vacuum/SKILL.md", "commands/rollback.md", "commands/vacuum.md"],
+      says: [cannotRead("the command rollback.md", pack.id, path.join(files, "ops", "rollback.md")), cannotRead("the subagent auditor.md", pack.id, path.join(files, "ops", "auditor.md")), { start: `Daily: a plugin or part in ${pack.id} may be left out; Packdeck could not list ops/db `, files: [] }] },
     { close: [[denyRead, path.dirname(tidy)]], lacks: ["command-skills/git-tidy/SKILL.md", "commands/git/tidy.md"], says: [cannotRead("the command git/tidy", "installed:claude", tidy)], notOnWindows: true },
     { close: [[denyRead, path.dirname(reviewer)]], lacks: ["agents/reviewer.md"], says: [cannotRead("the subagent reviewer", "installed:claude", reviewer)], notOnWindows: true },
   ];
