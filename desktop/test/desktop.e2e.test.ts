@@ -4,6 +4,7 @@
 import { offlineArgs } from "../platform/offline.ts";
 import { exitOf, offDesktopBus, requireTestDisplay, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
 import { stallReport } from "./stall-report.ts";
+import { writeSkill } from "../scripts/media/demo-library.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -774,7 +775,7 @@ journey("desktop window drives every panel action through the shared engine", { 
   await tab(page, "Home");
   assert.equal(await profilesOn(page), "Nothing is on");
   await click(page, "Show how to tell your agents");
-  assert.match(await page.locator('[data-need="reload"]').innerText(), /Claude Code\s*run \/reload-plugins/, "restore says which agents to reload");
+  assert.match(await page.locator('[data-need="reload"]').innerText(), /Claude Code\s*Run \/reload-plugins/, "restore says which agents to reload");
   assert.equal(fs.readFileSync(claude, "utf8"), original, "restore puts Claude Code's settings back");
   await shot(page, "after-restore");
 
@@ -1395,6 +1396,80 @@ journey("a hook or command folder the app cannot open is named on every tab whil
   } finally {
     reopen();
   }
+});
+
+// The approved plan's limits for a calm window, read from what the person can see in it.
+const calm = (page: Page) => page.evaluate(() => {
+  const seen = (box: DOMRect) => box.width > 1 && box.height > 1 && box.bottom > 0 && box.top < innerHeight;
+  const presses = [...document.querySelectorAll("button, a[href], input, select, textarea, summary")]
+    .filter((node) => seen(node.getBoundingClientRect()) && !node.closest('[aria-hidden="true"], [inert]')).length;
+  const sizes = new Set<number>(), walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    if (node.textContent!.trim() && seen(range.getBoundingClientRect()) && !node.parentElement!.closest(".sr-only, script, style")) sizes.add(parseFloat(getComputedStyle(node.parentElement!).fontSize));
+  }
+  return { presses, sizes: [...sizes].sort((a, b) => a - b), wide: document.documentElement.scrollWidth > innerWidth };
+});
+
+journey("the first minute shares installed skills by keyboard alone, and the first screen and Home stay calm", { timeout: 120_000 + 3 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  writeSkill(env.PACKDECK_CLAUDE_SKILLS, "commit-message", "Writes a clear commit message from the staged changes.");
+  writeSkill(env.PACKDECK_CODEX_SKILLS, "api-review", "Reviews an HTTP API change for anything that breaks existing callers.");
+  const { page } = await launch(root, env);
+  await page.setViewportSize({ width: 1180, height: 760 });
+  const steady = async (most: number) => {
+    await idle(page);
+    for (const width of [1180, 760]) {
+      await page.setViewportSize({ width, height: 760 });
+      await settled(page);
+      const { presses, sizes, wide } = await calm(page);
+      assert.ok(presses <= most, `${presses} things to press at ${width} px, at most ${most}`);
+      assert.ok(sizes[0] >= 12 && sizes.length <= 6, `text sizes at ${width} px: ${sizes}`);
+      assert.equal(wide, false, `nothing is cut off at ${width} px`);
+    }
+    await page.setViewportSize({ width: 1180, height: 760 });
+  };
+  const save = page.getByRole("button", { name: "Save my current setup", exact: true });
+  await save.waitFor();
+  await steady(12);
+
+  // Escape closes a dialog and gives the keyboard back to the button that opened it.
+  await page.locator('[data-focus-key="other-ways"]').focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("dialog", { name: "Other ways to start" }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.activeElement?.getAttribute("data-focus-key") === "other-ways");
+
+  const claude = path.join(root, "claude", "settings.json"), before = fs.readFileSync(claude, "utf8");
+  await save.focus();
+  await page.keyboard.press("Enter");
+  const turnOn = page.locator('[data-focus-key="first-turn-on"]:enabled');
+  await turnOn.waitFor();
+  assert.equal(fs.readFileSync(claude, "utf8"), before, "the preview writes nothing");
+  await steady(12);
+  await turnOn.focus();
+  await page.keyboard.press("Enter");
+  await page.getByTestId("first-done").waitFor();
+  assert.notEqual(fs.readFileSync(claude, "utf8"), before);
+  await shot(page, "first-minute");
+  await page.getByRole("button", { name: "Done", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await profileSwitch(page, "Current setup").waitFor();
+  await steady(20);
+
+  // Undo is reached by keyboard too, and a person who asked for less motion sees none.
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await profileSwitch(page, "Current setup").focus();
+  await page.keyboard.press("Space");
+  await page.locator('[data-focus-key="undo"]').waitFor();
+  const moving = await page.evaluate(() => document.getAnimations().filter((item) => Number(item.effect?.getComputedTiming().duration) > 1).map((item) => (item as CSSAnimation).animationName ?? (item as CSSTransition).transitionProperty));
+  assert.deepEqual(moving, []);
+  await page.locator('[data-focus-key="undo"]').focus();
+  await page.keyboard.press("Enter");
+  await idle(page);
+  assert.equal(await profilesOn(page), "1 profile on");
 });
 
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
