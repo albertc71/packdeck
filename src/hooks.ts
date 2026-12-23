@@ -22,6 +22,7 @@ import { programKind } from "./checks.ts";
 import { publicHookRecord } from "./hook-env.ts";
 import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt, leftOutItem, leftOutSwitch, outermostClosed, refuseLeftOut, reportClosedEntry, type ClosedFolder } from "./closed-folders.ts";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
+import { COPY_HARNESSES } from "./copy-switches.ts";
 import {
   antigravityPluginEnabled,
   antigravityRuns,
@@ -4279,6 +4280,7 @@ interface LoadedPackHooks {
   loaded: Map<string, { harness: HarnessId; slug: string; standsBy?: string }[]>;
   // A missing hook is only known to be left out once the profile's hook file has been inspected.
   inspected: Map<HarnessId, Set<string>>;
+  unread: HarnessId[];
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
   held: Map<HarnessId, { slug: string; folder: string; profile?: Profile; skillFolder?: string; identity: CanonicalIdentity; stale?: boolean; canReplace: (plan: HookDedupePlan) => boolean }[]>;
 }
@@ -4313,7 +4315,8 @@ function loadedPackHooks(
   const closedSkills: LoadedPackHooks["closedSkills"] = new Map();
   const uncheckedSkills = new Set<string>();
   let unknownSkillHook = false;
-  const { profiles } = readProfiles(home);
+  const { profiles, error } = readProfiles(home);
+  if (error) return { loaded, inspected, held, unread: COPY_HARNESSES.filter((harness) => !homes.inactiveAgents?.includes(harness)), closedSkills, uncheckedSkills, unknownSkillHook };
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   const readPlainJson = (file: string): { state: "missing" } | { state: "invalid" } | { state: "ok"; value: Record<string, unknown> } => {
     try {
@@ -4497,7 +4500,7 @@ function loadedPackHooks(
       }
     }
   }
-  return { loaded, inspected, held, closedSkills, uncheckedSkills, unknownSkillHook };
+  return { loaded, inspected, held, unread: [], closedSkills, uncheckedSkills, unknownSkillHook };
 }
 
 export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", "antigravity", "grok"];
@@ -4765,7 +4768,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, uncheckedSkills, unknownSkillHook }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan?: HookDedupePlan): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, unread, uncheckedSkills, unknownSkillHook }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan?: HookDedupePlan): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -4785,6 +4788,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
       if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
       return isActiveStatus(s.status);
     }).map((s) => s.harness);
+  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) => s.status === "allowed" && unread.includes(s.harness)).map((s) => s.harness);
   const active = records.filter(isActive);
   const oldCodexCopies = (held.get("codex") ?? []).filter((copy) => copy.stale);
   // Many loaded entries can share one plugin folder. Reuse the digest across both comparisons in this scan only.
@@ -4889,6 +4893,8 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
       return [reading, beside.filter((other) => other.id !== hook.id && sameContent(read(hook, reading), read(other, reading)))];
     }));
     const hookIds = [...new Set([...same.values()].flat().map((other) => other.id))];
+    const matching = (harness: HarnessId, agents: typeof runsIn) =>
+      same.get(readingOf(harness))!.filter((other) => agents(other).includes(harness)).map((other) => other.rootId);
     const matchingCopies = (harness: HarnessId) => {
       const copies = held.get(harness);
       if (!copies) return [];
@@ -4898,16 +4904,16 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
       return copies.filter((copy) => sameContent(own, copy.identity) || matchesEmitted(hook, copy));
     };
     const loadedFrom = (harness: HarnessId): string[] => {
-      const from = same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)).map((other) => other.rootId);
+      const from = matching(harness, runsIn);
       // Only name plugin copies as a fallback for personal hooks. A pack row already represents its own copies.
       if (from.length > 0 || hook.sourceKind === "library") return from;
       return matchingCopies(harness).map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
     };
-    const alsoIn = (mine: HarnessId[]) => {
-      const found = mine.map((harness) => ({ harness, from: loadedFrom(harness) })).filter(({ from }) => from.length > 0);
+    const alsoIn = (mine: HarnessId[], possible?: typeof runsIn) => {
+      const found = mine.map((harness) => ({ harness, from: possible ? matching(harness, possible) : loadedFrom(harness) })).filter(({ from }) => from.length > 0);
       return { harnesses: found.map(({ harness }) => harness), from: [...new Set(found.flatMap(({ from }) => from))].join(", ") };
     };
-    const running = runsIn(hook);
+    const running = runsIn(hook), may = mayRunIn(hook);
     const twice = alsoIn(running);
     // hookIds combines matches across agents. Only a copy that contributes to this agent's warning can clear a load.
     if (plan && twice.harnesses.some((harness) => {
@@ -4962,11 +4968,13 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
     const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);
     const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
     const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));
+    const perhaps = may.length > 0 ? alsoIn(may, (other) => [...runsIn(other), ...mayRunIn(other)]) : alsoIn(running, mayRunIn);
     const elsewhere = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length === 0));
     const unchecked = running.includes("claude")
       ? same.get("claude")?.some((other) => uncheckedSkills.has(other.id)) || (unknownSkillHook && hook.sourceKind !== "library" && !isHookFile(hook))
       : uncheckedSkills.has(hook.id);
-    if (unchecked && !twice.harnesses.length) {
+    // Unread profiles already leave a second run open, and opening the skill's folder alone would not settle that.
+    if (unchecked && !twice.harnesses.length && !perhaps.harnesses.length) {
       hook.duplicateStatus = {
         status: "check-incomplete", harnesses: ["claude"], hookIds,
         detail: "Packdeck could not check whether Claude Code loads this hook from a skill in a profile plugin.",
@@ -4977,9 +4985,11 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
       ? { status: "active-duplicate", harnesses: twice.harnesses, hookIds, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
       : standby.harnesses.length > 0
         ? { status: "standby-duplicate", harnesses: standby.harnesses, hookIds, detail: `Stands by in ${standby.harnesses.join(", ")}, where the same hook is already active from ${standby.from}: runs only if the agent cannot find ${program}` }
-        : elsewhere.harnesses.length > 0
-          ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
-          : { status: "unique" };
+        : perhaps.harnesses.length > 0
+          ? { status: "possible-duplicate", harnesses: perhaps.harnesses, hookIds, detail: `Packdeck could not read your profiles to tell whether both this hook and the same one from ${perhaps.from} run in ${perhaps.harnesses.join(", ")}` }
+          : elsewhere.harnesses.length > 0
+            ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
+            : { status: "unique" };
     if (oldCodexCopies.length && twice.harnesses.includes("codex")) {
       const identity = comparedBy(hook, parts.get(hook.id), hookHome(hook).everywhere, hook.matcher);
       const oldSlugs = [...new Set(oldCodexCopies.filter((copy) => sameContent(copy.identity, identity)).map((copy) => copy.slug))];

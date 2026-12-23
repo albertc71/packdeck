@@ -3721,10 +3721,14 @@ export function loadedPlugins(
   formerParts: "hooks" | "all" = "all",
 ): { plugins: LoadedPlugin[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
-  const state = readState(home).state;
-  const recordedGrokSlugs = Object.keys(state.grokPlugins ?? {})
-    .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
-    .map((dest) => path.basename(dest));
+  const { state, error: stateError } = readState(home);
+  // Only state.json tells Packdeck's folders from someone else's. While it cannot be read, each folder there by a profile's
+  // name counts, since Grok Build loads it whoever put it there.
+  const recordedGrokSlugs = stateError
+    ? profiles.map((profile) => pluginSlug(profile.name)).filter((slug) => fs.existsSync(path.join(grokPluginsDir, slug)))
+    : Object.keys(state.grokPlugins ?? {})
+      .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
+      .map((dest) => path.basename(dest));
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings, unopened);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
   const config = path.join(homes.gemini, "config.json");

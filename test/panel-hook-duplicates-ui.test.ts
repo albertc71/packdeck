@@ -2,7 +2,9 @@
 // call it unique, and offer Deduplicate only where it changes something. That holds too where the settings name the
 // script through the home folder, which gives the pair two fingerprints, where Antigravity's settings give a tool
 // Antigravity's own name (while an event Antigravity lacks is never marked as active in Antigravity), and where both
-// start the script directly, which Deduplicate used to leave running twice.
+// start the script directly, which Deduplicate used to leave running twice. While profiles.json cannot be read they say
+// that both may run, rather than guessing that the pack's copy is not loaded (VISION.md: "Failures are named, never
+// guessed").
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";

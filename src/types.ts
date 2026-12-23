@@ -204,10 +204,12 @@ export interface HarnessEntityState {
   mode: EntityToggleMode;
 }
 
-// inactive-duplicate marks an approved pack hook no plugin loads for the agents that already run the same hook, and
-// standby-duplicate one that their plugins hold but that runs only where the agent cannot find its script's program.
+// inactive-duplicate marks an approved pack hook no plugin loads for the agents that already run the same hook,
+// standby-duplicate one that their plugins hold but that runs only where the agent cannot find its script's program, and
+// possible-duplicate hooks of which one is an approved pack hook while profiles.json cannot be read to tell whether
+// a plugin loads it.
 // A check-incomplete hook may run twice: Packdeck could not read a skill in Claude Code's copy.
-export type DuplicateStatusKind = "unique" | "check-incomplete" | "active-duplicate" | "standby-duplicate" | "inactive-duplicate" | "shadowed" | "symlink-alias";
+export type DuplicateStatusKind = "unique" | "check-incomplete" | "active-duplicate" | "standby-duplicate" | "inactive-duplicate" | "possible-duplicate" | "shadowed" | "symlink-alias";
 
 export interface DuplicateStatus {
   status: DuplicateStatusKind;
