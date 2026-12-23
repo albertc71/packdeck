@@ -449,7 +449,9 @@ async function on(page: Page, name: string): Promise<boolean> {
 }
 
 // On a private display, run only independent profiles together. Copy needs exclusive
-// focus, and the quit-during-sign-in check must not share port 1455 with Settings.
+// focus, the quit-during-sign-in check must not share port 1455 with Settings, and
+// the check that points at a skill loses Playwright's pointer to the display's own
+// when another window opens or closes.
 // Register those as ordinary top-level tests, outside the concurrent suite.
 // The concurrent suite reads this list once, at the end of this file, and node:test runs a describe callback as soon as
 // it is declared, so a journey declared after it would never register. journey() refuses one in either display mode.
@@ -1932,7 +1934,7 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
 
 // User request (fewer controls on Skills): a skill shows its name, description and one switch. The tick box and Test show
 // when someone points at the skill or reaches it by keyboard, in space kept for them; the rest is in its inspector.
-journey("a skill shows its tick box and Test only when pointed at or reached by keyboard, and nothing moves", { timeout: 120_000 + 2 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+test("a skill shows its tick box and Test only when pointed at or reached by keyboard, and nothing moves", { timeout: 120_000 + 2 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-quiet-");
   const env = scratch(root);
   for (const name of ["commit-message", "release-notes"]) {
