@@ -133,7 +133,9 @@ test("bounded check: no change replaces a switches.json that is not a list, each
 
 // The other half of rule 3's promise: what a withdrawal cannot rewrite, it names.
 test("a yes taken back stays only in a plugin the switches decide, which is named with the part and the file", (t) => {
-  const { engine, pack, part, hook, switches, at, runs, saveCopy } = hookedLibrary(t);
+  const { engine, homes, pack, part, hook, switches, at, runs, saveCopy } = hookedLibrary(t);
+  const server = engine.mcpServers().find((item) => item.packId === pack.id)!;
+  engine.allowPart(server.id, server.approvalHash!);
   engine.createProfile("Checks");
   engine.addToProfile("Checks", pack.id, undefined, undefined, { kind: "hook", memberId: hook("Stop").id });
   engine.on("Checks");
@@ -142,9 +144,13 @@ test("a yes taken back stays only in a plugin the switches decide, which is name
   fs.writeFileSync(switches, "{}\n");
   const { effects } = engine.denyPart(part("Stop").id);
   assert.deepEqual([runs("pd-daily"), runs("pd-checks")], [["Stop"], []]);
-  const daily = at("generated", "marketplace", "plugins", "pd-daily");
-  assert.ok(effects.includes(`Packdeck left ${daily} as it is: ${NOT_A_LIST}`), effects.join("\n"));
-  assert.ok(effects.some((line) => line.includes(part("Stop").id) && line.includes(daily)), effects.join("\n"));
+  const own = (slug: string) => at("generated", "marketplace", "plugins", slug), daily = own("pd-daily"), grok = path.join(homes.grok, "plugins", "pd-daily");
+  // The approved tool server in the same plugin is not named.
+  assert.deepEqual(effects.filter((line) => line.includes(daily) || line.includes(grok)), [
+    `Packdeck left ${daily} as it is: ${NOT_A_LIST}`,
+    ...[daily, grok].map((folder) => `${part("Stop").id} is still in ${folder}; remove that copy or reinstall the plugin there to take it out`),
+    `Packdeck could not fully check ${daily}, ${grok}, ${own("pd-review")}: ${NOT_A_LIST}`,
+  ]);
   // Once the file is repaired, any switch takes the hook out.
   fs.writeFileSync(switches, "[]\n");
   engine.off("Checks");
