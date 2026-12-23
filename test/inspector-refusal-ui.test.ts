@@ -49,7 +49,13 @@ async function open(t: import('node:test').TestContext, answer?: Parameters<type
     await idle();
   };
   const alerts = () => [...drawer()!.querySelectorAll('[role="alert"]')].map(alert => alert.textContent).join('\n');
-  return { ...panel, files: { agent, command, config, script: path.join(dir, 'packdeck', 'library', 'guard-pack', 'files', 'scripts', 'check.mjs') }, inspect, press, alerts };
+  // Each copy waits here until the test ends it, as the clipboard may answer late or refuse.
+  const writes: Array<{ finish: () => void; fail: () => void }> = [];
+  Object.defineProperty(panel.dom.window.navigator, 'clipboard', { configurable: true, value: {
+    writeText: () => new Promise<void>((resolve, reject) => { writes.push({ finish: resolve, fail: () => reject(new Error('Document is not focused.')) }); }),
+  } });
+  const end = async (copy: number, how: 'finish' | 'fail') => { writes[copy]![how](); for (let i = 0; i < 3; i++) await panel.tick(); };
+  return { ...panel, files: { agent, command, config, script: path.join(dir, 'packdeck', 'library', 'guard-pack', 'files', 'scripts', 'check.mjs') }, inspect, press, alerts, end };
 }
 
 test('the inspector says why a change made in it was refused', async t => {
@@ -112,4 +118,75 @@ test('a refused change keeps its reason to its own inspector and only until the 
   await until('the next press ends', () => doc.querySelector('#app[aria-busy=false]'));
   assert.equal(alerts(), '');
   assert.deepEqual(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.members.map(m => m.skillName), ['blast-radius']);
+});
+
+// The defect: a copy that failed in the hook, subagent or MCP server inspector said so only on the page behind it, where
+// the inspector's backdrop blurs it, so the button seemed to do nothing.
+test('the hook, subagent and MCP server inspectors say when a copy from them failed', async t => {
+  const { doc, button, inspect, press, alerts, end } = await open(t);
+  const hook = '[data-focus-key^="hook-review:"]';
+  const section = (key: string) => doc.querySelector<HTMLElement>(`.inspector-drawer [data-focus-key="${key}"]`)!.click();
+
+  await inspect('hooks', hook);
+  section('inspector-tab:source');
+  await press('Copy');
+  await end(0, 'fail');
+  assert.match(alerts(), /Couldn’t copy to the clipboard/, 'the hook inspector');
+  button('Close inspector').click();
+
+  await inspect('hooks', hook);
+  section('inspector-tab:test-run');
+  await press('Run test');
+  await press('Copy');
+  await end(1, 'fail');
+  assert.match(alerts(), /Couldn’t copy to the clipboard/, 'the hook inspector, for the output of a test run');
+  button('Close inspector').click();
+
+  await inspect('agents', '[data-focus-key^="agent-inspect:"][title="code-reviewer"]');
+  await press('Copy prompt');
+  await end(2, 'fail');
+  assert.match(alerts(), /Couldn’t copy to the clipboard/, 'the subagent inspector');
+  button('Close inspector').click();
+
+  await inspect('mcp', '[data-mcp-id="codex:mcp:docs"]');
+  section('mcp-tab:config');
+  await press('Copy');
+  await end(3, 'fail');
+  assert.match(alerts(), /Couldn’t copy to the clipboard/, 'the MCP server inspector');
+});
+
+test('a failed copy is named only for the latest copy in its own inspector, and leaves a refusal in view', async t => {
+  const { files, doc, button, inspect, press, alerts, end } = await open(t);
+  await inspect('hooks', '[data-focus-key^="hook-review:"]');
+  await press('Approve', () => fs.appendFileSync(files.script, '// changed\n'));
+  doc.querySelector<HTMLElement>('[data-focus-key="inspector-tab:source"]')!.click();
+  await press('Copy');
+  const copy = [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button')].find(b => b.textContent === 'Copy')!;
+  await end(0, 'fail');
+  assert.match(alerts(), /changed since it was shown; list it again[^]*Couldn’t copy/, 'the refusal stays beside the failed copy');
+
+  copy.click();
+  await end(1, 'finish');
+  assert.equal(copy.textContent, 'Copied');
+  assert.doesNotMatch(alerts(), /Couldn’t copy/, 'a copy that works clears the failure');
+  assert.match(alerts(), /changed since it was shown; list it again/, 'and leaves the refusal');
+
+  copy.click();
+  await end(2, 'fail');
+  assert.match(alerts(), /Couldn’t copy/);
+  assert.equal(copy.textContent, 'Copy', 'a failed copy takes back an earlier Copied');
+
+  copy.click();
+  copy.click();
+  await end(4, 'finish');
+  await end(3, 'fail');
+  assert.equal(copy.textContent, 'Copied', 'an earlier copy that fails late leaves the later result');
+  assert.doesNotMatch(alerts(), /Couldn’t copy/);
+
+  copy.click();
+  await end(5, 'fail');
+  assert.match(alerts(), /Couldn’t copy/);
+  button('Close inspector').click();
+  await inspect('agents', '[data-focus-key^="agent-inspect:"][title="code-reviewer"]');
+  assert.equal(alerts(), '', 'another item opens without the earlier failure');
 });
