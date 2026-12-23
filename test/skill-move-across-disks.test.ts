@@ -40,18 +40,21 @@ const under = (folder: string) => fs.existsSync(folder) ? (fs.readdirSync(folder
 const whole = [".git/config", "SKILL.md", "templates/minor.md"];
 
 // What keeps a skill's folder where it is: puts it there, and returns what the message must name and how to take it away.
-type Obstacle = (folder: string, place: string) => { named: string[]; more?: boolean; clear: () => void };
+// One the scan already meets keeps the folder in place before any move, and its message starts with that reason instead.
+type Obstacle = (folder: string, place: string) => { named: string[]; more?: boolean; met?: string; clear: () => void };
 const deny = (...files: string[]): Obstacle => (folder) => {
   const named = files.map((file) => path.join(folder, file));
   const allow = named.map(denyRead);
   return { named, more: files.length > 1, clear: () => allow.forEach((undo) => undo()) };
 };
+const metByScan = (met: string, file: string): Obstacle => (...at) => ({ ...deny(file)(...at), met });
 const obstacles: Record<string, Obstacle | undefined> = {
   nothing: undefined,
   "an unreadable file": deny("templates/minor.md"),
   "two unreadable files, one where the scan does not look": deny(".git/config", "templates/minor.md"),
-  "a folder that cannot be opened": deny("templates"),
-  "a SKILL.md that cannot be read": deny("SKILL.md"),
+  "a folder that cannot be opened": metByScan("Packdeck could not open", "templates"),
+  "a folder that cannot be opened where the scan does not look": deny(".git"),
+  "a SKILL.md that cannot be read": metByScan("Packdeck could not read", "SKILL.md"),
   "the partial copy an earlier version left": (_, place) => {
     fs.mkdirSync(place, { recursive: true });
     fs.writeFileSync(path.join(place, "SKILL.md"), "partial");
@@ -69,9 +72,9 @@ const obstacles: Record<string, Obstacle | undefined> = {
 // Bounded check of one rule on the real engine: whatever keeps the folders of two skills from being copied to another
 // disk, All off, a whole pack and several picked skills go through, also when they can change nothing. Each skill in the
 // way stays on, whole and in place, and is named once with what was in the way and the agents that still load it, or, when
-// its SKILL.md cannot be read, as left alone. Every other one is moved whole, and nothing else is in Packdeck's folder. A
-// switch of one skill that can change nothing says the same as an error. Every pair of obstacles is tried with every
-// action, once where Codex's settings also switch the skills and once where only moving the folder does.
+// the scan already met what is in the way, by that file or folder. Every other one is moved whole, and nothing else is in
+// Packdeck's folder. A switch of one skill that can change nothing says the same as an error. Every pair of obstacles is
+// tried with every action, once where Codex's settings also switch the skills and once where only moving the folder does.
 for (const { packId, agents, readers } of [
   { packId: "installed:agents", agents: ["codex", "kimi", "opencode"], readers: "Kimi Code CLI and OpenCode" },
   { packId: "installed:cursor", agents: ["cursor"], readers: "Cursor" },
@@ -116,12 +119,12 @@ for (const { packId, agents, readers } of [
       } else said = run().effects;
 
       for (const name of names) {
-        const lines = said.filter((line) => line.startsWith(`${name} stays on for `) || line.startsWith(`Packdeck could not read ${path.join(skills, name)}`));
+        const lines = said.filter((line) => [`${name} stays on for `, ...["read", "open"].map((verb) => `Packdeck could not ${verb} ${path.join(skills, name)}`)].some((start) => line.startsWith(start)));
         assert.equal(lines.length, staying.includes(name) ? 1 : 0, `${name}, ${label}:\n${said.join("\n")}`);
         if (!staying.includes(name)) continue;
-        const { named, more } = met.get(name)!;
+        const { named, more, met: reason } = met.get(name)!;
         const kept = action.endsWith("for one agent") ? (id === "agents" ? "Kimi Code CLI" : "Cursor") : readers;
-        assert.ok(lines[0].startsWith(locked(name) ? `Packdeck could not read ${named[0]} (` : `${name} stays on for ${kept}: `), `${label}: ${lines[0]}`);
+        assert.ok(lines[0].startsWith(reason ? `${reason} ${named[0]} (` : `${name} stays on for ${kept}: `), `${label}: ${lines[0]}`);
         assert.ok(named.some((file) => lines[0].includes(file)), `${label}: ${lines[0]}`);
         assert.equal(lines[0].includes(" and 1 more, "), Boolean(more), `${label}: ${lines[0]}`);
       }
