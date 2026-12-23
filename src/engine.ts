@@ -62,7 +62,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, listSkillFiles, readSkillFile } from "./skills.ts";
+import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unreadableDetail } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -97,6 +97,7 @@ import {
   saveTags,
   saveTagsYielding,
   profileSkills,
+  recordedName,
   rootSkills,
   saveProfiles,
   saveSwitches,
@@ -192,7 +193,8 @@ export type CurrentStateOmissionReason =
   | "duplicate-skill-name"
   | "unsupported-subagent"
   | "unsupported-command"
-  | "unapproved-part";
+  | "unapproved-part"
+  | "unreadable-skill";
 
 export interface CurrentStateIncludedItem {
   kind: ProfileMemberKind;
@@ -889,6 +891,8 @@ export function openEngine(options: EngineOptions) {
     return new PackdeckError(`Packdeck found no ${display} folder on this computer, so it does not switch skills for ${display}`);
   };
   const noReader = (name: string) => new PackdeckError(`no agent Packdeck found on this computer reads ${name}, so there is nothing to switch`);
+  // One line for each skill a switch of several leaves out because its file could not be read.
+  const leftOut = (items: InstalledSkillView[]) => [...new Set(items.filter((item) => item.unreadable).map((item) => `${unreadableDetail(item)}.`))];
   // The selection and the move share the first lookup. Later inventory checks can veto a switch,
   // but cannot substitute a new folder for the one the switch selected.
   const switchLookup = () => {
@@ -981,6 +985,7 @@ export function openEngine(options: EngineOptions) {
         inactiveHintForHarness: (harnessId) => {
           const label = getTerminalHarnessSpec(harnessId).label;
           if (installedMatch.quarantined) return "This skill is currently quarantined; re-enable it so the CLI can load it.";
+          if (installedMatch.unreadable) return `${unreadableDetail(installedMatch)}.`;
           const st = installedMatch.states.find((item) => item.harness === harnessId);
           if (st && st.status !== "on" && st.status !== "custom-external") {
             return `This skill is currently off for ${label}; switch it on so the CLI can load it.`;
@@ -1646,7 +1651,7 @@ export function openEngine(options: EngineOptions) {
       const quarantine = loadQuarantine(options.home);
       const missing = absentAgents(homes);
       // Read-only scan: rootSkills inspects folders without writing pack.json or retiring inventories.
-      const installedRaw = homes.skillRoots.flatMap((root) => rootSkills(root, quarantine));
+      const installedRaw = homes.skillRoots.flatMap((root) => rootSkills(root, quarantine, { knownName: recordedName(options.home, root) }));
       const installedInventory = buildInstalledInventory(homes, options.home, installedRaw, missing);
       const allHooks = scanHooks(homes, options.home);
       const allAgents = scanAgents(homes, options.home);
@@ -1732,6 +1737,10 @@ export function openEngine(options: EngineOptions) {
       );
       for (const item of sortedInstalled) {
         if (item.system || item.quarantined) continue;
+        if (item.unreadable) {
+          omitted.push({ reason: "unreadable-skill", kind: "skill", name: item.name, detail: `${unreadableDetail(item)}.` });
+          continue;
+        }
         const onStates = item.states.filter((s) => s.status === "on" || s.status === "custom-external");
         const offStates = item.states.filter((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined");
         if (onStates.length === 0) continue;
@@ -2113,6 +2122,7 @@ export function openEngine(options: EngineOptions) {
       if (pack.id.startsWith("installed:")) {
         const lookup = switchLookup();
         const inventory = lookup.inventory().filter((item) => item.packId === packId);
+        const unread = leftOut(inventory.filter((item) => item.states.length && (enabled || !item.system)));
         const targets = inventory.filter((item) => {
           if (!enabled && item.system) return false;
           if (enabled && !item.states.length && item.quarantined) return true;
@@ -2122,11 +2132,12 @@ export function openEngine(options: EngineOptions) {
               : s.status === "on" || s.status === "custom-external"),
           );
         });
-        if (targets.length === 0) return { clashes: clashes(options.home), effects: [], commands: [] };
-        return engine.toggleInstalledMany({
+        if (targets.length === 0) return { clashes: clashes(options.home), effects: unread, commands: [] };
+        const report = engine.toggleInstalledMany({
           items: targets.map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" })),
           enabled,
         }, lookup);
+        return { ...report, effects: [...report.effects, ...unread] };
       }
       if (pack.libraryOnly) throw new PackdeckError(`${packId} is available in the library only`);
       const changed = pack.skills
@@ -2143,9 +2154,13 @@ export function openEngine(options: EngineOptions) {
       const installedItems = inventory
         .filter((item) => !item.system && item.states.some((s) => s.canToggle && (s.status === "on" || s.status === "custom-external")))
         .map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" as const }));
-      const installedReport = installedItems.length > 0
+      const unread = leftOut(inventory.filter((item) => item.states.length && !item.system));
+      const switched = installedItems.length > 0
         ? engine.toggleInstalledMany({ items: installedItems, enabled: false }, lookup)
         : null;
+      const installedReport = unread.length > 0
+        ? { clashes: clashes(options.home), commands: [], ...switched, effects: [...(switched?.effects ?? []), ...unread] }
+        : switched;
       const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
       const libraryOff = libraryPacks.flatMap((p) =>
         p.skills.filter((s) => !s.system).map((s) => ({ name: s.name, packId: p.id, enabled: false })),
@@ -2505,6 +2520,7 @@ export function openEngine(options: EngineOptions) {
       const missing = absentAgents(options.homes);
       for (const req of items) if (req.harness && req.harness !== "all" && missing.has(req.harness)) throw notFound(req.harness);
       const ops: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId; enabled: boolean }> = [];
+      const asked: InstalledSkillView[] = [];
       for (const req of items) {
         const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
         if (!item) continue;
@@ -2513,10 +2529,9 @@ export function openEngine(options: EngineOptions) {
           ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, enabled: true });
           continue;
         }
-        const states = req.harness && req.harness !== "all"
-          ? item.states.filter((s) => s.harness === req.harness && s.canToggle)
-          : item.states.filter((s) => s.canToggle);
-        for (const s of states) {
+        const states = req.harness && req.harness !== "all" ? item.states.filter((s) => s.harness === req.harness) : item.states;
+        if (states.length) asked.push(item);
+        for (const s of states) if (s.canToggle) {
           ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled });
         }
       }
@@ -2526,9 +2541,10 @@ export function openEngine(options: EngineOptions) {
           if (single && !single.states.length) throw noReader(single.name);
           if (single) throw new PackdeckError(single.states[0]?.detail ?? `${single.name} is read-only`);
         }
-        return { clashes: clashes(options.home), effects: [], commands: [] };
+        return { clashes: clashes(options.home), effects: leftOut(asked), commands: [] };
       }
-      return engine.skillSwitchMany(ops, lookup);
+      const report = engine.skillSwitchMany(ops, lookup);
+      return { ...report, effects: [...report.effects, ...leftOut(asked)] };
     },
     addCustomSkillRoot(folderPath: string) {
       const resolved = path.resolve(folderPath);
@@ -4129,7 +4145,7 @@ function refreshWithdrawnApprovals(
 
 function fileHash(skill: SkillRecord): string {
   const file = path.join(skill.directory, "SKILL.md");
-  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
+  return !skill.unreadable && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
 }
 
 function validateProfileName(profiles: readonly Profile[], rawName: string, ignore?: Profile): string {

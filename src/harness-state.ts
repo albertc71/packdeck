@@ -3,6 +3,7 @@ import path from "node:path";
 import { HARNESSES } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { skillRootMeta } from "./paths.ts";
+import { unreadableDetail } from "./skills.ts";
 import { loadQuarantine, loadSwitches } from "./store.ts";
 import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
 import type {
@@ -170,6 +171,9 @@ function evaluateHarnessState(ctx: {
       mode: "quarantine",
     };
   }
+
+  // Several agents switch a skill by the name in its SKILL.md, which is only remembered or guessed here.
+  if (skill.unreadable) return { harness, status: "read-only", detail: unreadableDetail(skill), canToggle: false };
 
   const hasPackdeckSwitch = (targetHarness: HarnessId) =>
     ctx.switches.some(

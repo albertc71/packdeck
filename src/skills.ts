@@ -17,6 +17,11 @@ export interface DiscoverOptions {
   // What last holds is reused only for identical text. Each file read is put in next, so a caller that keeps next
   // alone holds nothing for a file that is gone.
   parsed?: { last: ParsedMatter; next: ParsedMatter };
+  // A SKILL.md that cannot be read stays in the list, marked, instead of failing the scan. It is never dropped: a switch
+  // refuses to move a folder that holds or is linked by another skill, and it knows only the skills listed.
+  keepUnreadable?: boolean;
+  // The name last read from a SKILL.md, by relativePath, for one that cannot be read now.
+  knownName?: (relativePath: string) => string | undefined;
 }
 
 // check runs before each folder entry and each file is looked at; staging passes its time limit.
@@ -30,18 +35,30 @@ export function discoverSkills(
 ): SkillRecord[] {
   const skills: SkillRecord[] = [];
   if (!fs.existsSync(root)) return skills;
-  for (const file of walk(root, followLinks, check, options?.observeDirectory)) {
+  for (const file of walk(root, followLinks, check, options?.observeDirectory, options?.keepUnreadable)) {
     check?.();
     if (file !== "SKILL.md" && !file.endsWith(`${path.sep}SKILL.md`)) continue;
     const directory = path.dirname(file);
-    const text = readHead(file, SKILL_MD_BYTES);
-    const known = options?.parsed?.last.get(file);
-    const matter = known?.text === text ? known.matter : readFrontMatter(text);
-    options?.parsed?.next.set(file, { text, matter });
     const folderName = path.basename(directory);
-    const name = frontMatterText(matter, "name") ?? folderName;
-    const skillAuthor = frontMatterText(matter, "author") ?? author;
     const relativePath = path.relative(root, directory).split(path.sep).join("/") || ".";
+    let name: string;
+    let skillAuthor = author;
+    let unreadable: string | undefined;
+    try {
+      const text = readHead(file, SKILL_MD_BYTES);
+      const known = options?.parsed?.last.get(file);
+      const matter = known?.text === text ? known.matter : readFrontMatter(text);
+      options?.parsed?.next.set(file, { text, matter });
+      name = frontMatterText(matter, "name") ?? folderName;
+      skillAuthor = frontMatterText(matter, "author") ?? author;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (!options?.keepUnreadable || !code) throw error;
+      // Removed after its folder was listed.
+      if (isGone(error)) continue;
+      unreadable = code;
+      name = options.knownName?.(relativePath) ?? folderName;
+    }
     const link = linkInfo(root, directory);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
     skills.push({
@@ -56,10 +73,21 @@ export function discoverSkills(
       ...(link.symlinkTarget ? { symlinkTarget: link.symlinkTarget } : {}),
       ...(system ? { system: true } : {}),
       ...(options?.harnesses ? { harnesses: options.harnesses } : {}),
+      ...(unreadable ? { unreadable } : {}),
     });
   }
   skills.sort((left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory));
   return skills;
+}
+
+export function isGone(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+// Why Packdeck lists an unreadable skill but does nothing with it.
+export function unreadableDetail(skill: { directory: string; unreadable?: string }): string {
+  return `Packdeck could not read ${path.join(skill.directory, "SKILL.md")} (${skill.unreadable}), so it leaves this skill alone`;
 }
 
 // Looked at afresh for every skill: a switch moves the folder by what this says, and a parent can become a link
@@ -168,7 +196,7 @@ function readHead(file: string, maxBytes: number): string {
   }
 }
 
-function walk(root: string, followLinks = false, check?: () => void, observeDirectory?: DiscoverOptions["observeDirectory"]): string[] {
+function walk(root: string, followLinks = false, check?: () => void, observeDirectory?: DiscoverOptions["observeDirectory"], keepUnreadable = false): string[] {
   const files: string[] = [];
   const visited = new Set<string>();
   const visit = (directory: string, knownReal?: string) => {
@@ -199,7 +227,9 @@ function walk(root: string, followLinks = false, check?: () => void, observeDire
         let stat: fs.Stats;
         try {
           stat = fs.statSync(full);
-        } catch {
+        } catch (error) {
+          // A SKILL.md link into a folder that cannot be entered is still that skill's file; one to nowhere is not.
+          if (keepUnreadable && entry.name === "SKILL.md" && !isGone(error)) files.push(full);
           continue;
         }
         if (stat.isDirectory()) visit(full);
