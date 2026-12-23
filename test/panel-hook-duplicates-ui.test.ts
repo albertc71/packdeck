@@ -16,13 +16,13 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   const pack = path.join(dir, "guard"), own = path.join(dir, "own", "check.sh"), script = "#!/usr/bin/env sh\nexit 0\n";
   const claude = path.join(dir, "claude", "settings.json"), codex = path.join(dir, "codex", "hooks.json"), antigravity = path.join(dir, "gemini", "hooks.json");
   write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
-  write(path.join(pack, "hooks", "hooks.json"), declared({ Bash: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', Edit: "echo hi", Other: "echo hi", Write: '"${CLAUDE_PLUGIN_ROOT}/check.sh"' }));
+  write(path.join(pack, "hooks", "hooks.json"), declared({ Bash: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', Edit: "echo hi", Read: "echo hi", Write: '"${CLAUDE_PLUGIN_ROOT}/check.sh"' }));
   for (const file of [path.join(pack, "check.sh"), own]) write(file, script);
-  const before = { Write: `"${own}"` };
+  const before = { Write: `sh "${own}"` };
   const addSettings = () => {
-    write(claude, declared({ ...before, Bash: `sh "${own}"`, Edit: "echo hi" }));
-    write(codex, declared({ Write: `sh "${own}"` }));
-    write(antigravity, declared({ Other: "echo hi" }));
+    write(claude, declared({ ...before, Bash: `"${own}"`, Edit: "echo hi" }));
+    write(codex, declared({ Write: `"${own}"` }));
+    write(antigravity, declared({ Read: "echo hi" }));
   };
   requests["packdeck.add"]({ source: pack, folders: [] });
   const packHooks = requests["packdeck.hooks.list"]({ sourceKind: "library" });
@@ -55,9 +55,9 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "gemini", "plugins", "pd-work"), { recursive: true });
   addSettings();
   button("Refresh").click();
-  // Deduplicate keeps a script the pack starts directly and the settings start through sh, for Claude Code and for Codex,
-  // where the switch had left Claude Code's Write hook out already, and it keeps Antigravity's own copy.
-  const offers: Record<string, boolean> = { Bash: false, Edit: true, Other: false, Write: false };
+  // The plugin starts the pack's script through sh, so Deduplicate keeps it beside settings that start it directly: Claude
+  // Code's for Bash, and Codex's for Write, which the switch left out for Claude Code alone. It never changes Antigravity's copy.
+  const offers: Record<string, boolean> = { Bash: false, Edit: true, Read: false, Write: false };
   const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
   assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${matcher}`)));
   for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher!]);
