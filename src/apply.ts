@@ -14,7 +14,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
 import { afterPluginCommit, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -4121,9 +4121,9 @@ function writeAgentSettings(
   claudePdSlugs?: ReadonlySet<string>,
   grokOverrides?: ReadonlyMap<string, GrokPluginOverrides>,
 ): { codexPlace: string; claudePlace: string } {
-  const routed = routeSwitches(switches, packs, options.homes);
+  const routed = routeSwitches(home, switches, packs, options.homes);
   grok?.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
-  const selectedCodex = selectedSwitches && new Set(routeSwitches(selectedSwitches, packs, options.homes).codex.map(({ skillMd }) => skillMd));
+  const selectedCodex = selectedSwitches && new Set(routeSwitches(home, selectedSwitches, packs, options.homes).codex.map(({ skillMd }) => skillMd));
 
   let codexPlace = "";
   let claudePlace = "";
@@ -5344,14 +5344,17 @@ function runAgentCommand(runner: CommandRunner, agent: string, args: string[]): 
 // its SKILL.md, would go off with it.
 // The folders are read now, not from the last scan, since a skill added since would go off with this one.
 // Each Grok-read root is read once per call, however many library skills the call switches.
-function unmanagedGrokSkills(homes: Homes): (name: string) => boolean {
+function unmanagedGrokSkills(home: string, homes: Homes): (name: string) => boolean {
   const roots = homes.skillRoots.filter((root) => readersOfRoot(root.id).includes("grok"));
   const names = new Set<string | undefined>();
-  for (const root of roots) for (const skill of discoverSkills(root.path, `installed:${root.id}`, "", true)) names.add(skill.name).add(skill.folderName);
+  for (const root of roots) {
+    const skills = discoverSkills(root.path, `installed:${root.id}`, "", true, undefined, { keepUnreadable: true, knownName: recordedName(home, root) });
+    for (const skill of skills) names.add(skill.name).add(skill.folderName);
+  }
   return (name) => names.has(name) || roots.some((root) => fs.existsSync(path.join(root.path, name)));
 }
 
-function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Homes): {
+function routeSwitches(home: string, switches: SkillSwitch[], packs: PackRecord[], homes: Homes): {
   claude: { off: string[]; on: string[] };
   codex: Array<{ skillMd: string; enabled: boolean }>;
   antigravity: { off: string[]; on: string[] };
@@ -5390,7 +5393,7 @@ function routeSwitches(switches: SkillSwitch[], packs: PackRecord[], homes: Home
     }
 
     if (targets.includes("grok") && library) libraryGrok.add(sw.name);
-    if (targets.includes("grok") && library && !sw.enabled && (unmanagedGrokSkill ??= unmanagedGrokSkills(homes))(sw.name)) heldGrok.add(sw.name);
+    if (targets.includes("grok") && library && !sw.enabled && (unmanagedGrokSkill ??= unmanagedGrokSkills(home, homes))(sw.name)) heldGrok.add(sw.name);
     else if (targets.includes("grok")) {
       const prev = grokStates.get(sw.name);
       grokStates.set(sw.name, prev === undefined ? sw.enabled : prev && sw.enabled);

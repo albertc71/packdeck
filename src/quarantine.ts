@@ -5,7 +5,7 @@ import { activeLinkTargets } from "./harness-state.ts";
 import { insideRoot, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
-import { listSkillFiles } from "./skills.ts";
+import { listSkillFiles, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, QuarantineEntry, SkillRecord } from "./types.ts";
 
@@ -62,6 +62,7 @@ export function quarantineSkill(
   if (skill.system) {
     throw new PackdeckError(`Built-in system skill ${skill.name} cannot be quarantined`);
   }
+  if (skill.unreadable) throw new PackdeckError(unreadableDetail(skill));
   const rel = skill.relativePath ?? path.basename(skill.directory);
   if (rel === ".") {
     throw new PackdeckError(`Cannot quarantine ${skill.name}: SKILL.md is at the root of the skill folder`);

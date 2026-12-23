@@ -3,6 +3,7 @@ import { packagedWorker } from "./code-contracts.ts";
 import { codeViews } from "./code-views.ts";
 import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
+import { unreadableDetail } from "./skills.ts";
 import { PackdeckError, loadProfiles, loadSettings } from "./store.ts";
 import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
@@ -385,7 +386,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "scan") {
-    emit(engine.scan().map(brief));
+    const skills = engine.scan();
+    emit(skills.map(brief));
+    for (const skill of skills) if (skill.unreadable) console.error(unreadableDetail(skill));
     return;
   }
   if (command === "profile" && rest[0] === "create") {
