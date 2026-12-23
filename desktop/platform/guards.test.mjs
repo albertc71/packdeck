@@ -58,6 +58,9 @@ test('Linux accepts only the matching OS and source-only skips, and missing tool
       "ok 3 - keys typed while the palette's results load stay in the palette, and Escape closes only it # SKIP delays a built file of the unpacked app",
       'ok 4 - Escape dismisses the inspector while its file is still loading # SKIP holds a built file of the unpacked app',
       'ok 5 - a screen whose file cannot load says so and leaves the panel usable # SKIP breaks built files of the unpacked app',
+      "ok 7 - a switch and each file change reach a large library's panel as changes alone, equal to a fresh read # SKIP records in a built file of the unpacked app",
+      "ok 8 - after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk # SKIP records in a built file of the unpacked app, and finds the engine's process in /proc",
+      'ok 9 - crew badges, Loadout, Codex states and servers switched together show what a fresh read of the files gives # SKIP records in a built file of the unpacked app',
     ],
     never: [
       'ok 42 - another desktop journey # SKIP needs dbus-daemon and python3 with PyGObject',
