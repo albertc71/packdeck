@@ -9,7 +9,7 @@ import { flushSync } from "react-dom"
 import { needsPreview } from "../../../src/profile-preview-rule"
 import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type McpTransportKind, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
-import { clashVersions, homeNeeds, impactSwitches, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
+import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
 import { indexSkillSwitches } from "./skill-switches"
 import type { AgentStep } from "./parts"
 import type { SendRoute } from "./send-rule"
@@ -468,7 +468,7 @@ function usePanelState() {
       ...(shouldResetHarness(s.commandHarness) ? { commandHarness: "all" } : {}),
     }
   }
-  const run = React.useCallback(async (action: () => unknown, activity = "Working…", undo?: Undo) => {
+  const run = React.useCallback(async (action: () => unknown, activity = "Working…", undo?: Undo, undoText?: (data: Snapshot) => string) => {
     if (busy.current) return
     busy.current = true
     writeEpoch.current++
@@ -487,7 +487,7 @@ function usePanelState() {
       done.reload = result.reload
       done.skipped = result.skipped
       // A message with no Undo says only that all went well, so it stays away when the result names something that did not.
-      if (undo && (undo.back || !result.notice)) done.undo = undo
+      if (undo && (undo.back || !result.notice)) done.undo = { ...undo }
       // The snapshot asked for next is read after every change heard of so far, so it covers them.
       const heard = watchPending.current
       watchPending.current = false
@@ -501,6 +501,7 @@ function usePanelState() {
         watchNeedsDescForget.current = false
         forgetDescriptions()
       }
+      if (done.undo && undoText) done.undo.text = undoText(done.data)
       if (done.data?.partSummaries) {
         done.parts = done.data.partSummaries
         done.partsError = ""
@@ -1052,6 +1053,7 @@ function usePanelState() {
         () => request("packdeck.skill.switch", { name, pack, enabled: nextEnabled }),
         `Switching ${name} ${nextEnabled ? "on" : "off"}`,
         uniform ? { text: `${name} is ${nextEnabled ? "on" : "off"}`, back: { skill: { pack, name, relativePath, installed: false }, enabled: !nextEnabled } } : undefined,
+        (data) => skillSwitchedText(name, nextEnabled, [], agents, data),
       )
     },
     togglePack: (pack: string, nextEnabled: boolean) => {
@@ -1068,10 +1070,12 @@ function usePanelState() {
       const forAgent = harness && harness !== "all" ? ` for ${labels[harness] ?? harness}` : ""
       const switchable = match?.states.filter((item) => item.canToggle) ?? []
       const uniform = !harness && switchable.length > 0 && switchable.every((item) => (item.status === "on" || item.status === "custom-external") !== nextEnabled)
+      const givers = profiles.filter((p) => p.on && memberSkills(p).some((skill) => skill.name === what && enabled(skill.packId, skill.name, undefined, skill.relativePath))).map((p) => p.name)
       void run(
         () => request("packdeck.installed.toggle", { pack, path, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
         `Switching ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
         uniform ? { text: `${what} is ${nextEnabled ? "on" : "off"}`, back: { skill: { pack, name: what, relativePath: path, installed: true }, enabled: !nextEnabled } } : undefined,
+        (data) => skillSwitchedText(what, nextEnabled, givers, agents, data),
       )
     },
     toggleSkillsBatch: (

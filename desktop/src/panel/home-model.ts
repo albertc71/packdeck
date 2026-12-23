@@ -168,6 +168,19 @@ export function loadedCoverage(names: string[], loaded: Snapshot["skillsLoaded"]
   return names.map((name) => ({ name, have: new Set([...found.get(name) ?? [], ...agents.flatMap(([agent, skills]) => skills.has(name) ? [agent] : [])]) }))
 }
 
+// What a switch of one skill's copy says once it is done. Agents can have the skill all the same: a profile that is on
+// steps in for a copy of the person's own, and another folder can hold one too.
+export function skillSwitchedText(name: string, enabled: boolean, givers: string[], agents: AgentIdentity[], data: Pick<Snapshot, "skillsLoaded" | "installed">): string {
+  if (enabled) return `${name} is on`
+  const { have } = loadedCoverage([name], data.skillsLoaded, data.installed ?? [])[0]
+  const { reached, unreached } = agentReach(agents)
+  const names = (those: AgentIdentity[]) => those.filter((agent) => have.has(agent.id)).map((agent) => agent.display)
+  const kept = names(reached), still = [...kept, ...names(unreached)]
+  if (!still.length) return `${name} is off`
+  if (givers.length && kept.length) return `Your own copy of ${name} is off. ${list(givers)} still ${givers.length === 1 ? "gives" : "give"} it, so ${list(kept)} ${kept.length === 1 ? "keeps" : "keep"} it.`
+  return `${name} is off here, but ${list(still)} still ${still.length === 1 ? "has" : "have"} it`
+}
+
 // The set that leaves only the kept profile's version of a skill: every other profile that has one lets go of it, and
 // a profile holding the skill through its whole pack keeps the pack's other skills one by one. A pack that also brings
 // hooks, tool servers, subagents or commands cannot be split that way, so that profile is opened instead.
