@@ -120,7 +120,7 @@ export function quarantineSkill(
       throw new PackdeckError(`Cannot quarantine ${skill.name} because ${linkedBy[0]} links to it`);
     }
     const prefix = norm.endsWith(path.sep) ? norm : norm + path.sep;
-    const hasNested = allSkills.some((other) => {
+    const hasNested = skill.holdsSkill || allSkills.some((other) => {
       const otherNorm = process.platform === "win32" ? path.resolve(other.directory).toLowerCase() : path.resolve(other.directory);
       return otherNorm !== norm && otherNorm.startsWith(prefix);
     });
