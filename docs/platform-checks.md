@@ -130,7 +130,7 @@ The steps come from one fixed list in `desktop/platform/steps.mjs`, and `platfor
 
 | Step | What the journey was doing |
 |---|---|
-| `boundary`, `files`, `link` | Checking the sandbox, checking the files it starts from, linking the CLI and saving the Daily profile with it |
+| `boundary`, `files`, `link` | Checking the sandbox, checking or writing the files it starts from, linking the CLI and saving the Daily profile with it |
 | `first-start`, `second-start` | Starting the app and connecting to its debugger |
 | `first-panel`, `second-panel` | Waiting for the window's page to load |
 | `first-profile`, `second-profile` | Opening the Daily profile |
@@ -143,7 +143,7 @@ The steps come from one fixed list in `desktop/platform/steps.mjs`, and `platfor
 | `first-close`, `second-close` | Closing the window and waiting up to 60 seconds for the app to exit |
 | `first-exit`, `second-exit` | Checking that the app exited normally |
 | `first-cleanup`, `second-cleanup` | Disconnecting the debugger and ending what the app left running |
-| `results` | Checking that every part of the journey was recorded |
+| `results` | Checking that every part of the journey was recorded or, in `upgrade-seed`, saving what the upgrade must keep |
 
 ### Private test failures
 

@@ -167,6 +167,7 @@ async function run() {
       fs.writeFileSync(uiPrefs, JSON.stringify({ theme: 'dark', zoom: 1.1 }) + '\n');
       link('upgrade-prefix');
       await windowCheck('first', async () => {}, upgradeElectron);
+      step('results');
       const saved = {
         files: snapshotFiles(upgradeRoot),
         uiPrefsHash: digest(uiPrefs),
@@ -203,6 +204,7 @@ async function run() {
   }
   link();
   if (process.argv[2] === 'cli') return;
+  step('files');
   const settings = path.join(process.env.PACKDECK_CLAUDE_HOME, 'settings.json');
   const original = Buffer.from('{\r\n  "theme": "dark", "note": "café 茶"\r\n}\r\n');
   fs.writeFileSync(settings, original, { mode: 0o600 });

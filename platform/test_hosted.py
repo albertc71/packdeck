@@ -99,7 +99,7 @@ class PrivateReport(unittest.TestCase):
                 publish(result, StringIO(), BytesIO(), 'a' * 40)
 
     def test_a_journey_that_failed_names_its_step_publicly_and_nothing_else(self):
-        # docs/platform-checks.md, Failed journeys. A source journey twice failed on main with only its stage's name.
+        # docs/platform-checks.md, Failed journeys.
         for stage in ('source-journey', 'package-journey', 'upgrade-seed', 'upgrade-verify'):
             for step in ('link', 'first-start', 'second-close', 'results'):
                 self.assertEqual(self.summary(None, 1, f'failed {stage}\nCHECK stopped {stage} {step}'),
