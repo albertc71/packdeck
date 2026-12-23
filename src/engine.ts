@@ -2364,7 +2364,9 @@ export function openEngine(options: EngineOptions) {
           }
           report = applySwitches(packs, remaining, configOps);
         } else if (appliedQuarantine.length > 0) {
-          report = applyAfterMove(options.home, options) ?? report;
+          const after = applyAfterMove(options.home, options);
+          report = after.report ?? report;
+          if (after.unwritten) report.effects.push(after.unwritten);
         }
       } catch (error) {
         const rollbackErrors: unknown[] = [];

@@ -976,7 +976,7 @@ journey("a subagent switched off in the window stays in the saved profile that h
   await idle(page);
   await shot(page, "subagent-off-in-profile");
   assert.equal(await agent.getAttribute("aria-checked"), "false");
-  assert.ok((await kept("switching the subagent off", false)).includes("Daily: still gives its agents the subagent reviewer; switch the profile off or take the subagent out of it to stop that"));
+  assert.ok((await kept("switching the subagent off", false)).includes("Daily: still gives Claude Code and Grok Build the subagent reviewer; switch the profile off or take the subagent out of it to stop that"));
 
   await page.locator('[data-focus-key="hub-tab:skills"]').click();
   await page.locator("[data-skill-key]").filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).click();

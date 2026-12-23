@@ -251,24 +251,23 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
   });
 }
 
-export const PROFILES_UNWRITTEN = "The switch went through, but Packdeck could not write the saved profiles again";
-
 // Writes the saved profiles again after a switch moved a skill's folder or a subagent's file, which changes which agents
-// load it themselves, and so which copies a profile needs; null when there is no profile. The move stands on its own, so a
-// profile that cannot be written is named and does not undo it.
-export function applyAfterMove(home: string, options: ApplyOptions): ApplyReport | null {
-  if (loadProfiles(home).length === 0) return null;
+// load it themselves, and so which copies a profile needs; report is null when there is no profile. The move stands on its
+// own, so profiles that cannot be read or written are named in unwritten and do not undo it.
+export function applyAfterMove(home: string, options: ApplyOptions, agentsOff?: SwitchedOffAgent[]): { report: ApplyReport | null; unwritten: string | null } {
   try {
-    return apply(home, options);
+    return { report: loadProfiles(home).length > 0 ? apply(home, options, { agentsOff }) : null, unwritten: null };
   } catch (error) {
-    return { clashes: clashes(home), effects: [`${PROFILES_UNWRITTEN}: ${error instanceof Error ? error.message : String(error)}`], commands: [] };
+    return { report: null, unwritten: `The switch went through, but Packdeck could not write the saved profiles again: ${errorMessage(error)}` };
   }
 }
+
+type SwitchedOffAgent = { id: string; name: string };
 
 export function apply(
   home: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[] },
 ): ApplyReport {
   assertCommandsStopped(home);
   const assertCheckedAgents = () => {
@@ -299,6 +298,7 @@ export function apply(
   const reads = createSwitchReads();
   const dedupePlan = reads.plan(() => buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokDedupeMode, nextSettings));
   const grokOverrides = new Map<string, GrokPluginOverrides>();
+  const subagents: SubagentReaders = new Map();
   const reloads = new Set<string>();
   const changedPlugins = new Set<string>();
   let codexPlace = "";
@@ -327,7 +327,7 @@ export function apply(
     // saved profiles and yeses.
     marketplace = writeMarketplace(home, profiles, packs);
     notices = [
-      ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides, options.homes, options.allowRoots, undefined, true)),
+      ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides, options.homes, options.allowRoots, undefined, true, subagents)),
       ...dedupePlan.notices,
     ];
     settingsTransaction(home, options, (writeOptions) => {
@@ -388,7 +388,14 @@ export function apply(
   }
   if (grok.changed) reloads.add(GROK_EFFECT);
   const steps = HARNESSES.filter((spec) => active(options.homes, spec) && reloads.has(reloadLine(spec))).map(reloadLine);
-  const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices], commands: [] };
+  const still = profiles.filter((profile) => profile.on).flatMap((profile) => (pending?.agentsOff ?? []).flatMap(({ id, name }) => {
+    const slug = pluginSlug(profile.name);
+    // Packdeck does not replace a Grok Build plugin folder it did not publish, so Grok Build may have no copy of this one.
+    const given = HARNESSES.filter((spec) => active(options.homes, spec) && subagents.get(`${slug}/${id}`)?.includes(spec.id) &&
+      (spec.id !== "grok" || Object.keys(state.grokPlugins ?? {}).some((folder) => path.basename(folder) === slug)));
+    return given.length > 0 ? [`${profile.name}: still gives ${given.map((spec) => spec.display).join(" and ")} the subagent ${name}; switch the profile off or take the subagent out of it to stop that`] : [];
+  }));
+  const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices, ...still], commands: [] };
   const audit = (final = false) => report.effects.push(...(final
     ? stillActive(home, withPresentAgents(rawOptions.homes), loadApprovals(home), undefined, loadProfiles(home))
     : reads.check(() => stillActive(home, options.homes, approvals, inventory, profiles))));
@@ -1381,6 +1388,10 @@ type GrokPluginOverrides = {
   extraFiles?: Map<string, Buffer>;
 };
 
+// Keyed by a plugin's name, a slash and a profile member's id. Codex loads no plugin's subagents, and Packdeck gives
+// Antigravity no profile's plugin, so neither is ever listed.
+type SubagentReaders = Map<string, string[]>;
+
 // One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
 // .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
 // .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
@@ -1393,7 +1404,8 @@ type GrokPluginOverrides = {
 // plugin of each such file of a skill it still holds.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; files: Set<string> }, keepUnchanged = false): string[] {
+// subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; files: Set<string> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
   const notices: string[] = [];
   const leaveOut = (what: string, from: string, why: string) => {
     const line = `${profile.name}: left out ${what} from ${from}; ${why}`;
@@ -1847,6 +1859,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const forClaude = !omitted?.has("claude");
       const forAntigravity = !omitted?.has("antigravity");
       const forGrok = !omitted?.has("grok");
+      subagentsOut?.set(`${name}/${member.memberId}`, [...(forClaude ? ["claude"] : []), ...(forGrok ? ["grok"] : [])]);
       if (forClaude || forAntigravity) {
         write(`agents/${partName}`, rendered);
         if (forClaude) claudeKeptAgents.push(`./agents/${partName}`);

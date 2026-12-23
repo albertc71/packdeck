@@ -2141,7 +2141,7 @@ export function buildProfileItems(
       }
     }
 
-    // Individual installed agent members resolve strictly inside their harness agents folder via routeLeaf.
+    // Read from the same file writeProfilePlugin publishes, which is in Packdeck's disabled folder while one is switched off.
     if (homes) {
       for (const member of selectedAgentMembers) {
         if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
