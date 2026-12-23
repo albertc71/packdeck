@@ -2605,8 +2605,9 @@ export function openEngine(options: EngineOptions) {
       try {
         report = engine.skillSwitchMany(ops, lookup);
       } catch (error) {
-        // Not an error here: All off, a pack and the app's selection have library skills to switch after these.
-        if (!(error instanceof SkillStaysOnError)) throw error;
+        // One skill asked for by name stays an error. The rest is reported: All off, the app's selection and a name the
+        // library also holds have library skills to switch after these.
+        if (!(error instanceof SkillStaysOnError) || ("names" in input && items.length === 1)) throw error;
         report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
       }
       return { ...report, effects: [...report.effects, ...leftOut(asked, input.enabled)] };
