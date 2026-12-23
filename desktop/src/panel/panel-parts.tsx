@@ -120,7 +120,7 @@ export function CopyButton({ text, label = "Copy", disabled }: { text: string | 
 }
 
 export function Code({ children, testId, tall }: { children: string; testId?: string; tall?: boolean }) {
-  return <pre data-testid={testId} className={`rounded-lg bg-secondary px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground [overflow-wrap:anywhere] ${tall ? "" : "max-h-72 overflow-auto"}`}>{children}</pre>
+  return <pre data-testid={testId} className={`rounded-lg bg-secondary px-3 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground ${tall ? "break-all" : "max-h-72 overflow-auto [overflow-wrap:anywhere]"}`}>{children}</pre>
 }
 
 // A file read for the panel: its text once it is here, why it could not be read, or that it is on its way.
@@ -202,7 +202,7 @@ export function AgentsPart({ lines, everyAgent, note, children }: { lines: Agent
   if (!lines.length && !without.length && !note && !children) return null
   return (
     <Part id="agents" title="Agents">
-      <ul aria-label="Agents" className="grid gap-1">
+      <ul aria-label="Agents" className="grid gap-2">
         {lines.map((line) => (
           <li key={line.harness} data-agent-line={line.harness} className="flex min-h-9 items-center gap-2.5">
             <HarnessIcon harness={line.harness} className="size-[18px] shrink-0 text-foreground" />

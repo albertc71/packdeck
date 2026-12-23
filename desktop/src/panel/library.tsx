@@ -219,7 +219,7 @@ function FilterStrip({ kind, entries }: { kind: LibraryKind; entries: LibraryEnt
   const options = React.useMemo(() => filterOptions(kind, entries, filters, labels), [kind, entries, filters, labels])
   return (
     <div role="group" aria-label="Filters" className="mt-3 flex items-start gap-2">
-      <div className="grid max-w-2xl flex-1 grid-cols-[repeat(auto-fit,minmax(7rem,1fr))] gap-2 [&>*]:w-full">
+      <div className="grid min-w-0 max-w-2xl flex-1 grid-cols-[repeat(auto-fit,minmax(7rem,1fr))] gap-2 [&>*]:w-full">
         {FILTERS.filter(([, , only]) => !only || only === kind).map(([id, label]) => (
           <FilterSelect key={id} label={label} focusKey={`library-filter:${id}`} value={filters[id]} options={options[id]} onChange={(value) => set({ filters: { ...filters, [id]: value } })} />
         ))}
