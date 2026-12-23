@@ -123,6 +123,16 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
   });
 }
 
+const SHARED_FOLDER_AGENTS: HarnessId[] = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
+
+// The agents a hook or subagent in ~/.agents is listed for. While showing, one whose own folder is closed is left out: the
+// settings that could keep it from loading are in there.
+export function sharedFolderAgents(homes: Homes): HarnessId[] {
+  if (!isShowing()) return [...SHARED_FOLDER_AGENTS];
+  const closed = new Set(harnessReports(homes).filter((report) => report.folderClosed).map((report) => report.id));
+  return SHARED_FOLDER_AGENTS.filter((id) => !closed.has(id));
+}
+
 // Built-in agents whose folder Packdeck did not find. A skill or profile switch acts only for found agents, so
 // switching never creates a missing agent's settings or moves a folder for it. An agent added from a manifest is never
 // in this set: its manifest is the person's word that it is there.

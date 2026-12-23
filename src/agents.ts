@@ -10,7 +10,7 @@ import {
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
-import { isOpenFolder } from "./harnesses.ts";
+import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
@@ -615,7 +615,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     records,
   });
 
-  const sharedHarnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
+  const sharedHarnesses = sharedFolderAgents(homes);
   scanAgentDir(path.join(resolved.agents, "agents"), {
     rootId: "agents",
     packId: "installed:agents",

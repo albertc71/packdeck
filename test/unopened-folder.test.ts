@@ -155,7 +155,11 @@ function agentFolders(t: TestContext) {
   skill(".claude/skills/code-review", "Reviews a pull request for regressions");
   write(".claude/settings.json", JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "npm run lint" }] }] } }));
   write(".claude/agents/reviewer.md", "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nReport each problem with its line.\n");
+  write(".claude.json", JSON.stringify({ mcpServers: { tracker: { command: "tracker-server" } } }));
   skill(".agents/skills/house-style", "Applies the team's writing style");
+  write(".agents/hooks.json", JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run check-command" }] }] } }));
+  write(".agents/hooks/notify.sh", "#!/bin/sh\nprintf 'done\\n'\n");
+  write(".agents/agents/researcher.md", "---\nname: researcher\ndescription: Finds where a feature is built\n---\n\nName each file you read.\n");
   skill(".codex/skills/deploy-checks", "Runs the checks a deploy needs");
   write(".codex/config.toml", '[mcp_servers.docs]\ncommand = "docs-server"\n');
   skill(".grok/skills/release-notes", "Drafts release notes from merged pull requests");
@@ -178,8 +182,9 @@ const passesThrough = process.platform === "win32" && "Windows lets a path pass 
 
 // Bounded check of one rule on the real scan: whichever agent folders cannot be opened, the app and packdeck blind-spots
 // both name exactly those, one inside another only by the outer and one linked into a closed folder by its link, show
-// everything outside them, and list nothing as used by an agent whose own folder is closed. Every set of up to two of the
-// fifteen folders is tried, all fifteen at once, and each of the eleven outer ones as a link into a closed folder.
+// everything outside them, and list nothing as used by an agent whose own folder is closed, save the MCP servers of
+// ~/.claude.json, a file outside ~/.claude that can still be read. Every set of up to two of the fifteen folders is tried,
+// all fifteen at once, and each of the eleven outer ones as a link into a closed folder.
 test("whichever agents' own folders cannot be opened, the app and packdeck blind-spots name exactly those, show every other agent and list nothing for an agent they cannot check", { skip: readsEverything || passesThrough }, (t) => {
   const { home, homes, snapshot } = agentFolders(t);
   const folders = [".claude", ".agents", ".codex", ".grok", ".gemini", ".gemini/config", ".cursor", ".pi", ".pi/agent", ".copilot", ".kimi", ".kimi-code", ".config", ".config/agents", ".config/opencode"];
@@ -193,8 +198,8 @@ test("whichever agents' own folders cannot be opened, the app and packdeck blind
     antigravity: [".gemini/config"], claude: [".claude"], codex: [".codex"], copilot: [".copilot"], cursor: [".cursor"], "gemini-cli": [".gemini"],
     grok: [".grok"], kimi: [".kimi", ".kimi-code", ".config/agents"], opencode: [".config/opencode"], pi: [".pi/agent"],
   };
-  // A review found hooks and subagents of Claude Code and Cursor shown as on in Grok Build, and skills in ~/.agents as
-  // loaded in Codex, while the settings that decide it could not be read.
+  // Two reviews found hooks and subagents of Claude Code and Cursor shown as on in Grok Build, those in ~/.agents as on in
+  // every agent, and skills in ~/.agents as loaded in Codex, while the settings that decide it could not be read.
   const rootFolders = new Map(Object.entries(skills).map(([folder, key]) => [key.split(":")[0], folder]));
   const sets = [[], ...folders.map((folder) => [folder]), ...folders.flatMap((one, index) => folders.slice(index + 1).map((two) => [one, two])), folders];
 
@@ -202,21 +207,25 @@ test("whichever agents' own folders cannot be opened, the app and packdeck blind
   const check = (shut: string[], closing = shut, label = `closed: ${shut.join(", ") || "none"}`) => {
     const within = (folder: string) => shut.some((other) => folder === other || folder.startsWith(`${other}/`));
     const named = shut.filter((folder) => !shut.some((other) => folder.startsWith(`${other}/`))).map((folder) => path.join(home, folder)).sort();
-    const shownFor = (folder: string, own: string) => within(folder) ? [] : [own, ...(within(".grok") ? [] : ["grok"])];
     const open = Object.keys(agents).filter((id) => agents[id].some((folder) => !within(folder))).sort();
+    const shownFor = (folder: string, readers: string[]) => within(folder) ? [] : readers.filter((id) => open.includes(id));
     closed(closing.map((folder) => path.join(home, folder)), () => {
       const app = snapshot();
       assert.deepEqual(app.unopenedFolders.map((folder) => folder.path).sort(), named, `the app names, ${label}`);
       assert.ok(app.unopenedFolders.every((folder) => folder.agentFolder && folder.code === "EACCES"), label);
       assert.deepEqual(app.installed.map((item) => item.key).sort(), Object.entries(skills).filter(([folder]) => !within(folder)).map(([, key]) => `installed:${key}`).sort(), `the app's skills, ${label}`);
-      for (const [records, name, folder, own] of [
-        [app.hooks, "npm run lint", ".claude", "claude"], [app.hooks, "npm run format", ".cursor", "cursor"],
-        [app.subagents, "reviewer", ".claude", "claude"], [app.subagents, "planner", ".cursor", "cursor"],
+      const sharedReaders = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
+      for (const [records, name, folder, readers] of [
+        [app.hooks, "npm run lint", ".claude", ["claude", "grok"]], [app.hooks, "npm run format", ".cursor", ["cursor", "grok"]],
+        [app.hooks, "npm run check-command", ".agents", sharedReaders], [app.hooks, "notify.sh", ".agents", sharedReaders],
+        [app.subagents, "reviewer", ".claude", ["claude", "grok"]], [app.subagents, "planner", ".cursor", ["cursor", "grok"]],
+        [app.subagents, "researcher", ".agents", sharedReaders],
       ] as const) {
-        const record = records.find((item) => ("command" in item ? item.command : item.name) === name);
-        assert.deepEqual([record?.harnesses ?? [], record?.states.map((state) => state.harness) ?? []], [shownFor(folder, own), shownFor(folder, own)], `the agents ${name} is shown for, ${label}`);
+        const record = records.find((item) => ("command" in item && item.command) === name || item.name === name);
+        assert.equal(Boolean(record), !within(folder), `${name} is shown, ${label}`);
+        assert.deepEqual([record?.harnesses ?? [], record?.states.map((state) => state.harness) ?? []], [shownFor(folder, [...readers]), shownFor(folder, [...readers])], `the agents ${name} is shown for, ${label}`);
       }
-      assert.deepEqual(app.mcpServers.map((server) => server.name), within(".codex") ? [] : ["docs"], `the app's MCP servers, ${label}`);
+      assert.deepEqual(app.mcpServers.map((server) => [server.name, server.harnesses]).sort(), [...(within(".codex") ? [] : [["docs", ["codex"]]]), ["tracker", ["claude"]]], `the app's MCP servers, ${label}`);
       assert.deepEqual(app.agents.filter((agent) => agent.folderFound).map((agent) => agent.id).sort(), open, `the app's agents, ${label}`);
       assert.deepEqual(app.agents.filter((agent) => agent.folderClosed).map((agent) => agent.id).sort(), Object.keys(agents).filter((id) => !open.includes(id)).sort(), `the app's closed agents, ${label}`);
 

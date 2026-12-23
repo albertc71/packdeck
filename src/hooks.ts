@@ -28,7 +28,7 @@ import {
 } from "./dedupe.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
-import { isOpenFolder } from "./harnesses.ts";
+import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
@@ -2062,7 +2062,7 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
     records,
   });
 
-  const sharedHarnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok", "cursor", "copilot", "kimi", "opencode"];
+  const sharedHarnesses = sharedFolderAgents(homes);
   scanStandardJsonHookFile(path.join(resolved.agents, "hooks.json"), {
     rootId: "agents",
     packId: "installed:agents",
