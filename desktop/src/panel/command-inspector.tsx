@@ -1,233 +1,79 @@
-// Slash command slide-over Inspector: Overview, duplicate & skill-collision warnings, Source markdown, and Tags.
+// A slash command's panel: what it does, whether agents have it and what stands in its way, then its folded parts.
 import * as React from "react"
 
-import { HarnessIcon } from "@/components/harness-icons"
-import { CommandIcon, PlusIcon, TagIcon, TriangleAlertIcon, XIcon } from "@/components/icons"
-import { Alert, AlertDescription } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { DialogTitle } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { canAddCommandToProfile, commandCanDirectToggle, commandIsOn, commandTagKey, entityStateLabel } from "./hub-shared"
+import { wordList, type SlashCommandRecord } from "./model"
+import { AgentsPart, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PackPart, PanelShell, Part, Path, ProfilesPart, ReadText, Said, StateBox, TagsPart } from "./panel-parts"
+import { usePanel } from "./panel-state"
+import { PanelSwitch } from "./parts"
 
-import { canAddCommandToProfile, commandCanDirectToggle, commandIsOn, commandStatusLabel, commandTagKey } from "./hub-shared"
-import { tagBadgeClass } from "./model"
-import { usePanel, type InspectorTab } from "./panel-state"
-import { Cap, PanelSwitch } from "./parts"
+const UNSURE = "Publication status unverified"
 
-const CMD_TABS: Array<[InspectorTab, string]> = [
-  ["overview", "Overview"],
-  ["source", "Source"],
-  ["tags", "Tags"],
-]
+// What an agent's own state says about this command. A pack's command repeats plain notes there, so only a doubt counts.
+function warningsOf(cmd: SlashCommandRecord): string[] {
+  const library = cmd.sourceKind === "library"
+  return [...new Set(cmd.states.flatMap(({ detail, canToggle }) => {
+    if (!detail) return []
+    const unsure = detail.indexOf(UNSURE)
+    if (library) return unsure >= 0 ? [detail.slice(unsure)] : []
+    return !canToggle || unsure >= 0 ? [detail] : []
+  }))]
+}
 
 export function CommandInspector({ commandId }: { commandId: string }) {
-  const { state, set, commands, tags, target, labels, actions } = usePanel()
-  const [tagDraft, setTagDraft] = React.useState("")
-
+  const { state, commands, profiles, labels, actions } = usePanel()
   const cmd = state.data ? (commands.find((item) => item.id === commandId) ?? null) : (state.commandRead?.command ?? null)
-  const tab: InspectorTab = CMD_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
-  const key = commandTagKey(commandId)
-  const cmdTags = tags[key] ?? []
-  const allLibraryTags = React.useMemo(
-    () => (tab === "tags" ? [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b)) : []),
-    [tab, tags],
-  )
-  const busy = state.busy
+  if (!cmd) return <Missing name="Command not found" what="command" />
 
-  if (!cmd) {
-    return (
-      <div className="flex flex-1 flex-col gap-3 p-5">
-        <div className="flex items-center justify-between gap-2">
-          <DialogTitle className="text-base font-semibold">Slash command</DialogTitle>
-          <Button type="button" variant="ghost" size="icon-xs" aria-label="Close inspector" onClick={actions.closeReader}>
-            <XIcon />
-          </Button>
-        </div>
-        <div className="text-xs text-muted-foreground">{state.readerError || "Command not found."}</div>
-      </div>
-    )
-  }
-
-  const canToggle = commandCanDirectToggle(cmd)
+  const library = cmd.sourceKind === "library"
   const on = commandIsOn(cmd)
-  const canAdd = canAddCommandToProfile(cmd, target)
-
-  const addTag = () => {
-    const clean = tagDraft.trim()
-    if (!clean) return
-    setTagDraft("")
-    actions.setSkillTags(key, [...new Set([...cmdTags, clean])])
-  }
-
+  const canToggle = commandCanDirectToggle(cmd)
+  const active = cmd.activeInProfiles ?? []
+  const names = `${wordList(active)} ${active.length === 1 ? "profile" : "profiles"}`
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 flex-col gap-2.5 border-b px-4 py-3.5">
-        <div className="flex items-start gap-2.5">
-          <div className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg bg-brand-soft text-brand-foreground">
-            <CommandIcon className="size-4" />
-          </div>
-          <div className="min-w-0 flex-1">
-            <DialogTitle className="font-mono text-[15px] font-semibold leading-snug [overflow-wrap:anywhere]">{cmd.slashName}</DialogTitle>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">
-              {cmd.sourceKind === "library" ? `Library pack · ${cmd.packId}` : cmd.relativePath}
-            </div>
-          </div>
-          <Button type="button" variant="ghost" size="icon-xs" aria-label="Close inspector" onClick={actions.closeReader}>
-            <XIcon />
-          </Button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {CMD_TABS.map(([id, label]) => (
-            <Button
-              key={id}
-              type="button"
-              variant={tab === id ? "secondary" : "ghost"}
-              size="xs"
-              aria-pressed={tab === id}
-              onClick={() => set({ inspectorTab: id })}
-              className={tab === id ? "bg-brand-soft font-semibold text-brand-foreground" : "text-muted-foreground"}
-            >
-              {label}
-            </Button>
-          ))}
-          <div className="ml-auto flex items-center gap-2">
-            {canAdd && target ? (
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                disabled={busy}
-                data-focus-key={`command-add-profile:${cmd.id}`}
-                onClick={() => actions.addEntityToProfile(target.name, cmd.packId, "command", cmd.id, cmd.name)}
-              >
-                <PlusIcon data-icon="inline-start" />Add to {target.name}
-              </Button>
-            ) : null}
-            {canToggle ? (
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-muted-foreground">{commandStatusLabel(cmd)}</span>
-                <PanelSwitch
-                  checked={on}
-                  label={`Switch command ${cmd.slashName}`}
-                  disabled={busy}
-                  onChange={() => actions.toggleCommand(cmd.id, !on)}
-                />
-              </div>
-            ) : null}
-          </div>
-        </div>
-      </div>
-
-      <div className="doc-scroll min-h-0 flex-1 overflow-auto p-4">
-        {tab === "overview" ? (
-          <div data-testid="command-overview" className="flex flex-col gap-4">
-            {cmd.description ? <p className="m-0 text-sm text-foreground">{cmd.description}</p> : null}
-
-            {[...new Set(cmd.states.flatMap((s) => {
-              if (!s.detail) return []
-              if (cmd.sourceKind === "library") {
-                const idx = s.detail.indexOf("Publication status unverified")
-                return idx >= 0 ? [s.detail.slice(idx)] : []
-              }
-              return !s.canToggle || s.detail.includes("Publication status unverified") ? [s.detail] : []
-            }))].map((detail, idx) => (
-              <Alert
-                key={`state-detail-${idx}`}
-                variant={detail.startsWith("Conflict:") ? "destructive" : "default"}
-                className={detail.startsWith("Conflict:") ? "py-2" : "border-warning-border bg-warning-soft/60 py-2"}
-              >
-                <TriangleAlertIcon className={detail.startsWith("Conflict:") ? "size-3.5" : "size-3.5 text-warning-foreground"} />
-                <AlertDescription className={detail.startsWith("Conflict:") ? "text-xs" : "text-xs text-warning-foreground"}>{detail}</AlertDescription>
-              </Alert>
-            ))}
-
-            {cmd.activeInProfiles?.length ? (
-              <Alert className="py-2">
-                <AlertDescription className="text-xs">
-                  {cmd.quarantined
-                    ? `Standalone file is quarantined, but generated profile copy remains active in: ${cmd.activeInProfiles.join(", ")}.`
-                    : `Active in profile(s): ${cmd.activeInProfiles.join(", ")}.`}
-                </AlertDescription>
-              </Alert>
-            ) : null}
-
-            {cmd.skillCollision ? (
-              <Alert className="border-warning-border bg-warning-soft/60 py-2">
-                <TriangleAlertIcon className="size-3.5 text-warning-foreground" />
-                <AlertDescription className="text-xs text-warning-foreground">
-                  Command-vs-skill name collision: {cmd.skillCollision.detail}
-                </AlertDescription>
-              </Alert>
-            ) : null}
-
-            {cmd.duplicateStatus.status !== "unique" ? (
-              <Alert variant={cmd.duplicateStatus.status === "active-duplicate" ? "destructive" : "default"} className="py-2">
-                <TriangleAlertIcon className="size-3.5" />
-                <AlertDescription className="text-xs">{cmd.duplicateStatus.detail}</AlertDescription>
-              </Alert>
-            ) : null}
-
-            <section className="flex flex-col gap-2">
-              <Cap>Agents</Cap>
-              <div className="flex flex-wrap gap-1.5">
-                {cmd.harnesses.map((h) => (
-                  <Badge key={h} variant="secondary" className="gap-1.5 px-2 py-1 text-xs font-normal">
-                    <HarnessIcon harness={h} className="size-3.5" />
-                    {labels[h] ?? h}
-                  </Badge>
-                ))}
-              </div>
-              {cmd.loadedBy?.length ? (
-                <div className="text-[11px] text-muted-foreground">Loaded by: {cmd.loadedBy.join(", ")}</div>
-              ) : null}
-            </section>
-
-            <section className="flex flex-col gap-1 rounded-lg border bg-surface/50 p-3 text-[11px] text-muted-foreground">
-              <div>Source: <span className="font-mono break-all">{cmd.sourceFile}</span></div>
-              <div>SHA-256: <span className="font-mono break-all">{cmd.sha256}</span></div>
-              {cmd.notWritten ? <div className="text-warning-foreground">Note: {cmd.notWritten}</div> : null}
-              {cmd.leftOut?.length ? <div className="text-warning-foreground">Left out: {cmd.leftOut.join(", ")}</div> : null}
-            </section>
-          </div>
-        ) : tab === "source" ? (
-          <pre data-testid="command-source" className="m-0 overflow-auto rounded-lg border bg-muted/60 p-3 font-mono text-[11.5px] whitespace-pre-wrap break-words text-foreground">
-            {state.commandRead?.content ?? state.text ?? "Loading command source…"}
-          </pre>
-        ) : (
-          <div data-testid="command-tags" className="flex flex-col gap-3">
-            <Cap>Tags</Cap>
-            <div className="flex flex-wrap gap-1.5">
-              {cmdTags.length ? cmdTags.map((t) => (
-                <Badge key={t} variant="outline" className={`gap-1 ${tagBadgeClass(t)}`}>
-                  <TagIcon className="size-3" />{t}
-                  <button
-                    type="button"
-                    aria-label={`Remove tag ${t}`}
-                    className="ml-0.5 hover:text-destructive-foreground"
-                    onClick={() => actions.setSkillTags(key, cmdTags.filter((x) => x !== t))}
-                  >
-                    <XIcon className="size-3" />
-                  </button>
-                </Badge>
-              )) : <span className="text-xs text-muted-foreground">No tags yet.</span>}
-            </div>
-            <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); addTag() }}>
-              <Input placeholder="Add a tag…" value={tagDraft} onChange={(e) => setTagDraft(e.target.value)} className="h-8 text-xs" />
-              <Button type="submit" variant="outline" size="sm" disabled={busy || !tagDraft.trim()}>Add</Button>
-            </form>
-            {allLibraryTags.length ? (
-              <div className="flex flex-wrap gap-1">
-                {allLibraryTags.filter((t) => !cmdTags.includes(t)).slice(0, 12).map((t) => (
-                  <Button key={t} type="button" variant="ghost" size="xs" className="h-6 text-[11px]" onClick={() => actions.setSkillTags(key, [...cmdTags, t])}>
-                    + {t}
-                  </Button>
-                ))}
-              </div>
-            ) : null}
-          </div>
-        )}
-      </div>
-    </div>
+    <PanelShell name={cmd.slashName}>
+      {cmd.description ? <Said>{cmd.description}</Said> : null}
+      {library ? (
+        <StateBox testId="command-state" title={active.length ? "On" : "Off"} detail={active.length ? `From your ${names}` : "Add it to a profile that is on to use it."} />
+      ) : (
+        <StateBox testId="command-state" title={on ? "On" : "Off"} tone={cmd.quarantined && active.length ? "warn" : "plain"}
+          detail={cmd.quarantined ? active.length ? `Packdeck moved this file aside, but a copy is still on in your ${names}.` : "Packdeck moved its file aside. Its switch puts it back." : active.length ? `Also on in your ${names}.` : canToggle ? undefined : "Packdeck cannot switch this command."}>
+          <PanelSwitch size="md" checked={on} focusKey="panel-switch" label={`Switch command ${cmd.slashName}`} disabled={state.busy || !canToggle} onChange={() => actions.toggleCommand(cmd.id, !on)} />
+        </StateBox>
+      )}
+      {warningsOf(cmd).map((text) => <StateBox key={text} tone={text.startsWith("Conflict:") ? "bad" : "warn"} title={text.startsWith("Conflict:") ? "Conflict" : "Check this"} detail={text.replace(/^Conflict:\s*/, "")} />)}
+      {cmd.skillCollision ? <StateBox tone="warn" title="Same name as a skill" detail={cmd.skillCollision.detail} /> : null}
+      <DuplicateBox duplicate={cmd.duplicateStatus} />
+      <AgentsPart note={cmd.loadedBy?.length ? `Loaded by ${cmd.loadedBy.join(", ")}` : undefined} lines={cmd.states.map((s) => ({
+        harness: s.harness, on: s.status === "on", text: entityStateLabel(s.status),
+        label: `Toggle ${cmd.slashName} for ${labels[s.harness] ?? s.harness}`,
+        onToggle: s.canToggle && canToggle && cmd.states.length === 1 ? () => actions.toggleCommand(cmd.id, !on) : null,
+        fixed: library ? "Follows your profiles" : canToggle ? "The switch above turns it on or off for these agents together" : undefined,
+      }))} />
+      <ProfilesPart lines={profiles.map((profile) => holdsMember(profile, cmd.packId, (m) => m.kind === "command" && (m.memberId ? m.memberId === cmd.id : m.packId === cmd.packId && m.memberName === cmd.name))
+        ? { profile, holds: true }
+        : canAddCommandToProfile(cmd, profile)
+          ? { profile, holds: false, add: () => actions.addEntityToProfile(profile.name, cmd.packId, "command", cmd.id, cmd.name), focusKey: `command-add-profile:${cmd.id}:${profile.name}` }
+          : { profile, holds: false })} />
+      <Part id="says" title="What it says">
+        <ReadText text={state.commandRead?.content} error={state.readerError}>{(content) => (
+          <>
+            <CopyButton key={content} text={content} />
+            <Code testId="command-source">{content}</Code>
+          </>
+        )}</ReadText>
+      </Part>
+      <TagsPart tagKey={commandTagKey(commandId)} />
+      <Part id="files" title="Where it came from">
+        <Facts rows={[
+          ["File", <Path key="file">{cmd.sourceFile}</Path>],
+          ["Links to", cmd.isSymlink ? <Path key="link">{cmd.symlinkTarget ?? "another folder"}</Path> : null],
+          ["Not written", cmd.notWritten],
+          ["Left out", cmd.leftOut?.join(", ")],
+          ["Fingerprint (SHA-256)", <Path key="sha">{cmd.sha256}</Path>],
+        ]} />
+      </Part>
+      <PackPart packId={cmd.packId} />
+    </PanelShell>
   )
 }

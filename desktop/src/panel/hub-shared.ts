@@ -79,22 +79,24 @@ export function hookCanDirectToggle(hook: HookRecord): boolean {
   return hook.states.some((s) => s.canToggle)
 }
 
+// One set of words for whether something is on, wherever the app says it.
+const ENTITY_STATES = {
+  on: "On", "off-packdeck": "Off", "off-external": "Off in the agent's settings", quarantined: "Moved aside", stashed: "Moved aside", enforced: "Always on",
+  "needs-yes": "Needs your yes", allowed: "Allowed", changed: "Changed since your yes", refused: "Refused", "still-active": "On without your yes",
+}
+export const entityStateLabel = (status: string): string => (ENTITY_STATES as Record<string, string>)[status] ?? "Read-only"
+
+const approvalLabel = (part: { approvalStatus?: string; refused?: string | null }) => entityStateLabel(part.refused ? "refused" : part.approvalStatus ?? "needs-yes")
+
 export function hookStatusLabel(hook: HookRecord): string {
-  if (hook.enforced) return "Enforced"
-  if (hook.sourceKind === "library") {
-    if (hook.refused || hook.approvalStatus === "refused") return "Refused"
-    if (hook.approvalStatus === "allowed") return "Approved"
-    if (hook.approvalStatus === "changed") return "Changed"
-    if (hook.approvalStatus === "still-active") return "Still active"
-    return "Needs approval"
-  }
-  if (hook.stashed) return "Stashed"
-  if (hook.quarantined) return "Quarantined"
+  if (hook.enforced) return ENTITY_STATES.enforced
+  if (hook.sourceKind === "library") return approvalLabel(hook)
+  if (hook.stashed || hook.quarantined) return ENTITY_STATES.stashed
   const toggleable = hook.states.filter((s) => s.canToggle)
   const onCount = toggleable.filter((s) => s.status === "on").length
   if (toggleable.length > 1 && onCount > 0 && onCount < toggleable.length) return `${onCount}/${toggleable.length} on`
   if (hookIsOn(hook)) return "On"
-  if (hook.states.some((s) => s.status === "off-external")) return "External off"
+  if (hook.states.some((s) => s.status === "off-external")) return ENTITY_STATES["off-external"]
   if (hook.states.some((s) => s.status === "read-only")) return "Read-only"
   return "Off"
 }
@@ -112,31 +114,14 @@ export function agentCanDirectToggle(agent: AgentRecord): boolean {
 
 export function agentStatusLabel(agent: AgentRecord): string {
   if (agent.sourceKind === "library") return "Library"
-  if (agent.quarantined) return "Quarantined"
+  if (agent.quarantined) return ENTITY_STATES.quarantined
   const toggleable = agent.states.filter((s) => s.canToggle)
   const onCount = toggleable.filter((s) => s.status === "on").length
   if (toggleable.length > 1 && onCount > 0 && onCount < toggleable.length) return `${onCount}/${toggleable.length} on`
   if (agentIsOn(agent)) return "On"
-  if (agent.states.some((s) => s.status === "off-external")) return "External off"
+  if (agent.states.some((s) => s.status === "off-external")) return ENTITY_STATES["off-external"]
   if (agent.states.some((s) => s.status === "read-only")) return "Read-only"
   return "Off"
-}
-
-export function entityStateLabel(status: string): string {
-  switch (status) {
-    case "on": return "On"
-    case "off-packdeck": return "Off (Packdeck)"
-    case "off-external": return "External off"
-    case "quarantined": return "Quarantined"
-    case "stashed": return "Stashed"
-    case "enforced": return "Enforced by policy"
-    case "needs-yes": return "Needs approval"
-    case "allowed": return "Approved"
-    case "changed": return "Changed (re-approve)"
-    case "refused": return "Refused"
-    case "still-active": return "Still active"
-    default: return "Read-only"
-  }
 }
 
 const DUPLICATE_RANK: Record<DuplicateStatus["status"], number> = {
@@ -467,14 +452,8 @@ export function mcpCanDirectToggle(mcp: McpServerRecord): boolean {
 }
 
 export function mcpStatusLabel(mcp: McpServerRecord): string {
-  if (mcp.sourceKind === "library") {
-    if (mcp.refused || mcp.approvalStatus === "refused") return "Refused"
-    if (mcp.approvalStatus === "allowed") return "Approved"
-    if (mcp.approvalStatus === "changed") return "Changed"
-    if (mcp.approvalStatus === "still-active") return "Still active"
-    return "Needs approval"
-  }
-  if (mcp.stashed) return "Stashed"
+  if (mcp.sourceKind === "library") return approvalLabel(mcp)
+  if (mcp.stashed) return ENTITY_STATES.stashed
   if (mcp.readOnlyReason) return mcp.enabled ? "On (read-only)" : "Off (read-only)"
   return mcp.enabled ? "On" : "Off"
 }
@@ -510,7 +489,7 @@ export function commandCanDirectToggle(cmd: SlashCommandRecord): boolean {
 
 export function commandStatusLabel(cmd: SlashCommandRecord): string {
   if (cmd.sourceKind === "library") return "Pack"
-  return cmd.quarantined ? "Quarantined" : "On"
+  return cmd.quarantined ? ENTITY_STATES.quarantined : "On"
 }
 
 export function commandReadOnlyLabel(cmd: SlashCommandRecord): string {

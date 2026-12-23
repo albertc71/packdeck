@@ -216,7 +216,7 @@ function SkillRow({ name, packId, relativePath, studioKey, item, focusKey, clash
   const isOn = Boolean(item?.isOn)
   const kept = item?.installed && keptByLink(item.installed)
   return (
-    <ItemRow name={name} detail={description} clash={clash} omission={omission} focusKey={focusKey} menu={menu} onOpen={() => actions.openReader(packId, name, relativePath, "rendered", undefined, studioKey)}>
+    <ItemRow name={name} detail={description} clash={clash} omission={omission} focusKey={focusKey} menu={menu} onOpen={() => actions.openReader(packId, name, relativePath, undefined, studioKey)}>
       {!omission?.all ? <span className="flex w-[90px] justify-end max-[560px]:hidden"><AgentStack agents={omission ? reached.filter((agent) => !omission.missing.includes(agent.id)) : reached} off={off} has={has} /></span> : null}
       {item && (item.canToggle || !item.installed || kept) ? (
         <PanelSwitch size="md" checked={isOn} allowedOnly={(off || omission?.all) && isOn && !item.installed} label={kept ? `Turn off ${name}. ${kept.detail}` : switchLabel(`Turn ${isOn ? "off" : "on"} ${name}`, item.copies, item.packId, item.reach)} focusKey={`profile-skill-switch:${item.key}`} disabled={state.busy}

@@ -1,33 +1,23 @@
-// Hook slide-over Inspector: Overview + hash-bound Approve/Deny, interactive Test Run tab, Source, and Tags.
+// A hook's panel: whether it runs, exactly what it runs, and a yes for that exact file; then its folded parts, with a
+// preview of what sets it off and a test run that keeps the agents out of it.
 import * as React from "react"
 
-import { HarnessIcon } from "@/components/harness-icons"
 import {
   BanIcon,
-  CheckCircle2Icon,
-  CheckIcon,
-  CopyIcon,
   FolderOpenIcon,
-  GitCompareIcon,
   GlobeIcon,
   LockIcon,
   PlayIcon,
-  PlusIcon,
   RotateCcwIcon,
-  ShieldAlertIcon,
   ShieldCheckIcon,
   SquareIcon,
-  TagIcon,
   TerminalIcon,
   TriangleAlertIcon,
-  WebhookIcon,
-  XIcon,
 } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import { DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
@@ -39,6 +29,7 @@ import {
   type ClaudeToolEvent,
   type TriggerStatus,
 } from "../../../src/hook-trigger-preview"
+import { HookGuardrails } from "./hook-guardrails"
 import {
   buildHookTestRequest,
   canAddHookToProfile,
@@ -50,34 +41,25 @@ import {
   firstToggleableHookHarness,
   hookCanDirectToggle,
   hookIsOn,
-  hookStatusLabel,
   hookTagKey,
   hookTestInputKey,
   isAlwaysBlockedHookEnv,
   type HookTestInputState,
 } from "./hub-shared"
-import { useInspectorCopy } from "./inspector-copy"
+import { hookLine } from "./library-model"
 import {
   findOpenHook,
   request,
-  tagBadgeClass,
   type HookDialect,
   type HookRecord,
   type HookTestPreview,
   type HookTestResult,
+  type Profile,
 } from "./model"
-import { usePanel, type InspectorTab } from "./panel-state"
-import { Cap, PanelSwitch } from "./parts"
-import { OldCopies } from "./old-copies"
-import { CapabilityReach } from "./reach-card"
-import { HookGuardrails } from "./hook-guardrails"
-
-const HOOK_TABS: Array<[InspectorTab, string]> = [
-  ["overview", "Overview"],
-  ["test-run", "Test Run"],
-  ["source", "Source"],
-  ["tags", "Tags"],
-]
+import { AgentsPart, Approval, Code, CopyButton, DuplicateBox, Facts, holdsMember, Missing, PackPart, PanelShell, Part, Path, ProfilesPart, ReadText, RunsExactly, Said, StateBox, TagsPart } from "./panel-parts"
+import { usePanel } from "./panel-state"
+import { PanelSwitch } from "./parts"
+import { CapabilityReach, reachNote } from "./reach-card"
 
 function verdictStyle(kind: HookTestResult["verdict"]["kind"]): {
   variant: "success" | "destructive" | "warning" | "brand" | "secondary"
@@ -98,446 +80,91 @@ function verdictStyle(kind: HookTestResult["verdict"]["kind"]): {
 }
 
 export function HookInspector({ hookId }: { hookId: string }) {
-  const { state, set, hooks, tags, profiles, target, labels, actions, dedupe } = usePanel()
-  const [tagDraft, setTagDraft] = React.useState("")
-  const { copiedKey, copyText } = useInspectorCopy()
-
+  const { state, hooks, profiles, labels, actions } = usePanel()
   const hook = state.data ? findOpenHook(hooks, hookId, state.openHook) : state.openHook
-  const tab: InspectorTab = HOOK_TABS.some(([id]) => id === state.inspectorTab) ? state.inspectorTab : "overview"
-  const allLibraryTags = React.useMemo(
-    () => (tab === "tags" ? [...new Set(Object.values(tags).flat())].sort((a, b) => a.localeCompare(b)) : []),
-    [tab, tags],
-  )
-  const busy = state.busy
+  if (!hook) return <Missing name="Hook not found" what="hook" />
 
-  if (!hook) {
-    return (
-      <div className="flex flex-1 flex-col">
-        <div className="flex items-center justify-between border-b bg-surface px-4 py-3">
-          <DialogTitle className="text-base font-semibold">Hook not found</DialogTitle>
-          <Button variant="ghost" size="icon-sm" aria-label="Close inspector" data-focus-key="close-inspector" onClick={actions.closeReader}>
-            <XIcon />
-          </Button>
-        </div>
-        <div className="p-4 text-xs text-muted-foreground">
-          {state.readerError || "This hook is no longer present in the current snapshot."}
-        </div>
-      </div>
-    )
-  }
-
-  const key = hookTagKey(hook)
-  const hookTags = tags[key] ?? []
+  const read = state.hookRead
   const isOn = hookIsOn(hook)
-  const canToggle = hookCanDirectToggle(hook)
-  const holders = profiles.filter((p) =>
-    p.members.some((m) => m.kind === "hook" && (m.memberId === hook.id || (m.packId === hook.packId && m.memberName === hook.name))),
-  )
-  const inTarget = Boolean(target && holders.some((p) => p.name === target.name))
-  const approveAllowed = canApproveHook(hook, busy)
-  const denyAllowed = canDenyHook(hook, busy)
-  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers. It leaves alone two starts of one script by
-  // different programs, which this list still counts as one hook, and any copy installed in Antigravity.
-  const same = [hook.id, ...(hook.duplicateStatus.hookIds ?? [])]
-  const packCopies = hooks.filter((item) => item.storage === "library-part" && same.includes(item.id) && item.duplicateStatus.status === "active-duplicate")
-  const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && (packCopies.length === 0 || packCopies.some(({ id, duplicateStatus }) =>
-    dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness))))
-
+  const library = hook.sourceKind === "library"
+  const holds = (profile: Profile) => holdsMember(profile, hook.packId, (m) => m.kind === "hook" && (m.memberId === hook.id || (m.packId === hook.packId && m.memberName === hook.name)))
+  const runs = hook.url ? <RunsExactly what="It sends to exactly this address" text={hook.url} />
+    : hook.command ? <RunsExactly what="It runs exactly this" text={hook.command} />
+    : <Said>Packdeck found no command in this hook. Read the file below to see all of it.</Said>
   return (
-    <>
-      <div className="flex items-start gap-2.5 border-b bg-surface px-4 py-3">
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <WebhookIcon className="size-4 shrink-0 text-foreground" />
-            <DialogTitle className="truncate text-base font-semibold [overflow-wrap:anywhere]">{hook.name}</DialogTitle>
-            <Badge variant="brand" className="text-[10.5px]">{hook.event}</Badge>
-            <Badge variant="outline" className="font-mono text-[10.5px]">{hook.kind}</Badge>
-            {hook.enforced ? <Badge variant="warning" className="gap-1"><LockIcon className="size-2.5" />Enforced</Badge> : null}
-            {hook.stashed ? <Badge variant="warning">Stashed</Badge> : null}
-            {hook.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
-            {hook.duplicateStatus.status === "active-duplicate" ? <Badge variant="destructive">Duplicate load</Badge> : null}
-            {hook.duplicateStatus.status === "inactive-duplicate" ? <Badge variant="warning">Duplicate, not loaded</Badge> : null}
-            {hook.duplicateStatus.status === "shadowed" ? <Badge variant="warning">Shadowed</Badge> : null}
-          </div>
-          <div className="sub mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={hook.sourceFile}>
-            {hook.sourceKind} · {hook.relativePath || hook.sourceFile}
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <span className={`text-xs font-medium ${isOn ? "text-success-foreground" : "text-muted-foreground"}`}>
-            {hookStatusLabel(hook)}
-          </span>
-          {canToggle ? (
-            <PanelSwitch
-              checked={isOn}
-              label={`Switch hook ${hook.name}`}
-              disabled={busy}
-              onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))}
-            />
-          ) : null}
-          <Button variant="ghost" size="icon-sm" aria-label="Close inspector" data-focus-key="close-inspector" onClick={actions.closeReader}>
-            <XIcon />
-          </Button>
-        </div>
-      </div>
-
-      <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
-        {HOOK_TABS.map(([id, label]) => {
-          const active = tab === id
-          return (
-            <Button
-              key={id}
-              type="button"
-              role="tab"
-              aria-label={label}
-              aria-selected={active}
-              variant={active ? "secondary" : "ghost"}
-              size="sm"
-              data-focus-key={`inspector-tab:${id}`}
-              onClick={() => set({ inspectorTab: id })}
-              className={`h-7 px-2.5 text-xs ${active ? "font-semibold text-foreground" : "text-muted-foreground"}`}
-            >
-              {label}
-              {id === "tags" && hookTags.length ? <span className="ml-1 font-mono text-[10.5px] opacity-70">{hookTags.length}</span> : null}
-            </Button>
-          )
-        })}
-      </div>
-
-      <div className="doc-scroll min-h-0 flex-1 overflow-auto p-4">
-        {tab === "overview" ? (
-          <div data-testid="hook-overview" className="flex flex-col gap-4">
-            {state.hookRead?.reach ? <CapabilityReach reach={state.hookRead.reach} scope="This check reads the hook declaration and any script shown in Source." /> : null}
-
-            {hook.sourceKind === "library" || hook.approvalHash || hook.approvalStatus ? (
-              <section data-testid="hook-approval-panel" className="flex flex-col gap-2">
-                <Cap>Hash-bound approval</Cap>
-                <div className={`flex flex-col gap-2.5 rounded-lg border p-3 text-xs ${
-                  hook.refused || hook.approvalStatus === "refused"
-                    ? "border-destructive/30 bg-destructive/10"
-                    : hook.approvalStatus === "allowed"
-                      ? "border-success-border bg-success-soft/50"
-                      : "border-warning-border bg-warning-soft/50"
-                }`}>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-semibold">
-                      {hook.refused || hook.approvalStatus === "refused" ? (
-                        <><BanIcon className="size-4 text-destructive-foreground" /><span>Refused by safety policy</span></>
-                      ) : hook.approvalStatus === "allowed" ? (
-                        <><ShieldCheckIcon className="size-4 text-success-foreground" /><span>Approved for exact SHA-256</span></>
-                      ) : hook.approvalStatus === "changed" ? (
-                        <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>Hook bytes changed since last approval</span></>
-                      ) : hook.approvalStatus === "still-active" ? (
-                        <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>Still active in a generated copy</span></>
-                      ) : (
-                        <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>Approval required before running in profiles</span></>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        type="button"
-                        variant="brand"
-                        size="xs"
-                        data-focus-key="hook-approve"
-                        disabled={!approveAllowed}
-                        onClick={() => {
-                          if (approveAllowed && hook.approvalHash) {
-                            actions.approveHookPart(hook.partId ?? hook.id, hook.approvalHash, hook.name)
-                          }
-                        }}
-                      >
-                        <CheckCircle2Icon data-icon="inline-start" />Approve
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="destructive"
-                        size="xs"
-                        data-focus-key="hook-deny"
-                        disabled={!denyAllowed}
-                        onClick={() => actions.denyHookPart(hook.partId ?? hook.id, hook.name)}
-                      >
-                        <BanIcon data-icon="inline-start" />Deny
-                      </Button>
-                    </div>
-                  </div>
-                  {hook.refused ? (
-                    <div className="text-destructive-foreground">{hook.refused}</div>
-                  ) : null}
-                  {hook.approvalHash ? (
-                    <div className="flex flex-col gap-1">
-                      <span className="text-[11px] text-muted-foreground">Bound SHA-256 (exact config and files):</span>
-                      <div className="flex items-center gap-1.5">
-                        <code
-                          data-testid="hook-approval-hash"
-                          className="min-w-0 flex-1 rounded bg-background/80 px-2 py-1 font-mono text-[11px] break-all text-foreground"
-                        >
-                          {hook.approvalHash}
-                        </code>
-                        <Button type="button" variant="outline" size="xs" aria-label="Copy SHA-256 hash" onClick={() => void copyText("hash", hook.approvalHash!)}>
-                          {copiedKey === "hash" ? <CheckIcon /> : <CopyIcon />}
-                        </Button>
-                      </div>
-                    </div>
-                  ) : null}
-                  {hook.files?.length ? (
-                    <div className="text-[11px] text-muted-foreground">
-                      Covered files: <span className="font-mono text-foreground">{hook.files.join(", ")}</span>
-                    </div>
-                  ) : null}
-                  {hook.oldCopies?.length ? <OldCopies what="hook" places={hook.oldCopies} /> : null}
-                </div>
-              </section>
-            ) : null}
-
-            {hook.enforced ? (
-              <Alert variant="warning">
-                <LockIcon className="size-4" />
-                <AlertDescription className="text-xs">
-                  {hook.policyReason ?? "This hook is enforced by system policy and cannot be disabled by Packdeck."}
-                </AlertDescription>
-              </Alert>
-            ) : null}
-
-            {hook.duplicateStatus.status !== "unique" ? (
-              <section className="flex flex-col gap-2">
-                <Cap>Duplicate / shadow status</Cap>
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft p-3 text-xs text-warning-foreground">
-                  <div className="min-w-0 flex-1">
-                    <b className="font-semibold">{hook.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : hook.duplicateStatus.status === "inactive-duplicate" ? "Duplicate, not loaded" : hook.duplicateStatus.status === "shadowed" ? "Shadowed hook" : "Symlink alias"}</b>
-                    {hook.duplicateStatus.detail ? <div className="mt-0.5 text-foreground">{hook.duplicateStatus.detail}</div> : null}
-                  </div>
-                  {offersDeduplicate ? (
-                    <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
-                      <GitCompareIcon data-icon="inline-start" />Deduplicate
-                    </Button>
-                  ) : null}
-                </div>
-              </section>
-            ) : null}
-
-            <section className="flex flex-col gap-2">
-              <div className="flex items-center justify-between">
-                <Cap>Hook overview</Cap>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  data-focus-key="hook-open-test-run"
-                  onClick={() => set({ inspectorTab: "test-run" })}
-                >
-                  <PlayIcon data-icon="inline-start" />Open Test Run
-                </Button>
-              </div>
-              <div className="grid grid-cols-2 gap-2 rounded-lg border bg-card p-3 text-xs max-[520px]:grid-cols-1">
-                <div>
-                  <div className="text-[11px] text-muted-foreground">Event</div>
-                  <div className="font-medium">{hook.event}{hook.rawEvent && hook.rawEvent !== hook.event ? <span className="ml-1 font-mono text-[11px] text-muted-foreground">({hook.rawEvent})</span> : null}</div>
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">Matcher</div>
-                  <div className="font-mono">{hook.matcher || "*"}</div>
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">Kind &amp; storage</div>
-                  <div className="font-mono">{hook.kind} · {hook.storage}</div>
-                </div>
-                <div>
-                  <div className="text-[11px] text-muted-foreground">Fail policy &amp; timeout</div>
-                  <div>{hook.failClosed ? "Fail-closed" : "Fail-open"}{hook.timeout ? ` · ${hook.timeout}s` : ""}</div>
-                </div>
-                {hook.command ? (
-                  <div className="col-span-full">
-                    <div className="text-[11px] text-muted-foreground">Command</div>
-                    <pre className="mt-0.5 rounded bg-muted px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]">{hook.command}</pre>
-                  </div>
-                ) : null}
-                {hook.url ? (
-                  <div className="col-span-full">
-                    <div className="text-[11px] text-muted-foreground">Endpoint URL</div>
-                    <pre className="mt-0.5 rounded bg-muted px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]">{hook.url}</pre>
-                  </div>
-                ) : null}
-                <div className="col-span-full">
-                  <div className="text-[11px] text-muted-foreground">Source file</div>
-                  <div className="font-mono text-[11px] break-all text-sidebar-foreground">{hook.sourceFile}</div>
-                </div>
-                <div className="col-span-full">
-                  <div className="text-[11px] text-muted-foreground">Content SHA-256</div>
-                  <div className="font-mono text-[11px] break-all text-muted-foreground">{hook.sha256}</div>
-                </div>
-              </div>
-            </section>
-
-            <HookCheckTriggerSection hook={hook} />
-
-            <section className="flex flex-col gap-2">
-              <Cap>Per-agent status</Cap>
-              <div className="flex flex-col gap-1.5">
-                {hook.states.map((st) => {
-                  const name = labels[st.harness] ?? st.harness
-                  const stateOn = st.status === "on" || st.status === "allowed" || st.status === "enforced"
-                  return (
-                    <div key={st.harness} className="flex items-center gap-2.5 rounded-lg border bg-card px-3 py-2">
-                      <HarnessIcon harness={st.harness} className="size-4 text-foreground" />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-semibold">{name}</div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {entityStateLabel(st.status)} · {st.mode}{st.detail ? ` · ${st.detail}` : ""}
-                        </div>
-                      </div>
-                      {st.canToggle && hook.sourceKind !== "library" && !hook.enforced ? (
-                        <PanelSwitch
-                          checked={stateOn}
-                          label={`Toggle ${hook.name} for ${name}`}
-                          disabled={busy}
-                          onChange={() => actions.toggleHook(hook.id, !stateOn, st.harness)}
-                        />
-                      ) : (
-                        <Badge variant={hook.enforced ? "warning" : "secondary"} className="gap-1 text-[10.5px]">
-                          {hook.enforced || !st.canToggle ? <LockIcon className="size-2.5" /> : null}
-                          {entityStateLabel(st.status)}
-                        </Badge>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            </section>
-
-            <section className="flex flex-col gap-2">
-              <Cap>In profiles</Cap>
-              <div className="flex flex-wrap gap-1.5">
-                {holders.length
-                  ? holders.map((q) => <Badge key={q.name} variant={q.on ? "success" : "secondary"}>{`${q.name} · ${q.on ? "on" : "off"}`}</Badge>)
-                  : <span className="text-xs text-muted-foreground">None yet</span>}
-              </div>
-              {target && !inTarget && canAddHookToProfile(hook) ? (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="self-start"
-                  disabled={busy}
-                  onClick={() => actions.addEntityToProfile(target.name, hook.packId, "hook", hook.id, hook.name)}
-                >
-                  <PlusIcon data-icon="inline-start" />{`Add to ${target.name}`}
-                </Button>
-              ) : null}
-            </section>
-          </div>
-        ) : null}
-
-        {tab === "test-run" ? (
-          <HookTestRunTab key={hookId} hook={hook} />
-        ) : null}
-
-        {tab === "source" ? (
-          <div className="flex flex-col gap-3">
-            {state.readerError ? (
-              <Alert variant="destructive"><AlertDescription>{state.readerError}</AlertDescription></Alert>
-            ) : state.hookRead === null ? (
-              <p className="text-xs text-muted-foreground">Loading hook source…</p>
-            ) : (
+    <PanelShell name={hook.name}>
+      <Said>{hookLine(hook)}.</Said>
+      {library ? <HookApproval hook={hook} activeIn={profiles.filter((profile) => profile.on && holds(profile)).map((profile) => profile.name)}>{runs}</HookApproval> : (
+        <StateBox tone={hook.enforced ? "warn" : "plain"} title={hook.enforced ? "Always on" : isOn ? "On" : "Off"} testId="hook-state"
+          detail={hook.enforced ? hook.policyReason ?? "This hook is enforced by system policy and cannot be disabled by Packdeck."
+            : hook.stashed || hook.quarantined ? "Packdeck moved its files aside. Its switch puts them back."
+            : hookCanDirectToggle(hook) ? undefined : hook.states.find((s) => s.detail)?.detail ?? "Packdeck cannot switch this hook."}>
+          {hook.enforced ? null : <PanelSwitch size="md" checked={isOn} focusKey="panel-switch" label={`Switch hook ${hook.name}`} disabled={state.busy || !hookCanDirectToggle(hook)} onChange={() => actions.toggleHook(hook.id, !isOn, firstToggleableHookHarness(hook))} />}
+        </StateBox>
+      )}
+      <DuplicateBox duplicate={hook.duplicateStatus} />
+      {library ? null : runs}
+      <AgentsPart lines={hook.states.map((s) => {
+        const on = s.status === "on" || s.status === "allowed" || s.status === "enforced"
+        return {
+          harness: s.harness, on, text: [entityStateLabel(s.status), s.detail].filter(Boolean).join(" · "),
+          label: `Toggle ${hook.name} for ${labels[s.harness] ?? s.harness}`,
+          onToggle: s.canToggle && !library && !hook.enforced ? () => actions.toggleHook(hook.id, !on, s.harness) : null,
+          ...(library ? { fixed: "Runs with your profiles once you allow it" } : {}),
+        }
+      })} />
+      <ProfilesPart lines={profiles.map((profile) => holds(profile) || !canAddHookToProfile(hook)
+        ? { profile, holds: holds(profile) }
+        : { profile, holds: false, add: () => actions.addEntityToProfile(profile.name, hook.packId, "hook", hook.id, hook.name), focusKey: `hook-add-profile:${profile.name}` })} />
+      <Part id="try" title="Try it"><HookTestRunTab key={hookId} hook={hook} /></Part>
+      <Part id="says" title="Read the file">
+        <ReadText text={read?.content} error={state.readerError}>{(content) => (
+          <>
+            <div className="flex items-center justify-between gap-2"><Path>{read!.hook.sourceFile}</Path><CopyButton key={content} text={content} /></div>
+            <Code>{content}</Code>
+            {read!.scriptPath && read!.scriptContent !== undefined ? (
               <>
-                <div className="flex items-center justify-between gap-2">
-                  <code className="truncate font-mono text-xs text-muted-foreground">{state.hookRead.hook.sourceFile}</code>
-                  <Button type="button" variant="outline" size="xs" onClick={() => void copyText("source", state.hookRead!.content)}>
-                    {copiedKey === "source" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
-                    {copiedKey === "source" ? "Copied" : "Copy"}
-                  </Button>
-                </div>
-                <pre className="rounded-lg border bg-muted p-3 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{state.hookRead.content}</pre>
-                {state.hookRead.scriptPath && state.hookRead.scriptContent !== undefined ? (
-                  <div className="flex flex-col gap-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <Cap>Referenced script: <span className="font-mono normal-case">{state.hookRead.scriptPath}</span></Cap>
-                      <Button type="button" variant="outline" size="xs" onClick={() => void copyText("script", state.hookRead!.scriptContent!)}>
-                        {copiedKey === "script" ? <CheckIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
-                        {copiedKey === "script" ? "Copied" : "Copy script"}
-                      </Button>
-                    </div>
-                    <pre className="rounded-lg border bg-muted p-3 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{state.hookRead.scriptContent}</pre>
-                  </div>
-                ) : null}
+                <div className="mt-2 flex items-center justify-between gap-2"><span>The script it runs: <Path>{read!.scriptPath}</Path></span><CopyButton key={read!.scriptContent} label="Copy script" text={read!.scriptContent} /></div>
+                <Code>{read!.scriptContent}</Code>
               </>
-            )}
-          </div>
-        ) : null}
-
-        {tab === "tags" ? (
-          <div className="flex flex-col gap-4">
-            <section className="flex flex-col gap-2">
-              <Cap>Hook tags</Cap>
-              <div className="flex flex-wrap gap-1.5">
-                {hookTags.length ? hookTags.map((tag) => (
-                  <Badge key={tag} variant="outline" className={`gap-1 pr-1 ${tagBadgeClass(tag)}`}>
-                    <TagIcon className="size-2.5" />
-                    <span>{tag}</span>
-                    <button
-                      type="button"
-                      aria-label={`Remove tag ${tag}`}
-                      disabled={busy}
-                      onClick={() => actions.setSkillTags(key, hookTags.filter((t) => t !== tag))}
-                      className="ml-0.5 rounded-full p-0.5 hover:bg-background/40"
-                    >
-                      <XIcon className="size-2.5" />
-                    </button>
-                  </Badge>
-                )) : <span className="text-xs text-muted-foreground">Untagged</span>}
-              </div>
-              <form
-                className="flex items-center gap-2"
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  const additions = tagDraft.split(",").map((t) => t.trim()).filter(Boolean)
-                  if (!additions.length) return
-                  actions.setSkillTags(key, [...hookTags, ...additions])
-                  setTagDraft("")
-                }}
-              >
-                <Input
-                  aria-label="Add tag"
-                  placeholder="Add tag (comma separated)..."
-                  className="h-8 flex-1 text-xs"
-                  value={tagDraft}
-                  disabled={busy}
-                  onChange={(e) => setTagDraft(e.target.value)}
-                />
-                <Button type="submit" size="sm" disabled={busy || !tagDraft.trim()}>Add tag</Button>
-              </form>
-            </section>
-            {allLibraryTags.length ? (
-              <section className="flex flex-col gap-2">
-                <Cap>Quick-pick existing tags</Cap>
-                <div className="flex flex-wrap gap-1.5">
-                  {allLibraryTags.map((tag) => {
-                    const has = hookTags.some((t) => t.toLowerCase() === tag.toLowerCase())
-                    return (
-                      <Button
-                        key={tag}
-                        type="button"
-                        variant="outline"
-                        size="xs"
-                        disabled={busy}
-                        onClick={() => {
-                          const next = has
-                            ? hookTags.filter((t) => t.toLowerCase() !== tag.toLowerCase())
-                            : [...hookTags, tag]
-                          actions.setSkillTags(key, next)
-                        }}
-                        className={`h-6 rounded-full px-2.5 text-[11px] ${has ? tagBadgeClass(tag) : ""}`}
-                      >
-                        {has ? `✓ ${tag}` : `+ ${tag}`}
-                      </Button>
-                    )
-                  })}
-                </div>
-              </section>
             ) : null}
-          </div>
-        ) : null}
-      </div>
-    </>
+          </>
+        )}</ReadText>
+      </Part>
+      <Part id="when" title="When it runs">
+        <HookCheckTriggerSection hook={hook} />
+        <Facts rows={[
+          ["Event", hook.rawEvent && hook.rawEvent !== hook.event ? `${hook.event} (${hook.rawEvent})` : hook.event],
+          ["For these tools", <Path key="matcher">{hook.matcher || "*"}</Path>],
+          ["If it fails", hook.failClosed ? "The agent stops" : "The agent goes on"],
+          ["Time limit", hook.timeout ? `${hook.timeout} seconds` : null],
+          ["Kind", `${hook.kind} · ${hook.storage}`],
+        ]} />
+      </Part>
+      {read?.reach ? <Part id="check" title="Safety check" note={reachNote(read.reach)}><CapabilityReach reach={read.reach} scope="This check reads the hook's settings and any script shown under Read the file." /></Part> : null}
+      <TagsPart tagKey={hookTagKey(hookId)} />
+      <Part id="files" title="Where it came from">
+        <Facts rows={[
+          ["File", <Path key="file">{hook.sourceFile}</Path>],
+          ["Your yes covers this exact fingerprint (SHA-256)", hook.approvalHash ? <span key="hash" className="grid gap-1.5"><Path testId="hook-approval-hash">{hook.approvalHash}</Path><CopyButton key={hook.approvalHash} label="Copy fingerprint" text={hook.approvalHash} /></span> : null],
+          ["Files it covers", hook.files?.length ? <Path key="files">{hook.files.join(", ")}</Path> : null],
+          ["Fingerprint of its settings (SHA-256)", <Path key="sha">{hook.sha256}</Path>],
+        ]} />
+      </Part>
+      <PackPart packId={hook.packId} />
+    </PanelShell>
+  )
+}
+
+function HookApproval({ hook, activeIn, children }: { hook: HookRecord; activeIn: string[]; children: React.ReactNode }) {
+  const { state, actions } = usePanel()
+  const id = hook.partId ?? hook.id
+  return (
+    <Approval
+      kind="hook" part={hook} activeIn={activeIn} canAllow={canApproveHook(hook, false)} canTakeBack={canDenyHook(hook, false)}
+      onAllow={() => { if (canApproveHook(hook, state.busy)) actions.approveHookPart(id, hook.approvalHash!, hook.name) }}
+      onTakeBack={() => { if (canDenyHook(hook, state.busy)) actions.denyHookPart(id, hook.name) }}
+    >{children}</Approval>
   )
 }
 
@@ -590,13 +217,13 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
   return (
     <section data-testid="hook-check-trigger" className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <Cap>Check trigger</Cap>
-        <Badge variant="secondary" className="text-[10.5px]">Preview only · no script runs</Badge>
+        <h4 className="text-[13px] font-medium text-foreground">Check trigger</h4>
+        <Badge variant="secondary" className="text-xs">Preview only · no script runs</Badge>
       </div>
       <div className="flex flex-col gap-3 rounded-lg border bg-card p-3 text-xs">
-        <div className="grid grid-cols-2 gap-2 max-[520px]:grid-cols-1">
+        <div className="grid gap-2">
           <div className="flex flex-col gap-1">
-            <label htmlFor="hook-trigger-event" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+            <label htmlFor="hook-trigger-event" className="text-[13px] text-muted-foreground">
               Sample event
             </label>
             <NativeSelect
@@ -613,7 +240,7 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
             </NativeSelect>
           </div>
           <div className="flex flex-col gap-1">
-            <label htmlFor="hook-trigger-tool" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+            <label htmlFor="hook-trigger-tool" className="text-[13px] text-muted-foreground">
               Tool name
             </label>
             <Input
@@ -642,7 +269,7 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
           }`}
         >
           <div className="flex flex-wrap items-center gap-2">
-            <Badge data-testid="hook-trigger-status" variant={overall.variant} className="text-[10.5px]">
+            <Badge data-testid="hook-trigger-status" variant={overall.variant} className="text-xs">
               {overall.label}
             </Badge>
             <span className="min-w-0 flex-1 font-medium text-foreground [overflow-wrap:anywhere]">{result.summary}</span>
@@ -650,46 +277,46 @@ function HookCheckTriggerSection({ hook }: { hook: HookRecord }) {
 
           <div className="flex flex-col gap-1.5 border-t border-border/60 pt-2">
             <div data-testid="hook-trigger-dialect" className="flex flex-wrap items-start gap-2">
-              <span className="w-20 shrink-0 text-[11px] font-medium text-muted-foreground">Dialect</span>
-              <Badge variant={result.dialect.supported ? "secondary" : "warning"} className="text-[10px]">
+              <span className="w-full text-xs font-medium text-muted-foreground">Dialect</span>
+              <Badge variant={result.dialect.supported ? "secondary" : "warning"} className="text-xs">
                 {result.dialect.supported ? result.dialect.label : "Not evaluated"}
               </Badge>
-              <span className="min-w-0 flex-1 text-[11px] text-muted-foreground [overflow-wrap:anywhere]">{result.dialect.detail}</span>
+              <span className="min-w-0 flex-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">{result.dialect.detail}</span>
             </div>
 
             <div data-testid="hook-trigger-event-check" className="flex flex-wrap items-start gap-2">
-              <span className="w-20 shrink-0 text-[11px] font-medium text-muted-foreground">Event</span>
-              <Badge variant={eventStyle.variant} className="text-[10px]">{eventStyle.label}</Badge>
-              <span className="min-w-0 flex-1 text-[11px] text-foreground [overflow-wrap:anywhere]">{result.eventCheck.detail}</span>
+              <span className="w-full text-xs font-medium text-muted-foreground">Event</span>
+              <Badge variant={eventStyle.variant} className="text-xs">{eventStyle.label}</Badge>
+              <span className="min-w-0 flex-1 text-xs text-foreground [overflow-wrap:anywhere]">{result.eventCheck.detail}</span>
             </div>
 
             <div data-testid="hook-trigger-matcher-check" className="flex flex-wrap items-start gap-2">
-              <span className="w-20 shrink-0 text-[11px] font-medium text-muted-foreground">Matcher</span>
-              <Badge variant={matcherStyle.variant} className="text-[10px]">{`${matcherStyle.label} · ${result.matcherKind}`}</Badge>
-              <div className="min-w-0 flex-1 text-[11px] text-foreground [overflow-wrap:anywhere]">
+              <span className="w-full text-xs font-medium text-muted-foreground">Matcher</span>
+              <Badge variant={matcherStyle.variant} className="text-xs">{`${matcherStyle.label} · ${result.matcherKind}`}</Badge>
+              <div className="min-w-0 flex-1 text-xs text-foreground [overflow-wrap:anywhere]">
                 <span>{result.matcherCheck.detail}</span>
-                <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground break-all">{`Recorded: ${result.matcherDisplay}`}</div>
+                <div className="mt-0.5 font-mono text-xs text-muted-foreground break-all">{`Recorded: ${result.matcherDisplay}`}</div>
               </div>
             </div>
 
             {result.conditionsCheck ? (
               <div data-testid="hook-trigger-conditions-check" className="flex flex-wrap items-start gap-2">
-                <span className="w-20 shrink-0 text-[11px] font-medium text-muted-foreground">Conditions</span>
-                <Badge variant="warning" className="text-[10px]">Not evaluated</Badge>
-                <span className="min-w-0 flex-1 text-[11px] text-foreground [overflow-wrap:anywhere]">{result.conditionsCheck.detail}</span>
+                <span className="w-full text-xs font-medium text-muted-foreground">Conditions</span>
+                <Badge variant="warning" className="text-xs">Not evaluated</Badge>
+                <span className="min-w-0 flex-1 text-xs text-foreground [overflow-wrap:anywhere]">{result.conditionsCheck.detail}</span>
               </div>
             ) : null}
           </div>
 
           {result.notes.length > 0 ? (
-            <ul className="m-0 list-disc space-y-0.5 border-t border-border/60 pt-2 pl-4 text-[11px] text-muted-foreground">
+            <ul className="m-0 list-disc space-y-0.5 border-t border-border/60 pt-2 pl-4 text-xs text-muted-foreground">
               {result.notes.map((note, idx) => (
                 <li key={idx} className="[overflow-wrap:anywhere]">{note}</li>
               ))}
             </ul>
           ) : null}
 
-          <p data-testid="hook-trigger-disclaimer" className="m-0 border-t border-border/60 pt-2 text-[11px] text-muted-foreground">
+          <p data-testid="hook-trigger-disclaimer" className="m-0 border-t border-border/60 pt-2 text-xs text-muted-foreground">
             {result.disclaimer}
           </p>
         </div>
@@ -720,7 +347,6 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
   const [stopping, setStopping] = React.useState(false)
   const [runError, setRunError] = React.useState("")
   const [result, setResult] = React.useState<HookTestResult | null>(null)
-  const { copiedKey: copiedStream, copyText: copyStream } = useInspectorCopy()
 
   const previewSeq = React.useRef(0)
   const activeRunId = React.useRef<string | null>(null)
@@ -880,7 +506,6 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               data-focus-key="hook-preview-refresh"
               disabled={running || previewLoading}
               onClick={() => setPreviewNonce((n) => n + 1)}
-              className="h-6 px-2 text-[11px]"
             >
               <RotateCcwIcon data-icon="inline-start" />Refresh preview
             </Button>
@@ -895,9 +520,9 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         </Alert>
       ) : null}
 
-      <section className="grid grid-cols-3 gap-2 max-[560px]:grid-cols-1">
+      <section className="grid grid-cols-2 gap-2">
         <div className="flex flex-col gap-1">
-          <label htmlFor="hook-dialect-select" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+          <label htmlFor="hook-dialect-select" className="text-[13px] text-muted-foreground">
             Dialect
           </label>
           <NativeSelect
@@ -919,7 +544,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         </div>
 
         <div className="flex flex-col gap-1">
-          <label htmlFor="hook-preset-select" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+          <label htmlFor="hook-preset-select" className="text-[13px] text-muted-foreground">
             Event preset
           </label>
           <NativeSelect
@@ -942,7 +567,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
         </div>
 
         <div className="flex flex-col gap-1">
-          <label htmlFor="hook-timeout-select" className="text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase">
+          <label htmlFor="hook-timeout-select" className="text-[13px] text-muted-foreground">
             Timeout
           </label>
           <NativeSelect
@@ -961,15 +586,15 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       </section>
 
       {currentPreset?.description ? (
-        <p className="-mt-2 text-[11px] text-muted-foreground">{currentPreset.description}</p>
+        <p className="-mt-2 text-xs text-muted-foreground">{currentPreset.description}</p>
       ) : null}
 
       <section className="flex flex-col gap-1.5">
         <div className="flex items-center justify-between gap-2">
-          <Cap>Editable stdin JSON</Cap>
+          <h4 className="text-[13px] font-medium text-foreground">Editable stdin JSON</h4>
           <div className="flex items-center gap-1.5">
             {preview ? (
-              <Badge variant={preview.stdinValidJson ? "success" : "destructive"} className="text-[10px]">
+              <Badge variant={preview.stdinValidJson ? "success" : "destructive"} className="text-xs">
                 {preview.stdinValidJson ? "Valid JSON" : "Invalid JSON"}
               </Badge>
             ) : null}
@@ -981,7 +606,6 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                 data-focus-key="hook-test-reset-preset"
                 disabled={running}
                 onClick={() => setCustomStdin(null)}
-                className="h-6 px-1.5 text-[11px]"
               >
                 <RotateCcwIcon data-icon="inline-start" />Reset preset
               </Button>
@@ -1008,7 +632,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       ) : null}
 
       <section className="flex flex-col gap-2">
-        <Cap>Working folder</Cap>
+        <h4 className="text-[13px] font-medium text-foreground">Working folder</h4>
         <div role="radiogroup" aria-label="Working folder" className="flex flex-wrap gap-2">
           <Button
             type="button"
@@ -1036,7 +660,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
           </Button>
         </div>
         {cwdMode === "scratch" ? (
-          <div className="text-[11px] text-muted-foreground">
+          <div className="text-xs text-muted-foreground">
             Runs in a fresh disposable scratch directory (<code className="font-mono">~/.packdeck/tmp/hook-test-*</code>), captures added/modified/deleted files, then deletes the folder.
           </div>
         ) : (
@@ -1061,9 +685,9 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
 
       <section data-testid="hook-env-list" className="flex flex-col gap-2">
         <div className="flex items-center justify-between gap-2">
-          <Cap>Scrubbed environment</Cap>
+          <h4 className="text-[13px] font-medium text-foreground">Scrubbed environment</h4>
           <div className="flex items-center gap-1.5">
-            <Badge variant="secondary" className="font-mono text-[10px]">
+            <Badge variant="secondary" className="font-mono text-xs">
               {preview ? `${preview.env.stripped.length} scrubbed · ${preview.env.kept.length} kept` : "Loading…"}
             </Badge>
             <Button
@@ -1071,7 +695,6 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               variant="ghost"
               size="xs"
               onClick={() => setShowKeptEnv((v) => !v)}
-              className="h-6 px-2 text-[11px]"
             >
               {showKeptEnv ? "Hide kept env" : "Show kept env"}
             </Button>
@@ -1082,7 +705,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             <div className="flex flex-col gap-2">
               {optInNames.length > 0 ? (
                 <div className="flex flex-col gap-1.5">
-                  <div className="text-[11px] text-muted-foreground">
+                  <div className="text-xs text-muted-foreground">
                     Sensitive host variables scrubbed by default (tick to opt in for this test run only):
                   </div>
                   <div className="flex max-h-28 flex-wrap gap-2 overflow-auto">
@@ -1091,7 +714,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                       return (
                         <label
                           key={name}
-                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-xs ${
                             opted ? "border-warning-border bg-warning-soft text-warning-foreground" : "border-border bg-muted/40 text-muted-foreground"
                           }`}
                         >
@@ -1110,12 +733,12 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               ) : null}
               {alwaysBlockedNames.length > 0 ? (
                 <div className="flex flex-col gap-1">
-                  <div className="text-[11px] text-muted-foreground">
+                  <div className="text-xs text-muted-foreground">
                     Always blocked from hook runs (cannot be opted in):
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {alwaysBlockedNames.map((name) => (
-                      <Badge key={name} variant="secondary" className="gap-1 font-mono text-[11px] text-muted-foreground">
+                      <Badge key={name} variant="secondary" className="gap-1 font-mono text-xs text-muted-foreground">
                         <LockIcon className="size-2.5" />
                         <span>{name}</span>
                         <span className="opacity-75">always blocked</span>
@@ -1126,17 +749,17 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               ) : null}
             </div>
           ) : (
-            <div className="text-[11px] text-muted-foreground">No sensitive host variables were found in the current process environment.</div>
+            <div className="text-xs text-muted-foreground">No sensitive host variables were found in the current process environment.</div>
           )}
 
           {showKeptEnv && preview ? (
             <div className="mt-2.5 max-h-36 overflow-auto border-t pt-2">
-              <div className="mb-1 text-[11px] font-medium text-muted-foreground">Variables passed to the hook:</div>
-              <div className="flex flex-col gap-1 font-mono text-[11px]">
+              <div className="mb-1 text-xs font-medium text-muted-foreground">Variables passed to the hook:</div>
+              <div className="flex flex-col gap-1 font-mono text-xs">
                 {preview.env.kept.map((entry) => (
                   <div key={entry.name} className="flex items-start gap-2">
                     <span className="shrink-0 font-semibold text-foreground">{entry.name}</span>
-                    <Badge variant="outline" className="h-4 shrink-0 px-1 py-0 text-[9.5px]">{entry.source}</Badge>
+                    <Badge variant="outline" className="h-4 shrink-0 px-1 py-0 text-xs">{entry.source}</Badge>
                     <span className="min-w-0 flex-1 break-all text-muted-foreground">{entry.value}</span>
                   </div>
                 ))}
@@ -1149,7 +772,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       {preview ? (
         <section className="flex flex-col gap-2">
           <div className="flex items-center justify-between gap-2">
-            <Cap>Pre-flight preview</Cap>
+            <h4 className="text-[13px] font-medium text-foreground">Pre-flight preview</h4>
             <Button
               type="button"
               variant="ghost"
@@ -1157,7 +780,6 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               data-focus-key="hook-preview-refresh"
               disabled={running || previewLoading}
               onClick={() => setPreviewNonce((n) => n + 1)}
-              className="h-6 px-2 text-[11px]"
             >
               <RotateCcwIcon data-icon="inline-start" />Refresh preview
             </Button>
@@ -1167,9 +789,9 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               <>
                 <div className="flex flex-wrap items-center gap-1.5">
                   <GlobeIcon className="size-3.5 text-muted-foreground" />
-                  <Badge variant="outline" className="font-mono text-[10.5px]">{preview.httpRequest.method}</Badge>
-                  <code className="break-all font-mono text-[11.5px]">{preview.httpRequest.url}</code>
-                  <Badge variant={preview.httpRequest.dryRun ? "secondary" : "warning"} className="ml-auto text-[10.5px]">
+                  <Badge variant="outline" className="font-mono text-xs">{preview.httpRequest.method}</Badge>
+                  <code className="break-all font-mono text-xs">{preview.httpRequest.url}</code>
+                  <Badge variant={preview.httpRequest.dryRun ? "secondary" : "warning"} className="ml-auto text-xs">
                     {preview.httpRequest.dryRun ? "Dry-run" : "Live HTTP"}
                   </Badge>
                 </div>
@@ -1185,18 +807,18 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               </>
             ) : (
               <div className="flex flex-col gap-1">
-                <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                   <TerminalIcon className="size-3.5" />
                   <span>Resolved command ({preview.useShell ? "shell" : "direct argv"}):</span>
                 </div>
-                <pre className="rounded bg-muted px-2.5 py-1.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]">
+                <pre className="rounded bg-muted px-2.5 py-1.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
                   {preview.resolvedCommand ?? preview.argv.join(" ")}
                 </pre>
               </div>
             )}
 
             {preview.expansions.length > 0 ? (
-              <div className="text-[11px] text-muted-foreground">
+              <div className="text-xs text-muted-foreground">
                 Expansions:{" "}
                 {preview.expansions.map((ex) => (
                   <code key={ex.variable} className="mr-2 font-mono text-foreground">{ex.variable}={ex.value}</code>
@@ -1204,13 +826,13 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
               </div>
             ) : null}
 
-            <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
               <span>Preview hash:</span>
               <code data-testid="hook-preview-hash" className="font-mono text-foreground">{preview.previewHash}</code>
             </div>
 
             {preview.warnings.length > 0 ? (
-              <div className="flex flex-col gap-1 rounded border border-warning-border bg-warning-soft px-2.5 py-1.5 text-[11px] text-warning-foreground">
+              <div className="flex flex-col gap-1 rounded border border-warning-border bg-warning-soft px-2.5 py-1.5 text-xs text-warning-foreground">
                 {preview.warnings.map((w, i) => (
                   <div key={i} className="flex items-start gap-1.5">
                     <TriangleAlertIcon className="mt-0.5 size-3 shrink-0" />
@@ -1260,7 +882,7 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
       {result ? (
         <section data-testid="hook-test-result" className="flex flex-col gap-3 rounded-lg border bg-card p-3.5">
           <div className="flex flex-wrap items-center gap-2">
-            <Cap>Test result</Cap>
+            <h4 className="text-[13px] font-medium text-foreground">Test result</h4>
             <Badge
               data-testid="hook-verdict-badge"
               variant={verdictStyle(result.verdict.kind).variant}
@@ -1268,14 +890,14 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
             >
               {verdictStyle(result.verdict.kind).label}
             </Badge>
-            <Badge variant="outline" className="font-mono text-[10.5px]">
+            <Badge variant="outline" className="font-mono text-xs">
               {result.exitCode !== null ? `exit ${result.exitCode}` : result.signal ? `signal ${result.signal}` : result.httpDryRun ? "dry-run" : "done"}
             </Badge>
-            <Badge variant="secondary" className="font-mono text-[10.5px]">{result.durationMs} ms</Badge>
-            {result.httpStatus !== null ? <Badge variant="outline" className="font-mono text-[10.5px]">HTTP {result.httpStatus}</Badge> : null}
-            {result.timedOut ? <Badge variant="destructive" className="text-[10.5px]">Timed out</Badge> : null}
-            {result.cancelled ? <Badge variant="warning" className="text-[10.5px]">Cancelled</Badge> : null}
-            {result.outputLimitExceeded ? <Badge variant="warning" className="text-[10.5px]">Output capped</Badge> : null}
+            <Badge variant="secondary" className="font-mono text-xs">{result.durationMs} ms</Badge>
+            {result.httpStatus !== null ? <Badge variant="outline" className="font-mono text-xs">HTTP {result.httpStatus}</Badge> : null}
+            {result.timedOut ? <Badge variant="destructive" className="text-xs">Timed out</Badge> : null}
+            {result.cancelled ? <Badge variant="warning" className="text-xs">Cancelled</Badge> : null}
+            {result.outputLimitExceeded ? <Badge variant="warning" className="text-xs">Output capped</Badge> : null}
           </div>
 
           {(result.verdict.reason || result.verdict.userMessage || result.verdict.agentMessage || result.verdict.parseError) ? (
@@ -1289,34 +911,30 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
 
           <div className="grid grid-cols-1 gap-2.5">
             <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                <span className="font-semibold uppercase">stdout ({result.stdoutTotalBytes} B{result.stdoutTruncated ? ", truncated" : ""})</span>
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">stdout ({result.stdoutTotalBytes} B{result.stdoutTruncated ? ", truncated" : ""})</span>
                 {result.stdout ? (
-                  <Button type="button" variant="ghost" size="xs" className="h-5 px-1.5 text-[11px]" onClick={() => void copyStream("stdout", result.stdout)}>
-                    {copiedStream === "stdout" ? <CheckIcon /> : <CopyIcon />}{copiedStream === "stdout" ? "Copied" : "Copy"}
-                  </Button>
+                  <CopyButton key={result.stdout} text={result.stdout} label="Copy stdout" />
                 ) : null}
               </div>
               <pre
                 data-testid="hook-stdout"
-                className="max-h-44 overflow-auto rounded bg-muted p-2.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]"
+                className="max-h-44 overflow-auto rounded bg-muted p-2.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]"
               >
                 {result.stdout || "(empty)"}
               </pre>
             </div>
 
             <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                <span className="font-semibold uppercase">stderr ({result.stderrTotalBytes} B{result.stderrTruncated ? ", truncated" : ""})</span>
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span className="font-medium text-foreground">stderr ({result.stderrTotalBytes} B{result.stderrTruncated ? ", truncated" : ""})</span>
                 {result.stderr ? (
-                  <Button type="button" variant="ghost" size="xs" className="h-5 px-1.5 text-[11px]" onClick={() => void copyStream("stderr", result.stderr)}>
-                    {copiedStream === "stderr" ? <CheckIcon /> : <CopyIcon />}{copiedStream === "stderr" ? "Copied" : "Copy"}
-                  </Button>
+                  <CopyButton key={result.stderr} text={result.stderr} label="Copy stderr" />
                 ) : null}
               </div>
               <pre
                 data-testid="hook-stderr"
-                className="max-h-36 overflow-auto rounded bg-muted p-2.5 font-mono text-[11.5px] whitespace-pre-wrap [overflow-wrap:anywhere]"
+                className="max-h-36 overflow-auto rounded bg-muted p-2.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]"
               >
                 {result.stderr || "(empty)"}
               </pre>
@@ -1325,10 +943,10 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
 
           <div data-testid="hook-scratch-diff" className="flex flex-col gap-1.5 border-t pt-2.5">
             <div className="flex flex-wrap items-center gap-2">
-              <Cap>Scratch file diff</Cap>
+              <h4 className="text-[13px] font-medium text-foreground">Scratch file diff</h4>
               <span className="text-xs text-muted-foreground">{result.scratchDiff.summary}</span>
               {result.cwdMode === "scratch" && result.scratchCleanedUp ? (
-                <Badge variant="success" className="ml-auto text-[10px]">Scratch cleaned up</Badge>
+                <Badge variant="success" className="ml-auto text-xs">Scratch cleaned up</Badge>
               ) : null}
             </div>
             {result.scratchDiff.available && result.scratchDiff.changes.length > 0 ? (
@@ -1338,17 +956,17 @@ function HookTestRunTab({ hook }: { hook: HookRecord }) {
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge
                         variant={entry.status === "added" ? "success" : entry.status === "deleted" ? "destructive" : "warning"}
-                        className="text-[10px]"
+                        className="text-xs"
                       >
                         {entry.status}
                       </Badge>
-                      <code className="font-mono text-[11.5px] font-semibold">{entry.path}</code>
-                      <span className="text-[11px] text-muted-foreground">
+                      <code className="font-mono text-xs font-semibold">{entry.path}</code>
+                      <span className="text-xs text-muted-foreground">
                         {entry.kind}{entry.size !== undefined ? ` · ${entry.size} B` : ""}{entry.binary ? " · binary" : ""}
                       </span>
                     </div>
                     {entry.diff ? (
-                      <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-muted p-2 font-mono text-[11px] whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      <pre className="mt-1.5 max-h-40 overflow-auto rounded bg-muted p-2 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">
                         {entry.diff}
                       </pre>
                     ) : null}

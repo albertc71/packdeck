@@ -308,7 +308,7 @@ export function packName({ packId, pack }: { packId: string; pack?: Pack }): str
   return packTitle(pack ?? { id: packId, author: "", source: "" })
 }
 
-const wordList = (words: string[]) =>
+export const wordList = (words: string[]) =>
   words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join("")
 
 export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))

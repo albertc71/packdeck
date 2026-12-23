@@ -273,11 +273,11 @@ export function CoverageMatrixView({
 
   const openInspect = (row: MatrixRow) => {
     const target = row.inspect
-    if (target.kind === "skill") actions.openReader(target.pack, target.skill, target.relativePath, "rendered", target.key, target.studioKey)
-    else if (target.kind === "hook") actions.openHookInspector(target.hookId, "overview")
-    else if (target.kind === "agent") actions.openAgentInspector(target.agentId, "overview")
-    else if (target.kind === "mcp") actions.openMcpInspector(target.mcpId, "overview")
-    else actions.openCommandInspector(target.commandId, "overview")
+    if (target.kind === "skill") actions.openReader(target.pack, target.skill, target.relativePath, target.key, target.studioKey)
+    else if (target.kind === "hook") actions.openHookInspector(target.hookId)
+    else if (target.kind === "agent") actions.openAgentInspector(target.agentId)
+    else if (target.kind === "mcp") actions.openMcpInspector(target.mcpId)
+    else actions.openCommandInspector(target.commandId)
   }
 
   const runToggle = (row: MatrixRow, harnessId: string, nextEnabled: boolean) => {

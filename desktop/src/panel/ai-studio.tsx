@@ -531,7 +531,12 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
         <div className="text-xs"><Badge variant="brand">{draft.improvedFrom && !draft.improvedFrom.contentReply ? "Local copy" : <><SparklesIcon />Built with AI</>}</Badge> <span className="text-muted-foreground">{`${preview?.name ?? ""}: ${preview?.description ?? ""}`}</span></div>
       ) : null}
 
-      {checks.reach ? <CapabilityReach reach={checks.reach} scope="This describes everything scanned in the draft, including items not chosen." /> : null}
+      {checks.reach ? (
+        <section className="flex flex-col gap-1.5">
+          <Cap>Safety check</Cap>
+          <div className="rounded-md border px-2.5 py-2 text-xs text-muted-foreground"><CapabilityReach reach={checks.reach} scope="This describes everything scanned in the draft, including items not chosen." /></div>
+        </section>
+      ) : null}
 
       <section aria-label="Findings" className="flex flex-col gap-1.5">
         <Cap>Findings by file and line</Cap>
