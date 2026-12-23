@@ -607,7 +607,13 @@ export function openEngine(options: EngineOptions) {
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
       checkQuarantine: (id, only) => quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
       // Removing a pack first copies each of its files for Undo, so there one that cannot be read refuses the set.
-      packStamp: (id, removed) => (removed ? digest : readDigest)(packDir(options.home, id)),
+      packStamp: (id, removed) => {
+        const folder = packDir(options.home, id);
+        if (removed) return digest(folder);
+        // The places a profile's writer opens by name, so below a folder that refuses its listing the stamp still covers them.
+        const skills = byId.get(id)?.skills ?? [];
+        return readDigest(folder, [path.join(folder, "pack.json"), packFilesRoot(options.home, id), ...skills.map((skill) => path.join(skill.directory, "SKILL.md"))]);
+      },
     };
   };
   const pluginTargets = (operations: Operation[], touchesSettings: boolean, checkedTargets: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> }): Target[] => {

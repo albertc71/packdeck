@@ -7,8 +7,8 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { loadApprovals, saveApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
-import { defaultHomes, packFilesRoot } from "../src/paths.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { defaultHomes, packDir, packFilesRoot } from "../src/paths.ts";
+import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const SQL = "---\nname: sql-tuning\ndescription: Finds slow queries\n---\n\nRead the query plan first.\n";
@@ -243,4 +243,49 @@ test("a profile's preview shown before a pack's hooks.json closed or opened agai
   assert.equal(isOn(), true);
   engine.plugins.apply(off, engine.plugins.check(off).digest);
   assert.equal(isOn(), false);
+});
+
+// Intent: docs/plugins.md, "The desktop app applies only the checked version. Review it again if a referenced ... pack ...
+// changes." A folder that refuses its listing still lets files in it be opened by name, so an edit there can be published.
+// Bounded check on the real engine: each folder of a pack refuses its listing in turn, and each file of the pack is edited
+// after the preview. Confirm is refused or publishes nothing of the edit, for a pack with a skill and one without.
+test("bounded check: a profile's preview shown while a folder of a pack refuses its listing never publishes a file edited since", { skip: readsEverything }, (t) => {
+  const EDIT = "Edited after the preview";
+  const command = { "plugin.json": JSON.stringify({ name: "team-pack" }), "commands/deploy.md": DEPLOY, "agents/tester.md": "---\nname: tester\ndescription: Runs the tests\n---\n\nRun them.\n" };
+  let cases = 0;
+  for (const files of [{ ...command, "skills/sql-tuning/SKILL.md": SQL, "skills/sql-tuning/queries.md": "Slowest first.\n", "hooks/hooks.json": GUARD, ...SCRIPTS }, command] as Record<string, string>[]) {
+    const { homes, engine, pack } = library(t, files);
+    const base = packDir(homes.packdeck, pack.id);
+    const all = fs.readdirSync(base, { recursive: true, withFileTypes: true }).map((entry) => ({ place: path.join(entry.parentPath, entry.name), folder: entry.isDirectory() }));
+    const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+    const published = () => fs.readdirSync(plugin, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8")).join("\n");
+    assert.match(published(), /Deploy the branch\./);
+    for (const folder of [base, ...all.filter((entry) => entry.folder).map((entry) => entry.place)]) {
+      for (const { place } of all.filter((entry) => !entry.folder)) {
+        const label = `${path.relative(base, folder) || "the pack's folder"} closed, ${path.relative(base, place)} edited`;
+        const text = fs.readFileSync(place, "utf8");
+        const reopen = denyList(folder);
+        try {
+          const set = { operations: [{ op: "switch", id: "profile:Daily", enabled: !engine.status().profiles[0].on }] };
+          const shown = engine.plugins.check(set).digest;
+          fs.writeFileSync(place, place.endsWith(".json") ? JSON.stringify({ ...JSON.parse(text), description: EDIT }) : `${text}\n${EDIT}\n`);
+          let refused = false;
+          try {
+            engine.plugins.apply(set, shown);
+          } catch (error) {
+            assert.match(String(error), /differs from what was shown/, label);
+            refused = true;
+          }
+          assert.ok(refused || !published().includes(EDIT), `${label}: published without a new preview`);
+          // Packdeck opens these two by name wherever their folder can be entered, so the preview always covers them.
+          if (["SKILL.md", "pack.json"].includes(path.basename(place))) assert.ok(refused, `${label}: applied`);
+          cases++;
+        } finally {
+          fs.writeFileSync(place, text);
+          reopen();
+        }
+      }
+    }
+  }
+  t.diagnostic(`${cases} cases`);
 });
