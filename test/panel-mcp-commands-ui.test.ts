@@ -9,7 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv, pluginSlug } from "../src/paths.ts";
-import { chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
+import { chooseFilter, chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
 
 function writeFile(filePath: string, content: string) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -244,16 +244,17 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   engine.toggleCommand("grok:command:deploy.md", false);
   await chooseMenu(doc, "View", "Refresh");
 
-  // Check Ctrl+K search by status ("needs approval") finds MCP server and opens its inspector via keyboard Enter
+  // Ctrl+K finds a tool server by what its state was called before, shows the state in the Library's words, and opens it
   doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
   await waitForDom(doc, "palette search", () => Boolean(doc.querySelector('input[aria-label="Command palette search"]')));
   const paletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
   const setter = Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!;
   setter.call(paletteInput, "safe-echo needs approval");
   paletteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-  await waitForDom(doc, "safe-echo palette result", () =>
-    [...doc.querySelectorAll<HTMLButtonElement>('[role="option"] button')].some((b) => b.textContent?.includes("safe-echo")),
-  );
+  const result = (name: string) => [...doc.querySelectorAll<HTMLButtonElement>('[role="option"] button')].find((b) => b.textContent?.includes(name))?.textContent ?? "";
+  await waitForDom(doc, "safe-echo palette result", () => result("safe-echo"));
+  assert.match(result("safe-echo"), /Needs your yes/);
+  assert.doesNotMatch(result("safe-echo"), /needs approval/i);
   paletteInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   await waitForDom(doc, "MCP inspector from Ctrl+K Enter", () => Boolean(doc.querySelector('[data-testid="mcp-approval-panel"]')));
 
@@ -264,9 +265,9 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   const cmdPaletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
   setter.call(cmdPaletteInput, "deploy quarantined");
   cmdPaletteInput.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
-  await waitForDom(doc, "deploy quarantined palette result", () =>
-    [...doc.querySelectorAll<HTMLButtonElement>('[role="option"] button')].some((b) => b.textContent?.includes("/deploy")),
-  );
+  await waitForDom(doc, "deploy quarantined palette result", () => result("/deploy"));
+  assert.match(result("/deploy"), /Moved aside/);
+  assert.doesNotMatch(result("/deploy"), /quarantined/i);
   cmdPaletteInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   await waitForDom(doc, "the command's panel from Ctrl+K Enter", () => itemPanel(doc)?.querySelector("h2")?.textContent === "/deploy" && doc.querySelector('[data-testid="command-state"]'));
 
@@ -309,6 +310,42 @@ test("batch toggle report surfaces per-item errors in the desktop UI notice", as
   off()!.click();
   await waitForDom(doc, "batch error notice", () => Boolean(doc.body.textContent?.includes("duplicate keys; left read-only")));
   assert.ok(doc.body.textContent?.includes("opencode:mcp:opencode-srv"));
+});
+
+// approved plan, View: "tag filter, select several". With one agent chosen, the bar for several items says it switches for
+// that agent only, so what was picked for another agent, and is now hidden, stays as it was.
+test("the batch bar with an agent chosen leaves a picked tool server and command of another agent as they were", async (t) => {
+  const { dir, dom, mount } = panelWindow(t);
+  const env = seedFullEnv(dir);
+  const engine = openEngine({
+    home: env.packdeck,
+    homes: env.homes,
+    allowRoots: [env.packdeck, env.claude, env.homes.codex, env.homes.gemini, env.homes.grok, env.homes.pi!, env.homes.copilot!, env.homes.opencode!, env.homes.cursor!, env.homes.agents!],
+    registerWithCli: false,
+    crewEnv: prependPath(env.binDir),
+  });
+  const handlers = createPanelRequests(engine);
+  mount(async (name, input) => await (handlers[name as keyof typeof handlers] as ((input: never) => unknown) | undefined)?.(input as never) ?? {});
+  const doc = dom.window.document;
+  await waitForDom(doc, "the first screen", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="nav:skills"]'));
+  doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
+  const bar = () => doc.querySelector(".batch-toolbar")?.textContent ?? "";
+  for (const [type, agent, other, own, off] of [
+    ["mcp", "cursor", "claude-json-srv", "cursor-srv", () => engine.mcpServers().filter((m) => m.sourceKind === "installed" && !m.enabled).map((m) => m.name)],
+    ["commands", "grok", "/review", "/deploy", () => engine.commands().filter((c) => c.quarantined).map((c) => c.slashName)],
+  ] as const) {
+    doc.querySelector<HTMLElement>(`[data-focus-key="hub-tab:${type}"]`)!.click();
+    await waitForDom(doc, `${other} in the list`, () => doc.querySelector(`[aria-label="Select ${other}"]`));
+    assert.deepEqual(off(), []);
+    doc.querySelector<HTMLElement>(`[aria-label="Select ${other}"]`)!.click();
+    await chooseFilter(doc, "Filter by agent", agent);
+    doc.querySelector<HTMLElement>(`[aria-label="Select ${own}"]`)!.click();
+    await waitForDom(doc, "both picked, one hidden", () => /2 selected \(including 1 hidden\)/.test(bar()));
+    assert.match(bar(), /(Cursor|Grok) only/);
+    [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((b) => b.textContent?.trim() === "Turn off")!.click();
+    await waitForDom(doc, `${own} off`, () => off().length && doc.querySelector("#app[aria-busy=false]"));
+    assert.deepEqual(off(), [own]);
+  }
 });
 
 test("a command whose backup is unverified says so in the Library, and its panel shows route and publication warnings", async (t) => {
@@ -522,7 +559,7 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
   const safeEcho = engine.mcpServers().find((m) => m.name === "safe-echo")!;
   await openMcp(safeEcho.id);
   assert.match(doc.querySelector('[data-testid="mcp-config-scope"]')!.textContent ?? "", /Library pack/);
-  assert.match(doc.querySelector('[data-testid="mcp-config-state"]')!.textContent ?? "", /Needs approval/);
+  assert.match(doc.querySelector('[data-testid="mcp-config-state"]')!.textContent ?? "", /Needs your yes/);
   doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-guidance-agent:codex"]')!.click();
   await waitForDom(doc, "codex guidance on library server", () =>
     /codex mcp list/.test(doc.querySelector('[data-testid="mcp-cli-list-note"]')?.textContent ?? ""),

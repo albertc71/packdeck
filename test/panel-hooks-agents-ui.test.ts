@@ -11,7 +11,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadProfiles, loadTags } from "../src/store.ts";
-import { chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, tick, waitForDom, waitForResults } from "./panel-setup.ts";
+import { chooseFilter, chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, tick, waitForDom, waitForResults } from "./panel-setup.ts";
 
 function writeSkill(dir: string, name: string, description: string) {
   fs.mkdirSync(dir, { recursive: true });
@@ -326,6 +326,30 @@ test("Skills, Hooks and Subagents share the Library's layouts, tags, batch bar a
   await waitForDom(doc, "the subagent's panel opens from the palette", () => itemPanel(doc)?.querySelector('[data-testid="agent-state"]'));
   await openPart(doc, "setup");
   assert.match(doc.querySelector('[data-testid="agent-model"]')!.textContent!, /claude-sonnet-4-5/);
+});
+
+// approved plan: "Coverage Matrix" is View, Who has what, and search leads there too. Skills have no filter by event, so
+// one left on from Hooks would hide them all with nothing on screen to say why.
+test("Who has what opened from search leaves no filter or selection of another type on the skills list", async (t) => {
+  const { doc, dom, nav, type } = await setupHub(t);
+  nav("skills");
+  const skills = () => doc.querySelectorAll("[data-skill-key]").length;
+  const all = skills();
+  assert.ok(all > 0);
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  await chooseFilter(doc, "Filter by event", "PreToolUse");
+  await chooseMenu(doc, "View", "Select several");
+  assert.ok(doc.querySelector(".batch-toolbar"));
+  doc.defaultView!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
+  await waitForDom(doc, "command palette opens", () => doc.querySelector(".command-palette"));
+  const search = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
+  type(search, "Who has what");
+  await waitForResults(doc);
+  search.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await waitForDom(doc, "the table", () => doc.querySelector('[data-testid="coverage-matrix"]'));
+  await chooseMenu(doc, "View", "List");
+  assert.equal(skills(), all);
+  assert.ok(!doc.querySelector(".batch-toolbar"), "Select several is off again");
 });
 
 test("An empty skills list still leads to Hooks and Subagents", async (t) => {

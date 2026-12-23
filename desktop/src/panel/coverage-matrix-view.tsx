@@ -298,8 +298,8 @@ export function CoverageMatrixView({
           <span className="font-medium">{activeFilters ? "Nothing matches your search or filter." : "Nothing here yet."}</span>
         </div>
       ) : (
-        <div className="flex min-h-36 flex-1 justify-center overflow-hidden px-8 pb-4 [scrollbar-gutter:stable] max-[700px]:pr-4">
-          <div className="max-h-full max-w-full min-w-[min(100%,836px)] self-start overflow-auto rounded-xl border bg-card">
+        <div className="flex min-h-36 flex-1 flex-col items-center overflow-hidden px-8 pb-4 [scrollbar-gutter:stable] max-[700px]:pr-4">
+          <div className="min-h-0 max-w-full min-w-[min(100%,836px)] overflow-auto rounded-xl border bg-card">
             <table data-testid="coverage-matrix" className="w-full min-w-max border-separate border-spacing-0 text-left text-xs">
               <thead className="sticky top-0 z-20 bg-surface">
                 <tr>
@@ -381,7 +381,7 @@ export function CoverageMatrixView({
             </table>
           </div>
           {filtered.length > visible.length ? (
-            <div className="mt-3 flex shrink-0 items-center justify-center gap-2 text-xs text-muted-foreground">
+            <div className="mt-3 flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
               <span>{`Showing ${visible.length} of ${filtered.length}`}</span>
               <Button variant="outline" size="xs" onClick={() => setLimit((prev) => prev + PAGE_SIZE)}>
                 Show more

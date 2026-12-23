@@ -66,7 +66,6 @@ export function IconButton({ label, size = "icon", children, ...props }: Omit<Re
 }
 
 // A muted line of information inside a pane, such as "No packs or skills in this profile yet."
-// A brand note is the Library's Add to line.
 export function Note({ children, brand = false }: { children: React.ReactNode; brand?: boolean }) {
   return <div className={`note flex flex-wrap items-center gap-2 rounded-lg px-3 py-2 text-xs text-sidebar-foreground [&_svg]:size-3.5 ${brand ? "target bg-brand-soft" : "bg-muted"}`}>{children}</div>
 }
@@ -76,14 +75,14 @@ const agentsIn = (reach: Reached[]) => LIBRARY_AGENTS.filter((agent) => reach.so
 // Shown beside a library skill's main switch when the switch reaches more than this copy, whether or not the rest is
 // selected or shown: the other copies of its name in its pack, and other skills that agents switching by name or folder
 // switch with it, which are in other packs unless a folder shares its name with one in this pack.
-export function SharedSwitchBadge({ pack, name, copies, reach = [] }: { pack: string; name: string; copies: number; reach?: Reached[] }) {
+export function SharedSwitchBadge({ pack, name, copies, reach = [], className = "" }: { pack: string; name: string; copies: number; reach?: Reached[]; className?: string }) {
   const text = sharedSwitchText(pack, copies, reach)
   if (!text) return null
   const title = [
     copies > 1 ? `This switch turns all ${copies} copies of ${name} in this pack on or off together.` : "",
     reach.length ? `It also switches ${reach.map((where) => `${skillIn(where)} for ${agentList(where.agents)}`).join("; ")}, which switch by skill name or folder.` : "",
   ]
-  return <Badge variant="warning" className="shrink-0" title={title.filter(Boolean).join(" ")}>{text}</Badge>
+  return <Badge variant="warning" className={`shrink-0 ${className}`} title={title.filter(Boolean).join(" ")}>{text}</Badge>
 }
 
 export const switchLabel = (label: string, copies: number, pack = "", reach: Reached[] = []) => {
@@ -101,7 +100,7 @@ export function PanelSwitch({ checked, label, disabled, onChange, focusKey, allo
   return <Switch size={size} nativeButton render={<button type="button" />} checked={checked} aria-label={label} title={allowedOnly ? `${label}. Allowed in profiles; not currently active.` : undefined} className={allowedOnly ? "data-checked:bg-muted-foreground" : undefined} data-focus-key={focusKey} disabled={disabled} onCheckedChange={() => onChange()} />
 }
 
-// The left pane of Profiles and Library: a head with its controls over the rows.
+// The left pane of a screen: a head with its controls over the rows.
 export function ListPane({ head, children }: { head: React.ReactNode; children?: React.ReactNode }) {
   return (
     <div className="list flex min-h-0 w-[290px] shrink-0 flex-col border-r bg-surface max-[1000px]:w-[236px] max-[680px]:w-[38%]">
