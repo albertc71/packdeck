@@ -77,9 +77,11 @@ import {
   packStorage,
   removeCopy,
   retireInventory,
+  assertCanAdd,
   assertUniqueNames,
   ensureHome,
   fileStep,
+  goneSkills,
   isSkillMember,
   isWholePackMember,
   loadPack,
@@ -636,30 +638,23 @@ export function openEngine(options: EngineOptions) {
     }
     return [...targets.values()];
   };
-  const addProfileMember = (
-    name: string,
-    packId: string,
-    skillName?: string,
-    relativePath?: string,
-    member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
-    checkedHomes?: Homes,
-  ): { profile: Profile; report: ApplyReport | null } => {
+  const addProfileMembers = (name: string, items: ProfileMember[], checkedHomes?: Homes): { profile: Profile; report: ApplyReport | null } => {
     const profiles = loadProfiles(options.home);
     const profile = profiles.find((item) => item.name === name);
     if (!profile) throw new PackdeckError(`no profile ${name}`);
-    const resolved = resolveProfileMemberInput(options, {
-      packId,
-      skillName,
-      relativePath,
-      ...(member?.kind ? { kind: member.kind } : {}),
-      ...(member?.memberId ? { memberId: member.memberId } : {}),
-      ...(member?.memberName ? { memberName: member.memberName } : {}),
-    });
-    if (!hasProfileMember(profile, resolved)) {
-      appendProfileMember(profile, resolved);
+    const held = [...profile.members];
+    for (const item of items) {
+      const resolved = resolveProfileMemberInput(options, item);
+      if (!hasProfileMember(profile, resolved)) appendProfileMember(profile, resolved);
     }
-    assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
-    const report = profile.on ? apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}) }) : null;
+    const packs = loadPacks(options.home);
+    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs);
+    let report: ApplyReport | null = null;
+    if (profile.on) report = apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}) });
+    else {
+      const effects = goneSkills(profile, packs);
+      if (effects.length > 0) report = { clashes: [], effects, commands: [] };
+    }
     saveProfiles(options.home, profiles);
     return { profile, report };
   };
@@ -714,7 +709,7 @@ export function openEngine(options: EngineOptions) {
     useAgents: (homes) => { options.homes = homes; },
     createProfile: (name) => void engine.createProfile(name),
     removeProfile: (name) => engine.deleteProfile(name),
-    addMember: (name, member, checkedHomes) => addProfileMember(name, member.packId, member.skillName, member.relativePath, undefined, checkedHomes).report,
+    addMember: (name, member, checkedHomes) => addProfileMembers(name, [member], checkedHomes).report,
     // removeFromProfile applies the profiles even for one that is off, which regenerates plugin files and journals nothing
     // an off profile needs. A set removes a member of an off profile with the profiles file alone, as adding one does.
     removeMember: (name, packId, skillName, checkedHomes) => {
@@ -2040,25 +2035,13 @@ export function openEngine(options: EngineOptions) {
       relativePath?: string,
       member?: { kind?: ProfileMemberKind; memberId?: string; memberName?: string },
     ): { profile: Profile; report: ApplyReport | null } {
-      return addProfileMember(name, packId, skillName, relativePath, member);
+      return addProfileMembers(name, [{ ...member, packId, skillName, relativePath }]);
     },
     addManyToProfile(
       name: string,
-      items: Array<{ packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }>,
+      items: ProfileMember[],
     ): { profile: Profile; report: ApplyReport | null } {
-      const profiles = loadProfiles(options.home);
-      const profile = profiles.find((item) => item.name === name);
-      if (!profile) throw new PackdeckError(`no profile ${name}`);
-      for (const rawItem of items) {
-        const item = resolveProfileMemberInput(options, rawItem);
-        if (!hasProfileMember(profile, item)) {
-          appendProfileMember(profile, item);
-        }
-      }
-      assertUniqueNames(profileSkills(profile, loadPacks(options.home)), name);
-      const report = profile.on ? apply(options.home, options, { profiles }) : null;
-      saveProfiles(options.home, profiles);
-      return { profile, report };
+      return addProfileMembers(name, items);
     },
     removeFromProfile(
       name: string,

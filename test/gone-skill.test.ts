@@ -44,8 +44,33 @@ function addAgent(root: string, engine: ReturnType<typeof openEngine>) {
   return { skills, packId: "installed:agent-deepseek-0" };
 }
 
-// How a skill goes, each returning what puts it back.
 type Way = "there" | "folder deleted" | "folder closed" | "linked file deleted";
+
+// Puts the named skills in their folders, and makes each go its own way; go returns what opens the closed ones again.
+// A skill that will go with its linked file is put there with SKILL.md as a link.
+function movable(t: TestContext, root: string, skill: (folder: string, name: string) => string, places: Map<string, string>) {
+  const put = (chosen: Way[] = []) => [...places].forEach(([name, folder], index) => {
+    fs.rmSync(folder, { recursive: true, force: true });
+    const file = path.join(skill(folder, name), "SKILL.md");
+    if (chosen[index] !== "linked file deleted") return;
+    fs.renameSync(file, path.join(root, `${name}.md`));
+    fs.symlinkSync(path.join(root, `${name}.md`), file, "file");
+  });
+  const go = (chosen: Way[]) => {
+    const reopen = [...places].flatMap(([name, folder], index) => {
+      if (chosen[index] === "folder deleted") fs.rmSync(folder, { recursive: true });
+      if (chosen[index] === "linked file deleted") fs.rmSync(path.join(root, `${name}.md`));
+      if (chosen[index] !== "folder closed") return [];
+      // Windows still opens a file inside a folder it may not list, so the file is closed too.
+      const file = denyRead(path.join(folder, "SKILL.md"));
+      const closed = denyRead(folder);
+      return [closed, file];
+    });
+    return () => { for (const open of reopen) open(); };
+  };
+  const ways: Way[] = ["there", "folder deleted", "folder closed", ...(canLinkFiles(t, root) ? ["linked file deleted" as const] : [])];
+  return { put, go, pairs: ways.flatMap((one, index) => ways.slice(index).map((two) => [one, two])) };
+}
 
 // Bounded check of one rule on the real engine: whatever has become of the skills two saved profiles hold, and whichever
 // profiles are on, every switch, All off and Restore goes through, each profile's plugin holds exactly the skills that are
@@ -66,32 +91,17 @@ test("whatever has become of the skills of two saved profiles, every switch goes
     for (const name of names) engine.addToProfile(profile, "installed:claude", name, profile === "Daily" ? name : undefined);
   }
 
-  const ways: Way[] = ["there", "folder deleted", "folder closed", ...(canLinkFiles(t, root) ? ["linked file deleted" as const] : [])];
-  // Puts both skills there, published whole in both profiles, then makes them go. Returns how to put them back.
-  const go = (chosen: Way[]) => {
-    const put = (linked: boolean) => [...places].forEach(([name, folder], index) => {
-      fs.rmSync(folder, { recursive: true, force: true });
-      const file = path.join(skill(folder, name), "SKILL.md");
-      if (!linked || chosen[index] !== "linked file deleted") return;
-      fs.renameSync(file, path.join(root, `${name}.md`));
-      fs.symlinkSync(path.join(root, `${name}.md`), file, "file");
-    });
-    put(true);
+  const { put, go, pairs } = movable(t, root, skill, places);
+  // Starts with both skills published whole in both profiles, then makes them go. Returns how to put them back.
+  const goPublished = (chosen: Way[]) => {
+    put(chosen);
     engine.scan();
     engine.restore();
     for (const profile of Object.keys(holds)) engine.on(profile);
-    const reopen = [...places].flatMap(([name, folder], index) => {
-      if (chosen[index] === "folder deleted") fs.rmSync(folder, { recursive: true });
-      if (chosen[index] === "linked file deleted") fs.rmSync(path.join(root, `${name}.md`));
-      if (chosen[index] !== "folder closed") return [];
-      // Windows still opens a file inside a folder it may not list, so the file is closed too.
-      const file = denyRead(path.join(folder, "SKILL.md"));
-      const closed = denyRead(folder);
-      return [closed, file];
-    });
+    const reopen = go(chosen);
     return () => {
-      for (const open of reopen) open();
-      put(false);
+      reopen();
+      put();
     };
   };
 
@@ -145,16 +155,15 @@ test("whatever has become of the skills of two saved profiles, every switch goes
 
   let first = 0;
   let later = 0;
-  for (const [index, one] of ways.entries()) for (const two of ways.slice(index)) {
-    const chosen = [one, two];
+  for (const chosen of pairs) {
     for (const what of Object.keys(actions)) {
-      const back = go(chosen);
+      const back = goPublished(chosen);
       now = { on: ["Daily", "Release"], codeReview: "on" };
       step(what, chosen);
       back();
       first += 1;
     }
-    const back = go(chosen);
+    const back = goPublished(chosen);
     now = { on: ["Daily", "Release"], codeReview: "on" };
     engine.scan();
     step("restore", chosen);
@@ -166,8 +175,7 @@ test("whatever has become of the skills of two saved profiles, every switch goes
     back();
     step("switch code-review", ["there", "there"]);
   }
-  const pairs = (ways.length * (ways.length + 1)) / 2;
-  assert.deepEqual([first, later], [pairs * 6, pairs * 4 * 6]);
+  assert.deepEqual([first, later], [pairs.length * 6, pairs.length * 4 * 6]);
 });
 
 // The same rule for the skill folder of an Agent the person added, which Packdeck checks for links at every read: a link
@@ -266,6 +274,120 @@ test("a profile holding a gone skill, or another skill beside it, can be turned 
       fs.unlinkSync(place);
       fs.renameSync(elsewhere, place);
       engine.scan();
+    }
+  }
+});
+
+// Intent: "A skill or pack can be added to a saved profile that holds an installed skill whose folder was deleted or cannot
+// be opened, or whose SKILL.md is a link to a deleted file, and the skill that is gone is named."
+// Bounded check of one rule on the real engine: whatever has become of the two skills a saved profile holds, adding to it
+// goes through or is refused exactly as with both there, a refused add saves nothing, and an add that goes through saves
+// what was asked and names each skill that is gone once, with where it was. For every pair of ways two skills can go, before and
+// after a scan, with the profile off and on, each thing is added by itself, together with another pack's skill, and
+// both ways in a set of changes.
+test("whatever has become of the skills a saved profile holds, adding to it goes through or is refused as if they were there, and names those that are gone", { skip: readsEverything }, (t) => {
+  const { root, homes, engine, skill, published } = setup(t);
+  const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  const places = new Map(["release-notes", "sql-tuning"].map((name) => [name, path.join(claude, name)]));
+  for (const name of [...places.keys(), "code-review"]) skill(path.join(claude, name), name);
+  for (const [pack, names] of Object.entries({ handbook: ["api-design"], "house-rules": ["commit-messages"], team: ["release-notes"] })) {
+    for (const name of names) skill(path.join(root, pack, "skills", name), name);
+    engine.add(path.join(root, pack));
+  }
+  engine.scan();
+  engine.createProfile("Daily");
+  for (const name of places.keys()) engine.addToProfile("Daily", "installed:claude", name, name);
+
+  type Item = { packId: string; skillName?: string; relativePath?: string };
+  const adds: Record<string, { item: Item; brings: string } | { item: Item; refused: RegExp }> = {
+    "an installed skill": { item: { packId: "installed:claude", skillName: "code-review", relativePath: "code-review" }, brings: "code-review" },
+    "a whole pack": { item: { packId: "house-rules" }, brings: "commit-messages" },
+    "a skill that does not exist": { item: { packId: "installed:claude", skillName: "deploy" }, refused: /no skill deploy in installed:claude/ },
+    "another pack's skill with a held name": { item: { packId: "team", skillName: "release-notes" }, refused: /Daily already holds a skill named release-notes/ },
+    "the whole pack the held skills are from": { item: { packId: "installed:claude" }, refused: /Daily already holds a skill named (release-notes|sql-tuning)/ },
+  };
+  const beside: Item = { packId: "handbook", skillName: "api-design" };
+  const changeSet = (items: Item[]) => engine.plugins.apply({ operations: items.map(({ packId, skillName, relativePath }) =>
+    ({ op: "add-member", profile: "profile:Daily", pack: `pack:${packId}`, ...(skillName ? { skill: skillName } : {}), ...(relativePath ? { relativePath } : {}) })) }).effects;
+  const hows: Record<string, { items: (item: Item) => Item[]; run: (items: Item[]) => string[] }> = {
+    alone: { items: (item) => [item], run: ([item]) => engine.addToProfile("Daily", item.packId, item.skillName, item.relativePath).report?.effects ?? [] },
+    "with another": { items: (item) => [beside, item], run: (items) => engine.addManyToProfile("Daily", items).report?.effects ?? [] },
+    "alone in a change set": { items: (item) => [item], run: changeSet },
+    "with another in a change set": { items: (item) => [beside, item], run: changeSet },
+  };
+  const members = () => engine.status().profiles.find((profile) => profile.name === "Daily")!.members;
+  const held = members();
+
+  const { put, go, pairs } = movable(t, root, skill, places);
+  let checked = 0;
+  for (const chosen of pairs) for (const on of [false, true]) for (const scanned of [false, true]) {
+    put(chosen);
+    engine.scan();
+    if (on) engine.on("Daily");
+    else engine.off("Daily");
+    const reopen = go(chosen);
+    if (scanned) engine.scan();
+    const there = [...places.keys()].filter((_, index) => chosen[index] === "there");
+    for (const [what, add] of Object.entries(adds)) for (const [how, { items, run }] of Object.entries(hows)) {
+      const label = `${what} ${how}, Daily ${on ? "on" : "off"}, ${scanned ? "scanned" : "not scanned"}; ${[...places.keys()].map((name, index) => `${name} ${chosen[index]}`).join(", ")}`;
+      const asked = items(add.item);
+      checked += 1;
+      if ("refused" in add) {
+        assert.throws(() => run(asked), add.refused, label);
+        assert.deepEqual(members(), held, label);
+        continue;
+      }
+      let said: string[];
+      try {
+        said = run(asked);
+      } catch (error) {
+        throw new Error(`${label}: ${(error as Error).message}`);
+      }
+      assert.deepEqual(members(), [...held, ...asked], label);
+      if (on) assert.deepEqual(published("Daily"), [...there, add.brings, ...(asked.length > 1 ? ["api-design"] : [])].sort(), label);
+      for (const [name, folder] of places) {
+        const named = said.filter((line) => line.startsWith("Daily") && line.includes(`the skill ${name} from installed:claude`) && line.includes(folder));
+        assert.equal(named.length, there.includes(name) ? 0 : 1, `${name}, ${label}:\n${said.join("\n")}`);
+      }
+      for (const item of asked) engine.removeFromProfile("Daily", item.packId, item.skillName);
+    }
+    reopen();
+  }
+  assert.equal(checked, pairs.length * 2 * 2 * 5 * 4);
+});
+
+// The same intent for the skill folder of an Agent the person added: while the whole folder is missing or a link was put in
+// its place, other packs can still be added to a profile holding its skills, which are named and not read through the
+// link. Nothing can be added from that folder, and a profile holding its skills still cannot be turned on.
+test("another pack can be added to a profile holding skills of an added Agent whose folder is missing or a link, which names them", (t) => {
+  const { root, engine, skill, published } = setup(t);
+  const { packId, skills } = addAgent(root, engine);
+  for (const name of ["release-notes", "sql-tuning"]) skill(path.join(skills, name), name);
+  skill(path.join(root, "house-rules", "skills", "commit-messages"), "commit-messages");
+  engine.add(path.join(root, "house-rules"));
+  engine.scan();
+  for (const profile of ["Off", "Off-whole", "On", "On-whole"]) {
+    engine.createProfile(profile);
+    if (profile.endsWith("whole")) engine.addToProfile(profile, packId);
+    else engine.addToProfile(profile, packId, "release-notes", "release-notes");
+  }
+  for (const profile of ["On", "On-whole"]) engine.on(profile);
+  const elsewhere = path.join(root, "elsewhere");
+  fs.renameSync(skills, elsewhere);
+
+  for (const place of ["missing", "a link"]) {
+    if (place === "a link") link(elsewhere, skills);
+    for (const profile of ["Off", "Off-whole", "On", "On-whole"]) {
+      const label = `${profile}, the folder is ${place}`;
+      const whole = profile.endsWith("whole");
+      const { effects } = engine.addToProfile(profile, "house-rules").report!;
+      const named = effects.filter((line) => line.startsWith(`${profile}: `) || line.startsWith(`${profile} `));
+      assert.equal(named.length, 1, `${label}:\n${effects.join("\n")}`);
+      assert.ok(named[0].includes(`${whole ? "one or more skills" : "the skill release-notes"} from ${packId}`) && named[0].includes(whole ? skills : path.join(skills, "release-notes")), `${label}: ${named[0]}`);
+      if (profile.startsWith("On")) assert.deepEqual(published(profile), ["commit-messages"], label);
+      else assert.throws(() => engine.on(profile), /library-only/, label);
+      engine.removeFromProfile(profile, "house-rules");
+      if (!whole) assert.throws(() => engine.addToProfile(profile, packId, "sql-tuning", "sql-tuning"), /library-only/, label);
     }
   }
 });
