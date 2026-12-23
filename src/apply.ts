@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
-import { buildApplyDedupePlan, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
+import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, readGrokCompatStateFromText, tomlScalarParts, type GrokCompatState, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
@@ -266,7 +266,8 @@ export function apply(
   const singleSkillSwitch = settings.singleSkillSwitch === "on";
   const grokDedupeMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
   const nextGrokCompat = projectedGrokCompatState(options, state, grokDedupeMode);
-  const dedupePlan = buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokDedupeMode, nextGrokCompat);
+  const reads = createSwitchReads();
+  const dedupePlan = reads.plan(() => buildApplyDedupePlan(home, options.homes, profiles, packs, approvals, inventory, switches, grokDedupeMode, nextGrokCompat));
   const grokOverrides = new Map<string, GrokPluginOverrides>();
   const reloads = new Set<string>();
   const changedPlugins = new Set<string>();
@@ -296,7 +297,7 @@ export function apply(
     // saved profiles and yeses.
     marketplace = writeMarketplace(home, profiles, packs);
     notices = [
-      ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides, options.homes, options.allowRoots)),
+      ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides, options.homes, options.allowRoots, undefined, true)),
       ...dedupePlan.notices,
     ];
     settingsTransaction(home, options, (writeOptions) => {
@@ -358,8 +359,9 @@ export function apply(
   if (grok.changed) reloads.add(GROK_EFFECT);
   const steps = HARNESSES.filter((spec) => active(options.homes, spec) && reloads.has(reloadLine(spec))).map(reloadLine);
   const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices], commands: [] };
-  const audit = (final = false) => report.effects.push(...stillActive(home, final ? withPresentAgents(rawOptions.homes) : options.homes,
-    final ? loadApprovals(home) : approvals, final ? undefined : inventory, final ? loadProfiles(home) : profiles));
+  const audit = (final = false) => report.effects.push(...(final
+    ? stillActive(home, withPresentAgents(rawOptions.homes), loadApprovals(home), undefined, loadProfiles(home))
+    : reads.check(() => stillActive(home, options.homes, approvals, inventory, profiles))));
   const { runner } = options;
   if (options.registerWithCli && runner) {
     const journal = path.join(home, "state.json");
@@ -1307,13 +1309,15 @@ type GrokPluginOverrides = {
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
 // its SKILL.md could not be read.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: string[]): string[] {
+// With keepUnchanged given, which only a switch gives, a published plugin that already is what this write would make stays
+// as it is, its record included.
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: string[], keepUnchanged = false): string[] {
   if (!profile.on) profile = availableMembers(profile, packs, true);
   const name = pluginSlug(profile.name);
   const directory = path.join(output, "generated", "marketplace", "plugins", name);
   // The plugin is built beside the one agents load and put in its place only once whole, so a failure on the way
   // leaves the earlier plugin as it was.
-  const staging = !dry && pluginWriteActive() ? fs.mkdtempSync(path.join(output, ".publish-")) : `${directory}.next`;
+  let staging = `${directory}.next`;
   // What the writer wrote, for Packdeck's record of what it published: each file's digest and length, every folder those
   // files and the skills folder sit in, and each file as the handle its create returned shows it, so a later Restore
   // changes or removes only the very files Packdeck created; see restorePlugin.
@@ -1331,33 +1335,38 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
   try {
     if (!dry) {
       ensurePluginDirectory(path.dirname(directory));
-      if (!pluginWriteActive()) {
-        removeTree(staging, true);
-        fs.mkdirSync(staging);
-      }
-      held = holdFolder(staging, fs.lstatSync(staging, { bigint: true }))?.handle ?? null;
-      fs.mkdirSync(path.join(staging, "skills"));
+      if (!pluginWriteActive()) removeTree(staging, true);
     }
+    const entries: PluginEntry[] = [];
     const write = (relative: string, bytes: Buffer | string, mode = 0o644) => {
-      const entry = { sum: digest(bytes), len: Buffer.byteLength(bytes) };
-      if (!dry) recordStaged(staged, relative, entry);
       // What restore holds a replacement to: the manifests, which say where an agent is sent, and the commands, subagents
       // and skills, which a restore keeps with the references in them, by their text; any other file by its digest.
       if (MANIFESTS.includes(relative) || PROFILE_TEXT_FILE.test(relative)) kept?.set(relative, Buffer.from(bytes));
       else kept?.set(relative, digest(bytes));
-      if (dry) {
-        dry.set(relative, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
+      const buffer = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+      if (dry) dry.set(relative, buffer);
+      else entries.push({ name: relative, bytes: buffer, mode });
+    };
+    const captured = { bytes: 0 };
+    const put = (entry: PluginEntry) => {
+      const target = path.join(staging, ...entry.name.split("/"));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      if ("from" in entry) {
+        // The record holds the file's true digest and length; the copy audit's own limit only shapes what is kept.
+        const exact = { sum: "", len: 0 };
+        const sum = copyDigest(entry.from, target, captured, undefined, exact, () => createFile(entry.name, target, 0o666));
+        kept?.set(entry.name, sum);
+        recordStaged(staged, entry.name, exact);
         return;
       }
-      const target = path.join(staging, ...relative.split("/"));
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      const fd = createFile(relative, target, mode);
+      const fd = createFile(entry.name, target, entry.mode ?? 0o666);
       try {
-        writeAll(fd, Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
-        fs.fchmodSync(fd, mode);
+        writeAll(fd, entry.bytes);
+        if (entry.mode !== null) fs.fchmodSync(fd, entry.mode);
       } finally {
         fs.closeSync(fd);
       }
+      recordStaged(staged, entry.name, { sum: digest(entry.bytes), len: entry.bytes.length });
     };
     const taken = { command: new Map<string, string>(), agent: new Map<string, string>(), commandSkill: new Map<string, string>(), server: new Map<string, string>() };
     // Maps keep source-given event and server names as plain keys, never an object's inherited ones.
@@ -1562,7 +1571,6 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       return text ? [{ skill, harnesses, text }] : [];
     });
     // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
-    const captured = { bytes: 0 };
     const scoped = new Set<Target | "grok">();
     const scopedSkillRoot = (harness: Target | "grok") => {
       scoped.add(harness);
@@ -1584,23 +1592,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         if (text) kept?.set(`${folder}/SKILL.md`, text);
         for (const file of files) {
           const relativeName = `${folder}/${file.split(path.sep).join("/")}`;
-          const target = path.join(staging, relativeName);
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          if (file === "SKILL.md" && text) {
-            const fd = createFile(relativeName, target, 0o666);
-            try {
-              writeAll(fd, text);
-            } finally {
-              fs.closeSync(fd);
-            }
-            recordStaged(staged, relativeName, { sum: digest(text), len: text.length });
-          } else {
-            // The record holds the file's true digest and length; the copy audit's own limit only shapes what is kept.
-            const exact = { sum: "", len: 0 };
-            const sum = copyDigest(path.join(skill.directory, file), target, captured, undefined, exact, () => createFile(relativeName, target, 0o666));
-            if (kept) kept.set(relativeName, sum);
-            recordStaged(staged, relativeName, exact);
-          }
+          entries.push(file === "SKILL.md" && text ? { name: relativeName, bytes: text, mode: null } : { name: relativeName, from: path.join(skill.directory, file) });
         }
       }
     }
@@ -1810,10 +1802,19 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // Codex and Antigravity load commands only as skills. Claude Code loads the commands themselves.
     write("plugin.json", JSON.stringify({ ...manifest, skills: skillPaths("antigravity"), ...(antigravityOmittedAnyAgent ? { agents: antigravityKeptAgents } : {}) }, null, 2) + "\n");
     // Codex keeps its own copy of a plugin and replaces it only for a new version, so the version follows the content.
-    const codexManifest = { ...manifest, version: dry ? manifest.version : `0.0.0-h${contentHash(staging).slice(0, 12)}`, skills: skillPaths("codex"), ...(writeCodexHooks ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) };
-    const codexText = JSON.stringify(codexManifest, null, 2) + "\n";
-    write(CODEX_MANIFEST, codexText);
-    if (dry) return notices;
+    const codexManifest = (hash?: string) => JSON.stringify({ ...manifest, version: hash === undefined ? manifest.version : `0.0.0-h${hash.slice(0, 12)}`, skills: skillPaths("codex"), ...(writeCodexHooks ? { hooks: `./${CODEX_HOOKS}` } : {}), ...(servers.size > 0 ? { mcpServers: `./${CODEX_SERVERS}` } : {}) }, null, 2) + "\n";
+    if (dry) {
+      write(CODEX_MANIFEST, codexManifest());
+      return notices;
+    }
+    if (keepUnchanged && alreadyPublished(output, name, directory, entries, (hash) => Buffer.from(codexManifest(hash)))) return notices;
+    if (pluginWriteActive()) staging = fs.mkdtempSync(path.join(output, ".publish-"));
+    else fs.mkdirSync(staging);
+    held = holdFolder(staging, fs.lstatSync(staging, { bigint: true }))?.handle ?? null;
+    fs.mkdirSync(path.join(staging, "skills"));
+    for (const entry of entries) put(entry);
+    write(CODEX_MANIFEST, codexManifest(contentHash(staging)));
+    put(entries.at(-1)!);
     // A marketplace plugin can gain skills without changing either agent's settings, and one that is off is still installed
     // in Claude Code, so both kinds are compared.
     let previous: Published | null;
@@ -1882,6 +1883,72 @@ function sameModes(one: string, other: string, files: Iterable<string>): boolean
 }
 
 const CODEX_MANIFEST = ".codex-plugin/plugin.json";
+
+// One file a generated plugin is to hold: bytes with the permissions to set, null leaving those the create gives, or the
+// pack's file to copy with its own permissions.
+type PluginEntry = { name: string } & ({ bytes: Buffer; mode: number | null } | { from: string });
+
+// Whether the published plugin already is what writing these entries would make: the very folder Packdeck's record names,
+// holding exactly these files and their folders, each still the one Packdeck created, with these bytes and permissions.
+// The pack's files and the published ones are both read here, so nothing is taken from their times. Whatever is missing,
+// extra, linked or cannot be read answers no, and the write that follows then replaces it or names what is wrong.
+function alreadyPublished(output: string, name: string, directory: string, entries: readonly PluginEntry[], codexManifest: (hash: string) => Buffer): boolean {
+  try {
+    const check = plainUnder(output);
+    const record = loadPublished(output, name, check);
+    const folder = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
+    if (record === null || folder === undefined || !sameInstance(record.instance, folder)) return false;
+    const mask = ~process.umask();
+    const wanted: Staged = { files: new Map(), dirs: new Set(["skills"]) };
+    const modes = new Map<string, number>();
+    const recorded = (relative: string, bytes: Buffer, mode: number): boolean => {
+      const entry = { sum: digest(bytes), len: bytes.length };
+      recordStaged(wanted, relative, entry);
+      modes.set(relative, mode);
+      const alternatives = record.files.get(relative);
+      const only = alternatives?.length === 1 ? alternatives[0] : null;
+      return only !== null && isWrote(only) && only.sum === entry.sum && only.len === entry.len;
+    };
+    const version = createHash("sha256");
+    for (const entry of [...entries].sort((one, other) => (one.name < other.name ? -1 : one.name > other.name ? 1 : 0))) {
+      const { bytes, mode } = "from" in entry ? readPackFile(entry.from) : { bytes: entry.bytes, mode: entry.mode ?? 0o666 & mask };
+      // Follows contentHash, which reads the version from a staged plugin.
+      if (!entry.name.split("/").some((part) => part === ".git" || part === "node_modules")) version.update(`${entry.name}\0${bytes.length}\0`).update(bytes);
+      if (!recorded(entry.name, bytes, mode)) return false;
+    }
+    if (!recorded(CODEX_MANIFEST, codexManifest(version.digest("hex")), 0o644)) return false;
+    if (wanted.files.size !== record.files.size) return false;
+    if (wanted.dirs.size !== record.dirs.size || [...wanted.dirs].some((dir) => !record.dirs.get(dir))) return false;
+    const observed = new Map<string, string>();
+    if (checkPublished(directory, record, check, observed, []).size !== wanted.files.size) return false;
+    // A set stages a plugin in a folder made for its owner alone, any other write in a plain new folder.
+    const rootModes = [0o700, 0o777].map((mode) => permissionsOf(mode & mask));
+    for (const [place, before] of observed) {
+      const stat = fs.lstatSync(place, { bigint: true });
+      if (mark(stat) !== before) return false;
+      const relative = path.relative(directory, place).split(path.sep).join("/");
+      const mode = stat.mode & 0o7777n;
+      if (relative === "" ? !rootModes.includes(mode) : mode !== permissionsOf(modes.get(relative) ?? 0o777 & mask)) return false;
+      // A second name for a published file could change it without its folder showing it.
+      if (stat.isFile() && stat.nlink !== 1n) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readPackFile(from: string): { bytes: Buffer; mode: number } {
+  const named = fs.lstatSync(from, { bigint: true });
+  const fd = fs.openSync(from, OPEN_PLAIN);
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!named.isFile() || !opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) throw new PackdeckError(`${from} is not a plain file`);
+    return { bytes: fs.readFileSync(fd), mode: Number(opened.mode & 0o7777n) };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 // A file as the handle its create returned showed it: its volume, file number and creation time.
 type Made = { dev: bigint; ino: bigint; birth: bigint };

@@ -246,8 +246,55 @@ export function createSharedReads() {
   };
 }
 
+type SwitchReads = { known: Map<string, FolderHash>; reuse: boolean };
+let switchReads: SwitchReads | null = null;
+
+// For one switch only, made afresh by each apply. The plan before the write reads every skill and notes what it read;
+// the check after the write reuses a note only while every file and folder of that skill is the one the plan saw. Undo,
+// restore and a check made after a set has committed ask for none of it, so they read every skill themselves.
+export function createSwitchReads() {
+  const known = new Map<string, FolderHash>();
+  const within = <T>(reuse: boolean, work: () => T): T => {
+    const outer = switchReads;
+    switchReads = { known, reuse };
+    try {
+      return work();
+    } finally {
+      switchReads = outer;
+    }
+  };
+  return {
+    plan: <T>(work: () => T): T => within(false, work),
+    check: <T>(work: () => T): T => within(true, work),
+  };
+}
+
 // A file changed again within one tick of its file system's clock keeps the same times; the coarsest tick is 2 s.
 const SETTLED_NS = 2_000_000_000n;
+
+// One line per file and folder of a skill, or null when a change to one could go unseen: see SETTLED_NS, and a file
+// system that keeps no change time or file number.
+function treeSignature(entries: ReadonlyArray<{ rel: string; stat: fs.BigIntStats }>): string | null {
+  const settled = BigInt(Date.now()) * 1_000_000n - SETTLED_NS;
+  const lines: string[] = [];
+  for (const { rel, stat } of entries) {
+    if (stat.ino === 0n || stat.ctimeNs <= 0n || stat.ctimeNs > settled) return null;
+    lines.push(JSON.stringify([stat.isDirectory(), rel, `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`]));
+  }
+  return lines.sort().join("\n");
+}
+
+// The signature of a skill's folders as looked at in the walk and of its files as they are now, or null when there is none.
+function noteOf(folders: { rel: string; stat: fs.BigIntStats }[] | null, files: ReadonlyArray<{ rel: string; real: string }>): string | null {
+  if (folders === null) return null;
+  try {
+    const looks = files.map(({ rel, real }) => ({ rel, stat: fs.lstatSync(real, { bigint: true }) }));
+    return looks.every(({ stat }) => stat.isFile()) ? treeSignature([...folders, ...looks]) : null;
+  } catch {
+    // The read that follows names the file it could not open.
+    return null;
+  }
+}
 
 // Changes whenever a file is added, removed, replaced or written, or null when that cannot be told: a file changed too
 // recently, or a file system that keeps no change time. The change time is what an edit cannot hide by restoring the
@@ -627,13 +674,18 @@ export function canonicalSkillIdentity(
   const files: Array<{ rel: string; real: string }> = [];
   const activeAncestors = new Set<string>([normalizePath(realRoot)]);
   let limitHit = false;
+  // Null once the skill is reached through a link, holds one or has a folder that cannot be listed: it is then read in full.
+  let looks: { rel: string; stat: fs.BigIntStats }[] | null = switchReads && !isSymlink && realRoot === path.resolve(directory) ? [] : null;
 
   const walk = (dir: string, prefix: string): void => {
     if (limitHit) return;
     let entries: fs.Dirent[];
     try {
+      // Looked at before it is listed, so an entry added after the listing changes what the next look sees.
+      looks?.push({ rel: prefix, stat: fs.lstatSync(dir, { bigint: true }) });
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (error) {
+      looks = null;
       pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
       return;
     }
@@ -655,6 +707,7 @@ export function canonicalSkillIdentity(
           return;
         }
       } else if (entry.isSymbolicLink()) {
+        looks = null;
         let target: string;
         let stat: fs.Stats;
         try {
@@ -690,6 +743,9 @@ export function canonicalSkillIdentity(
 
   files.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   // Taken before the files are read, so a write during the read leaves a signature the next look does not match.
+  const noted = noteOf(looks, files);
+  const planned = noted === null || !switchReads?.reuse ? undefined : switchReads.known.get(realRoot);
+  if (planned && planned.files === noted) return { realPath: realRoot, sha256: planned.sha256, isSymlink };
   const signature = sharedReads ? filesSignature(files) : null;
   const known = signature === null ? undefined : sharedReads?.next.get(realRoot) ?? sharedReads?.last.get(realRoot);
   if (known && known.files === signature) {
@@ -717,6 +773,7 @@ export function canonicalSkillIdentity(
   }
   const sha256 = hash.digest("hex");
   if (signature !== null) sharedReads?.next.set(realRoot, { files: signature, sha256 });
+  if (noted !== null && switchReads && !switchReads.reuse) switchReads.known.set(realRoot, { files: noted, sha256 });
   return {
     realPath: realRoot,
     sha256,
