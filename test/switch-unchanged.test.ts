@@ -11,6 +11,7 @@ import test, { type TestContext } from "node:test";
 import { canonicalSkillIdentity, createSwitchReads } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, packFilesRoot } from "../src/paths.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -111,6 +112,19 @@ test("a switch leaves every published plugin that already matches as it is", (t)
   flip();
   flip();
   assert.deepEqual([versions(writing), versions(review), fs.readFileSync(record, "utf8")], before);
+});
+
+test("a switch leaves a published plugin as it is while a file of one of its skills cannot be read, and names that file again", { skip: readsEverything }, (t) => {
+  const { homes, pack, writing, record, flip } = library(t);
+  const notes = path.join(pack, "skills", "draft", "deep", "er", "notes.md");
+  denyRead(notes);
+  const named = ({ effects }: ReturnType<typeof flip>) => effects.filter((line) => line.startsWith("Writing: left out a file of the skill draft from ") && line.includes(`${notes} (`)).length;
+  assert.equal(named(flip()), 1);
+  assert.equal(fs.existsSync(path.join(writing, "skills", "draft", "deep")), false);
+  const before = [versions(writing), fs.readFileSync(record, "utf8")];
+  nextFileTime(homes.packdeck);
+  assert.equal(named(flip()), 1);
+  assert.deepEqual([versions(writing), fs.readFileSync(record, "utf8")], before);
 });
 
 test("bounded check: a switch puts right every change by hand to one file or folder of a published plugin", (t) => {
