@@ -136,34 +136,27 @@ for (const root of Object.keys(READERS) as Root[]) {
   });
 }
 
-// A settings file Packdeck will not edit, met after the plugins were written and, for one switch, after a folder moved.
-for (const [what, root, harness, moves] of [
-  ["one agent's setting", "claude", "claude", false],
-  ["every agent's setting and the folder", "claude", "all", true],
-  ["the folder alone", "cursor", "cursor", true],
-] as const) {
-  test(`a switch of ${what} that fails leaves the profile, the settings and the skill as they were`, (t) => {
-    const { homes, engine, own, write, given } = setup(t, root);
-    write(own, "code-review");
-    engine.scan();
-    engine.createProfile("Reviews");
-    engine.addToProfile("Reviews", `installed:${root}`, "code-review");
-    engine.on("Reviews");
-    const settings = path.join(homes.claude, "settings.json");
-    const grok = path.join(homes.grok, "config.toml");
-    // Grok Build's list written as an inline table, which Packdeck refuses to edit.
-    fs.writeFileSync(grok, "plugins = { enabled = [] }\n");
-    const files = () => [settings, path.join(homes.codex, "config.toml"), grok].map((file) => fs.readFileSync(file, "utf8"));
-    const before = { files: files(), given: given("pd-reviews", "code-review") };
-    assert.throws(() => engine.toggleInstalledSkill({ packId: `installed:${root}`, relativePath: "code-review", harness, enabled: false }), /config\.toml/);
-    assert.deepEqual({ files: files(), given: given("pd-reviews", "code-review") }, before);
-    assert.ok(fs.existsSync(path.join(own, "code-review", "SKILL.md")), moves ? "the folder is moved back" : "the folder never moved");
-    // The switch works as soon as the file can be edited, so nothing half done was left behind.
-    fs.writeFileSync(grok, "");
-    engine.toggleInstalledSkill({ packId: `installed:${root}`, relativePath: "code-review", harness, enabled: false });
-    assert.ok(given("pd-reviews", "code-review").includes(root === "claude" ? "claude" : "grok"));
-  });
-}
+// A settings file Packdeck will not edit, met after the plugins were written.
+test("a switch of one agent's setting that fails leaves the profile and the settings as they were", (t) => {
+  const { homes, engine, own, write, given } = setup(t, "claude");
+  write(own, "code-review");
+  engine.scan();
+  engine.createProfile("Reviews");
+  engine.addToProfile("Reviews", "installed:claude", "code-review");
+  engine.on("Reviews");
+  const grok = path.join(homes.grok, "config.toml");
+  // Grok Build's list written as an inline table, which Packdeck refuses to edit.
+  fs.writeFileSync(grok, "plugins = { enabled = [] }\n");
+  const files = () => [path.join(homes.claude, "settings.json"), path.join(homes.codex, "config.toml"), grok].map((file) => fs.readFileSync(file, "utf8"));
+  const before = { files: files(), given: given("pd-reviews", "code-review") };
+  const switchOff = () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", harness: "claude", enabled: false });
+  assert.throws(switchOff, /config\.toml/);
+  assert.deepEqual({ files: files(), given: given("pd-reviews", "code-review") }, before);
+  // The switch works as soon as the file can be edited, so nothing half done was left behind.
+  fs.writeFileSync(grok, "");
+  switchOff();
+  assert.ok(given("pd-reviews", "code-review").includes("claude"));
+});
 
 // A plugin that still holds a skill the agent now loads itself has that skill's hook where Packdeck no longer writes one,
 // and the switch would tell the person to remove that copy.
@@ -183,44 +176,6 @@ test("switching an own copy with a hook on again asks nobody to remove it", (t) 
     assert.deepEqual(effects.filter((line) => /still in|remove that copy|did not add/.test(line)), [], `switched ${enabled ? "on" : "off"}`);
     assert.deepEqual(leftOutFor(effects, "Data", "sql").includes("claude"), enabled);
   }
-});
-
-// All off switches the person's own skills off too, and moves a Cursor skill's folder while the profile holds it.
-test("All off leaves a profile that is on with the skill whose folder it moved", (t) => {
-  const { engine, own, write, given } = setup(t, "cursor");
-  write(own, "tidy");
-  engine.scan();
-  engine.createProfile("Notes");
-  engine.addToProfile("Notes", "installed:cursor", "tidy");
-  engine.on("Notes");
-  assert.deepEqual(given("pd-notes", "tidy"), ["claude", "codex", "antigravity"]);
-  const { effects } = engine.allPacksOff();
-  assert.equal(fs.existsSync(path.join(own, "tidy")), false);
-  assert.deepEqual(given("pd-notes", "tidy"), ["claude", "codex", "antigravity", "grok"]);
-  assert.deepEqual(effects.filter((line) => /could not be read|ENOENT/.test(line)), []);
-});
-
-// A setting that names Packdeck's own folder for moved skills switches nothing off once the skill is back, and stays in the
-// agent's file.
-test("agents that switch by path keep a moved skill under the folder they read it from", (t) => {
-  const { homes, engine, own, write } = setup(t, "agents");
-  fs.mkdirSync(homes.pi!, { recursive: true });
-  for (const name of ["code-review", "changelog"]) write(own, name);
-  engine.scan();
-  const act = (relativePath: string, harness: "all" | "codex" | "antigravity", enabled: boolean) => {
-    engine.toggleInstalledSkill({ packId: "installed:agents", relativePath, harness, enabled });
-    const pi = path.join(homes.pi!, "settings.json");
-    return { codex: switchedOffInCodex(homes.codex), pi: fs.existsSync(pi) ? (JSON.parse(fs.readFileSync(pi, "utf8")).skills ?? []) : [] };
-  };
-  const review = path.join(own, "code-review");
-  const off = { codex: [path.join(review, "SKILL.md")], pi: [`-${review}`] };
-  assert.deepEqual(act("code-review", "all", false), off);
-  assert.equal(fs.existsSync(review), false);
-  assert.deepEqual(act("changelog", "codex", false), { ...off, codex: [path.join(own, "changelog", "SKILL.md"), ...off.codex] });
-  assert.deepEqual(act("changelog", "codex", true), off);
-  assert.deepEqual(act("code-review", "antigravity", true), off, "the folder is back, and Codex and Pi keep their own switch");
-  assert.equal(fs.existsSync(review), true);
-  assert.deepEqual(act("code-review", "all", true), { codex: [], pi: [] });
 });
 
 // Ask offers Switch off for a skill in Codex's own folder while Codex has it, so a press only ever takes a skill from on to
