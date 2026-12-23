@@ -255,6 +255,8 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
     [`node "$HOME/${at}"`, true, false, " --strict @all"],
   ];
   const root = scratchFolder(t, "packdeck-git-for-windows-");
+  // Opening a scratch home replaces PATH with a folder of stand-ins.
+  const computerPath = process.env.PATH ?? "";
   const git = (name: string, files: string[]) => { for (const file of files) write(path.join(root, name, file), ""); return path.join(root, name, "cmd"); };
   const full = git("Git", ["cmd/git.exe", "mingw64/bin/git.exe", "bin/bash.exe"]), small = git("MinGit", ["cmd/git.exe"]), wsl = path.join(git("Windows", ["System32/bash.exe"]), "..", "System32", "bash.exe"), bash = path.join(root, "Git", "bin", "bash.exe");
   const own = (home: string) => {
@@ -295,9 +297,9 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
     // Off Windows these are files whose names hold backslashes.
     for (const file of [`${home}/${at}`, `${home}/${back}`, `${home}\\${back}`]) write(file, script);
     if (process.platform === "win32" && setup === setups[0]) {
-      const real = process.env.PATH!.split(path.delimiter).map((folder) => path.join(folder, "..", "bin", "bash.exe")).find((file) => fs.existsSync(file));
+      const real = computerPath.split(path.delimiter).map((folder) => path.join(folder, "..", "bin", "bash.exe")).find((file) => fs.existsSync(file));
       assert.ok(real, "this check asks the Git Bash of the Git for Windows on PATH");
-      const env = { ...process.env, ...own(home), HOME: home, PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
+      const env = { ...process.env, ...own(home), HOME: home, USERPROFILE: home, PATH: [path.dirname(process.execPath), computerPath].join(path.delimiter) };
       const ran = (program: string, args: string[], words: string) => spawnSync(program, args, { cwd: homes.claude, env, encoding: "utf8" }).stdout.trim() === `ran${words}`;
       for (const [command, inBash, inPowerShell, words = " --strict"] of commands) {
         // Git Bash may open a quoted path with backslashes too, which Packdeck does not count on.
