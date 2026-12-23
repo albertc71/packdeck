@@ -29,7 +29,7 @@ test("the panel asks from the version it holds, shows a switch from the changes 
   const { doc, nav, refresh, until, requests } = panel;
   assert.equal(asked[0].since, null);
   assert.ok(!("changes" in asked[0].answer), "the first answer is the whole library");
-  await nav("skills");
+  nav("skills");
   const master = () => doc.querySelector<HTMLButtonElement>('[data-skill-key="matt:skills/tdd"] button[role="switch"]')!;
   await until("the tdd row is drawn", master);
   const press = async (on: boolean) => {

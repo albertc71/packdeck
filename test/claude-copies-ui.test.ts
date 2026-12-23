@@ -20,7 +20,7 @@ for (const [page, tab, label] of [["hook", "hooks", "hook on PostToolUse matchin
 
   const find = (selector: string) => doc.querySelector<HTMLButtonElement>(selector);
   const row = () => [...doc.querySelectorAll<HTMLElement>("[data-item]")].find((node) => node.dataset.item === part.id);
-  await nav("skills");
+  nav("skills");
   await refresh();
   await waitForDom(doc, "the tab", () => find(`[data-focus-key="hub-tab:${tab}"]`));
   find(`[data-focus-key="hub-tab:${tab}"]`)!.click();

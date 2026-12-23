@@ -54,7 +54,7 @@ test("Plugins and Instructions show read-only data and which files differ, and t
     },
   );
 
-  await nav("skills");
+  nav("skills");
 
   await waitForDom(doc, "the Plugins button", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
   const pluginsTabBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!;
@@ -124,7 +124,7 @@ test("Plugins says so when the only ones there were made by Packdeck", async (t)
       return { homes };
     },
   );
-  await nav("skills");
+  nav("skills");
   // A type with nothing of the person's own takes no button, so the palette leads there.
   button("Search or ask").click();
   await waitForDom(doc, "the palette", () => doc.querySelector('[aria-label="Command palette search"]'));

@@ -530,7 +530,7 @@ test("the MCP tab stays with no servers while its record cannot be read, and its
     record = path.join(dir, "packdeck", "disabled-mcp.json");
     return { homes: { userHome: dir, packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [] } };
   });
-  await nav("skills");
+  nav("skills");
   const mcpTab = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:mcp"]');
   assert.equal(mcpTab() === null, true, "with a readable record and no servers there is no tab");
   writeFile(record, "{corrupt");
