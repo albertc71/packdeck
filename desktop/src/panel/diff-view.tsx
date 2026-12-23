@@ -49,7 +49,7 @@ export function SideBySideWhole({
   return (
     <div className="px-2.5 py-1.5 text-muted-foreground">
       <div>{`Too long to compare line by line, so both sides are shown whole, each ${PAGE} lines at a time. A boxed CRLF is a Windows line ending and a boxed CR a lone carriage return; typed characters are never boxed.`}</div>
-      <div className="grid grid-cols-2 gap-2 font-mono text-[11px]">
+      <div className="grid grid-cols-2 gap-2 font-mono text-xs">
         {sides.map(({ side, key, label, text, ariaLabel, lines }) => {
           const page = at[side]
           const pages = Math.max(1, Math.ceil(lines.length / PAGE))
@@ -90,9 +90,9 @@ export function SideBySideTable({
   maxHeightClass?: string
 }) {
   return (
-    <div role="table" aria-label={ariaLabel} className={`${maxHeightClass} overflow-auto font-mono text-[11px]`}>
+    <div role="table" aria-label={ariaLabel} className={`${maxHeightClass} overflow-auto font-mono text-xs`}>
       {leftHeader !== undefined && rightHeader !== undefined ? (
-        <div role="row" className="sticky top-0 grid grid-cols-2 border-b bg-muted/60 px-2 py-1 font-sans text-[11px] font-medium text-muted-foreground">
+        <div role="row" className="sticky top-0 grid grid-cols-2 border-b bg-muted/60 px-2 py-1 font-sans text-xs font-medium text-muted-foreground">
           <div role="columnheader" className="truncate">{leftHeader}</div>
           <div role="columnheader" className="truncate border-l pl-2">{rightHeader}</div>
         </div>

@@ -7,7 +7,7 @@ import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
 import { needsPreview, switchClashes } from "../../../src/profile-preview-rule"
-import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentRecord, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type InstalledSkill, type McpServerRecord, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type SlashCommandRecord, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
+import { buildCatalogSkills, count, findOpenHook, frontMatter, grokOnly, keptByLink, notesOf, packTitle, report, request, requestWithNotes, restorable, skillFile, type AgentSourceRead, type CatalogSkill, type Clash, type CommandSourceRead, type DraftSummary, type DuplicateStatus, type HarnessId, type HookRecord, type HookSourceRead, type McpSourceRead, type PartItem, type Profile, type ProfileMemberKind, type Reload, type SkillDetails, type Snapshot, type TerminalTestTarget, type TrayCommand } from "./model"
 import { buildSkillDuplicateMap, dedupeIssueCounts } from "./hub-shared"
 import { NO_FILTERS, type LibraryFilters } from "./library-model"
 import { clashVersions, homeNeeds, impactSwitches, skillSwitchedText, undoSwitches, type ProfileImpactRequest, type ProfileSwitch } from "./home-model"
@@ -944,7 +944,7 @@ function usePanelState() {
       )
     },
     addManyMembers: (name: string, items: Array<{ packId: string; skillName?: string; relativePath?: string; kind?: ProfileMemberKind; memberId?: string; memberName?: string }>) => {
-      const noun = items[0]?.kind === "hook" ? "hook" : items[0]?.kind === "agent" ? "agent" : items[0]?.kind === "mcp" ? "MCP server" : items[0]?.kind === "command" ? "command" : "skill"
+      const noun = items[0]?.kind === "hook" ? "hook" : items[0]?.kind === "agent" ? "agent" : items[0]?.kind === "mcp" ? "tool server" : items[0]?.kind === "command" ? "command" : "skill"
       void run(() => request("packdeck.profile.addMany", { name, items }), `Adding ${count(items.length, noun)} to ${name}`)
     },
     addEntityToProfile: (name: string, pack: string, kind: "hook" | "agent" | "mcp" | "command", memberId: string, memberName: string) =>
@@ -996,18 +996,18 @@ function usePanelState() {
       const forAgent = harness ? ` for ${labels[harness] ?? harness}` : ""
       void run(
         () => request("packdeck.mcp.toggle", { id, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
-        `Switching MCP server ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
+        `Switching tool server ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
       )
     },
     toggleMcpBatch: (items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>, nextEnabled: boolean) =>
       void run(
         () => request("packdeck.mcp.toggleMany", { items }),
-        `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "MCP server")}`,
+        `${nextEnabled ? "Enabling" : "Disabling"} ${count(items.length, "tool server")}`,
       ),
     approveMcpPart: (id: string, hash: string, name?: string) =>
       void run(
         () => request("packdeck.part.allow", { id, hash }),
-        `Approving MCP server ${name ?? id}`,
+        `Allowing tool server ${name ?? id}`,
       ),
     denyMcpPart: (id: string, name?: string) =>
       void run(

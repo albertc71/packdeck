@@ -1,5 +1,4 @@
-// Coverage Matrix view: rows = skills/hooks/subagents/MCP/commands, columns = detected coding agents.
-// Shows exact state per (item, agent) pair with Inspector access and scoped direct toggles where safe.
+// Who has what: one row for each item, one column for each agent, and in each cell what that agent does with the item.
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
@@ -13,7 +12,6 @@ import {
   TriangleAlertIcon,
   WebhookIcon,
 } from "@/components/icons"
-import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Toggle } from "@/components/ui/toggle"
@@ -32,8 +30,9 @@ import {
   type MatrixRow,
   type MatrixStatusFilter,
 } from "./coverage-matrix"
+import { typeLabel, type LibraryKind } from "./library-model"
 import { count, SHARED_FOLDER_WARNING } from "./model"
-import { usePanel, type HubTab } from "./panel-state"
+import { usePanel } from "./panel-state"
 import { ClearFilters, FilterSelect } from "./skill-filters"
 
 const PAGE_SIZE = 120
@@ -46,21 +45,13 @@ const KIND_ICON: Record<MatrixItemKind, React.ComponentType<{ className?: string
   command: CommandIcon,
 }
 
-const KIND_LABEL: Record<MatrixItemKind, string> = {
-  skill: "Skills",
-  hook: "Hooks",
-  agent: "Subagents",
-  mcp: "MCP",
-  command: "Commands",
-}
-
 const CELL_STYLES: Record<Exclude<MatrixCellState, "not-applicable">, string> = {
   on: "border-success-border bg-success-soft text-success-foreground",
   "off-packdeck": "border-border bg-muted text-muted-foreground",
   "off-external": "border-warning-border bg-background text-warning-foreground",
-  quarantined: "border-warning-border bg-warning-soft text-warning-foreground",
+  quarantined: "border-border bg-muted text-muted-foreground",
   "on-elsewhere": "border-warning-border bg-success-soft text-success-foreground",
-  stashed: "border-warning-border bg-warning-soft text-warning-foreground",
+  stashed: "border-border bg-muted text-muted-foreground",
   shadowed: "border-warning-border bg-warning-soft text-warning-foreground",
   drifted: "border-destructive/40 bg-destructive/10 text-destructive-foreground",
   "needs-approval": "border-warning-border bg-warning-soft text-warning-foreground",
@@ -69,46 +60,16 @@ const CELL_STYLES: Record<Exclude<MatrixCellState, "not-applicable">, string> = 
   "read-only": "border-border bg-muted/60 text-muted-foreground",
 }
 
-const LEGEND_STATES: Array<Exclude<MatrixCellState, "not-applicable">> = [
-  "on",
-  "off-packdeck",
-  "off-external",
-  "quarantined",
-  "on-elsewhere",
-  "shadowed",
-  "drifted",
-  "needs-approval",
-  "refused",
-]
-
 const STATUS_OPTIONS: Array<[MatrixStatusFilter, string]> = [
-  ["all", "All states"],
-  ["on", "On"],
-  ["off-packdeck", "Off (Packdeck)"],
-  ["off-external", "External off"],
-  ["quarantined", "Quarantined"],
-  ["on-elsewhere", "Still on from another folder"],
-  ["stashed", "Stashed"],
-  ["shadowed", "Shadowed / Duplicate"],
-  ["drifted", "Drifted"],
-  ["needs-approval", "Needs approval"],
-  ["refused", "Refused"],
-  ["enforced", "Enforced"],
-  ["read-only", "Read-only"],
+  ["all", "Any state"],
+  ...(["on", "off-packdeck", "off-external", "quarantined", "on-elsewhere", "shadowed", "drifted", "needs-approval", "refused", "enforced", "read-only"] as const)
+    .map((state): [MatrixStatusFilter, string] => [state, MATRIX_STATE_META[state].label]),
 ]
 
-function defaultKindForTab(hubTab: HubTab): MatrixKindFilter {
-  if (hubTab === "hooks") return "hook"
-  if (hubTab === "agents") return "agent"
-  if (hubTab === "mcp") return "mcp"
-  if (hubTab === "commands") return "command"
-  return "all"
-}
+const KIND: Record<LibraryKind, MatrixItemKind> = { skills: "skill", hooks: "hook", agents: "agent", mcp: "mcp", commands: "command" }
 
 function CellGlyph({ state }: { state: Exclude<MatrixCellState, "not-applicable"> }) {
-  if (state === "drifted" || state === "shadowed" || state === "off-external" || state === "quarantined" || state === "on-elsewhere") {
-    return <TriangleAlertIcon className="size-3 shrink-0" />
-  }
+  if (state === "drifted" || state === "shadowed" || state === "off-external" || state === "on-elsewhere") return <TriangleAlertIcon className="size-3 shrink-0" />
   if (state === "needs-approval") return <ShieldAlertIcon className="size-3 shrink-0" />
   if (state === "enforced" || state === "read-only") return <LockIcon className="size-3 shrink-0" />
   if (state === "refused") return <ShieldAlertIcon className="size-3 shrink-0" />
@@ -145,18 +106,19 @@ function MatrixCellView({
     )
   }
 
-  const style = CELL_STYLES[cell.state]
+  const shownState = cell.inLibraryOnly ? "off-packdeck" : cell.state
+  const style = CELL_STYLES[shownState]
   const tooltipText = [
     `${row.name} · ${harnessDisplay}: ${MATRIX_STATE_META[cell.state].label}`,
     cell.detail,
     cell.sharedFolder ? SHARED_FOLDER_WARNING : "",
-    cell.canToggle && row.toggle ? `Click to turn ${cell.nextEnabled ? "on" : "off"}` : cell.state === "needs-approval" || cell.state === "refused" ? "Click to inspect" : "",
+    cell.canToggle && row.toggle ? `Press to turn it ${cell.nextEnabled ? "on" : "off"}` : cell.state === "needs-approval" || cell.state === "refused" ? "Press to open it" : "",
   ].filter(Boolean).join("\n")
 
   const ariaLabel = `${row.name} for ${harnessDisplay}: ${cell.label}${cell.sharedFolder ? `. ${SHARED_FOLDER_WARNING}` : ""}${cell.detail ? `. ${cell.detail}` : ""}`
   const isActionableToggle = Boolean(cell.canToggle && row.toggle && cell.nextEnabled !== undefined)
   const isApprovalInspect = cell.state === "needs-approval" || cell.state === "refused"
-  const pillClass = `inline-flex h-6 max-w-full items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium whitespace-nowrap ${style}`
+  const pillClass = `inline-flex h-6 max-w-full items-center justify-center gap-1 rounded-md border px-1.5 text-xs font-medium whitespace-nowrap ${style}`
 
   const content = isActionableToggle ? (
     <button
@@ -167,7 +129,7 @@ function MatrixCellView({
       onClick={onToggle}
       className={`${pillClass} cursor-pointer hover:opacity-85 focus-visible:outline-2 focus-visible:outline-brand disabled:cursor-not-allowed disabled:opacity-60`}
     >
-      <CellGlyph state={cell.state} />
+      <CellGlyph state={shownState} />
       <span>{cell.label}</span>
     </button>
   ) : isApprovalInspect ? (
@@ -177,12 +139,12 @@ function MatrixCellView({
       onClick={onInspect}
       className={`${pillClass} cursor-pointer hover:opacity-85 focus-visible:outline-2 focus-visible:outline-brand`}
     >
-      <CellGlyph state={cell.state} />
+      <CellGlyph state={shownState} />
       <span>{cell.label}</span>
     </button>
   ) : (
     <span aria-label={ariaLabel} className={pillClass}>
-      <CellGlyph state={cell.state} />
+      <CellGlyph state={shownState} />
       <span>{cell.label}</span>
     </span>
   )
@@ -202,9 +164,11 @@ function MatrixCellView({
 }
 
 export function CoverageMatrixView({
+  kind,
   search,
   setSearch,
 }: {
+  kind: LibraryKind
   search: string
   setSearch: (value: string) => void
 }) {
@@ -221,15 +185,16 @@ export function CoverageMatrixView({
     actions,
   } = usePanel()
 
-  const [kindFilter, setKindFilter] = React.useState<MatrixKindFilter>(() => defaultKindForTab(state.hubTab))
+  const [everyType, setEveryType] = React.useState(false)
+  const kindFilter: MatrixKindFilter = everyType ? "all" : KIND[kind]
   const [statusFilter, setStatusFilter] = React.useState<MatrixStatusFilter>("all")
   const [showAllAgents, setShowAllAgents] = React.useState(false)
   const [limit, setLimit] = React.useState(PAGE_SIZE)
 
   React.useEffect(() => {
-    setKindFilter(defaultKindForTab(state.hubTab))
+    setEveryType(false)
     setLimit(PAGE_SIZE)
-  }, [state.hubTab])
+  }, [kind])
 
   const catalog = getCatalog()
   const skillDuplicates = getSkillDuplicates()
@@ -252,23 +217,16 @@ export function CoverageMatrixView({
     [agents, allRows, showAllAgents],
   )
 
-  const kindCounts = React.useMemo(() => {
-    const counts: Record<MatrixKindFilter, number> = { all: allRows.length, skill: 0, hook: 0, agent: 0, mcp: 0, command: 0 }
-    for (const row of allRows) counts[row.kind]++
-    return counts
-  }, [allRows])
-
   const filtered = React.useMemo(
     () => filterMatrixRows(allRows, columns, { kind: kindFilter, status: statusFilter, search }),
     [allRows, columns, kindFilter, statusFilter, search],
   )
 
   const visible = filtered.slice(0, limit)
-  const activeFilters = Boolean(search.trim() || statusFilter !== "all" || kindFilter !== "all")
+  const activeFilters = Boolean(search.trim() || statusFilter !== "all")
   const clearFilters = () => {
     setSearch("")
     setStatusFilter("all")
-    setKindFilter("all")
   }
 
   const openInspect = (row: MatrixRow) => {
@@ -292,64 +250,28 @@ export function CoverageMatrixView({
 
   const undetectedCount = agents.filter((a) => !a.paused && !a.folderFound && !a.folderClosed && a.id !== "custom").length
 
+  const chip = "h-8 rounded-lg border px-2.5 text-[13px] font-medium text-muted-foreground aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground"
+
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="coverage-matrix-view">
-      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b px-[18px] py-2.5">
-        <div role="group" aria-label="Matrix item types" className="flex flex-wrap items-center gap-1">
-          {(["all", "skill", "hook", "agent", "mcp", "command"] as const).map((kind) => {
-            const label = kind === "all" ? "All" : KIND_LABEL[kind]
-            return (
-              <Toggle
-                key={kind}
-                size="sm"
-                pressed={kindFilter === kind}
-                data-matrix-kind={kind}
-                onPressedChange={(pressed) => { if (pressed) { setKindFilter(kind); setLimit(PAGE_SIZE) } }}
-                className="h-7 gap-1 rounded-md px-2 text-xs text-muted-foreground aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground"
-              >
-                <span>{label}</span>
-                <span className="font-mono text-[10.5px] tabular-nums">{kindCounts[kind]}</span>
-              </Toggle>
-            )
-          })}
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <FilterSelect<MatrixStatusFilter>
-            label="Filter matrix status"
-            focusKey="matrix-status"
-            value={statusFilter}
-            options={STATUS_OPTIONS}
-            onChange={(value) => { setStatusFilter(value); setLimit(PAGE_SIZE) }}
-          />
-          {undetectedCount > 0 ? (
-            <Toggle
-              size="sm"
-              pressed={showAllAgents}
-              data-testid="matrix-show-all-agents"
-              onPressedChange={(pressed) => setShowAllAgents(pressed)}
-              className="h-7 rounded-md border px-2 text-xs text-muted-foreground aria-pressed:border-brand-border aria-pressed:bg-brand-soft aria-pressed:text-brand-foreground"
-            >
-              {showAllAgents ? "Detected only" : `Show all agents (+${undetectedCount})`}
-            </Toggle>
-          ) : null}
+      <div className="mx-auto flex w-full max-w-[900px] shrink-0 flex-wrap items-center gap-2 px-8 pb-3 max-[700px]:pr-4">
+        <FilterSelect<MatrixStatusFilter>
+          label="Filter by state"
+          focusKey="matrix-status"
+          value={statusFilter}
+          options={STATUS_OPTIONS}
+          onChange={(value) => { setStatusFilter(value); setLimit(PAGE_SIZE) }}
+        />
+        <Toggle size="sm" pressed={everyType} data-matrix-kind="all" onPressedChange={(pressed) => { setEveryType(pressed); setLimit(PAGE_SIZE) }} className={chip}>Every type</Toggle>
+        {undetectedCount > 0 ? (
+          <Toggle size="sm" pressed={showAllAgents} data-testid="matrix-show-all-agents" onPressedChange={setShowAllAgents} className={chip}>
+            {`Agents not found (${undetectedCount})`}
+          </Toggle>
+        ) : null}
+        <div className="ml-auto flex items-center gap-1.5 text-[13px] text-muted-foreground">
+          <span role="status" className="tabular-nums">{`${filtered.length} ${everyType ? "of every type" : typeLabel(kind).toLowerCase()} · ${count(columns.length, "agent")}`}</span>
           {activeFilters ? <ClearFilters onClear={clearFilters} /> : null}
         </div>
-        <span role="status" className="ml-auto text-xs text-muted-foreground tabular-nums">
-          {`${count(filtered.length, "item")} · ${count(columns.length, "agent")}`}
-        </span>
-      </div>
-
-      <div aria-label="Matrix state legend" className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b bg-surface px-[18px] py-1.5 text-[11px] text-muted-foreground">
-        {LEGEND_STATES.map((stateKey) => (
-          <span
-            key={stateKey}
-            title={MATRIX_STATE_META[stateKey].label}
-            className={`inline-flex h-4.5 items-center rounded border px-1.5 text-[10.5px] font-medium ${CELL_STYLES[stateKey]}`}
-          >
-            {MATRIX_STATE_META[stateKey].label}
-          </span>
-        ))}
-        <span className="ml-auto hidden text-[10.5px] lg:inline">Click an item name to inspect · Click a switchable cell to toggle</span>
       </div>
 
       {columns.length === 0 ? (
@@ -358,52 +280,47 @@ export function CoverageMatrixView({
             <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
               <ServerIcon />
             </EmptyMedia>
-            <EmptyTitle className="text-[15px] font-semibold">No coding agents detected</EmptyTitle>
-            <EmptyDescription>Packdeck found no agent configuration folders on this computer yet.</EmptyDescription>
+            <EmptyTitle className="text-sm font-semibold">No agents found</EmptyTitle>
+            <EmptyDescription>Packdeck found no agent's settings folder on this computer yet.</EmptyDescription>
           </EmptyHeader>
           {undetectedCount > 0 ? (
             <EmptyContent>
               <Button variant="outline" size="sm" onClick={() => setShowAllAgents(true)}>
-                Show all agents
+                Show agents that were not found
               </Button>
             </EmptyContent>
           ) : null}
         </Empty>
       ) : filtered.length === 0 ? (
         <div className="flex flex-col items-center justify-center gap-2 py-10 text-sm">
-          <span className="font-medium">{activeFilters ? "No items match your search or filters." : "No items found yet."}</span>
-          {activeFilters ? <ClearFilters onClear={clearFilters} /> : null}
+          <span className="font-medium">{activeFilters ? "Nothing matches your search or filter." : "Nothing here yet."}</span>
         </div>
       ) : (
-        <div className="min-h-36 flex-1 overflow-auto bg-surface px-[18px] py-3">
-          <div className="overflow-auto rounded-lg border bg-card">
-            <table data-testid="coverage-matrix" className="w-full min-w-max border-collapse text-left text-xs">
+        <div className="flex min-h-36 flex-1 flex-col px-8 pb-4 max-[700px]:px-4">
+          <div className="min-h-0 overflow-auto rounded-xl border bg-card">
+            <table data-testid="coverage-matrix" className="w-full min-w-max border-separate border-spacing-0 text-left text-xs">
               <thead className="sticky top-0 z-20 bg-surface">
                 <tr>
                   <th
                     scope="col"
-                    className="sticky left-0 z-30 min-w-[190px] max-w-[260px] border-b bg-surface px-3 py-2 text-[11px] font-semibold tracking-[.04em] text-muted-foreground uppercase"
+                    className="sticky left-0 z-30 min-w-[190px] max-w-[260px] border-b bg-surface px-3 py-2 font-medium text-muted-foreground"
                   >
-                    Item
+                    Name
                   </th>
                   {columns.map((col) => (
                     <th
                       key={col.id}
                       scope="col"
                       data-matrix-harness={col.id}
-                      title={`${col.display}${col.detected ? " (detected)" : col.closed ? " (Packdeck cannot open its folder)" : " (not found)"}`}
+                      title={`${col.display}${col.detected ? "" : col.closed ? " (Packdeck cannot open its folder)" : " (not found)"}`}
                       className="min-w-[84px] border-b border-l px-2 py-2 text-center align-middle"
                     >
                       <div className="flex flex-col items-center gap-1">
-                        <div className="flex items-center gap-1">
-                          <i
-                            aria-hidden="true"
-                            className={`size-1.5 shrink-0 rounded-full ${col.detected ? "bg-success" : col.closed ? "bg-warning" : "bg-muted-foreground/35"}`}
-                          />
+                        <div className={`flex items-center gap-1.5 ${col.detected ? "text-foreground" : "text-muted-foreground"}`}>
                           <HarnessIcon harness={col.id} className="size-3.5 shrink-0" />
-                          <span className="text-[11px] font-semibold text-foreground">{col.label}</span>
+                          <span className="font-medium">{col.label}</span>
                         </div>
-                        {!col.detected ? <span className="text-[9.5px] font-normal text-muted-foreground">{col.closed ? "Can't open" : "Not found"}</span> : null}
+                        {!col.detected ? <span className={`font-normal ${col.closed ? "text-warning-foreground" : "text-muted-foreground"}`}>{col.closed ? "Can't open" : "Not found"}</span> : null}
                       </div>
                     </th>
                   ))}
@@ -429,15 +346,12 @@ export function CoverageMatrixView({
                             <button
                               type="button"
                               onClick={() => openInspect(row)}
-                              title={`Inspect ${row.name}`}
-                              className="block max-w-full truncate rounded-sm text-left text-[12.5px] font-semibold text-foreground hover:text-brand-foreground hover:underline focus-visible:outline-2 focus-visible:outline-brand"
+                              title={`Open ${row.name}`}
+                              className="block max-w-full truncate rounded-sm text-left text-[13px] font-semibold text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-brand"
                             >
                               {row.name}
                             </button>
-                            <div className="flex items-center gap-1 text-[10.5px] text-muted-foreground">
-                              <span className="truncate">{row.subtitle}</span>
-                              {row.hasIssue ? <Badge variant="warning" className="h-3.5 shrink-0 px-1 py-0 text-[9px] font-normal">Attention</Badge> : null}
-                            </div>
+                            <div className="truncate text-xs text-muted-foreground">{row.subtitle}</div>
                           </div>
                         </div>
                       </th>
@@ -465,8 +379,8 @@ export function CoverageMatrixView({
             </table>
           </div>
           {filtered.length > visible.length ? (
-            <div className="mt-3 flex items-center justify-center gap-2 text-xs text-muted-foreground">
-              <span>{`Showing ${visible.length} of ${filtered.length} items`}</span>
+            <div className="mt-3 flex shrink-0 items-center justify-center gap-2 text-xs text-muted-foreground">
+              <span>{`Showing ${visible.length} of ${filtered.length}`}</span>
               <Button variant="outline" size="xs" onClick={() => setLimit((prev) => prev + PAGE_SIZE)}>
                 Show more
               </Button>

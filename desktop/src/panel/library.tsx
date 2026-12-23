@@ -149,7 +149,7 @@ export function Library() {
         ) : null}
       </div>
       {!kind ? (hubTab === "native-plugins" ? <ThirdPartyPluginsView search={deferred} setSearch={librarySearch.set} /> : <InstructionsView search={deferred} setSearch={librarySearch.set} />)
-        : matrix ? <CoverageMatrixView search={deferred} setSearch={librarySearch.set} />
+        : matrix ? <CoverageMatrixView kind={kind} search={deferred} setSearch={librarySearch.set} />
         : !shown.length && !groups?.length ? <Nothing kind={kind} query={query} narrowed={narrowed} onClear={clear} />
         : (
           <LibraryList kind={kind} entries={shown} groups={groups} heading={heading} tiles={layout === "grid"}

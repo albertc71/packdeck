@@ -2,19 +2,14 @@
 import * as React from "react"
 
 import { AgentImage } from "@/components/harness-icons"
-import { LibraryIcon, LinkIcon, ScanLineIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
-import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
-import { useMenuFocus } from "./home-parts"
 import { agentList, count, sharedSwitchText, skillIn, type Pack } from "./model"
 import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
-import { usePanel } from "./panel-state"
 
 // What the plugin list's check found for an Agent step: its picture, each folder it reads, how to reload it and the
 // skills found there. Both change cards show it, so Apply never binds folders or skills the person did not see.
@@ -29,7 +24,7 @@ export function AgentStepDetail({ agent, children }: { agent: AgentStep; childre
       </div>
       {agent.folders?.map(({ kind, path }) => <div key={path}>
         <b className="font-semibold">{kind}</b>
-        <div className="font-mono text-[11px] text-muted-foreground">{path}</div>
+        <div className="font-mono text-xs text-muted-foreground">{path}</div>
       </div>)}
       {agent.folders ? <span className="text-muted-foreground">Skill switches move folders to quarantine. Reload: {agent.record.manifest?.reload}</span> : null}
       {agent.skills?.length ? <ul className="list-disc pl-4">{agent.skills.map((skill) => <li key={skill.folder} title={skill.folder}>{skill.name}</li>)}</ul> : null}
@@ -39,7 +34,7 @@ export function AgentStepDetail({ agent, children }: { agent: AgentStep; childre
 
 // A section's small upper-case heading, such as "Whole packs".
 export function Cap({ children, className = "" }: { children: React.ReactNode; className?: string }) {
-  return <div className={`text-[11px] font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
+  return <div className={`text-xs font-semibold tracking-[.06em] text-muted-foreground uppercase ${className}`}>{children}</div>
 }
 
 export const builtLabel = (built: { localCopy?: boolean }) => built.localCopy ? "Local copy" : "Built with AI"
@@ -56,7 +51,7 @@ export function PackBadge({ pack }: { pack: Pack }) {
   if (pack.id.startsWith("installed:")) return null
   if (pack.libraryOnly) return <Badge variant="secondary">Library-only</Badge>
   if (pack.builtWithAi) return <Badge variant="brand" title={builtTitle(pack.builtWithAi)}>{builtLabel(pack.builtWithAi)}</Badge>
-  if (pack.commit) return <Badge variant="secondary" className="font-mono text-[10.5px]">@{pack.commit.slice(0, 7)}</Badge>
+  if (pack.commit) return <Badge variant="secondary" className="font-mono">@{pack.commit.slice(0, 7)}</Badge>
   return <Badge variant="secondary">Local</Badge>
 }
 
@@ -67,18 +62,6 @@ export function IconButton({ label, size = "icon", children, ...props }: Omit<Re
       <TooltipTrigger render={<Button variant="outline" size={size} aria-label={label} {...props} />}>{children}</TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>
     </Tooltip>
-  )
-}
-
-export function SwitchActions({ label, action, disabled, onAction }: { label: string; action: string; disabled?: boolean; onAction: () => void }) {
-  const menu = useMenuFocus()
-  return (
-    <DropdownMenu onOpenChange={menu.onOpenChange}>
-      <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="outline" size="xs" aria-label={label} />}>More</DropdownMenuTrigger>
-      <DropdownMenuContent align="end" finalFocus={menu.finalFocus}>
-        <DropdownMenuItem disabled={disabled} onClick={onAction}>{action}</DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
   )
 }
 
@@ -160,24 +143,5 @@ export function Row({ selected, title, sub, icon, focusKey, disabled = false, on
       </button>
       {children}
     </Item>
-  )
-}
-
-export function EmptyView() {
-  const { state, actions } = usePanel()
-  return (
-    <Empty className="m-auto max-w-md flex-none">
-      <EmptyHeader>
-        <EmptyMedia variant="icon" className="size-11 rounded-xl bg-brand-soft text-brand-foreground">
-          <LibraryIcon />
-        </EmptyMedia>
-        <EmptyTitle className="text-lg font-semibold">Your library is empty</EmptyTitle>
-        <EmptyDescription>Add a link or folder, or scan the skills your agents already have.</EmptyDescription>
-      </EmptyHeader>
-      <EmptyContent className="flex-row flex-wrap justify-center">
-        <Button variant="brand" onClick={actions.startAdd}><LinkIcon />Add link or folder</Button>
-        <Button variant="outline" disabled={state.busy} onClick={actions.scan}><ScanLineIcon />Scan installed skills</Button>
-      </EmptyContent>
-    </Empty>
   )
 }
