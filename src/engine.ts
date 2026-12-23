@@ -2314,6 +2314,7 @@ export function openEngine(options: EngineOptions) {
       const crew = crewReading();
       const appliedQuarantine: Array<{ entry: QuarantineEntry; action: "quarantine" | "restore" }> = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
+      let rescanned = false;
       try {
         for (const op of quarantineOps) {
           const rel = op.skill.relativePath ?? path.basename(op.skill.directory);
@@ -2333,7 +2334,9 @@ export function openEngine(options: EngineOptions) {
           }
         }
 
-        if (quarantineOps.some((op) => op.enabled)) {
+        // Before any profile is written, which reads each skill from the place this record names.
+        if (quarantineOps.length > 0) {
+          rescanned = true;
           scanInstalled(options.homes, options.home);
         }
 
@@ -2364,6 +2367,14 @@ export function openEngine(options: EngineOptions) {
             }
           }
           report = applySwitches(packs, remaining, configOps);
+        } else if (appliedQuarantine.length > 0 && loadProfiles(options.home).length > 0) {
+          // A moved folder changes which agents load a skill themselves, and so which copies a profile needs. The move
+          // stands on its own, so a profile that cannot be written is named and does not undo it.
+          try {
+            report = apply(options.home, options);
+          } catch (error) {
+            report.effects.push(`The switch went through, but Packdeck could not write the saved profiles again: ${error instanceof Error ? error.message : String(error)}`);
+          }
         }
       } catch (error) {
         const rollbackErrors: unknown[] = [];
@@ -2394,16 +2405,24 @@ export function openEngine(options: EngineOptions) {
             rollbackErrors.push(rollbackError);
           }
         }
-        if (rollbackErrors.length > 0) {
-          const failures = [error, ...rollbackErrors];
+        const failures = [error, ...rollbackErrors];
+        if (rescanned) {
+          try {
+            // apply() wrote the profiles back while the folders were still moved.
+            scanInstalled(options.homes, options.home);
+            writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, options.homes);
+          } catch (rebuildError) {
+            failures.push(rebuildError);
+          }
+        }
+        if (failures.length > 1) {
           const details = failures.map((e) => (e instanceof Error ? e.message : String(e))).join("; ");
-          throw new AggregateError(failures, `Toggle failed and quarantine rollback had errors: ${details}`, { cause: error });
+          throw new AggregateError(failures, rollbackErrors.length > 0 ? `Toggle failed and quarantine rollback had errors: ${details}` : details, { cause: error });
         }
         throw error;
       }
 
       if (quarantineOps.length > 0) {
-        scanInstalled(options.homes, options.home);
         const touched = new Set(appliedQuarantine.map((op) => op.entry.rootId));
         for (const spec of registry().specs) {
           if (spec.reads.some((id) => touched.has(id)) && !options.homes.inactiveAgents?.includes(spec.id) && !missing.has(spec.id) && !report.effects.includes(reloadLine(spec))) report.effects.push(reloadLine(spec));
@@ -3188,6 +3207,18 @@ export function openEngine(options: EngineOptions) {
         saveSwitches(options.home, loadSwitches(options.home).filter(copySwitch(loadPacks(options.home))));
         const result = restoreAllQuarantined(options.home, current.allowRoots);
         failed = result.failed;
+        // The profiles were cleaned before the folders went back, so a file in one was named where it no longer is.
+        for (const [at, line] of notices.entries()) {
+          notices[at] = result.restored.reduce((text, entry) => text.replaceAll(entry.quarantinePath + path.sep, () => entry.originalPath + path.sep), line);
+        }
+        if (result.restored.length > 0) {
+          try {
+            // The next switch writes the profiles from the places this record names.
+            scanInstalled(current.homes, options.home);
+          } catch (error) {
+            notices.push(`Packdeck could not scan the skill folders again: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
         const stashedResult = restoreAllStashedHooks(options.home, current.homes, current.allowRoots, options.beforeWrite);
         notices.push(...stashedResult.notices);
         if (includeReloads && stashedResult.effects.length > 0) reloads.push(...stashedResult.effects);

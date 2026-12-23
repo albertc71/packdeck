@@ -15,7 +15,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, isGone, listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -5669,6 +5669,9 @@ function routeSwitches(home: string, switches: SkillSwitch[], packs: PackRecord[
   const agyStates = new Map<string, boolean>();
 
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
+  // Codex and Pi switch a skill by its folder. One moved away goes back to the place it had, so its setting names that.
+  const movedFrom = new Map(loadQuarantine(home).map((entry) => [`${entry.packId}\0${entry.relativePath}`, entry.originalPath]));
+  const folderOf = (record: SkillRecord) => movedFrom.get(`${record.packId}\0${record.relativePath}`) ?? record.directory;
   for (const sw of switches) {
     const pack = packsById.get(sw.packId);
     if (isSavedCopy(pack, sw.name)) continue;
@@ -5684,7 +5687,7 @@ function routeSwitches(home: string, switches: SkillSwitch[], packs: PackRecord[
 
     if (targets.includes("codex")) {
       for (const record of records) {
-        const skillMd = path.join(record.directory, "SKILL.md");
+        const skillMd = path.join(folderOf(record), "SKILL.md");
         const prev = codexMap.get(skillMd);
         codexMap.set(skillMd, prev === undefined ? sw.enabled : prev && sw.enabled);
       }
@@ -5699,8 +5702,9 @@ function routeSwitches(home: string, switches: SkillSwitch[], packs: PackRecord[
 
     if (targets.includes("pi")) {
       for (const record of records) {
-        const prev = piStates.get(record.directory);
-        piStates.set(record.directory, prev === undefined ? sw.enabled : prev && sw.enabled);
+        const folder = folderOf(record);
+        const prev = piStates.get(folder);
+        piStates.set(folder, prev === undefined ? sw.enabled : prev && sw.enabled);
       }
     }
 
