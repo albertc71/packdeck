@@ -500,7 +500,7 @@ export function Settings() {
                 }}
               >
                 <NativeSelectOption value="smart-omission">Per-agent omission (default)</NativeSelectOption>
-                <NativeSelectOption value="disable-compat">{`Stop ${agentName("grok")} reading Claude Code and ${agentName("cursor")} folders`}</NativeSelectOption>
+                <NativeSelectOption value="disable-compat">Skip Claude Code and desktop app folders</NativeSelectOption>
               </NativeSelect>
             </Setting>
           </Card>

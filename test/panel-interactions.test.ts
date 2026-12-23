@@ -2616,6 +2616,24 @@ test('searching for an old name of a Grok Build app finds the skills it loads an
   assert.equal(doc.querySelector('.list .row-main b')!.textContent, agentName('cursor'));
 });
 
+// The ask: "make every search still find it by its old name". Both apps' names now start with Grok Build.
+test('the command palette lists what belongs to an old name of a Grok Build app before the other app', async t => {
+  const { doc, type, until } = await setup(t, undefined, (dir) => {
+    for (const skill of ['.cursor/skills/release-notes', '.grok/skills/review-pr']) {
+      fs.mkdirSync(path.join(dir, skill), { recursive: true });
+      fs.writeFileSync(path.join(dir, skill, 'SKILL.md'), `---\nname: ${path.basename(skill)}\ndescription: Helps with ${path.basename(skill)}.\n---\n`);
+    }
+    return { homes: defaultHomes(dir) };
+  });
+  doc.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
+  await until('the palette is open', () => doc.querySelector('.command-palette input'));
+  const firstTwo = () => [...doc.querySelectorAll('.command-palette [role=option] .font-semibold')].slice(0, 2).map(title => title.textContent).sort().join();
+  for (const [old, first] of [['Grok Build CLI', `${agentName('grok')},review-pr`], ['Cursor', `${agentName('cursor')},release-notes`]] as const) {
+    type(doc.querySelector<HTMLInputElement>('.command-palette input')!, old);
+    await until(`${old} lists ${first} first`, () => firstTwo() === first);
+  }
+});
+
 // The ask: a skill never shows as off for the desktop app while another folder it reads still holds that skill.
 test('a moved copy the desktop app still loads from another folder is listed as on for it, and the inspector puts it back', async t => {
   const { dir, service, doc, nav, button, until } = await setup(t, undefined, (dir) => {
