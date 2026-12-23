@@ -705,6 +705,29 @@ test("whichever library packs of a profile that is on were lost, each can be add
   }
 });
 
+// Intent: an imported profile that is off and names packs this computer lacks never blocks updating other packs.
+// So the name of a skill it holds from a lost library pack is free, unlike an installed one's: another pack it holds may bring
+// it, by an update or when it is added again. The lost pack is then the one refused, so the profile never holds both.
+test("a profile that is off keeps no name from a lost library pack, so another pack may bring it, and the lost one is then refused", async (t) => {
+  const { root, engine, skill, bringing, library, lose } = dailyWithThreePacks(t);
+  engine.setPackUpdates(true);
+  const source = path.join(root, "handbook");
+  const taken = path.join(source, "skills", "pull-requests");
+  const brought = path.join(library, "handbook", "files", "skills", "pull-requests", "SKILL.md");
+  const ways: Record<string, () => unknown> = { update: () => engine.update("handbook"), add: () => bringing.add(source), import: () => bringing.import(source) };
+  for (const [way, bring] of Object.entries(ways)) {
+    lose(way === "update" ? ["house-rules"] : ["house-rules", "handbook"]);
+    skill(taken, "pull-requests");
+    await bring();
+    assert.equal(fs.existsSync(brought), true, way);
+    assert.throws(() => engine.add(path.join(root, "house-rules")), /Daily already holds a skill named pull-requests/, way);
+    assert.equal(fs.existsSync(path.join(library, "house-rules")), false, way);
+    fs.rmSync(taken, { recursive: true });
+    lose(["handbook"]);
+    for (const pack of ["handbook", "house-rules"]) engine.add(path.join(root, pack));
+  }
+});
+
 // The same intent where the whole library took records no scan writes again: that of a custom folder taken off the list and
 // that of an added Agent's folder that is missing. What the profile holds from them is named, and stops no pack. A command
 // of an Agent switched off in Packdeck has no such record either, but its file is there: it is saved, and not named.
