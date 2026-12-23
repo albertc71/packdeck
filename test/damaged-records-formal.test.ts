@@ -324,6 +324,55 @@ for (const { name, field, damaged, readable } of both) {
     assert.deepEqual(engine.status().profiles.filter((profile) => profile.on), []);
   });
 
+  // Of the agents' own skills only Cursor's are on, and with Grok Build gone nothing but their folders moves.
+  test(`bounded check: a switch of an agent's own skills and the library's together moves no folder while ${name} is damaged`, (t) => {
+    const { engine, homes, pack, at, files } = library(t);
+    fs.rmSync(homes.grok, { recursive: true });
+    engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false });
+    const cursorSkills = path.join(homes.cursor, "skills");
+    fs.mkdirSync(path.join(cursorSkills, "incident-report"), { recursive: true });
+    fs.writeFileSync(path.join(cursorSkills, "incident-report", "SKILL.md"), "---\nname: incident-report\ndescription: Writes up an incident from its timeline\n---\n\nRead the project's instructions first.\n");
+    // Copied from the pack, so one switch by name takes both.
+    const own = pack.skills.find((skill) => skill.name === "test-first")!;
+    fs.cpSync(own.directory, path.join(cursorSkills, "test-first"), { recursive: true });
+    engine.scan();
+    const both = ["incident-report", "test-first"], file = at(name), saved = fs.readFileSync(file, "utf8");
+    const there = () => fs.readdirSync(cursorSkills).sort();
+    const refused = (change: string, run: () => unknown) => {
+      for (const [what, text, error] of damaged.filter(whole)) {
+        fs.writeFileSync(file, text);
+        const before = files();
+        assert.throws(run, (thrown: Error) => thrown.message.includes(error), `${what}: ${change}`);
+        assert.deepEqual(files(), before, `${what}: ${change} leaves every file as it was`);
+      }
+      fs.writeFileSync(file, saved);
+    };
+    refused("every pack off", () => engine.allPacksOff());
+    refused("a skill off by its name", () => engine.skillSwitch("test-first", false));
+    assert.deepEqual(there(), both);
+    engine.skillSwitch("test-first", false);
+    assert.deepEqual(there(), ["incident-report"]);
+    refused("a skill on by its name", () => engine.skillSwitch("test-first", true));
+    engine.allPacksOff();
+    assert.deepEqual(there(), []);
+    engine.skillSwitch("test-first", true);
+    assert.deepEqual(there(), ["test-first"]);
+
+    // Without a skill of the library in it, the switch does not need state.json.
+    if (name === "state.json") {
+      engine.off("Daily");
+      for (const profile of ["Daily", "Review"]) engine.deleteProfile(profile);
+      engine.restore();
+      engine.removePack(pack.id);
+      engine.packSwitch("installed:claude", false);
+      assert.deepEqual(there(), both);
+      const [, text] = damaged.at(-1)!;
+      fs.writeFileSync(file, text);
+      engine.allPacksOff();
+      assert.deepEqual([there(), fs.readFileSync(file, "utf8")], [[], text]);
+    }
+  });
+
   // VISION.md: "Failures are named, never guessed".
   test(`the commands that print what needs ${name} name a damaged one on the error output and keep their JSON`, async (t) => {
     const { engine, homes, at } = library(t);
