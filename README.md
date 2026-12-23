@@ -201,7 +201,7 @@ The panels of skills and subagents have a **Test in terminal** button. A row has
 
 ## Keys
 
-Ctrl+K opens the command palette from any view, and Esc closes it. Ctrl+F searches the current view when the Library is open. Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window in, out and back to 100%. On macOS, use Command in place of Ctrl.
+Ctrl+K opens the command palette from any view, and Esc closes it. Ctrl+F searches the type you are on when the Library is open. Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window in, out and back to 100%. On macOS, use Command in place of Ctrl.
 
 ## Reference
 
@@ -428,7 +428,7 @@ Before you remove a pack, take its members out of your profiles. If Packdeck man
 
 ### Create
 
-The Create screen holds [Ask](#ask), which is a private conversation, and the [Library Organizer](#improve-fork-and-the-library-organizer), where you review duplicates, drift and suggested tags. [Ask Packdeck](#ask-packdeck) is there too if Settings puts it there. [Improve and Fork](#improve-fork-and-the-library-organizer) in the Inspector start a copy of a skill without changing the original.
+The Create screen holds [Ask](#ask), which is a private conversation, and the [Library Organizer](#improve-fork-and-the-library-organizer), where you review duplicates, drift and suggested tags. [Ask Packdeck](#ask-packdeck) is there too if Settings puts it there. [Improve and Fork](#improve-fork-and-the-library-organizer) in a skill's panel start a copy of a skill without changing the original.
 
 Building a skill or plugin with AI starts a draft thread, and so does mixing a profile (**Mix a profile with AI**, under New on Home). **Add a link or folder** goes through the same review in its own dialog, separate from Create. There you can browse for a local folder, or type a full path or one that starts with `~`.
 
