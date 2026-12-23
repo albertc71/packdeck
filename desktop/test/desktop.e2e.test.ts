@@ -5059,9 +5059,11 @@ test("crew badges, Loadout, Codex states and servers switched together show what
     return card(agent, name);
   };
   assert.equal(await (await find("agents", "shared-07")).getByTestId("crew-badge").innerText(), "Infinitary crew: reads this copy");
-  assert.match((await card("agents", "shared-07").getByRole("button", { name: /Moves shared folder/ }).first().getAttribute("aria-label"))!, /also turns off .*Infinitary crew/);
+  assert.match((await (await agentSwitch(page, card("agents", "shared-07"), "Kimi")).getAttribute("aria-label"))!, /also turns off .*Infinitary crew/);
+  await closeInspector(page);
   assert.equal(await (await find("claude", "shared-00")).getByTestId("crew-badge").innerText(), "Infinitary crew: reads the copy in ~/.agents/skills");
-  assert.doesNotMatch((await card("agents", "shared-00").getByRole("button", { name: /Moves shared folder/ }).first().getAttribute("aria-label"))!, /Infinitary crew/, "Claude's copy takes over");
+  assert.match((await (await agentSwitch(page, card("agents", "shared-00"), "Kimi")).getAttribute("aria-label"))!, /also turns off (?!.*Infinitary crew)/, "Claude's copy takes over");
+  await closeInspector(page);
   await shot(page, "rare-crew-badges");
   const codexState = (name: string) => opened.installed.find((item: any) => item.name === name).states.find((state: any) => state.harness === "codex").status;
   assert.deepEqual(["codex-06", "codex-07", "codex-30"].map(codexState), ["off-external", "on", "on"]);
