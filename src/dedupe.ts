@@ -1985,7 +1985,7 @@ export function buildProfileItems(
   for (const rawProfile of profiles) {
     if (!includeInactive && !rawProfile.on) continue;
     // Filter unavailable or library-only members during deduplication scans so restore, off, and activeCopies never fail here;
-    // writeProfilePlugin enforces publication refusal on active profiles separately.
+    // turning a profile on refuses a missing pack or library-only member itself, and writing one names each gone skill.
     const profile = {
       ...rawProfile,
       members: rawProfile.members.filter((member) => {

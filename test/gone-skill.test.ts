@@ -35,6 +35,13 @@ function setup(t: TestContext) {
   return { root, homes, engine, skill, published };
 }
 
+function addAgent(root: string, engine: ReturnType<typeof openEngine>) {
+  const skills = path.join(root, ".deepseek", "skills");
+  fs.mkdirSync(skills, { recursive: true });
+  engine.plugins.apply({ operations: [{ op: "add", id: "agent:deepseek", manifest: { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }] } }] });
+  return { skills, packId: "installed:agent-deepseek-0" };
+}
+
 // How a skill goes, each returning what puts it back.
 type Way = "there" | "folder deleted" | "folder closed" | "linked file deleted";
 
@@ -162,13 +169,12 @@ test("whatever has become of the skills of two saved profiles, every switch goes
 });
 
 // The same rule for the skill folder of an Agent the person added, which Packdeck checks for links at every read: a link
-// put in its place is never read, and turning a profile on while that folder is unavailable stays refused.
+// put in its place is never read.
 test("a profile that is on goes on without the skills an added Agent's folder no longer has, keeps the others, and reads nothing through a link in its place", (t) => {
   const { root, engine, skill, published } = setup(t);
-  const skills = path.join(root, ".deepseek", "skills");
+  const { packId, skills } = addAgent(root, engine);
   for (const name of ["release-notes", "sql-tuning"]) skill(path.join(skills, name), name);
-  engine.plugins.apply({ operations: [{ op: "add", id: "agent:deepseek", manifest: { id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session", skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }] } }] });
-  const [{ packId }] = engine.installed({ harness: "deepseek" });
+  engine.scan();
   for (const profile of ["Daily", "Whole", "Empty"]) engine.createProfile(profile);
   for (const name of ["release-notes", "sql-tuning"]) engine.addToProfile("Daily", packId, name, name);
   engine.addToProfile("Whole", packId);
@@ -179,10 +185,8 @@ test("a profile that is on goes on without the skills an added Agent's folder no
   const { effects } = engine.on("Empty");
   assert.deepEqual([published("Daily"), published("Whole")], [["sql-tuning"], ["sql-tuning"]]);
   const leftOut = (lines: string[]) => lines.filter((line) => line.includes(": left out ")).map((line) => line.split(". ")[0]);
-  assert.deepEqual(leftOut(effects), [
-    `Daily: left out the skill release-notes from ${packId}; Packdeck could not find or open it in ${path.join(skills, "release-notes")}`,
-    `Whole: left out one or more skills from ${packId}; Packdeck could not find or open them in ${skills}`,
-  ]);
+  assert.deepEqual(leftOut(effects), ["Daily", "Whole"].map((profile) =>
+    `${profile}: left out the skill release-notes from ${packId}; Packdeck could not read ${path.join(skills, "release-notes", "SKILL.md")} (ENOENT)`));
 
   fs.renameSync(skills, path.join(root, "elsewhere"));
   fs.symlinkSync(path.join(root, "elsewhere"), skills, process.platform === "win32" ? "junction" : "dir");
@@ -192,6 +196,60 @@ test("a profile that is on goes on without the skills an added Agent's folder no
     `Whole: left out one or more skills from ${packId}; Packdeck could not find or open them in ${skills}`,
   ]);
   assert.deepEqual([published("Daily"), published("Whole")], [[], []]);
-  engine.off("Daily");
-  for (const turnOn of [() => engine.on("Daily"), () => engine.useProfile("Daily")]) assert.throws(turnOn, /library-only/);
+});
+
+// Intent, from the review of the same report: a skill that is only gone blocks turning on neither the profile that holds
+// it nor one that holds another skill of the same Agent, whichever way it is turned on and whether or not Packdeck has
+// scanned since. A link in the place of an added Agent's folder or skill still does.
+test("a profile holding a gone skill, or another skill beside it, can be turned on in every way, while a link in an added Agent's folder refuses it", (t) => {
+  const { root, homes, engine, skill, published } = setup(t);
+  const added = addAgent(root, engine);
+  const places = [{ packId: "installed:claude", skills: homes.skillRoots.find((item) => item.id === "claude")!.path }, added];
+  const waysOn: Record<string, (profile: string) => string[]> = {
+    on: (profile) => engine.on(profile).effects,
+    use: (profile) => engine.useProfile(profile).report.effects,
+    "change set": (profile) => engine.plugins.apply({ operations: [{ op: "switch", id: `profile:${profile}`, enabled: true }] }).effects,
+  };
+  for (const { packId, skills } of places) {
+    const folder = path.join(skills, "release-notes");
+    for (const name of ["release-notes", "sql-tuning"]) skill(path.join(skills, name), name);
+    engine.scan();
+    const [holder, beside] = ["Holder", "Beside"].map((name) => `${name}-${packId === added.packId ? "added" : "built-in"}`);
+    for (const profile of [holder, beside]) engine.createProfile(profile);
+    for (const name of ["release-notes", "sql-tuning"]) engine.addToProfile(holder, packId, name, name);
+    engine.addToProfile(beside, packId, "sql-tuning", "sql-tuning");
+    for (const closed of readsEverything ? [false] : [false, true]) for (const scanned of [false, true]) for (const [way, turnOn] of Object.entries(waysOn)) {
+      const label = `${way} in ${packId}, ${closed ? "closed" : "deleted"}, ${scanned ? "scanned" : "not scanned"}`;
+      const open = closed ? [denyRead(path.join(folder, "SKILL.md")), denyRead(folder)].reverse() : [];
+      if (!closed) fs.rmSync(folder, { recursive: true });
+      if (scanned) engine.scan();
+      for (const profile of [holder, beside]) {
+        const named = turnOn(profile).filter((line) => line.startsWith(`${holder}: left out the skill release-notes from ${packId}; `) && line.includes(folder));
+        assert.equal(engine.status().profiles.find((item) => item.name === profile)!.on, true, label);
+        assert.equal(named.length, 1, label);
+        assert.deepEqual(published(profile), ["sql-tuning"], label);
+        engine.off(profile);
+      }
+      for (const back of open) back();
+      skill(folder, "release-notes");
+      engine.scan();
+    }
+  }
+
+  const link = (place: string) => {
+    fs.renameSync(place, path.join(root, "elsewhere"));
+    fs.symlinkSync(path.join(root, "elsewhere"), place, process.platform === "win32" ? "junction" : "dir");
+    return () => {
+      fs.unlinkSync(place);
+      fs.renameSync(path.join(root, "elsewhere"), place);
+    };
+  };
+  for (const place of [path.join(added.skills, "release-notes"), added.skills]) {
+    const back = link(place);
+    for (const profile of ["Holder-added", "Beside-added"]) for (const [way, turnOn] of Object.entries(waysOn)) {
+      assert.throws(() => turnOn(profile), /library-only/, `${way} ${profile} with a link at ${place}`);
+      assert.equal(engine.status().profiles.find((item) => item.name === profile)!.on, false);
+    }
+    back();
+  }
 });
