@@ -60,8 +60,10 @@ def notified(_bus, _sender, _path, _interface, method, args, invocation):
         invocation.return_value(None)
 
 
+# Without a deadline of its own, since an app on a computer short of memory can take longer to answer than any deadline
+# set here; the test's time limit ends a call no app answers.
 def call(owner, path, interface, method, args):
-    return bus.call_sync(owner, path, interface, method, args, None, Gio.DBusCallFlags.NONE, 5000, None).unpack()
+    return bus.call_sync(owner, path, interface, method, args, None, Gio.DBusCallFlags.NONE, GLib.MAXINT, None).unpack()
 
 
 def menu():
