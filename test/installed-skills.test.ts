@@ -369,6 +369,136 @@ test("quarantine routing restores quarantined shared skills on any harness chip 
   assert.equal(fs.existsSync(path.join(cursorRoot, "cur-one")), true, "cur-one rolled back from quarantine");
 });
 
+// Intent of the tests that use savedProfile: after All off, Restore or one skill switched off moves skill folders, every saved
+// profile's published copy still holds its readable skills, and turning such a profile on right after Restore loads them.
+function savedProfile({ homes, engine }: ReturnType<typeof setup>) {
+  const claudeRoot = homes.skillRoots.find((r) => r.id === "claude")!.path;
+  for (const name of ["changelog", "code-review"]) writeSkill(path.join(claudeRoot, name), name, `How to do ${name}`);
+  engine.scan();
+  engine.createProfile("Daily");
+  for (const name of ["changelog", "code-review"]) engine.addToProfile("Daily", "installed:claude", name);
+  engine.on("Daily");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  // The skills an agent gets from the profile, each with its text; a copy every agent needs is published once, in skills.
+  const copies = (agent: string) => ["skills", `${agent}-skills`].flatMap((folder) => {
+    const at = path.join(plugin, folder);
+    return fs.existsSync(at) ? fs.readdirSync(at).map((name) => [name, /How to do .*/.exec(fs.readFileSync(path.join(at, name, "SKILL.md"), "utf8"))?.[0]]) : [];
+  }).sort();
+  const whole = ["changelog", "code-review"].map((name) => [name, `How to do ${name}`]);
+  return { claudeRoot, copies, whole };
+}
+
+test("a saved profile publishes its skills to each agent that does not load them itself, wherever a switch moves their folders, and right after Restore", (t) => {
+  const scratch = setup(t);
+  const { engine } = scratch;
+  const { claudeRoot, copies, whole } = savedProfile(scratch);
+  const changelog = { packId: "installed:claude", relativePath: "changelog" };
+  for (const [action, run, inPlace] of [
+    ["changelog off for Kimi Code alone", () => engine.toggleInstalledSkill({ ...changelog, harness: "kimi", enabled: false }).effects, ["code-review"]],
+    ["changelog on for Kimi Code alone", () => engine.toggleInstalledSkill({ ...changelog, harness: "kimi", enabled: true }).effects, ["changelog", "code-review"]],
+    ["changelog off", () => engine.toggleInstalledSkill({ ...changelog, enabled: false }).effects, ["code-review"]],
+    ["all skills off", () => engine.allPacksOff().effects, []],
+  ] as const) {
+    const said = run();
+    assert.deepEqual(fs.readdirSync(claudeRoot).sort(), inPlace, action);
+    assert.deepEqual(copies("codex"), whole, `Codex, ${action}`);
+    // Claude Code loads a skill in its own folder itself, so the profile leaves that copy out for it.
+    assert.deepEqual(copies("claude"), whole.filter(([name]) => !inPlace.some((item) => item === name)), `Claude Code, ${action}`);
+    assert.deepEqual(said.filter((line) => line.startsWith("Dedupe warning: ")), [], action);
+  }
+  engine.restore();
+  assert.deepEqual(fs.readdirSync(claudeRoot).sort(), ["changelog", "code-review"]);
+  assert.deepEqual(copies("codex"), whole, "Codex, Restore");
+  engine.on("Daily");
+  assert.deepEqual([copies("codex"), copies("claude")], [whole, []], "turned on right after Restore");
+});
+
+// README.md: Codex and Pi switch a skill in their own settings. Each off setting names the skill's own folder, once, also
+// while Packdeck keeps that folder elsewhere for an agent without such a setting, and nothing of it stays once the skill
+// is on again.
+test("Codex's and Pi's settings switch a skill off by its own folder while that folder is moved away, and hold nothing of it once it is on again", (t) => {
+  const { homes, engine } = setup(t);
+  fs.mkdirSync(homes.pi!, { recursive: true });
+  const folder = path.join(homes.skillRoots.find((r) => r.id === "agents")!.path, "deploy-checks");
+  writeSkill(folder, "deploy-checks");
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:agents", "deploy-checks");
+  const skill = { packId: "installed:agents", relativePath: "deploy-checks" };
+  const named = () => ({
+    codex: [...fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8").matchAll(/^path = ['"](.*)['"]$/gm)].map((match) => match[1].replaceAll("\\\\", "\\")),
+    pi: JSON.parse(fs.readFileSync(path.join(homes.pi!, "settings.json"), "utf8")).skills,
+  });
+  const off = { codex: [path.join(folder, "SKILL.md")], pi: [`-${folder}`] };
+  engine.toggleInstalledSkill({ ...skill, enabled: false });
+  assert.equal(fs.existsSync(folder), false);
+  assert.deepEqual(named(), off, "the skill off");
+  engine.on("Daily");
+  assert.deepEqual(named(), off, "a profile switched beside it");
+  engine.toggleInstalledSkill({ ...skill, enabled: true });
+  assert.deepEqual(named(), { codex: [], pi: [] }, "the skill on again");
+});
+
+// VISION.md: "A switch that fails part way is undone, or its error names each copy that still holds the change".
+test("a switch whose settings cannot be written puts the moved folder back and leaves the saved profile holding its skills", (t) => {
+  const scratch = setup(t);
+  const { root, homes, engine } = scratch;
+  const { claudeRoot, copies, whole } = savedProfile(scratch);
+  const failing = openEngine({
+    home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false,
+    beforeWrite: (file) => { if (file.endsWith("settings.json")) throw new Error("simulated concurrent edit"); },
+  });
+  assert.throws(() => failing.toggleInstalledSkill({ packId: "installed:claude", relativePath: "changelog", enabled: false }), /simulated concurrent edit/);
+  assert.deepEqual(fs.readdirSync(claudeRoot).sort(), ["changelog", "code-review"]);
+  assert.deepEqual([copies("codex"), copies("claude")], [whole, []], "after the failed switch");
+  engine.on("Daily");
+  assert.deepEqual([copies("codex"), copies("claude")], [whole, []], "at the next switch");
+});
+
+// VISION.md: a switch's "error names each copy that still holds the change". Moving a folder needs nothing from the saved
+// profiles, so one that cannot be written, here because a skill it holds was deleted, is named and does not undo the move.
+test("beside a saved profile that cannot be written, a switch that only moves a skill's folder stands and names the cause", (t) => {
+  const scratch = setup(t);
+  const { engine } = scratch;
+  const { claudeRoot, copies, whole } = savedProfile(scratch);
+  fs.rmSync(path.join(claudeRoot, "code-review"), { recursive: true });
+  for (const enabled of [false, true]) {
+    const said = engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "changelog", harness: "kimi", enabled }).effects;
+    assert.deepEqual(fs.readdirSync(claudeRoot), enabled ? ["changelog"] : []);
+    const named = said.filter((line) => line.startsWith("The switch went through, but Packdeck could not write the saved profiles again: "));
+    assert.equal(named.length, 1, said.join("\n"));
+    assert.match(named[0], /no skill code-review in installed:claude/);
+    assert.deepEqual(copies("codex"), whole, "the copy published before is kept");
+  }
+});
+
+// VISION.md: "A switch that fails part way is undone, or its error names each copy that still holds the change".
+test("beside a saved profile that cannot be written, a failed switch puts the moved folder back and names the plugin it could not write again", (t) => {
+  const scratch = setup(t);
+  const { engine } = scratch;
+  const { claudeRoot, copies, whole } = savedProfile(scratch);
+  fs.rmSync(path.join(claudeRoot, "code-review"), { recursive: true });
+  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "changelog", enabled: false }), /pd-daily was not written: no skill code-review in installed:claude/);
+  assert.deepEqual(fs.readdirSync(claudeRoot), ["changelog"]);
+  assert.deepEqual(copies("codex"), whole, "the copy published before is kept");
+});
+
+// VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so".
+test("Restore puts a moved folder back and says so when a folder of the person's own keeps it from recording the skill folders again", (t) => {
+  const scratch = setup(t);
+  const { homes, engine } = scratch;
+  const { claudeRoot } = savedProfile(scratch);
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "changelog", enabled: false });
+  const notes = path.join(homes.packdeck, "library", "installed--agents", "notes.md");
+  fs.mkdirSync(path.dirname(notes));
+  fs.writeFileSync(notes, "Skills to share with the team\n");
+  writeSkill(path.join(homes.skillRoots.find((r) => r.id === "agents")!.path, "deploy-checks"), "deploy-checks");
+  const said = engine.restore();
+  assert.deepEqual(fs.readdirSync(claudeRoot).sort(), ["changelog", "code-review"]);
+  assert.deepEqual(said.filter((line) => line.startsWith("Packdeck could not scan")), ["Packdeck could not scan the skill folders again: installed:agents conflicts with an existing library folder"]);
+  assert.equal(fs.readFileSync(notes, "utf8"), "Skills to share with the team\n");
+});
+
 test("restore continues past a failed quarantine entry and still resets profiles and switches", (t) => {
   const { homes, engine } = setup(t);
   const cursorRoot = homes.skillRoots.find((r) => r.id === "cursor")!.path;
