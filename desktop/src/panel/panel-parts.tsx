@@ -131,12 +131,16 @@ export function ReadText({ text, error, children }: { text: string | null | unde
 
 export type AgentLine = { harness: HarnessId; on: boolean; idle?: boolean; text: string; warn?: boolean; label: string; onToggle: (() => void) | null; fixed?: string }
 
+// A character that draws nothing, or turns the text around, could make a command read as another one. It shows as the
+// `packdeck` command prints it, such as \u{202e}. Line breaks and tabs can be seen as they are.
+const seen = (text: string) => text.replace(/(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => `\\u{${character.codePointAt(0)!.toString(16)}}`)
+
 // The whole command or address, never shortened: a yes covers exactly this.
 export function RunsExactly({ what, text }: { what: string; text: string }) {
   return (
     <div className="mt-3.5 grid grid-cols-[minmax(0,1fr)] gap-1.5">
       <h3 className="text-[13px] font-medium">{what}</h3>
-      <Code testId="runs-exactly" tall>{text}</Code>
+      <Code testId="runs-exactly" tall>{seen(text)}</Code>
     </div>
   )
 }
