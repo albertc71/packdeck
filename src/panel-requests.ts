@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
-import path from "node:path";
 import { startsProgram } from "./ai-programs.ts";
 import { engineFromEnv, type SendStage } from "./engine.ts";
 import { liveText } from "./live-text.ts";
@@ -14,6 +13,8 @@ import { hookReach, mcpReach, skillDetails } from "./checks.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
 import { insideClosed, whileShowing } from "./closed-folders.ts";
 import { createSharedReads } from "./dedupe.ts";
+import { isExactExcludeMatch } from "./harness-state.ts";
+import { skillLinkName } from "./paths.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from "./types.ts";
 
@@ -325,13 +326,12 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       // names of the skills it leaves an agent with.
       const { harnesses, ...dedupe } = engine.dedupe();
       // Grok Build's own settings go by a skill's name and Antigravity's by its folder's name, so they hold off a
-      // profile's copy too, although the plugin written for the agent has it.
+      // profile's copy too, although the plugin written for the agent has it. That copy's folder has the skill's name.
       const grokSkillsOff = engine.grokSkillsOff();
       const grokOff = new Set(grokSkillsOff.map(({ name }) => name));
-      const antigravityOff = new Set(installed.flatMap((item) =>
-        item.states.some(({ harness, mode, status }) => harness === "antigravity" && mode === "config" && status.startsWith("off")) ? [item.folderName] : []));
-      const heldOff = (harness: string, item: { name: string; path: string }) =>
-        harness === "grok" ? grokOff.has(item.name) : harness === "antigravity" && antigravityOff.has(path.basename(item.path));
+      const antigravityOff = engine.antigravityExcludes();
+      const heldOff = (harness: string, { name }: { name: string }) =>
+        harness === "grok" ? grokOff.has(name) : harness === "antigravity" && antigravityOff.some((entry) => isExactExcludeMatch(entry, skillLinkName(name)));
       const skillsLoaded = Object.fromEntries(harnesses.map(({ harness, activeItems, emittedProfileItems }) =>
         [harness, [...new Set([...activeItems, ...emittedProfileItems.filter((item) => !heldOff(harness, item))].flatMap((item) => item.kind === "skill" ? [item.name] : []))].sort()]));
       return {
