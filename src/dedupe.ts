@@ -226,14 +226,15 @@ export function createSharedReads() {
   let hashes = new Map<string, FolderHash>();
   return {
     // work is synchronous, so nothing else in this process runs while the reads are shared.
-    during<T>(work: () => T): T {
+    // partial is for work that does not meet every folder: what it did not meet stays for the next whole rebuild.
+    during<T>(work: () => T, { partial = false }: { partial?: boolean } = {}): T {
       const outer = sharedReads;
       const reads: SharedReads = { scans: new Map(), last: hashes, next: new Map() };
       sharedReads = reads;
       try {
         const result = work();
-        // Only folders this rebuild met are kept, so nothing is held for a folder that is gone.
-        hashes = reads.next;
+        // Only folders a whole rebuild met are kept, so nothing is held for a folder that is gone.
+        hashes = partial ? new Map([...hashes, ...reads.next]) : reads.next;
         return result;
       } finally {
         sharedReads = outer;
