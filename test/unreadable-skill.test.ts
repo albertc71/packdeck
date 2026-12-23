@@ -253,25 +253,18 @@ test("whichever of six SKILL.md files cannot be read, every readable skill keeps
   assert.equal(denied.size, 1, "the last combination leaves one file unreadable");
 });
 
-// Intent: a profile that holds an unreadable skill must not stop other switches, All off or Restore, which say which
-// skill was left out. Bounded check of one rule on the real engine: whichever SKILL.md files cannot be read and whichever
-// profiles are on, each of these goes through, every profile's plugin holds exactly its readable skills (after Restore, no
-// other), and each skill left out is named once per profile with its file. For every combination of the three files, every action is taken from
-// every combination of the two profiles, and the steps between them are held to the same rule.
-test("whichever skills of two saved profiles cannot be read, every switch goes through, publishes the readable ones and names the rest, warning once about each file", { skip: readsEverything }, (t) => {
-  const { homes, engine, rootPath, skill } = setup(t);
-  const files = new Map([
-    ["release-notes", skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests")],
-    ["sql-tuning", skill(path.join(rootPath("claude"), "sql-tuning"), "sql-tuning", "Finds slow queries")],
-    ["deploy-checks", skill(path.join(rootPath("agents"), "deploy-checks"), "deploy-checks", "Runs the checks a deploy needs")],
-  ]);
+// One file a saved profile publishes: its copy's place in the plugin, whichever agents' skill folder that is in, and the
+// words a message uses when the profile is written without it.
+type Held = { profile: "Daily" | "Release"; file: string; copy: string; what: string };
+
+// Tries every combination of the files in deny, each held by a profile, being unreadable. From each combination of the two
+// profiles being on, it takes each action and holds it to one rule: the action goes through, every profile's plugin holds
+// exactly its readable files (after Restore, no other), and what is left out is named once per profile with its file. The
+// steps between the actions are held to the same rule. Returns how many cases it tried.
+function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<typeof setup>, held: Held[], deny = [...new Set(held.map((item) => item.file))]): number {
   skill(path.join(rootPath("claude"), "code-review"), "code-review", "Reviews a pull request for regressions");
   engine.scan();
-  const holds: Record<string, string[]> = { Daily: ["release-notes", "sql-tuning"], Release: ["deploy-checks", "release-notes"] };
-  for (const [profile, names] of Object.entries(holds)) {
-    engine.createProfile(profile);
-    for (const name of names) engine.addToProfile(profile, name === "deploy-checks" ? "installed:agents" : "installed:claude", name);
-  }
+  const profiles = [...new Set(held.map((item) => item.profile))];
   const settings = path.join(homes.claude, "settings.json");
   type State = { on: string[]; codeReview: "on" | "off" };
   const state = (): State => ({
@@ -280,8 +273,8 @@ test("whichever skills of two saved profiles cannot be read, every switch goes t
   });
   const published = (profile: string) => {
     const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", `pd-${profile.toLowerCase()}`);
-    const skills = (fs.readdirSync(plugin, { recursive: true }) as string[]).filter((file) => path.basename(file) === "SKILL.md");
-    return [...new Set(skills.map((file) => path.basename(path.dirname(file))))].sort();
+    const copies = (fs.readdirSync(plugin, { recursive: true }) as string[]).filter((file) => file.endsWith(".md"));
+    return [...new Set(copies.map((file) => file.replaceAll("\\", "/").replace(/^(?:\w+-)?skills\//, "")))].sort();
   };
   const flipProfile = (name: string) => ({
     run: (was: State) => (was.on.includes(name) ? engine.off(name) : engine.on(name)).effects,
@@ -301,8 +294,8 @@ test("whichever skills of two saved profiles cannot be read, every switch goes t
   };
 
   let tried = 0;
-  for (let denied = 0; denied < 2 ** files.size; denied += 1) {
-    const unreadable = [...files.keys()].filter((_, index) => denied & (1 << index));
+  for (let denied = 0; denied < 2 ** deny.length; denied += 1) {
+    const unreadable = deny.filter((_, index) => denied & (1 << index));
     let now: State = { on: ["Daily", "Release"], codeReview: "on" };
     const step = (what: string) => {
       const label = `${what} with ${now.on.join(" and ") || "no profile"} on, unreadable: ${unreadable.join(", ") || "none"}`;
@@ -314,20 +307,21 @@ test("whichever skills of two saved profiles cannot be read, every switch goes t
       }
       now = actions[what].next(now);
       assert.deepEqual(state(), now, label);
-      for (const [name, file] of files) {
-        const warned = said.filter((line) => line.startsWith(`Dedupe warning: ${file} could not be read (`));
+      const count = (start: string) => said.filter((line) => line.startsWith(start)).length;
+      for (const file of deny) {
         // Restore looks for no duplicates.
-        assert.equal(warned.length, what !== "restore" && unreadable.includes(name) ? 1 : 0, `${name}, ${label}:\n${said.join("\n")}`);
+        const warned = what !== "restore" && unreadable.includes(file);
+        assert.equal(count(`Dedupe warning: ${file} could not be read (`), warned ? 1 : 0, `${file}, ${label}:\n${said.join("\n")}`);
       }
-      for (const [profile, names] of Object.entries(holds)) {
-        const readable = names.filter((name) => !unreadable.includes(name));
-        const held = published(profile);
+      for (const profile of profiles) {
+        const items = held.filter((item) => item.profile === profile);
+        const readable = items.filter((item) => !unreadable.includes(item.file)).map((item) => item.copy).sort();
+        const copies = published(profile);
         // Restore adds nothing to a published plugin, so a copy for an agent that lacked one waits for the next switch.
-        if (what === "restore") assert.deepEqual(held.filter((name) => !readable.includes(name)), [], `${profile}, ${label}`);
-        else assert.deepEqual(held, readable, `${profile}, ${label}`);
-        for (const [name, file] of files) {
-          const named = said.filter((line) => line.startsWith(`${profile}: left out the skill ${name} from installed:`) && line.includes(`could not read ${file} (`));
-          assert.equal(named.length, names.includes(name) && unreadable.includes(name) ? 1 : 0, `${name} in ${profile}, ${label}:\n${said.join("\n")}`);
+        if (what === "restore") assert.deepEqual(copies.filter((copy) => !readable.includes(copy)), [], `${profile}, ${label}`);
+        else assert.deepEqual(copies, readable, `${profile}, ${label}`);
+        for (const item of items) {
+          assert.equal(count(`${profile}: left out ${item.what}; Packdeck could not read ${item.file} (`), unreadable.includes(item.file) ? 1 : 0, `${item.copy} in ${profile}, ${label}:\n${said.join("\n")}`);
         }
       }
     };
@@ -335,18 +329,79 @@ test("whichever skills of two saved profiles cannot be read, every switch goes t
     // in place, is the first to meet the earlier copies.
     engine.restore();
     for (const profile of now.on) engine.on(profile);
-    const allowRead = unreadable.map((name) => denyRead(files.get(name)!));
+    const allowRead = unreadable.map((file) => denyRead(file));
     step("restore");
     for (const from of [[], ["Daily"], ["Release"], ["Daily", "Release"]]) {
       for (const what of Object.keys(actions)) {
-        for (const profile of Object.keys(holds)) if (now.on.includes(profile) !== from.includes(profile)) step(`switch ${profile}`);
+        for (const profile of profiles) if (now.on.includes(profile) !== from.includes(profile)) step(`switch ${profile}`);
         step(what);
         tried += 1;
       }
     }
     for (const allow of allowRead) allow();
   }
-  assert.equal(tried, 8 * 4 * 6);
+  return tried;
+}
+
+// Intent: a profile that holds an unreadable skill must not stop other switches, All off or Restore, which say which
+// skill was left out.
+test("whichever skills of two saved profiles cannot be read, every switch goes through, publishes the readable ones and names the rest, warning once about each file", { skip: readsEverything }, (t) => {
+  const scratch = setup(t);
+  const { engine, rootPath, skill } = scratch;
+  const files = {
+    "release-notes": skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests"),
+    "sql-tuning": skill(path.join(rootPath("claude"), "sql-tuning"), "sql-tuning", "Finds slow queries"),
+    "deploy-checks": skill(path.join(rootPath("agents"), "deploy-checks"), "deploy-checks", "Runs the checks a deploy needs"),
+  };
+  engine.scan();
+  for (const profile of ["Daily", "Release"]) engine.createProfile(profile);
+  const hold = (profile: Held["profile"], name: keyof typeof files): Held => {
+    const packId = name === "deploy-checks" ? "installed:agents" : "installed:claude";
+    engine.addToProfile(profile, packId, name);
+    return { profile, file: files[name], copy: `${name}/SKILL.md`, what: `the skill ${name} from ${packId}` };
+  };
+  const held = [hold("Daily", "release-notes"), hold("Daily", "sql-tuning"), hold("Release", "deploy-checks"), hold("Release", "release-notes")];
+  assert.equal(switchBesideUnreadable(scratch, held), 8 * 4 * 6);
+});
+
+// Intent: another file in a skill's folder, or an installed subagent's file, that cannot be read must not stop them either.
+// Only that file is left out: the skill still loads from its SKILL.md. Each template is alone in its folder, because
+// Restore refuses a plugin holding an empty folder that Packdeck's record does not list. The library's skill is published
+// in one place whatever can be read, while an installed skill's copy moves once Packdeck cannot tell which agents load the
+// original, so only the library's template stays where Restore could keep its earlier copy.
+test("whichever of a skill's files and a subagent's file cannot be read, every switch goes through, publishes the readable ones and names the rest", { skip: readsEverything }, (t) => {
+  const scratch = setup(t);
+  const { root, homes, engine, rootPath, skill } = scratch;
+  const folder = path.join(rootPath("claude"), "release-notes");
+  const main = skill(folder, "release-notes", "Drafts release notes from merged pull requests");
+  const template = path.join(folder, "templates", "minor.md");
+  const reviewer = path.join(homes.claude, "agents", "reviewer.md");
+  for (const file of [template, reviewer]) fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(template, "## Added\n\n## Fixed\n");
+  fs.writeFileSync(reviewer, "---\nname: reviewer\ndescription: Reviews a pull request before it is merged\n---\n\nList each problem.\n");
+  engine.scan();
+  const held = (["Daily", "Release"] as const).flatMap((profile): Held[] => {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, "installed:claude", "release-notes");
+    return [
+      { profile, file: main, copy: "release-notes/SKILL.md", what: "the skill release-notes from installed:claude" },
+      { profile, file: template, copy: "release-notes/templates/minor.md", what: "a file of the skill release-notes from installed:claude" },
+    ];
+  });
+  engine.addToProfile("Daily", "installed:claude", undefined, undefined, { kind: "agent", memberName: "reviewer" });
+  held.push({ profile: "Daily", file: reviewer, copy: "agents/reviewer.md", what: "the subagent reviewer from installed:claude" });
+  skill(path.join(root, "team-pack", "sql-tuning"), "sql-tuning", "Finds slow queries");
+  fs.mkdirSync(path.join(root, "team-pack", "sql-tuning", "queries"));
+  fs.writeFileSync(path.join(root, "team-pack", "sql-tuning", "queries", "slowest.md"), "Order the statements by total time.\n");
+  const pack = engine.add(path.join(root, "team-pack"));
+  engine.addToProfile("Release", pack.id);
+  const tuning = pack.skills[0].directory;
+  held.push(
+    { profile: "Release", file: path.join(tuning, "SKILL.md"), copy: "sql-tuning/SKILL.md", what: `the skill sql-tuning from ${pack.id}` },
+    { profile: "Release", file: path.join(tuning, "queries", "slowest.md"), copy: "sql-tuning/queries/slowest.md", what: `a file of the skill sql-tuning from ${pack.id}` },
+  );
+  // Each SKILL.md stays readable: the test above covers those that are not.
+  assert.equal(switchBesideUnreadable(scratch, held, [template, reviewer, path.join(tuning, "queries", "slowest.md")]), 8 * 4 * 6);
 });
 
 test("a skill left out of a saved profile is shown as not loaded, stays in the profile, and is published again once it can be read", { skip: readsEverything }, (t) => {
@@ -387,4 +442,71 @@ test("a skill left out of a saved profile is shown as not loaded, stays in the p
   const { effects } = engine.off("Empty");
   assert.deepEqual(effects.filter((line) => line.includes("left out the skill release-notes")), []);
   assert.equal(fs.readFileSync(codexCopy, "utf8"), text);
+});
+
+// A profile that is off, holding a skill with a file longer than the one chunk Packdeck copies at a time.
+function withLongExample(t: TestContext) {
+  const { homes, engine, rootPath, skill } = setup(t);
+  const folder = path.join(rootPath("claude"), "release-notes");
+  skill(folder, "release-notes", "Drafts release notes from merged pull requests");
+  const example = path.join(folder, "examples", "2026-11.md");
+  fs.mkdirSync(path.dirname(example));
+  fs.writeFileSync(example, "- Profiles can be exported to a file\n".repeat(4000));
+  engine.scan();
+  for (const profile of ["Daily", "Empty"]) engine.createProfile(profile);
+  engine.addToProfile("Daily", "installed:claude", "release-notes");
+  return { engine, example, plugin: path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily") };
+}
+
+// Intent: "other switches, All off and Restore still work and name what was left out", also when a file opens but its read
+// fails part way, as on a failing disk: what was copied of it by then must not stay in the plugin, where Restore would
+// refuse to clean a plugin holding what Packdeck's record does not list.
+test("a skill's file whose read fails part way leaves nothing of it in the profile, which Restore still cleans, and is published whole once it can be read", (t) => {
+  const { engine, example, plugin } = withLongExample(t);
+  const published = () => (fs.readdirSync(plugin, { recursive: true }) as string[]).map((file) => file.replaceAll("\\", "/")).filter((file) => file.includes("release-notes/")).sort();
+
+  const { openSync, readSync } = fs;
+  const reads = new Map<number, number>();
+  const failing = [
+    t.mock.method(fs, "openSync", (...args: Parameters<typeof openSync>) => {
+      const fd = openSync(...args);
+      if (String(args[0]) === example) reads.set(fd, 0);
+      else reads.delete(fd);
+      return fd;
+    }),
+    t.mock.method(fs, "readSync", (fd: number, ...rest: unknown[]) => {
+      const before = reads.get(fd);
+      if (before) throw Object.assign(new Error("EIO: i/o error, read"), { code: "EIO" });
+      if (before === 0) reads.set(fd, 1);
+      return (readSync as (...args: unknown[]) => number)(fd, ...rest);
+    }),
+  ];
+  const { effects } = engine.on("Daily");
+  assert.ok(effects.some((line) => line.startsWith(`Daily: left out a file of the skill release-notes from installed:claude; Packdeck could not read ${example} (EIO)`)), effects.join("\n"));
+  assert.deepEqual(effects.filter((line) => line.includes("could not keep its record")), []);
+  assert.deepEqual([...new Set(published().map((file) => file.replace(/^.*release-notes\//, "")))], ["SKILL.md"]);
+  assert.deepEqual(engine.restore().filter((line) => line.includes("generated plugin")), []);
+
+  for (const mock of failing) mock.mock.restore();
+  engine.on("Empty");
+  const copies = published().filter((file) => file.endsWith("2026-11.md"));
+  assert.ok(copies.length > 0, published().join("\n"));
+  for (const copy of copies) assert.equal(fs.readFileSync(path.join(plugin, copy), "utf8"), fs.readFileSync(example, "utf8"));
+});
+
+// Intent: only a file that cannot be read is left out. One the disk has no room for still stops the switch with the disk's
+// error, since a copy left out for that reason would be named as unreadable.
+test("a skill's file the disk has no room for stops the switch instead of being left out as unreadable", (t) => {
+  const { engine } = withLongExample(t);
+  const { writeSync } = fs;
+  t.mock.method(fs, "writeSync", (fd: number, data: unknown, offset: number, length: number, ...rest: unknown[]) => {
+    if (length >= 1 << 16) throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    return (writeSync as (...args: unknown[]) => number)(fd, data, offset, length, ...rest);
+  });
+  assert.throws(() => engine.on("Daily"), (error: Error) => {
+    assert.match(error.message, /ENOSPC/);
+    assert.doesNotMatch(error.message, /left out|could not read/);
+    return true;
+  });
+  assert.equal(engine.status().profiles.find((profile) => profile.name === "Daily")!.on, false);
 });
