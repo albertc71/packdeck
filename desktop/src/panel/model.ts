@@ -111,6 +111,8 @@ export type Snapshot = {
   bindings?: BindingView[]
   bindingsError?: string
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
+  // Why switches is empty although Packdeck's file of saved switches is there: the file could not be read as a list.
+  switchesError?: string
   tags?: Record<string, string[]>
   clashes: Clash[]
   singleSkillSwitch?: "on" | "off"
