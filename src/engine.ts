@@ -2606,9 +2606,16 @@ export function openEngine(options: EngineOptions) {
     read(packId: string, skillName: string, file?: string, relativePath?: string, studioKey?: string): { files: string[]; text?: string } {
       const skill = findSkill(packId, skillName, relativePath, studioKey);
       const files = listSkillFiles(skill.directory);
+      // Checked before a linked SKILL.md is added: no link in an added Agent's folders is read.
+      if (file && packId.startsWith("installed:agent-") && !files.includes(file)) throw new PackdeckError("not a plain file in the Agent skill");
+      // The list passes over links, and a SKILL.md can be one. One that leads nowhere is listed too, so that reading it says so.
+      if (!files.includes("SKILL.md") && fs.lstatSync(path.join(skill.directory, "SKILL.md"), { throwIfNoEntry: false })?.isSymbolicLink()) {
+        files.push("SKILL.md");
+        files.sort();
+      }
       if (!file) return { files };
-      if (packId.startsWith("installed:agent-") && !files.includes(file)) throw new PackdeckError("not a plain file in the Agent skill");
-      return { files, text: readSkillFile(skill.directory, file) };
+      const switchedOff = () => loadQuarantine(options.home).find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath);
+      return { files, text: readSkillFile(skill.directory, file, switchedOff) };
     },
     status() {
       const settings = loadSettings(options.home);
