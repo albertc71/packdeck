@@ -272,22 +272,32 @@ type Held = { profile: "Daily" | "Release"; file: string; copy: string; what: st
 
 // Tries every combination of the files in deny, each held by a profile, being unreadable. From each combination of the two
 // profiles being on, it takes each action and holds it to one rule: the action goes through, every profile's plugin holds
-// exactly its readable files (after Restore, no other), and what is left out is named once per profile with its file. The
-// steps between the actions are held to the same rule. Returns how many cases it tried.
+// exactly its readable files (after Restore, no other), and what is left out is named once per profile with its file, by
+// the place the file has when the action ends. The steps between the actions are held to the same rule. Returns how many
+// cases it tried.
 //
-// The rule is for skills switched in the agents' settings, as those here are. It is known not to hold where Packdeck also
-// moves a skill's folder away, as for Kimi Code: the profile is then written without the moved skills, and a file in one
-// that cannot be read is not named, or is named where the folder was moved to.
-function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<typeof setup>, held: Held[], deny = [...new Set(held.map((item) => item.file))]): number {
-  skill(path.join(rootPath("claude"), "code-review"), "code-review", "Reviews a pull request for regressions");
+// Packdeck switches a skill off in the agents' settings and, for an agent that has no such setting, by moving its folder
+// away. With Kimi Code's folder there, both happen, and the skill named in switched is also switched for Kimi Code alone,
+// which only moves its folder.
+function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<typeof setup>, held: Held[], { deny = [...new Set(held.map((item) => item.file))], switched = "code-review" } = {}): number {
+  const skills = rootPath("claude");
+  skill(path.join(skills, "code-review"), "code-review", "Reviews a pull request for regressions");
   engine.scan();
+  const moves = fs.existsSync(homes.kimi!);
   const profiles = [...new Set(held.map((item) => item.profile))];
   const settings = path.join(homes.claude, "settings.json");
-  type State = { on: string[]; codeReview: "on" | "off" };
+  const installed = fs.readdirSync(skills).sort();
+  // The skills Claude Code's settings switch off, and those whose folder is moved away.
+  type State = { on: string[]; off: string[]; away: string[] };
   const state = (): State => ({
     on: engine.status().profiles.filter((profile) => profile.on).map((profile) => profile.name).sort(),
-    codeReview: (fs.existsSync(settings) ? JSON.parse(fs.readFileSync(settings, "utf8")).skillOverrides?.["code-review"] : undefined) ?? "on",
+    off: Object.entries(fs.existsSync(settings) ? JSON.parse(fs.readFileSync(settings, "utf8")).skillOverrides ?? {} : {}).filter(([name, value]) => installed.includes(name) && value === "off").map(([name]) => name).sort(),
+    away: installed.filter((name) => !fs.existsSync(path.join(skills, name))),
   });
+  const place = (file: string, now: State) => {
+    const inside = path.relative(skills, file);
+    return now.away.includes(inside.split(path.sep)[0]) ? path.join(homes.packdeck, "disabled", "claude", inside) : file;
+  };
   const published = (profile: string) => {
     const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", `pd-${profile.toLowerCase()}`);
     const copies = (fs.readdirSync(plugin, { recursive: true }) as string[]).filter((file) => file.endsWith(".md"));
@@ -297,23 +307,33 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
     run: (was: State) => (was.on.includes(name) ? engine.off(name) : engine.on(name)).effects,
     next: (was: State): State => ({ ...was, on: was.on.includes(name) ? was.on.filter((item) => item !== name) : [...was.on, name].sort() }),
   });
-  const actions: Record<string, { run: (was: State) => string[]; next: (was: State) => State }> = {
-    // First, while code-review is still on: with nothing left to switch off, no profile is written.
-    "turn all skills off": { run: () => engine.allPacksOff().effects, next: (was) => ({ ...was, codeReview: "off" }) },
-    "switch code-review": {
-      run: (was) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: was.codeReview === "off" }).effects,
-      next: (was) => ({ ...was, codeReview: was.codeReview === "off" ? "on" : "off" }),
+  const without = (names: string[]) => names.filter((name) => name !== switched);
+  const flipSkill = (harness?: "kimi") => ({
+    run: (was: State) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: switched, harness, enabled: (harness ? was.away : was.off).includes(switched) }).effects,
+    next: (was: State): State => {
+      const enabled = (harness ? was.away : was.off).includes(switched);
+      const flipped = (names: string[]) => enabled ? without(names) : [...without(names), switched].sort();
+      return { ...was, off: harness ? was.off : flipped(was.off), away: moves ? flipped(was.away) : [] };
     },
+  });
+  let unreadable: string[] = [];
+  const switchable = () => installed.filter((name) => !unreadable.includes(path.join(skills, name, "SKILL.md")));
+  const actions: Record<string, { run: (was: State) => string[]; next: (was: State) => State }> = {
+    // First, while every skill is still on: with nothing left to switch off, no profile is written.
+    "turn all skills off": { run: () => engine.allPacksOff().effects, next: (was) => ({ ...was, off: switchable(), away: moves ? switchable() : [] }) },
+    ...(moves ? { [`switch ${switched} back for Kimi Code alone`]: flipSkill("kimi") } : {}),
+    [`switch ${switched}`]: flipSkill(),
+    ...(moves ? { [`switch ${switched} off for Kimi Code alone`]: flipSkill("kimi") } : {}),
     "switch Daily": flipProfile("Daily"),
     "switch Release": flipProfile("Release"),
     "turn all profiles off": { run: () => engine.allProfilesOff().effects, next: (was) => ({ ...was, on: [] }) },
-    restore: { run: () => engine.restore(), next: () => ({ on: [], codeReview: "on" }) },
+    restore: { run: () => engine.restore(), next: () => ({ on: [], off: [], away: [] }) },
   };
 
   let tried = 0;
   for (let denied = 0; denied < 2 ** deny.length; denied += 1) {
-    const unreadable = deny.filter((_, index) => denied & (1 << index));
-    let now: State = { on: ["Daily", "Release"], codeReview: "on" };
+    unreadable = deny.filter((_, index) => denied & (1 << index));
+    let now: State = { on: ["Daily", "Release"], off: [], away: [] };
     const step = (what: string) => {
       const label = `${what} with ${now.on.join(" and ") || "no profile"} on, unreadable: ${unreadable.join(", ") || "none"}`;
       let said: string[];
@@ -328,8 +348,9 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
       for (const file of deny) {
         // Restore looks for no duplicates.
         const warned = what !== "restore" && unreadable.includes(file);
-        assert.equal(count(`Dedupe warning: ${file} could not be read (`), warned ? 1 : 0, `${file}, ${label}:\n${said.join("\n")}`);
+        assert.equal(count(`Dedupe warning: ${place(file, now)} could not be read (`), warned ? 1 : 0, `${file}, ${label}:\n${said.join("\n")}`);
       }
+      assert.equal(count("Dedupe warning: "), what === "restore" ? 0 : unreadable.length, `${label}:\n${said.join("\n")}`);
       for (const profile of profiles) {
         const items = held.filter((item) => item.profile === profile);
         const readable = items.filter((item) => !unreadable.includes(item.file)).map((item) => item.copy).sort();
@@ -338,7 +359,7 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
         if (what === "restore") assert.deepEqual(copies.filter((copy) => !readable.includes(copy)), [], `${profile}, ${label}`);
         else assert.deepEqual(copies, readable, `${profile}, ${label}`);
         for (const item of items) {
-          assert.equal(count(`${profile}: left out ${item.what}; Packdeck could not read ${item.file} (`), unreadable.includes(item.file) ? 1 : 0, `${item.copy} in ${profile}, ${label}:\n${said.join("\n")}`);
+          assert.equal(count(`${profile}: left out ${item.what}; Packdeck could not read ${place(item.file, now)} (`), unreadable.includes(item.file) ? 1 : 0, `${item.copy} in ${profile}, ${label}:\n${said.join("\n")}`);
         }
       }
     };
@@ -360,11 +381,21 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
   return tried;
 }
 
+// Whether a skill is switched off in the agents' settings alone, or by moving its folder too. Intent of the second: after
+// All off, Restore or one skill switched off moves skill folders, every saved profile's published copy still holds its
+// readable skills, a file that cannot be read is named by the place it then has, and no folder Packdeck itself moved is
+// reported as one it could not read.
+const waysToSwitch = [
+  { where: "", kimi: false },
+  { where: "beside Kimi Code, whose skills are switched by moving their folders, ", kimi: true },
+];
+
 // Intent: a profile that holds an unreadable skill must not stop other switches, All off or Restore, which say which
 // skill was left out.
-test("whichever skills of two saved profiles cannot be read, every switch goes through, publishes the readable ones and names the rest, warning once about each file", { skip: readsEverything }, (t) => {
+for (const { where, kimi } of waysToSwitch) test(`${where}whichever skills of two saved profiles cannot be read, every switch goes through, publishes the readable ones and names the rest, warning once about each file`, { skip: readsEverything }, (t) => {
   const scratch = setup(t);
-  const { engine, rootPath, skill } = scratch;
+  const { homes, engine, rootPath, skill } = scratch;
+  if (kimi) fs.mkdirSync(homes.kimi!);
   const files = {
     "release-notes": skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests"),
     "sql-tuning": skill(path.join(rootPath("claude"), "sql-tuning"), "sql-tuning", "Finds slow queries"),
@@ -378,7 +409,7 @@ test("whichever skills of two saved profiles cannot be read, every switch goes t
     return { profile, file: files[name], copy: `${name}/SKILL.md`, what: `the skill ${name} from ${packId}` };
   };
   const held = [hold("Daily", "release-notes"), hold("Daily", "sql-tuning"), hold("Release", "deploy-checks"), hold("Release", "release-notes")];
-  assert.equal(switchBesideUnreadable(scratch, held), 8 * 4 * 6);
+  assert.equal(switchBesideUnreadable(scratch, held), 8 * 4 * (kimi ? 8 : 6));
 });
 
 // Intent: another file in a skill's folder, or an installed subagent's file, that cannot be read must not stop them either.
@@ -386,9 +417,10 @@ test("whichever skills of two saved profiles cannot be read, every switch goes t
 // Restore refuses a plugin holding an empty folder that Packdeck's record does not list. The library's skill is published
 // in one place whatever can be read, while an installed skill's copy moves once Packdeck cannot tell which agents load the
 // original, so only the library's template stays where Restore could keep its earlier copy.
-test("whichever of a skill's files and a subagent's file cannot be read, every switch goes through, publishes the readable ones and names the rest", { skip: readsEverything }, (t) => {
+for (const { where, kimi } of waysToSwitch) test(`${where}whichever of a skill's files and a subagent's file cannot be read, every switch goes through, publishes the readable ones and names the rest`, { skip: readsEverything }, (t) => {
   const scratch = setup(t);
   const { root, homes, engine, rootPath, skill } = scratch;
+  if (kimi) fs.mkdirSync(homes.kimi!);
   const folder = path.join(rootPath("claude"), "release-notes");
   const main = skill(folder, "release-notes", "Drafts release notes from merged pull requests");
   const template = path.join(folder, "templates", "minor.md");
@@ -417,8 +449,10 @@ test("whichever of a skill's files and a subagent's file cannot be read, every s
     { profile: "Release", file: path.join(tuning, "SKILL.md"), copy: "sql-tuning/SKILL.md", what: `the skill sql-tuning from ${pack.id}` },
     { profile: "Release", file: path.join(tuning, "queries", "slowest.md"), copy: "sql-tuning/queries/slowest.md", what: `a file of the skill sql-tuning from ${pack.id}` },
   );
-  // Each SKILL.md stays readable: the test above covers those that are not.
-  assert.equal(switchBesideUnreadable(scratch, held, [template, reviewer, path.join(tuning, "queries", "slowest.md")]), 8 * 4 * 6);
+  // Each SKILL.md stays readable: the test above covers those that are not. Where folders move, the skill switched alone is
+  // the one that holds the template.
+  const deny = [template, reviewer, path.join(tuning, "queries", "slowest.md")];
+  assert.equal(switchBesideUnreadable(scratch, held, { deny, ...(kimi ? { switched: "release-notes" } : {}) }), 8 * 4 * (kimi ? 8 : 6));
 });
 
 // Intent: "name what was left out", for each file when one skill has several that cannot be read.
@@ -451,8 +485,8 @@ test("two files of one skill that cannot be read are both named, once, by Restor
 });
 
 // Intent: "other switches, All off and Restore still work and name what was left out", also where Packdeck switches a skill
-// off by moving its folder, as for Kimi Code. The rule above says what is known to go unnamed there.
-test("beside an agent whose skills are switched by moving their folders, All off and Restore go through, name the skill and the subagent that cannot be read, and put the folders back", { skip: readsEverything }, (t) => {
+// off by moving its folder, as for Kimi Code: here with a skill, another skill's file and a subagent unreadable at once.
+test("beside an agent whose skills are switched by moving their folders, All off and Restore go through, name the skill, the file and the subagent that cannot be read, and put the folders back", { skip: readsEverything }, (t) => {
   const { homes, engine, rootPath, skill } = setup(t);
   fs.mkdirSync(homes.kimi!);
   const skills = rootPath("claude");
@@ -471,17 +505,48 @@ test("beside an agent whose skills are switched by moving their folders, All off
   engine.on("Daily");
   for (const file of [notes, template, reviewer]) denyRead(file);
 
-  for (const [action, run, inPlace] of [
-    ["All off", () => engine.allPacksOff().effects, ["release-notes"]],
-    ["Restore", () => engine.restore(), ["changelog", "code-review", "release-notes"]],
+  for (const [action, run, inPlace, templateNow] of [
+    ["All off", () => engine.allPacksOff().effects, ["release-notes"], path.join(homes.packdeck, "disabled", "claude", "changelog", "template.md")],
+    ["Restore", () => engine.restore(), ["changelog", "code-review", "release-notes"], template],
   ] as const) {
     const said = run();
     assert.deepEqual(fs.readdirSync(skills).sort(), inPlace, action);
-    for (const [what, file] of [["the skill release-notes", notes], ["the subagent reviewer", reviewer]]) {
+    for (const [what, file] of [["the skill release-notes", notes], ["a file of the skill changelog", templateNow], ["the subagent reviewer", reviewer]]) {
       assert.equal(said.filter((line) => line.startsWith(`Daily: left out ${what} from installed:claude; Packdeck could not read ${file} (`)).length, 1, `${action}, ${what}:\n${said.join("\n")}`);
     }
   }
   assert.deepEqual(fs.readdirSync(path.dirname(template)).sort(), ["SKILL.md", "template.md"]);
+});
+
+// Intent: Restore names a file that cannot be read by the place it has after Restore, which for a folder it could not put
+// back is still the one the folder was moved to.
+test("a Restore that can put back only one of two moved skill folders names the unreadable file in each where that file now is", { skip: readsEverything }, (t) => {
+  const { homes, engine, rootPath, skill } = setup(t);
+  fs.mkdirSync(homes.kimi!);
+  const skills = rootPath("claude");
+  // One name begins with the other, as the folders of related skills do.
+  const names = ["changelog", "changelog-weekly"];
+  const templates = names.map((name) => path.join(skills, name, "template.md"));
+  for (const [index, name] of names.entries()) {
+    skill(path.join(skills, name), name, "Keeps CHANGELOG.md in order after each merge");
+    fs.writeFileSync(templates[index], "## Added\n\n## Fixed\n");
+  }
+  engine.scan();
+  engine.createProfile("Daily");
+  for (const name of names) engine.addToProfile("Daily", "installed:claude", name);
+  engine.on("Daily");
+  engine.allPacksOff();
+  const moved = path.join(homes.packdeck, "disabled", "claude", "changelog-weekly", "template.md");
+  for (const file of [moved, path.join(homes.packdeck, "disabled", "claude", "changelog", "template.md")]) denyRead(file);
+  skill(path.join(skills, "changelog-weekly"), "changelog-weekly", "A new skill installed where the moved one was");
+
+  assert.throws(() => engine.restore(), (error: Error) => {
+    assert.match(error.message, /1 quarantined folder\(s\) stayed in disabled: changelog-weekly \(/);
+    for (const [name, file] of [["changelog", templates[0]], ["changelog-weekly", moved]]) {
+      assert.equal(error.message.split(`Daily: left out a file of the skill ${name} from installed:claude; Packdeck could not read ${file} (`).length, 2, `${name}: ${error.message}`);
+    }
+    return true;
+  });
 });
 
 test("a skill left out of a saved profile is shown as not loaded, stays in the profile, and is published again once it can be read", { skip: readsEverything }, (t) => {
