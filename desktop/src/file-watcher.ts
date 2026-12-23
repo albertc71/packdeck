@@ -11,7 +11,7 @@ import { claudeServersDigest, rebuildReads, type RebuildReads } from "../../src/
 import { loadSettings } from "../../src/store.ts";
 import { MAX_PENDING_PATHS, type FsChangeEvent } from "./requests.ts";
 
-// Every folder on the list for all agents at once is about 60; the rest is room for own folders and links.
+// Every folder on the list for all agents at once is about 65; the rest is room for own folders and links.
 export const MAX_WATCHERS = 96;
 export const DEFAULT_DEBOUNCE_MS = 250;
 const CLAUDE_JSON_POLL_MS = 2000;

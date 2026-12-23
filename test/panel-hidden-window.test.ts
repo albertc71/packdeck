@@ -1,5 +1,6 @@
-// Built panel against the real engine while its window is hidden and shown.
-// Intent source: PACK-609. A hidden window waits, then refreshes once when shown, and no change is lost.
+// Built panel against the real engine while its window is hidden and shown, or an action runs.
+// Intent source: PACK-609. A hidden window waits, then refreshes once when shown, and a change to a listed file still
+// appears without Refresh.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -23,9 +24,14 @@ async function open(t: TestContext) {
   fs.mkdirSync(homes.packdeck, { recursive: true });
   const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }));
   requests["packdeck.profile.create"]({ name: "Daily" });
-  const panel = { doc, snapshots: 0, refuseScan: false };
+  const panel = { doc, snapshots: 0, refuseScan: false, slow: null as Promise<void> | null };
   mount(async (name, input) => {
     if (name === "packdeck.snapshot") panel.snapshots++;
+    if (name === "packdeck.snapshot" && panel.slow) {
+      const answer = requests[name](input);
+      await panel.slow;
+      return answer;
+    }
     if (name === "packdeck.scan" && panel.refuseScan) throw new Error("Another Packdeck command is running.");
     return requests[name](input);
   });
@@ -40,6 +46,12 @@ async function open(t: TestContext) {
     makeOutside(name: string) {
       requests["packdeck.profile.create"]({ name });
       tell({ paths: [path.join(homes.packdeck, "profiles.json")], at: Date.now() });
+    },
+    // Presses Refresh while another Packdeck command holds the library, and waits for the reason to show.
+    async refreshRefused() {
+      panel.refuseScan = true;
+      [...doc.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent?.trim() === "Refresh" || node.getAttribute("aria-label") === "Refresh")!.click();
+      await waitForDom(doc, "the refusal is shown", () => doc.body.textContent?.includes("Another Packdeck command is running."));
     },
     shows: (name: string) => waitForDom(doc, `${name} is drawn`, () => doc.querySelector("#app[aria-busy=false]") && doc.body.textContent?.includes(name)),
   };
@@ -80,13 +92,26 @@ test("a window shown just after a change still reads once", async (t) => {
 });
 
 test("a change that waits while an action fails is still shown", async (t) => {
-  const { panel, show, makeOutside, shows } = await open(t);
+  const { show, makeOutside, refreshRefused, shows } = await open(t);
   show(false);
   makeOutside("Review");
   await delay(QUIET_MS);
-  panel.refuseScan = true;
-  [...panel.doc.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent?.trim() === "Refresh" || node.getAttribute("aria-label") === "Refresh")!.click();
-  await waitForDom(panel.doc, "the refusal is shown", () => panel.doc.body.textContent?.includes("Another Packdeck command is running."));
+  await refreshRefused();
   show(true);
+  await shows("Review");
+});
+
+// The engine takes each snapshot it answered as read, so it says nothing more about a change that only a dropped one held.
+test("a change whose refresh is overtaken by an action that fails is still shown", async (t) => {
+  const { panel, makeOutside, refreshRefused, shows } = await open(t);
+  const before = panel.snapshots;
+  let answer = () => {};
+  panel.slow = new Promise((resolve) => { answer = resolve; });
+  makeOutside("Review");
+  for (let i = 0; i < 100 && panel.snapshots === before; i++) await delay(20);
+  assert.equal(panel.snapshots, before + 1, "the change is being read");
+  await refreshRefused();
+  panel.slow = null;
+  answer();
   await shows("Review");
 });

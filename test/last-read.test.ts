@@ -9,7 +9,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createWorker } from "../desktop/src/engine-worker.ts";
 import { createLastRead } from "../desktop/src/last-read.ts";
-import type { FsChangeEvent } from "../desktop/src/requests.ts";
+import { MAX_PENDING_PATHS, type FsChangeEvent } from "../desktop/src/requests.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
@@ -122,4 +122,26 @@ test("a profile made in the panel is not reported once the panel has read it, an
   engine.createProfile("Outside");
   for (let i = 0; i < 100 && events.length === 0; i++) await delay(20);
   assert.ok(events[0]?.paths.includes(path.join(homes.packdeck, "profiles.json")), JSON.stringify(events));
+});
+
+// A report holds only so many paths, so a full one may have left out a file that did change.
+test("a report too full to name every change is passed on, though each file it names is as it was read", async (t) => {
+  const dir = scratchFolder(t, "packdeck-full-report-");
+  const files = Array.from({ length: MAX_PENDING_PATHS }, (_, i) => path.join(dir, `settings-${i}.json`));
+  for (const file of files) fs.writeFileSync(file, "{}");
+  const events: FsChangeEvent[] = [];
+  const worker = createWorker({}, true, () => ({ "packdeck.snapshot": () => ({}) }), {
+    onFsChange: (event) => events.push(event),
+    watcherOptions: { reads: () => ({ files, folders: [], unfollowed: [], claudeJson: path.join(dir, ".claude.json") }), debounceMs: 60 },
+  });
+  t.after(() => worker.dispose());
+  worker({ watch: true });
+  worker({ id: 1, name: "packdeck.snapshot", input: {} });
+  for (const file of files.slice(1)) fs.writeFileSync(file, "{}");
+  await delay(400);
+  assert.deepEqual(events, [], "one path fewer leaves nothing out");
+
+  for (const file of files) fs.writeFileSync(file, "{}");
+  for (let i = 0; i < 100 && events.length === 0; i++) await delay(20);
+  assert.deepEqual(events.map(({ paths }) => paths.length), [MAX_PENDING_PATHS]);
 });
