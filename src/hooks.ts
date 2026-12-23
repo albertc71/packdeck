@@ -18,6 +18,7 @@ import { programKind } from "./checks.ts";
 import {
   canonicalHookIdentity,
   isGrokHookDisabled,
+  loadedPlugins,
   normalizeHookEvent,
   readGrokCompatState,
   readGrokDisabledHookNames,
@@ -28,8 +29,8 @@ import {
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { entityAllowRoots, insideRoot, isDirectory, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
-import { DECLARATION_FILES, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { entityAllowRoots, insideRoot, isDirectory, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
+import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
@@ -1505,50 +1506,51 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[]): void 
   }
 }
 
-// The agents whose written plugin, in a switched-on profile, holds each approved pack hook. A yes alone loads nothing,
-// and a profile leaves a hook out for an agent that already has it from its settings. Two pack hooks with the same words
-// give the same text, so each text found is counted once, in the order the profile wrote its parts.
-function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, ExecPart>): Map<string, HarnessId[]> {
+// The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
+// for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
+// same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
+function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): Map<string, HarnessId[]> {
   const loaded = new Map<string, HarnessId[]>();
   if (hooks.size === 0) return loaded;
-  const read = (file: string): Record<string, unknown> => {
+  const json = (file: string): Record<string, unknown> => {
     const value = parseJsonOrJsonc(safeReadText(file) ?? "")?.value;
     return isRecord(value) ? value : {};
   };
-  for (const profile of loadProfiles(home)) {
-    if (!profile.on) continue;
-    const slug = pluginSlug(profile.name);
-    const generated = path.join(home, "generated", "marketplace", "plugins", slug);
-    const written = read(path.join(generated, PARTS_RECORD)).parts;
-    const plugins = DECLARATION_FILES.filter(({ kind }) => kind === "hook").flatMap(({ file, form }) => {
-      const held = (folder: string, harness: HarnessId) => {
-        const value = read(path.join(folder, file));
-        const events = form === "antigravity" ? value : isRecord(value.hooks) ? value.hooks : {};
-        return { harness, form, events: new Map(Object.entries(events).map(([key, groups]) => [key, Array.isArray(groups) ? groups.map((group) => JSON.stringify(group)) : []])) };
-      };
-      return form === "claude"
-        ? [held(generated, "claude"), held(path.join(resolveHarnessHomes(homes).grok, "plugins", slug), "grok")]
-        : [held(generated, form)];
-    });
+  for (const { harness, folder } of loadedPlugins(home, homes, loadProfiles(home)).plugins) {
+    const form = harness === "grok" ? "claude" : harness;
+    const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
+    const uncounted = new Map<string, Map<string, string[]>>();
+    const eventsIn = (file: string) => {
+      const known = uncounted.get(file);
+      if (known) return known;
+      const full = path.join(folder, file);
+      const value = !file.endsWith(".md") ? json(full) : { hooks: gateFrontMatter(Buffer.from(safeReadText(full) ?? ""))?.values.get("hooks") };
+      const events = form === "antigravity" ? value : isRecord(value.hooks) ? value.hooks : {};
+      const read = new Map(Object.entries(events).map(([key, groups]): [string, string[]] => [key, Array.isArray(groups) ? groups.map((group) => JSON.stringify(group)) : []]));
+      uncounted.set(file, read);
+      return read;
+    };
+    const written = json(path.join(folder, PARTS_RECORD)).parts;
     for (const row of Array.isArray(written) ? written : []) {
       const hook = isRecord(row) && typeof row.id === "string" ? hooks.get(row.id) : undefined;
-      if (!hook || row.hash !== hook.hash) continue;
-      const by = loaded.get(hook.id) ?? [];
-      loaded.set(hook.id, by);
-      // Claude Code alone reads the hooks a skill's front matter declares, and only that skill's file holds them.
-      if (hook.inText) by.push("claude");
-      else for (const { harness, form, events } of plugins) {
-        if (form === "antigravity") {
-          if (events.has(hook.id)) by.push(harness);
-          continue;
-        }
-        const entry = targetEntry(hook, form);
-        const groups = events.get(hook.event ?? "") ?? [];
-        const at = "reason" in entry ? -1 : groups.indexOf(JSON.stringify({ ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}), hooks: [entry.entry] }));
-        if (at < 0) continue;
-        groups.splice(at, 1);
-        by.push(harness);
-      }
+      if (!hook || row.hash !== hook.part.hash) continue;
+      const holds = () => {
+        // Antigravity's file names each hook by its id.
+        if (form === "antigravity") return eventsIn(config).has(hook.part.id);
+        const entry = targetEntry(hook.part, form);
+        if ("reason" in entry) return false;
+        const text = JSON.stringify({ ...(entry.matcher !== undefined ? { matcher: entry.matcher } : {}), hooks: [entry.entry] });
+        // Claude Code alone reads the hooks a skill's front matter declares, from the skill's own file: in skills/ when
+        // every agent gets the skill, in claude-skills/ when some do not.
+        const files = !hook.part.inText ? [config] : harness === "claude" && hook.skill ? ["skills", "claude-skills"].map((root) => `${root}/${hook.skill}/SKILL.md`) : [];
+        return files.some((file) => {
+          const groups = eventsIn(file).get(hook.part.event ?? "") ?? [];
+          const at = groups.indexOf(text);
+          if (at >= 0) groups.splice(at, 1);
+          return at >= 0;
+        });
+      };
+      if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), harness]);
     }
   }
   return loaded;
@@ -1556,7 +1558,7 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
 
 // Returns the agents that load each approved hook.
 function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): Map<string, HarnessId[]> {
-  const approved = new Map<string, ExecPart>();
+  const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
@@ -1591,7 +1593,11 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): Ma
         const normEvent = displayHookEvent(hook.event ?? "Hook");
         const matcher = entry?.matcher ?? hook.matcher ?? "";
         const argv = hook.launch ?? (command ? splitShellWords(command) : []);
-        if (on) approved.set(hook.id, hook);
+        if (on) {
+          const declaredIn = path.resolve(parts.root, hook.config);
+          const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
+          approved.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
+        }
         const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
         const unsupportedConditions = [

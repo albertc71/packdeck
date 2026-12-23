@@ -7,27 +7,33 @@ import test from "node:test";
 import { installStandIns } from "./agent-env.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 
-installStandIns("echo");
+installStandIns("sh", "echo");
 
-test("a pack's hook shows Duplicate, not loaded until its plugin runs it beside the same settings hook, then Duplicate load", async (t) => {
+test("pack hooks show Duplicate, not loaded until their plugin runs them beside the same settings hooks, then Duplicate load, with Deduplicate only where it leaves one out", async (t) => {
   const { dir, requests, doc, button, until } = await setup(t);
-  const declared = JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo hi" }] }] } });
-  const pack = path.join(dir, "guard"), settings = path.join(dir, "claude", "settings.json"), plain = fs.readFileSync(settings);
-  fs.mkdirSync(path.join(pack, ".claude-plugin"), { recursive: true });
-  fs.mkdirSync(path.join(pack, "hooks"));
-  fs.writeFileSync(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
-  fs.writeFileSync(path.join(pack, "hooks", "hooks.json"), declared);
+  const declared = (commands: Record<string, string>) => JSON.stringify({ hooks: { PreToolUse: Object.entries(commands).map(([matcher, command]) => ({ matcher, hooks: [{ type: "command", command }] })) } });
+  const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };
+  const pack = path.join(dir, "guard"), own = path.join(dir, "own", "check.sh"), script = "#!/usr/bin/env sh\nexit 0\n";
+  const claude = path.join(dir, "claude", "settings.json"), codex = path.join(dir, "codex", "hooks.json"), antigravity = path.join(dir, "gemini", "hooks.json");
+  write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  write(path.join(pack, "hooks", "hooks.json"), declared({ Bash: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', Edit: "echo hi", Other: "echo hi", Write: '"${CLAUDE_PLUGIN_ROOT}/check.sh"' }));
+  for (const file of [path.join(pack, "check.sh"), own]) write(file, script);
+  const before = { Write: `"${own}"` };
+  const addSettings = () => {
+    write(claude, declared({ ...before, Bash: `sh "${own}"`, Edit: "echo hi" }));
+    write(codex, declared({ Write: `sh "${own}"` }));
+    write(antigravity, declared({ Other: "echo hi" }));
+  };
   requests["packdeck.add"]({ source: pack, folders: [] });
-  const [{ id, approvalHash }] = requests["packdeck.hooks.list"]({ sourceKind: "library" });
-  requests["packdeck.part.allow"]({ id, hash: approvalHash! });
-  fs.writeFileSync(settings, declared);
+  const packHooks = requests["packdeck.hooks.list"]({ sourceKind: "library" });
+  for (const { id, approvalHash } of packHooks) requests["packdeck.part.allow"]({ id, hash: approvalHash! });
+  addSettings();
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
   const known = ["Duplicate load", "Duplicate, not loaded"];
   const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((badge) => badge.textContent!.trim()).filter((text) => known.includes(text));
-  const shows = async (label: string, offersDeduplicate: boolean) => {
-    button("Refresh").click();
+  const shows = async (id: string, label: string, offersDeduplicate: boolean) => {
     const card = `.hook-card[data-hook-id="${id}"]`;
     await until(`the list shows ${label}`, () => badges(card).includes(label));
     assert.deepEqual(badges(card), [label]);
@@ -35,15 +41,24 @@ test("a pack's hook shows Duplicate, not loaded until its plugin runs it beside 
     const section = () => [...doc.querySelectorAll(".inspector-drawer section")].find((item) => item.textContent!.includes("Duplicate / shadow status"));
     await waitForDom(doc, "the Inspector's duplicate section", section);
     assert.deepEqual(badges(".inspector-drawer"), [label]);
-    assert.equal([...section()!.querySelectorAll("button")].some((item) => item.textContent!.trim() === "Deduplicate"), offersDeduplicate, label);
+    assert.equal([...section()!.querySelectorAll("button")].some((item) => item.textContent!.trim() === "Deduplicate"), offersDeduplicate, `${id}: ${label}`);
     button("Close inspector").click();
     await waitForDom(doc, "the Inspector closes", () => !doc.querySelector(".inspector-drawer"));
   };
-  await shows("Duplicate, not loaded", false);
-  fs.writeFileSync(settings, plain);
+  button("Refresh").click();
+  for (const { id } of packHooks) await shows(id, "Duplicate, not loaded", false);
+  write(claude, declared(before));
+  for (const file of [codex, antigravity]) fs.rmSync(file);
   requests["packdeck.profile.create"]({ name: "Work" });
   requests["packdeck.profile.add"]({ name: "Work", pack: "guard" });
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
-  fs.writeFileSync(settings, declared);
-  await shows("Duplicate load", true);
+  fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "gemini", "plugins", "pd-work"), { recursive: true });
+  addSettings();
+  button("Refresh").click();
+  // Deduplicate keeps a script the pack starts directly and the settings start through sh, for Claude Code and for Codex,
+  // where the switch had left Claude Code's Write hook out already, and it keeps Antigravity's own copy.
+  const offers: Record<string, boolean> = { Bash: false, Edit: true, Other: false, Write: false };
+  const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
+  assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${matcher}`)));
+  for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher!]);
 });
