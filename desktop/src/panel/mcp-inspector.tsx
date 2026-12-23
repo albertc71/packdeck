@@ -69,7 +69,7 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
           <div key={agent} className="grid grid-cols-[minmax(0,1fr)] gap-1.5"><h4>{`What ${labels[agent] ?? agent} gets`}</h4><Code>{JSON.stringify(entry, null, 2)}</Code></div>
         )) : null}
       </Part>
-      <Part id="connect" title="Check it in your agent" note={CONNECTION_NOT_CHECKED_LABEL}><Connection mcp={mcp} /></Part>
+      <Part id="connect" title="Check it in your agent" note="Not checked"><Connection mcp={mcp} /></Part>
       {reach ? <Part id="check" title="Safety check" note={reachNote(reach)}><CapabilityReach reach={reach} scope="This check reads the server's settings, not the server or its tools." /></Part> : null}
       <TagsPart tagKey={mcpTagKey(mcpId)} />
       <SourcePart packId={mcp.packId}>

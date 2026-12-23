@@ -333,7 +333,7 @@ export function Settings() {
         <section className="flex flex-col gap-2">
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
-            <Setting title="Show details" detail="Show tags, sources and counts on every row in the Library.">
+            <Setting title="Show details" detail="Show tags and sources on every row in the Library, and a count on every type.">
               <PanelSwitch checked={state.showDetails} label="Show details" onChange={() => actions.setShowDetails(!state.showDetails)} />
             </Setting>
             <Setting title="Talk panel" detail="Where Ask Packdeck opens when you press Ctrl+J: docked beside every view, or as a thread in Create.">
