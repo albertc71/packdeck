@@ -247,8 +247,12 @@ function isStateFile(value: unknown): value is StateFile {
     && isListOf((item) => isObject(item) && isText(item.agent) && isText(item.pluginId) && isText(item.packId))(value.takeovers)
     && missingOr(isRecordOf((copy) => isText(copy) || isCopyRecord(copy)))(value.antigravityCopies)
     && missingOr(isRecordOf(isCopyRecord))(value.grokPlugins)
-    && missingOr((homes) => isObject(homes) && [homes.codex, homes.gemini].every(isListOf(isText)) && [homes.grok, homes.claude].every(missingOr(isListOf(isText))))(value.agentHomes);
+    && missingOr((homes) => isObject(homes) && [homes.codex, homes.gemini, homes.grok, homes.claude].every(missingOr(isListOf(isText))))(value.agentHomes);
 }
+
+// For profiles.json and state.json, whose readers have always taken a file holding null as nothing saved: saving over it
+// loses nothing.
+const orNull = <T>(holds: (value: unknown) => value is T) => (value: unknown): value is T | null => value === null || holds(value);
 
 // For a change: it stops on a file it cannot read, because saving again would replace what the file holds. Null when
 // there is no file.
@@ -277,7 +281,7 @@ function readSaved<T>(file: string, load: () => T, nothing: T, advice: string): 
 export function loadProfilesFile(home: string): { profiles: Profile[]; version: string | null } {
   const version = profilesVersion(home);
   const isProfiles = (value: unknown): value is Profile[] => isListOf(isProfile)(value);
-  return { profiles: parseSaved(PROFILES_FILE, version, isProfiles, "a list of profiles", FIX_OR_PUT_BACK) ?? [], version };
+  return { profiles: parseSaved(PROFILES_FILE, version, orNull(isProfiles), "a list of profiles", FIX_OR_PUT_BACK) ?? [], version };
 }
 
 export function loadProfiles(home: string): Profile[] {
@@ -520,7 +524,7 @@ export function saveTagsYielding(home: string, tags: Record<string, string[]>, c
 const noState = (): StateFile => ({ version: 1, files: {}, takeovers: [] });
 
 export function loadState(home: string): StateFile {
-  return parseSaved(STATE_FILE, readText(path.join(home, STATE_FILE)), isStateFile, "a record of changed agent settings", FIX_OR_PUT_BACK) ?? noState();
+  return parseSaved(STATE_FILE, readText(path.join(home, STATE_FILE)), orNull(isStateFile), "a record of changed agent settings", FIX_OR_PUT_BACK) ?? noState();
 }
 
 export function readState(home: string): { state: StateFile; error?: string } {

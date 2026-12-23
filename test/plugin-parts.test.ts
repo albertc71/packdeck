@@ -4506,20 +4506,37 @@ test("an approved direct-script tool server with the most arguments the source a
   assert.deepEqual(copy.declarations.filter((item) => item.name === "tool server inert").map((item) => item.file).sort(), files);
 });
 
-// A removal has already happened when the agents' copies are checked, so a check that fails is named beside it
-// rather than reported as a removal that failed.
-test("a pack is removed and its yes forgotten even when the agents' copies cannot be checked", (t) => {
+// A removal has already happened when the agents' copies are checked, so a check that fails or is cut short is named
+// beside it rather than reported as a removal that failed.
+for (const { fault, damage, says } of [
+  {
+    fault: "state.json is damaged",
+    damage: (_t: TestContext, home: string) => fs.writeFileSync(path.join(home, "state.json"), "{ not json"),
+    says: "Packdeck did not check copies in an agent home used before, which it cannot look for (state.json is not valid JSON; fix it or put back a working copy in the Packdeck folder)",
+  },
+  {
+    fault: "a pack that stays cannot be read",
+    damage: (t: TestContext, home: string, removed: string) => {
+      const read = fs.readFileSync;
+      t.mock.method(fs, "readFileSync", (...args: Parameters<typeof fs.readFileSync>) => {
+        if (String(args[0]).endsWith(`${path.sep}pack.json`) && !fs.existsSync(path.join(home, "library", removed))) throw Object.assign(new Error("i/o error"), { code: "EIO" });
+        return read(...args);
+      });
+    },
+    says: "the agents' copies could not be checked: i/o error",
+  },
+]) test(`a pack is removed and its yes forgotten even when the agents' copies cannot be checked, since ${fault}`, (t) => {
   const { homes, engine, pack, byLabel } = setup(t);
   engine.createProfile("Work");
   engine.addToProfile("Work", pack.id);
   const notes = byLabel("tool server notes");
   engine.allowPart(notes.id, notes.hash);
   engine.removeFromProfile("Work", pack.id);
-  fs.writeFileSync(path.join(homes.packdeck, "state.json"), "{ not json");
-  const effects = engine.removePack(pack.id);
-  assert.equal(effects.length, 1);
-  assert.ok(effects[0].startsWith("the agents' copies could not be checked: "), effects[0]);
-  assert.deepEqual(engine.list().packs, []);
+  const stays = engine.add(embedded);
+  damage(t, homes.packdeck, pack.id);
+  assert.deepEqual(engine.removePack(pack.id), [says]);
+  t.mock.restoreAll();
+  assert.deepEqual(engine.list().packs.map((item) => item.id), [stays.id]);
   assert.ok(!fs.existsSync(path.join(homes.packdeck, "library", pack.id)));
   assert.ok(!fs.readFileSync(path.join(homes.packdeck, "approvals.json"), "utf8").includes(notes.id));
 });
@@ -7775,7 +7792,7 @@ test("a settings file reads as missing only when it is not there, however its re
   // A write cut short leaves part of the file.
   const cut = home("cut");
   fs.writeFileSync(path.join(cut, "state.json"), JSON.stringify(saved, null, 2).slice(0, 40));
-  assert.throws(() => loadState(cut), SyntaxError);
+  assert.throws(() => loadState(cut), { name: "PackdeckError", message: "state.json is not valid JSON; fix it or put back a working copy in the Packdeck folder" });
   const folder = home("folder");
   fs.mkdirSync(path.join(folder, "state.json"));
   assert.throws(() => loadState(folder), { code: "EISDIR" });
