@@ -3146,8 +3146,8 @@ test('Ask names the Codex command that failed after its Switch off changed a pro
   const press = 'Switch off tdd in Codex (codex: tdd)';
   await wait('the switch button is ready', () => [...doc.querySelectorAll('button')].some((node) => node.textContent === press && !node.disabled));
   button(press).click();
-  await wait('the conversation confirms the switch', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd · switched off'));
-  await wait('the failed command is named', () => /codex plugin add pd-testing@packdeck.*disk quota exceeded/.test(doc.querySelector('#messages')?.textContent ?? ''));
+  await wait('the press ends with the skill switched off', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('tdd · switched off'));
+  assert.match(doc.querySelector('#messages')?.textContent ?? '', /codex plugin add pd-testing@packdeck.*disk quota exceeded/);
 });
 
 test('Ask says why when it may not read conversations (the documented storage boundary)', async t => {
