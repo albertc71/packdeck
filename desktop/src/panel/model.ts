@@ -445,7 +445,7 @@ export function buildCatalogSkills(
   tagsMap: Record<string, string[]>,
   labels: Record<string, string> = HARNESS_LABELS,
   crew: Snapshot["crew"] = undefined,
-  profiles: Profile[] = [],
+  profiles: Profile[] | null = [],
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
   const packMap = new Map(packs.map((p) => [p.id, p]))

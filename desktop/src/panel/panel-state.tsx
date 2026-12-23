@@ -1069,8 +1069,8 @@ function usePanelState() {
   }, [state.data?.dedupe, installed, unopened, switchesError, profilesError, stateError])
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
-    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profiles)
-  }, [packs, installed, enabled, tags, labels, crew, profiles])
+    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profilesError ? null : profiles)
+  }, [packs, installed, enabled, tags, labels, crew, profiles, profilesError])
   const getSkillDuplicates = React.useMemo(() => {
     let map: Map<string, SkillDuplicateStatus> | undefined
     return () => {
