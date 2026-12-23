@@ -163,6 +163,8 @@ test("a copy's manifest is named for every route Packdeck does not write there, 
     [grokCopy, "plugin.json", "skills", [skills, grok], false],
     [grokCopy, "plugin.json", "skills", [skills, commands], false],
     [grokCopy, "plugin.json", "skills", [skills, grok, commands], true],
+    [grokCopy, "plugin.json", "skills", [skills, antigravity], true],
+    [grokCopy, "plugin.json", "skills", [skills, antigravity, commands], true],
     [grokCopy, ".codex-plugin/plugin.json", "skills", [skills, grok], true],
   ] as [string, string, string, unknown, boolean][]) {
     const file = path.join(folder, manifest);

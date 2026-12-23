@@ -1782,7 +1782,7 @@ export function readPayload(source: PayloadSource): Payload {
 }
 
 // The skills routes Packdeck writes in each manifest, as the folders after skills/ in the order it lists them. Grok Build's
-// copy of a plugin has its own form of the two manifests Grok Build reads.
+// copy of a plugin has its own form of the two manifests Grok Build reads, which never names a folder that copy leaves out.
 type LayoutSet = "plugin" | "grok";
 const SKILL_FOLDERS: Record<LayoutSet, Record<string, string[][]>> = (() => {
   const plugin = {
@@ -1791,7 +1791,7 @@ const SKILL_FOLDERS: Record<LayoutSet, Record<string, string[][]>> = (() => {
     ".codex-plugin/plugin.json": [[], ["./codex-skills/"], ["./command-skills/"], ["./codex-skills/", "./command-skills/"]],
   };
   const grok = ["./grok-skills/"];
-  return { plugin, grok: { ...plugin, ".claude-plugin/plugin.json": [[], grok], "plugin.json": [...plugin["plugin.json"], grok] } };
+  return { plugin, grok: { ...plugin, ".claude-plugin/plugin.json": [[], grok], "plugin.json": [[], ["./command-skills/"], grok] } };
 })();
 
 // Whether a manifest is one Packdeck could have written there itself with the hooks, tool servers and commands it writes
