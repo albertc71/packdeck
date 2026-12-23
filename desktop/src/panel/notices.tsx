@@ -21,7 +21,7 @@ export function Notices() {
     </AlertAction>
   )
   // A dialog that shows its own refusal keeps it; the same words behind the dialog would say it twice.
-  const inDialog = state.addOpen || state.captureProfileOpen || state.error === state.refusalShown
+  const inDialog = state.addOpen || state.captureProfileOpen || state.refusalsShown.includes(state.error)
   return (
     <div id="messages" aria-live="polite" className="flex max-h-[35vh] shrink-0 flex-col gap-1.5 overflow-auto px-5 pt-3 pb-1 empty:p-0">
       {state.error && !inDialog ? (

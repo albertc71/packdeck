@@ -63,11 +63,11 @@ const unreachedNote = (agents: AgentIdentity[]) => agents.length
   ? `Profiles do not reach ${nameList(agents.map((agent) => agent.display))}. ${agents.length === 1 ? "It keeps what it has" : "They keep what they have"}.` : ""
 
 export function FirstRun({ onImport }: { onImport: () => void }) {
-  const { state, installed, packs, hooks, subagents, mcpServers, commands, agents, actions } = usePanel()
+  const { state, installed, dedupe, packs, hooks, subagents, mcpServers, commands, agents, actions } = usePanel()
   const [step, setStep] = React.useState<"found" | "check">("found")
   const [other, setOther] = React.useState(false)
   const { reached, unreached } = agentReach(agents)
-  const rows = React.useMemo(() => installedCoverage(installed), [installed])
+  const rows = React.useMemo(() => installedCoverage(installed, dedupe), [installed, dedupe])
   if (step === "check") return <CheckStep rows={rows} reached={reached} unreached={unreached} onBack={() => setStep("found")} />
   const share = rows.length > 0 && reached.length > 0
   const inLibrary = new Set(packs.flatMap((pack) => pack.skills.map((skill) => skill.name))).size

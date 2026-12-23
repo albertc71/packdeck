@@ -94,8 +94,8 @@ export function SheetRow({ title, detail, children }: { title: React.ReactNode; 
 export function Refusal({ children }: { children: string }) {
   const { set } = usePanel()
   React.useLayoutEffect(() => {
-    set({ refusalShown: children })
-    return () => set((now) => (now.refusalShown === children ? { refusalShown: "" } : {}))
+    set((now) => ({ refusalsShown: [...now.refusalsShown, children] }))
+    return () => set((now) => ({ refusalsShown: now.refusalsShown.filter((_, index) => index !== now.refusalsShown.indexOf(children)) }))
   }, [children, set])
   return <Alert variant="destructive" className="mt-3.5"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{children}</AlertDescription></Alert>
 }

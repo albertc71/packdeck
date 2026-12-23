@@ -143,6 +143,41 @@ test("a refused second write is named beside the reload steps of the first, and 
   assert.match(doc.querySelector("#messages .notice")!.textContent!, /Current setup is on, but subagent reviewer did not join it: the profiles file is locked/);
 });
 
+// Grok Build reads the skill folders of Claude Code and Cursor unless its own settings say not to.
+test("the grid leaves Grok Build out of a folder its settings stop it reading", async (t) => {
+  const { doc } = await setup(t, undefined, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    for (const home of [homes.claude, homes.grok, homes.cursor!]) fs.mkdirSync(home, { recursive: true });
+    writeSkill(path.join(homes.claude, "skills"), "commit-message");
+    writeSkill(path.join(homes.grok, "skills"), "log-triage");
+    writeSkill(path.join(homes.cursor!, "skills"), "cursor-tips");
+    fs.writeFileSync(path.join(homes.grok, "config.toml"), "[compat.claude]\nskills = false\n\n[compat.cursor]\nskills = false\n");
+    return { homes };
+  });
+  await waitForDom(doc, "the first screen", () => doc.querySelector('#app[aria-busy=false] [data-testid="first-open"] table'));
+  assert.deepEqual(dots(doc), {
+    "commit-message": ["has it", "does not have it"],
+    "cursor-tips": ["does not have it", "does not have it"],
+    "log-triage": ["does not have it", "has it"],
+  });
+});
+
+test("two refusals on the first check are each said once, on the screen itself", async (t) => {
+  const { doc, button, type, requests } = await withSkills(t);
+  const refused = "the set is refused and nothing changed: settings.json was not written";
+  requests["packdeck.plugins.apply"] = () => { throw new Error(refused); };
+  const reasons = () => [...doc.querySelectorAll('[data-testid="first-check"] [role="alert"]')].map((node) => node.textContent);
+  button("Save my current setup").click();
+  await waitForDom(doc, "the read-only preview", () => doc.querySelector<HTMLButtonElement>('[data-focus-key="first-turn-on"]:not([disabled])'));
+  button("Turn on").click();
+  await waitForDom(doc, "the refused press", () => doc.querySelector("#app[aria-busy=false]") && reasons().length === 1);
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Profile name"]')!, "My setup ".repeat(12));
+  await waitForDom(doc, "the refused name", () => reasons().length === 2);
+  assert.match(reasons()[0]!, /is not a profile name/);
+  assert.equal(reasons()[1], refused);
+  assert.ok(!doc.querySelector("#messages .error"), "nothing above the screen says it again");
+});
+
 test("quick typing in the name asks for one check", async (t) => {
   const asked: string[] = [];
   const { doc, button, type } = await withSkills(t, (name, result, input) => {

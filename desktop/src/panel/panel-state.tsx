@@ -143,8 +143,9 @@ export type State = {
   // The profile the first minute just saved and turned on, until its last screen is done with.
   firstDone: { name: string; skills: string[] } | null
   restoreOpen: boolean
-  // The refusal a screen or dialog is showing itself.
-  refusalShown: string
+  // The refusals a screen or dialog is showing itself. A screen can show two at once: why its reading failed, and why
+  // the last press was refused.
+  refusalsShown: string[]
   fingerprints: unknown
   // A draft's files, a hook, or an agent opens in the same slide-over inspector drawer.
   reader: ReaderTarget | null
@@ -248,7 +249,7 @@ const initial: State = {
   selectedKeys: [], paletteOpen: false, addOpen: false, addThread: "", captureProfileOpen: false, customRootInput: "", loadoutWorkspace: "",
   create: false,
   name: "", error: "", notice: "", reload: [], busy: true, activity: "", readerRefreshing: false, confirmPack: "", confirmOff: null, profileImpact: null, confirmRestore: false, focusConnections: false, focusAgents: false,
-  profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, refusalShown: "",
+  profileOpen: "", undo: null, skipped: [], firstDone: null, restoreOpen: false, refusalsShown: [],
   fingerprints: null, reader: null, readerError: "", refusedChange: null, clipboardFailed: null, inspectorTab: "rendered", files: [], file: "", text: null, skillDetails: null, hookRead: null, openHook: null, agentRead: null, mcpRead: null, commandRead: null,
   terminalTarget: null, lastTerminalCwd: "",
   routes: null, routesError: "", sending: {}, sent: {}, signIn: null, copyFailed: null, organizer: null, organizerSelections: {},
