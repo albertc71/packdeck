@@ -8,7 +8,8 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
-import { jobLauncher, launcherEnv, quoteWindowsArgument } from "./engine.ts";
+import { quoteWindowsArgument } from "./engine.ts";
+import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
 import { expandV6 } from "./net-guard.ts";
@@ -3118,7 +3119,14 @@ function executeInWindowsJob(params: {
   const record = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-hook-job-"));
   const resultFile = path.join(record, "result");
   const cancelFile = path.join(record, "cancel");
-  const shell = path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const command = jobLauncher(cleanEnv, {
+    line,
+    limitMs: timeoutMs,
+    name: `Local\\packdeck-hook-test-${randomUUID()}`,
+    result: resultFile,
+    cancel: cancelFile,
+    endWithCommand: true,
+  });
 
   return new Promise<RawProcessResult>((resolve, reject) => {
     const startedAt = Date.now();
@@ -3129,24 +3137,12 @@ function executeInWindowsJob(params: {
     let backstop: NodeJS.Timeout | undefined;
     let startError: string | null = null;
 
-    const launcher = spawn(
-      shell,
-      ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")],
-      {
-        cwd,
-        env: {
-          ...cleanEnv,
-          PACKDECK_JOB_LINE: line,
-          PACKDECK_JOB_LIMIT: String(timeoutMs),
-          PACKDECK_JOB_NAME: `Local\\packdeck-hook-test-${randomUUID()}`,
-          PACKDECK_JOB_RESULT: resultFile,
-          PACKDECK_JOB_CANCEL: cancelFile,
-          PACKDECK_JOB_END_WITH_COMMAND: "1",
-        },
-        stdio: ["pipe", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
+    const launcher = spawn(command.file, command.args, {
+      cwd,
+      env: command.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
 
     const stop = () => {
       if (stopping) return;
@@ -3217,7 +3213,7 @@ function executeInWindowsJob(params: {
       } catch {
         outcome = "";
       }
-      if (outcome === "not-started") {
+      if (outcome === "not-started" || outcome === POWERSHELL_LIMITED) {
         resolve({
           exitCode: null,
           signal: null,
@@ -3225,7 +3221,7 @@ function executeInWindowsJob(params: {
           timedOut: false,
           cancelled,
           outputLimitExceeded,
-          startError: cancelled ? null : (err.text.trim() || "Hook command could not start"),
+          startError: cancelled ? null : outcome === POWERSHELL_LIMITED ? powershellLimitedNote() : (err.text.trim() || "Hook command could not start"),
           stdout: out.text,
           stderr: err.text,
           stdoutTruncated: out.truncated,
