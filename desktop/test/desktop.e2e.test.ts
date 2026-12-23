@@ -950,7 +950,7 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   // first switch waits until the app shows the skill it can no longer read.
   await tab(page, "Installed");
   await page.getByRole("region", { name: "Skill files Packdeck could not read" }).waitFor();
-  await tab(page, "Profiles");
+  await tab(page, "Home");
 
   const messages = page.locator("#messages");
   const missing = new Map([["the skill release-notes", notes], ["a file of the skill changelog", template], ["a folder of the skill house-style", assets], ["the subagent reviewer", reviewer], ["the command ship", ship]].map(([what, file]) => [what, `Packdeck could not read ${file} (`]));
@@ -1188,7 +1188,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
   const skills = page.locator("[data-skill-key]");
   const keys = () => skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).sort());
   const notice = page.getByRole("region", { name: "Agent folders Packdeck could not open" });
-  const claude = page.locator('[data-sidebar-agent="claude"]');
+  const said = async (agent: string) => { await tab(page, "Settings"); return page.locator(`[data-settings-agent="${agent}"]`).innerText(); };
   try {
     assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
     await tab(page, "Installed");
@@ -1196,10 +1196,11 @@ journey("an agent's own folder the app cannot open is named while every other ag
     assert.deepEqual(await keys(), ["installed:codex:deploy-checks"]);
     assert.match(await notice.innerText(), /1 agent folder could not be opened/);
     assert.ok((await notice.innerText()).includes(closed), "the notice names the folder");
-    assert.match(await claude.innerText(), /Can't open/);
-    assert.doesNotMatch(await page.locator('[data-sidebar-agent="codex"]').innerText(), /Can't open|Not found/);
-    assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
+    assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the folder a second time as a duplicate check's warning");
     await shot(page, "closed-agent-folder-skills");
+    assert.match(await said("claude"), /Can't open its folder/);
+    assert.match(await said("codex"), /\bDetected/);
+    await tab(page, "Installed");
 
     await skills.getByRole("switch", { name: /^Toggle deploy-checks/ }).click();
     await idle(page);
@@ -1217,7 +1218,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
   await skills.filter({ hasText: "release-notes" }).waitFor();
   assert.deepEqual(await keys(), ["installed:claude:release-notes", "installed:codex:deploy-checks"]);
   assert.equal(await notice.count(), 0, "a folder that opens again is no longer named");
-  assert.doesNotMatch(await claude.innerText(), /Can't open|Not found/);
+  assert.match(await said("claude"), /\bDetected/);
 });
 
 const hubTab = (page: Page, id: string) => page.locator(`[data-focus-key="hub-tab:${id}"]`);
@@ -6074,7 +6075,7 @@ journey("PACK-586 kept in the tray, a confirmed profile switches with no window,
       await req("packdeck.profile.add", { name, pack, ...(skill ? { skill } : {}) });
     }
   }, [path.join(root, "matt"), path.join(fixtures, "toolkit")]);
-  await click(page, "Refresh");
+  await rescan(page);
   const keep = await openSettings(page);
   await keep.click();
   await page.waitForFunction(() => document.querySelector('[role="switch"][aria-label="Keep Packdeck in the tray"]')?.getAttribute("aria-checked") === "true");
@@ -6083,7 +6084,7 @@ journey("PACK-586 kept in the tray, a confirmed profile switches with no window,
   await shot(page, "tray-setting-on");
 
   // The preview confirmed once, in the window.
-  await tab(page, "Profiles");
+  await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
   assert.equal(enabled(), true);
@@ -6114,9 +6115,9 @@ journey("PACK-586 kept in the tray, a confirmed profile switches with no window,
     const settings = fs.readFileSync(claude, "utf8");
     const next = await reopened(() => tray.press(name));
     const dialog = next.getByRole("dialog");
-    await dialog.getByRole("button", { name: "Confirm switch", exact: true }).waitFor();
+    await dialog.locator('[data-focus-key="confirm-switch"]').waitFor();
     assert.match(await dialog.innerText(), new RegExp(name));
-    assert.equal(fs.readFileSync(claude, "utf8"), settings, `${name} changed nothing before Confirm`);
+    assert.equal(fs.readFileSync(claude, "utf8"), settings, `${name} changed nothing before Turn on`);
     return next;
   };
   await rest(await previews("Fresh"));
