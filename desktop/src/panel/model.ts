@@ -8,7 +8,7 @@ import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/
 import type { TerminalTestTarget } from "../../../src/terminal-command"
 import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, UnopenedFolder } from "../../../src/types"
 import type { Reached, SwitchIndex } from "./skill-switches"
-import { HARNESSES } from "../../../src/harness-registry"
+import { HARNESSES, agentSearchWords } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
 import { followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
@@ -45,7 +45,7 @@ export type PartItem = {
 }
 
 export type HarnessId = string
-export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "read-only"
+export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "on-elsewhere" | "read-only"
 export type HarnessSkillState = {
   harness: HarnessId
   status: HarnessSkillStateKind
@@ -258,7 +258,7 @@ export function installedPackInfo(pack: Pick<Pack, "sourceHarness" | "agent" | "
     return {
       title,
       compactPath,
-      searchText: `${pack.id} ${title} ${known.dotFolder} ${known.aliases} ${pack.source}`.toLowerCase(),
+      searchText: `${pack.id} ${title} ${known.dotFolder} ${known.aliases} ${key ? agentSearchWords(key).join(" ") : ""} ${pack.source}`.toLowerCase(),
     }
   }
   const parts = pack.source.replace(/[\\/]+$/, "").split(/[\\/]/)
@@ -378,6 +378,7 @@ export function agentStatusText(status: HarnessSkillStateKind) {
   return status === "off-packdeck" ? "off"
     : status === "off-external" ? "external off"
     : status === "custom-external" ? "custom"
+    : status === "on-elsewhere" ? "still on"
     : status
 }
 
@@ -420,7 +421,7 @@ export function buildCatalogSkills(
     const { pack, skill, installed, ...fields } = item
     const badge = crew?.badges[item.key]
     const signature = JSON.stringify([fields, badge, pack.builtWithAi, installed?.relativePath, Boolean(installed), installed?.unreadable, skill.studioKey, item.states.map((state) => labels[state.harness])])
-    const searchText = [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses, ...item.harnesses.map((id) => labels[id])]
+    const searchText = [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses.flatMap(agentSearchWords), ...item.harnesses.map((id) => labels[id])]
       .join(" ").toLowerCase()
     out.push({ ...item, crew: badge, signature, searchText })
   }

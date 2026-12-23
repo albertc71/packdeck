@@ -10,6 +10,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { isUpdatablePack } from "./hub-shared"
+import { agentName } from "../../../src/harness-registry"
 import { agentList, count, grokOnly, inProfile, installedPackInfo, isWholePackMember, NO_READER_NOTE, packSearchHaystack, packSwitchState, packTitle, readerless, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
 import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
@@ -117,7 +118,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   const switched = state.data?.switches.some((s) => s.packId === p.id && !p.disabledOnSave?.includes(s.name))
   const activePack = switchInfo.activeCount > 0
   let add: React.ReactNode
-  if (grokOnly(p)) add = <Note><LockIcon />These are Grok Build's own skills. Switch them here; Packdeck turns them off in Grok's config.toml.</Note>
+  if (grokOnly(p)) add = <Note><LockIcon />{`These skills are in ~/.grok/skills. Switch them here; Packdeck turns them off in ~/.grok/config.toml and moves the folder of any that ${agentName("cursor")} reads too.`}</Note>
   else if (p.libraryOnly) add = <Note>This pack is available in the library only.</Note>
   else if (target) {
     const whole = target.members.some((m) => isWholePackMember(m) && m.packId === p.id)
@@ -209,7 +210,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                 const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, enabled.agents, !isOn) : []
                 const offWhy = [
                   ...elsewhere.map((where) => `the switch of ${skillIn(where)} for ${agentList(where.agents)}`),
-                  grokSettings === "off-external" ? "Grok's own settings, which switching it on here leaves as they are" : grokSettings === "off-packdeck" ? "an entry Packdeck wrote in Grok's settings, which switching it on here takes out" : "",
+                  grokSettings === "off-external" ? "~/.grok/config.toml, which switching it on here leaves as they are" : grokSettings === "off-packdeck" ? "an entry Packdeck wrote in ~/.grok/config.toml, which switching it on here takes out" : "",
                 ].filter(Boolean)
                 return (
                   <TableRow key={s.studioKey ?? `${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">

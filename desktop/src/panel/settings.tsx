@@ -11,6 +11,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
 import { harnessCapabilities, isUpdatablePack } from "./hub-shared"
+import { agentName } from "../../../src/harness-registry"
 import { request, type CliShimStatus, type TrayKeep } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
@@ -402,7 +403,7 @@ export function Settings() {
             <Table>
               <TableBody>
                 {[...agents].sort((a, b) => Number(harnessCapabilities(b).detected) - Number(harnessCapabilities(a).detected)).map((agent) => {
-                  const { id, display: name, profile, reload } = agent
+                  const { id, display: name, formerly, profile, reload } = agent
                   const level = profile === "installed-settings" ? "Existing skills and installed-plugin settings" : profile === "none" ? "Installed skills" : "Full"
                   const step = reload[0].toUpperCase() + reload.slice(1)
                   const cap = harnessCapabilities(agent)
@@ -418,6 +419,7 @@ export function Settings() {
                           <i className={`size-1.5 rounded-full ${cap.detected ? "bg-success" : cap.closed ? "bg-warning" : "bg-muted-foreground/40"}`} />
                           {cap.detected ? "Detected" : cap.closed ? "Can't open its folder" : "Not detected"}
                         </span>
+                        {formerly ? <span>Formerly {formerly}</span> : null}
                         {agent.command ? <span className="font-mono">· {agent.command}</span> : null}
                       </div>
                     </TableCell>
@@ -486,19 +488,19 @@ export function Settings() {
             <Setting title="Save agent drafts from your terminal" detail="Allow packdeck confirm in your terminal to save an agent’s build draft after you type its name. You can always save drafts in this app.">
               <PanelSwitch checked={typedName} label="Save agent drafts from your terminal" disabled={busy} onChange={() => void run(() => request("packdeck.setting.agentDraftSave", { mode: typedName ? "app" : "typed-name" }), "Saving setting")} />
             </Setting>
-            <Setting title="Grok Build deduplication" detail="Choose how Packdeck prevents Grok Build from double-loading Claude Code, Cursor, or shared .agents items.">
+            <Setting title={`${agentName("grok")} deduplication`} detail={`Choose how Packdeck prevents the ${agentName("grok")} from double-loading Claude Code, ${agentName("cursor")}, or shared .agents items.`}>
               <NativeSelect
-                aria-label="Grok deduplication mode"
+                aria-label={`${agentName("grok")} deduplication mode`}
                 size="sm"
                 value={grokDedupeMode}
                 disabled={busy}
                 onChange={(e) => {
                   const mode = e.target.value as "smart-omission" | "disable-compat"
-                  void run(() => request("packdeck.setting.grokDedupe", { mode }), "Saving Grok deduplication mode")
+                  void run(() => request("packdeck.setting.grokDedupe", { mode }), `Saving ${agentName("grok")} deduplication mode`)
                 }}
               >
                 <NativeSelectOption value="smart-omission">Per-agent omission (default)</NativeSelectOption>
-                <NativeSelectOption value="disable-compat">Disable Grok Claude/Cursor compat</NativeSelectOption>
+                <NativeSelectOption value="disable-compat">{`Stop ${agentName("grok")} reading Claude Code and ${agentName("cursor")} folders`}</NativeSelectOption>
               </NativeSelect>
             </Setting>
           </Card>

@@ -1,7 +1,7 @@
 // Pure, side-effect-free Coverage Matrix classification and row builder.
 // Kept free of DOM, React, and path-alias imports so bounded and property checks can test it directly.
 
-import { HARNESSES } from "../../../src/harness-registry.ts"
+import { HARNESSES, agentSearchWords } from "../../../src/harness-registry.ts"
 import type {
   AgentRecord,
   DuplicateStatus,
@@ -21,6 +21,7 @@ export type MatrixCellState =
   | "off-packdeck"
   | "off-external"
   | "quarantined"
+  | "on-elsewhere"
   | "stashed"
   | "shadowed"
   | "drifted"
@@ -108,10 +109,11 @@ export const MATRIX_STATE_RANK: Record<MatrixCellState, number> = {
   "off-packdeck": 5,
   "off-external": 6,
   stashed: 7,
-  quarantined: 8,
-  "needs-approval": 9,
-  enforced: 10,
-  refused: 11,
+  "on-elsewhere": 8,
+  quarantined: 9,
+  "needs-approval": 10,
+  enforced: 11,
+  refused: 12,
 }
 
 export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable">, { short: string; label: string }> = {
@@ -119,6 +121,7 @@ export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable"
   "off-packdeck": { short: "Off", label: "Off (Packdeck)" },
   "off-external": { short: "Ext off", label: "External off" },
   quarantined: { short: "Quar.", label: "Quarantined" },
+  "on-elsewhere": { short: "Still on", label: "Still on from another folder" },
   stashed: { short: "Stash", label: "Stashed" },
   shadowed: { short: "Shadow", label: "Shadowed" },
   drifted: { short: "Drift", label: "Drifted" },
@@ -145,7 +148,7 @@ function appliesToHarness(dup: DuplicateStatus | undefined, harness: HarnessId):
 
 function isSharedFolderState(rawStatus: string, mode?: string, detail?: string): boolean {
   if (rawStatus === "on" && mode === "quarantine" && detail?.startsWith("Moves shared folder")) return true
-  if (rawStatus === "quarantined" && Boolean(detail?.endsWith("(shared folder)"))) return true
+  if ((rawStatus === "quarantined" || rawStatus === "on-elsewhere") && Boolean(detail?.endsWith("(shared folder)"))) return true
   return false
 }
 
@@ -208,6 +211,16 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       state: "quarantined",
       label: MATRIX_STATE_META.quarantined.short,
       detail: sortedDetail || "Moved to quarantine by Packdeck",
+      canToggle: safeCanToggle,
+      ...(safeCanToggle ? { nextEnabled: true } : {}),
+      sharedFolder,
+    }
+  }
+  if (input.rawStatus === "on-elsewhere") {
+    return {
+      state: "on-elsewhere",
+      label: MATRIX_STATE_META["on-elsewhere"].short,
+      detail: sortedDetail || "Still loaded from another folder",
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
       sharedFolder,
@@ -392,6 +405,7 @@ export function matrixColumns(
 const ISSUE_STATES = new Set<MatrixCellState>([
   "off-external",
   "quarantined",
+  "on-elsewhere",
   "stashed",
   "shadowed",
   "drifted",
@@ -510,7 +524,7 @@ function hookRow(hook: HookRecord, labels: Record<string, string>): MatrixRow {
     name: hook.name,
     subtitle: `${hook.event} · ${hook.sourceKind}`,
     sourceKind: hook.sourceKind,
-    searchText: [hook.name, hook.event, hook.matcher, hook.kind, hook.packId, hook.relativePath, "hook", ...hook.harnesses, ...hook.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    searchText: [hook.name, hook.event, hook.matcher, hook.kind, hook.packId, hook.relativePath, "hook", ...hook.harnesses.flatMap(agentSearchWords), ...hook.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
     inspect: { kind: "hook", hookId: hook.id },
     ...(hook.sourceKind === "installed" && !hook.enforced ? { toggle: { kind: "hook" as const, id: hook.id } } : {}),
     cells,
@@ -538,7 +552,7 @@ function agentRow(agent: AgentRecord, labels: Record<string, string>): MatrixRow
     name: agent.name,
     subtitle: `${agent.agentKind === "persona" ? "Persona" : "Subagent"} · ${agent.sourceKind}`,
     sourceKind: agent.sourceKind,
-    searchText: [agent.name, agent.agentKind, agent.description ?? "", agent.model ?? "", agent.packId, "subagent agent", ...agent.harnesses, ...agent.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    searchText: [agent.name, agent.agentKind, agent.description ?? "", agent.model ?? "", agent.packId, "subagent agent", ...agent.harnesses.flatMap(agentSearchWords), ...agent.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
     inspect: { kind: "agent", agentId: agent.id },
     ...(agent.sourceKind === "installed" ? { toggle: { kind: "agent" as const, id: agent.id } } : {}),
     cells,
@@ -575,7 +589,7 @@ function mcpRow(
     name: mcp.name,
     subtitle: `${mcp.transport.toUpperCase()} · ${mcp.sourceKind}`,
     sourceKind: mcp.sourceKind,
-    searchText: [mcp.name, mcp.transport, mcp.host ?? "", mcp.packId, mcp.relativePath, "mcp server", ...mcp.harnesses, ...mcp.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    searchText: [mcp.name, mcp.transport, mcp.host ?? "", mcp.packId, mcp.relativePath, "mcp server", ...mcp.harnesses.flatMap(agentSearchWords), ...mcp.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
     inspect: { kind: "mcp", mcpId: mcp.id },
     ...(mcp.sourceKind === "installed" && !mcp.readOnlyReason ? { toggle: { kind: "mcp" as const, id: mcp.id } } : {}),
     cells,
@@ -604,7 +618,7 @@ function commandRow(cmd: SlashCommandRecord, labels: Record<string, string>): Ma
     name: cmd.slashName || cmd.name,
     subtitle: `${cmd.sourceKind}${cmd.skillCollision ? " · collides" : ""}`,
     sourceKind: cmd.sourceKind,
-    searchText: [cmd.name, cmd.slashName, cmd.description ?? "", cmd.packId, "command slash prompt", ...cmd.harnesses, ...cmd.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
+    searchText: [cmd.name, cmd.slashName, cmd.description ?? "", cmd.packId, "command slash prompt", ...cmd.harnesses.flatMap(agentSearchWords), ...cmd.harnesses.map((h) => labels[h] ?? h)].join(" ").toLowerCase(),
     inspect: { kind: "command", commandId: cmd.id },
     ...(cmd.sourceKind === "installed" ? { toggle: { kind: "command" as const, id: cmd.id } } : {}),
     cells,

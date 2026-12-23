@@ -5,6 +5,7 @@
 // returned or shown.
 import fs from "node:fs";
 import path from "node:path";
+import { agentName } from "./harness-registry.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { loadPacks, loadProfiles, loadState } from "./store.ts";
 import { assignmentValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
@@ -85,7 +86,7 @@ const MAX_DIR_ENTRIES = 500;
 const AGENT_LABELS: Record<NativePluginAgent, string> = {
   claude: "Claude Code",
   codex: "Codex",
-  grok: "Grok Build",
+  grok: agentName("grok"),
   antigravity: "Antigravity",
 };
 
@@ -834,7 +835,7 @@ function scanGrokPlugins(
   const configFile = path.join(grokHome, "config.toml");
   const configWarnings: string[] = [];
   const toml = safeLstat(configFile) ? safeReadToml(configFile, settingsBoundary, configWarnings, "config.toml") : null;
-  globalWarnings.push(...configWarnings.map((w) => `Grok Build: ${w}`));
+  globalWarnings.push(...configWarnings.map((w) => `${AGENT_LABELS.grok}: ${w}`));
   const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
   const disabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "disabled").map((item) => item.value) : []);
   const enabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "enabled").map((item) => item.value) : []);
@@ -844,13 +845,13 @@ function scanGrokPlugins(
   const folderMap = new Map<string, string>();
   if (safeLstat(pluginsDir)) {
     if (!insideBoundary(pluginsDir, grokHome)) {
-      globalWarnings.push("Grok Build: skipped plugins symlink outside GROK_HOME");
+      globalWarnings.push(`${AGENT_LABELS.grok}: skipped plugins symlink outside GROK_HOME`);
     } else {
       for (const entry of safeReadDir(pluginsDir)) {
         if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
         const folder = path.join(pluginsDir, entry.name);
         if (!insideBoundary(folder, pluginsDir)) {
-          globalWarnings.push(`Grok Build: skipped plugin symlink outside plugins/: ${entry.name}`);
+          globalWarnings.push(`${AGENT_LABELS.grok}: skipped plugin symlink outside plugins/: ${entry.name}`);
           continue;
         }
         folderMap.set(entry.name, folder);

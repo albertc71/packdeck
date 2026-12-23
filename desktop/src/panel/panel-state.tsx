@@ -966,9 +966,10 @@ function usePanelState() {
         const match = installed.find((item) => item.packId === pack && item.name === name && (!relativePath || item.relativePath === relativePath))
         const rel = relativePath ?? match?.relativePath ?? name
         const nextEnabled = !enabled(pack, name)
+        // For every agent: the desktop app reads this folder too, and one agent's switch would leave the skill on there.
         void run(
-          () => request("packdeck.installed.toggle", { pack, path: rel, harness: "grok", enabled: nextEnabled }),
-          `Switching ${name} ${nextEnabled ? "on" : "off"} for Grok Build`,
+          () => request("packdeck.installed.toggle", { pack, path: rel, enabled: nextEnabled }),
+          `Switching ${name} ${nextEnabled ? "on" : "off"}`,
         )
         return
       }

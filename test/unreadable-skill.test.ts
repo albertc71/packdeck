@@ -17,10 +17,11 @@ import { scratchFolder } from "./scratch-folder.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 
-function setup(t: TestContext) {
+// withDesktop is false where Claude Code must be the only reader of its folder, which the Grok Build desktop app reads too.
+function setup(t: TestContext, withDesktop = true) {
   const root = scratchFolder(t, "packdeck-unreadable-");
   const homes = defaultHomes(root);
-  for (const home of [homes.packdeck, homes.claude, homes.codex, homes.cursor!]) fs.mkdirSync(home, { recursive: true });
+  for (const home of [homes.packdeck, homes.claude, homes.codex, ...(withDesktop ? [homes.cursor!] : [])]) fs.mkdirSync(home, { recursive: true });
   const rootPath = (id: string) => homes.skillRoots.find((item) => item.id === id)!.path;
   const write = (file: string, text: string) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -152,7 +153,7 @@ test("other skills, profiles and All off still switch beside a SKILL.md that can
 });
 
 test("a skill whose SKILL.md cannot be read is not counted as loaded, and does not replace or repeat a readable one", { skip: readsEverything }, (t) => {
-  const { homes, engine, rootPath, skill } = setup(t);
+  const { homes, engine, rootPath, skill } = setup(t, false);
   const workspace = path.join(homes.userHome!, "web-shop");
   const files = [
     skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests"),
@@ -199,7 +200,7 @@ test("packdeck blind-spots and packdeck scan name a SKILL.md they cannot read an
   const audit = run("blind-spots");
   assert.equal(audit.status, 0, audit.stderr);
   assert.ok(audit.stdout.includes(`${file}: Could not read SKILL.md: `), audit.stdout);
-  assert.match(audit.stdout, /Claude Code.*\n.*deploy-checks/);
+  assert.match(audit.stdout, /Claude Code does not read .*deploy-checks/);
 
   const scan = run("scan");
   assert.equal(scan.status, 0, scan.stderr);

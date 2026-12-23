@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { agentName } from "../src/harness-registry.ts";
 import { indexSkillSwitches } from "../desktop/src/panel/skill-switches.ts";
 import type { HarnessId, InstalledSkill, HarnessSkillStateKind } from "../desktop/src/panel/model.ts";
 import { openEngine } from "../src/engine.ts";
@@ -14,6 +15,8 @@ import { createSnapshotHolder } from "../src/snapshot-parts.ts";
 import { INSTALLED_AUTHOR, loadPack, savePack } from "../src/store.ts";
 import type { SkillRecord } from "../src/types.ts";
 import { chooseFilter, setup, waitForDom, waitForResults, openAgentSwitches } from "./panel-setup.ts";
+
+const GROK = agentName("grok");
 
 // A standard Windows account cannot make file links; the linked pack.json cases then go and the rest still run.
 function canLinkFiles(t: TestContext, root: string): boolean {
@@ -323,9 +326,9 @@ async function largePanel(t: TestContext, audits = 58) {
   add("installed:codex", "first-copy", "tdd");
   add("installed:codex", "second-copy", "tdd");
   add("matt", "skills/grill-with-docs", "grill-with-docs");
-  add("matt", "skills/tdd", "tdd", "Toggle tdd, also tdd in pstack for Claude, Antigravity and Grok");
+  add("matt", "skills/tdd", "tdd", `Toggle tdd, also tdd in pstack for Claude, Antigravity and ${GROK}`);
   add("pstack", "skills/blast-radius", "blast-radius");
-  add("pstack", "skills/tdd", "tdd", "Toggle tdd, also tdd in matt for Claude, Antigravity and Grok");
+  add("pstack", "skills/tdd", "tdd", `Toggle tdd, also tdd in matt for Claude, Antigravity and ${GROK}`);
 
   type Snapshot = ReturnType<ReturnType<typeof createPanelRequests>["packdeck.snapshot"]>;
   let snapshot!: Snapshot;
@@ -1185,7 +1188,7 @@ test("a seven-agent folder reserves space for every agent it names in both layou
   for (const grid of [true, false]) {
     if (!grid) button("Compact List").click();
     const shared = results.querySelector<HTMLElement>('[data-skill-key="installed:agents:check-api-compatibility-before-release"]')!;
-    assert.deepEqual([...shared.querySelectorAll('[data-slot="badge"]')].map((node) => node.textContent), ["Codex off", "Grok off", "Pi off"]);
+    assert.deepEqual([...shared.querySelectorAll('[data-slot="badge"]')].map((node) => node.textContent), ["Codex off", `${GROK} off`, "Pi off"]);
     assert.match(shared.textContent!, /4\/7 on/);
     const height = () => grid ? results.querySelector<HTMLElement>('[role="row"]')!.style.height
       : results.querySelector("table")!.style.getPropertyValue("--skill-height");
@@ -1200,7 +1203,7 @@ test("a seven-agent folder reserves space for every agent it names in both layou
   }
   const { switches } = await openAgentSwitches(doc, results.querySelector('[data-skill-key="installed:agents:check-api-compatibility-before-release"]')!);
   assert.deepEqual(switches().map((node) => node.getAttribute("aria-label")!.split(". ")[0]!.split(" for ")[1]), [
-    "Codex", "Antigravity", "Grok", "Pi", "Copilot", "Kimi", "OpenCode",
+    "Codex", "Antigravity", GROK, "Pi", "Copilot", "Kimi", "OpenCode",
   ]);
   assert.deepEqual(switches().filter((node) => /moves a shared folder\. Moves shared folder; also turns off /.test(node.getAttribute("aria-label")!)).map((node) => node.getAttribute("aria-label")!.split(". ")[0]!.split(" for ")[1]),
     ["Antigravity", "Copilot", "Kimi", "OpenCode"], "a switch that moves the folder names the agents it reaches");

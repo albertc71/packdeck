@@ -12,6 +12,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 
+import { agentName, agentSearchWords } from "../../../src/harness-registry"
 import type { NativePluginAgent, NativePluginRecord, NativePluginReport, NativePluginState } from "../../../src/native-plugins"
 import { request } from "./model"
 import { usePanel } from "./panel-state"
@@ -20,7 +21,7 @@ const AGENT_FILTER_OPTIONS: Array<[NativePluginAgent | "all", string]> = [
   ["all", "All agents"],
   ["claude", "Claude Code"],
   ["codex", "Codex"],
-  ["grok", "Grok Build"],
+  ["grok", agentName("grok")],
   ["antigravity", "Antigravity"],
 ]
 
@@ -240,6 +241,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           p.name,
           p.pluginId,
           p.agentLabel,
+          ...agentSearchWords(p.agent),
           p.marketplace ?? "",
           p.description ?? "",
           p.installPath ?? "",
@@ -272,7 +274,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           Read-only
         </Badge>
         <div className="min-w-0 flex-1 text-xs text-muted-foreground">
-          Lists installed native plugins across Claude Code, Codex, Grok Build, and Antigravity. Packdeck never runs any agent install command and never shows or returns MCP secret values.
+          {`Lists installed native plugins across Claude Code, Codex, ${agentName("grok")}, and Antigravity.`} Packdeck never runs any agent install command and never shows or returns MCP secret values.
         </div>
       </div>
 
@@ -376,7 +378,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
                   </EmptyTitle>
                   <EmptyDescription>
                     {data.plugins.length === 0
-                      ? "Packdeck scanned Claude Code, Codex, Grok Build, and Antigravity plugin folders and settings without making any changes."
+                      ? `Packdeck scanned Claude Code, Codex, ${agentName("grok")}, and Antigravity plugin folders and settings without making any changes.`
                       : onlyPackdeckExists
                         ? `Only ${data.summary.packdeckGenerated} Packdeck-generated plugin${data.summary.packdeckGenerated === 1 ? " was" : "s were"} found. Toggle below to view them.`
                         : "Adjust your search or filters to see other installed plugins."}

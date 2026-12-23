@@ -15,6 +15,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 
+import { agentSearchWords } from "../../../src/harness-registry"
 import type { DriftStatus, InstructionDriftPair, InstructionFileRecord, InstructionsDriftReport } from "../../../src/instructions-drift"
 import { SideBySideTable, SideBySideWhole } from "./diff-view"
 import { request } from "./model"
@@ -226,7 +227,7 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
           file.displayPath,
           file.stem,
           file.frontmatter?.description ?? "",
-          ...file.loadedBy.map((t) => `${t.id} ${t.label} ${t.note ?? ""}`),
+          ...file.loadedBy.map((t) => `${agentSearchWords(t.id).join(" ")} ${t.label} ${t.note ?? ""}`),
         ].join(" ").toLowerCase()
         if (!hay.includes(q)) return false
       }

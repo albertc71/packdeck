@@ -6,7 +6,7 @@ import path from "node:path";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { HARNESSES } from "./harness-registry.ts";
+import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
@@ -1098,6 +1098,8 @@ export function selectHarnessDedupe(
   const omissions: DedupeOmission[] = [];
   const warnings: DedupeWarning[] = [];
 
+  const everyCopy = harnessSpec(harness)?.loadsEveryCopy;
+
   const rootOrderFor = (kind: DedupeKind): string[] =>
     kind === "skill" ? reads.skills : kind === "hook" ? reads.hooks : reads.agents;
 
@@ -1160,6 +1162,25 @@ export function selectHarnessDedupe(
             sameRealPath: true,
             detail: `${item.path} and ${realPrior.path} resolve to the same path`,
           });
+        }
+
+        if (everyCopy && kind === "skill") {
+          // Folders that resolve to one place load once; any other copy loads as well, whatever holds its name already.
+          if (realPrior) continue;
+          if (namePrior) {
+            activeDuplicates.push({
+              classification: "active-duplicate",
+              harness,
+              kind,
+              name: item.name,
+              items: [namePrior, item],
+              sameContent: namePrior.identity.sha256 === item.identity.sha256,
+              sameRealPath: false,
+              detail: `${agentName(harness)} loads every copy of a skill: ${item.name} loads from ${namePrior.root} and from ${item.root}`,
+            });
+            activeForKind.push(item);
+            continue;
+          }
         }
 
         if (namePrior) {
@@ -1810,9 +1831,10 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         const rootSpec = homes.skillRoots.find((r) => r.id === view.rootId);
         const identity = canonicalSkillIdentity(view.directory, warnings, view.harnesses[0], rootSpec?.path);
         if (!identity) continue;
-        const disabledIn = view.states
+        const passedOver = HARNESSES.filter((spec) => !loadsSkillAt(spec.id, view.rootId, view.relativePath)).map((spec) => spec.id);
+        const disabledIn = [...passedOver, ...view.states
           .filter((state) => state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined")
-          .map((state) => state.harness);
+          .map((state) => state.harness)];
         items.push({
           id: `root:${view.rootId}:skill:${view.relativePath}`,
           kind: "skill",
@@ -1984,7 +2006,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
       code: "grok-compat-agents",
       harness: "grok",
       path: path.join(homes.claude, "agents"),
-      message: "Grok Build may still load ~/.claude/agents even when [compat.claude] agents = false; Packdeck omits matching plugin agents for Grok",
+      message: `${agentName("grok")} may still load ~/.claude/agents even when [compat.claude] agents = false; Packdeck omits matching plugin agents for it`,
     });
   }
 
@@ -2830,13 +2852,13 @@ export function runDedupeCheck(
         code: "grok-foreign-plugin",
         harness: "grok",
         path: path.join(homes.grok, "plugins", fallback.slug),
-        message: `Grok Build has an unmanaged plugin folder for ${fallback.slug}; Packdeck left it and its toggle untouched`,
+        message: `${agentName("grok")} has an unmanaged plugin folder for ${fallback.slug}; Packdeck left it and its toggle untouched`,
       });
     } else if (fallback.leaked) {
       warnings.push({
         code: "claude-fallback-plugin",
         harness: "grok",
-        message: `Grok Build can fall through to Claude Code plugin ${fallback.slug}; run packdeck dedupe --fix to explicitly disable it in Grok config.toml`,
+        message: `${agentName("grok")} can fall through to Claude Code plugin ${fallback.slug}; run packdeck dedupe --fix to explicitly disable it in ~/.grok/config.toml`,
       });
     }
   }
@@ -2877,7 +2899,7 @@ export function runDedupeCheck(
         code: "grok-compat-drift",
         harness: "grok",
         path: grokConfig,
-        message: `Grok config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; run packdeck dedupe --fix`,
+        message: `~/.grok/config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; run packdeck dedupe --fix`,
       });
     }
   }

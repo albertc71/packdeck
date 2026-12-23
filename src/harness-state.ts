@@ -1,6 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { HARNESSES } from "./harness-registry.ts";
+import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
@@ -105,11 +106,11 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
   const nestedParents = nestedSkillParents(skills);
   const rootById = new Map(homes.skillRoots.map((r) => [r.id, r]));
 
-  return skills.map((skill) => {
+  const views = skills.map((skill): InstalledSkillView => {
     const rel = skill.relativePath ?? path.basename(skill.directory);
     const meta = skillRootMeta(skill);
     const root = rootById.get(meta.rootId);
-    const harnesses = (root?.harnesses ?? meta.harnesses).filter((id) => !unavailable.has(id));
+    const harnesses = (root?.harnesses ?? meta.harnesses).filter((id) => !unavailable.has(id) && loadsSkillAt(id, meta.rootId, rel));
     const configHarnesses = (root?.configHarnesses ?? meta.configHarnesses).filter((id) => !unavailable.has(id));
     const folderName = skill.folderName ?? path.basename(skill.directory);
     const key = skillKey(skill.packId, rel);
@@ -152,6 +153,41 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
       ...(hasNested ? { hasNested: true } : {}),
     };
   });
+  markOnElsewhere(views, homes);
+  return views;
+}
+
+// Moving one copy away switches a skill off only for an agent that has no other copy left to load, so an agent that still
+// reads one in another folder is shown as having the skill on. Putting the moved copy back stays possible.
+function markOnElsewhere(views: InstalledSkillView[], homes: Homes): void {
+  if (!views.some((view) => view.quarantined)) return;
+  const left = new Map<string, InstalledSkillView[]>();
+  for (const view of views) {
+    if (view.quarantined) continue;
+    const name = view.name.toLowerCase();
+    left.set(name, [...(left.get(name) ?? []), view]);
+  }
+  for (const view of views) {
+    if (!view.quarantined) continue;
+    const others = left.get(view.name.toLowerCase()) ?? [];
+    view.states = view.states.map((state) => {
+      const copy = others.find((other) => other.states.some((s) => s.harness === state.harness && !s.status.startsWith("off-")));
+      if (!copy) return state;
+      const where = shownRoot(copy.rootId, homes);
+      return {
+        ...state,
+        status: "on-elsewhere",
+        detail: `Still loads the copy in ${where}; this one is moved away${view.harnesses.length > 1 ? " (shared folder)" : ""}`,
+      };
+    });
+  }
+}
+
+function shownRoot(rootId: string, homes: Homes): string {
+  const root = homes.skillRoots.find((item) => item.id === rootId)?.path;
+  if (!root) return rootId;
+  const relative = path.relative(homes.userHome ?? os.homedir(), root);
+  return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? `~/${relative.split(path.sep).join("/")}` : root;
 }
 
 function evaluateHarnessState(ctx: {
@@ -280,13 +316,13 @@ function evaluateHarnessState(ctx: {
       return {
         harness,
         status: ours ? "off-packdeck" : "off-external",
-        detail: ours ? "Disabled in Grok config.toml" : "Disabled externally in Grok config.toml",
+        detail: ours ? "Disabled in ~/.grok/config.toml" : "Disabled externally in ~/.grok/config.toml",
         canToggle: true,
         mode: "config",
       };
     }
     if (named(ctx.grokDisabled.ignored) || named(ctx.grokDisabled.disabled)) {
-      return { harness, status: "off-external", detail: "Disabled in Grok config.toml", canToggle: false };
+      return { harness, status: "off-external", detail: "Disabled in ~/.grok/config.toml", canToggle: false };
     }
     if (usesConfig) return { harness, status: "on", canToggle: true, mode: "config" };
   }

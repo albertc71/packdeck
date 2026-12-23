@@ -5,7 +5,7 @@ import { scanAgents } from "./agents.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { HARNESSES, reloadLine } from "./harness-registry.ts";
+import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
@@ -27,6 +27,8 @@ export const WORKSPACE_OVERRIDE_DIRS = [
   ".cursor",
   ".github/skills",
   ".opencode",
+  ".codex",
+  ".grok",
 ] as const;
 
 export const TOKEN_METHOD =
@@ -46,15 +48,18 @@ const WORKSPACE_PRECEDENCE: Record<HarnessId, readonly string[]> = {
   copilot: [".github/skills", ".agents"],
   kimi: [".agents", ".claude"],
   opencode: [".opencode", ".agents"],
-  cursor: [".cursor"],
+  cursor: [".cursor", ".claude", ".codex", ".grok", ".agents"],
 };
 
 const WORKSPACE_SKILL_READERS: Record<(typeof WORKSPACE_OVERRIDE_DIRS)[number], HarnessId[]> = {
-  ".claude": ["claude", "grok", "kimi"],
-  ".agents": ["codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode"],
+  ".claude": ["claude", "grok", "kimi", "cursor"],
+  ".agents": ["codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode", "cursor"],
   ".cursor": ["cursor", "grok"],
   ".github/skills": ["copilot"],
   ".opencode": ["opencode"],
+  // Only the reader seen loading a project's skills from these is listed.
+  ".codex": ["cursor"],
+  ".grok": ["cursor"],
 };
 
 const WORKSPACE_CONFIG_READERS: Record<string, HarnessId[]> = {
@@ -80,6 +85,15 @@ function installedSkillRank(harness: HarnessId, rootIndex: number): number {
   return harness === "claude" ? 15 + rootIndex : 20 + rootIndex;
 }
 
+function besideOthers(harness: HarnessId, directory: string): { loadsBeside?: string } {
+  if (!harnessSpec(harness)?.loadsEveryCopy) return {};
+  try {
+    return { loadsBeside: fs.realpathSync(directory) };
+  } catch {
+    return { loadsBeside: directory };
+  }
+}
+
 function workspaceConfigRank(harness: HarnessId, relDir: string): number {
   const order = WORKSPACE_PRECEDENCE[harness];
   const idx = order ? order.indexOf(relDir) : -1;
@@ -101,6 +115,8 @@ export interface RawLoadoutEntry {
   ineligibleResolution?: "disabled" | "needs-approval" | "refused";
   statusDetail?: string;
   contentHash?: string;
+  // Set for an agent that loads every same-named copy: the folder's real place, since one reached twice loads once.
+  loadsBeside?: string;
   costKind: LoadoutCostKind;
   descriptionBytes: number;
   descriptionTokens: number;
@@ -368,6 +384,7 @@ function compareRawCandidates(a: RawLoadoutEntry, b: RawLoadoutEntry): number {
 // - Skills/agents: higher-precedence non-profile roots shadow same-name lower-precedence roots.
 //   A profile copy sharing a name with a non-profile winner is shadowed only when content matches
 //   (dedupe omits identical copies); different-content profile copies both load as duplicate.
+// - An agent that loads every copy has no shadowed skills: each folder in a different place loads.
 export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): LoadoutEntry[] {
   const byKey = new Map<string, RawLoadoutEntry[]>();
   for (const item of rawEntries) {
@@ -384,8 +401,25 @@ export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): L
 
     if (winner) {
       resolved.push(toResolvedEntry(winner, "active", true));
+      const loadedPlaces = new Set([winner.loadsBeside]);
       for (let i = 1; i < eligible.length; i++) {
         const candidate = eligible[i];
+        if (candidate.loadsBeside !== undefined) {
+          if (loadedPlaces.has(candidate.loadsBeside)) {
+            resolved.push(
+              toResolvedEntry(candidate, "shadowed", false, {
+                winnerId: winner.id,
+                shadowedBy: winner.sourceLabel,
+                winnerReason: "Links to a folder already loaded, which loads once",
+              }),
+            );
+          } else {
+            loadedPlaces.add(candidate.loadsBeside);
+            const winnerReason = `This agent loads every copy, so it loads beside ${winner.sourceLabel}`;
+            resolved.push(toResolvedEntry({ ...candidate, statusDetail: winnerReason }, "duplicate", true, { winnerId: winner.id, winnerReason }));
+          }
+          continue;
+        }
         if (winner.kind === "hook") {
           resolved.push(
             toResolvedEntry(candidate, "duplicate", true, {
@@ -840,6 +874,7 @@ function scanWorkspaceOverrides(
         const fallback = path.basename(dir);
         const costs = readSkillCost(found.file, fallback, "workspace");
         for (const harness of readers) {
+          if (!loadsSkillAt(harness, relDir.slice(1), rel)) continue;
           pushToMap(entriesByHarness, harness, {
             id: `ws:${harness}:skill:${relDir}:${rel}`,
             identityKey: `skill:${costs.name.toLowerCase()}`,
@@ -854,6 +889,7 @@ function scanWorkspaceOverrides(
             eligible: !costs.unreadable,
             ...(costs.unreadable ? { ineligibleResolution: "disabled" as const, statusDetail: "SKILL.md could not be read" } : {}),
             contentHash: costs.contentHash,
+            ...besideOthers(harness, dir),
             costKind: "prompt-description",
             descriptionBytes: costs.descriptionBytes,
             descriptionTokens: costs.descriptionTokens,
@@ -1609,6 +1645,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
         eligible,
         ...(!eligible ? { ineligibleResolution: "disabled" as const, statusDetail: state.detail ?? state.status } : state.detail ? { statusDetail: state.detail } : {}),
         contentHash: costs.contentHash,
+        ...besideOthers(harness, skill.directory),
         costKind: "prompt-description",
         descriptionBytes: costs.descriptionBytes,
         descriptionTokens: costs.descriptionTokens,
@@ -1790,7 +1827,7 @@ export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): 
     lines.push(`Workspace: ${report.workspace.path} (${report.workspace.detectedDirs.length ? report.workspace.detectedDirs.join(", ") : "no override folders found"})`);
   }
   const agents = agentFilter
-    ? report.agents.filter((a) => a.harness === agentFilter || a.short.toLowerCase() === agentFilter.toLowerCase())
+    ? report.agents.filter((a) => isAgentNamed(a.harness, agentFilter))
     : report.agents.filter((a) => a.folderFound || a.folderClosed || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.entries.length > 0);
   if (agents.length === 0) {
     lines.push("No matching agents with detected folders or loaded items.");

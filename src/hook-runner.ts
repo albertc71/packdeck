@@ -7,6 +7,7 @@ import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { agentName } from "./harness-registry.ts";
 import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
@@ -20,6 +21,8 @@ import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, 
 import { parseTomlHooks } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { Homes, HookKind, HookRecord } from "./types.ts";
+
+const DESKTOP = agentName("cursor");
 
 export const HOOK_DIALECTS = ["claude", "grok", "antigravity", "codex", "cursor", "copilot"] as const;
 export type HookDialect = (typeof HOOK_DIALECTS)[number];
@@ -571,8 +574,8 @@ export function buildHookStdinPreset(
       return {
         dialect,
         event: canonicalEvent,
-        label: "Cursor afterShellExecution",
-        description: "After a Cursor shell command completes",
+        label: `${DESKTOP} afterShellExecution`,
+        description: `After a ${DESKTOP} shell command completes`,
         payload: { ...common, command: "echo hello", output: "hello\n", duration: 12 },
       };
     }
@@ -580,8 +583,8 @@ export function buildHookStdinPreset(
       return {
         dialect,
         event: canonicalEvent,
-        label: "Cursor beforeReadFile",
-        description: "Before Cursor reads a file",
+        label: `${DESKTOP} beforeReadFile`,
+        description: `Before ${DESKTOP} reads a file`,
         payload: { ...common, file_path: path.join(cwd, "sample.txt"), content: "hello\n" },
       };
     }
@@ -589,8 +592,8 @@ export function buildHookStdinPreset(
       return {
         dialect,
         event: canonicalEvent,
-        label: "Cursor afterFileEdit",
-        description: "After Cursor edits a file",
+        label: `${DESKTOP} afterFileEdit`,
+        description: `After ${DESKTOP} edits a file`,
         payload: {
           ...common,
           file_path: path.join(cwd, "sample.txt"),
@@ -602,8 +605,8 @@ export function buildHookStdinPreset(
       return {
         dialect,
         event: canonicalEvent,
-        label: "Cursor beforeMCPExecution",
-        description: "Before Cursor calls an MCP tool",
+        label: `${DESKTOP} beforeMCPExecution`,
+        description: `Before ${DESKTOP} calls an MCP tool`,
         payload: { ...common, tool_name: toolName, tool_input: toolInput },
       };
     }
@@ -611,8 +614,8 @@ export function buildHookStdinPreset(
       return {
         dialect,
         event: canonicalEvent,
-        label: "Cursor beforeSubmitPrompt",
-        description: "Before submitting a prompt in Cursor",
+        label: `${DESKTOP} beforeSubmitPrompt`,
+        description: `Before submitting a prompt in ${DESKTOP}`,
         payload: { ...common, prompt: "Inspect the workspace." },
       };
     }
@@ -620,16 +623,16 @@ export function buildHookStdinPreset(
       return {
         dialect,
         event: canonicalEvent,
-        label: "Cursor stop",
-        description: "When a Cursor agent run stops",
+        label: `${DESKTOP} stop`,
+        description: `When a ${DESKTOP} agent run stops`,
         payload: { ...common, status: "completed" },
       };
     }
     return {
       dialect,
       event: canonicalEvent,
-      label: `Cursor ${canonicalEvent}`,
-      description: "Before Cursor runs a shell command",
+      label: `${DESKTOP} ${canonicalEvent}`,
+      description: `Before ${DESKTOP} runs a shell command`,
       payload: { ...common, command: "echo hello" },
     };
   }
@@ -714,7 +717,7 @@ export function buildHookStdinPreset(
     ...(dialect === "grok" ? { workspace_root: cwd } : {}),
     hook_event_name: canonicalEvent,
   };
-  const labelPrefix = dialect === "grok" ? "Grok Build" : dialect === "codex" ? "Codex" : "Claude Code";
+  const labelPrefix = dialect === "grok" ? agentName("grok") : dialect === "codex" ? "Codex" : "Claude Code";
 
   if (canonicalEvent === "PostToolUse") {
     return {
@@ -2512,8 +2515,8 @@ function parseCursorJson(
       kind: "invalid-json",
       blocksAction: base.failPolicy === "fail-closed",
       parsedJson: obj,
-      parseError: "Cursor hook permission/decision must be a string",
-      reason: "Cursor hook permission/decision must be a string.",
+      parseError: `${DESKTOP} hook permission/decision must be a string`,
+      reason: `${DESKTOP} hook permission/decision must be a string.`,
       ...messages,
     };
   }
@@ -2525,12 +2528,12 @@ function parseCursorJson(
       kind: "invalid-json",
       blocksAction: base.failPolicy === "fail-closed",
       parsedJson: obj,
-      parseError: `Unrecognized Cursor permission "${rawPerm}"`,
-      reason: `Unrecognized Cursor hook permission "${rawPerm}".`,
+      parseError: `Unrecognized ${DESKTOP} permission "${rawPerm}"`,
+      reason: `Unrecognized ${DESKTOP} hook permission "${rawPerm}".`,
     };
   }
   if (rawPerm === "deny" || rawPerm === "block") {
-    return { ...base, kind: "deny", blocksAction: true, reason: reason ?? "Denied by Cursor hook.", ...messages, parsedJson: obj };
+    return { ...base, kind: "deny", blocksAction: true, reason: reason ?? `Denied by ${DESKTOP} hook.`, ...messages, parsedJson: obj };
   }
   if (rawPerm === "ask") {
     return { ...base, kind: "ask", blocksAction: false, reason: reason ?? "Hook requested user confirmation.", ...messages, parsedJson: obj };
@@ -2547,7 +2550,7 @@ function parseCursorJson(
       kind: "rewrite",
       blocksAction: false,
       updatedInput,
-      reason: reason ?? "Cursor hook rewrote tool input.",
+      reason: reason ?? `${DESKTOP} hook rewrote tool input.`,
       ...messages,
       parsedJson: obj,
     };
@@ -2562,13 +2565,13 @@ function parseCursorJson(
       kind: "inject",
       blocksAction: false,
       injectedContext: injected,
-      reason: reason ?? "Cursor hook injected context.",
+      reason: reason ?? `${DESKTOP} hook injected context.`,
       ...messages,
       parsedJson: obj,
     };
   }
 
-  return { ...base, kind: "allow", blocksAction: false, reason: reason ?? "Allowed by Cursor hook.", ...messages, parsedJson: obj };
+  return { ...base, kind: "allow", blocksAction: false, reason: reason ?? `Allowed by ${DESKTOP} hook.`, ...messages, parsedJson: obj };
 }
 
 function parseCopilotJson(

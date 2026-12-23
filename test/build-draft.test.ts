@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { agentName } from "../src/harness-registry.ts";
 import { checkBuild, stageImprove, validateBuild } from "../src/build-draft.ts";
 import { engineFromEnv, type SendRecord } from "../src/engine.ts";
 import { finishRequest } from "../src/draft-requests.ts";
@@ -744,7 +745,7 @@ test("a review request shares the chosen skills' files in full, leaves out crede
   assert.doesNotMatch(security.prompt.text, /Left out of the selection|skills\/drafts|sk-ant-|NOTES_TOKEN/);
 
   const compatibility = engine.draftRequest(staged.id, undefined, { review: "compatibility" }) as Request;
-  assert.match(compatibility.prompt.text, /work in each of these agents: Claude Code, Codex, Antigravity, Grok Build\./);
+  assert.match(compatibility.prompt.text, new RegExp(`work in each of these agents: Claude Code, Codex, Antigravity, ${agentName("grok")}\\.`));
 
   const reply = JSON.stringify({ findings: [{ file: "skills/notes/SKILL.md", line: 3, severity: "blocker", rule: "home-path", message: "Writes into the home folder." }] });
   const checked = engine.check(staged.id, { kind: "security", reply }) as { blocked: boolean; aiFindings: { rule: string; severity: string }[] };
@@ -1631,7 +1632,7 @@ test("the build prompt and request steps work from the packdeck command", (t) =>
   const id = JSON.parse(staged.stdout).id;
   const request = run(env, "request", id);
   assert.equal(request.status, 0, request.stderr);
-  assert.match(request.stdout, /^You are writing a new agent plugin for these agents: Claude Code, Grok Build\. Packdeck saves it in the person's library, switched off; it does not install or turn on any part of it\./);
+  assert.match(request.stdout, new RegExp(`^You are writing a new agent plugin for these agents: Claude Code, ${agentName("grok")}\\. Packdeck saves it in the person's library, switched off; it does not install or turn on any part of it\\.`));
   assert.match(request.stderr, new RegExp(`packdeck validate ${id} --draft <file>`));
   // The request also names the Send that would send it instead, bound to the request by its sha256.
   const built = JSON.parse(run(env, "request", id, "--json").stdout) as { sha256: string; prompt: { text: string } };

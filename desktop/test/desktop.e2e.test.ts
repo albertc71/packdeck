@@ -21,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import fuses from "@electron/fuses";
 import fuseConstants from "@electron/fuses/dist/constants.js";
 import { chromium, type Browser, type Locator, type Page } from "playwright-core";
+import { agentName } from "../../src/harness-registry.ts";
 import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
 import { findAgy } from "../../src/antigravity.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
@@ -1589,7 +1590,7 @@ journey("with a short inherited PATH the app finds git and agent commands throug
     "Claude Code: run /reload-plugins",
     "Codex: start a new session",
     "Antigravity: start a new conversation",
-    "Grok Build: start a new session",
+    `${agentName("grok")}: start a new session`,
   ]);
   assert.match(await page.locator("#messages .notice:not(.info):not(.warn):not(.error)").innerText(), /Codex: (installed|reported installing) pd-daily/);
   const agents = fs.readFileSync(path.join(root, "agents.log"), "utf8");
@@ -4133,7 +4134,7 @@ test("Skills, Hooks, and Agents hub with harness icons, deduplicate, hash-bound 
   env.TEST_SECRET_API_KEY = "secret-e2e-must-scrub";
   env.PACKDECK_JOB_RESULT = "internal-job-var-always-blocked";
   env.PATH = `${env.PATH}${path.delimiter}${path.dirname(process.execPath)}`;
-  // Keep Cursor absent so Settings contrasts Detected vs Not detected.
+  // Keep the Grok Build desktop app absent so Settings contrasts Detected vs Not detected.
   env.PACKDECK_CURSOR_HOME = path.join(root, "cursor-absent");
   env.PACKDECK_CURSOR_SKILLS = path.join(root, "cursor-absent", "skills");
   env.PACKDECK_CURSOR_SYSTEM_SKILLS = path.join(root, "cursor-absent", "skills-cursor");
@@ -4250,7 +4251,7 @@ if (payload.includes("rm -rf")) {
   }
   assert.match(await agentsPanel.locator('[data-settings-agent="cursor"]').innerText(), /Not detected/);
   await openAdvancedSettings(page);
-  const grokDedupeSelect = page.getByLabel("Grok deduplication mode");
+  const grokDedupeSelect = page.getByLabel(`${agentName("grok")} deduplication mode`);
   await grokDedupeSelect.selectOption("disable-compat");
   await idle(page);
   await grokDedupeSelect.selectOption("smart-omission");

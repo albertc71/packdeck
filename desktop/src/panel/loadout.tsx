@@ -35,6 +35,7 @@ import type {
   LoadoutReport,
   LoadoutResolution,
 } from "../../../src/loadout"
+import { agentSearchWords, harnessSpec } from "../../../src/harness-registry"
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
 
@@ -50,7 +51,7 @@ const KIND_META: Record<LoadoutItemKind, { label: string; short: string; Icon: R
 }
 
 const ALL_KINDS: LoadoutItemKind[] = ["skill", "hook", "agent", "mcp", "command"]
-const WORKSPACE_DIRS = [".claude", ".agents", ".cursor", ".github/skills", ".opencode"] as const
+const WORKSPACE_DIRS = [".claude", ".agents", ".cursor", ".github/skills", ".opencode", ".codex", ".grok"] as const
 
 function fmtBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
@@ -166,10 +167,11 @@ export function Loadout() {
   const filteredEntries = React.useMemo(() => {
     if (!activeAgent) return []
     const q = search.trim().toLowerCase()
+    const named = agentSearchWords(activeAgent.harness).some((word) => word.toLowerCase().includes(q))
     return activeAgent.entries.filter((entry) => {
       if (kindFilter !== "all" && entry.kind !== kindFilter) return false
       if (!matchesStatusFilter(entry, statusFilter)) return false
-      if (!q) return true
+      if (!q || named) return true
       return [
         entry.name,
         entry.kind,
@@ -198,7 +200,7 @@ export function Loadout() {
             <InputGroupInput
               id="loadout-workspace-input"
               aria-label="Workspace folder for read-only override preview"
-              placeholder="Optional workspace folder (.claude, .agents, .cursor, .github/skills, .opencode)"
+              placeholder="Optional workspace folder (.claude, .agents, .cursor, .codex, .grok, .github/skills, .opencode)"
               className="font-mono text-xs"
               value={workspaceInput}
               onChange={(e) => setWorkspaceInput(e.target.value)}
@@ -399,9 +401,10 @@ export function Loadout() {
                     ))}
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">
+                    {harnessSpec(activeAgent.harness)?.formerly ? `Formerly ${harnessSpec(activeAgent.harness)!.formerly} · ` : null}
                     {activeAgent.reloadDetail}
                     {activeAgent.harness === "grok" && activeAgent.workspaceDirsRead.includes(".cursor")
-                      ? " · Grok Build also reads .cursor overrides."
+                      ? ` · ${activeAgent.display} also reads .cursor overrides.`
                       : null}
                   </p>
                 </div>
