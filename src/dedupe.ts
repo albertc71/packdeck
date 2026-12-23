@@ -9,7 +9,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES } from "./harness-registry.ts";
 import { isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
-import { buildInstalledInventory, normalizePath } from "./harness-state.ts";
+import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
 import { gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { discoverSkills } from "./skills.ts";
@@ -1736,8 +1736,9 @@ function extractTomlHooks(
   }
 }
 
-export function scanRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, grokCompatOverride?: GrokCompatState): RootScan {
-  if (!sharedReads) return readRootItems(homes, home, grokMode, grokCompatOverride);
+// readSettings is given by apply before it writes the agents' settings, and gives what they will hold.
+export function scanRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, grokCompatOverride?: GrokCompatState, readSettings?: SettingsReader): RootScan {
+  if (!sharedReads || readSettings) return readRootItems(homes, home, grokMode, grokCompatOverride, readSettings);
   const key = JSON.stringify([homes, home, grokMode, grokCompatOverride]);
   let scan = sharedReads.scans.get(key);
   if (!scan) sharedReads.scans.set(key, scan = readRootItems(homes, home, grokMode, grokCompatOverride));
@@ -1745,7 +1746,7 @@ export function scanRootItems(homes: Homes, home: string, grokMode: GrokDedupeMo
   return { ...scan, items: [...scan.items], warnings: [...scan.warnings] };
 }
 
-function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, grokCompatOverride?: GrokCompatState): RootScan {
+function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, grokCompatOverride?: GrokCompatState, readSettings?: SettingsReader): RootScan {
   const items: DedupeItem[] = [];
   const warnings: DedupeWarning[] = [];
   const homeScope = homes.userHome ?? "";
@@ -1774,7 +1775,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, gro
   });
   if (discoveredSkills.length > 0) {
     try {
-      const inventory = buildInstalledInventory(homes, home, discoveredSkills);
+      const inventory = buildInstalledInventory(homes, home, discoveredSkills, undefined, readSettings);
       for (const view of inventory) {
         if (view.quarantined) continue;
         if (view.unreadable) {
@@ -2189,8 +2190,9 @@ export function buildApplyDedupePlan(
   switches: readonly SkillSwitch[],
   grokMode: GrokDedupeMode,
   grokCompatOverride?: GrokCompatState,
+  readSettings?: SettingsReader,
 ): ApplyDedupePlan {
-  const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode, grokCompatOverride);
+  const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode, grokCompatOverride, readSettings);
   // Deduplicate inactive profiles too so generated plugin layouts stay consistent across off(), restore(), and activeCopies().
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes);
   const activeSlugs = new Set(profiles.filter((profile) => profile.on).map((profile) => pluginSlug(profile.name)));
