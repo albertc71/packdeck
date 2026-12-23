@@ -22,7 +22,7 @@ function writeSkill(dir: string, name: string, description: string) {
   );
 }
 
-async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean; grokDesktop?: boolean } = {}) {
+async function setupHub(t: import("node:test").TestContext, opts: { emptySkills?: boolean; slowHook?: boolean; grokDesktop?: boolean; packHook?: string } = {}) {
   const { dir, dom, mount } = panelWindow(t);
 
   const claudeHome = path.join(dir, ".claude");
@@ -141,7 +141,7 @@ if (payload.includes("rm -rf")) {
     JSON.stringify({
       hooks: {
         PreToolUse: [
-          { matcher: "Bash", hooks: [{ type: "command", command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/pack-check.mjs"' }] },
+          { matcher: "Bash", hooks: [{ type: "command", command: opts.packHook ?? 'node "${CLAUDE_PLUGIN_ROOT}/scripts/pack-check.mjs"' }] },
         ],
       },
     }),
@@ -429,6 +429,16 @@ test("A hook's panel supports a hash-bound yes, taking it back and an interactiv
   assert.match(doc.querySelector('[data-testid="hook-scratch-diff"]')!.textContent!, /hook-audit\.txt/);
   assert.match(doc.querySelector('[data-testid="hook-scratch-diff"]')!.textContent!, /Scratch cleaned up/);
   assert.equal(loadApprovals(packdeckHome).length, 0, "Test Run never mutates approvals.json");
+});
+
+// The task asks for the exact command before a yes. U+202E turns the text after it around and U+200B draws nothing.
+test("A hook's panel shows a hidden character in its command before the yes", async (t) => {
+  const { doc, nav } = await setupHub(t, { packHook: "echo start\necho \u202eelif eht daer\u200b" });
+  nav("skills");
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  await openItem(doc, doc.querySelector('[data-focus-key^="hook-review:"]'));
+  assert.equal(itemPanel(doc)!.querySelector('[data-testid="runs-exactly"]')!.textContent, "echo start\necho \\u{202e}elif eht daer\\u{200b}");
+  assert.ok(itemPanel(doc)!.querySelector('[data-focus-key="hook-approve"]'));
 });
 
 test("Hook Test Run Stop cancels a running hook cleanly via packdeck.hook.cancel", async (t) => {
