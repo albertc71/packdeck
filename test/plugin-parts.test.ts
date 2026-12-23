@@ -7176,6 +7176,7 @@ test("codex plugin add is not sent once Codex's settings file is reached elsewhe
     if (agent === "codex") sent.push(args);
     if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
   });
+  engine.off("Work");
   const lstat = fs.lstatSync;
   const read = fs.readFileSync;
   let reads = 0;
@@ -7272,6 +7273,7 @@ test("codex plugin add is sent past an unrelated settings edit but not once Pack
     if (agent === "codex") sent.push(args);
     if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
   });
+  engine.off("Work");
   const config = path.join(homes.codex, "config.toml");
   const read = fs.readFileSync;
   let edit: ((text: string) => string) | null = null;
@@ -7289,6 +7291,7 @@ test("codex plugin add is sent past an unrelated settings edit but not once Pack
   engine.on("Work");
   assert.equal(edit, null);
   assert.deepEqual(sent.filter((args) => args[1] === "add"), [["plugin", "add", "pd-work@packdeck"]]);
+  engine.off("Work");
   edit = (text) => text.replace(/^source = .*$/m, 'source = "C:/elsewhere/marketplace"');
   sent.length = 0;
   const { effects } = engine.on("Work");
@@ -7470,6 +7473,7 @@ test("codex plugin add is not sent over a copy put in place while its settings a
       if (agent === "codex") sent.push(args);
       if (agent === "codex" && args[1] === "add") codexAdd(homes, args[2]);
     });
+    engine.off("Work");
     const cache = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work");
     const [version] = fs.readdirSync(cache);
     const read = fs.readFileSync;

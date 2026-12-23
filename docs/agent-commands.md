@@ -1,6 +1,23 @@
 # Agent commands and Codex plugins
 
-The README's [Homes](../README.md#homes) section names the folders Packdeck uses and the time limit on the commands it runs. This page says how Packdeck holds and stops those commands, and when it counts a Codex plugin as its own.
+The README's [Homes](../README.md#homes) section names the folders Packdeck uses and the time limit on the commands it runs. This page says when Packdeck runs those commands, how it holds and stops them, and when it counts a Codex plugin as its own.
+
+## When Packdeck runs an agent command
+
+A switch turns plugins on and off through each agent's settings, never through a command. The only commands it sends are the ones that install a profile's plugin: `claude plugin marketplace add` and `claude plugin install` for Claude Code, on or off, and `codex plugin add` for Codex, when the profile is on.
+
+After writing the settings, Packdeck reads each agent's own records from disk and skips a profile's install only when all of these hold:
+
+- this switch changed neither the profile's on or off state nor its plugin's files;
+- the agent reported success the last time Packdeck asked for that install, which Packdeck keeps in `agent-installs.json` in its home;
+- the agent's settings and records name this library's marketplace;
+- the installed copy is where it belongs: for Claude Code, its install record and that folder; for Codex, exactly one version folder, of the version Packdeck generates now and the very copy its install left.
+
+Anything missing, unreadable or different runs the install. So the next switch of any kind repeats an install that failed, and the first switch after an Undo installs every profile's plugin again. Several changes applied as one set are decided once, after the last of them.
+
+Packdeck does not compare the files inside an installed copy. If one is damaged, turn its profile off and on again, which always installs it anew.
+
+Claude Code turns a plugin on when it installs it, so Packdeck then sets it back to how the profile is switched. If it cannot, its notices name the plugin.
 
 ## How agent commands are held
 
