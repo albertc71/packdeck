@@ -45,8 +45,8 @@ const agentFiles = (home: string, shut?: string[]) => new Map([...filesOf(home, 
 // people keep theirs, with a link to each.
 function prepared(t: TestContext, linked: string[] = []) {
   const { home, homes, engine, skill, snapshot } = agentFolders(t);
-  if (linked.length) fs.mkdirSync(path.join(home, "dotfiles"));
   for (const folder of linked) {
+    fs.mkdirSync(path.dirname(path.join(home, "dotfiles", folder)), { recursive: true });
     fs.renameSync(path.join(home, folder), path.join(home, "dotfiles", folder));
     fs.symlinkSync(path.join(home, "dotfiles", folder), path.join(home, folder));
   }
@@ -236,23 +236,47 @@ test("a library skill switched off and on again while a folder is closed stays o
   assert.doesNotMatch(settings(), /glossary|outline/);
 });
 
-// The app shows a skill as off for an agent, and as switched off by Packdeck, from the switches on record.
+// The app shows a skill as off for an agent, and as switched off by Packdeck, from the switches on record. It lists the
+// installed skills again whenever it looks, which it cannot do for those in a closed folder. Switching house-style off for
+// every agent also moves its folder.
 test("what is still switched off in a closed folder after Restore stays on record as Packdeck's, until Restore reaches it", { skip }, (t) => {
   const { home, engine, writing, recordedOff, snapshot } = prepared(t);
-  const settings = { claude: ".claude", codex: ".codex", antigravity: ".gemini", grok: ".grok", pi: ".pi/agent" };
-  const skills = [["installed:agents", "house-style", "codex"], ["installed:agents", "house-style", "pi"], ["installed:claude", "code-review", "claude"], ["installed:claude", "code-review", "grok"], ["installed:gemini", "screenshots", "antigravity"]] as const;
-  for (const [packId, relativePath, harness] of skills) engine.toggleInstalledSkill({ packId, relativePath, harness, enabled: false });
-  const installed = () => snapshot().installed.flatMap((item) => item.states.filter((state) => state.status.startsWith("off")).map((state) => `${item.name} ${state.harness} ${state.status}`)).sort();
-  assert.deepEqual(installed(), skills.map(([, name, harness]) => `${name} ${harness} off-packdeck`).sort());
-  for (const [agent, folder] of Object.entries(settings)) {
+  const agents = {
+    claude: { folder: ".claude", off: ["code-review"] },
+    codex: { folder: ".codex", off: ["deploy-checks", "house-style"] },
+    antigravity: { folder: ".gemini", off: ["screenshots"] },
+    grok: { folder: ".grok", off: ["code-review", "house-style"] },
+    pi: { folder: ".pi", off: ["changelog", "house-style"] },
+  };
+  const installed = () => snapshot().installed.flatMap((item) => item.states.filter((state) => state.status !== "on").map((state) => `${item.name} ${state.harness} ${state.status}`)).sort();
+  for (const [agent, { folder, off }] of Object.entries(agents)) {
     engine.packSwitch(writing, false);
-    for (const [packId, relativePath, harness] of skills) engine.toggleInstalledSkill({ packId, relativePath, harness, enabled: false });
-    closed([path.join(home, folder)], () => engine.restore());
+    for (const [packId, relativePath, harness] of [["claude", "code-review", "claude"], ["claude", "code-review", "grok"], ["codex", "deploy-checks", "codex"], ["gemini", "screenshots", "antigravity"], ["pi", "changelog", "pi"], ["agents", "house-style", "all"]] as const) {
+      engine.toggleInstalledSkill({ packId: `installed:${packId}`, relativePath, harness, enabled: false });
+    }
+    closed([path.join(home, folder)], () => {
+      snapshot();
+      engine.restore();
+    });
     assert.deepEqual(recordedOff(), agent === "pi" ? [] : ["glossary", "outline", "summary"].map((name) => `${name} ${agent}`), folder);
-    assert.deepEqual(installed(), skills.filter(([, , harness]) => harness === agent).map(([, name, harness]) => `${name} ${harness} off-packdeck`).sort(), folder);
+    assert.deepEqual(installed(), off.map((name) => `${name} ${agent} off-packdeck`), folder);
     engine.restore();
     assert.deepEqual([recordedOff(), installed()], [[], []], folder);
   }
+});
+
+// Settings kept elsewhere behind a link in the closed folder can still be reached under their own place, so Restore puts
+// them back, and nothing may switch the skill off again after that.
+test("a skill whose agent's settings Restore still reached beside a closed folder stays on", { skip }, (t) => {
+  const { home, engine, snapshot } = prepared(t, [".pi/agent"]);
+  const settings = () => fs.readFileSync(path.join(home, "dotfiles/.pi/agent/settings.json"), "utf8");
+  fs.writeFileSync(path.join(home, ".pi/agent/settings.json"), '{\n  "theme": "dark"\n}\n');
+  engine.toggleInstalledSkill({ packId: "installed:pi", relativePath: "changelog", harness: "pi", enabled: false });
+  assert.match(settings(), /changelog/);
+  closed([path.join(home, ".pi")], () => engine.restore());
+  snapshot();
+  engine.on("Release");
+  assert.doesNotMatch(settings(), /changelog/);
 });
 
 // The same skill is often kept in two agents' folders. The copy in the closed one was found by an earlier scan and cannot
