@@ -15,7 +15,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { AGENT_PATH_REFUSED, profileAgentFile } from "./quarantine.ts";
@@ -639,6 +639,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   // The profiles read here are the ones the rewrite and the audit work from, so neither reads them a second time.
   const { profiles, version } = read("its profiles", () => readProfiles(home));
   const state = read("its record of the agent settings it changed", () => loadState(home));
+  read("its skill switches", () => loadSwitches(home));
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer | string>>();
   // Generated plugins left at their names because Packdeck could not verify them as the plugins it published; the audits
@@ -3078,7 +3079,10 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
 // reader, on a row for a part, is the agent that loads the folder holding it.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
+// saved holds the saved switches. A list passes what readSwitches gave, so it is still drawn when they cannot be read.
+// In a plugin they decide only which agents load a saved copy of a skill, so without them what Packdeck writes cannot be
+// worked out for a profile holding one, and every other profile is audited in full.
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[], saved: ReturnType<typeof readSwitches> = { switches: loadSwitches(home) }): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
   const found: ReturnType<typeof activeCopies> = [];
   const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
     const start = found.length;
@@ -3201,7 +3205,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     ...caches.flatMap((item) => cached(item, item.cache).map((folder) => path.basename(folder))),
   ]);
   const packs = loadPacks(home);
-  const switches = loadSwitches(home);
+  const { switches } = saved;
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
   const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode);
   const eligible = new Set<string>();
@@ -3248,6 +3252,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     let expected = { plugin: nothing, grok: nothing };
     let whole = expected;
     try {
+      if (profile && saved.error && profileSkills(profile, packs).some((skill) => isSavedCopy(packs.find((pack) => pack.id === skill.packId), skill.name))) throw new PackdeckError(saved.error);
       const dedupe = dedupePlan.bySlug.get(slug);
       const now = payloads(dedupe);
       whole = dedupe?.omitHooks.size ? payloads({ ...dedupe, omitHooks: new Map() }) : now;
