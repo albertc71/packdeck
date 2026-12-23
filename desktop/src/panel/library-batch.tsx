@@ -184,28 +184,31 @@ export function SelectionBar({ kind, entries, shown }: { kind: LibraryKind; entr
           </ul>
         ) : null}
         <div className="flex flex-wrap items-center gap-2">
-          <span role="status" className="mr-1 text-sm font-semibold">{`${picked.length} selected`}{hidden ? <span className="font-normal text-muted-foreground">{` (including ${hidden} hidden)`}</span> : null}</span>
-          <Button variant="ghost" className={`${SMALL} px-2`} disabled={!shown.length} title="Select what the list shows now, and nothing else" onClick={() => set({ selectedKeys: shown.map((entry) => entry.key) })}>Select shown</Button>
-          <span className="ml-auto" />
-          {only && !batch.everyAgent ? <span className="text-[13px] text-muted-foreground">{`${labels[only] ?? only} only`}</span> : null}
-          <Button variant="outline" className={SMALL} disabled={busy || !batch.on} onClick={() => batch.on?.()}>Turn on</Button>
-          <Button variant="outline" className={SMALL} disabled={busy || !batch.off} onClick={() => batch.off?.()}>Turn off</Button>
-          <TagPicked disabled={busy || !picked.length} onAdd={(add) => actions.batchTags(picked.map((entry) => entry.tagKey), { add })} />
-          {goal ? (
-            <>
-              <Button variant="outline" className={SMALL} data-focus-key="view-profile" onClick={() => actions.openProfile(goal.name)}><span className="max-w-40 truncate">{`Open ${goal.name}`}</span></Button>
-              <Button variant="brand" className={SMALL} disabled={busy || !batch.members(goal).length} onClick={() => add(goal)}><span className="max-w-40 truncate">{`Add to ${goal.name}`}</span></Button>
-            </>
-          ) : (
-            <DropdownMenu>
-              <DropdownMenuTrigger render={<Button variant="outline" className={SMALL} disabled={busy || !picked.length} />}>Add to profile</DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className={MENU}>
-                {profiles.map((profile) => <DropdownMenuItem key={profile.name} className={MENU_ITEM} disabled={!batch.members(profile).length} onClick={() => add(profile)}><span className="truncate">{profile.name}</span></DropdownMenuItem>)}
-                {profiles.length ? null : <DropdownMenuItem className={MENU_ITEM} onClick={actions.startCreate}>New profile</DropdownMenuItem>}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
-          <Button variant="ghost" className={`${SMALL} px-2`} onClick={done}>Done</Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <span role="status" className="mr-1 text-sm font-semibold">{`${picked.length} selected`}{hidden ? <span className="font-normal text-muted-foreground">{` (including ${hidden} hidden)`}</span> : null}</span>
+            <Button variant="ghost" className={`${SMALL} px-2`} disabled={!shown.length} title="Select what the list shows now, and nothing else" onClick={() => set({ selectedKeys: shown.map((entry) => entry.key) })}>Select shown</Button>
+          </div>
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {only && !batch.everyAgent ? <span className="text-[13px] text-muted-foreground">{`${labels[only] ?? only} only`}</span> : null}
+            <Button variant="outline" className={SMALL} disabled={busy || !batch.on} onClick={() => batch.on?.()}>Turn on</Button>
+            <Button variant="outline" className={SMALL} disabled={busy || !batch.off} onClick={() => batch.off?.()}>Turn off</Button>
+            <TagPicked disabled={busy || !picked.length} onAdd={(add) => actions.batchTags(picked.map((entry) => entry.tagKey), { add })} />
+            {goal ? (
+              <>
+                <Button variant="outline" className={SMALL} data-focus-key="view-profile" onClick={() => actions.openProfile(goal.name)}><span className="max-w-40 truncate">{`Open ${goal.name}`}</span></Button>
+                <Button variant="brand" className={SMALL} disabled={busy || !batch.members(goal).length} onClick={() => add(goal)}><span className="max-w-40 truncate">{`Add to ${goal.name}`}</span></Button>
+              </>
+            ) : (
+              <DropdownMenu>
+                <DropdownMenuTrigger render={<Button variant="outline" className={SMALL} disabled={busy || !picked.length} />}>Add to profile</DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className={MENU}>
+                  {profiles.map((profile) => <DropdownMenuItem key={profile.name} className={MENU_ITEM} disabled={!batch.members(profile).length} onClick={() => add(profile)}><span className="truncate">{profile.name}</span></DropdownMenuItem>)}
+                  {profiles.length ? null : <DropdownMenuItem className={MENU_ITEM} onClick={actions.startCreate}>New profile</DropdownMenuItem>}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            <Button variant="ghost" className={`${SMALL} px-2`} onClick={done}>Done</Button>
+          </div>
         </div>
       </div>
     </section>

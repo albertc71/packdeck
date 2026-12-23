@@ -1870,6 +1870,21 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   await panel.waitFor({ state: "detached" });
   await page.setViewportSize({ width: 760, height: 760 });
   await limits("at 760 px");
+  // The list is at its narrowest beside the panel in that window, with the filters and the batch bar out.
+  await view(page, "Filter by tag");
+  await view(page, "Select several");
+  await rows.first().getByRole("checkbox").click();
+  await openItem(page, rows.first());
+  await openPart(page, "files");
+  await settled(page);
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("[data-item-panel] :is(button, input, select), .skills-hub :is(button, input, select)")].filter((node) => {
+    const { left, right, width } = node.getBoundingClientRect(), side = node.closest("[data-part], [data-item-panel], .skills-hub")!.getBoundingClientRect();
+    return width > 1 && (left < side.left - 1 || right > side.right + 1);
+  }).map((node) => node.getAttribute("aria-label") ?? node.textContent)), [], "nothing to press leaves its side of the window");
+  await shot(page, "library-narrow-panel");
+  await closeInspector(page);
+  await click(page, "Done");
+  await click(page, "Close filters");
   await page.setViewportSize({ width: 1180, height: 760 });
 
   const review = page.locator('[data-skill-key="example-labs/review-kit:skills/code-review"]');
