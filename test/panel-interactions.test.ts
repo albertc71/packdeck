@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
+import { agentName } from '../src/harness-registry.ts';
 import { openEngine, type EngineOptions } from '../src/engine.ts';
+import { defaultHomes } from '../src/paths.ts';
 import { getPrompt } from '../src/prompts.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
 import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
@@ -11,6 +13,8 @@ import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../s
 import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
 import { chooseFilter, confirmProfileImpact, fixtures, markProfileConfirmed, panel, panelWindow, root, setup, tick, type Answer, waitForResults, openAgentSwitches } from './panel-setup.ts';
+
+const GROK = agentName('grok');
 
 test('first profile is a single keyboard-cancellable form and Add skills offers inline picking plus full library access', async t => {
   const { requests, doc, nav, button, row, type, tick, until } = await setup(t);
@@ -430,7 +434,7 @@ test('a library switch names the skills it reaches in other packs, and a switch 
   };
   for (const [pack, other] of [['matt', 'pstack'], ['pstack', 'matt']]) {
     assert.match(card(pack).textContent!, /Also in 1 other pack/);
-    assert.ok(card(pack).querySelector(`[aria-label="Toggle tdd, also tdd in ${other} for Claude, Antigravity and Grok"]`), `the ${pack} switch names tdd in ${other}`);
+    assert.ok(card(pack).querySelector(`[aria-label="Toggle tdd, also tdd in ${other} for Claude, Antigravity and ${GROK}"]`), `the ${pack} switch names tdd in ${other}`);
   }
   assert.doesNotMatch(doc.querySelector('.skill-card[data-skill-key="matt:skills/grill-with-docs"]')!.textContent!, /other pack/);
 
@@ -457,7 +461,7 @@ test('a library switch names the skills it reaches in other packs, and a switch 
   await chooseFilter(doc, 'Filter by agent', 'grok');
   await batch('matt', 'Disable');
   assert.equal(grokDisabled(), true, "Grok's settings switch tdd off by name");
-  assert.match(card('pstack').textContent!, /Grok off/);
+  assert.match(card('pstack').textContent!, new RegExp(`${GROK} off`));
 });
 
 // An installed Claude skill's switch writes Claude's settings by the skill's name, as a library switch does, so it holds
@@ -555,10 +559,10 @@ test('a library switch names a skill it reaches by folder by its own name, and a
   const card = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!;
   const tdd = card('matt:skills/tdd'), testDriven = card(`${added.id}:tdd`);
   assert.match(tdd.textContent!, /Also in 2 other packs/);
-  assert.ok(tdd.querySelector('[aria-label="Toggle tdd, also 3 other skills for Claude, Antigravity and Grok"]'), 'the switch counts the three skills it reaches');
+  assert.ok(tdd.querySelector(`[aria-label="Toggle tdd, also 3 other skills for Claude, Antigravity and ${GROK}"]`), 'the switch counts the three skills it reaches');
   const title = tdd.querySelector('[title^="It also switches"]')!.getAttribute('title')!;
   assert.match(title, new RegExp(`test-driven in ${added.id} for Antigravity[;,]`), title);
-  assert.match(title, new RegExp(`tdd in ${added.id} for Claude and Grok[;,]`), title);
+  assert.match(title, new RegExp(`tdd in ${added.id} for Claude and ${GROK}[;,]`), title);
   assert.ok(testDriven.querySelector('[aria-label="Toggle test-driven, also tdd in 2 other packs for Antigravity"]'), 'test-driven names the tdd skills its folder shares a name with');
 
   await chooseFilter(doc, 'Filter by agent', 'antigravity');
@@ -613,23 +617,23 @@ test('a library Grok switch the engine holds shows Grok off while Grok settings 
   await batch('Disable');
   assert.equal(grokDisabled(), true, "Grok's own entry switches tdd off");
   for (const pack of ['matt', 'pstack']) {
-    assert.match(card(pack).textContent!, /Grok external off/);
+    assert.match(card(pack).textContent!, new RegExp(`${GROK} external off`));
     assert.doesNotMatch(card(pack).textContent!, /kept on/);
   }
-  assert.equal(card('matt').querySelector('[title^="Off in Grok"]')?.getAttribute('title'), "Off in Grok's own settings, which Packdeck leaves as they are: switching tdd on here leaves it off");
+  assert.equal(card('matt').querySelector(`[title^="Off in ${GROK}"]`)?.getAttribute('title'), `Off in ${GROK}'s own settings, which Packdeck leaves as they are: switching tdd on here leaves it off`);
   await chooseFilter(doc, 'Filter by status', 'off');
   assert.ok(card('matt') && card('pstack'), 'Status Off lists both copies, as Grok runs neither');
   await chooseFilter(doc, 'Filter by status', 'all');
   [...card('matt').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
   button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, 'Off for Grok. Profiles decide for other agents.');
-  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, 'Grok stays off: its own settings switch tdd off, and switching it on here leaves them as they are.');
+  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, `Off for ${GROK}. Profiles decide for other agents.`);
+  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, `${GROK} stays off: its own settings switch tdd off, and switching it on here leaves them as they are.`);
   button('Close inspector').click(); await tick();
   const note = await batch('Enable');
-  assert.match(note, /1 selected skill stays off for Grok after Enable: Grok's own settings keep it off\./, note);
+  assert.match(note, new RegExp(`1 selected skill stays off for ${GROK} after Enable: entries in ~/\\.grok/config\\.toml keep it off\\.`), note);
   assert.doesNotMatch(note, /Also switches/, note);
   assert.equal(grokDisabled(), true, 'Enable leaves the entry Packdeck did not write');
-  assert.match(card('matt').textContent!, /Grok external off/);
+  assert.match(card('matt').textContent!, new RegExp(`${GROK} external off`));
   // The main switch asks every agent to switch tdd off; Grok's settings already have it off, so nothing runs it.
   card('matt').querySelector<HTMLButtonElement>('button[role="switch"]')!.click(); await tick();
   button('Open command palette').click();
@@ -665,22 +669,22 @@ test('a library Grok switch Packdeck wrote before another Grok folder held the n
   button('Refresh').click();
   await until('the Grok skill is listed', () => card('installed:grok:tdd'));
   for (const pack of ['matt', 'pstack']) {
-    assert.match(card(`${pack}:skills/tdd`).textContent!, /Grok off/);
+    assert.match(card(`${pack}:skills/tdd`).textContent!, new RegExp(`${GROK} off`));
     assert.doesNotMatch(card(`${pack}:skills/tdd`).textContent!, /kept on/);
   }
-  assert.equal(card('matt:skills/tdd').querySelector('[title^="Off by an entry"]')?.getAttribute('title'), "Off by an entry Packdeck wrote in Grok's settings, which switching tdd on here takes out");
+  assert.equal(card('matt:skills/tdd').querySelector('[title^="Off by an entry"]')?.getAttribute('title'), `Off by an entry Packdeck wrote in ${GROK}'s settings, which switching tdd on here takes out`);
   // Switching pstack's tdd off is held for Grok, so its switch reaches matt's tdd for Claude and Antigravity only.
   assert.ok(card('pstack:skills/tdd').querySelector('[aria-label="Toggle tdd, also tdd in matt for Claude and Antigravity"]'), 'the switch off names no Grok skill');
   [...card('matt:skills/tdd').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
   button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, 'Off for Grok by an entry Packdeck wrote in its settings, which switching tdd on here takes out.');
+  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, `Off for ${GROK} by an entry Packdeck wrote in its settings, which switching tdd on here takes out.`);
   button('Close inspector').click(); await tick();
   const note = await batch('Enable');
-  assert.match(note, /Also switches 2 other skills for Grok, which switch by skill name or folder\./, note);
+  assert.match(note, new RegExp(`Also switches 2 other skills for ${GROK}, which switch by skill name or folder\\.`), note);
   assert.doesNotMatch(note, /stays? off/, note);
   assert.equal(grokDisabled(), false, 'Enable takes out the entry Packdeck wrote');
-  assert.doesNotMatch(card('matt:skills/tdd').textContent!, /Grok off|kept on/);
-  assert.doesNotMatch(card('installed:grok:tdd').textContent!, /Grok (external )?off/);
+  assert.doesNotMatch(card('matt:skills/tdd').textContent!, new RegExp(`${GROK} off|kept on`));
+  assert.doesNotMatch(card('installed:grok:tdd').textContent!, new RegExp(`${GROK} (external )?off`));
 });
 
 // Grok switches skills by name, so while a folder Grok reads holds a skill of its own named tdd, the engine leaves a
@@ -710,17 +714,17 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   await chooseFilter(doc, 'Filter by agent', 'all');
   assert.doesNotMatch(grokConfig(), /"tdd"/, "Grok's settings leave tdd on");
   for (const pack of ['matt', 'pstack']) {
-    assert.match(card(pack).textContent!, /Grok kept on/);
-    assert.doesNotMatch(card(pack).textContent!, /Grok off|\d\/4 on/);
+    assert.match(card(pack).textContent!, new RegExp(`${GROK} kept on`));
+    assert.doesNotMatch(card(pack).textContent!, new RegExp(`${GROK} off|\\d\\/4 on`));
   }
-  assert.match(card('matt').querySelector('[title^="Kept on"]')!.getAttribute('title')!, /^Kept on: another skill named tdd is in a folder Grok reads/);
+  assert.match(card('matt').querySelector('[title^="Kept on"]')!.getAttribute('title')!, new RegExp(`^Kept on: another skill named tdd is in a folder ${GROK} reads`));
   await chooseFilter(doc, 'Filter by status', 'off');
   assert.ok(!card('matt') && !card('pstack'), 'Status Off lists neither copy, as Grok runs both');
   await chooseFilter(doc, 'Filter by status', 'all');
   [...card('matt').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
   button('Agents & Security').click();
   assert.equal(doc.querySelector('.inspector-override-status')!.textContent, "Packdeck's switch is not applied: profiles decide");
-  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, 'Kept on for Grok: another skill named tdd is in a folder Grok reads, so Packdeck did not switch it off there.');
+  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, `Kept on for ${GROK}: another skill named tdd is in a folder ${GROK} reads, so Packdeck did not switch it off there.`);
   button('Close inspector').click(); await tick();
   // The main switch asks every agent to switch tdd off; Grok keeps it, so the card counts Grok on and the switch shows
   // Packdeck's own request, off.
@@ -732,7 +736,7 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'tdd');
   await waitForResults(doc);
   const found = [...doc.querySelectorAll<HTMLElement>('.command-palette [role=option] button')].find(node => node.textContent?.includes('matt'));
-  assert.match(found!.textContent!, /Grok kept on/, 'the palette says Grok still runs it');
+  assert.match(found!.textContent!, new RegExp(`${GROK} kept on`), 'the palette says Grok still runs it');
 });
 
 // A folder several agents read moves away for all of them when one agent's switch quarantines it, so with one agent
@@ -908,7 +912,7 @@ test('reader labels the skill switch as Packdeck override', async t => {
   button('Agents & Security').click();
   const label = () => doc.querySelector('.inspector-override-status')?.textContent;
   assert.equal(label(), 'No Packdeck switch: profiles decide');
-  button('Switch tdd, also tdd in pstack for Claude, Antigravity and Grok').click(); await tick(); await tick();
+  button(`Switch tdd, also tdd in pstack for Claude, Antigravity and ${GROK}`).click(); await tick(); await tick();
   assert.equal(label(), 'Packdeck switched it off');
 });
 
@@ -1235,7 +1239,7 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   assert.equal(rowMain.className.includes('ring-ring'), false);
 
   const rowTitles = [...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent);
-  for (const expected of ['Claude Code', 'Codex', 'Antigravity', 'Grok Build', 'Shared agents']) {
+  for (const expected of ['Claude Code', 'Codex', 'Antigravity', GROK, 'Shared agents']) {
     assert.ok(rowTitles.includes(expected), `Expected ${expected} in ${rowTitles.join(', ')}`);
   }
   const listText = doc.querySelector('.list')!.textContent!;
@@ -1250,11 +1254,11 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   type(search, 'Antigravity');
   assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Antigravity']);
   type(search, 'installed:grok');
-  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Grok Build']);
+  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), [GROK]);
   type(search, '');
 
   // Grok Build switch is unlocked in Library and switches by Grok's own settings, leaving the folder in place
-  const grokRow = [...doc.querySelectorAll('.list .row-main')].find(n => n.querySelector('b')?.textContent === 'Grok Build') as HTMLButtonElement;
+  const grokRow = [...doc.querySelectorAll('.list .row-main')].find(n => n.querySelector('b')?.textContent === GROK) as HTMLButtonElement;
   grokRow.click();
   const grokSwitch = doc.querySelector<HTMLButtonElement>('.detail-head button[role="switch"]')!;
   assert.equal(grokSwitch.disabled, false);
@@ -1574,7 +1578,7 @@ test('Add link or folder reviews a folder: source, version, license, findings by
   assert.match(review.querySelector('dl')!.textContent!, /Pinned versionlocal folder, not pinned/);
   assert.match(review.querySelector('dl')!.textContent!, /LicenseNo license found/);
   for (const finding of staged.checks.findings) assert.ok(review.querySelector('[aria-label=Findings]')!.textContent!.includes(finding.message), finding.message);
-  assert.deepEqual([...review.querySelectorAll('[aria-label="Works in"] [data-slot=badge]')].map(node => node.textContent), ['Claude Code: Works', 'Codex: Works', 'Antigravity: Works', 'Grok Build: Works']);
+  assert.deepEqual([...review.querySelectorAll('[aria-label="Works in"] [data-slot=badge]')].map(node => node.textContent), ['Claude Code: Works', 'Codex: Works', 'Antigravity: Works', `${GROK}: Works`]);
 
   button('Open files').click(); await tick();
   await until('the reader shows the draft file', () => doc.querySelector('.inspector-drawer .document'));
@@ -2582,8 +2586,35 @@ test('Agent manifest preview and skill cards show the selected name and image', 
   assert.ok(fs.existsSync(path.join(dir, '.deepseek/skills/tdd/SKILL.md')));
 });
 
+// The ask: "make every search still find it by its old name". Codex's folder is one the desktop app reads and the terminal
+// version does not.
+test('searching for an old name of a Grok Build app finds the skills it loads and its folder', async t => {
+  const { doc, nav, type, until } = await setup(t, undefined, (dir) => {
+    const homes = defaultHomes(dir);
+    for (const skill of ['.cursor/skills/release-notes', '.codex/skills/review-pr', '.pi/agent/skills/lint-docs']) {
+      fs.mkdirSync(path.join(dir, skill), { recursive: true });
+      fs.writeFileSync(path.join(dir, skill, 'SKILL.md'), `---\nname: ${path.basename(skill)}\ndescription: Helps with ${path.basename(skill)}.\n---\n`);
+    }
+    fs.mkdirSync(homes.grok, { recursive: true });
+    return { homes };
+  });
+  const search = (words: string) => type(doc.querySelector<HTMLInputElement>('#skills-search, #input-search')!, words);
+  nav('installed');
+  const installed = () => [...doc.querySelectorAll('.skill-card[data-skill-key^="installed:"]')].map(card => card.getAttribute('data-skill-key')!).sort().join();
+  const left = (keys: string[]) => until(`${keys.join(' and ')} are left, not ${installed()}`, () => installed() === keys.join());
+  await left(['installed:codex:review-pr', 'installed:cursor:release-notes', 'installed:pi:lint-docs']);
+  search('cursor');
+  await left(['installed:codex:review-pr', 'installed:cursor:release-notes']);
+  search('grok build cli');
+  await left(['installed:cursor:release-notes']);
+  nav('library');
+  search('cursor');
+  await until('one folder is left', () => doc.querySelectorAll('.list .row-main').length === 1);
+  assert.equal(doc.querySelector('.list .row-main b')!.textContent, agentName('cursor'));
+});
+
 // A shared folder's surviving reader supplies both the source identity and the working Library switch.
-test('Agent shared-folder identity follows the reader after Grok is removed', async t => {
+test('Agent shared-folder identity follows the reader after both Grok Build apps are removed', async t => {
   const { dir, service, doc, nav, until, button } = await setup(t, undefined, (dir) => ({
     homes: { userHome: dir, packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
       skillRoots: [{ id: 'grok', path: path.join(dir, 'grok/skills'), harnesses: ['grok'], configHarnesses: ['grok'] }] },
@@ -2592,7 +2623,7 @@ test('Agent shared-folder identity follows the reader after Grok is removed', as
   fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(skills, 'tdd'), { recursive: true });
   const logo = `data:image/png;base64,${fs.readFileSync(path.join(root, 'desktop/assets/icon-256.png')).toString('base64')}`;
   const manifest = { id: 'orbit', name: 'Orbit', skills: [{ path: skills, switch: 'quarantine' }], reload: 'open a fresh session', logo };
-  service.plugins.apply({ operations: [{ op: 'add', id: 'agent:orbit', manifest }, { op: 'remove', id: 'agent:grok' }] });
+  service.plugins.apply({ operations: [{ op: 'add', id: 'agent:orbit', manifest }, { op: 'remove', id: 'agent:grok' }, { op: 'remove', id: 'agent:cursor' }] });
   button('Refresh').click();
   await until('the surviving Agent is active', () => doc.querySelector('[data-sidebar=footer] [data-sidebar-agent="orbit"]'));
   assert.match(doc.querySelector('[data-sidebar-agent="orbit"]')!.getAttribute('title') ?? '', /^Orbit:/);
@@ -2632,10 +2663,10 @@ test('Agent switch explanations use the live shared-folder name on cards, in Lib
   const title = doc.querySelector('[data-focus-key="pack:installed:claude"] b')!.textContent!;
   assert.equal(title, 'Shared agents');
   assert.ok(explanation.includes(`tdd in ${title}:`), explanation);
-  assert.ok(doc.querySelector('.detail [title^="Off by the switch of"]')!.getAttribute('title')!.includes(`tdd in ${title} for Grok`));
+  assert.ok(doc.querySelector('.detail [title^="Off by the switch of"]')!.getAttribute('title')!.includes(`tdd in ${title} for ${GROK}`));
   button('tdd').click(); await tick();
   button('Agents & Security').click();
-  assert.ok(doc.querySelector('.inspector-switch-notes')!.textContent!.includes(`Grok stays off while ${title} switches tdd off`));
+  assert.ok(doc.querySelector('.inspector-switch-notes')!.textContent!.includes(`${GROK} stays off while ${title} switches tdd off`));
 });
 
 test('checked draft Revise, Fix and review Sends can be cancelled after navigating away', async t => {

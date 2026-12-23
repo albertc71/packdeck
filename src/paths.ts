@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { HARNESSES, configReadersOfRoot, readersOfRoot } from "./harness-registry.ts";
+import { HARNESSES, configReadersOfRoot, loadsSkillAt, readersOfRoot } from "./harness-registry.ts";
 import { isGone } from "./skills.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
@@ -45,13 +45,15 @@ export function configHarnessesForRoot(packId: string): HarnessId[] {
   return rootConfigHarnesses(rootId);
 }
 
-export function skillRootMeta(skill: { packId: string; rootId?: string; harnesses?: HarnessId[] }): {
+export function skillRootMeta(skill: { packId: string; rootId?: string; relativePath?: string; harnesses?: HarnessId[] }): {
   rootId: string;
   harnesses: HarnessId[];
   configHarnesses: HarnessId[];
 } {
   const rootId = skill.rootId ?? (skill.packId.startsWith("installed:") ? skill.packId.slice("installed:".length) : "library");
-  const harnesses = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : configHarnessesForRoot(skill.packId));
+  const readers = skill.harnesses ?? (skill.packId.startsWith("installed:") ? harnessesForRoot(rootId) : configHarnessesForRoot(skill.packId));
+  const { relativePath } = skill;
+  const harnesses = relativePath === undefined ? readers : readers.filter((id) => loadsSkillAt(id, rootId, relativePath));
   const configHarnesses = configHarnessesForRoot(skill.packId);
   return { rootId, harnesses, configHarnesses };
 }

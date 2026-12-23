@@ -87,8 +87,8 @@ Some tabs have rules of their own:
 
 - **Skills:** If Packdeck cannot read an installed skill's `SKILL.md`, it names the file, locks that skill's switch and lists everything else as usual. `packdeck scan` names the file too. The hub also names each skill folder Packdeck cannot open, because any skill inside it is missing from the list. While a folder inside a skill's own folder, or one linked from there, is closed, Packdeck does not move that skill's folder. The skill stays on for each agent that only a move would switch off, and Packdeck names the closed folder as the reason. If it cannot open an agent's own folder, such as `~/.claude`, every tab of the hub names that folder and still lists the other agents. Every tab also names a closed subagent folder, such as `~/.claude/agents` or a folder inside it, and still lists everything else. In both cases Packdeck may refuse to switch skills and profiles until you can open the folder again.
 - **MCP:** Packdeck scans installed MCP servers without running them and redacts what it displays. It can switch them off and on again, and keeps a private record of which entries are its own. MCP servers from your library need your approval first, either in the desktop inspector or with `packdeck parts allow`. The approval is tied to a hash of what you reviewed.
-- **Commands:** Packdeck manages custom Markdown commands for Claude Code, Grok Build, Cursor and OpenCode, plus Pi prompt templates. It flags duplicates and names that collide with a skill. Switching an installed command off moves it to quarantine, and switching it on brings it back. Codex no longer loads its old custom prompt files, so they are not listed here. Packdeck leaves those files alone, and Restore can still recover copies that an earlier version quarantined.
-- **Third-party plugins:** This tab is read-only. It lists native plugins in Claude Code, Codex, Grok Build and Antigravity, showing whether each is on, the parts it contributes, its MCP server names and any overlap with your Packdeck profiles. It never runs an install CLI.
+- **Commands:** Packdeck manages custom Markdown commands for Claude Code, the Grok Build terminal, the Grok Build desktop app and OpenCode, plus Pi prompt templates. It flags duplicates and names that collide with a skill. Switching an installed command off moves it to quarantine, and switching it on brings it back. Codex no longer loads its old custom prompt files, so they are not listed here. Packdeck leaves those files alone, and Restore can still recover copies that an earlier version quarantined.
+- **Third-party plugins:** This tab is read-only. It lists native plugins in Claude Code, Codex, the Grok Build terminal and Antigravity, showing whether each is on, the parts it contributes, its MCP server names and any overlap with your Packdeck profiles. It never runs an install CLI.
 - **Instructions:** Also read-only. It shows your global instruction files and modular rules with their size in bytes and tokens, and compares them side by side to show where they have drifted apart.
 
 ### Switching a skill for one agent
@@ -186,14 +186,14 @@ The `packdeck` command and the desktop app share the same engine.
 | Infinitary crew | Shows only: `~/.agents/skills`, `~/.claude/skills`, and enabled user-scope Claude Code plugins | No |
 | Codex | Yes | Yes |
 | Antigravity | Yes | Existing skills and installed-plugin settings only |
-| Grok Build CLI | Yes | Yes |
+| Grok Build terminal | Yes | Yes |
 | Pi | Yes | Skills only |
 | GitHub Copilot CLI | Yes | Skills only |
 | Kimi Code CLI | Yes | Skills only |
 | OpenCode | Yes | Skills only |
 | Gemini CLI | No; its MCP servers only | No |
 | Shared `~/.agents/skills` | Yes | No |
-| Cursor | Yes | No |
+| Grok Build desktop, formerly Cursor | Yes | No |
 | Custom skill folders added in Settings | Yes | No |
 
 Profiles stack. Each has its own on/off switch, and a profile can mix single skills from different authors or hold a whole pack.
@@ -206,20 +206,29 @@ Profiles stack. Each has its own on/off switch, and a profile can mix single ski
 
 A folder that several harnesses read, such as `~/.agents/skills`, is marked shared. It holds one copy that each of them loads. The command also reports the Infinitary crew badge status, with skill and contributing plugin counts when the reader is on.
 
-When Packdeck applies a profile, it looks through your agents' own folders and any skill folders you added. If a harness already loads an identical skill, hook or agent from a folder it reads, Packdeck leaves that item out of the harness's generated profile plugin. Switching one of your own skills or hooks updates every profile that is on in the same step. If you switch off your own copy of a skill that such a profile holds, Claude Code and Codex get the profile's copy instead. If you switch off your own copy of a hook you approved in such a profile, each of Claude Code, Codex and Grok Build that ran your copy gets the profile's instead; Grok Build also runs the hooks in Claude Code's settings. To be without the skill or hook there, take it out of the profile too. Packdeck also warns about broken links, unreadable paths and executable extension folders. Run `packdeck dedupe --check` to see what overlaps between harnesses, and add `--verify-grok` to also run the read-only `grok inspect --json`. `packdeck dedupe --fix` regenerates Packdeck's profile plugins and Grok plugin toggles without changing folders you own.
+Grok Build comes in two parts, and Packdeck lists them apart because they keep separate settings and read different folders. **Grok Build terminal** is the `grok` program, and **Grok Build desktop** is the app that was called Cursor. The desktop app keeps its `~/.cursor` folder, so its id stays `cursor`, as in `--harness cursor`, and searches find both apps by their old names too.
+
+The desktop app loads skills from several folders:
+
+- It reads `~/.cursor/skills`, `~/.claude/skills`, `~/.codex/skills`, `~/.grok/skills`, `~/.agents/skills` and its own `~/.cursor/skills-cursor`, and the same folders inside a project, apart from the last.
+- When two of those folders hold a skill with the same name, it loads both copies. `packdeck dedupe --check` and Loadout report each extra copy as a duplicate.
+- It skips a skill inside a hidden folder, and the few skills in `~/.codex/skills` that share a name with one Codex brings.
+- Its own setting **Include Third-Party Plugins, Skills, and Other Configs** covers the `.claude`, `.codex` and `.grok` folders. That setting is on by default. Packdeck cannot see it and takes it as on, so if you turned it off, Packdeck still lists those skills for the app.
+
+When Packdeck applies a profile, it looks through your agents' own folders and any skill folders you added. If a harness already loads an identical skill, hook or agent from a folder it reads, Packdeck leaves that item out of the harness's generated profile plugin. Switching one of your own skills or hooks updates every profile that is on in the same step. If you switch off your own copy of a skill that such a profile holds, Claude Code and Codex get the profile's copy instead. If you switch off your own copy of a hook you approved in such a profile, each of Claude Code, Codex and the Grok Build terminal that ran your copy gets the profile's instead; the Grok Build terminal also runs the hooks in Claude Code's settings. To be without the skill or hook there, take it out of the profile too. Packdeck also warns about broken links, unreadable paths and executable extension folders. Run `packdeck dedupe --check` to see what overlaps between harnesses, and add `--verify-grok` to also run the read-only `grok inspect --json`. `packdeck dedupe --fix` regenerates Packdeck's profile plugins and Grok plugin toggles without changing folders you own.
 
 An active duplicate is an item that a harness loads more than once, so `packdeck dedupe` counts a profile's plugin only for the harnesses that load it. A hook that starts an installed program is the same hook whether your settings give the program's name, its full path or, on macOS and Linux, a path through a linked folder. A matcher of `*` counts as no matcher. `--fix` leaves these as they are:
 
-- the same item in two places of your own, such as a hook in both Claude Code's settings and Grok Build's config
+- the same item in two places of your own, such as a hook in both Claude Code's settings and the Grok Build terminal's config
 - the same item in two profiles that are on
 - a hook that a pack's skill declares, which Claude Code runs beside your own copy while the skill is in use
 - an old plugin copy in Antigravity
 
-Grok Build is switched natively. When a profile is on, Packdeck copies its plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`. When the profile is off, the folder goes and the name moves to `[plugins].disabled`. A `pd-*` plugin that is enabled in Claude Code but not active for Grok is also listed in Grok's `[plugins].disabled`, so Grok never falls through to Claude Code's `enabledPlugins`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
+The Grok Build terminal is switched natively. When a profile is on, Packdeck copies its plugin to `$GROK_HOME/plugins/<name>/` and lists the name under `[plugins].enabled` in `config.toml`. When the profile is off, the folder goes and the name moves to `[plugins].disabled`. A `pd-*` plugin that is enabled in Claude Code but not active for Grok is also listed in Grok's `[plugins].disabled`, so Grok never falls through to Claude Code's `enabledPlugins`. A skill switched off for Grok is added to `[skills].disabled`. Packdeck never runs `grok plugin install`, `enable` or `disable`.
 
-There are two ways to stop Grok loading things twice:
+In this section Grok means the Grok Build terminal. There are two ways to stop it loading things twice:
 
-- `packdeck setting grok-dedupe smart-omission` is the default. It keeps Grok's Claude and Cursor compatibility on and leaves duplicates out of Grok's profile plugins.
+- `packdeck setting grok-dedupe smart-omission` is the default. It keeps Grok's Claude Code and `~/.cursor` compatibility on and leaves duplicates out of Grok's profile plugins.
 - `packdeck setting grok-dedupe disable-compat` also sets `skills`, `agents` and `hooks` to `false` under `[compat.claude]` and `[compat.cursor]` in `config.toml`. Rules and MCP are not touched, and `packdeck restore` puts the settings back byte for byte.
 
 With Grok's files, Packdeck follows these rules:
@@ -242,9 +251,11 @@ Packdeck keeps a library under `~/.packdeck`. It packages each profile with loca
 | Infinitary crew | No toggle: the badge shows which copy the crew reads. Infinitary controls its reader under Settings → Intelligence → Global instructions and skills. |
 | Codex | Updates `[[skills.config]]` in its settings |
 | Antigravity's own folder | Updates `skills.json` |
-| Grok Build | Adds the skill's name to `[skills].disabled` in `config.toml` |
+| Grok Build terminal | Adds the skill's name to `[skills].disabled` in `config.toml` |
 | Pi | Adds `-<skill folder>` to `skills` in `~/.pi/agent/settings.json` |
-| Harnesses or folders without a safe config switch: Cursor, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders when switched for a harness that cannot do it by settings | Moves eligible skill folders into `~/.packdeck/disabled` and records the move. For a direct link, records and removes only the link. |
+| Harnesses or folders without a safe config switch: Grok Build desktop app, GitHub Copilot CLI, Kimi Code CLI, OpenCode, custom folders, and the shared `~/.agents/skills`, `~/.claude/skills` and `~/.cursor/skills` folders when switched for a harness that cannot do it by settings | Moves eligible skill folders into `~/.packdeck/disabled` and records the move. For a direct link, records and removes only the link. |
+
+Moving a folder switches a skill off for an agent only when no other folder that agent reads holds a skill with the same name. While one does, Packdeck shows the skill as **still on** for that agent and names the folder. Switching the skill back on returns the moved copy.
 
 A skill is switched only for agents whose folder Packdeck found, as `packdeck harnesses` reports. A file sitting where an agent's folder belongs does not count. If you switch a skill for an agent with no folder, for example with `packdeck skill off <skill> --harness grok` when there is no `~/.grok`, Packdeck refuses and changes nothing. It does not create that agent's settings or move a folder for it, and it names reload steps only for the agents it found. A folder that no found agent reads shows no switch, though you can still switch a folder back on if Packdeck moved it earlier.
 
@@ -327,16 +338,16 @@ Press Ctrl+F in Skills to search the current view. On macOS, use Command in plac
 
 #### Library skills that share a name
 
-Switching a library skill, alone or in a batch, reaches every copy with that name in its pack. If the pack holds more than one, the switch shows **All 2 copies** (or however many), and the batch toolbar names the copies it also switches that you did not select. What an agent sees as the same skill depends on how it switches skills. Claude Code and Grok Build go by skill name, so a skill switched off for them is off for every skill with that name. Codex goes by each copy's `SKILL.md`, and Antigravity by folder name.
+Switching a library skill, alone or in a batch, reaches every copy with that name in its pack. If the pack holds more than one, the switch shows **All 2 copies** (or however many), and the batch toolbar names the copies it also switches that you did not select. What an agent sees as the same skill depends on how it switches skills. Claude Code and the Grok Build terminal go by skill name, so a skill switched off for them is off for every skill with that name. Codex goes by each copy's `SKILL.md`, and Antigravity by folder name.
 
-A switch can therefore reach other skills too. In Claude Code and Grok Build it reaches every skill with the same name. In Antigravity it reaches every skill in a folder with the same name, whatever the skill is called. The switch then shows **Also in 1 other pack** (or however many). Its label and the inspector name each skill it reaches, with its pack and agents, and the batch toolbar counts them before you Enable or Disable.
+A switch can therefore reach other skills too. In Claude Code and the Grok Build terminal it reaches every skill with the same name. In Antigravity it reaches every skill in a folder with the same name, whatever the skill is called. The switch then shows **Also in 1 other pack** (or however many). Its label and the inspector name each skill it reaches, with its pack and agents, and the batch toolbar counts them before you Enable or Disable.
 
 Sometimes another skill's switch is what holds a skill off for an agent. The inspector names that other skill and says that switching this one on leaves that agent off. The batch toolbar says so before Enable, unless the same Enable also clears that switch.
 
-Grok Build has one more case. If a folder it reads holds another skill with the same name that Packdeck does not manage, switching the library skill off would switch that one off too, so Packdeck does not do it. Grok Build's own settings then decide that name:
+The Grok Build terminal has one more case. If a folder it reads holds another skill with the same name that Packdeck does not manage, switching the library skill off would switch that one off too, so Packdeck does not do it. Its own settings then decide that name:
 
-- While they leave it on, the skill shows **Grok kept on** instead of off, and its main switch shows what you asked for.
-- While they switch it off, the skill shows Grok off, unless its main switch is off too and Packdeck wrote that entry. Switching it on takes out an entry Packdeck wrote there and leaves one it did not write.
+- While they leave it on, the skill shows **Grok Build terminal kept on** instead of off, and its main switch shows what you asked for.
+- While they switch it off, the skill shows Grok Build terminal off, unless its main switch is off too and Packdeck wrote that entry. Switching it on takes out an entry Packdeck wrote there and leaves one it did not write.
 
 #### What you can do in the app
 
@@ -541,9 +552,9 @@ The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/set
 
 ### Hooks and subagents
 
-`packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas in Claude Code, Grok Build, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, Cursor, the shared `~/.agents/` folder and library packs.
+`packdeck hooks` and `packdeck agents` scan hooks, extensions, subagents and personas in Claude Code, the Grok Build terminal, Codex, Antigravity, Pi, GitHub Copilot CLI, Kimi Code, OpenCode, the Grok Build desktop app, the shared `~/.agents/` folder and library packs.
 
-A switch uses the harness's own config where there is one: `enabled` in Antigravity's `hooks.json`, `~/.grok/disabled-hooks` and `[subagents.toggle]` for Grok, and `extensions` in Pi's `settings.json`. Standalone files and Antigravity `agents/<name>/` folders move to quarantine in `~/.packdeck/disabled` with nothing lost. A saved profile that holds a subagent keeps it while the subagent is switched off this way, and after Restore. While the profile is on, Claude Code and Grok Build still get the subagent from it, and the switch names the ones that do. Hook entries written inline in JSON or TOML are stashed in `~/.packdeck/disabled-hooks.json` and can be put back.
+A switch uses the harness's own config where there is one: `enabled` in Antigravity's `hooks.json`, `~/.grok/disabled-hooks` and `[subagents.toggle]` for the Grok Build terminal, and `extensions` in Pi's `settings.json`. Standalone files and Antigravity `agents/<name>/` folders move to quarantine in `~/.packdeck/disabled` with nothing lost. A saved profile that holds a subagent keeps it while the subagent is switched off this way, and after Restore. While the profile is on, Claude Code and the Grok Build terminal still get the subagent from it, and the switch names the ones that do. Hook entries written inline in JSON or TOML are stashed in `~/.packdeck/disabled-hooks.json` and can be put back.
 
 You cannot disable Grok hooks enforced by policy (`requirements.toml` or `managed_config.toml` under `/etc/grok`, or signed user requirements). Hooks from library packs still need your approval of their SHA-256 hash, in the desktop Hook Inspector or with `packdeck parts allow`.
 
@@ -554,7 +565,7 @@ You cannot disable Grok hooks enforced by policy (`requirements.toml` or `manage
 `packdeck hooks test <hook-id>` shows what a test would do without running anything. The preview has:
 
 - the resolved command and argv, with plugin root expansions
-- the stdin JSON payload, which you can edit, in the dialect of Claude Code, Grok Build, Antigravity, Codex, Cursor or Copilot
+- the stdin JSON payload, which you can edit, in the dialect of Claude Code, the Grok Build terminal, Antigravity, Codex, the Grok Build desktop app or Copilot
 - the scrubbed environment, without keys, tokens, secrets, passwords, auth or cloud and provider variables unless you opt one in with `--env-opt-in`
 - the disposable scratch directory, `~/.packdeck/tmp/hook-test-<uuid>`
 
@@ -589,7 +600,7 @@ Save one JSON spec, for example `linear.json`:
 Packdeck can write to these agents when it detects them:
 
 - Claude Code (`.claude.json`)
-- Codex and Grok Build (`config.toml`)
+- Codex and the Grok Build terminal (`config.toml`)
 - Antigravity (`mcp_config.json`)
 - OpenCode (`opencode.jsonc` or `opencode.json`)
 - Gemini CLI (`.gemini/settings.json`, separate from Antigravity)
@@ -631,7 +642,7 @@ If doctor cannot read or parse a settings file, skill, subagent file, command fi
 
 `packdeck trigger test "<request>"` shows which skill each agent would probably pick for a request, and changes nothing. It compares the words of the request with the skills that agent loads, looking at their names, descriptions and documented trigger phrases, such as Claude Code's `when_to_use`. Rarer words count for more. No model is asked, so an agent's model may still choose differently.
 
-Skills that are switched off or replaced by another folder's copy are never picked. A skill set to run only when you type its name is picked only when the request calls it the way that agent documents: `/release-notes` in Claude Code, Antigravity, Grok Build, Copilot and Cursor, `$release-notes` in Codex, and `/skill:release-notes` in Pi and Kimi Code. Equal matches are reported as a tie.
+Skills that are switched off or replaced by another folder's copy are never picked. A skill set to run only when you type its name is picked only when the request calls it the way that agent documents: `/release-notes` in Claude Code, Antigravity, both Grok Build apps and Copilot, `$release-notes` in Codex, and `/skill:release-notes` in Pi and Kimi Code. Equal matches are reported as a tie.
 
 To check a description from a script or CI after you edit it, add `--expect <skill>`. The command then exits with 2 unless at least one agent loads that skill and every agent that loads it picks it alone. `--agent` limits the test to one agent, such as `claude`. If any skill folder of a tested agent cannot be read, the check fails and says so.
 
@@ -756,7 +767,7 @@ packdeck profile add "Agent tools" --pack builtin:packdeck-tools
 packdeck on "Agent tools"
 ```
 
-The pack is then on like any other profile's, and Claude Code and Codex load both skills once they reload. Grok Build gets them through a switched-on profile that holds them, like Claude Code does. Packdeck does not deliver them to Antigravity.
+The pack is then on like any other profile's, and Claude Code and Codex load both skills once they reload. The Grok Build terminal gets them through a switched-on profile that holds them, like Claude Code does. Packdeck does not deliver them to Antigravity.
 
 Adding the pack again leaves an up-to-date copy alone and replaces one that an older Packdeck added. Turn its profile off and on to load the new text.
 
@@ -831,11 +842,11 @@ To add a harness Packdeck does not know, [review an Agent manifest](docs/plugins
 
 ## Plugin parts
 
-A profile that holds a whole pack also carries the pack's plugin parts. Packdeck delivers its generated plugin to Claude Code, Codex and Grok Build, but not to Antigravity.
+A profile that holds a whole pack also carries the pack's plugin parts. Packdeck delivers its generated plugin to Claude Code, Codex and the Grok Build terminal, but not to Antigravity.
 
 - Commands go to Claude Code as commands. Codex gets each command as a skill.
-- Subagents go to Claude Code and Grok Build.
-- Hooks and tool servers go to Claude Code, Codex and Grok Build, and only after each has its own yes.
+- Subagents go to Claude Code and the Grok Build terminal.
+- Hooks and tool servers go to Claude Code, Codex and the Grok Build terminal, and only after each has its own yes.
 
 To approve a library hook or MCP server, review its full SHA-256 hash in the desktop inspector and press Approve, or run `packdeck parts allow <part-id>` in a terminal and type `yes`. The yes is tied to the hash of the part's entry, the pack files it runs and the program it starts. It also covers a hook's parsed arguments, if splitting them on blanks as POSIX does gives different arguments from the older whitespace splitting. A change to any of these needs a new yes, and hooks that are not affected keep theirs.
 
@@ -890,7 +901,7 @@ By default, a tool server started through a package runner such as `npx` or `uvx
 
 ### More about checks
 
-- Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and Grok Build ([details](docs/built-in-checks.md#compatibility-rules)).
+- Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and the Grok Build terminal ([details](docs/built-in-checks.md#compatibility-rules)).
 - `packdeck prompts` lists the built-in prompts with their versions, and `packdeck prompts <prompt-id>` prints one in full ([details](docs/built-in-checks.md#prompts)).
 - [How a scan reads files](docs/built-in-checks.md#how-a-scan-reads-files) covers links, folder boundaries and skills already on this computer.
 
@@ -1045,7 +1056,7 @@ Packdeck turns plugins on and off in Claude Code through its settings only. It a
 
 For Codex, Packdeck installs enabled profile plugins from its local marketplace, also only when they need it, and switches them in Codex settings. `packdeck restore` also uninstalls the Codex profile plugins this Packdeck library installed, and the Claude Code ones it recorded. Restoring Codex installs requires agent commands; for Claude Code, Restore without them names the commands to run instead.
 
-For Grok, Packdeck publishes each switched-on profile plugin to `$GROK_HOME/plugins/` and enables it in `config.toml` itself (see [Agents and folders](#agents-and-folders)). It does not remove any Grok plugins installed by an earlier version.
+For the Grok Build terminal, Packdeck publishes each switched-on profile plugin to `$GROK_HOME/plugins/` and enables it in `config.toml` itself (see [Agents and folders](#agents-and-folders)). It does not remove any Grok plugins installed by an earlier version.
 
 ## Windows isolation probe
 

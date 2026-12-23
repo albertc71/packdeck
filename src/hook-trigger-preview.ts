@@ -1,7 +1,7 @@
 // Pure, side-effect-free Claude Code hook trigger preview evaluator.
 // Kept separate from hook-runner.ts so previewing trigger fields never executes
 // hooks, reads session transcripts, touches settings, or calls dynamic regex code.
-import { HARNESSES } from "./harness-registry.ts";
+import { HARNESSES, agentName } from "./harness-registry.ts";
 import type { HookRecord } from "./types.ts";
 
 export const CLAUDE_TOOL_EVENTS = ["PreToolUse", "PostToolUse", "PostToolUseFailure"] as const;
@@ -127,7 +127,7 @@ function dialectLabel(hook: HookTriggerInput): string {
   if (hook.rootId === "claude") return "Claude Code";
   if (hook.sourceKind === "library" && hook.harnesses.includes("claude")) return "Library (Claude Code rules)";
   if (hook.rootId === "agents") return "Shared agents (~/.agents)";
-  if (hook.rootId === "grok-system") return "Grok Build policy";
+  if (hook.rootId === "grok-system") return `${agentName("grok")} policy`;
   const byRoot = HARNESSES.find((spec) => spec.id === hook.rootId || spec.own.includes(hook.rootId));
   if (byRoot) return byRoot.display;
   // Never fall back to "claude" for an unsupported root whose harnesses array happens to include it first.
@@ -160,7 +160,7 @@ function buildNotes(
 ): string[] {
   const notes: string[] = [];
   if (hook.rootId === "claude" && hook.harnesses.includes("grok")) {
-    notes.push("This Claude Code settings file is also shared with Grok Build; only Claude Code rules are previewed.");
+    notes.push(`This Claude Code settings file is also shared with ${agentName("grok")}; only Claude Code rules are previewed.`);
   }
   if (hook.sourceKind === "library" && hook.harnesses.includes("claude")) {
     notes.push("This library hook is previewed under Claude Code rules only; approval and generation into agent configs are not checked.");

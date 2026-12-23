@@ -479,9 +479,9 @@ function BatchToolbar({
     if (holding.length || settings.length) heldOff++
     for (const agent of [...holding, ...settings]) heldAgents.add(agent)
   }
-  const heldReason = heldBy.size === 2 ? "a switch saved for another skill, or Grok's own settings, keep"
+  const heldReason = heldBy.size === 2 ? "a switch saved for another skill, or ~/.grok/config.toml, keep"
     : heldBy.has("switch") ? "a switch saved for another skill keeps"
-    : "Grok's own settings keep"
+    : "entries in ~/.grok/config.toml keep"
   const sharedFolders = activeHarness
     ? selectedItems.filter((item) => item.installed && !item.system && item.states.some((s) => s.harness === activeHarness && s.canToggle && switchesSharedFolder(s))).length
     : 0
@@ -829,5 +829,5 @@ function SkillCompactRow(props: SkillProps) {
 
 // Disabling moves a shared folder away and enabling moves a quarantined one back, for every agent that reads it.
 function switchesSharedFolder(state: HarnessSkillState) {
-  return movesSharedFolder(state) || (state.status === "quarantined" && Boolean(state.detail?.endsWith("(shared folder)")))
+  return movesSharedFolder(state) || ((state.status === "quarantined" || state.status === "on-elsewhere") && Boolean(state.detail?.endsWith("(shared folder)")))
 }

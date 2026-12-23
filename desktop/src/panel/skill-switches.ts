@@ -112,10 +112,10 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
       const key = identity(pack.id, skill.name)
       copies.set(key, [...(copies.get(key) ?? []), skill])
     }
-  // A quarantined folder has moved out of the folders agents read.
+  // A quarantined folder has moved out of the folders agents read, whatever state another copy gives its agents.
   const grokReads = new Set<string>()
   for (const item of data?.installed ?? [])
-    if (item.states.some((s) => s.harness === "grok" && s.status !== "quarantined")) grokReads.add(item.name).add(item.folderName)
+    if (!item.quarantined && item.states.some((s) => s.harness === "grok")) grokReads.add(item.name).add(item.folderName)
   const grokSettings = new Map((data?.grokSkillsOff ?? []).map((entry) => [entry.name, entry.packdeck]))
   // The skills whose switches hold each skill name, or for Antigravity each folder name, off.
   const offBy = { claude: new Map<string, Map<string, Holder>>(), grok: new Map<string, Map<string, Holder>>(), antigravity: new Map<string, Map<string, Holder>>() }
@@ -155,7 +155,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     }
   }
   for (const item of data?.installed ?? []) {
-    const where = { packId: item.packId, name: item.name, path: item.relativePath, readers: new Set(item.states.filter((s) => s.status !== "quarantined").map((s) => s.harness)) }
+    const where = { packId: item.packId, name: item.name, path: item.relativePath, readers: new Set(item.quarantined ? [] : item.states.map((s) => s.harness)) }
     place(byName, item.name, where)
     place(byFolder, item.folderName, where)
   }

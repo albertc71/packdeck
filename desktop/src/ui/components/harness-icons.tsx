@@ -4,7 +4,7 @@ import { HARNESSES, type HarnessSpec } from "../../../../src/harness-registry"
 
 export type HarnessIconKey = string
 export type AgentRootInfo = { id: string; path?: string; exists?: boolean; shared?: boolean; switch?: "settings" | "folders" }
-export type AgentIdentity = Pick<HarnessSpec, "id" | "display" | "short" | "own" | "manifest" | "mark" | "logo" | "reload" | "profile"> & {
+export type AgentIdentity = Pick<HarnessSpec, "id" | "display" | "short" | "formerly" | "own" | "manifest" | "mark" | "logo" | "reload" | "profile"> & {
   paused?: boolean
   roots?: AgentRootInfo[]
   infinitary?: boolean

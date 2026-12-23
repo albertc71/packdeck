@@ -24,8 +24,9 @@ import {
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
+import { agentName, harnessSpec } from "../../../src/harness-registry"
 import { agentStatusLabel, agentTagKey, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStateBadgeText, mcpStatusLabel, mcpTagKey } from "./hub-shared"
-import { agentList, count, fuzzyScoreLowercase, packTitle, skillSwitchText, type Snapshot } from "./model"
+import { agentList, count, fuzzyScoreLowercase, installedPackInfo, packTitle, skillSwitchText, type Snapshot } from "./model"
 import { usePanel, viewOn, type Panel } from "./panel-state"
 
 type PaletteItem = {
@@ -33,6 +34,8 @@ type PaletteItem = {
   kind: "action" | "profile" | "pack" | "skill" | "hook" | "agent" | "mcp" | "command"
   title: string
   subtitle: string
+  // Found by a search but not shown: the names an agent had before.
+  words?: string
   badge?: string
   icon?: React.ReactNode
   writes?: boolean
@@ -50,6 +53,8 @@ export type PaletteResultsProps = {
   keys: React.RefObject<((event: React.KeyboardEvent<HTMLInputElement>) => void) | null>
   onActive: (id: string | undefined) => void
 }
+
+const oldNames = (agents: string[]) => agents.flatMap((id) => harnessSpec(id)?.oldNames ?? []).join(" ")
 
 // Kept for each snapshot, so opening the palette again does not index a large library again.
 const built = new WeakMap<Snapshot, ReturnType<typeof buildItems>>()
@@ -227,7 +232,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       id: "action:view-native-plugins",
       kind: "action",
       title: "Third-Party Agent Plugins",
-      subtitle: "Read-only view of installed native plugins across Claude Code, Codex, Grok Build and Antigravity",
+      subtitle: `Read-only view of installed native plugins across Claude Code, Codex, ${agentName("grok")} and Antigravity`,
       badge: "Read-only",
       icon: <PuzzleIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "native-plugins") },
@@ -316,6 +321,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "pack",
       title,
       subtitle: `${count(pack.skills.length, "skill")} · ${pack.source}`,
+      words: installedPackInfo(pack)?.searchText,
       badge: pack.id.startsWith("installed:") ? "Agent" : "Pack",
       icon: pack.id.startsWith("installed:")
         ? <HarnessIcon packId={pack.id} className="size-4 text-muted-foreground" />
@@ -330,6 +336,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "skill",
       title: skill.name,
       subtitle: `${skill.sourceLabel} · ${skill.compactPath}${skill.tags.length ? ` · #${skill.tags.join(" #")}` : ""}`,
+      words: skill.sourceHarness ? oldNames([skill.sourceHarness]) : undefined,
       // The main switch shows Packdeck's own switch; an agent the engine kept on still runs the skill.
       badge: skill.isOn ? skillSwitchText(skill) : skill.kept.length ? `${agentList(skill.kept)} kept on` : skillSwitchText(skill),
       icon: skill.sourceHarness
@@ -347,6 +354,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "hook",
       title: hook.name,
       subtitle: `Hook · ${hook.event} · ${hook.kind} · ${harnessNames}${hookTags.length ? ` · #${hookTags.join(" #")}` : ""}`,
+      words: oldNames(hook.harnesses),
       badge: `Hook · ${hookStatusLabel(hook)}`,
       icon: <WebhookIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openHookInspector(hook.id, "overview") },
@@ -361,6 +369,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "agent",
       title: agent.name,
       subtitle: `${agent.agentKind === "persona" ? "Persona" : "Subagent"}${agent.model ? ` · ${agent.model}` : ""} · ${harnessNames}${agentTags.length ? ` · #${agentTags.join(" #")}` : ""}`,
+      words: oldNames(agent.harnesses),
       badge: `Subagent · ${agentStatusLabel(agent)}`,
       icon: <BotIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openAgentInspector(agent.id, "overview") },
@@ -396,6 +405,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "mcp",
       title: mcp.name,
       subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames} · ${uniqueFlags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
+      words: oldNames(mcp.harnesses),
       badge: `MCP · ${stateBadge ?? status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openMcpInspector(mcp.id, "overview") },
@@ -419,6 +429,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       kind: "command",
       title: cmd.slashName,
       subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames} · ${[...new Set(flags)].join(" · ")}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
+      words: oldNames(cmd.harnesses),
       badge: `Cmd · ${status}`,
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openCommandInspector(cmd.id, "overview") },
@@ -438,7 +449,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
   return offered.map((item) => ({
     ...item,
     lowerTitle: item.title.toLowerCase(),
-    lowerText: `${item.title} ${item.subtitle}`.toLowerCase(),
+    lowerText: `${item.title} ${item.subtitle} ${item.words ?? ""}`.toLowerCase(),
   }))
 }
 

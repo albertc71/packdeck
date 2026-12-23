@@ -32,6 +32,7 @@ import {
   hookTagKey,
   selectBatchHookTargets,
 } from "./hub-shared"
+import { agentSearchWords } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type HarnessId, type HookRecord } from "./model"
 import { usePanel, type HookSourceFilter, type HookStatusFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
@@ -120,7 +121,7 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
       hook.url ?? "",
       hook.packId,
       hook.relativePath,
-      ...hook.harnesses,
+      ...hook.harnesses.flatMap(agentSearchWords),
       ...hook.harnesses.map((h) => labels[h] ?? h),
       ...hookTags,
     ].join(" ").toLowerCase()

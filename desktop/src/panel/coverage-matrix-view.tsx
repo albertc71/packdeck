@@ -59,6 +59,7 @@ const CELL_STYLES: Record<Exclude<MatrixCellState, "not-applicable">, string> = 
   "off-packdeck": "border-border bg-muted text-muted-foreground",
   "off-external": "border-warning-border bg-background text-warning-foreground",
   quarantined: "border-warning-border bg-warning-soft text-warning-foreground",
+  "on-elsewhere": "border-warning-border bg-success-soft text-success-foreground",
   stashed: "border-warning-border bg-warning-soft text-warning-foreground",
   shadowed: "border-warning-border bg-warning-soft text-warning-foreground",
   drifted: "border-destructive/40 bg-destructive/10 text-destructive-foreground",
@@ -73,6 +74,7 @@ const LEGEND_STATES: Array<Exclude<MatrixCellState, "not-applicable">> = [
   "off-packdeck",
   "off-external",
   "quarantined",
+  "on-elsewhere",
   "shadowed",
   "drifted",
   "needs-approval",
@@ -85,6 +87,7 @@ const STATUS_OPTIONS: Array<[MatrixStatusFilter, string]> = [
   ["off-packdeck", "Off (Packdeck)"],
   ["off-external", "External off"],
   ["quarantined", "Quarantined"],
+  ["on-elsewhere", "Still on from another folder"],
   ["stashed", "Stashed"],
   ["shadowed", "Shadowed / Duplicate"],
   ["drifted", "Drifted"],
@@ -103,7 +106,7 @@ function defaultKindForTab(hubTab: HubTab): MatrixKindFilter {
 }
 
 function CellGlyph({ state }: { state: Exclude<MatrixCellState, "not-applicable"> }) {
-  if (state === "drifted" || state === "shadowed" || state === "off-external" || state === "quarantined") {
+  if (state === "drifted" || state === "shadowed" || state === "off-external" || state === "quarantined" || state === "on-elsewhere") {
     return <TriangleAlertIcon className="size-3 shrink-0" />
   }
   if (state === "needs-approval") return <ShieldAlertIcon className="size-3 shrink-0" />
