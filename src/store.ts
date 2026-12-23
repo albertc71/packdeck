@@ -221,12 +221,41 @@ export function saveProfiles(home: string, profiles: Profile[], confirm?: () => 
   atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n", confirm);
 }
 
+export const SWITCHES_FILE = "switches.json";
+
+// Switches saved before relativePath and harness existed hold neither, so only what they do hold is checked.
+function isSkillSwitch(value: unknown): value is SkillSwitch {
+  const item = value as Partial<Record<keyof SkillSwitch, unknown>> | null;
+  return typeof item === "object" && item !== null && typeof item.packId === "string" && typeof item.name === "string"
+    && [item.harness, item.relativePath].every((field) => field === undefined || field === null || typeof field === "string");
+}
+
+// For a change: it stops on a file it cannot read, because saving the switches again would replace what the file holds.
 export function loadSwitches(home: string): SkillSwitch[] {
-  return readJson<SkillSwitch[]>(path.join(home, "switches.json")) ?? [];
+  const text = readText(path.join(home, SWITCHES_FILE));
+  if (text === null) return [];
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch {
+    throw new PackdeckError(`${SWITCHES_FILE} is not valid JSON; fix or remove it in the Packdeck folder`);
+  }
+  if (!Array.isArray(parsed) || !parsed.every(isSkillSwitch)) {
+    throw new PackdeckError(`${SWITCHES_FILE} is not a list of skill switches; fix or remove it in the Packdeck folder`);
+  }
+  return parsed;
+}
+
+// For a view: one damaged file must not take the whole window down, so it gets no switches and the reason to show.
+export function readSwitches(home: string): { switches: SkillSwitch[]; error?: string } {
+  try {
+    return { switches: loadSwitches(home) };
+  } catch (error) {
+    if (error instanceof PackdeckError) return { switches: [], error: error.message };
+    return { switches: [], error: `${SWITCHES_FILE} could not be read (${(error as NodeJS.ErrnoException).code ?? String(error)}); fix or remove it in the Packdeck folder` };
+  }
 }
 
 export function saveSwitches(home: string, switches: SkillSwitch[]): void {
-  atomicWrite(path.join(home, "switches.json"), JSON.stringify(switches, null, 2) + "\n");
+  atomicWrite(path.join(home, SWITCHES_FILE), JSON.stringify(switches, null, 2) + "\n");
 }
 
 export type SwitchReceiptKind = "profile" | "pack" | "skill" | "hook" | "subagent" | "mcp" | "command" | "restore";

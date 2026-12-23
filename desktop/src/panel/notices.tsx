@@ -18,6 +18,7 @@ const text = "text min-w-0 whitespace-pre-wrap text-[12.5px] [overflow-wrap:anyw
 
 export function Notices() {
   const { state, set, clashes } = usePanel()
+  const switchesError = state.data?.switchesError
   const dismiss = (label: string, patch: Parameters<typeof set>[0]) => (
     <AlertAction className="top-1.5 right-1.5">
       <IconButton label={label} size="icon-xs" variant="ghost" onClick={() => set(patch)}><XIcon /></IconButton>
@@ -47,6 +48,15 @@ export function Notices() {
           <TriangleAlertIcon />
           <AlertDescription className={text}>{state.error}</AlertDescription>
           {dismiss("Dismiss error", { error: "" })}
+        </Alert>
+      ) : null}
+      {switchesError ? (
+        <Alert key="switches" role={undefined} variant="destructive" data-testid="switches-error" className={`${notice} border-destructive/30 bg-destructive/10`}>
+          <TriangleAlertIcon />
+          <AlertDescription className={text}>
+            <b>{`${switchesError}.`}</b>
+            {" Until then Packdeck cannot tell which skills it switched off, and it will not switch a skill or a profile."}
+          </AlertDescription>
         </Alert>
       ) : null}
       {[...groups].map(([key, group]) => {
