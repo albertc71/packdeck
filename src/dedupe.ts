@@ -361,11 +361,12 @@ export function splitShellWords(command: string, options?: { posixBlanks?: boole
   return quotedShellWords(command, options).map(unquoteShellWord);
 }
 
+function shellWord(options?: { posixBlanks?: boolean }): RegExp {
+  return options?.posixBlanks ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+)/g : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
+}
+
 function quotedShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
-  const wordRe = options?.posixBlanks
-    ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+)/g
-    : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
-  return command.match(wordRe) ?? [];
+  return command.match(shellWord(options)) ?? [];
 }
 
 function unquoteShellWord(word: string): string {
@@ -1560,14 +1561,25 @@ export function resolveLocalScriptBytesFromTokens(
 export function resolveLocalScriptBytes(
   command: string,
   baseDir: string | null,
-  options?: { posixBlanks?: boolean; within?: string; home?: HomeReader | null },
+  options?: { posixBlanks?: boolean; within?: string },
 ): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
   // In POSIX mode, avoid .trim() so leading or trailing non-blank spaces such as U+00A0 stay part of their argument.
-  const quoted = quotedShellWords(options?.posixBlanks ? command : command.trim(), options);
-  const words = quoted.map(unquoteShellWord);
-  // Only the program and its script are read as paths. The arguments after them stay as written, on both sides alike.
-  const paths = words.length >= 2 && isInterpreterName(words[0]) ? 2 : 1;
-  return resolveLocalScriptBytesFromTokens(words.map((word, at) => (at < paths ? options?.home?.(quoted, at) : null) ?? word), baseDir, options?.within);
+  const input = options?.posixBlanks ? command : command.trim();
+  return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
+}
+
+// The command with the home folder in its program and its script written out, so one named through ~ or $HOME compares
+// as its full path does. The arguments after them stay as written, on both sides alike.
+function homeWrittenOut(command: string, home: HomeReader | null | undefined, options?: { posixBlanks?: boolean }): string {
+  if (!home) return command;
+  const words = quotedShellWords(command, options);
+  const paths = words.length >= 2 && isInterpreterName(unquoteShellWord(words[0])) ? 2 : 1;
+  let at = 0;
+  return command.replace(shellWord(options), (word) => {
+    const read = at < paths ? home(words, at) : null;
+    at++;
+    return read ?? word;
+  });
 }
 
 // What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report
@@ -1577,16 +1589,17 @@ export function writtenHookIdentity(
   baseDir: string | null,
   options?: { within?: string; anyLauncher?: boolean; home?: HomeReader | null },
 ): CanonicalIdentity {
+  const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
   const script = hook.hookType !== "command"
     ? null
     : hook.argv
       ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
-      : resolveLocalScriptBytes(hook.target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within, home: options?.home });
+      : resolveLocalScriptBytes(target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within });
   return comparableHookIdentity(
     hook.event,
     hook.matcher,
     hook.hookType,
-    hook.target,
+    target,
     null,
     script?.bytes ?? null,
     script?.args ?? "",

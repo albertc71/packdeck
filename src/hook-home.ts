@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { Homes } from "./types.ts";
 
-// The path a shell reads from one word of a command that names the home folder, or null to take the word as written.
-// It gets the words with their quotes still on, because they decide it.
+// One word of a command with the home folder it names written out as a shell reads it, or null to take the word as
+// written. It gets the words with their quotes still on, because they decide it, and gives them back quoted.
 export type HomeReader = (words: readonly string[], at: number) => string | null;
 
 // everywhere holds in every agent that loads the hook, and claude in Claude Code alone, for a hook with that shell setting.
@@ -12,14 +12,16 @@ export interface HookHome {
   claude: (shell: unknown) => HomeReader | null;
 }
 
+const quoted = (text: string) => `'${text.replaceAll("'", `'"'"'`)}'`;
+
 // "~/a" and '$HOME/a' name no home folder. A home holding a space or a glob character makes an unquoted $HOME more than
 // one word, or another path, and a backslash is kept or dropped by the quotes around it, so those are left as written.
 function inPosixShell(home: string): HomeReader {
-  const named = (text: string) => text.replace(/\$HOME(?![A-Za-z0-9_])|\$\{HOME\}/g, () => home);
-  const bare = (text: string) => (/[ \t\n*?[]/.test(home) ? text : named(text));
+  const named = (text: string, folder: string) => text.replace(/\$HOME(?![A-Za-z0-9_])|\$\{HOME\}/g, () => folder);
+  const bare = (text: string) => (/[ \t\n*?[]/.test(home) ? text : named(text, quoted(home)));
   return (words, at) => words[at].includes("\\") ? null
     : words[at].replace(/"([^"]*)"|'([^']*)'|[^"']+/g, (part, dq: string | undefined, sq: string | undefined, start: number) =>
-      dq !== undefined ? named(dq) : sq ?? (start === 0 && part.startsWith("~/") ? home + bare(part.slice(1)) : bare(part)));
+      dq !== undefined ? named(part, `"${quoted(home)}"`) : sq !== undefined ? part : start === 0 && part.startsWith("~/") ? quoted(home) + bare(part.slice(1)) : bare(part));
 }
 
 // A word every PowerShell hands to a program as it stands. It drops an empty one, splits -a.b in two, and reads @a, {a}
@@ -32,7 +34,7 @@ function inPowerShell(home: string): HomeReader {
   return (words, at) => {
     if (at !== 1 || /["']/.test(words[0]) || !words.slice(2).every((word) => PLAIN_ARGUMENT.test(word))) return null;
     const rest = /^"\$(?:HOME|\{HOME\})([\\/][^"`$]*)"$/.exec(words[at]) ?? /^\$(?:HOME|\{HOME\})([\\/][\w.\\/-]*)$/.exec(words[at]);
-    return rest && home + rest[1];
+    return rest && quoted(home + rest[1]);
   };
 }
 

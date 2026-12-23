@@ -178,7 +178,7 @@ test("bounded check: a settings hook that names its script through the home fold
   ];
   const commands = [...words.flatMap((word): Entry[] => [{ command: `sh ${word}${ends}` }, { command: `${word}${ends}` }]), ...others];
   let checked = 0, same = 0;
-  for (const name of ["plain", "First $& Last"]) {
+  for (const name of ["plain", "First $& O'Last"]) {
     const { home, homes, panel, plugin, add, allowAll, profileOn } = open(t, name);
     // The folder with an S after the home's name is where $HOMES would lead if it were read as $HOME.
     for (const [folder, script, says] of [[home, "check", "ran"], [home, "other", "other"], [`${home}S`, "check", "ran"]]) write(path.join(folder, ".claude", "hooks", `${script}.sh`), `#!/bin/sh\necho "${says} $*"\n`);
@@ -583,20 +583,22 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
 });
 
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
-  for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder"])]) {
-    const { root, bin, homes, panel, add, allowAll, profileOn, held, reported } = open(t);
-    fs.symlinkSync(bin, path.join(root, "linked"), "junction");
+  for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder", "~", "$HOME"])]) {
+    const { root, home, bin, homes, panel, add, allowAll, profileOn, held, list, reported } = open(t);
+    for (const folder of [root, home]) fs.symlinkSync(bin, path.join(folder, "linked"), "junction");
     const file = fs.readdirSync(bin).find((name) => path.parse(name).name === "echo")!;
     add("guard", [{ matcher: "Bash", command: "echo hi" }, { command: "echo every" }, { matcher: "*", command: "echo each" }]);
     allowAll();
     profileOn();
     const settings = path.join(homes.claude, "settings.json"), hooks = () => JSON.parse(fs.readFileSync(settings, "utf8")).hooks;
-    const program = word === "bare name" ? "echo" : `"${path.join(word === "full path" ? bin : path.join(root, "linked"), file)}"`;
+    const program = word === "bare name" ? "echo" : word === "~" ? `~/linked/${file}` : `"${path.join(word === "full path" ? bin : path.join(word === "$HOME" ? word : root, "linked"), file)}"`;
     settingsOf({ homes }, "claude")([{ matcher: "Bash", command: `${program} hi` }, { matcher: "*", command: `${program} every` }, { command: `${program} each` }]);
-    const before = hooks();
+    const before = hooks(), marks = () => list("library").map(({ duplicateStatus }) => duplicateStatus.status);
+    assert.deepEqual(marks(), Array(3).fill("active-duplicate"), word);
     assert.deepEqual([held("claude", "echo"), held("codex", "echo"), held("grok", "echo"), reported()], [3, 3, 3, ["claude", "claude", "claude", "grok", "grok", "grok"]], word);
     panel["packdeck.dedupe"]({ fix: true });
     assert.deepEqual([held("claude", "echo"), held("codex", "echo"), held("grok", "echo"), reported()], [0, 3, 0, []], `${word}, after --fix`);
+    assert.deepEqual(marks(), Array(3).fill("inactive-duplicate"), `${word}, after --fix`);
     assert.deepEqual(hooks(), before);
   }
 });
@@ -656,22 +658,25 @@ test("a skill and a subagent in two switched-on profiles are listed for the agen
 });
 
 test("packdeck dedupe --verify-grok pairs a plugin's hooks with a settings hook that names the installed program and with a hook file of the person's own that runs the same script", (t) => {
-  const { root, homes, add, allowAll, profileOn } = open(t);
-  const script = "exit 0\n", own = path.join(homes.userHome!, "my hooks", "check.sh"), mine = path.join(homes.grok, "hooks", "mine.json");
+  const { root, home, bin, homes, add, allowAll, profileOn } = open(t);
+  const script = "exit 0\n", own = path.join(home, "my hooks", "check.sh"), mine = path.join(homes.grok, "hooks", "mine.json");
   add("guard", [{ matcher: "Bash", command: "echo hi" }, { matcher: "Grep", command: `sh "${ROOT}/check.sh"` }], { "check.sh": script });
   allowAll();
   profileOn();
   write(own, script);
-  write(mine, declared([{ matcher: "Grep", command: `sh "${own}"` }]));
+  fs.symlinkSync(bin, path.join(home, "linked"), "junction");
   const plugin = path.join(homes.grok, "plugins", "pd-work"), said = path.join(root, "inspect.json"), grok = path.join(root, process.platform === "win32" ? "grok.cmd" : "grok.sh");
-  write(said, JSON.stringify({
-    hooks: [
-      { event: "pre_tool_use", matcher: "Bash", hookType: "command", target: "echo hi", source: { type: "user", path: homes.claude } },
-      { event: "(plugin)", matcher: null, hookType: "file", target: path.join(plugin, "hooks", "hooks.json"), source: { type: "plugin", plugin_name: "pd-work" } },
-      { event: "(file)", matcher: null, hookType: "file", target: mine, source: { type: "user", path: homes.grok } },
-    ],
-    plugins: [{ name: "pd-work", enabled: true, path: plugin }],
-  }));
   write(grok, process.platform === "win32" ? `@echo off\r\ntype "${said}"\r\n` : `#!/bin/sh\nwhile IFS= read -r line || [ -n "$line" ]; do printf '%s\\n' "$line"; done < '${said}'\n`);
-  assert.deepEqual(verifyGrokInspect(homes, { grokBin: grok }).duplicateHooks.map(({ matcher, sources }) => [matcher, sources]), [["Bash", [`user:${homes.claude}`, "plugin:pd-work"]], ["Grep", ["plugin:pd-work", `file:${mine}`]]]);
+  for (const [program, folder] of [["echo", home], ...(process.platform === "win32" ? [] : [["~/linked/echo", "$HOME"]])]) {
+    write(mine, declared([{ matcher: "Grep", command: `sh "${folder}/my hooks/check.sh"` }]));
+    write(said, JSON.stringify({
+      hooks: [
+        { event: "pre_tool_use", matcher: "Bash", hookType: "command", target: `${program} hi`, source: { type: "user", path: homes.claude } },
+        { event: "(plugin)", matcher: null, hookType: "file", target: path.join(plugin, "hooks", "hooks.json"), source: { type: "plugin", plugin_name: "pd-work" } },
+        { event: "(file)", matcher: null, hookType: "file", target: mine, source: { type: "user", path: homes.grok } },
+      ],
+      plugins: [{ name: "pd-work", enabled: true, path: plugin }],
+    }));
+    assert.deepEqual(verifyGrokInspect(homes, { grokBin: grok }).duplicateHooks.map(({ matcher, sources }) => [matcher, sources]), [["Bash", [`user:${homes.claude}`, "plugin:pd-work"]], ["Grep", ["plugin:pd-work", `file:${mine}`]]], program);
+  }
 });
