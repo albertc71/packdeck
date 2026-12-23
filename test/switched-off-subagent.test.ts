@@ -227,7 +227,7 @@ test("a record the saved profiles are written from that cannot be read is named 
 });
 
 // VISION.md: a switch's "error names each copy that still holds the change". Moving a subagent's file needs nothing from the
-// saved profiles, so one that cannot be written, here because a skill it holds was deleted, is named and does not undo it.
+// saved profiles, so one that cannot be written, here because Claude Code's settings.json is cut short, is named and does not undo it.
 test("a subagent's switch stands beside a saved profile that cannot be written, and a batch that fails part way leaves the profiles matching the subagents it did switch", (t) => {
   const { homes, engine, own, ids, forClaude } = setup(t);
   const nobody = { id: "claude:agent:agents/nobody.md", enabled: false };
@@ -237,13 +237,11 @@ test("a subagent's switch stands beside a saved profile that cannot be written, 
   engine.toggleAgent(ids.reviewer, true);
   assert.deepEqual(forClaude("pd-daily"), ["planner.md"]);
 
-  engine.addToProfile("Daily", "installed:claude", "changelog");
-  fs.rmSync(path.join(homes.skillRoots.find((item) => item.id === "claude")!.path, "changelog"), { recursive: true });
-  engine.scan();
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), '{\n  "model": "example",\n');
   const unwritten = "The switch went through, but Packdeck could not write the saved profiles again: ";
   const said = engine.toggleAgent(ids.reviewer, false).effects;
   assert.equal(fs.existsSync(own.reviewer), false);
-  assert.deepEqual(said.filter((line) => line.startsWith(unwritten)).map((line) => /no skill changelog in installed:claude/.test(line)), [true], said.join("\n"));
+  assert.deepEqual(said.filter((line) => line.startsWith(unwritten)).map((line) => /: settings\.json was not written: /.test(line)), [true], said.join("\n"));
   assert.deepEqual(said.filter((line) => line.includes("still gives")), [], "nothing is said to be given by a profile that was not written");
   assert.throws(() => engine.toggleAgentsMany([{ id: ids.reviewer, enabled: true }, nobody]), (error: Error) => error.message.includes(`nobody.md; ${unwritten}`));
   assert.equal(fs.existsSync(own.reviewer), true);
