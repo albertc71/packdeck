@@ -142,8 +142,12 @@ export function packAuthor(root: string, fallback: string): { author: string; pl
   return { author, pluginNames: [...new Set(names)] };
 }
 
-export function listSkillFiles(directory: string): string[] {
-  return walk(directory).map((file) => path.relative(directory, file).replaceAll("\\", "/")).sort();
+// The list passes over links, since one can lead to a file outside the skill's folder. links, when given, receives each
+// one passed over, so that a caller who copies the skill can say what it left out. A name in SKIP is in neither, linked
+// or not.
+export function listSkillFiles(directory: string, links?: string[]): string[] {
+  const inSkill = (file: string) => path.relative(directory, file).replaceAll("\\", "/");
+  return walk(directory, false, undefined, links && { passedOver: (link) => links.push(inSkill(link)) }).map(inSkill).sort();
 }
 
 export function readSkillFile(directory: string, relative: string): string {
@@ -208,7 +212,7 @@ function walk(
   root: string,
   followLinks = false,
   check?: () => void,
-  { observeDirectory, keepUnreadable, unopened }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened"> = {},
+  { observeDirectory, keepUnreadable, unopened, passedOver }: Pick<DiscoverOptions, "observeDirectory" | "keepUnreadable" | "unopened"> & { passedOver?: (link: string) => void } = {},
 ): string[] {
   const files: string[] = [];
   const visited = new Set<string>();
@@ -256,7 +260,7 @@ function walk(
         }
         if (stat.isDirectory()) visit(full);
         else if (stat.isFile()) files.push(full);
-      }
+      } else if (entry.isSymbolicLink()) passedOver?.(full);
     }
   };
   visit(root);
