@@ -242,9 +242,9 @@ test("bounded check: a settings hook that names its script through the home fold
 });
 
 // Intent: on Windows a pack's hook is left out of Claude Code's plugin only when the settings' copy of it will start, since a
-// hook that runs twice is better than one that never runs (the owner's ruling in the review of this change). Rule: it is
-// left out exactly when the hook's shell is known to start the script: Git Bash when it is installed and nothing names
-// another home folder, or PowerShell when the hook asks for it. Grok Build reads the same settings in a shell of its own.
+// hook that runs twice is better than one that never runs. Rule: it is left out exactly when the hook's shell is known to
+// start the script: Git Bash when it is installed and nothing names another home folder, or PowerShell when the hook asks
+// for it. Grok Build reads the same settings in a shell of its own.
 test("bounded check: on Windows a pack's hook is left out for Claude Code alone, and only where the shell its settings hook gets starts that script (16 setups, 4 shell settings, 12 commands)", (t) => {
   const at = ".claude/hooks/check.mjs", back = at.replaceAll("/", "\\"), script = 'console.log(["ran", ...process.argv.slice(2)].join(" "));\n';
   // Whether Git Bash starts the script, then whether Windows PowerShell does, in a home whose name holds a space.
