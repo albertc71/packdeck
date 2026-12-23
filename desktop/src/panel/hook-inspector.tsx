@@ -272,7 +272,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                         >
                           {hook.approvalHash}
                         </code>
-                        <Button type="button" variant="outline" size="xs" onClick={() => void copyText("hash", hook.approvalHash!)}>
+                        <Button type="button" variant="outline" size="xs" aria-label="Copy SHA-256 hash" onClick={() => void copyText("hash", hook.approvalHash!)}>
                           {copiedKey === "hash" ? <CheckIcon /> : <CopyIcon />}
                         </Button>
                       </div>
