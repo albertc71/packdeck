@@ -9,7 +9,10 @@ import { canApproveMcp } from "../desktop/src/panel/hub-shared.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { CommandRunner, Homes } from "../src/types.ts";
+import { installStandIns } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+
+installStandIns("sh");
 
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
 
