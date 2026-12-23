@@ -165,36 +165,51 @@ function normPath(value: string): string {
   return value.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
 }
 
-function skillMatchesOverlapItem(
-  skill: CatalogSkill,
-  item: DedupeOverlap["items"][number],
-  profilesByName: Map<string, Profile>,
-): boolean {
-  if (item.kind !== "skill") return false
-  if (skill.installed) {
-    const skillDir = normPath(skill.installed.directory)
-    const itemPath = normPath(item.path)
-    if (skillDir && itemPath && (itemPath === skillDir || itemPath.startsWith(`${skillDir}/`))) return true
-    if (item.root === skill.installed.rootId && item.name.toLowerCase() === skill.name.toLowerCase()) return true
-    return false
+type OverlapItem = DedupeOverlap["items"][number]
+
+function addTo(index: Map<string, CatalogSkill[]>, key: string, skill: CatalogSkill) {
+  const list = index.get(key)
+  if (list) list.push(skill)
+  else index.set(key, [skill])
+}
+
+// Finds the skills an overlap item stands for: an installed skill by its folder, or by its root and name; a library
+// skill only for a profile's item, by its folder or skill key, or by its name when the profile holds its pack.
+function indexOverlapSkills(skills: CatalogSkill[], profiles: Profile[]): (item: OverlapItem) => Set<CatalogSkill> {
+  const installedByFolder = new Map<string, CatalogSkill[]>()
+  const installedByRoot = new Map<string, Map<string, CatalogSkill[]>>()
+  const libraryByFolder = new Map<string, CatalogSkill[]>()
+  const libraryByName = new Map<string, CatalogSkill[]>()
+  for (const skill of skills) {
+    const folder = normPath((skill.installed ?? skill.skill).directory ?? "")
+    if (folder) addTo(skill.installed ? installedByFolder : libraryByFolder, folder, skill)
+    if (!skill.installed) { addTo(libraryByName, skill.name.toLowerCase(), skill); continue }
+    let names = installedByRoot.get(skill.installed.rootId)
+    if (!names) installedByRoot.set(skill.installed.rootId, names = new Map())
+    addTo(names, skill.name.toLowerCase(), skill)
   }
-  if (item.sourceKind !== "profile") return false
-  const skillDir = skill.skill.directory ? normPath(skill.skill.directory) : ""
-  if (skillDir) {
-    const itemPath = normPath(item.path)
-    const itemSkillKey = item.skillKey ? normPath(item.skillKey) : ""
-    if ((itemPath && (itemPath === skillDir || itemPath.startsWith(`${skillDir}/`)))
-      || (itemSkillKey && (itemSkillKey === skillDir || itemSkillKey.startsWith(`${skillDir}/`)))) {
-      return true
+  const profilesByName = new Map(profiles.map((p) => [p.name, p]))
+
+  return (item) => {
+    const found = new Set<CatalogSkill>()
+    if (item.kind !== "skill") return found
+    const add = (list: CatalogSkill[] | undefined) => { for (const skill of list ?? []) found.add(skill) }
+    // An item can name a file inside a skill, so every folder above it counts as well.
+    const addAtOrAbove = (index: Map<string, CatalogSkill[]>, target: string) => {
+      for (let folder = normPath(target); folder; folder = folder.slice(0, Math.max(0, folder.lastIndexOf("/")))) add(index.get(folder))
     }
+    const name = item.name.toLowerCase()
+    addAtOrAbove(installedByFolder, item.path)
+    add(installedByRoot.get(item.root)?.get(name))
+    if (item.sourceKind !== "profile") return found
+    addAtOrAbove(libraryByFolder, item.path)
+    if (item.skillKey) addAtOrAbove(libraryByFolder, item.skillKey)
+    const profile = item.profileName ? profilesByName.get(item.profileName) : undefined
+    for (const skill of libraryByName.get(name) ?? []) {
+      if ((item.id.startsWith("profile:") && item.id.includes(`:skill:${skill.packId}:`)) || inProfile(profile, skill.packId, skill.name)) found.add(skill)
+    }
+    return found
   }
-  if (item.name.toLowerCase() !== skill.name.toLowerCase()) return false
-  if (item.id.startsWith("profile:") && item.id.includes(`:skill:${skill.packId}:`)) return true
-  if (item.profileName) {
-    const profile = profilesByName.get(item.profileName)
-    if (profile && inProfile(profile, skill.packId, skill.name)) return true
-  }
-  return false
 }
 
 // Maps each CatalogSkill.key to its highest-severity duplicate/shadow classification, invariant to overlap order.
@@ -211,13 +226,12 @@ export function buildSkillDuplicateMap(
     ...dedupe.symlinkAliases,
   ]
   if (overlaps.length === 0) return out
-  const profilesByName = new Map(profiles.map((p) => [p.name, p]))
+  const skillsFor = indexOverlapSkills(skills, profiles)
   const acc = new Map<string, { status: DuplicateStatus["status"]; harnesses: Set<HarnessId>; details: Set<string> }>()
   for (const overlap of overlaps) {
     if (overlap.kind !== "skill") continue
     const nextRank = DUPLICATE_RANK[overlap.classification]
-    for (const skill of skills) {
-      if (!overlap.items.some((item) => skillMatchesOverlapItem(skill, item, profilesByName))) continue
+    for (const skill of new Set(overlap.items.flatMap((item) => [...skillsFor(item)]))) {
       const existing = acc.get(skill.key)
       if (!existing) {
         const details = new Set<string>()
