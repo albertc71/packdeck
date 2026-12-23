@@ -131,7 +131,7 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const { installed } = item
   const unread = Boolean(installed && readerless(installed))
   const using = entry.on ? item.states.filter((s) => isUsing(s.status)).length : 0
-  const holders = profiles.filter((profile) => inProfile(profile, r.pack, r.skill))
+  const holders = profiles.filter((profile) => inProfile(profile, r.pack, r.skill, r.relativePath))
   const from = holders.filter((profile) => profile.on).map((profile) => profile.name)
   const idle = entry.control.type === "switch" && entry.control.idle
   const where = installed ? `Found in ${item.compactPath}` : from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : `From ${pack ? packTitle(pack) : r.pack}`
@@ -155,7 +155,7 @@ function SkillClash({ r }: { r: SkillReaderTarget }) {
   const { needs, profiles } = usePanel()
   const [open, setOpen] = React.useState(false)
   const need = needs.find((item): item is ClashNeed => item.kind === "clash" && (item.clash.kind ?? "skill") === "skill" && item.clash.name.toLowerCase() === r.skill.toLowerCase())
-  if (!need || !need.clash.profiles.some((name) => inProfile(profiles.find((profile) => profile.name === name), r.pack, r.skill))) return null
+  if (!need || !need.clash.profiles.some((name) => inProfile(profiles.find((profile) => profile.name === name), r.pack, r.skill, r.relativePath))) return null
   const same = need.versions === 1
   return (
     <>
@@ -230,7 +230,7 @@ function SkillProfiles({ r }: { r: SkillReaderTarget }) {
   const pack = packFor(r.pack)
   const joins = Boolean(pack) && !grokOnly(pack) && !pack!.libraryOnly
   return <ProfilesPart lines={profiles.map((profile) => {
-    if (inProfile(profile, r.pack, r.skill)) return { profile, holds: true }
+    if (inProfile(profile, r.pack, r.skill, r.relativePath)) return { profile, holds: true }
     if (!joins) return { profile, holds: false }
     // A profile holds one skill of a name, so another one there has to leave first.
     const taken = memberSkills(profile).some((skill) => skill.name === r.skill)
