@@ -29,7 +29,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, whileShowing } from "./closed-folders.ts";
+import { closedAgentFolders, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -142,7 +142,7 @@ import { getPrompt, listPrompts, renderPrompt } from "./prompts.ts";
 import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from "./accounts.ts";
 import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
-import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
+import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
 import { onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
@@ -494,7 +494,7 @@ export function openEngine(options: EngineOptions) {
     if (signal?.aborted) throw stopReason(signal, "Send cancelled");
     return seal(await changePlanRequest(files, options.home, input, plugins, signal, promptCopies()));
   };
-  const checkPlan = (set: Parameters<typeof checkChangeSet>[0]) => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary());
+  const checkPlan = (set: ChangeSet) => checkSet(set);
   // An Agent logo link in a reply is fetched once, as the Plugins view prepares a set, and the conversation keeps the
   // fetched image (or a letter tile when the fetch fails), so a later check or Apply never reaches the link again.
   // A Send cancelled during the fetch stops there, keeping nothing, rather than keeping letter tiles for its links.
@@ -929,8 +929,47 @@ export function openEngine(options: EngineOptions) {
       input.signal?.removeEventListener("abort", cancel);
     }
   };
+  const couldNotOpen = (folder: ClosedFolder) => `Packdeck could not open ${folder.path} (${folder.error.code})`;
+  // Skill and profile switches, All off and Restore go on for the other agents while an agent's own folder is closed, and
+  // say so for each folder they left out. The result a receipt keeps is this one, so it names the folders too.
+  const leavingClosed = <T,>(run: () => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.") => {
+    const closed = closedAgentFolders(registry().homes);
+    if (!closed.length) return run();
+    return name(leavingOut(closed, run), closed.map((folder) => `${couldNotOpen(folder)}, so ${outcome}`));
+  };
+  const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, (report, lines) => ({ ...report, effects: [...report.effects, ...lines] }));
+  // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
+  // is refused while a folder it needs is closed.
+  const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
+  const checkSet = (set: ChangeSet): Checked => {
+    refreshAgents();
+    const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary());
+    if (!onlySwitches(set)) return check();
+    return leavingClosed(check, (checked, lines) => ({ ...checked, note: [checked.note, ...lines].filter(Boolean).join("\n") }),
+      "this changes nothing there and keeps its record of what it wrote there. Once you can open that folder, switch again.");
+  };
+  const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
+    const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest);
+    try { return watch(() => onlySwitches(set) ? switching(apply) : apply()); }
+    finally { refreshAgents(); }
+  };
+  // A switch asked for only inside a folder left out has nothing else to go on with.
+  const closedRoot = (packId: string) => {
+    const root = options.homes.skillRoots.find((item) => `installed:${item.id}` === packId);
+    return root && leftOutAt(root.path);
+  };
+  const assertOpen = (packId: string) => {
+    const folder = closedRoot(packId);
+    if (folder) throw new PackdeckError(`${couldNotOpen(folder)}, so it cannot switch the skills in it`);
+  };
+  const leftOutFolders = () => closedAgentFolders(options.homes).filter((folder) => isLeftOut(folder.path));
+  const unseen = () => leftOutFolders().map((folder) => `; ${couldNotOpen(folder)}`).join("");
   const notFound = (harness: HarnessId) => {
-    const display = HARNESSES.find((spec) => spec.id === harness)?.display ?? harness;
+    const spec = HARNESSES.find((item) => item.id === harness);
+    const display = spec?.display ?? harness;
+    const home = spec?.settings && options.homes[spec.settings.home];
+    const folder = [...(home ? [home] : []), ...options.homes.skillRoots.filter((root) => spec?.own.includes(root.id)).map((root) => root.path)].map(leftOutAt).find(Boolean);
+    if (folder) return new PackdeckError(`${couldNotOpen(folder)}, so it does not switch skills for ${display}`);
     return new PackdeckError(`Packdeck found no ${display} folder on this computer, so it does not switch skills for ${display}`);
   };
   const switchedOffInPlugins = (harness: HarnessId) => new PackdeckError(`agent:${harness} is switched off in Plugins`);
@@ -946,7 +985,7 @@ export function openEngine(options: EngineOptions) {
     if (options.homes.inactiveAgents?.includes(harness)) throw switchedOffInPlugins(harness);
     if (missing.has(harness)) throw notFound(harness);
   };
-  const noReader = (name: string) => new PackdeckError(`no agent Packdeck found on this computer reads ${name}, so there is nothing to switch`);
+  const noReader = (name: string) => new PackdeckError(`no agent Packdeck found on this computer reads ${name}, so there is nothing to switch${unseen()}`);
   // Why a skill's own folder stays in place, when what stops one of these agents' switch is a linked folder it lies in, a
   // closed folder inside it or a link in it that leads to another skill.
   const heldBy = (item: InstalledSkillView, states = item.states) => {
@@ -999,6 +1038,7 @@ export function openEngine(options: EngineOptions) {
     if (!input.names.length || input.names.includes("")) throw new PackdeckError("skill needs a name");
     const agent = oneAgent(input);
     if (agent) assertSwitchesFor(agent);
+    if (input.pack) assertOpen(input.pack);
     return inventory.filter((item) =>
       input.names.includes(item.name) && (!input.pack || item.packId === input.pack) && (!input.path || item.relativePath === input.path));
   };
@@ -1011,12 +1051,14 @@ export function openEngine(options: EngineOptions) {
     const library = loadPacks(options.home).filter((pack) => !pack.id.startsWith("installed:") && (!input.pack || pack.id === input.pack)).flatMap((pack) => pack.skills);
     const lines: string[] = [];
     const warnings: string[] = [];
+    let unmatched = false;
     const reasons = [...new Set(input.names)].flatMap((name) => {
       const copies = items.filter((item) => item.name === name);
       const inLibrary = library.filter((skill) => skill.name === name);
       const asked = copies.flatMap((item) => item.states.filter((state) => !agent || state.harness === agent).map((state) => ({ item, state })));
       // A folder Packdeck moved can be put back even when no agent found here reads it.
       if (!asked.length && (agent || !input.enabled || !copies.some((item) => item.quarantined))) {
+        unmatched = true;
         if (copies.length) return agent ? `${name} is not loaded by ${agent}` : `no agent Packdeck found on this computer reads ${name}`;
         return inLibrary.length ? `${name} is a library skill, switched only by itself and without --harness all` : noSkill(name, input.pack, input.path);
       }
@@ -1041,7 +1083,7 @@ export function openEngine(options: EngineOptions) {
       lines.push(...notSwitched(name, left.map(({ state }) => state)));
       return [];
     });
-    const refused = `${reasons.join("; ")}; nothing was switched`;
+    const refused = `${reasons.join("; ")}${unmatched ? unseen() : ""}; nothing was switched`;
     // Only when --anyway would let the whole switch through is it offered, with what it does to each of these skills. Any
     // other reason, such as a library copy of the same skill, makes reasons the longer list.
     if (reasons.length && warnings.length === reasons.length) throw new LinkedSkillKept(`${refused}. ${warnings.join(" ")}`);
@@ -1417,10 +1459,7 @@ export function openEngine(options: EngineOptions) {
     changePlanCheck: async (input: { conversation: string; message: number }) => checkPlan((await withTranscripts((files) => readPlan(files, input.conversation, input.message))).set),
     changePlanDecide(input: { conversation: string; message: number; decision: "apply" | "discard"; digest?: string }) {
       if (input.decision === "apply" && (typeof input.digest !== "string" || !/^[0-9a-f]{64}$/.test(input.digest))) throw new PackdeckError("Apply needs the digest of the check that was shown");
-      return withTranscripts((files) => decidePlan(files, options.home, input, (set, watched) => locked(() => {
-        try { return watched(() => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), input.digest)); }
-        finally { refreshAgents(); }
-      })));
+      return withTranscripts((files) => decidePlan(files, options.home, input, (set, watched) => locked(() => applySet(set, input.digest, watched))));
     },
     changePlanUndo(input: { conversation: string; message: number }) {
       return withTranscripts((files) => undoPlan(files, input, (history) => locked(() => {
@@ -1439,7 +1478,7 @@ export function openEngine(options: EngineOptions) {
         if (!codexSkillAvailability(options)(skillMd)) throw new PackdeckError("the suggested skill is off or its Codex setting could not be checked");
         return () => withWriteLock(options.home, () => {
           const { skillMd, entry } = check(target);
-          return switchOffCodexSkill(options.home, options, skillMd, entry, () => { check(target); });
+          return switching(() => switchOffCodexSkill(options.home, options, skillMd, entry, () => { check(target); }));
         }, withLockWarning);
       };
       let result: Awaited<ReturnType<typeof decideSuggestion<ReturnType<typeof switchOffCodexSkill>>>> | undefined;
@@ -2298,6 +2337,7 @@ export function openEngine(options: EngineOptions) {
       return { profile: target.name, activated, deactivated, report };
     },
     packSwitch(packId: string, enabled: boolean): ApplyReport {
+      assertOpen(packId);
       const packs = loadPacks(options.home);
       const pack = packs.find((item) => item.id === packId);
       if (!pack) throw new PackdeckError(`unknown pack ${packId}`);
@@ -2368,9 +2408,12 @@ export function openEngine(options: EngineOptions) {
           if (opts?.path && skill.relativePath !== opts.path) return false;
           return true;
         });
-      if (named.length === 0) throw new PackdeckError(noSkill(name, packId, opts?.path));
+      if (named.length === 0) {
+        if (packId) assertOpen(packId);
+        throw new PackdeckError(`${noSkill(name, packId, opts?.path)}${unseen()}`);
+      }
       const skills = opts?.harness ? named.filter((skill) => skillRootMeta(skill).harnesses.includes(opts.harness!)) : named;
-      if (skills.length === 0) throw new PackdeckError(`${name} is not loaded by ${opts!.harness}`);
+      if (skills.length === 0) throw new PackdeckError(`${name} is not loaded by ${opts!.harness}${unseen()}`);
       const lookup = skills.some((skill) => skill.packId.startsWith("installed:")) ? switchLookup() : undefined;
       if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
@@ -2421,6 +2464,7 @@ export function openEngine(options: EngineOptions) {
       const quarantineOps: Array<{ skill: SkillRecord; harness?: HarnessId; enabled: boolean; readers?: HarnessId[]; anyway?: boolean }> = [];
 
       for (const target of targets) {
+        assertOpen(target.packId);
         const matches = allPackSkills.filter(
           (skill) => skill.packId === target.packId && skill.name === target.name && (!target.relativePath || skill.relativePath === target.relativePath),
         );
@@ -2619,6 +2663,13 @@ export function openEngine(options: EngineOptions) {
         throw error;
       }
 
+      // With every folder open, a skill another one links to is not moved.
+      const moved = appliedQuarantine.filter(({ entry, action }) => action === "quarantine" && !entry.isSymlink).map(({ entry }) => entry.name);
+      if (moved.length) {
+        const [folders, them, it] = moved.length === 1 ? ["its folder", "it", "it"] : ["their folders", "them", "the skill"];
+        report.effects.push(...leftOutFolders().map((folder) => `Packdeck moved ${moved.join(", ")} out of ${folders} and could not check ${folder.path} for a link to ${them}; such a link leads nowhere until you switch ${it} back on`));
+      }
+
       if (quarantineOps.length > 0) {
         const touched = new Set(appliedQuarantine.map((op) => op.entry.rootId));
         for (const spec of registry().specs) {
@@ -2713,6 +2764,7 @@ export function openEngine(options: EngineOptions) {
       return items;
     },
     toggleInstalledSkill(input: { packId: string; relativePath: string; harness?: HarnessId | "all"; enabled: boolean; anyway?: boolean }, lookup = switchLookup()): ApplyReport {
+      assertOpen(input.packId);
       const items = lookup.inventory();
       const item = items.find((entry) => entry.packId === input.packId && entry.relativePath === input.relativePath);
       if (!item) throw new PackdeckError(`no installed skill at ${input.packId}:${input.relativePath}`);
@@ -2746,6 +2798,7 @@ export function openEngine(options: EngineOptions) {
       // Resolve command-line names here too: a separate inventory request would lose the first folder identities.
       const named = "names" in input ? namedItems(inventory, input) : [];
       const items = "items" in input ? input.items : named.map(({ packId, relativePath }) => ({ packId, relativePath, harness: input.harness }));
+      if (items.length && items.every((item) => closedRoot(item.packId))) assertOpen(items[0].packId);
       const missing = absentAgents(options.homes);
       for (const req of items) if (req.harness && req.harness !== "all" && missing.has(req.harness)) throw notFound(req.harness);
       const ops: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }> = [];
@@ -3363,17 +3416,11 @@ export function openEngine(options: EngineOptions) {
     plugins: {
       list: () => listAll(options.home, pluginLibrary(readSwitches(options.home))),
       prepare: (set: unknown) => prepareLogos(parseChangeSet(set), options.network),
-      check: (set: unknown) => {
-        refreshAgents();
-        return checkChangeSet(parseChangeSet(set), loadPlugins(options.home).plugins, pluginLibrary());
-      },
+      check: (set: unknown) => checkSet(parseChangeSet(set)),
       // What is switched off, without reading the library.
       off: () => [...pluginEffects(options.home).off],
       // digest, when given, is the one the person was shown; id, when given, is the History entry they pressed Undo on.
-      apply: (set: unknown, digest?: string) => {
-        try { return applyChangeSet(options.home, pluginHost(), parseChangeSet(set), pluginLibrary(), digest); }
-        finally { refreshAgents(); }
-      },
+      apply: (set: unknown, digest?: string) => applySet(parseChangeSet(set), digest),
       history: () => describeHistory(options.home),
       undo: (id?: string) => {
         try { return undoNewest(options.home, pluginHost(), id); }
@@ -3389,22 +3436,15 @@ export function openEngine(options: EngineOptions) {
         try { value = JSON.parse(file.text); }
         catch { throw new PackdeckError("the change set file is not valid JSON"); }
         const set = await prepareLogos(parseChangeSet(value), options.network);
-        refreshAgents();
-        return stageSet(options.home, { name: file.name, file: file.text, set, checked: checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary()) });
+        return stageSet(options.home, { name: file.name, file: file.text, set, checked: checkSet(set) });
       },
       list: () => listStaged(options.home),
       // The check as it reads now, for the change card; its digest is what Apply binds to.
-      check: (input: { id: string }) => {
-        refreshAgents();
-        return checkChangeSet(readStaged(options.home, input.id).set, loadPlugins(options.home).plugins, pluginLibrary());
-      },
+      check: (input: { id: string }) => checkSet(readStaged(options.home, input.id).set),
       decide(input: { id: string; decision: "apply" | "discard"; digest?: string; person?: boolean }) {
         assertPersonApply(input);
         if (input.decision === "apply" && (typeof input.digest !== "string" || !/^[0-9a-f]{64}$/.test(input.digest))) throw new PackdeckError("Apply needs the digest of the check that was shown");
-        return locked(() => decideStaged(options.home, input, (set) => {
-          try { return applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), input.digest); }
-          finally { refreshAgents(); }
-        }));
+        return locked(() => decideStaged(options.home, input, (set) => applySet(set, input.digest)));
       },
       undo: (input: { id: string }) => locked(() => undoStaged(options.home, input, (history) => {
         try { return undoNewest(options.home, pluginHost(), history); }
@@ -3458,7 +3498,9 @@ export function openEngine(options: EngineOptions) {
         });
         saveSwitches(options.home, loadSwitches(options.home).filter(copySwitch(loadPacks(options.home))));
         const result = restoreAllQuarantined(options.home, current.allowRoots);
-        failed = result.failed;
+        const waiting = result.failed.filter(({ entry }) => isLeftOut(entry.originalPath));
+        failed = result.failed.filter((item) => !waiting.includes(item));
+        notices.push(...waiting.map(({ entry, error }) => `Packdeck did not put back ${entry.name}, which stays switched off: ${error}`));
         // The profiles were cleaned before the folders went back, so a folder, or a file in one, was named where it no longer is.
         // A place that goes on another way is a neighbour that may not have gone back, such as "changelog (EN)", so an error
         // code counts only with the words the notice has after it.
@@ -3539,18 +3581,18 @@ export function openEngine(options: EngineOptions) {
     }
   };
   const switchOn = (name: string): ApplyReport => {
-    const report = engine.on(name);
+    const report = switching(() => engine.on(name));
     recordDirectReceipt(options.home, "profile", `Switch profile ${name} on`, report.effects, `Switch ${name} off to reverse, or use Restore agent settings (also clears approvals).`);
     return report;
   };
   const switchOff = (name: string): ApplyReport => {
-    const report = engine.off(name);
+    const report = switching(() => engine.off(name));
     recordDirectReceipt(options.home, "profile", `Switch profile ${name} off`, report.effects, `Switch ${name} back on, or use Restore agent settings.`);
     return report;
   };
   const use = (name: string, opts?: { exclusive?: boolean }) => {
     const exclusive = opts?.exclusive !== false;
-    const result = engine.useProfile(name, opts);
+    const result = leavingClosed(() => engine.useProfile(name, opts), (used, lines) => ({ ...used, report: { ...used.report, effects: [...used.report.effects, ...lines] } }));
     const action = exclusive ? `Use profile ${name}` : `Use profile ${name} (stacked)`;
     const recovery = result.deactivated.length
       ? `Turn ${result.deactivated.join(", ")} back on to restore the previous stack, or use Restore agent settings.`
@@ -3596,31 +3638,31 @@ export function openEngine(options: EngineOptions) {
     on: (name: string) => locked(() => switchOn(name)),
     off: (name: string) => locked(() => switchOff(name)),
     allProfilesOff: () => locked(() => {
-      const report = engine.allProfilesOff();
+      const report = switching(() => engine.allProfilesOff());
       recordDirectReceipt(options.home, "profile", "Turn off all profiles", report.effects, "Turn individual profiles back on, or use Restore agent settings.");
       return report;
     }),
     useProfile: (...args: Parameters<typeof engine.useProfile>) => locked(() => use(...args)),
     packSwitch: (...args: Parameters<typeof engine.packSwitch>) => locked(() => {
-      const report = engine.packSwitch(...args);
+      const report = switching(() => engine.packSwitch(...args));
       const [packId, on] = args;
       recordDirectReceipt(options.home, "pack", `Switch pack ${packId} ${on ? "on" : "off"}`, report.effects, `Switch ${packId} ${on ? "off" : "on"} to reverse, or use Restore agent settings.`);
       return report;
     }),
     allPacksOff: () => locked(() => {
-      const report = engine.allPacksOff();
+      const report = switching(() => engine.allPacksOff());
       recordDirectReceipt(options.home, "skill", "Turn off all skills", report.effects, "Turn skills back on individually, or use Restore agent settings.");
       return report;
     }),
     skillSwitch: (...args: Parameters<typeof engine.skillSwitch>) => locked(() => {
-      const report = engine.skillSwitch(...args);
+      const report = switching(() => engine.skillSwitch(...args));
       const [name, on, packId, opts] = args;
       const scope = [packId ? `in ${packId}` : "", opts?.harness ? `for ${opts.harness}` : ""].filter(Boolean).join(" ");
       recordDirectReceipt(options.home, "skill", `Switch skill ${name}${scope ? ` ${scope}` : ""} ${on ? "on" : "off"}`, report.effects, `Switch ${name} ${on ? "off" : "on"} to reverse, or use Restore agent settings.`);
       return report;
     }),
     skillSwitchMany: (input: Parameters<typeof engine.skillSwitchMany>[0]) => locked(() => {
-      const report = engine.skillSwitchMany(input);
+      const report = switching(() => engine.skillSwitchMany(input));
       const action = input.length === 1
         ? `Switch skill ${input[0].name}${input[0].harness ? ` for ${input[0].harness}` : ""} ${input[0].enabled ? "on" : "off"}`
         : `Switch ${input.length} skills`;
@@ -3629,14 +3671,14 @@ export function openEngine(options: EngineOptions) {
     }),
     installed: (...args: Parameters<typeof engine.installed>) => locked(() => engine.installed(...args)),
     toggleInstalledSkill: (...args: Parameters<typeof engine.toggleInstalledSkill>) => locked(() => {
-      const report = engine.toggleInstalledSkill(...args);
+      const report = switching(() => engine.toggleInstalledSkill(...args));
       const [input] = args;
       const target = input.harness && input.harness !== "all" ? ` for ${input.harness}` : "";
       recordDirectReceipt(options.home, "skill", `Switch installed skill ${input.relativePath}${target} ${input.enabled ? "on" : "off"}`, report.effects, "Toggle the skill back, or use Restore agent settings.");
       return report;
     }),
     toggleInstalledMany: (input: Parameters<typeof engine.toggleInstalledMany>[0]) => locked(() => {
-      const report = engine.toggleInstalledMany(input);
+      const report = switching(() => engine.toggleInstalledMany(input));
       const count = "items" in input ? input.items.length : input.names.length;
       recordDirectReceipt(options.home, "skill", `Switch ${count} installed skill${count === 1 ? "" : "s"} ${input.enabled ? "on" : "off"}`, report.effects, "Toggle those skills back, or use Restore agent settings.");
       return report;
@@ -3654,7 +3696,8 @@ export function openEngine(options: EngineOptions) {
       let notices: string[];
       try {
         notices = locked(() => {
-          const result = engine.restore(includeReloads);
+          const result = leavingClosed(() => engine.restore(includeReloads), (notices, lines) => [...notices, ...lines],
+            "it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.");
           recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {

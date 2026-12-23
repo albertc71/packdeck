@@ -11,12 +11,13 @@ export interface ClosedFolder {
 }
 
 let showing = false;
+let leftOut: ClosedFolder[] = [];
 
 // For work that only shows what is on this computer: an agent's own folder, or a folder inside its agents folder, that
 // Packdeck cannot look inside then reads as empty and everything else still shows. So whoever lists things in this also
-// names closedAgentFolders and each folder a scan reports through unopened. Every write runs outside it and stops at
-// such a folder, because taking it for empty could drop Packdeck's record of what it wrote there. work is synchronous,
-// so no write in this process runs meanwhile.
+// names closedAgentFolders and each folder a scan reports through unopened. Every write runs outside it, because
+// taking any unreadable folder for empty could drop Packdeck's record of what it wrote there. work is synchronous, so no
+// write in this process runs meanwhile.
 export function whileShowing<T>(work: () => T): T {
   const outer = showing;
   showing = true;
@@ -28,6 +29,39 @@ export function whileShowing<T>(work: () => T): T {
 }
 
 export const isShowing = (): boolean => showing;
+
+// For a switch or Restore while an agent's own folder is closed. Only the folders found closed before it started read as
+// absent, for as long as it runs: one that opens meanwhile stays left out, since part of the work has already passed it
+// by, and one that closes meanwhile stops the work, which then rolls back. Whatever Packdeck has on record about a place
+// where isLeftOut is true must stay on record, because it cannot see whether that is still so.
+export function leavingOut<T>(closed: ClosedFolder[], work: () => T): T {
+  const outer = leftOut;
+  leftOut = [...outer, ...closed.flatMap((folder) => [folder, ...resolvedPlace(folder)])];
+  try {
+    return work();
+  } finally {
+    leftOut = outer;
+  }
+}
+
+// Packdeck's record names the resolved place of a file, so a folder behind a link is left out under both names.
+function resolvedPlace(folder: ClosedFolder): ClosedFolder[] {
+  try {
+    const place = fs.realpathSync(folder.path);
+    return place === folder.path ? [] : [{ ...folder, path: place }];
+  } catch {
+    try {
+      return [{ ...folder, path: path.resolve(path.dirname(folder.path), fs.readlinkSync(folder.path)) }];
+    } catch {
+      return [];
+    }
+  }
+}
+
+export const isLeftOut = (target: string): boolean => leftOut.length > 0 && insideClosed(leftOut, target);
+
+// The folder left out that holds target, for a message that has to name it.
+export const leftOutAt = (target: string): ClosedFolder | undefined => leftOut.find((folder) => insideClosed([folder], target));
 
 export const closedWhileShowing = (folder: string): boolean => showing && closedBy(folder) !== undefined;
 

@@ -7,7 +7,7 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { isShowing, whileShowing } from "./closed-folders.ts";
+import { isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
@@ -991,6 +991,7 @@ function switchedOffSkills(home: string, warnings: DedupeWarning[]): QuarantineE
 }
 
 function lstatIf(target: string): fs.Stats | undefined {
+  if (isLeftOut(target)) return undefined;
   try {
     return fs.lstatSync(target, { throwIfNoEntry: false });
   } catch (error) {
@@ -2292,6 +2293,8 @@ export function buildApplyDedupePlan(
   const claudePdSlugs = new Set<string>([...claudePd.enabled, ...claudePd.installed]);
 
   for (const warning of warnings) {
+    // The switch names a folder it leaves out once itself.
+    if (warning.path !== undefined && isLeftOut(warning.path)) continue;
     if (warning.code === "broken-symlink" || warning.code === "symlink-cycle" || warning.code === "unreadable-path" || warning.code === "toml-dotted-compat" || warning.code === "name-collision") {
       notices.push(`Dedupe warning: ${warning.message}`);
     }
