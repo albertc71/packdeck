@@ -8,7 +8,8 @@ import test, { type TestContext } from "node:test";
 import { verifyGrokInspect } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { shellVariables } from "../src/hook-home.ts";
+import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -32,13 +33,15 @@ function declared(hooks: Hook[]): string {
 const installed = (bin: string, name: string) => path.join(bin, fs.readdirSync(bin).find((file) => path.parse(file).name === name)!);
 
 // The home's name holds a space, as a Windows account's often does, and "$&", which a text replacement reads as its match.
-function open(t: TestContext, name = "First $& Last") {
+// Given variables, it is a Windows computer that starts Packdeck with them.
+function open(t: TestContext, name = "First $& Last", windows?: (home: string) => Record<string, string>) {
   const root = scratchFolder(t, "packdeck-pack-duplicates-");
   const home = path.join(root, name);
   const bin = path.join(root, "bin");
   for (const name of ["sh", "node", "echo", "true"]) writeExecutableStandIn(bin, name);
   t.after(scopeExecutableSearch(bin));
-  const homes = defaultHomes(home);
+  const env = windows?.(home);
+  const homes = !env ? defaultHomes(home) : process.platform === "win32" ? homesFromEnv(env, home) : { ...defaultHomes(home), windowsEnv: shellVariables(env) };
   for (const agent of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(agent, { recursive: true });
   const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
@@ -161,7 +164,7 @@ test("bounded check: a pack's hook reads as running twice only for the agents gi
 // Intent: a settings hook that names its script through the home folder runs beside the pack's copy just as one naming the
 // full path does, so all three places treat the two as one hook. Rule: they are one hook exactly when a shell given the
 // settings' command starts that script with those arguments. sh itself is asked, not the reader under test.
-test("bounded check: a settings hook that names its script through the home folder is the pack's hook exactly when sh would start that script (2 homes, 6 settings files, 49 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, where a shell reads the home folder in a command" }, (t) => {
+test("bounded check: a settings hook that names its script through the home folder is the pack's hook exactly when sh would start that script (2 homes, 6 settings files, 49 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
   type Entry = { command: string; args?: string[] };
   const at = ".claude/hooks/check.sh", ends = " --strict";
   const words = [
@@ -236,6 +239,96 @@ test("bounded check: a settings hook that names its script through the home fold
   // sh starts the script from 11 of the 22 spellings, and from 8 in a home whose name holds a space, which splits a bare
   // $HOME. Each is tried with sh before it and without.
   assert.deepEqual([checked, same], [2 * 6 * 49, 6 * 2 * (11 + 8)]);
+});
+
+// Intent: on Windows a pack's hook is left out of Claude Code's plugin only when the settings' copy of it will start, since a
+// hook that runs twice is better than one that never runs (the owner's ruling in the review of this change). Rule: it is
+// left out exactly when the hook's shell is known to start the script: Git Bash when it is installed and nothing names
+// another home folder, or PowerShell when the hook asks for it. Grok Build reads the same settings in a shell of its own.
+test("bounded check: on Windows a pack's hook is left out for Claude Code alone, and only where the shell its settings hook gets starts that script (15 setups, 4 shell settings, 12 commands)", (t) => {
+  const at = ".claude/hooks/check.mjs", back = at.replaceAll("/", "\\"), script = 'console.log(["ran", ...process.argv.slice(2)].join(" "));\n';
+  // Whether Git Bash starts the script, then whether Windows PowerShell does, in a home whose name holds a space.
+  const commands: [command: string, bash: boolean, powershell: boolean, words?: string][] = [
+    [`node ~/${at}`, true, false], [`node "$HOME/${at}"`, true, true], [`node "\${HOME}/${at}"`, true, true], [`node "$HOME"/${at}`, true, false],
+    [`node $HOME/${at}`, false, true], [`"node" "$HOME/${at}"`, true, false], [`node "~/${at}"`, false, false], [`node '~/${at}'`, false, false],
+    [`node '$HOME/${at}'`, false, false], [`node ~/${back}`, false, false], [`node "$HOME\\${back}"`, false, true],
+    [`node "$HOME/${at}"`, true, false, " --strict @all"],
+  ];
+  const root = scratchFolder(t, "packdeck-git-for-windows-");
+  const git = (name: string, files: string[]) => { for (const file of files) write(path.join(root, name, file), ""); return path.join(root, name, "cmd"); };
+  const full = git("Git", ["cmd/git.exe", "mingw64/bin/git.exe", "bin/bash.exe"]), small = git("MinGit", ["cmd/git.exe"]), bash = path.join(root, "Git", "bin", "bash.exe");
+  const own = (home: string) => {
+    const drive = path.parse(home).root.replace(/[\\/]$/, "");
+    return { HOMEDRIVE: drive || "/", HOMEPATH: home.slice(drive.length || 1), UserProfile: home };
+  };
+  // The variables beside the account's own, and the shells Packdeck can then tell will read the home folder.
+  const setups: { name: string; env?: Record<string, string>; settings?: Record<string, string>; local?: Record<string, string>; bash?: false; powershell?: false }[] = [
+    { name: "Git for Windows on PATH", env: { Path: [path.join(root, "bin"), full].join(path.delimiter) } },
+    { name: "Packdeck started from Git Bash", env: { PATH: [path.join(root, "Git", "mingw64", "bin"), full].join(path.delimiter), HOME: "" } },
+    { name: "Git Bash named in the environment", env: { CLAUDE_CODE_GIT_BASH_PATH: bash } },
+    { name: "Git Bash named in the settings", settings: { CLAUDE_CODE_GIT_BASH_PATH: bash } },
+    { name: "no Git Bash", bash: false },
+    { name: "a Git without Git Bash", env: { PATH: small }, bash: false },
+    { name: "a Git without Git Bash before Git for Windows", env: { PATH: [small, full].join(path.delimiter) }, bash: false },
+    { name: "a named Git Bash that is gone", env: { PATH: full, CLAUDE_CODE_GIT_BASH_PATH: path.join(root, "gone", "bin", "bash.exe") }, bash: false },
+    { name: "a command prefix", env: { PATH: full, CLAUDE_CODE_SHELL_PREFIX: "log.exe" }, bash: false },
+    { name: "paths passed on as Git Bash writes them", settings: { MSYS_NO_PATHCONV: "1" }, env: { PATH: full }, bash: false },
+    { name: "some paths passed on as Git Bash writes them", env: { PATH: full, MSYS2_ARG_CONV_EXCL: "*" }, bash: false },
+    { name: "another HOME", env: { PATH: full, HOME: root }, bash: false, powershell: false },
+    { name: "another HOMEPATH", env: { PATH: full, HOMEPATH: own(root).HOMEPATH }, bash: false, powershell: false },
+    { name: "another HOME in the local settings", env: { PATH: full }, local: { HOME: root }, bash: false, powershell: false },
+    { name: "no home folder named", env: { PATH: full, HOMEPATH: "", USERPROFILE: "" }, bash: false, powershell: false },
+  ];
+  const shells = [undefined, "bash", "powershell", "zsh"];
+  const entries = shells.flatMap((shell) => commands.map(([command, inBash, inPowerShell, words = " --strict"], index) =>
+    ({ matcher: `Tool${shell ?? ""}${index}`, command: `${command}${words}`, words, shell, starts: (known: { bash?: false; powershell?: false }) =>
+      shell === "powershell" ? inPowerShell && known.powershell !== false : shell !== "zsh" && inBash && known.bash !== false })));
+  const sorted = (hooks: { matcher: string }[]) => hooks.map(({ matcher }) => matcher).sort();
+  let left = 0;
+  for (const setup of setups) {
+    const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t, "First Last", (home) => {
+      const env: Record<string, string> = own(home);
+      for (const [name, value] of Object.entries(setup.env ?? {})) env[name === "USERPROFILE" ? "UserProfile" : name] = value;
+      return env;
+    });
+    // Off Windows these are files whose names hold backslashes.
+    for (const file of [`${home}/${at}`, `${home}/${back}`, `${home}\\${back}`]) write(file, script);
+    if (process.platform === "win32" && setup === setups[0]) {
+      const real = process.env.PATH!.split(path.delimiter).map((folder) => path.join(folder, "..", "bin", "bash.exe")).find((file) => fs.existsSync(file));
+      assert.ok(real, "this check asks the Git Bash of the Git for Windows on PATH");
+      const env = { ...process.env, ...own(home), HOME: home, PATH: [path.dirname(process.execPath), process.env.PATH].join(path.delimiter) };
+      const ran = (program: string, args: string[], words: string) => spawnSync(program, args, { cwd: homes.claude, env, encoding: "utf8" }).stdout.trim() === `ran${words}`;
+      for (const [command, inBash, inPowerShell, words = " --strict"] of commands) {
+        // Git Bash may open a quoted path with backslashes too, which Packdeck does not count on.
+        if (!command.startsWith('node "$HOME\\')) assert.equal(ran(real, ["-c", `${command}${words}`], words), inBash, `Git Bash: ${command}`);
+        assert.equal(ran("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", `${command}${words}`], words), inPowerShell, `Windows PowerShell: ${command}`);
+      }
+    }
+    add("guard", entries.map(({ matcher, words }) => ({ matcher, command: `node "${ROOT}/check.mjs"${words}` })), { "check.mjs": script });
+    allowAll();
+    profileOn();
+    const settings = path.join(homes.claude, "settings.json");
+    write(path.join(homes.claude, "settings.local.json"), JSON.stringify({ env: setup.local }));
+    write(settings, JSON.stringify({ env: setup.settings, hooks: { PreToolUse: entries.map(({ matcher, command, shell }) => ({ matcher, hooks: [{ type: "command", command, shell }] })) } }));
+    const matchers = (started: boolean) => sorted(entries.filter(({ starts }) => starts(setup) === started));
+    const marked = (kind: "installed" | "library", status: string) => {
+      const hooks = list(kind);
+      assert.deepEqual([...new Set(hooks.flatMap(({ duplicateStatus }) => duplicateStatus.harnesses ?? []))], matchers(true).length > 0 ? ["claude"] : [], setup.name);
+      return [sorted(hooks.filter(({ duplicateStatus }) => duplicateStatus.status === status)), sorted(hooks.filter(({ duplicateStatus }) => duplicateStatus.status === "unique"))];
+    };
+    for (const kind of ["library", "installed"] as const) assert.deepEqual(marked(kind, "active-duplicate"), [matchers(true), matchers(false)], `the ${kind} hooks beside each other: ${setup.name}`);
+    const reported = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, name }) => ({ matcher: `${harness}:${name.split(":")[1]}` }));
+    assert.deepEqual(sorted(reported), matchers(true).map((matcher) => `claude:${matcher}`), `packdeck dedupe: ${setup.name}`);
+    panel["packdeck.dedupe"]({ fix: true });
+    const heldIn = (file: string) => sorted(JSON.parse(fs.readFileSync(file, "utf8")).hooks.PreToolUse);
+    assert.deepEqual(heldIn(path.join(plugin, "hooks", "hooks.json")), matchers(false), `held in Claude Code's plugin: ${setup.name}`);
+    for (const file of [path.join(plugin, "hooks", "codex-hooks.json"), path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json")]) assert.deepEqual(heldIn(file), sorted(entries), `held in ${file}: ${setup.name}`);
+    assert.deepEqual(marked("library", "inactive-duplicate"), [matchers(true), matchers(false)], `the pack's hooks once left out: ${setup.name}`);
+    left += matchers(true).length;
+  }
+  // Git Bash starts the script from 6 of the 12 commands and is known in 4 setups, for 2 of the shell settings.
+  // PowerShell starts it from 4 and is known in 11 setups.
+  assert.deepEqual([setups.length * entries.length, left], [15 * 4 * 12, 4 * 2 * 6 + 11 * 4]);
 });
 
 // Intent: saved tags and CLI references name a settings hook by its id, so reading the home folder in its command must not
