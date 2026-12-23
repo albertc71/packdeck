@@ -28,6 +28,9 @@ function declared(hooks: Hook[]): string {
   return JSON.stringify({ hooks: events });
 }
 
+// The full path of a stand-in program, whose file has an ending on Windows.
+const installed = (bin: string, name: string) => path.join(bin, fs.readdirSync(bin).find((file) => path.parse(file).name === name)!);
+
 // The home's name holds a space, as a Windows account's often does, and "$&", which a text replacement reads as its match.
 function open(t: TestContext) {
   const root = scratchFolder(t, "packdeck-pack-duplicates-");
@@ -193,16 +196,49 @@ test("a plugin that holds the hook is not counted once its profile or its agent 
   }
 });
 
-test("of two packs with the same hook in one profile, only the one the plugin left out is marked", (t) => {
-  const { homes, add, allowAll, profileOn, held, list } = open(t);
-  for (const name of ["first", "second"]) add(name, [{ matcher: "Bash", command: "echo hi" }]);
+test("of two packs with the same hook in one profile, only the one the plugin left out is marked, whichever way the second names the program or every tool", (t) => {
+  type Spell = (bin: string) => Hook;
+  const pairs: Record<string, [Spell, Spell]> = {
+    "the same words": [() => ({ matcher: "Bash", command: "echo hi" }), () => ({ matcher: "Bash", command: "echo hi" })],
+    "the full path": [() => ({ matcher: "Bash", command: "echo hi" }), (bin) => ({ matcher: "Bash", command: `"${installed(bin, "echo")}" hi` })],
+    "a matcher of *": [() => ({ command: "echo hi" }), () => ({ matcher: "*", command: "echo hi" })],
+  };
+  for (const [second, [first, other]] of Object.entries(pairs)) {
+    const { bin, homes, add, allowAll, profileOn, held, list } = open(t);
+    add("first", [first(bin)]);
+    add("second", [other(bin)]);
+    allowAll();
+    profileOn();
+    const marks = () => list("library").map((hook) => hook.duplicateStatus.status).sort();
+    assert.equal(held("claude", "echo"), 1, second);
+    assert.deepEqual(marks(), ["inactive-duplicate", "unique"], second);
+    write(path.join(homes.claude, "settings.json"), declared([first(bin)]));
+    assert.deepEqual(marks(), ["active-duplicate", "inactive-duplicate"], second);
+  }
+});
+
+test("the Hooks list tells arguments apart as the program gets them, and pairs one command line written twice even where Packdeck cannot read its words", (t) => {
+  const { homes, add, allowAll, profileOn, list } = open(t);
+  const pairs: { pack: string; own: { command: string; args?: string[] }; same: boolean }[] = [
+    { pack: "echo 'a  b'", own: { command: "echo 'a b'" }, same: false },
+    { pack: "echo 'one two'", own: { command: "echo", args: ["one two"] }, same: true },
+    { pack: "echo three four", own: { command: "echo", args: ["three four"] }, same: false },
+    { pack: 'echo "a\\b"', own: { command: 'echo "a\\b"' }, same: true },
+  ];
+  add("guard", pairs.map(({ pack }, index) => ({ matcher: `Tool${index}`, command: pack })));
   allowAll();
   profileOn();
-  const marks = () => list("library").map((hook) => hook.duplicateStatus.status).sort();
-  assert.equal(held("claude", "echo"), 1);
-  assert.deepEqual(marks(), ["inactive-duplicate", "unique"]);
-  write(path.join(homes.claude, "settings.json"), declared([{ matcher: "Bash", command: "echo hi" }]));
-  assert.deepEqual(marks(), ["active-duplicate", "inactive-duplicate"]);
+  write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: pairs.map(({ own }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", ...own }] })) } }));
+  const packs = list("library");
+  for (const [index, { pack, own, same }] of pairs.entries()) assert.equal(packs.find((hook) => hook.matcher === `Tool${index}`)!.duplicateStatus.status, same ? "active-duplicate" : "unique", `${pack} beside ${JSON.stringify(own)}`);
+});
+
+// Intent: saved hook ids do not change. Saved tags and command line references hold them, so each is typed here as an
+// earlier version gave it.
+test("a settings hook keeps its id for each spelling of its program, its words and every tool", (t) => {
+  const { homes, list } = open(t);
+  write(path.join(homes.claude, "settings.json"), declared([{ command: "absent hi" }, { matcher: "*", command: "absent hi" }, { matcher: "Bash", command: "/absent/echo hi" }, { matcher: "Bash", command: '"/absent/echo"  hi' }]));
+  assert.deepEqual(list("installed").map((hook) => hook.id), ["240c6a28", "85d16425", "b6eb86ee", "b6eb86ee:1"].map((hash) => `claude:settings.json:PreToolUse:${hash}`));
 });
 
 test("a hook a pack's skill declares runs twice for Claude Code alone, and only while the plugin gives Claude Code that skill", (t) => {
@@ -229,12 +265,11 @@ test("a hook a pack's skill declares runs twice for Claude Code alone, and only 
 });
 
 test("packdeck hooks prints whether a pack's hook runs twice or is not loaded", (t) => {
-  const { home, homes, panel, add, allowAll, profileOn, list } = open(t);
-  const command = "echo hi";
-  add("guard", [{ matcher: "Bash", command }]);
+  const { home, homes, bin, panel, add, allowAll, profileOn, list } = open(t);
+  add("guard", [{ command: "echo hi" }]);
   allowAll();
   profileOn();
-  write(path.join(homes.claude, "settings.json"), declared([{ matcher: "Bash", command }]));
+  write(path.join(homes.claude, "settings.json"), declared([{ matcher: "*", command: `"${installed(bin, "echo")}" hi` }]));
   const ids = [list("library")[0].id, list("installed")[0].id];
   const env = { ...fileOnlyEnv(home), PATH: process.env.PATH };
   const ends = () => {
@@ -261,17 +296,19 @@ function settingsOf({ homes }: Pick<ReturnType<typeof open>, "homes">, owner: Ag
     : JSON.stringify({ ...JSON.parse(kept || "{}"), ...JSON.parse(declared(hooks)) }));
 }
 
-test("bounded check: packdeck dedupe lists a pack's hook once for each copy an agent loads beyond the first (4 agents' settings, 5 sets of plugins, 8 ways to spell the settings hook, 7 hooks)", (t) => {
+// For the list the intent is that it marks a pack hook as the report does when the settings name its installed program by
+// the full path or through a linked folder, or when only one of the two gives every tool as *.
+test("bounded check: packdeck dedupe lists a pack's hook once for each copy an agent loads beyond the first, and the Hooks list marks it where the settings hold a copy (4 agents' settings, 5 sets of plugins, 8 ways to spell the settings hook, 7 hooks)", (t) => {
   const own = (s: ReturnType<typeof open>, file: string) => path.join(s.homes.userHome!, "my hooks", file);
   // The word that starts each settings hook. The other program has the same bytes, so only its name tells it apart.
   const program = (name: string, other: string) => (s: ReturnType<typeof open>, way: string) => {
-    const at = (folder: string, item: string) => `"${path.join(s.root, folder, path.basename(installed(s, item)))}"`;
+    const at = (folder: string, item: string) => `"${path.join(s.root, folder, path.basename(installed(s.bin, item)))}"`;
     return way === "full path" ? at("bin", name) : way === "linked folder" ? at("linked", name) : way === "another program" ? at("bin", other) : name;
   };
-  const installed = (s: ReturnType<typeof open>, name: string) => path.join(s.bin, fs.readdirSync(s.bin).find((file) => path.parse(file).name === name)!);
-  const rows: { matcher: string; own?: string; agy: string; pack: string; starts: ReturnType<typeof program>; rest: (s: ReturnType<typeof open>) => string; leftOut?: Agent[] }[] = [
+  const rows: { matcher: string; own?: string; agy: string; pack: string; starts: ReturnType<typeof program>; rest: (s: ReturnType<typeof open>) => string; leftOut?: Agent[]; anyProgram?: true }[] = [
     { matcher: "Bash", agy: "run_command", pack: "echo hi", starts: program("echo", "true"), rest: () => " hi" },
-    { matcher: "Grep", agy: "grep_search", pack: `sh "${ROOT}/check.sh" --strict`, starts: program("sh", "node"), rest: (s) => ` "${own(s, "check.sh")}" --strict` },
+    // The list alone counts one script as one hook whichever program starts it. The report keeps the two apart.
+    { matcher: "Grep", agy: "grep_search", pack: `sh "${ROOT}/check.sh" --strict`, starts: program("sh", "node"), rest: (s) => ` "${own(s, "check.sh")}" --strict`, anyProgram: true },
     // Codex's plugin leaves out a command with a double quote, and Antigravity's one with words that need quoting.
     { matcher: "Glob", agy: "find_by_name", pack: `echo 'say "hi"'`, starts: program("echo", "true"), rest: () => ` 'say "hi"'`, leftOut: ["codex", "antigravity"] },
     // A script started directly is told by its bytes, wherever the person keeps a copy. Windows starts none by its first line.
@@ -292,7 +329,7 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
     { profiles: ["Work"], copiesInAntigravity: true, loads: { claude: 1, codex: 1, antigravity: 1, grok: 1 } },
     { profiles: ["Work", "Home"], copiesInAntigravity: true, loads: { claude: 2, codex: 2, antigravity: 2, grok: 2 } },
   ];
-  let checked = 0;
+  let checked = 0, marked = 0;
   for (const { profiles, disabledInGrok, copiesInAntigravity, loads } of sets) for (const owner of AGENTS) {
     const s = open(t);
     fs.symlinkSync(s.bin, path.join(s.root, "linked"), "junction");
@@ -324,10 +361,22 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
         checked++;
         return Array.from({ length: Math.max(0, copies - 1) }, () => `${agent} ${agent === "antigravity" ? agy : matcher}`);
       })).sort();
-      assert.deepEqual(listed, wanted, `${owner}'s settings, ${way}; ${JSON.stringify({ profiles, disabledInGrok, copiesInAntigravity })}`);
+      const where = `${owner}'s settings, ${way}; ${JSON.stringify({ profiles, disabledInGrok, copiesInAntigravity })}`;
+      assert.deepEqual(listed, wanted, where);
+      const all = s.panel["packdeck.hooks.list"]({}), packs = all.filter((hook) => hook.sourceKind === "library"), mine = all.filter((hook) => hook.sourceKind === "installed");
+      for (const { matcher, own = matcher, pack, leftOut, anyProgram } of rows) {
+        // The list compares Antigravity's settings by Claude Code's tool names, so only a hook for every tool pairs there.
+        if (owner === "antigravity" && own === matcher) continue;
+        const holds = (same || (anyProgram && way === "another program")) && !pack.includes("list.txt") ? READ_BY[owner] : [];
+        const twice = holds.filter((agent) => loads[agent] > 0 && !leftOut?.includes(agent));
+        const marks = (hooks: typeof packs) => hooks.map(({ duplicateStatus: { status, harnesses } }) => [status, harnesses]);
+        assert.deepEqual(marks(packs.filter((hook) => hook.matcher === matcher)), [twice.length > 0 ? ["active-duplicate", twice] : holds.length > 0 ? ["inactive-duplicate", holds] : ["unique", undefined]], `the pack's ${pack}: ${where}`);
+        if (holds.length > 0) assert.deepEqual(marks(mine.filter((hook) => hook.matcher === own)), [twice.length > 0 ? ["active-duplicate", twice] : ["unique", undefined]], `the settings' copy of ${pack}: ${where}`);
+        marked++;
+      }
     }
   }
-  assert.equal(checked, process.platform === "win32" ? 3360 : 4480);
+  assert.deepEqual([checked, marked], process.platform === "win32" ? [3360, 700] : [4480, 920]);
 });
 
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
