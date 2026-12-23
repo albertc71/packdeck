@@ -15,7 +15,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, loadProfilesFile, readState, STATE_FILE, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { AGENT_PATH_REFUSED, profileAgentFile } from "./quarantine.ts";
@@ -609,7 +609,7 @@ const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: tr
 const unreadSettings = (what: string, error: unknown) =>
   new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
 
-export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; antigravity?: true; claude?: true }) => item.kept ? keptLine(item) : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : item.claude ? `${item.id} is still in ${item.where}; remove that copy, or uninstall the plugin in Claude Code and install it again, to take it out` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
+export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; unlisted?: true; antigravity?: true; claude?: true }) => item.kept ? keptLine(item) : item.unlisted ? `Packdeck did not check ${item.id}` : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : item.claude ? `${item.id} is still in ${item.where}; remove that copy, or uninstall the plugin in Claude Code and install it again, to take it out` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
 // Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
 // from, which the caller holds its own later steps to. optionsFor gives the homes and the places
@@ -634,7 +634,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   };
   const options = optionsFor(read("its settings", () => loadSettings(home)));
   // The profiles read here are the ones the rewrite and the audit work from, so neither reads them a second time.
-  const { profiles, version } = read("its profiles", () => readProfiles(home));
+  const { profiles, version } = read("its profiles", () => loadProfilesFile(home));
   const state = read("its record of the agent settings it changed", () => loadState(home));
   read("its skill switches", () => loadSwitches(home));
   const inventory: Inventory = new Map();
@@ -2888,7 +2888,7 @@ export function savedPluginUnsafe(home: string, saved: string, slug: string, fol
 // built or verified, with the contents it saw; anything else is left as it is and named in what it returns.
 export function refreshAfterWithdrawal(home: string, options: ApplyOptions, withheld: string[] = []): string[] {
   const plugins = path.join(home, "generated", "marketplace", "plugins");
-  const profiles = loadProfiles(home);
+  const { profiles, error: profilesError } = readProfiles(home);
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
   const { switches, error } = readSwitches(home);
@@ -2906,14 +2906,17 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
     }
     const slug = path.basename(file);
     const profile = profiles.find((item) => pluginSlug(item.name) === slug);
-    const unknown = profile && undecided(profile, packs, error);
+    const unknown = profile ? undecided(profile, packs, error) : profilesError;
     if (unknown !== undefined) left.push(`Packdeck left ${file} out: ${unknown}, and the next switch writes it again`);
     else if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots);
   }
   const verified = new Map<string, string>();
   left.push(...refreshUndoPlugins(home, home, true, verified, options.homes, grokOverrides).filter((effect) => effect.startsWith("Packdeck left ")));
   if (!isFolder(options.homes.grok)) return left;
-  const state = loadState(home);
+  const { state, error: stateError } = readState(home);
+  // Which Grok Build folders are Packdeck's is known only from the profiles and state.json.
+  const unowned = profilesError ?? stateError;
+  if (unowned !== undefined) return [...left, `Packdeck left Grok Build's plugin folders as they are: ${unowned}`];
   const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked) return [...left, `Packdeck left Grok Build's plugin folders as they are: ${checked.refusal}`];
@@ -2936,7 +2939,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
 
 // Undo prepares the saved tree outside the marketplace. Its executable payload is compared to the output that today's
 // approvals permit, even when no ledger entry changed during the set. With managedOnly, which only recovery gives, a plugin
-// that saved switches it cannot read decide is left and named; Undo refuses instead, before it changes anything.
+// that saved profiles or switches it cannot read decide is left and named; Undo refuses instead, before it changes anything.
 export function refreshUndoPlugins(home: string, output: string, managedOnly = false, verified?: Map<string, string>, homes?: Homes, grokOverridesOut?: Map<string, GrokPluginOverrides>): string[] {
   const plugins = path.join(output, "generated", "marketplace", "plugins");
   if (missingPlainly(plugins, output)) return [];
@@ -2947,7 +2950,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     if (!managedOnly) throw error;
     return [`Packdeck left ${plugins} as it is: ${errorMessage(error)}`];
   }
-  const profileList = loadProfiles(home);
+  const { profiles: profileList, error: profilesError }: ReturnType<typeof readProfiles> = managedOnly ? readProfiles(home) : { profiles: loadProfiles(home) };
   const profiles = new Map(profileList.map((profile) => [pluginSlug(profile.name), profile]));
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
@@ -2971,7 +2974,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       effects.push(`Packdeck left ${folder} as it is: nothing shows Packdeck wrote it`);
       continue;
     }
-    const unknown = profile && undecided(profile, packs, error);
+    const unknown = profile ? undecided(profile, packs, error) : profilesError;
     if (unknown !== undefined) {
       effects.push(`Packdeck left ${folder} as it is: ${unknown}`);
       continue;
@@ -3050,8 +3053,9 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // written holds the profiles a switch has just written when they are not saved yet.
 // reader, on a row for a part, is the agent that loads the folder holding it.
 // Without the saved switches, a copy for a profile they decide is unverified and everything it holds is named; every other
-// profile is audited in full.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
+// profile is audited in full. Without the saved profiles that goes for every copy. Without state.json, only the homes in
+// use now are looked in, and one row, marked unlisted, says so.
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; unlisted?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
   const found: ReturnType<typeof activeCopies> = [];
   const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
     const start = found.length;
@@ -3133,8 +3137,9 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     }
   };
   const generated = path.join(home, "generated", "marketplace", "plugins");
-  const profiles = written ?? loadProfiles(home);
-  const state = loadState(home);
+  const { profiles, error: profilesError }: ReturnType<typeof readProfiles> = written ? { profiles: written } : readProfiles(home);
+  const { state, error: stateError } = readState(home);
+  if (stateError !== undefined) found.push({ id: `copies in an agent home used before, which it cannot look for (${stateError})`, where: path.join(home, STATE_FILE), unverified: true, unlisted: true });
   // Every Codex, Antigravity, Grok Build and Claude Code home a plugin went to, since the library may be opened with other homes later. The
   // earlier ones are the places they were when written to, taken as they are rather than looked up again.
   const known = (now: string, before: string[] = []) => {
@@ -3195,12 +3200,12 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     const grokOverrides = new Map<string, GrokPluginOverrides>();
     const skillFolders = new Set<string>();
     try {
-      const unknown = profile && undecided(profile, packs, switchesError);
+      const unknown = profile ? undecided(profile, packs, switchesError) : profilesError;
       if (unknown !== undefined) throw new PackdeckError(unknown);
       if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, skillFolders, home, undefined, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, homes);
     } catch (error) {
       files.clear();
-      found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true });
+      found.push({ id: `what Packdeck writes for ${profile?.name ?? slug}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true });
     }
     const expected = readPayload(filesSource(files));
     const expectedGrok = (() => {
@@ -4399,7 +4404,7 @@ export function grokSkillsOff(home: string, options: ApplyOptions): Array<{ name
   if (options.homes.inactiveAgents?.includes("grok")) return [];
   const file = grokConfigFile(options);
   const text = readIf(file);
-  const book = Object.values(loadState(home).files).find((journal) => sameFile(journal.path, file));
+  const book = Object.values(readState(home).state.files).find((journal) => sameFile(journal.path, file));
   const ignored = new Set(tomlStringArrayItems(text, "skills", "ignore").map((item) => item.value));
   const own = ownGrokNames(withoutGrokLeftovers(book?.entries ?? []));
   const off = new Map<string, boolean>();

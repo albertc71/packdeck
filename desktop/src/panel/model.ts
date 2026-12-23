@@ -110,6 +110,10 @@ export type Snapshot = {
   profiles: Profile[]
   bindings?: BindingView[]
   bindingsError?: string
+  // Why profiles is empty although profiles.json is there: the file could not be read as a list of profiles.
+  profilesError?: string
+  // Packdeck's record of the agent settings it changed could not be read, so it changes none of them.
+  stateError?: string
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
   // Why switches is empty although Packdeck's file of saved switches is there: the file could not be read as a list.
   switchesError?: string

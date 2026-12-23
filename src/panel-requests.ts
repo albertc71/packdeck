@@ -596,10 +596,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.switchPreviewed({ name, enabled: enabled === true, exclusive: exclusive === true }),
     // The part of the snapshot the tray menu draws, without the scan of every agent folder.
     "packdeck.tray.state": () => {
-      const { profiles, clashes } = engine.status();
+      const { profiles, profilesError, clashes } = engine.status();
       let bindings: ReturnType<typeof engine.bindings> = [];
       try { bindings = engine.bindings(); } catch { /* the window's Profiles screen names a damaged bindings file */ }
-      return { profiles, clashes, bindings };
+      return { profiles, clashes, bindings, ...(profilesError ? { profilesError } : {}) };
     },
     // Whether stopping this process now would cut off nothing: no Send, sign-in, import or test runs, and no program
     // whose stop went unconfirmed waits to be told at the quit.

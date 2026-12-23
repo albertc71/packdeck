@@ -37,7 +37,7 @@ function PackdeckBrand({
   active,
   className,
   ...props
-}: React.ComponentProps<"div"> & { active: number }) {
+}: React.ComponentProps<"div"> & { active: number | null }) {
   return (
     <div
       data-slot="packdeck-brand"
@@ -52,10 +52,10 @@ function PackdeckBrand({
         Packdeck
       </b>
       <Badge
-        variant={active ? "success" : "secondary"}
+        variant={active === null ? "warning" : active ? "success" : "secondary"}
         className="shrink-0 group-data-[collapsible=icon]:hidden"
       >
-        {active ? (active === 1 ? "1 profile on" : `${active} profiles on`) : "No profiles on"}
+        {active === null ? "Profiles not read" : active ? (active === 1 ? "1 profile on" : `${active} profiles on`) : "No profiles on"}
       </Badge>
     </div>
   )

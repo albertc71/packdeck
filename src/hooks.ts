@@ -39,7 +39,7 @@ import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, readProfiles, readState } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
@@ -1555,7 +1555,7 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
     const value = parseJsonOrJsonc(safeReadText(file) ?? "")?.value;
     return isRecord(value) ? value : {};
   };
-  for (const { harness, folder } of loadedPlugins(home, homes, loadProfiles(home)).plugins) {
+  for (const { harness, folder } of loadedPlugins(home, homes, readProfiles(home).profiles).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const uncounted = new Map<string, Map<string, string[]>>();
@@ -1922,7 +1922,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
   const seenIds = new Map<string, number>();
   const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
   const resolved = resolveHarnessHomes(homes);
-  const state: StateFile = Array.isArray(records) ? loadState(home) : { version: 1, files: {}, takeovers: [] };
+  const state: StateFile = Array.isArray(records) ? readState(home).state : { version: 1, files: {}, takeovers: [] };
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
   const homeScope = homes.userHome ?? "";
   const grokDisabled = readGrokDisabledHookNames(homes.grok, homeScope);

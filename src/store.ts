@@ -199,56 +199,109 @@ function alreadySaved(home: string, pack: PackRecord): boolean {
   }
 }
 
-export function loadProfiles(home: string): Profile[] {
-  return readProfiles(home).profiles;
+export const PROFILES_FILE = "profiles.json";
+export const STATE_FILE = "state.json";
+export const SWITCHES_FILE = "switches.json";
+
+// Removing the switches only switches skills back on. The profiles and the record Restore puts settings back from exist
+// nowhere else, so for those two the advice is never to remove the file.
+const FIX_OR_REMOVE = "fix or remove it in the Packdeck folder";
+const FIX_OR_PUT_BACK = "fix it or put back a working copy in the Packdeck folder";
+
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isText = (value: unknown): value is string => typeof value === "string";
+const isTextOrUnset = (value: unknown) => value === undefined || value === null || isText(value);
+const isListOf = (check: (item: unknown) => boolean) => (value: unknown) => Array.isArray(value) && value.every(check);
+const isRecordOf = (check: (item: unknown) => boolean) => (value: unknown) => isObject(value) && Object.values(value).every(check);
+// A field that came after the file's first version. Its readers take only a missing one as unset, and Packdeck never saves null.
+const missingOr = (check: (value: unknown) => boolean) => (value: unknown) => value === undefined || check(value);
+
+// Every version has saved these three fields. A member kind this version does not know is left for a later one to read.
+function isProfile(value: unknown): value is Profile {
+  return isObject(value) && isText(value.name) && typeof value.on === "boolean"
+    && isListOf((member) => isObject(member) && isText(member.packId)
+      && [member.skillName, member.relativePath, member.kind, member.memberId, member.memberName].every(missingOr(isText)))(value.members);
+}
+
+// Switches saved before relativePath and harness existed hold neither; the other fields have been saved since the first.
+function isSkillSwitch(value: unknown): value is SkillSwitch {
+  return isObject(value) && isText(value.packId) && isText(value.name) && typeof value.enabled === "boolean"
+    && [value.harness, value.relativePath].every(isTextOrUnset);
+}
+
+const isCopyRecord = (value: unknown) => isObject(value) && isText(value.identity) && isText(value.hash);
+
+function isFileJournal(value: unknown): boolean {
+  return isObject(value) && isText(value.path) && (value.backup === null || isText(value.backup)) && typeof value.created === "boolean"
+    && isListOf((entry) => isObject(entry) && isText(entry.pointer) && isText(entry.before) && missingOr(isText)(entry.wrote)
+      && [entry.undoHeld, entry.restoreIfUnchanged].every(missingOr((flag) => typeof flag === "boolean")))(value.entries)
+    && missingOr(isText)(value.emptyOriginal) && missingOr(isListOf(isText))(value.codexInstalls) && missingOr(isRecordOf(isText))(value.codexCopies);
+}
+
+// The first version saved only the files and the takeovers; the other fields came later, some of their agents later still.
+function isStateFile(value: unknown): value is StateFile {
+  return isObject(value) && isRecordOf(isFileJournal)(value.files)
+    && isListOf((item) => isObject(item) && isText(item.agent) && isText(item.pluginId) && isText(item.packId))(value.takeovers)
+    && missingOr(isRecordOf((copy) => isText(copy) || isCopyRecord(copy)))(value.antigravityCopies)
+    && missingOr(isRecordOf(isCopyRecord))(value.grokPlugins)
+    && missingOr((homes) => isObject(homes) && [homes.codex, homes.gemini].every(isListOf(isText)) && [homes.grok, homes.claude].every(missingOr(isListOf(isText))))(value.agentHomes);
+}
+
+// For a change: it stops on a file it cannot read, because saving again would replace what the file holds. Null when
+// there is no file.
+function parseSaved<T>(file: string, text: string | null, holds: (value: unknown) => value is T, what: string, advice: string): T | null {
+  if (text === null) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch {
+    throw new PackdeckError(`${file} is not valid JSON; ${advice}`);
+  }
+  if (!holds(parsed)) throw new PackdeckError(`${file} is not ${what}; ${advice}`);
+  return parsed;
+}
+
+// For a view: one damaged file must not take the whole window down, so the view gets nothing and the reason to show.
+function readSaved<T>(file: string, load: () => T, nothing: T, advice: string): { value: T; error?: string } {
+  try {
+    return { value: load() };
+  } catch (error) {
+    if (error instanceof PackdeckError) return { value: nothing, error: error.message };
+    return { value: nothing, error: `${file} could not be read (${(error as NodeJS.ErrnoException).code ?? String(error)}); ${advice}` };
+  }
 }
 
 // The profiles together with the file they were read from, null when there is none, from one read, so a later look can
 // tell the very file apart from any other, a missing file from an empty list included.
-export function readProfiles(home: string): { profiles: Profile[]; version: string | null } {
+export function loadProfilesFile(home: string): { profiles: Profile[]; version: string | null } {
   const version = profilesVersion(home);
-  return { profiles: version === null ? [] : ((JSON.parse(version) as Profile[] | null) ?? []), version };
+  const isProfiles = (value: unknown): value is Profile[] => isListOf(isProfile)(value);
+  return { profiles: parseSaved(PROFILES_FILE, version, isProfiles, "a list of profiles", FIX_OR_PUT_BACK) ?? [], version };
+}
+
+export function loadProfiles(home: string): Profile[] {
+  return loadProfilesFile(home).profiles;
+}
+
+export function readProfiles(home: string): { profiles: Profile[]; error?: string } {
+  const { value: profiles, ...rest } = readSaved(PROFILES_FILE, () => loadProfiles(home), [], FIX_OR_PUT_BACK);
+  return { profiles, ...rest };
 }
 
 export function profilesVersion(home: string): string | null {
-  return readText(path.join(home, "profiles.json"));
+  return readText(path.join(home, PROFILES_FILE));
 }
 
 export function saveProfiles(home: string, profiles: Profile[], confirm?: () => void): void {
-  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n", confirm);
+  atomicWrite(path.join(home, PROFILES_FILE), JSON.stringify(profiles, null, 2) + "\n", confirm);
 }
 
-export const SWITCHES_FILE = "switches.json";
-
-// Switches saved before relativePath and harness existed hold neither; the other fields have been saved since the first.
-function isSkillSwitch(value: unknown): value is SkillSwitch {
-  const item = value as Partial<Record<keyof SkillSwitch, unknown>> | null;
-  return typeof item === "object" && item !== null && typeof item.packId === "string" && typeof item.name === "string"
-    && typeof item.enabled === "boolean" && [item.harness, item.relativePath].every((field) => field === undefined || field === null || typeof field === "string");
-}
-
-// For a change: it stops on a file it cannot read, because saving the switches again would replace what the file holds.
 export function loadSwitches(home: string): SkillSwitch[] {
-  const text = readText(path.join(home, SWITCHES_FILE));
-  if (text === null) return [];
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch {
-    throw new PackdeckError(`${SWITCHES_FILE} is not valid JSON; fix or remove it in the Packdeck folder`);
-  }
-  if (!Array.isArray(parsed) || !parsed.every(isSkillSwitch)) {
-    throw new PackdeckError(`${SWITCHES_FILE} is not a list of skill switches; fix or remove it in the Packdeck folder`);
-  }
-  return parsed;
+  const isSwitches = (value: unknown): value is SkillSwitch[] => isListOf(isSkillSwitch)(value);
+  return parseSaved(SWITCHES_FILE, readText(path.join(home, SWITCHES_FILE)), isSwitches, "a list of skill switches", FIX_OR_REMOVE) ?? [];
 }
 
-// For a view: one damaged file must not take the whole window down, so it gets no switches and the reason to show.
 export function readSwitches(home: string): { switches: SkillSwitch[]; error?: string } {
-  try {
-    return { switches: loadSwitches(home) };
-  } catch (error) {
-    if (error instanceof PackdeckError) return { switches: [], error: error.message };
-    return { switches: [], error: `${SWITCHES_FILE} could not be read (${(error as NodeJS.ErrnoException).code ?? String(error)}); fix or remove it in the Packdeck folder` };
-  }
+  const { value: switches, ...rest } = readSaved(SWITCHES_FILE, () => loadSwitches(home), [], FIX_OR_REMOVE);
+  return { switches, ...rest };
 }
 
 export function saveSwitches(home: string, switches: SkillSwitch[]): void {
@@ -343,18 +396,19 @@ export function saveTagsYielding(home: string, tags: Record<string, string[]>, c
   return atomicWriteYielding(path.join(home, "tags.json"), tagsText(tags), confirm, settle);
 }
 
+const noState = (): StateFile => ({ version: 1, files: {}, takeovers: [] });
+
 export function loadState(home: string): StateFile {
-  return (
-    readJson<StateFile>(path.join(home, "state.json")) ?? {
-      version: 1,
-      files: {},
-      takeovers: [],
-    }
-  );
+  return parseSaved(STATE_FILE, readText(path.join(home, STATE_FILE)), isStateFile, "a record of changed agent settings", FIX_OR_PUT_BACK) ?? noState();
+}
+
+export function readState(home: string): { state: StateFile; error?: string } {
+  const { value: state, ...rest } = readSaved(STATE_FILE, () => loadState(home), noState(), FIX_OR_PUT_BACK);
+  return { state, ...rest };
 }
 
 export function saveState(home: string, state: StateFile): void {
-  atomicWrite(path.join(home, "state.json"), JSON.stringify(state, null, 2) + "\n");
+  atomicWrite(path.join(home, STATE_FILE), JSON.stringify(state, null, 2) + "\n");
 }
 
 export interface CustomSkillRoot {
@@ -935,11 +989,13 @@ let lastParsed: ParsedMatter = new Map();
 
 export function scanInstalled(homes: Homes, home: string, scan?: Pick<DiscoverOptions, "observeDirectory" | "unopened">): SkillRecord[] {
   ensureHome(home);
-  const profiles = loadProfiles(home);
-  const referenced = new Set(profiles.flatMap((profile) => profile.members.map((member) => member.packId)));
+  const { profiles, error } = readProfiles(home);
+  const saved = loadPacks(home);
+  // Profiles that cannot be read may hold any saved pack, so none is retired as one no profile holds.
+  const referenced = new Set(error === undefined ? profiles.flatMap((profile) => profile.members.map((member) => member.packId)) : saved.map((pack) => pack.id));
   const quarantine = loadQuarantine(home);
   const activeRootIds = new Set(homes.skillRoots.map((root) => `installed:${root.id}`));
-  for (const existing of loadPacks(home)) {
+  for (const existing of saved) {
     if (packStorage(home, existing) === "inventory" && !activeRootIds.has(existing.id) && !referenced.has(existing.id)) {
       checkPackSlot(home, existing.id);
       retireInventory(home, existing.id);

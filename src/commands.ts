@@ -9,13 +9,14 @@ import { buildInstalledInventory } from "./harness-state.ts";
 import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
 import { packParts, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { isWholePackMember, loadEntityQuarantine, loadPacks, packageRunnersAllowed, PackdeckError, readProfiles } from "./store.ts";
 import type {
   CommandSkillCollision,
   EntityQuarantineEntry,
   HarnessEntityState,
   HarnessId,
   Homes,
+  Profile,
   SlashCommandRecord,
 } from "./types.ts";
 
@@ -280,7 +281,7 @@ function libraryCommandStates(unavailableProfiles: string[]): HarnessEntityState
   }));
 }
 
-function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loadProfiles>): EmittedCommandsIndex {
+function buildEmittedCommandsIndex(home: string, profiles: Profile[]): EmittedCommandsIndex {
   const byProfile = new Map<string, EmittedCommandRecord[]>();
   const unavailable = new Set<string>();
   const generatedRoot = path.join(home, "generated");
@@ -350,10 +351,10 @@ function buildEmittedCommandsIndex(home: string, profiles: ReturnType<typeof loa
 
 function emittedProfilesForCommand(
   home: string,
-  profiles: ReturnType<typeof loadProfiles>,
+  profiles: Profile[],
   index: EmittedCommandsIndex,
   commandId: string,
-  matchMember: (p: ReturnType<typeof loadProfiles>[number]) => boolean,
+  matchMember: (p: Profile) => boolean,
 ): { activeProfiles: string[]; activeHarnesses: HarnessId[]; unavailableProfiles: string[] } {
   const out: string[] = [];
   const unavailableProfiles: string[] = [];
@@ -482,7 +483,7 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
   const quarantined = managedCommandQuarantine(home, roots);
   const quarantinedIds = new Set(quarantined.map((item) => item.id));
   const liveIds = new Set<string>();
-  const profiles = loadProfiles(home);
+  const { profiles } = readProfiles(home);
   const emittedIndex = buildEmittedCommandsIndex(home, profiles);
 
   for (const spec of roots) {
@@ -788,8 +789,8 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     const subRel = quarantinedEntry.relativePath.replace(/^(?:commands|prompts)\//, "");
     const { name, slashName } = commandDisplayName(subRel);
     const harnesses = [spec.harness];
-    const readProfiles = loadProfiles(home);
-    const emitted = emittedProfilesForCommand(home, readProfiles, buildEmittedCommandsIndex(home, readProfiles), lookupQuarantineId, (p) => p.members.some((m) => m.kind === "command" && m.memberId === lookupQuarantineId));
+    const { profiles } = readProfiles(home);
+    const emitted = emittedProfilesForCommand(home, profiles, buildEmittedCommandsIndex(home, profiles), lookupQuarantineId, (p) => p.members.some((m) => m.kind === "command" && m.memberId === lookupQuarantineId));
     const activeInProfiles = emitted.activeProfiles;
     const pubUnknownNote = publicationUnknownNote(emitted.unavailableProfiles);
     const primaryDetail = isConflict
@@ -846,8 +847,8 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
     }
     const { name, slashName } = commandDisplayName(relUnderCommands);
     const description = extractDescription(bytes.toString("utf8"));
-    const readProfiles = loadProfiles(home);
-    const emitted = emittedProfilesForCommand(home, readProfiles, buildEmittedCommandsIndex(home, readProfiles), id, (p) => p.members.some((m) => m.kind === "command" && m.memberId === id));
+    const { profiles } = readProfiles(home);
+    const emitted = emittedProfilesForCommand(home, profiles, buildEmittedCommandsIndex(home, profiles), id, (p) => p.members.some((m) => m.kind === "command" && m.memberId === id));
     const activeInProfiles = emitted.activeProfiles;
     const liveDetail = joinDetails(
       isQuarantineConflict ? QUARANTINE_CONFLICT_LIVE_DETAIL : undefined,
@@ -886,7 +887,7 @@ export function readCommandSource(homes: Homes, home: string, id: string): Comma
   if (id.startsWith("library:")) {
     const packs = loadPacks(home);
     const allowPackageRunners = packageRunnersAllowed(home);
-    const profiles = loadProfiles(home);
+    const { profiles } = readProfiles(home);
     const inventory: Inventory = new Map();
     for (const pack of packs) {
       if (!id.startsWith(`library:${pack.id}:`)) continue;
