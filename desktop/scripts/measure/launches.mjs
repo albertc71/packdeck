@@ -105,7 +105,7 @@ async function launch(version) {
         if (state.failure) throw new Error(`The window could not be watched: ${state.failure}`);
         return state.start;
       });
-      Object.assign(reading, { firstPaint: start.paint, start: start.ready });
+      Object.assign(reading, { firstPaint: start.paint, shown: start.shown, start: start.ready });
       await quiet();
       reading.memory = memory(app.pid);
       reading.startSent = await sent();

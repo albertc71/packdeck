@@ -68,6 +68,8 @@ export type ReaderTarget =
   | { kind: "command"; commandId: string; from: View; key?: string }
 export type State = {
   data: Snapshot | null
+  // data is the library from the last launch, whose files this one has not checked yet.
+  unchecked: boolean
   view: View
   hubTab: HubTab
   drafts: DraftSummary[]
@@ -214,7 +216,7 @@ export type SignIn = {
 
 // The panel counts as busy until its first snapshot arrives.
 const initial: State = {
-  data: null, view: "profiles", hubTab: "skills", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "grid",
+  data: null, unchecked: false, view: "profiles", hubTab: "skills", drafts: [], thread: "", compose: "build-skill", skillsMode: "all", skillsLayout: "grid",
   selected: "", pack: "", target: "", search: "", filter: "all",
   installedHarness: "all", installedStatus: "all",
   skillsSource: "all", skillsTag: "all",
@@ -485,6 +487,8 @@ function usePanelState() {
         const pending = new Map(s.reload.map((step) => [step.agent, step]))
         for (const step of done.reload ?? []) pending.set(step.agent, step)
         return applySnapshotPatch(s, {
+          // A library from the last launch never outlives the check: without a fresh one it goes, before anything unlocks.
+          ...(s.unchecked ? { unchecked: false, ...(done.data ? {} : { data: null, parts: [] }) } : {}),
           ...done,
           reload: [...pending.values()],
           notice: joinNotices(done.notice, s.notice),
@@ -496,6 +500,16 @@ function usePanelState() {
       }
     }
   }, [set, state.data, readOpenInspectorPatch, requestSnapshot])
+  // The library from the last launch, drawn while the first check runs. Busy keeps its switches locked, and it is never
+  // given to the snapshot holder, so the check asks for the whole library.
+  const showLastLibrary = React.useCallback(async () => {
+    try {
+      const text = await window.packdeckLastLibrary?.()
+      if (!text || !busy.current || hasSnapshot.current) return
+      const data = JSON.parse(text) as Snapshot
+      set({ data, unchecked: true, parts: data.partSummaries ?? [] })
+    } catch { /* The loading screen stays until the check ends. */ }
+  }, [set])
   // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
   // refreshes snapshot/drafts after showing the file so outside CLI switches are picked up before an inspector write;
   // writeEpoch and refreshSeq drop superseded, closed, or mid-write refreshes without dispatching wasted IPCs.
@@ -1462,7 +1476,7 @@ function usePanelState() {
   }, [state.busy, state.data, state.profileImpact, state.confirmOff, dispatchTrayCommand])
   const descriptionStore = React.useMemo(() => ({ descriptions: descriptions.current, subscribeDescriptions }), [subscribeDescriptions])
   return {
-    state, set, keep, run, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
+    state, set, keep, run, showLastLibrary, actions, latestActions, installedSearch, getCatalog, wantMany, forgetDescriptions, generation, descriptionStore,
     agents, labels, profiles, bindings, bindingsError, packs, installed, hooks, subagents, mcpServers, commands, parts, partsError, dedupe, getSkillDuplicates, tags, packFor, profileFor, target, memberSkills, enabled, clashes, recentRoutes,
   }
 }
@@ -1473,7 +1487,7 @@ const DescriptionContext = React.createContext<Panel["descriptionStore"] | null>
 export function PanelProvider({ children }: { children: React.ReactNode }) {
   const panel = usePanelState()
   // The first snapshot is asked for after the first drawing, outside the effect, because run draws as it goes.
-  React.useEffect(() => { const timer = setTimeout(() => void panel.run(async () => undefined, "Loading library…")); return () => clearTimeout(timer) }, [])
+  React.useEffect(() => { const timer = setTimeout(() => { void panel.run(async () => undefined, "Loading library…"); void panel.showLastLibrary() }); return () => clearTimeout(timer) }, [])
   return (
     <PanelContext.Provider value={panel}>
       <AgentContext.Provider value={panel.agents}>
