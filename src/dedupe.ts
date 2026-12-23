@@ -1319,16 +1319,18 @@ function extractHooksFromObject(
   }
 }
 
-function resolveLocalScriptBytesFromTokens(
+// baseDir is null for words that start only an installed program or a full path, where a bare name is never a file.
+export function resolveLocalScriptBytesFromTokens(
   tokens: readonly string[],
-  baseDir: string,
+  baseDir: string | null,
 ): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
   if (tokens.length === 0) return null;
   const hasInterpreter = tokens.length >= 2 && isInterpreterName(tokens[0]);
   const scriptIndex = hasInterpreter ? 1 : 0;
   const candidate = tokens[scriptIndex];
   if (!candidate || candidate.startsWith("-") || candidate.includes("${")) return null;
-  const resolved = path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
+  if (baseDir === null && !path.isAbsolute(candidate)) return null;
+  const resolved = baseDir === null || path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
   try {
     const stat = fs.statSync(resolved);
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;

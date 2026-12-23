@@ -174,6 +174,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
             {hook.stashed ? <Badge variant="warning">Stashed</Badge> : null}
             {hook.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
             {hook.duplicateStatus.status === "active-duplicate" ? <Badge variant="destructive">Duplicate load</Badge> : null}
+            {hook.duplicateStatus.status === "inactive-duplicate" ? <Badge variant="warning">Duplicate, not loaded</Badge> : null}
             {hook.duplicateStatus.status === "shadowed" ? <Badge variant="warning">Shadowed</Badge> : null}
           </div>
           <div className="sub mt-0.5 truncate font-mono text-[11px] text-muted-foreground" title={hook.sourceFile}>
@@ -320,12 +321,14 @@ export function HookInspector({ hookId }: { hookId: string }) {
                 <Cap>Duplicate / shadow status</Cap>
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft p-3 text-xs text-warning-foreground">
                   <div className="min-w-0 flex-1">
-                    <b className="font-semibold">{hook.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : hook.duplicateStatus.status === "shadowed" ? "Shadowed hook" : "Symlink alias"}</b>
+                    <b className="font-semibold">{hook.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : hook.duplicateStatus.status === "inactive-duplicate" ? "Duplicate, not loaded" : hook.duplicateStatus.status === "shadowed" ? "Shadowed hook" : "Symlink alias"}</b>
                     {hook.duplicateStatus.detail ? <div className="mt-0.5 text-foreground">{hook.duplicateStatus.detail}</div> : null}
                   </div>
-                  <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
-                    <GitCompareIcon data-icon="inline-start" />Deduplicate
-                  </Button>
+                  {hook.duplicateStatus.status === "inactive-duplicate" ? null : (
+                    <Button type="button" variant="outline" size="xs" disabled={busy} onClick={actions.runDeduplicate}>
+                      <GitCompareIcon data-icon="inline-start" />Deduplicate
+                    </Button>
+                  )}
                 </div>
               </section>
             ) : null}
