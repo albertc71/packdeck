@@ -3029,7 +3029,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       const source = folderSource(folder);
       const copy = readPayload(source);
       const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
-      for (const { what, file } of unexpectedPayload(copy, isGrok ? expectedGrok : claude ? expectedClaude : expected, moved)) found.push({ id: what, where: path.join(folder, file), copy: folder, ...agent, ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
+      for (const { what, file } of unexpectedPayload(copy, isGrok ? expectedGrok : claude ? expectedClaude : expected, moved, isGrok ? "grok" : "plugin")) found.push({ id: what, where: path.join(folder, file), copy: folder, ...agent, ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
       const record = source.read(PARTS_RECORD);
       if (record === null) continue;
       let parts: unknown;
