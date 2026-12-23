@@ -89,6 +89,7 @@ for (const { packId, agents, readers } of [
     "the pack off": { asked: names, run: () => engine.packSwitch(packId, false) },
     "both skills off": { asked: names, run: () => engine.toggleInstalledMany({ items, enabled: false }) },
     "one skill off": { asked: ["changelog"], run: () => engine.skillSwitch("changelog", false) },
+    "one skill off by name for all agents": { asked: ["changelog"], run: () => engine.toggleInstalledMany({ names: ["changelog"], harness: "all", enabled: false }) },
     "one skill off for one agent": { asked: ["changelog"], run: () => engine.toggleInstalledSkill({ packId, relativePath: "changelog", harness: single, enabled: false }) },
   };
 
@@ -159,7 +160,7 @@ test("switching a name off switches the library's skill when the installed one o
 // written, as on a full disk, stops the switch, which must leave nothing in the next one's way. The failure is real: the
 // skill's deepest folder is as long as a path may be, and its copy's path is longer. On Node 22.18 the copy Node makes in
 // C++ ends the whole process there.
-test("a copy that fails part way stops the switch, puts back what moved and leaves nothing in the way of the next one", { skip: process.platform === "win32" && "Windows takes longer paths, so the copy would not fail there" }, (t) => {
+test("a copy that fails part way stops the switch, puts back what moved and leaves nothing in the way of the next one", { skip: process.platform === "win32" && "Windows has no path limit that would stop this copy" }, (t) => {
   const { engine, disabled, skill, skillRoot } = setup(t, "cursor");
   const skills = skillRoot("cursor");
   const names = ["changelog", "release-notes"];
