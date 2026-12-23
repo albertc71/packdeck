@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { whileShowing } from "./closed-folders.ts";
 import { computeLoadout, type AgentLoadout, type LoadoutEntry, type LoadoutWarning } from "./loadout.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
@@ -354,6 +355,10 @@ function findBundled(home: string, ctx: McpAuditContext): BundledSkills[] {
 }
 
 export function computeBlindSpots(homes: Homes, home: string, options: BlindSpotOptions = {}): BlindSpotAudit {
+  return whileShowing(() => audit(homes, home, options));
+}
+
+function audit(homes: Homes, home: string, options: BlindSpotOptions): BlindSpotAudit {
   const loadout = computeLoadout(homes, home, options.workspaceDir ? { workspaceDir: options.workspaceDir } : {});
   const mcp = createMcpAuditContext(homes, home);
   const records = scanMcpServers(homes, home, mcp);
