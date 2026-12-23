@@ -172,8 +172,8 @@ export function SelectionBar({ kind, entries, shown }: { kind: LibraryKind; entr
     document.querySelector<HTMLElement>("#library-view")?.focus()
   }
   return (
-    <section ref={bar} aria-label="Batch actions" className="batch-toolbar shrink-0 border-t bg-background">
-      <div className="mx-auto w-full max-w-[900px] px-8 py-3 max-[700px]:px-4">
+    <section ref={bar} aria-label="Batch actions" className="batch-toolbar shrink-0 overflow-hidden border-t bg-background [scrollbar-gutter:stable]">
+      <div className="mx-auto w-full max-w-[900px] px-8 py-3 max-[700px]:pr-4">
         {batch.notes.length ? (
           <ul className="mb-2.5 grid list-none gap-1 p-0 text-[13px]">
             {batch.notes.map((note) => (
