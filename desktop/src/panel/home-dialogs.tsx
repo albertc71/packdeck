@@ -4,9 +4,8 @@ import * as React from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 
-import { agentReach } from "./home-model"
 import { Fold, MEDIUM, Refusal, Sheet, SheetEnd } from "./home-parts"
-import { count, request } from "./model"
+import { request } from "./model"
 import { usePanel } from "./panel-state"
 
 export function CreateProfileDialog() {
@@ -34,10 +33,8 @@ export function CreateProfileDialog() {
 }
 
 export function RestoreDialog() {
-  const { state, set, run, agents } = usePanel()
+  const { state, set, run } = usePanel()
   const [refused, setRefused] = React.useState("")
-  const { reached, unreached } = agentReach(agents)
-  const n = reached.length + unreached.length
   const close = () => set({ restoreOpen: false })
   const restore = () => void run(async () => {
     setRefused("")
@@ -49,7 +46,7 @@ export function RestoreDialog() {
     return result
   }, "Restoring settings", { text: "Agent settings are back to before Packdeck" })
   return (
-    <Sheet title="Restore agent settings?" description={`Puts back every setting Packdeck changed in ${n ? count(n, "agent") : "your agents"}. Your skills stay on this computer.`} busy={state.busy} onClose={close}>
+    <Sheet title="Restore agent settings?" description="Puts back every setting Packdeck changed in your agents. Your skills stay on this computer." busy={state.busy} onClose={close}>
       <Fold title="What will be put back">
         <p>Packdeck turns off profiles, returns quarantined folders and puts back the settings it changed. Skill switches that changed agent settings are released.</p>
         <p>It also returns quarantined commands, restores installed MCP server entries, removes hooks and tool servers from generated plugins and clears their approvals.</p>
