@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
-import { discoverSkills, isGone, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
+import { discoverSkills, isDeletedSkill, linksBefore, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -933,20 +933,27 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
     ...scan,
   });
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
+  const ledTo = linksBefore(quarantine);
   const quarantinedForRoot: SkillRecord[] = quarantine
     .filter((entry) => entry.rootId === root.id && !seenRel.has(entry.relativePath))
-    .map((entry) => ({
-      packId,
-      name: entry.name,
-      author: INSTALLED_AUTHOR,
-      directory: entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath,
-      rootId: entry.rootId,
-      relativePath: entry.relativePath,
-      folderName: path.basename(entry.relativePath),
-      isSymlink: entry.isSymlink,
-      ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
-      harnesses,
-    }));
+    .map((entry) => {
+      const directory = entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath;
+      const file = path.join(directory, "SKILL.md");
+      const textFile = ledTo(file);
+      return {
+        packId,
+        name: entry.name,
+        author: INSTALLED_AUTHOR,
+        directory,
+        rootId: entry.rootId,
+        relativePath: entry.relativePath,
+        folderName: path.basename(entry.relativePath),
+        isSymlink: entry.isSymlink,
+        ...(entry.symlinkTarget ? { symlinkTarget: entry.symlinkTarget } : {}),
+        ...(textFile === file ? {} : { textFile }),
+        harnesses,
+      };
+    });
   return [...onDisk, ...quarantinedForRoot].sort(
     (left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory),
   );
@@ -1126,16 +1133,16 @@ function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string)
 function unreadableCopy(skill: SkillRecord, boundary?: string): boolean {
   if (skill.unreadable || boundary !== undefined) return Boolean(skill.unreadable);
   try {
-    fs.closeSync(fs.openSync(path.join(skill.directory, "SKILL.md"), "r"));
+    fs.closeSync(fs.openSync(skillTextFile(skill), "r"));
     return false;
   } catch (error) {
-    return !isGone(error);
+    return !isDeletedSkill(skill, error);
   }
 }
 
 // boundary is given only when a staged mix resolves its choices; existing profile operations compare copies as before.
 function sameSkillText(skills: SkillRecord[], boundary?: string): boolean {
-  const files = skills.map((skill) => path.join(skill.directory, "SKILL.md"));
+  const files = skills.map(skillTextFile);
   if (boundary === undefined) {
     const text = fs.existsSync(files[0]) ? fs.readFileSync(files[0], "utf8") : "";
     return files.every((file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "") === text);
