@@ -4,6 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { discoverSkills } from "../src/skills.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { switchOffWays } from "./switch-off-ways.ts";
@@ -121,4 +122,64 @@ test("a skill whose SKILL.md is a link that cannot be followed still keeps the f
   } finally {
     open();
   }
+});
+
+// Bounded check of the mark that rule rests on: every way to link three folders to each other and back to themselves, with
+// each of the two others a skill or not, and a link met before them all left out or leading to one of the three.
+test("a skill's folder is marked exactly when its folders and links lead to another skill, in every arrangement of three folders", (t) => {
+  const root = path.join(scratchFolder(t, "packdeck-nested-"), "skills");
+  const names = ["suite", path.join("suite", "lint"), "typecheck"];
+  const [suite, lint, typecheck] = names.map((name) => path.join(root, name));
+  const folders = [suite, lint, typecheck];
+  skill(suite, "suite", "Runs every check the project has");
+  for (const folder of [lint, typecheck]) fs.mkdirSync(folder);
+  const pairs = folders.flatMap((from) => folders.map((to, index) => ({ from, to, at: path.join(from, `to-${index}`) })));
+  let arranged = 0, marked = 0, unmarked = 0;
+  for (const skills of [[suite], [suite, lint], [suite, typecheck], folders]) {
+    for (const folder of [lint, typecheck]) {
+      if (skills.includes(folder)) skill(folder, path.basename(folder), "Checks a pull request");
+      else fs.rmSync(path.join(folder, "SKILL.md"), { force: true });
+    }
+    for (const first of [undefined, ...folders]) {
+      if (first) link(first, path.join(root, "a-first"));
+      const links = new Set<(typeof pairs)[number]>();
+      // Gray code: one link is made or taken away per step, every set of links comes once, and the last step leaves none.
+      for (let step = 1; step <= 2 ** pairs.length; step++) {
+        const changed = pairs[Math.min(Math.log2(step & -step), pairs.length - 1)];
+        if (links.delete(changed)) fs.unlinkSync(changed.at);
+        else { link(changed.to, changed.at); links.add(changed); }
+        arranged += 1;
+        const leads = [{ from: suite, to: lint }, ...links];
+        for (const found of discoverSkills(root, "installed:cursor", "local", true, undefined, { rootId: "cursor" })) {
+          if (found.isSymlink) continue;
+          const reached = new Set([found.directory]);
+          for (const folder of reached) for (const { from, to } of leads) if (from === folder) reached.add(to);
+          const holds = skills.some((folder) => folder !== found.directory && reached.has(folder));
+          assert.equal(Boolean(found.holdsSkill), holds, `${path.relative(root, found.directory)}, skills ${skills.map((folder) => path.basename(folder))}, a-first to ${first && path.basename(first)}, links ${[...links].map(({ at, to }) => `${path.relative(root, at)} to ${path.basename(to)}`)}`);
+          if (holds) marked += 1; else unmarked += 1;
+        }
+      }
+      assert.equal(links.size, 0);
+      if (first) fs.unlinkSync(path.join(root, "a-first"));
+    }
+  }
+  assert.equal(arranged, 4 * 4 * 2 ** 9);
+  assert.ok(marked && unmarked, `${marked} marked, ${unmarked} not`);
+});
+
+// A review found that a scan read a folder again for every skill that links to it. Approved plan: the Skills list loads in
+// 40 ms or less.
+test("a scan opens each folder once, however many skills link to it", (t) => {
+  const home = scratchFolder(t, "packdeck-nested-");
+  const root = path.join(home, "skills"), shared = path.join(home, "team");
+  plain(path.join(shared, "templates"));
+  for (const name of ["api-guide", "release-notes", "style-guide"]) {
+    skill(path.join(root, name), name, "Writes with the team's templates");
+    link(shared, path.join(root, name, "team"));
+  }
+  const opened: string[] = [];
+  const list = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", ((folder: string, ...rest: never[]) => { opened.push(fs.realpathSync(folder)); return list(folder, ...rest); }) as typeof fs.readdirSync);
+  assert.equal(discoverSkills(root, "installed:cursor", "local", true, undefined, { rootId: "cursor" }).length, 3);
+  assert.deepEqual(opened.sort(), [root, ...["api-guide", "release-notes", "style-guide"].map((name) => path.join(root, name)), shared, path.join(shared, "templates")].map((folder) => fs.realpathSync(folder)).sort());
 });
