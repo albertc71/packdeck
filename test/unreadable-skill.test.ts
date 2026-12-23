@@ -404,6 +404,35 @@ test("whichever of a skill's files and a subagent's file cannot be read, every s
   assert.equal(switchBesideUnreadable(scratch, held, [template, reviewer, path.join(tuning, "queries", "slowest.md")]), 8 * 4 * 6);
 });
 
+// Intent: "name what was left out", for each file when one skill has several that cannot be read.
+test("two files of one skill that cannot be read are both named, once, by Restore and by a switch, and the file beside them is published", { skip: readsEverything }, (t) => {
+  const { root, homes, engine, skill } = setup(t);
+  skill(path.join(root, "team-pack", "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
+  const templates = path.join(root, "team-pack", "release-notes", "templates");
+  fs.mkdirSync(templates);
+  for (const name of ["major.md", "minor.md", "patch.md"]) fs.writeFileSync(path.join(templates, name), "## Added\n\n## Fixed\n");
+  const pack = engine.add(path.join(root, "team-pack"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id);
+  engine.on("Daily");
+  const folder = pack.skills[0].directory;
+  const copy = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "skills", "release-notes");
+  const published = () => [fs.readdirSync(copy).sort(), fs.readdirSync(path.join(copy, "templates")).sort()];
+  assert.deepEqual(published(), [["SKILL.md", "templates"], ["major.md", "minor.md", "patch.md"]]);
+
+  const unreadable = ["major.md", "patch.md"].map((name) => path.join(folder, "templates", name));
+  for (const file of unreadable) denyRead(file);
+  // Restore goes first, while the earlier copies of both files are still published.
+  for (const [action, run] of [["Restore", () => engine.restore()], ["a switch", () => engine.on("Daily").effects]] as const) {
+    const named = run().filter((line) => line.startsWith("Daily: left out "));
+    const [line] = named;
+    assert.equal(named.length, 1, `${action}: ${named.join("\n")}`);
+    assert.ok(line.startsWith(`Daily: left out 2 files of the skill release-notes from ${pack.id}; Packdeck could not read `), `${action}: ${line}`);
+    for (const file of unreadable) assert.equal(line.split(`${file} (`).length, 2, `${action}, ${file}: ${line}`);
+    assert.deepEqual(published(), [["SKILL.md", "templates"], ["minor.md"]], action);
+  }
+});
+
 test("a skill left out of a saved profile is shown as not loaded, stays in the profile, and is published again once it can be read", { skip: readsEverything }, (t) => {
   const { root, homes, engine, rootPath, skill } = setup(t);
   const file = skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests");
