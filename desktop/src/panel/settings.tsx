@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { CREW_ID, CREW_LABEL, CREW_LIMITS, CREW_UNKNOWN } from "../../../src/crew-reader-contract"
 import { harnessCapabilities, isUpdatablePack } from "./hub-shared"
-import { request, type CliShimStatus } from "./model"
+import { request, type CliShimStatus, type TrayKeep } from "./model"
 import { usePanel, type Route, type SignIn } from "./panel-state"
 import { Cap, PanelSwitch } from "./parts"
 
@@ -138,6 +138,29 @@ function SignInSteps({ signIn, address, onAddress, onPaste, onCopy, onCancel }: 
         </form>
       ) : null}
     </div>
+  )
+}
+
+function KeepInTray() {
+  const { set } = usePanel()
+  const bridge = window.packdeckTray
+  const [keep, setKeep] = React.useState<TrayKeep | null>(null)
+  React.useEffect(() => {
+    let active = true
+    void bridge?.keep().then((next) => { if (active) setKeep(next) }, (error) => { if (active) set({ error: message(error) }) })
+    return () => { active = false }
+  }, [bridge])
+  if (!bridge) return null
+  const change = (on: boolean) => void bridge.setKeep(on).then((next) => { setKeep(next); set({ error: "" }) }, (error) => set({ error: message(error) }))
+  return (
+    <Setting
+      title="Keep Packdeck in the tray"
+      detail={keep?.available === false
+        ? "Packdeck could not add its tray icon on this computer, so closing the window still quits it."
+        : "After you close the window, switch profiles from the tray (the menu bar on a Mac). A profile you confirmed before switches at once; a new or changed one, or one with hooks or tool servers, opens its preview. Quit Packdeck from the tray to stop it. If your desktop shows no tray icons, leave this off."}
+    >
+      <PanelSwitch checked={keep?.on === true} label="Keep Packdeck in the tray" disabled={!keep?.available} onChange={() => change(!keep?.on)} />
+    </Setting>
   )
 }
 
@@ -311,6 +334,7 @@ export function Settings() {
             <Setting title="Loadout view" detail="Show the read-only Loadout tab in the sidebar and command palette to inspect active items, overlap winners and context cost.">
               <PanelSwitch checked={loadoutView} label="Loadout view" disabled={busy} onChange={() => void run(() => request("packdeck.setting.loadoutView", { enabled: !loadoutView }), "Saving setting")} />
             </Setting>
+            <KeepInTray />
             <Setting title="Zoom" detail="Use Ctrl + or Ctrl − to zoom. Press Ctrl 0 to reset.">
               <Button variant="outline" size="sm" aria-label="Zoom out" disabled={!window.packdeckZoom || zoomPct <= 75} onClick={() => changeZoom("out")}>-</Button>
               <Button variant="outline" size="sm" aria-label="Reset zoom" disabled={!window.packdeckZoom} onClick={() => changeZoom("reset")} className="min-w-[54px] font-mono text-xs">{`${zoomPct}%`}</Button>

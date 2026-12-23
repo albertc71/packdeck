@@ -8,6 +8,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
+import { needsPreview } from "./profile-preview-rule.ts";
+import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
 import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -61,7 +63,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { gateFrontMatter, packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
@@ -3231,14 +3233,68 @@ export function openEngine(options: EngineOptions) {
       return includeReloads ? [...new Set([...reloads, ...notices])] : notices;
     },
   };
+  // Whether a skill the profile uses declares hooks or tool servers in its own front matter, or hides that in a form
+  // Packdeck does not read. Commands and subagents are left out: no agent runs what theirs declare.
+  const declaresParts = (profile: Profile): boolean => profileSkills(profile, loadPacks(options.home)).some((skill) => {
+    const gated = gateFrontMatter(fs.readFileSync(path.join(skill.directory, "SKILL.md")));
+    return !gated || gated.removed.length > 0;
+  });
+  const switchesWithoutPreview = (name: string, exclusive: boolean): boolean => {
+    try {
+      const { profiles, clashes: active, singleSkillSwitch } = engine.status();
+      const { partSummaries, stashError } = engine.mcpSnapshot();
+      const quiet = (profile: Profile | undefined) => {
+        return profile !== undefined && !declaresParts(profile) && !needsPreview({ confirmed: previewedUnchanged(options.home, profile.name), profile, clashes: active, parts: partSummaries, partsUnknown: stashError !== undefined, singleSkillSwitch, exclusive });
+      };
+      return quiet(profiles.find((profile) => profile.name === name))
+        && (!exclusive || profiles.every((other) => other.name === name || !other.on || quiet(other)));
+    } catch {
+      return false;
+    }
+  };
+  const switchOn = (name: string): ApplyReport => {
+    const report = engine.on(name);
+    recordDirectReceipt(options.home, "profile", `Switch profile ${name} on`, report.effects, `Switch ${name} off to reverse, or use Restore agent settings (also clears approvals).`);
+    return report;
+  };
+  const switchOff = (name: string): ApplyReport => {
+    const report = engine.off(name);
+    recordDirectReceipt(options.home, "profile", `Switch profile ${name} off`, report.effects, `Switch ${name} back on, or use Restore agent settings.`);
+    return report;
+  };
+  const use = (name: string, opts?: { exclusive?: boolean }) => {
+    const exclusive = opts?.exclusive !== false;
+    const result = engine.useProfile(name, opts);
+    const action = exclusive ? `Use profile ${name}` : `Use profile ${name} (stacked)`;
+    const recovery = result.deactivated.length
+      ? `Turn ${result.deactivated.join(", ")} back on to restore the previous stack, or use Restore agent settings.`
+      : `Switch ${name} off to reverse, or use Restore agent settings.`;
+    recordDirectReceipt(options.home, "profile", action, result.report.effects, recovery);
+    return result;
+  };
   return {
     ...engine,
     add: (...args: Parameters<typeof engine.add>) => locked(() => engine.add(...args)),
     scan: () => locked(() => engine.scan()),
     createProfile: (...args: Parameters<typeof engine.createProfile>) => locked(() => engine.createProfile(...args)),
-    renameProfile: (...args: Parameters<typeof engine.renameProfile>) => locked(() => engine.renameProfile(...args)),
+    renameProfile: (...args: Parameters<typeof engine.renameProfile>) => locked(() => {
+      const renamed = engine.renameProfile(...args);
+      forgetPreviewed(options.home, args[0]);
+      return renamed;
+    }),
     duplicateProfile: (...args: Parameters<typeof engine.duplicateProfile>) => locked(() => engine.duplicateProfile(...args)),
-    deleteProfile: (...args: Parameters<typeof engine.deleteProfile>) => locked(() => engine.deleteProfile(...args)),
+    deleteProfile: (...args: Parameters<typeof engine.deleteProfile>) => locked(() => {
+      engine.deleteProfile(...args);
+      forgetPreviewed(options.home, args[0]);
+    }),
+    profileScope: (name: string) => profileScope(options.home, name),
+    markProfilePreviewed: (name: string, scope: string) => locked(() => markPreviewed(options.home, name, scope)),
+    // The tray's switch while no window is open. The check and the switch share one lock, so no change made with
+    // Packdeck can land between them; whatever cannot be read needs the preview, which names the trouble.
+    switchPreviewed: ({ name, enabled, exclusive }: { name: string; enabled: boolean; exclusive: boolean }): { switched: false } | { switched: true; report: ApplyReport } => locked(() => {
+      if (!switchesWithoutPreview(name, exclusive)) return { switched: false };
+      return { switched: true, report: exclusive ? use(name, { exclusive }).report : enabled ? switchOn(name) : switchOff(name) };
+    }),
     bindFolder: (...args: Parameters<typeof engine.bindFolder>) => locked(() => engine.bindFolder(...args)),
     unbindFolder: (...args: Parameters<typeof engine.unbindFolder>) => locked(() => engine.unbindFolder(...args)),
     previewCurrentStateProfile: () => engine.previewCurrentStateProfile(),
@@ -3251,32 +3307,14 @@ export function openEngine(options: EngineOptions) {
     removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => locked(() => engine.removeFromProfile(...args)),
     removePack: (...args: Parameters<typeof engine.removePack>) => locked(() => engine.removePack(...args)),
     switchReceipts: () => loadSwitchReceipts(options.home),
-    on: (...args: Parameters<typeof engine.on>) => locked(() => {
-      const report = engine.on(...args);
-      recordDirectReceipt(options.home, "profile", `Switch profile ${args[0]} on`, report.effects, `Switch ${args[0]} off to reverse, or use Restore agent settings (also clears approvals).`);
-      return report;
-    }),
-    off: (...args: Parameters<typeof engine.off>) => locked(() => {
-      const report = engine.off(...args);
-      recordDirectReceipt(options.home, "profile", `Switch profile ${args[0]} off`, report.effects, `Switch ${args[0]} back on, or use Restore agent settings.`);
-      return report;
-    }),
+    on: (name: string) => locked(() => switchOn(name)),
+    off: (name: string) => locked(() => switchOff(name)),
     allProfilesOff: () => locked(() => {
       const report = engine.allProfilesOff();
       recordDirectReceipt(options.home, "profile", "Turn off all profiles", report.effects, "Turn individual profiles back on, or use Restore agent settings.");
       return report;
     }),
-    useProfile: (...args: Parameters<typeof engine.useProfile>) => locked(() => {
-      const [name, opts] = args;
-      const exclusive = opts?.exclusive !== false;
-      const result = engine.useProfile(name, opts);
-      const action = exclusive ? `Use profile ${name}` : `Use profile ${name} (stacked)`;
-      const recovery = result.deactivated.length
-        ? `Turn ${result.deactivated.join(", ")} back on to restore the previous stack, or use Restore agent settings.`
-        : `Switch ${name} off to reverse, or use Restore agent settings.`;
-      recordDirectReceipt(options.home, "profile", action, result.report.effects, recovery);
-      return result;
-    }),
+    useProfile: (...args: Parameters<typeof engine.useProfile>) => locked(() => use(...args)),
     packSwitch: (...args: Parameters<typeof engine.packSwitch>) => locked(() => {
       const report = engine.packSwitch(...args);
       const [packId, on] = args;

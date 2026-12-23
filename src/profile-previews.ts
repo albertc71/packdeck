@@ -1,0 +1,62 @@
+// Which profiles a person confirmed in a preview, and the exact contents each had then. The tray switches a profile
+// without the window only on this record, so it covers file bytes, where the window's own memory covers members alone.
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { packFilesRoot } from "./paths.ts";
+import { writeDigest } from "./plugin-writes.ts";
+import { loadPacks, loadProfiles, PackdeckError, packStorage } from "./store.ts";
+import { atomicWrite } from "./transaction.ts";
+
+export const PROFILE_PREVIEWS_FILE = "profile-previews.json";
+
+// Everything a switch of this profile can put in front of an agent. A pack Packdeck copied counts whole, so a hook or
+// tool server added anywhere in it changes the scope; an installed skill counts by its own folder.
+export function profileScope(home: string, name: string): string {
+  const profile = loadProfiles(home).find((item) => item.name === name);
+  if (!profile) throw new PackdeckError(`no profile ${name}`);
+  const packs = new Map(loadPacks(home).map((pack) => [pack.id, pack]));
+  const members = profile.members.map((m) => JSON.stringify([m.kind ?? "skill", m.packId, m.skillName ?? null, m.relativePath ?? null, m.memberId ?? null, m.memberName ?? null])).sort();
+  const contents = [...new Set(profile.members.map((member) => member.packId))].sort().map((id) => {
+    const pack = packs.get(id);
+    if (!pack) throw new PackdeckError(`profile ${name} names a pack that is not in the library: ${id}`);
+    const skills = pack.skills.map((skill) => [skill.name, skill.relativePath ?? null]);
+    if (packStorage(home, pack) === "copy") return [id, skills, writeDigest(packFilesRoot(home, id))];
+    // An installed skill can be a link to its folder; the digest of a link is only where it points.
+    return [id, skills, pack.skills.map((skill) => writeDigest(fs.realpathSync.native(skill.directory)))];
+  });
+  return createHash("sha256").update(JSON.stringify([members, contents])).digest("hex");
+}
+
+function load(home: string): Record<string, string> {
+  try {
+    const saved: unknown = JSON.parse(fs.readFileSync(path.join(home, PROFILE_PREVIEWS_FILE), "utf8"));
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) return {};
+    return Object.fromEntries(Object.entries(saved).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+  } catch {
+    // An unreadable record confirms nothing, so every profile previews again.
+    return {};
+  }
+}
+
+function save(home: string, scopes: Record<string, string>): void {
+  atomicWrite(path.join(home, PROFILE_PREVIEWS_FILE), JSON.stringify(scopes, null, 2) + "\n");
+}
+
+export function markPreviewed(home: string, name: string, scope: string): void {
+  if (!/^[0-9a-f]{64}$/.test(scope)) throw new PackdeckError("a confirmed preview needs the scope it was shown with");
+  const names = new Set(loadProfiles(home).map((profile) => profile.name));
+  if (!names.has(name)) throw new PackdeckError(`no profile ${name}`);
+  save(home, { ...Object.fromEntries(Object.entries(load(home)).filter(([known]) => names.has(known))), [name]: scope });
+}
+
+// A later profile given the same name is a new one.
+export function forgetPreviewed(home: string, name: string): void {
+  const { [name]: gone, ...rest } = load(home);
+  if (gone !== undefined) save(home, rest);
+}
+
+export function previewedUnchanged(home: string, name: string): boolean {
+  const saved = load(home);
+  return Object.hasOwn(saved, name) && saved[name] === profileScope(home, name);
+}

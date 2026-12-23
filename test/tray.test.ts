@@ -1,16 +1,20 @@
 // Intent: PACK-417 / PACK-393 folder_bindings + captain PACK-488 one-rule decision —
 // tray menu quick switcher template, ampersand escaping, bound-folder submenu state,
-// and controller routing every switch and Turn off all through the window's shared rules.
+// and controller routing every switch and Turn off all through the window's shared rules while a window is open;
+// PACK-586: with none open, a switch asks the engine first and opens the window only for a preview or a failure.
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildTrayMenuTemplate,
   createTrayController,
   escapeMenuLabel,
+  switchNotice,
   trayTooltip,
+  type QuietAnswer,
   type TrayActions,
   type TrayCommand,
   type TraySnapshot,
+  type TraySwitch,
 } from "../desktop/src/tray.ts";
 
 function recordActions() {
@@ -132,6 +136,8 @@ test("createTrayController routes every action to the window and queues commands
     },
     onMenuChange: () => { menuUpdates += 1; },
     quit: () => { quitCalls += 1; },
+    resting: () => false,
+    switchQuietly: async () => assert.fail("an open window makes its own switches"),
   });
 
   const snap: TraySnapshot = {
@@ -175,4 +181,82 @@ test("createTrayController routes every action to the window and queues commands
     { kind: "confirmOff" },
   ]);
   assert.equal(quitCalls, 1);
+});
+
+test("with no window, tray switches ask the engine one at a time and open the window only for a preview, a failure or Turn off all", async () => {
+  let resting = true;
+  let shown = 0;
+  const asked: TraySwitch[] = [];
+  const answers: Array<(answer: QuietAnswer | Error) => void> = [];
+  const controller = createTrayController({
+    showWindow: () => { shown += 1; resting = false; },
+    sendIfReady: () => false,
+    onMenuChange: () => undefined,
+    quit: () => undefined,
+    resting: () => resting,
+    switchQuietly: (command) => {
+      asked.push(command);
+      return new Promise((resolve, reject) => answers.push((answer) => answer instanceof Error ? reject(answer) : resolve(answer)));
+    },
+  });
+  const settle = () => new Promise((resolve) => setImmediate(resolve));
+  const answer = async (value: QuietAnswer | Error) => { answers.shift()!(value); await settle(); };
+  controller.updateSnapshot({ profiles: [{ name: "Daily", on: false }, { name: "Review", on: true }] });
+
+  controller.actions.toggleProfile("Daily", true);
+  controller.actions.useBinding("Review", "/work/review");
+  await settle();
+  assert.deepEqual(asked, [{ kind: "toggle", name: "Daily", enabled: true }], "the second press waits for the first");
+  await answer({ switched: true });
+  assert.deepEqual(asked.slice(1), [{ kind: "use", name: "Review", exclusive: true }]);
+  await answer({ switched: true });
+  assert.equal(shown, 0);
+
+  // One that needs its preview opens the window, and a press queued behind it follows it there.
+  controller.actions.toggleProfile("Review", false);
+  controller.actions.toggleProfile("Daily", false);
+  await settle();
+  await answer({ switched: false });
+  assert.equal(asked.length, 3);
+  assert.deepEqual(controller.takePending(), [
+    { kind: "toggle", name: "Review", enabled: false, preview: true },
+    { kind: "toggle", name: "Daily", enabled: false },
+  ]);
+
+  // What the engine said beside either answer reaches the window with the command.
+  resting = true;
+  controller.actions.toggleProfile("Daily", true);
+  await settle();
+  await answer({ switched: false, notes: ["Left alone: a file you changed"] });
+  assert.deepEqual(controller.takePending(), [{ kind: "toggle", name: "Daily", enabled: true, preview: true, notes: ["Left alone: a file you changed"] }]);
+  resting = true;
+  controller.actions.toggleProfile("Daily", true);
+  await settle();
+  await answer({ failed: "locked", notes: ["Left alone: a file you changed"] });
+  assert.deepEqual(controller.takePending(), [{ kind: "failed", message: "locked", notes: ["Left alone: a file you changed"] }]);
+
+  // A failure is shown, and later presses still work.
+  for (const failure of [{ failed: "Daily was not switched: locked" }, new Error("Daily was not switched: locked")]) {
+    resting = true;
+    controller.actions.toggleProfile("Daily", true);
+    await settle();
+    await answer(failure);
+    assert.deepEqual(controller.takePending(), [{ kind: "failed", message: "Daily was not switched: locked" }]);
+  }
+
+  resting = true;
+  shown = 0;
+  controller.actions.allProfilesOff();
+  assert.equal(shown, 1);
+  assert.deepEqual(controller.takePending(), [{ kind: "confirmOff" }]);
+  assert.equal(asked.length, 7);
+});
+
+test("the notice of a switch with no window names a clash it made, the agents to reload and what was left alone", () => {
+  const report = { clashes: [{ name: "tdd", profiles: ["Daily", "Review"] }, { name: "lint", profiles: ["Review", "Ops"] }], effects: ["Start a new Codex session"] };
+  assert.deepEqual(switchNotice({ kind: "toggle", name: "Daily", enabled: true }, report, ["Left alone: a file you changed"]), {
+    title: "Daily is on",
+    body: "Clash: tdd is also in Review.\nStart a new Codex session\nLeft alone: a file you changed",
+  });
+  assert.deepEqual(switchNotice({ kind: "toggle", name: "Daily", enabled: false }, { clashes: [], effects: [] }), { title: "Daily is off", body: "" });
 });

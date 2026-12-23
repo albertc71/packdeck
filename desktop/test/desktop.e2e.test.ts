@@ -14,6 +14,7 @@ import net from "node:net";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import test, { describe, type TestContext, type TestOptions } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -24,7 +25,7 @@ import { LOCK_WAIT_MS, openAccounts } from "../../src/accounts.ts";
 import { findAgy } from "../../src/antigravity.ts";
 import { CHECK_TIMEOUT_MS, STOP_CONFIRM_MS } from "../../src/claude-code.ts";
 import { engineFromEnv } from "../../src/engine.ts";
-import { defaultHomes } from "../../src/paths.ts";
+import { defaultHomes, packFilesRoot } from "../../src/paths.ts";
 import { createSnapshotHolder } from "../../src/snapshot-parts.ts";
 import { saveProfiles } from "../../src/store.ts";
 import { addMessage, closeThread, createThread } from "../../src/threads.ts";
@@ -461,6 +462,86 @@ function journey(name: string, options: TestOptions, check: (t: TestContext) => 
   if (independentRead) throw new Error(`journey "${name}" is declared after the independent desktop windows suite read its list; declare it above that suite, which must stay last in this file`);
   if (parallel) independent.push(() => test(name, options, check));
   else test(name, options, check);
+}
+
+type TrayRow = { label: string; on: boolean; enabled: boolean };
+type TrayHost = {
+  env: NodeJS.ProcessEnv;
+  items: () => Promise<number>;
+  menu: () => Promise<TrayRow[]>;
+  press: (label: string) => Promise<void>;
+  activate: () => Promise<void>;
+  notices: () => Promise<Array<{ title: string; body: string }>>;
+};
+
+function trayTestSkip(): string | false {
+  if (process.platform !== "linux") return "the tray test runs only on Linux";
+  const present = spawnSync("dbus-daemon", ["--version"]).status === 0 && spawnSync("python3", ["-c", "import gi"]).status === 0;
+  return present ? false : "needs dbus-daemon and python3 with PyGObject";
+}
+
+// A session bus of the test's own with tray-host.py on it, so the app adds its real icon and menu where nothing on the
+// person's desktop shows them. The bus reads no service folders, so it starts no program of the computer's.
+async function trayHost(t: TestContext, root: string): Promise<TrayHost> {
+  const config = path.join(root, "bus.conf");
+  const address = `unix:path=${path.join(root, "bus")}`;
+  fs.writeFileSync(config, `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig><type>session</type><listen>${address}</listen><policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>\n`);
+  const env = { DBUS_SESSION_BUS_ADDRESS: address };
+  const bus = spawn("dbus-daemon", [`--config-file=${config}`, "--nofork", "--nopidfile", "--print-address"], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => { bus.kill(); });
+  await once(bus.stdout, "data");
+  const host = spawn("python3", [path.join(desktop, "test", "tray-host.py")], { env: { ...inherited, ...env }, stdio: ["pipe", "pipe", "inherit"] });
+  t.after(() => { host.kill(); });
+  const lines = createInterface({ input: host.stdout })[Symbol.asyncIterator]();
+  const read = async () => {
+    const { value, done } = await lines.next();
+    if (done) throw new Error("the stand-in tray stopped");
+    const said = JSON.parse(value) as { value?: unknown; error?: string };
+    if (said.error !== undefined) throw new Error(`the stand-in tray: ${said.error}`);
+    return said.value;
+  };
+  await read();
+  // One command at a time, as each answer is the next line.
+  let last: Promise<unknown> = Promise.resolve();
+  const ask = (command: object): Promise<any> => (last = last.catch(() => undefined).then(() => {
+    host.stdin.write(`${JSON.stringify(command)}\n`);
+    return read();
+  }));
+  return {
+    env,
+    items: () => ask({ do: "items" }),
+    menu: () => ask({ do: "menu" }),
+    press: async (label) => { await ask({ do: "press", label }); },
+    activate: async () => { await ask({ do: "activate" }); },
+    notices: () => ask({ do: "notices" }),
+  };
+}
+
+// Asks again until the answer is the expected one, for a state of another process that announces no change.
+async function becomes<T>(read: () => Promise<T> | T, expected: T, what: string, waitMs = 30_000): Promise<void> {
+  const end = Date.now() + waitMs;
+  for (;;) {
+    const value = await read();
+    try { return assert.deepEqual(value, expected, what); }
+    catch (error) { if (Date.now() >= end) throw error; }
+    await delay(50);
+  }
+}
+
+// The app's engine and window processes, read from /proc: Electron names the kind on each child's command line, and all
+// of them share the app's process group, though the zygote rather than the app is a window process's parent.
+function appProcesses(main: number): string[] {
+  const group = (pid: number | string) => fs.readFileSync(`/proc/${pid}/stat`, "utf8").replace(/^.*\) /s, "").split(" ")[2];
+  const own = group(main);
+  return fs.readdirSync("/proc").filter((entry) => /^\d+$/.test(entry)).flatMap((pid) => {
+    try {
+      if (group(pid) !== own) return [];
+      const args = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      if (args.includes("--type=renderer")) return ["window"];
+      return args.includes("--utility-sub-type=node.mojom.NodeService") ? ["engine"] : [];
+    } catch { return []; }
+  }).sort();
 }
 
 journey("desktop window drives every panel action through the shared engine", { timeout: 180_000 + 3 * SHOT_ROOM_MS }, async (t) => {
@@ -5209,6 +5290,132 @@ function childProcesses(pid: number): number[] {
   const under = fs.readdirSync(`/proc/${pid}/task`).flatMap((task) => fs.readFileSync(`/proc/${pid}/task/${task}/children`, "utf8").split(" ").filter(Boolean).map(Number));
   return under.flatMap((child) => [child, ...childProcesses(child)]);
 }
+
+// Intent: PACK-586, lesson 3 of PACK-575: an opt-in setting keeps Packdeck in the tray after its window closes, a profile
+// confirmed before and unchanged switches from there with no window, a new or changed one or one with hooks or tool
+// servers still opens its preview, and an idle Packdeck uses less memory.
+journey("PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine", { skip: trayTestSkip(), timeout: 240_000 + 8 * SHOT_ROOM_MS + 2 * QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const tray = await trayHost(t, root);
+  const env = { ...scratch(root), ...tray.env };
+  const claude = path.join(root, "claude", "settings.json");
+  const prefs = path.join(root, "user-data", "ui-prefs.json");
+  fs.mkdirSync(path.dirname(prefs), { recursive: true });
+  // Only the setting's own yes turns it on; a value of another kind reads as off.
+  fs.writeFileSync(prefs, '{"zoomFactor":1,"keepInTray":"yes"}\n');
+  const openSettings = async (page: Page) => {
+    await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: /^Settings/ }).click();
+    const keep = page.getByRole("switch", { name: "Keep Packdeck in the tray" });
+    await keep.waitFor();
+    return keep;
+  };
+
+  const first = await launch(root, env);
+  const off = await openSettings(first.page);
+  assert.equal(await off.getAttribute("aria-checked"), "false");
+  await settled(first.page);
+  await shot(first.page, "tray-setting-off");
+  const closed = Date.now();
+  await first.page.close();
+  await waitForQuit(t, first, closed);
+
+  const app = await launch(root, env);
+  const { page } = app;
+  const windowsOpen = () => page.context().pages().length;
+  const reopened = async (act: () => Promise<unknown>): Promise<Page> => {
+    const [next] = await Promise.all([page.context().waitForEvent("page"), act()]);
+    await next.waitForSelector("#content button");
+    await idle(next);
+    return next;
+  };
+  const rest = async (from: Page) => {
+    await from.close();
+    await becomes(() => appProcesses(app.main), [], "with no window and nothing running, the window's and the engine's processes are gone");
+  };
+  const ticked = async () => (await tray.menu()).filter((row) => row.on).map((row) => row.label);
+  const enabled = () => Object.keys(plugins(claude)).length > 0 && Object.values(plugins(claude)).some(Boolean);
+
+  await page.evaluate(async ([matt, toolkit]) => {
+    const req = (window as any).packdeckRequest;
+    await req("packdeck.add", { source: matt, folders: [] });
+    await req("packdeck.add", { source: toolkit, folders: [] });
+    for (const [name, pack, skill] of [["Daily", "matt", "tdd"], ["Fresh", "matt", "grill-with-docs"], ["Tools", "toolkit", undefined]]) {
+      await req("packdeck.profile.create", { name });
+      await req("packdeck.profile.add", { name, pack, ...(skill ? { skill } : {}) });
+    }
+  }, [path.join(root, "matt"), path.join(fixtures, "toolkit")]);
+  await click(page, "Refresh");
+  const keep = await openSettings(page);
+  await keep.click();
+  await page.waitForFunction(() => document.querySelector('[role="switch"][aria-label="Keep Packdeck in the tray"]')?.getAttribute("aria-checked") === "true");
+  assert.deepEqual(JSON.parse(fs.readFileSync(prefs, "utf8")), { zoomFactor: 1, keepInTray: true });
+  await settled(page);
+  await shot(page, "tray-setting-on");
+
+  // The preview confirmed once, in the window.
+  await tab(page, "Profiles");
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+  assert.equal(enabled(), true);
+
+  assert.deepEqual(appProcesses(app.main), ["engine", "window"]);
+  await rest(page);
+  assert.equal(windowsOpen(), 0);
+  assert.equal(await tray.items(), 1);
+  assert.deepEqual(await ticked(), ["Daily"]);
+
+  // Two presses, open the menu and press the profile: the agent's settings change and no window opens.
+  await tray.press("Daily");
+  await becomes(enabled, false, "the tray switched Daily off");
+  await becomes(ticked, [], "the menu follows the switch");
+  await tray.press("Daily");
+  await becomes(enabled, true, "the tray switched Daily on");
+  await becomes(ticked, ["Daily"], "the menu follows the switch back");
+  assert.equal(windowsOpen(), 0);
+  assert.deepEqual((await tray.notices()).map((notice) => notice.title), ["Daily is off", "Daily is on"]);
+  await becomes(() => appProcesses(app.main), [], "the engine a switch started is stopped again");
+
+  // The packdeck command switches while nothing of Packdeck but the tray runs.
+  execFileSync(process.execPath, [path.resolve(desktop, "..", "src", "bin.js"), "off", "Daily"], { env, stdio: "ignore" });
+  await becomes(ticked, [], "the menu follows a switch made outside the app");
+
+  // Never confirmed, with a tool server and a hook, and confirmed but changed since: each opens its preview and writes nothing.
+  const previews = async (name: string): Promise<Page> => {
+    const settings = fs.readFileSync(claude, "utf8");
+    const next = await reopened(() => tray.press(name));
+    const dialog = next.getByRole("dialog");
+    await dialog.getByRole("button", { name: "Confirm switch", exact: true }).waitFor();
+    assert.match(await dialog.innerText(), new RegExp(name));
+    assert.equal(fs.readFileSync(claude, "utf8"), settings, `${name} changed nothing before Confirm`);
+    return next;
+  };
+  await rest(await previews("Fresh"));
+  const tools = await previews("Tools");
+  await confirmImpactIfOpen(tools);
+  await profileSwitch(tools, "Tools").click();
+  await confirmImpactIfOpen(tools);
+  await rest(tools);
+  await rest(await previews("Tools"));
+  const skill = path.join(packFilesRoot(env.PACKDECK_HOME!, "matt"), "skills", "tdd", "SKILL.md");
+  fs.appendFileSync(skill, "\nOne more line.\n");
+  const changed = await previews("Daily");
+  await settled(changed);
+  await shot(changed, "tray-changed-preview");
+  await rest(changed);
+
+  // The icon and a second start each bring the window back.
+  await rest(await reopened(() => tray.activate()));
+  const exe = packaged ?? (createRequire(import.meta.url)("electron") as string);
+  const again = await reopened(async () => {
+    const second = spawn(exe, [...(packaged ? [] : [desktop]), ...offlineArgs, `--user-data-dir=${app.userData}`], { env, stdio: "ignore" });
+    assert.equal((await once(second, "exit"))[0], 0);
+  });
+
+  await rest(again);
+  const asked = Date.now();
+  await tray.press("Quit Packdeck");
+  await waitForQuit(t, app, asked);
+});
 
 // Stays last: journey() refuses any journey declared after this reads its list.
 independentRead = true;

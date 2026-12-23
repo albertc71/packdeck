@@ -179,6 +179,8 @@ declare global {
     packdeckTray?: {
       onCommand: (listener: (command: TrayCommand) => void) => () => void
       takePending: () => Promise<TrayCommand[]>
+      keep: () => Promise<TrayKeep>
+      setKeep: (on: boolean) => Promise<TrayKeep>
     }
     packdeckWatch?: {
       onChange: (listener: (event: { paths: string[]; at: number; limited?: boolean; warning?: string }) => void) => () => void
@@ -188,6 +190,7 @@ declare global {
 
 import type { TrayCommand } from "../tray"
 export type { CliShimStatus, TrayCommand }
+export type TrayKeep = { on: boolean; available: boolean }
 export const request = (name: string, input?: unknown) => window.packdeckRequest(name, input)
 // For a caller outside run(): the notes come back with this request's own answer, to show with it, never left for a
 // later action. A refused request's error carries them as notes.
