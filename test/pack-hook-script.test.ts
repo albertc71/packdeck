@@ -92,6 +92,24 @@ test("Source shows no script for a pack's hook that names a file outside its pac
   }
 });
 
+test("Source shows a pack hook's script whatever its bytes look like", (t) => {
+  const windowsHeader = `${"MZ=1;/*".padEnd(0x3c)}${"D\0\0\0".padEnd(8)}PE\0\0*/`;
+  const scripts = {
+    "scripts/zero-byte.mjs": "/* \0 */ process.exit(0);\n",
+    "scripts/header.js": `${windowsHeader} process.exit(0);\n`,
+    "scripts/zero-byte.sh": "#!/usr/bin/env sh\nexit 0 # \0\n",
+  };
+  const { panel, hooks, files } = openPack(t, (pack) => {
+    plugin(pack, [`node "${ROOT}/scripts/zero-byte.mjs"`, `node "${ROOT}/scripts/header.js"`, `"${ROOT}/scripts/zero-byte.sh"`]);
+    for (const [name, text] of Object.entries(scripts)) write(path.join(pack, name), text);
+  });
+  for (const [index, [name, text]] of Object.entries(scripts).entries()) {
+    const { id, approvalStatus } = hooks().find((item) => item.matcher === `Tool${index}`)!;
+    const { scriptPath, scriptContent } = panel["packdeck.hooks.read"]({ id });
+    assert.deepEqual({ approvalStatus, scriptPath, scriptContent }, { approvalStatus: "needs-yes", scriptPath: path.join(files, name), scriptContent: text }, name);
+  }
+});
+
 test("packdeck hooks read prints a pack hook's declaration, then the script it runs", (t) => {
   const script = "process.stdout.write('{}');\n";
   const { home, hooks, files } = openPack(t, (pack) => {
