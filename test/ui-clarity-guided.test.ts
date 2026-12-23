@@ -40,7 +40,7 @@ test('direct switches record receipts beside Plugins Change set history and fail
   assert.equal(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Daily')?.on, false);
 
   // Plugins view (opened via Settings Advanced) surfaces both Change set history and Direct switch receipts.
-  await nav('settings');
+  nav('settings');
   const advanced = doc.querySelector<HTMLDetailsElement>('details')!;
   assert.ok(advanced, 'Settings has an Advanced section');
   assert.equal(advanced.open, false, 'Advanced starts collapsed');
@@ -65,7 +65,7 @@ test('switch clarity labels distinguish active-in-profile, in-library, and exclu
 
   // With Daily off, matt skills are In library (not Active in profile). Show details says so on each row.
   await showDetails(doc);
-  await nav('skills');
+  nav('skills');
   await until('skill rows render', () => doc.querySelector('[data-skill-key="matt:skills/tdd"]'));
   assert.match(doc.querySelector('[data-skill-key="matt:skills/tdd"]')!.textContent!, /In library/);
   assert.doesNotMatch(doc.querySelector('[data-skill-key="matt:skills/tdd"]')!.textContent!, /Active in profile/);
@@ -77,12 +77,12 @@ test('switch clarity labels distinguish active-in-profile, in-library, and exclu
   await until('tdd back in library', () => /In library/.test(doc.querySelector('[data-skill-key="matt:skills/tdd"]')?.textContent ?? ''));
 
   // Turning Daily on makes tdd Active in profile and Home say 1 profile on.
-  await nav('profiles');
+  nav('profiles');
   profileSwitch(doc, 'Daily').click();
   await confirmProfileImpact(doc, until);
   assert.equal(doc.querySelector('#content h1')?.textContent, '1 profile on');
 
-  await nav('skills');
+  nav('skills');
   await until('tdd active in profile', () => /Active in profile/.test(doc.querySelector('[data-skill-key="matt:skills/tdd"]')?.textContent ?? ''));
   assert.match(doc.querySelector('[data-skill-key="matt:skills/grill-with-docs"]')!.textContent!, /In library/);
 
@@ -162,7 +162,7 @@ test('profile lifecycle, guided pack removal, per-pack update, and Browse folder
   await until('jumps back to holding profile', () => profileTitle(doc) === 'Daily');
 
   // Turning pack updates on enables per-pack Update pack button, and Browse folder works in Custom skill folders.
-  await nav('settings');
+  nav('settings');
   await until('settings renders Browse folder', () => doc.querySelector('#input-custom-root'));
   button('Browse folder').click();
   await until('custom root input filled by picker', () => doc.querySelector<HTMLInputElement>('#input-custom-root')?.value === pickedFolder);
@@ -201,7 +201,7 @@ test('hub renames Agents to Subagents, replaces All harnesses, and adapts empty 
   requests['packdeck.add']({ source: path.join(fixtures, 'matt'), folders: [] });
   await refresh();
   await until('matt added', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('#content h1')?.textContent === 'You have 2 skills, none on yet');
-  await nav('skills');
+  nav('skills');
   // The approved new Library has one button for each type the person has, and Hooks always. The agents' settings here
   // name two plugins.
   const types = () => [...doc.querySelectorAll('[aria-label="Types"] button')].map(node => node.textContent?.trim());

@@ -115,8 +115,9 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
   // Buttons are found by their visible text, or by their accessible name when they show only an icon.
   const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text || node.getAttribute('aria-label') === text); assert.ok(found, `Button ${text} exists`); return found; };
   // 'library' is the Library with its skills under the pack or agent they come from, and 'installed' is its plain list.
-  const nav = async (view: string): Promise<void> => {
-    if (view === 'plugins') {
+  // Only the Plugins screen and those two take more than one press, so only they are waited for.
+  const nav = (view: string): void | Promise<void> => {
+    if (view === 'plugins') return (async () => {
       button('Search or ask').click();
       await waitForDom(doc, 'the command palette opens', () => doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]'));
       type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'Go to Plugins');
@@ -124,18 +125,17 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
       await waitForDom(doc, 'the Plugins action appears', () => doc.querySelector('.command-palette [role="listbox"][aria-busy="false"]') && found());
       found()!.click();
       await tick();
-      return;
-    }
+    })();
     const target = view === 'library' || view === 'installed' ? 'skills' : view;
     const found = doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${target}"]`);
     assert.ok(found, `Section ${view} exists`);
     found.click();
-    if (target !== view && Boolean(doc.querySelector('[data-pack-heading]')) !== (view === 'library')) await chooseMenu(doc, 'View', 'Group by agent or pack');
+    if (target !== view && Boolean(doc.querySelector('[data-pack-heading]')) !== (view === 'library')) return chooseMenu(doc, 'View', 'Group by agent or pack');
   };
   // Refresh stands in the Library's View menu. From another screen a test goes there and back.
   const refresh = async () => {
     const back = doc.querySelector('#library-view') ? null : doc.querySelector('#nav [aria-current=page]')?.getAttribute('data-focus-key');
-    if (back) await nav('skills');
+    if (back) nav('skills');
     await chooseMenu(doc, 'View', 'Refresh');
     if (back) doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="${back}"]`)!.click();
   };

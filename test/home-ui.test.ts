@@ -552,7 +552,7 @@ test("Hooks and approvals and Restore agent settings are in the sidebar on every
   await refresh();
   await waitForDom(doc, "Home", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
   for (const view of ["profiles", "skills", "studio", "settings"]) {
-    await nav(view);
+    nav(view);
     await waitForDom(doc, view, () => doc.querySelector(`#nav [data-focus-key="nav:${view}"][aria-current=page]`));
     await both(view);
   }

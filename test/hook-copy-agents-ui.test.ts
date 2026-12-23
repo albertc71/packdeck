@@ -20,7 +20,7 @@ test("a hook is still on only beside the agent whose copy holds it, and the Libr
   service.denyPart(hook.id);
 
   const find = (selector: string) => doc.querySelector<HTMLElement>(selector);
-  await nav("skills");
+  nav("skills");
   await refresh();
   await waitForDom(doc, "the Hooks tab", () => find('[data-focus-key="hub-tab:hooks"]'));
   find('[data-focus-key="hub-tab:hooks"]')!.click();

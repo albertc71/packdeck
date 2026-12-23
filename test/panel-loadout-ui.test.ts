@@ -50,7 +50,7 @@ test("Loadout view stays hidden behind a default-off Settings switch and renders
   await waitForDom(doc, "Palette closes", () => !doc.querySelector(".command-palette"));
 
   // Turn Loadout view on in Settings -> Display.
-  await nav("settings");
+  nav("settings");
   await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
   const toggleOn = doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!;
   assert.equal(toggleOn.getAttribute("aria-checked"), "false");
@@ -71,7 +71,7 @@ test("Loadout view stays hidden behind a default-off Settings switch and renders
   await waitForDom(doc, "Palette closes after enabling", () => !doc.querySelector(".command-palette"));
 
   // Open Loadout and check metrics and workspace picker badges.
-  await nav("loadout");
+  nav("loadout");
   await waitForDom(doc, "Loadout view loads", () => doc.querySelector('[data-testid="loadout-view"] [data-testid="loadout-summary-tokens"]'));
 
   assert.ok(doc.querySelector('[data-testid="loadout-summary-loaded"]'));
@@ -103,7 +103,7 @@ test("Loadout view stays hidden behind a default-off Settings switch and renders
   await waitForDom(doc, "Workspace status clears", () => !doc.querySelector('[data-testid="loadout-workspace-status"]'));
 
   // Turn Loadout view back off and confirm sidebar hides it again.
-  await nav("settings");
+  nav("settings");
   await waitForDom(doc, "Loadout view switch visible", () => doc.querySelector('[aria-label="Loadout view"]')?.getAttribute("aria-checked") === "true");
   doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
   await waitForDom(doc, "Loadout nav hides after disabling switch", () =>
