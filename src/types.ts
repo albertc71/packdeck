@@ -19,7 +19,7 @@ export interface SkillRecord {
   // The folders inside an installed skill's own folder, or linked from there, that could not be opened. Packdeck then does
   // not move that folder.
   unopenedInside?: UnopenedFolder[];
-  // Where a switched-off skill's SKILL.md led while the skill was on. Set only by scanInstalled, and only when it is a link
+  // Where a switched-off skill's SKILL.md led while the skill was on. Set only by rootSkills, and only when it is a link
   // in a folder the switch moved, or one that leads nowhere since the switch removed the link to its folder.
   textFile?: string;
 }
