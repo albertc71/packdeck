@@ -218,20 +218,29 @@ export function codexSkillAvailability(options: ApplyOptions): (skillMd: string)
   }
 }
 
-// Ask approves one settings entry, not a reconciliation of all profiles and harnesses.
+// Ask approves one settings entry, and with every profile off that entry is all it writes. A profile that is on follows
+// each switch at once, so the press then applies the switches as the Skills page does.
 export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd: string, entry: SkillSwitch, verifyTarget: () => void): ApplyReport {
   assertCommandsStopped(home);
   const file = codexSkillSettings(options);
+  const switches = [...loadSwitches(home).filter((other) => other.packId !== entry.packId || other.relativePath !== entry.relativePath || other.name !== entry.name || other.harness !== "codex"), entry];
+  if (loadProfiles(home).some((profile) => profile.on)) {
+    if (!codexSkillAvailability(options)(skillMd)) throw new PackdeckError("the suggested skill is off or its Codex setting could not be checked");
+    // The plugins are written in between, so the skill is checked again right before its setting is.
+    const beforeWrite = (written: string) => {
+      options.beforeWrite?.(written);
+      if (written === file) verifyTarget();
+    };
+    return apply(home, { ...options, beforeWrite }, { switches, selectedSwitches: [entry], keepSwitches: switches });
+  }
   const state = loadState(home);
-  const switches = loadSwitches(home);
-  const pending = switches.filter((other) => other.packId !== entry.packId || other.relativePath !== entry.relativePath || other.name !== entry.name || other.harness !== "codex");
   const report = { clashes: clashes(home), effects: ["Codex: start a new session"], commands: [] };
   return settingsTransaction(home, options, (writeOptions) => {
     editOwned(home, state, file, writeOptions, (text, place) => {
       if (skillsConfigValue(text, skillMd) === "false") throw new PackdeckError("the suggested skill is already switched off in Codex");
       return rememberSkillsConfig(state, place, text, skillMd, false);
     }, verifyTarget);
-    saveSwitches(home, [...pending, entry]);
+    saveSwitches(home, switches);
     return report;
   });
 }

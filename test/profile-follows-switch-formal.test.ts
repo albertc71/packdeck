@@ -24,7 +24,7 @@ type Agent = "claude" | "codex" | "antigravity" | "grok";
 const PLUGIN_AGENTS: Agent[] = ["claude", "codex", "antigravity", "grok"];
 const SKILL_MD = "---\nname: NAME\ndescription: Used for NAME\n---\n\nRead the project's instructions first.\n";
 
-function setup(t: TestContext, root: Root) {
+function setup(t: TestContext, root: Root, beforeWrite?: (file: string) => void) {
   const scratch = scratchFolder(t, "packdeck-follows-");
   const homes = defaultHomes(scratch);
   for (const home of [homes.claude, homes.codex, homes.gemini, homes.grok, path.join(scratch, ".cursor"), path.join(scratch, ".kimi")]) fs.mkdirSync(home, { recursive: true });
@@ -34,7 +34,7 @@ function setup(t: TestContext, root: Root) {
   };
   const own = homes.skillRoots.find((item) => item.id === root)!.path;
   const team = path.join(scratch, "team-skills");
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [scratch], registerWithCli: false });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [scratch], registerWithCli: false, accountsHome: path.join(scratch, "accounts"), beforeWrite });
   // The agents whose copy of the profile's plugin leads to the skill, read through the manifest each one loads.
   const given = (slug: string, name: string) => PLUGIN_AGENTS.filter((agent) => {
     const plugin = agent === "grok" ? path.join(homes.grok, "plugins", slug) : path.join(homes.packdeck, "generated", "marketplace", "plugins", slug);
@@ -42,7 +42,15 @@ function setup(t: TestContext, root: Root) {
     const { skills } = JSON.parse(fs.readFileSync(path.join(plugin, manifest), "utf8")) as { skills: string | string[] };
     return [skills].flat().some((folder) => fs.existsSync(path.join(plugin, folder, name, "SKILL.md")));
   });
-  return { homes, engine, own, team, write, given };
+  // Ask with the reply an AI gives for one skill, then the person's press on the button that reply puts there.
+  const askSwitchOff = async (key: string) => {
+    const question = { conversation: null, text: "Which of my skills can go?", library: true };
+    const request = await engine.converseRequest(question);
+    const skill = request.targets.find((target) => target.key === key)!.id;
+    const kept = await engine.converseReply({ ...question, sha256: request.sha256, reply: { answer: "You can switch this one off.", suggestions: [{ action: "switch-off", skill }] } });
+    return engine.converseSuggestion({ conversation: kept.id, message: 1, suggestion: skill, decision: "switch-off" });
+  };
+  return { homes, engine, own, team, write, given, askSwitchOff };
 }
 
 const leftOutFor = (effects: string[], profile: string, name: string) =>
@@ -54,7 +62,7 @@ const switchedOffInCodex = (home: string) => {
 };
 
 // Bounded check of one rule on the real engine: right after a switch of an installed skill through the engine call that the
-// Skills page and packdeck skill share (Ask's Switch off is another call), a profile that is on gives an agent a skill
+// Skills page and packdeck skill share (Ask's Switch off is a call of its own, checked below), a profile that is on gives an agent a skill
 // exactly when that agent does not load the person's own identical copy under the settings that switch wrote, and the
 // switch names exactly the agents it was left out for. Every way the agents reading one folder can have the skill on or
 // off, its folder moved or not, is followed by every switch of one agent and by all of them at once.
@@ -214,3 +222,56 @@ test("agents that switch by path keep a moved skill under the folder they read i
   assert.equal(fs.existsSync(review), true);
   assert.deepEqual(act("code-review", "all", true), { codex: [], pi: [] });
 });
+
+// Ask offers Switch off for a skill in Codex's own folder while Codex has it, so a press only ever takes a skill from on to
+// off for Codex: the two presses here are every case for these two profiles.
+test("profiles that are on follow Ask's Switch off at once", async (t) => {
+  const { homes, engine, own, team, write, given, askSwitchOff } = setup(t, "codex");
+  for (const name of ["code-review", "changelog"]) write(own, name);
+  write(path.join(team, "skills"), "changelog");
+  engine.scan();
+  const pack = engine.add(team);
+  const profiles = [["Reviews", "pd-reviews", "code-review", "installed:codex"], ["Release work", "pd-release-work", "changelog", pack.id]];
+  for (const [profile, , name, packId] of profiles) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, packId, name);
+    engine.on(profile);
+  }
+  const off: string[] = [];
+  for (const pressed of ["code-review", "changelog"]) {
+    const { applied, warning } = await askSwitchOff(`installed:codex:${pressed}`);
+    off.push(pressed);
+    assert.equal(warning, undefined);
+    for (const [profile, slug, name] of profiles) {
+      const ownCopy = off.includes(name) ? [] : ["codex"];
+      assert.deepEqual(given(slug, name), PLUGIN_AGENTS.filter((agent) => !ownCopy.includes(agent)), `${profile} after ${pressed}`);
+      assert.deepEqual(leftOutFor(applied!.effects, profile, name), ownCopy, `what the press says of ${profile} after ${pressed}`);
+    }
+    assert.deepEqual(switchedOffInCodex(homes.codex), off.map((name) => path.join(own, name, "SKILL.md")).sort());
+  }
+});
+
+// The press writes the profiles' plugins before Codex's setting, so whatever stops it in between must take them back.
+for (const [what, changed, why] of [
+  ["another agent's settings cannot be written", "settings", /config\.toml/],
+  ["the skill changes while the profiles are written", "skill", /the suggested skill changed/],
+] as const) {
+  test(`Ask's Switch off leaves the profile and the settings as they were when ${what}`, async (t) => {
+    let meanwhile = (_file: string) => {};
+    const { homes, engine, own, write, given, askSwitchOff } = setup(t, "codex", (file) => meanwhile(file));
+    write(own, "code-review");
+    engine.scan();
+    engine.createProfile("Reviews");
+    engine.addToProfile("Reviews", "installed:codex", "code-review");
+    engine.on("Reviews");
+    const codex = path.join(homes.codex, "config.toml");
+    const grok = path.join(homes.grok, "config.toml");
+    if (changed === "settings") fs.writeFileSync(grok, "plugins = { enabled = [] }\n");
+    else meanwhile = (file) => { if (file === codex) fs.appendFileSync(path.join(own, "code-review", "SKILL.md"), "Then the tests.\n"); };
+    const files = () => [path.join(homes.claude, "settings.json"), codex, grok].map((file) => fs.readFileSync(file, "utf8"));
+    const before = { files: files(), given: given("pd-reviews", "code-review") };
+    assert.deepEqual(before.given, ["claude", "antigravity", "grok"]);
+    assert.match((await askSwitchOff("installed:codex:code-review")).warning!, why);
+    assert.deepEqual({ files: files(), given: given("pd-reviews", "code-review") }, before);
+  });
+}

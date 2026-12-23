@@ -794,6 +794,8 @@ test("Ask only switches off a reviewed skill when the person accepts its suggest
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, "{}\n");
   }
+  // A profile that is off has nothing to follow, so the press still changes Codex's setting alone.
+  engine.createProfile("Later");
   const input = { conversation: null, text: "Should I switch off the test-driven development skill?", library: true };
   const request = await engine.converseRequest(input);
   const id = request.targets.find((target) => target.key === "installed:codex:primary/tdd")?.id;
