@@ -98,6 +98,22 @@ class PrivateReport(unittest.TestCase):
             with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, 'Unknown summary record'):
                 publish(result, StringIO(), BytesIO(), 'a' * 40)
 
+    def test_a_journey_that_failed_names_its_step_publicly_and_nothing_else(self):
+        # docs/platform-checks.md, Failed journeys. A source journey twice failed on main with only its stage's name.
+        for stage in ('source-journey', 'package-journey', 'upgrade-seed', 'upgrade-verify'):
+            for step in ('link', 'first-start', 'second-close', 'results'):
+                self.assertEqual(self.summary(None, 1, f'failed {stage}\nCHECK stopped {stage} {step}'),
+                                 f'    CHECK failed {stage}\n    CHECK stopped {stage} {step}\n')
+        for event in ['stopped', 'stopped link', 'stopped source-journey', 'stopped source-journey ', 'stopped source-journey private',
+                      'stopped source-journey /home/private', 'stopped source-journey link private', 'stopped source-journey  link',
+                      'stopped source-journey link ', 'stopped source-journey Link', 'stopped source-journey first-close second-close',
+                      'stopped root link', 'stopped e2e first-close', 'stopped private link', 'failed source-journey link']:
+            result = subprocess.CompletedProcess(['check'], 1, f'CHECK {event}\n', '')
+            log = StringIO()
+            with self.subTest(event), redirect_stdout(log), self.assertRaisesRegex(ValueError, 'Unknown summary record'):
+                publish(result, StringIO(), BytesIO(), 'a' * 40)
+            self.assertEqual(log.getvalue(), '')
+
     def test_a_failed_round_keeps_its_output_locally_and_its_test_names_for_a_hosted_controller(self):
         # docs/platform-checks.md, Private test failures. Only the boundary's command is a stand-in.
         (self.directory / 'staged').write_text('staged')
