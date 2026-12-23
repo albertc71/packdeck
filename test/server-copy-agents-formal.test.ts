@@ -85,11 +85,11 @@ for (const { why, own, on } of [
 
     // A new yes with the profile on puts the server as it is now in Packdeck's own folder, unless the old copy is there.
     const inPlace = own === "allowed" && on && !active.includes("claude");
-    const label = { "needs-yes": "Needs approval", changed: "Changed · re-approve", allowed: inPlace ? "Approved · active in profile" : "Approved · inactive" }[own];
-    for (const { harness } of server.states) assert.equal(buildMcpConnectionGuidance(server, harness).configState.label, active.includes(harness) ? "Still active" : label, `${harness}, ${at}`);
+    const label = { "needs-yes": "Needs your yes", changed: "Changed since your yes", allowed: inPlace ? "Allowed · On in a profile" : "Allowed · Not in use" }[own];
+    for (const { harness } of server.states) assert.equal(buildMcpConnectionGuidance(server, harness).configState.label, active.includes(harness) ? "On without your yes" : label, `${harness}, ${at}`);
 
     const sameName = buildMcpConnectionGuidance(sources.find(({ relativePath }) => relativePath === ".claude.json")!, "claude", sources).sameNameSources;
-    assert.equal(sameName.find(({ id }) => id === server.id)?.configStateLabel, active.includes("claude") ? "Still active" : label, `same name, ${at}`);
+    assert.equal(sameName.find(({ id }) => id === server.id)?.configStateLabel, active.includes("claude") ? "On without your yes" : label, `same name, ${at}`);
 
     const installedIn = { claude: ".claude.json", antigravity: "mcp_config.json" };
     const both = (["claude", "antigravity"] as const).filter((agent) => active.includes(agent) || (inPlace && agent === "claude"));

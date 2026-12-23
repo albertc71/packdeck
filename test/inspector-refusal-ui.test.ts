@@ -14,7 +14,7 @@ function write(file: string, text: string) {
 // One item of each kind the inspector opens, and a profile that skills can be added to.
 async function open(t: import('node:test').TestContext, answer?: Parameters<typeof setup>[1]) {
   const panel = await setup(t, answer);
-  const { dir, requests, doc, button, nav, until } = panel;
+  const { dir, requests, doc, nav, until } = panel;
   const guard = path.join(dir, 'guard-pack');
   write(path.join(guard, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'guard-pack', description: 'Safety pack', version: '1.0.0' }));
   write(path.join(guard, 'hooks', 'hooks.json'), JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node "${CLAUDE_PLUGIN_ROOT}/scripts/check.mjs"' }] }] } }));
@@ -124,46 +124,47 @@ test('a refused change keeps its reason to its own inspector and only until the 
 // the inspector's backdrop blurs it, so the button seemed to do nothing.
 test('the hook, subagent and MCP server inspectors say when a copy from them failed', async t => {
   const { doc, button, inspect, press, alerts, end } = await open(t);
-  const hook = '[data-focus-key^="hook-review:"]';
-  const section = (key: string) => doc.querySelector<HTMLElement>(`.inspector-drawer [data-focus-key="${key}"]`)!.click();
+  const hook = '[data-focus-key^="hook-inspect:"]';
 
   await inspect('hooks', hook);
-  section('inspector-tab:source');
+  await openPart(doc, 'says');
   await press('Copy');
   await end(0, 'fail');
   assert.match(alerts(), /Couldn’t copy to the clipboard/, 'the hook inspector');
-  button('Close inspector').click();
+  button('Close panel').click();
 
   await inspect('hooks', hook);
-  section('inspector-tab:test-run');
+  await openPart(doc, 'try');
   await press('Run test');
-  await press('Copy');
+  await press('Copy stdout');
   await end(1, 'fail');
   assert.match(alerts(), /Couldn’t copy to the clipboard/, 'the hook inspector, for the output of a test run');
-  button('Close inspector').click();
+  button('Close panel').click();
 
   await inspect('agents', '[data-focus-key^="agent-inspect:"][title="code-reviewer"]');
+  await openPart(doc, 'says');
   await press('Copy prompt');
   await end(2, 'fail');
   assert.match(alerts(), /Couldn’t copy to the clipboard/, 'the subagent inspector');
-  button('Close inspector').click();
+  button('Close panel').click();
 
-  await inspect('mcp', '[data-mcp-id="codex:mcp:docs"]');
-  section('mcp-tab:config');
+  await inspect('mcp', '[data-focus-key="mcp-inspect:codex:mcp:docs"]');
+  await openPart(doc, 'says');
   await press('Copy');
   await end(3, 'fail');
   assert.match(alerts(), /Couldn’t copy to the clipboard/, 'the MCP server inspector');
 });
 
 test('a failed copy is named only for the latest copy in its own inspector, and leaves a refusal in view', async t => {
-  const { files, doc, button, inspect, press, alerts, end } = await open(t);
+  const { files, doc, button, inspect, press, control, alerts, end } = await open(t);
   await inspect('hooks', '[data-focus-key^="hook-review:"]');
-  await press('Approve', () => fs.appendFileSync(files.script, '// changed\n'));
-  doc.querySelector<HTMLElement>('[data-focus-key="inspector-tab:source"]')!.click();
+  await press('Allow this file', () => fs.appendFileSync(files.script, '// changed\n'));
+  await openPart(doc, 'says');
   await press('Copy');
-  const copy = [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button')].find(b => b.textContent === 'Copy')!;
+  const copy = control('Copy')!;
   await end(0, 'fail');
-  assert.match(alerts(), /changed since it was shown; list it again[^]*Couldn’t copy/, 'the refusal stays beside the failed copy');
+  assert.match(alerts(), /Couldn’t copy/);
+  assert.match(alerts(), /changed since it was shown; list it again/, 'the refusal stays beside the failed copy');
 
   copy.click();
   await end(1, 'finish');
@@ -186,7 +187,7 @@ test('a failed copy is named only for the latest copy in its own inspector, and 
   copy.click();
   await end(5, 'fail');
   assert.match(alerts(), /Couldn’t copy/);
-  button('Close inspector').click();
+  button('Close panel').click();
   await inspect('agents', '[data-focus-key^="agent-inspect:"][title="code-reviewer"]');
   assert.equal(alerts(), '', 'another item opens without the earlier failure');
 });
@@ -196,13 +197,14 @@ test('a failed copy is named only for the latest copy in its own inspector, and 
 test('the hook inspector names its approval hash button, and the MCP server inspector says when its config was copied', async t => {
   const { doc, inspect, press, control, end } = await open(t);
 
-  await inspect('hooks', '[data-focus-key^="hook-review:"]');
+  await inspect('hooks', '[data-focus-key^="hook-inspect:"]');
+  await openPart(doc, 'files');
   const hash = doc.querySelector('[data-testid="hook-approval-hash"]')!;
-  assert.equal(hash.parentElement!.querySelector('button')!.getAttribute('aria-label'), 'Copy SHA-256 hash');
-  control('Close inspector')!.click();
+  assert.equal(hash.parentElement!.querySelector('button')!.textContent, 'Copy fingerprint');
+  control('Close panel')!.click();
 
-  await inspect('mcp', '[data-mcp-id="codex:mcp:docs"]');
-  doc.querySelector<HTMLElement>('.inspector-drawer [data-focus-key="mcp-tab:config"]')!.click();
+  await inspect('mcp', '[data-focus-key="mcp-inspect:codex:mcp:docs"]');
+  await openPart(doc, 'says');
   await press('Copy');
   const copy = control('Copy')!;
   await end(0, 'finish');

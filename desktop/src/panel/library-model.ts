@@ -239,10 +239,10 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
 
 const STATUSES: Record<LibraryKind, Array<[string, string]>> = {
   skills: [["on", "On"], ["idle", "No profile that is on uses it"], ["off", "Off"], ["external-off", "Off in the agent's settings"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"]],
-  hooks: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["enforced", "Always on"], ["duplicate", "Loads twice"]],
-  agents: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"]],
-  mcp: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["duplicate", "Loads twice"]],
-  commands: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "Loads twice"], ["collision", "Same name as a skill"]],
+  hooks: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["enforced", "Always on"], ["duplicate", "More than one copy"]],
+  agents: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "More than one copy"]],
+  mcp: [["on", "On"], ["off", "Off"], ["needs-approval", "Needs your yes"], ["refused", "Refused"], ["moved", "Moved aside"], ["duplicate", "More than one copy"]],
+  commands: [["on", "On"], ["off", "Off"], ["quarantined", "Moved aside"], ["duplicate", "More than one copy"], ["collision", "Same name as a skill"]],
 }
 const SOURCES: Record<LibraryKind, Array<[string, string]>> = {
   skills: [["installed", "Installed"], ["github", "GitHub"], ["local", "Local"]],

@@ -12,7 +12,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 import { CoverageMatrixView } from "./coverage-matrix-view"
 import { contentsOf } from "./home-model"
 import { MEDIUM, MENU, MENU_ITEM, ScreenHeading } from "./home-parts"
-import { agentTagKey, commandTagKey, hookTagKey, mcpTagKey } from "./hub-shared"
+import { agentTagKey, commandTagKey, hookTagKey, mcpForAgent, mcpTagKey } from "./hub-shared"
 import { InstructionsView } from "./instructions-view"
 import { SelectionBar } from "./library-batch"
 import {
@@ -33,6 +33,8 @@ export function useLibraryEntries(kind: LibraryKind): LibraryEntry[] {
   const { state, getCatalog, getSkillDuplicates, hooks, subagents, mcpServers, commands, tags, labels, profiles } = usePanel()
   const catalog = getCatalog(), duplicates = getSkillDuplicates()
   const unwritable = Boolean(state.data?.mcpStashError)
+  // One agent can still load an old copy of a tool server, so a picked agent answers for itself.
+  const serverAgent = kind === "mcp" ? state.filters.agent : "all"
   // A subagent from a pack has no state of its own: a profile that is on is what brings it to the agents.
   const inUse = React.useMemo(() => kind !== "agents" ? null : new Set(profiles.filter((profile) => profile.on)
     .flatMap((profile) => contentsOf(profile, { memberSkills: () => [], hooks: [], subagents, mcpServers: [], commands: [], parts: [] }).subagents.map((agent) => agent.id))),
@@ -41,11 +43,11 @@ export function useLibraryEntries(kind: LibraryKind): LibraryEntry[] {
     const entries = kind === "skills" ? catalog.map((item) => skillEntry(item, duplicates.get(item.key)))
       : kind === "hooks" ? hooks.map((hook) => hookEntry(hook, tags[hookTagKey(hook.id)] ?? [], labels))
       : kind === "agents" ? subagents.map((agent) => agentEntry(agent, tags[agentTagKey(agent.id)] ?? [], labels, inUse!.has(agent.id)))
-      : kind === "mcp" ? mcpServers.map((server) => serverEntry(server, tags[mcpTagKey(server.id)] ?? [], labels, unwritable))
+      : kind === "mcp" ? mcpServers.map((server) => serverEntry(mcpForAgent(server, serverAgent), tags[mcpTagKey(server.id)] ?? [], labels, unwritable))
       : commands.map((command) => commandEntry(command, tags[commandTagKey(command.id)] ?? [], labels))
     // What waits for a yes comes first, so the mark on its type leads straight to it.
     return entries.some((entry) => entry.waits) ? [...entries.filter((entry) => entry.waits), ...entries.filter((entry) => !entry.waits)] : entries
-  }, [kind, catalog, duplicates, hooks, subagents, mcpServers, commands, tags, labels, inUse, unwritable])
+  }, [kind, catalog, duplicates, hooks, subagents, mcpServers, commands, tags, labels, inUse, unwritable, serverAgent])
 }
 
 // How many plugins and instruction files there are is read from the disk, so it is asked only once the Library is open,
