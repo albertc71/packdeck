@@ -177,6 +177,43 @@ test("a rebuild reads a skill's files again only when they changed or may just h
   assert.equal(opened().length, 62, "Refresh forgets what was kept");
 });
 
+// Intent: PACK-611 - Loadout uses the readings the library view keeps, with the same result as before.
+test("Loadout opens a skill's files again only when they changed, shows what a new engine shows, and leaves the kept readings for the next rebuild", (t) => {
+  const { homes, write, open, requests } = library(t);
+  // A profile that is on holds a library skill, which only the rebuild's duplicate check reads.
+  const source = path.join(path.dirname(homes.packdeck), "release-kit");
+  fs.mkdirSync(path.join(source, "skills", "changelog"), { recursive: true });
+  fs.writeFileSync(path.join(source, "skills", "changelog", "SKILL.md"), skill("changelog", "Group changes by reader."));
+  fs.writeFileSync(path.join(source, "skills", "changelog", "notes.md"), "changelog notes\n");
+  const pack = requests["packdeck.add"]({ source, folders: [] }) as { id: string };
+  requests["packdeck.profile.create"]({ name: "Releases" });
+  requests["packdeck.profile.add"]({ name: "Releases", pack: pack.id });
+  requests["packdeck.profile.switch"]({ name: "Releases", enabled: true });
+  const notes: string[] = [];
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", ((file: never, ...rest: never[]) => {
+    if (String(file).endsWith("notes.md")) notes.push(path.basename(path.dirname(String(file))));
+    return read(file, ...rest);
+  }) as typeof fs.readFileSync);
+  const opened = (work: () => unknown) => { notes.length = 0; work(); return [...new Set(notes)].sort(); };
+  const shown = (from: Requests) => {
+    const { generatedAt, ...report } = structuredClone(from["packdeck.loadout"]({}));
+    return report;
+  };
+  filesHaveSettled(t);
+  assert.ok(opened(() => requests["packdeck.snapshot"]()).includes("changelog"));
+  assert.deepEqual(opened(() => shown(requests)), [], "nothing changed since the library was read");
+  nextFileTime(homes.packdeck);
+  write("claude", "helper-3", "Changed");
+  write("codex", "new-helper", "New");
+  assert.deepEqual(opened(() => shown(requests)), ["helper-3", "new-helper"]);
+  assert.deepEqual(opened(() => requests["packdeck.snapshot"]()), [], "the rebuild after a Loadout opens nothing twice");
+  const report = shown(requests);
+  assert.deepStrictEqual(report, shown(open()));
+  const claude = report.agents.find((agent) => agent.harness === "claude")!;
+  assert.equal(claude.entries.filter((entry) => entry.kind === "skill").length, 62, "61 installed and the profile's one");
+});
+
 // The desktop engine builds its requests again when the login shell's PATH arrives, usually at the first switch.
 test("requests that replace earlier ones with their memory send only what changed since", (t) => {
   const { write, open } = library(t);

@@ -12,14 +12,11 @@ const manifestFile = ".claude-plugin/plugin.json";
 function names(dir: string): string[] {
   try { return fs.readdirSync(dir).sort(); } catch { return []; }
 }
+function realPath(file: string): string | null {
+  try { return fs.realpathSync(file); } catch { return null; }
+}
 function isFile(file: string): boolean {
   try { return fs.statSync(file).isFile(); } catch { return false; }
-}
-function inside(root: string, file: string): boolean {
-  try {
-    const relative = path.relative(fs.realpathSync(root), fs.realpathSync(file));
-    return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-  } catch { return false; }
 }
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -27,8 +24,31 @@ function record(value: unknown): Record<string, unknown> {
 function json(file: string): Record<string, unknown> {
   try { return record(JSON.parse(fs.readFileSync(file, "utf8"))); } catch { return {}; }
 }
-function localNames(root: string, fileExists: (file: string) => boolean) {
-  return names(root).filter((name) => !name.startsWith(".")).flatMap((name) => {
+
+// Everything the crew's choice reads, each file and folder at most once, so one refresh can ask about many cards.
+function crewDisk() {
+  const once = <T>(read: (file: string) => T) => {
+    const seen = new Map<string, T>();
+    return (file: string): T => {
+      if (!seen.has(file)) seen.set(file, read(file));
+      return seen.get(file)!;
+    };
+  };
+  const real = once(realPath);
+  return {
+    names: once(names), json: once(json), isFile: once(isFile), readable: once(readable),
+    inside(root: string, file: string): boolean {
+      const from = real(root), to = real(file);
+      if (from === null || to === null) return false;
+      const relative = path.relative(from, to);
+      return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+    },
+  };
+}
+type CrewDisk = ReturnType<typeof crewDisk>;
+
+function localNames(disk: CrewDisk, root: string, fileExists: (file: string) => boolean) {
+  return disk.names(root).filter((name) => !name.startsWith(".")).flatMap((name) => {
     const dir = path.join(root, name);
     return fileExists(path.join(dir, "SKILL.md")) ? [{ name, dir }] : [];
   });
@@ -54,10 +74,10 @@ function readable(file: string): boolean {
 }
 const safeName = (value: unknown): value is string => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,199}$/.test(value) && !value.includes("..");
 
-function pluginAt(id: string, root: string, on: Record<string, unknown>, saved: boolean, fileExists: (file: string) => boolean): CrewCopy[] {
+function pluginAt(disk: CrewDisk, id: string, root: string, on: Record<string, unknown>, saved: boolean, fileExists: (file: string) => boolean): CrewCopy[] {
   if (!safeName(id)) return [];
   const file = path.join(root, manifestFile);
-  const manifest = inside(root, file) ? json(file) : {};
+  const manifest = disk.inside(root, file) ? disk.json(file) : {};
   const setting = Object.hasOwn(on, id) ? on[id] : undefined;
   // In 0.8.18, a folder in skills-dir is on unless explicitly disabled, regardless of its manifest default.
   if (setting === false || (setting === undefined && !saved && manifest.defaultEnabled === false)) return [];
@@ -70,13 +90,13 @@ function pluginAt(id: string, root: string, on: Record<string, unknown>, saved: 
     const first = rel.split("/")[0];
     if (!first || first === "." || first === ".." || otherParts.has(first) || /^[a-z]:/i.test(first)) continue;
     const dir = path.join(root, rel);
-    if (!inside(root, dir)) continue;
-    const skills = fileExists(path.join(dir, "SKILL.md")) ? [{ name: path.basename(dir), dir }] : localNames(dir, fileExists);
+    if (!disk.inside(root, dir)) continue;
+    const skills = fileExists(path.join(dir, "SKILL.md")) ? [{ name: path.basename(dir), dir }] : localNames(disk, dir, fileExists);
     for (const skill of skills) {
-      if (!found.has(skill.name) && inside(root, skill.dir) && inside(root, path.join(skill.dir, "SKILL.md"))) found.set(skill.name, skill.dir);
+      if (!found.has(skill.name) && disk.inside(root, skill.dir) && disk.inside(root, path.join(skill.dir, "SKILL.md"))) found.set(skill.name, skill.dir);
     }
   }
-  if (!found.size && fileExists(path.join(root, "SKILL.md")) && inside(root, path.join(root, "SKILL.md"))) found.set(name, root);
+  if (!found.size && fileExists(path.join(root, "SKILL.md")) && disk.inside(root, path.join(root, "SKILL.md"))) found.set(name, root);
   return [...found].map(([skill, dir]) => ({ name: skill, dir, folder: dir === root ? root : path.dirname(dir), plugin: { id, name } }));
 }
 
@@ -86,50 +106,55 @@ export function readCrewSkills(home: string): Map<string, CrewCopy> {
   return crewScanner(home)();
 }
 
-// One refresh can ask what a shared-folder move would do for several cards. Reuse file checks only within that refresh.
+// Answers what the crew reads, and what it would read with some folders gone, from one reading of the disk. Keep one no
+// longer than a refresh.
 export function crewScanner(home: string) {
-  const files = new Map<string, boolean>();
-  const reads = new Map<string, boolean>();
-  const cached = (cache: Map<string, boolean>, file: string, check: (file: string) => boolean) => {
-    let value = cache.get(file);
-    if (value === undefined) { value = check(file); cache.set(file, value); }
-    return value;
-  };
-  return (without: ReadonlySet<string> = new Set()) => selectSkills(home, without,
-    (file) => cached(files, file, isFile), (file) => cached(reads, file, readable));
+  let reading: ReturnType<typeof readCrewHome> | undefined;
+  return (without: ReadonlySet<string> = new Set()) => selectSkills(reading ??= readCrewHome(home), without);
 }
 
-function selectSkills(home: string, without: ReadonlySet<string>, fileExists: (file: string) => boolean, canRead: (file: string) => boolean): Map<string, CrewCopy> {
+function readCrewHome(home: string) {
+  const disk = crewDisk();
   const claude = path.join(home, ".claude");
   const roots = [path.join(home, ".agents", "skills"), path.join(claude, "skills")];
-  const removed = (at: string) => [...without].some((dir) => {
-    const file = path.resolve(at);
-    return file === dir || file.startsWith(dir + path.sep);
-  });
-  const exists = (file: string) => !removed(file) && fileExists(file);
-  const personal = new Map<string, CrewCopy>();
-  for (const [index, root] of roots.entries()) for (const skill of localNames(root, exists)) {
-    if (skill.name !== EXCLUDED && !personal.has(skill.name)) personal.set(skill.name, { ...skill, folder: CREW_ROOTS[index] });
-  }
-  const read = (skill: CrewCopy) => canRead(path.join(skill.dir, "SKILL.md"));
-  const selected = new Map([...personal].slice(0, 256).filter(([, skill]) => read(skill)));
-  const enabled = record(json(path.join(claude, "settings.json")).enabledPlugins);
-  const catalog = json(path.join(claude, "plugins", "installed_plugins.json"));
-  const plugins: Array<{ id: string; root: string; saved: boolean }> = [];
+  const personal = roots.flatMap((root, index) => localNames(disk, root, disk.isFile)
+    .map((skill) => ({ ...skill, folder: CREW_ROOTS[index], file: path.resolve(skill.dir, "SKILL.md") })));
+  const enabled = record(disk.json(path.join(claude, "settings.json")).enabledPlugins);
+  const catalog = disk.json(path.join(claude, "plugins", "installed_plugins.json"));
+  const plugins: Array<{ id: string; root: string; saved: boolean; at: string; copies?: CrewCopy[] }> = [];
   if (catalog.version === 2) for (const [id, entries] of Object.entries(record(catalog.plugins))) {
     const user = Array.isArray(entries) && entries.map(record).find((entry) => entry.scope === "user" && typeof entry.installPath === "string");
-    if (user && !removed(user.installPath as string)) plugins.push({ id, root: user.installPath as string, saved: false });
+    if (user) plugins.push({ id, root: user.installPath as string, saved: false, at: path.resolve(user.installPath as string) });
   }
-  for (const folder of names(roots[1])) {
+  for (const folder of disk.names(roots[1])) {
     const root = path.join(roots[1], folder);
     const file = path.join(root, manifestFile);
-    if (folder.startsWith(".") || removed(root) || exists(path.join(root, "SKILL.md")) || !fileExists(file) || !inside(root, file)) continue;
-    const name = json(file).name;
-    plugins.push({ id: `${typeof name === "string" ? name : folder}@skills-dir`, root, saved: true });
+    if (folder.startsWith(".") || disk.isFile(path.join(root, "SKILL.md")) || !disk.isFile(file) || !disk.inside(root, file)) continue;
+    const name = disk.json(file).name;
+    plugins.push({ id: `${typeof name === "string" ? name : folder}@skills-dir`, root, saved: true, at: path.resolve(root) });
   }
   plugins.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  for (const { id, root, saved } of plugins) for (const skill of pluginAt(id, root, enabled, saved, exists)) {
-    if (skill.name !== EXCLUDED && !selected.has(skill.name) && read(skill)) selected.set(skill.name, skill);
+  return { disk, personal, enabled, plugins };
+}
+
+const within = (dir: string, file: string) => file === dir || file.startsWith(dir + path.sep);
+
+function selectSkills({ disk, personal, enabled, plugins }: ReturnType<typeof readCrewHome>, without: ReadonlySet<string>): Map<string, CrewCopy> {
+  const gone = [...without];
+  const removed = (file: string) => gone.some((dir) => within(dir, file));
+  const read = (skill: CrewCopy) => disk.readable(path.join(skill.dir, "SKILL.md"));
+  const first = new Map<string, CrewCopy>();
+  for (const { name, dir, folder, file } of personal) {
+    if (name !== EXCLUDED && !first.has(name) && !removed(file)) first.set(name, { name, dir, folder });
+  }
+  const selected = new Map([...first].slice(0, 256).filter(([, skill]) => read(skill)));
+  for (const plugin of plugins) {
+    if (removed(plugin.at)) continue;
+    // Only a folder gone from inside the plugin changes what it holds.
+    const copies = gone.some((dir) => within(plugin.at, dir))
+      ? pluginAt(disk, plugin.id, plugin.root, enabled, plugin.saved, (file) => !removed(path.resolve(file)) && disk.isFile(file))
+      : plugin.copies ??= pluginAt(disk, plugin.id, plugin.root, enabled, plugin.saved, disk.isFile);
+    for (const skill of copies) if (skill.name !== EXCLUDED && !selected.has(skill.name) && read(skill)) selected.set(skill.name, skill);
   }
   return selected;
 }

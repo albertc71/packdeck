@@ -1772,20 +1772,33 @@ export interface McpSourceRead {
   content: string;
 }
 
+type McpPartActions = {
+  allowPart?: (partId: string, hash: string) => { effects: string[] };
+  denyPart?: (partId: string) => { effects: string[] };
+  approvalHash?: string;
+};
+
 export function toggleMcpServer(
   home: string,
   options: ApplyOptions,
   id: string,
   enabled: boolean,
   _harness?: HarnessId,
-  partActions?: {
-    allowPart?: (partId: string, hash: string) => { effects: string[] };
-    denyPart?: (partId: string) => { effects: string[] };
-    approvalHash?: string;
-  },
+  partActions?: McpPartActions,
 ): McpToggleResult {
-  const all = scanMcpServers(options.homes, home);
-  const target = all.find((item) => item.id === id);
+  const done = switchMcpServer(home, options, scanMcpServers(options.homes, home), id, enabled, partActions);
+  return done.changed ? asNowListed(done, id, scanMcpServers(options.homes, home)) : done;
+}
+
+function asNowListed(done: McpToggleResult, id: string, servers: McpServerRecord[]): McpToggleResult {
+  return { ...done, mcp: servers.find((item) => item.id === id) ?? done.mcp };
+}
+
+// The given servers only say where the entry is. The entry, the ownership record, the refusal and the approval are read
+// again right before they are used, here or by the approval handler, so one look may serve a whole set. A changed result
+// still holds the record from before the switch.
+function switchMcpServer(home: string, options: ApplyOptions, servers: McpServerRecord[], id: string, enabled: boolean, partActions?: McpPartActions): McpToggleResult {
+  const target = servers.find((item) => item.id === id);
   if (!target) throw new PackdeckError(`no MCP server found: ${id}`);
 
   if (target.sourceKind === "library") {
@@ -1799,14 +1812,10 @@ export function toggleMcpServer(
         throw new PackdeckError(`approving library MCP server ${target.name} requires the exact 64-character SHA-256 hash`);
       }
       if (!partActions?.allowPart) throw new PackdeckError("approval handler unavailable");
-      const res = partActions.allowPart(partId, hash);
-      const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? target;
-      return { mcp: updated, changed: true, effects: res.effects };
+      return { mcp: target, changed: true, effects: partActions.allowPart(partId, hash).effects };
     }
     if (!partActions?.denyPart) throw new PackdeckError("deny handler unavailable");
-    const res = partActions.denyPart(partId);
-    const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? target;
-    return { mcp: updated, changed: true, effects: res.effects };
+    return { mcp: target, changed: true, effects: partActions.denyPart(partId).effects };
   }
 
   const stashedList = loadStashedMcp(home);
@@ -2034,8 +2043,7 @@ export function toggleMcpServer(
     }
   }
 
-  const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? activeTarget;
-  return { mcp: updated, changed: true, effects: [...new Set(effects)] };
+  return { mcp: activeTarget, changed: true, effects: [...new Set(effects)] };
 }
 
 function makeServerSnapshot(target: McpServerRecord, definitionHash?: string): StashedMcpEntry["serverSnapshot"] {
@@ -2268,22 +2276,51 @@ export function toggleMcpServersMany(
     denyPart?: (partId: string) => { effects: string[] };
   },
 ): { results: McpToggleResult[]; effects: string[]; errors: Array<{ id: string; error: string }> } {
-  const results: McpToggleResult[] = [];
-  const effects: string[] = [];
-  const errors: Array<{ id: string; error: string }> = [];
-  for (const item of items) {
+  type Outcome = { id: string; result: McpToggleResult } | { id: string; error: string };
+  const failed = (id: string, error: unknown): Outcome => ({ id, error: error instanceof Error ? error.message : String(error) });
+  const outcomes: Outcome[] = [];
+  // Servers switched since the last look, by their place in outcomes.
+  const unseen = new Map<string, number>();
+  const asked = new Set<string>();
+  let servers: McpServerRecord[] | undefined;
+  const look = (): McpServerRecord[] => servers = scanMcpServers(options.homes, home);
+  const showSwitched = (): void => {
+    if (unseen.size === 0) return;
+    servers = undefined;
+    for (const [id, at] of unseen) {
+      const outcome = outcomes[at];
+      if (!("result" in outcome)) continue;
+      try {
+        outcomes[at] = { id, result: asNowListed(outcome.result, id, servers ?? look()) };
+      } catch (error) {
+        outcomes[at] = failed(id, error);
+      }
+    }
+    unseen.clear();
+  };
+  for (const { id, enabled, approvalHash } of items) {
+    // A server named twice is looked at again: its first switch changed what the last look says, or found it out of date.
+    if (asked.has(id)) {
+      servers = undefined;
+      showSwitched();
+      asked.clear();
+    }
+    asked.add(id);
     try {
-      const res = toggleMcpServer(home, options, item.id, item.enabled, item.harness, {
-        ...partActions,
-        ...(item.approvalHash ? { approvalHash: item.approvalHash } : {}),
-      });
-      results.push(res);
-      effects.push(...res.effects);
+      const result = switchMcpServer(home, options, servers ?? look(), id, enabled, { ...partActions, ...(approvalHash ? { approvalHash } : {}) });
+      if (result.changed) unseen.set(id, outcomes.length);
+      outcomes.push({ id, result });
     } catch (error) {
-      errors.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
+      outcomes.push(failed(id, error));
     }
   }
-  return { results, effects: [...new Set(effects)], errors };
+  showSwitched();
+  const results = outcomes.flatMap((outcome) => "result" in outcome ? [outcome.result] : []);
+  return {
+    results,
+    effects: [...new Set(results.flatMap((result) => result.effects))],
+    errors: outcomes.flatMap((outcome) => "error" in outcome ? [outcome] : []),
+  };
 }
 
 export function restoreAllStashedMcpServers(

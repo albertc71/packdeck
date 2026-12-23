@@ -4999,6 +4999,113 @@ test("after the engine stops, and after changes that do not fit, the panel gets 
   await quit(t, app);
 });
 
+// PACK-611: crew badges, Loadout, a long Codex settings file and a set of tool servers each read the disk far less, and
+// still show what a fresh read of the same files gives.
+test("crew badges, Loadout, Codex states and servers switched together show what a fresh read of the files gives", { skip: packaged && "records in a built file of the unpacked app", timeout: 240_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  env.PACKDECK_AGENTS_SKILLS = path.join(root, ".agents", "skills");
+  env.PACKDECK_CLAUDE_HOME = path.join(root, ".claude");
+  env.PACKDECK_CLAUDE_SKILLS = path.join(env.PACKDECK_CLAUDE_HOME, "skills");
+  const folder = appCopy(root);
+  recordSnapshots(folder);
+  const codexSkills = env.PACKDECK_CODEX_SKILLS!;
+  const twoDigits = (index: number) => String(index).padStart(2, "0");
+  for (let index = 0; index < 40; index++) {
+    helperSkill(path.join(env.PACKDECK_AGENTS_SKILLS, `shared-${twoDigits(index)}`), `shared-${twoDigits(index)}`, 1);
+    helperSkill(path.join(codexSkills, `codex-${twoDigits(index)}`), `codex-${twoDigits(index)}`, 1);
+  }
+  // The crew reads the shared copy of one and Claude's own copy of the other.
+  helperSkill(path.join(env.PACKDECK_CLAUDE_SKILLS, "shared-00"), "shared-00", 1);
+  helperSkill(path.join(env.PACKDECK_CLAUDE_SKILLS, "claude-only"), "claude-only", 1);
+  const codexFile = path.join(env.PACKDECK_CODEX_HOME!, "config.toml");
+  const blocks = Array.from({ length: 20 }, (_, index) => `[[skills.config]]\npath = ${JSON.stringify(path.join(codexSkills, `codex-${twoDigits(index)}`, "SKILL.md"))}\nenabled = ${index % 2 === 1}\n`);
+  const tables = Array.from({ length: 120 }, (_, index) => `[projects."/work/project-${index}"]\ntrust_level = "trusted"\n`);
+  fs.appendFileSync(codexFile, `\n${[...blocks, ...tables].join("\n")}`);
+  assert.ok(fs.readFileSync(codexFile, "utf8").split("\n").length > 400);
+  const servers = ["github", "postgres", "sentry", "docs"];
+  const claudeJson = path.join(root, ".claude.json");
+  fs.writeFileSync(claudeJson, `${JSON.stringify({ mcpServers: Object.fromEntries(servers.map((name) => [name, { command: `${name}-mcp`, args: ["stdio"] }])) }, null, 2)}\n`);
+  fs.mkdirSync(env.PACKDECK_HOME!, { recursive: true });
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "plugins.json"), JSON.stringify({ version: 1, plugins: [{ id: "agent:infinitary-crew", kind: "agent", enabled: true, settings: { source: "your-word" } }] }));
+  const pack = path.join(root, "release-kit");
+  helperSkill(path.join(pack, "skills", "changelog"), "changelog", 1);
+  fs.writeFileSync(path.join(pack, ".mcp.json"), JSON.stringify({ mcpServers: { runner: { command: "npx", args: ["-y", "some-package"] } } }));
+
+  const app = await launch(root, env, folder);
+  const { page } = app;
+  await idle(page);
+  await addPack(page, pack);
+  await page.evaluate(() => (window as any).packdeckRequest("packdeck.setting.loadoutView", { enabled: true }));
+  await tab(page, "Installed");
+  await click(page, "Refresh");
+  await idle(page);
+  const read = snapshotReader(t, page, env);
+  const same = async (what: string) => {
+    await idle(page);
+    const { seen, held, fresh } = await read(what);
+    assert.ok(seen.length, `${what}: the panel asked again`);
+    assert.deepEqual(held, fresh, `${what}: what the panel holds is what a fresh read gives`);
+    return held;
+  };
+  const opened = await same("opened");
+
+  const card = (agent: string, name: string) => page.locator(`[data-skill-key="installed:${agent}:${name}"]`);
+  const find = async (agent: string, name: string) => {
+    await page.locator("#skills-search").fill(name);
+    await card(agent, name).waitFor();
+    return card(agent, name);
+  };
+  assert.equal(await (await find("agents", "shared-07")).getByTestId("crew-badge").innerText(), "Infinitary crew: reads this copy");
+  assert.match((await card("agents", "shared-07").getByRole("button", { name: /Moves shared folder/ }).first().getAttribute("aria-label"))!, /also turns off .*Infinitary crew/);
+  assert.equal(await (await find("claude", "shared-00")).getByTestId("crew-badge").innerText(), "Infinitary crew: reads the copy in ~/.agents/skills");
+  assert.doesNotMatch((await card("agents", "shared-00").getByRole("button", { name: /Moves shared folder/ }).first().getAttribute("aria-label"))!, /Infinitary crew/, "Claude's copy takes over");
+  await shot(page, "rare-crew-badges");
+  const codexState = (name: string) => opened.installed.find((item: any) => item.name === name).states.find((state: any) => state.harness === "codex").status;
+  assert.deepEqual(["codex-06", "codex-07", "codex-30"].map(codexState), ["off-external", "on", "on"]);
+  await page.locator("#skills-search").fill("");
+
+  await page.locator('[data-focus-key="nav:loadout"]').click();
+  await page.getByTestId("loadout-summary-loaded").waitFor();
+  const report = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+    const { createPanelRequests } = await import(${JSON.stringify(new URL("../../src/panel-requests.ts", import.meta.url).href)});
+    process.stdout.write(JSON.stringify(createPanelRequests()["packdeck.loadout"]({})));
+  `], { env, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }));
+  assert.ok(report.summary.totalLoadedItems > 80);
+  assert.match(await page.getByTestId("loadout-summary-loaded").innerText(), new RegExp(`^${report.summary.totalLoadedItems}\\b`));
+  assert.ok((await page.getByTestId("loadout-summary-tokens").innerText()).startsWith(`~${report.summary.totalDescriptionTokens.toLocaleString("en-US")} tok`));
+  const { generatedAt: _shown, ...inApp } = await page.evaluate(() => (window as any).packdeckRequest("packdeck.loadout", {}));
+  const { generatedAt: _fresh, ...onDisk } = report;
+  assert.deepEqual(inApp, onDisk);
+  await shot(page, "rare-loadout");
+
+  await page.locator('[data-focus-key="nav:skills"]').click();
+  await page.locator('[data-focus-key="hub-tab:mcp"]').click();
+  const listed = () => Object.keys(JSON.parse(fs.readFileSync(claudeJson, "utf8")).mcpServers).sort();
+  const choose = async () => { for (const name of servers) await page.getByRole("checkbox", { name: `Select MCP server ${name}`, exact: true }).check(); };
+  await choose();
+  await page.getByRole("button", { name: "Disable (4)", exact: true }).click();
+  for (const name of servers) await page.locator(`[role="switch"][aria-label="Switch MCP server ${name}"][aria-checked="false"]`).waitFor();
+  await same("four servers off");
+  assert.deepEqual(listed(), []);
+  await shot(page, "rare-servers-off");
+  await page.getByRole("button", { name: "Enable (4)", exact: true }).click();
+  for (const name of servers) await page.locator(`[role="switch"][aria-label="Switch MCP server ${name}"][aria-checked="true"]`).waitFor();
+  const back = await same("four servers on");
+  assert.deepEqual(listed(), [...servers].sort());
+
+  // The panel offers no switch for a refused server, so the set that holds one is sent over its bridge.
+  const runner = back.mcpServers.find((server: any) => server.name === "runner");
+  const id = (name: string) => back.mcpServers.find((server: any) => server.name === name).id;
+  const mixed = await page.evaluate((items) => (window as any).packdeckRequest("packdeck.mcp.toggleMany", { items }), [
+    { id: id("github"), enabled: false }, { id: runner.id, enabled: true, approvalHash: runner.approvalHash }, { id: id("docs"), enabled: false },
+  ]);
+  assert.deepEqual(mixed.errors.map((error: any) => error.id), [runner.id]);
+  assert.match(mixed.errors[0].error, /refused/);
+  assert.deepEqual(listed(), ["postgres", "sentry"]);
+  await quit(t, app);
+});
+
 // Every process under this one, read from /proc: Chromium starts its helpers through processes of its own.
 function childProcesses(pid: number): number[] {
   const under = fs.readdirSync(`/proc/${pid}/task`).flatMap((task) => fs.readFileSync(`/proc/${pid}/task/${task}/children`, "utf8").split(" ").filter(Boolean).map(Number));
