@@ -168,6 +168,7 @@ test("a cancelled request gives nothing at once, and its late answer goes to no 
   const behind = reader.read("File|C:\\behind.json");
   misnumbered.abort();
   assert.deepEqual(await Promise.all([wrong, behind]), [null, null]);
+  assert.ok(await gone(pid, 10_000), "the program out of step with its requests has ended");
 });
 
 test("a stopped program's late output goes to no later request", async (t) => {
