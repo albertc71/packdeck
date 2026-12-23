@@ -56,8 +56,7 @@ function agents(homes: Homes, refused: { agent?: string }, sent: string[]): Comm
   };
 }
 
-function setup(t: TestContext, profiles = ["Work"]) {
-  const root = scratchFolder(t, "packdeck-agent-installs-");
+function setup(t: TestContext, profiles = ["Work"], root = scratchFolder(t, "packdeck-agent-installs-")) {
   const homes = defaultHomes(root);
   for (const dir of [homes.claude, homes.codex]) fs.mkdirSync(dir, { recursive: true });
   const skill = (folder: string, name: string, body: string) => {
@@ -228,6 +227,20 @@ test("an install refused after its marketplace was added again is still asked fo
   refused.agent = undefined;
   assert.deepEqual(unrelated().sent, CLAUDE);
   assert.deepEqual(unrelated().sent, []);
+});
+
+// Packdeck keeps no record of a plugin's files in a home reached through a link, so what cannot be compared is installed.
+test("a home reached through a link still switches, installing every time, and restores", (t) => {
+  const outer = scratchFolder(t, "packdeck-linked-home-");
+  const linked = path.join(outer, "linked");
+  fs.mkdirSync(path.join(outer, "real"));
+  fs.symlinkSync(path.join(outer, "real"), linked, "junction");
+  const { homes, engine, during, unrelated, turnedOn } = setup(t, ["Work"], linked);
+  assert.deepEqual(during(() => engine.on("Work")).sent.sort(), [...CLAUDE, ...CODEX].sort());
+  assert.deepEqual(unrelated().sent.sort(), [...CLAUDE, ...CODEX].sort());
+  assert.equal(turnedOn(), true);
+  engine.restore();
+  assert.deepEqual(readJson(path.join(homes.packdeck, "agent-installs.json")), {});
 });
 
 test("each Claude Code home a library serves gets its own install of a profile's changed files", (t) => {

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { checkWriteRoute } from "./plugin-writes.ts";
+import { atomicWrite } from "./transaction.ts";
 
 const place = (home: string) => path.join(home, "agent-installs.json");
 
@@ -22,10 +22,7 @@ function done(home: string): Map<string, string[]> {
 }
 
 function write(home: string, installs: Map<string, string[]>): void {
-  const file = place(home);
-  checkWriteRoute(file);
-  fs.writeFileSync(`${file}.next`, JSON.stringify(Object.fromEntries(installs), null, 2) + "\n");
-  fs.renameSync(`${file}.next`, file);
+  atomicWrite(place(home), JSON.stringify(Object.fromEntries(installs), null, 2) + "\n");
 }
 
 export const installsDone = (home: string, settings: string): Set<string> => new Set(done(home).get(settings));
@@ -45,8 +42,7 @@ export function forgetInstall(home: string, id: string, settings?: string): void
 }
 
 export function forgetInstalls(home: string): void {
-  checkWriteRoute(place(home));
-  fs.rmSync(place(home), { force: true });
+  if (done(home).size > 0) write(home, new Map());
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
