@@ -194,6 +194,8 @@ export interface HookRecord {
   command?: string;
   argv?: string[];
   explicitArgv?: boolean;
+  // The shell the hook's own entry asks Claude Code for.
+  shell?: string;
   url?: string;
   host?: string | null;
   timeout?: number;
@@ -510,6 +512,8 @@ export interface SkillRoot {
 
 export interface Homes {
   userHome?: string;
+  // On Windows, the variables Packdeck was started with that decide the shell and the home folder Claude Code gives a hook.
+  windowsEnv?: Record<string, string>;
   inactiveAgents?: string[];
   agentNames?: Map<HarnessId, string>;
   packdeck: string;
