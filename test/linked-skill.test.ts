@@ -12,6 +12,10 @@ import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
+// README.md, Profiles: each skill or profile switch and All off names the links it leaves out of a skill's folder.
+const linksLeftOut = (name: string, links: string[]) =>
+  `Daily: left out ${links.join(", ")} of the skill ${name} from installed:claude; ${links.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`;
+
 // Installs a skill in Claude Code's folder for every combination of the nine ways to reach a SKILL.md, a plain or linked
 // skill folder, with or without another file, with or without a hook, to be made unreadable or not.
 function linkedSkills(t: TestContext) {
@@ -75,7 +79,9 @@ function linkedSkills(t: TestContext) {
       return target;
     },
   };
-  const skills: { name: string; file: string; target: string; script: boolean; hook: boolean; readable: boolean }[] = [];
+  // The link other than SKILL.md that a way leaves in the skill's folder.
+  const otherLinks: Record<string, string> = { onward: "current.md", subfolder: "current" };
+  const skills: { name: string; file: string; target: string; otherLink?: string; script: boolean; hook: boolean; readable: boolean }[] = [];
   fs.mkdirSync(installed, { recursive: true });
   fs.mkdirSync(dotfiles);
   for (const [way, link] of Object.entries(ways)) {
@@ -88,7 +94,7 @@ function linkedSkills(t: TestContext) {
       const target = link(folder, name);
       put(target, text(name, 0, hook));
       if (script) put(path.join(folder, "scripts", "list.sh"), "git log --merges\n");
-      skills.push({ name, file: path.join(installed, name, "SKILL.md"), target, script, hook, readable });
+      skills.push({ name, file: path.join(installed, name, "SKILL.md"), target, otherLink: otherLinks[way], script, hook, readable });
     }
   }
   assert.equal(skills.length, (links ? 9 : 1) * (readsEverything ? 8 : 16));
@@ -126,15 +132,19 @@ test("whether a skill's SKILL.md is a file or a link to one that exists, every s
     const draft = index + 1;
     for (const { name, target, hook, readable } of skills) if (readable) fs.writeFileSync(target, text(name, draft, hook));
     const said = act();
-    for (const { name, file, script, hook, readable } of skills) {
+    for (const { name, file, otherLink, script, hook, readable } of skills) {
       const label = `${name}, ${what}`;
       const lines = said.filter((line) => line.includes(`the skill ${name} from installed:claude`));
       if (!readable) {
         assert.equal(lines.length, 1, label);
         assert.ok(lines[0].startsWith(`Daily: left out the skill ${name} `) && lines[0].includes(`could not read ${file} (`), `${label}: ${lines[0]}`);
       } else if (what !== "restore") {
-        // Restore takes every hook out, so it does not name the ones a front matter declares.
-        assert.deepEqual(lines, hook ? [`Daily: left out the hooks that the skill ${name} from installed:claude declares in its front matter; they come only with the whole pack`] : [], label);
+        // Restore takes every hook out, so it does not name the ones a front matter declares. README.md has only switches
+        // and All off name the links left out.
+        assert.deepEqual(lines, [
+          ...(hook ? [`Daily: left out the hooks that the skill ${name} from installed:claude declares in its front matter; they come only with the whole pack`] : []),
+          ...(otherLink ? [linksLeftOut(name, [otherLink])] : []),
+        ], label);
       }
       for (const agent of ["codex", "antigravity"]) {
         const folder = path.join(plugin, `${agent}-skills`, name);
@@ -300,9 +310,7 @@ test("each switch and All off publishes a skill's plain files, nothing from a li
       const kind = kindOf(first);
       const label = `${name}, now ${kind}, ${what}`;
       const named = [...(another ? ["examples"] : []), ...(kind === "plain" ? [] : [at])];
-      assert.deepEqual(said.filter((line) => line.includes(` the skill ${name} from installed:claude`)), named.length === 0 ? [] : [
-        `Daily: left out ${named.join(", ")} of the skill ${name} from installed:claude; ${named.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`,
-      ], label);
+      assert.deepEqual(said.filter((line) => line.includes(` the skill ${name} from installed:claude`)), named.length === 0 ? [] : [linksLeftOut(name, named)], label);
       for (const agent of ["codex", "antigravity"]) {
         const folder = path.join(plugin, `${agent}-skills`, name);
         const published = fs.readdirSync(folder, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isDirectory()).map((entry) => {
