@@ -664,6 +664,44 @@ test("a Restore that can put back only one of two moved skill folders names the 
   });
 });
 
+// Intent: "each switch and Restore name what the profile lacks", for a skill's own folder: Restore names the one it put back
+// where it now is, and leaves the place of a folder that stayed moved, whose name goes on from the first one's.
+test("a Restore that puts back a moved skill folder that cannot be listed names it where it now is, and a folder it could not put back where it stayed", { skip: readsEverything }, (t) => {
+  const { homes, engine, rootPath, write, skill } = setup(t);
+  fs.mkdirSync(homes.kimi!);
+  const skills = rootPath("claude");
+  const away = path.join(homes.packdeck, "disabled", "claude");
+  skill(path.join(skills, "changelog"), "changelog", "Keeps CHANGELOG.md in order after each merge");
+  write(path.join(skills, "changelog", "template.md"), "## Added\n\n## Fixed\n");
+  skill(path.join(skills, "changelog (copy)"), "changelog-draft", "Drafts the next CHANGELOG.md entry");
+  write(path.join(skills, "changelog (copy)", "assets", "tone.md"), "Plain words, one line for each change.\n");
+  engine.scan();
+  engine.createProfile("Daily");
+  for (const name of ["changelog", "changelog-draft"]) engine.addToProfile("Daily", "installed:claude", name);
+  engine.on("Daily");
+  engine.allPacksOff();
+  const allowList = denyList(path.join(away, "changelog"));
+  const assets = path.join(away, "changelog (copy)", "assets");
+  const allowRead = denyRead(assets);
+  skill(path.join(skills, "changelog (copy)"), "changelog-draft", "A new skill installed where the moved one was");
+
+  let said = "";
+  try {
+    engine.restore();
+  } catch (error) {
+    said = (error as Error).message;
+  }
+  // Both are opened again at the place where they were closed, because the scratch folder's cleanup cannot remove them.
+  const putBack = path.join(skills, "changelog");
+  if (fs.existsSync(putBack)) fs.renameSync(putBack, path.join(away, "changelog"));
+  allowList();
+  allowRead();
+  assert.match(said, /1 quarantined folder\(s\) stayed in disabled: changelog-draft \(/);
+  for (const [what, place] of [["the files beside SKILL.md of the skill changelog", putBack], ["a folder of the skill changelog-draft", assets]]) {
+    assert.equal(said.split(`Daily: left out ${what} from installed:claude; Packdeck could not read ${place} (`).length, 2, `${what}: ${said}`);
+  }
+});
+
 test("a skill left out of a saved profile is shown as not loaded, stays in the profile, and is published again once it can be read", { skip: readsEverything }, (t) => {
   const { root, homes, engine, rootPath, skill } = setup(t);
   const file = skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests");

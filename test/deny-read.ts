@@ -9,8 +9,8 @@ export const readsEverything = process.getuid?.() === 0 && "root reads files wha
 // Windows then refuses only its listing, while elsewhere nothing in it can be opened either.
 export const denyRead = (file: string) => deny(file, 0);
 
-// Makes a folder refuse its listing while the files in it can still be opened by name.
-export const denyList = (folder: string) => deny(folder, 0o100);
+// Makes a folder refuse its listing while the files in it can still be opened by name and the folder can still be moved.
+export const denyList = (folder: string) => deny(folder, 0o300);
 
 function deny(file: string, bits: number): () => void {
   const icacls = (...args: string[]) => execFileSync("icacls", [file, ...args], { stdio: "ignore", windowsHide: true });
