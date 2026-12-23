@@ -2601,8 +2601,8 @@ export function openEngine(options: EngineOptions) {
         files.sort();
       }
       if (!file) return { files };
-      const movedFrom = () => loadQuarantine(options.home).find((entry) => entry.quarantinePath === skill.directory)?.originalPath;
-      return { files, text: readSkillFile(skill.directory, file, movedFrom) };
+      const switchedOff = () => loadQuarantine(options.home).find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath);
+      return { files, text: readSkillFile(skill.directory, file, switchedOff) };
     },
     status() {
       const settings = loadSettings(options.home);

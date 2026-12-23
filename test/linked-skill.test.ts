@@ -12,7 +12,7 @@ import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-// Installs a skill in Claude Code's folder for every combination of the five ways to reach a SKILL.md, a plain or linked
+// Installs a skill in Claude Code's folder for every combination of the nine ways to reach a SKILL.md, a plain or linked
 // skill folder, with or without another file, with or without a hook, to be made unreadable or not.
 function linkedSkills(t: TestContext) {
   const root = scratchFolder(t, "packdeck-linked-skill-");
@@ -51,6 +51,29 @@ function linkedSkills(t: TestContext) {
       fs.symlinkSync("instructions.md", path.join(folder, "SKILL.md"), "file");
       return path.join(folder, "instructions.md");
     },
+    // Through the installed folder, which is itself a link for a linked skill folder.
+    inside: (folder, name) => {
+      fs.symlinkSync(path.join(installed, name, "instructions.md"), path.join(folder, "SKILL.md"), "file");
+      return path.join(folder, "instructions.md");
+    },
+    back: (folder, name) => {
+      const hop = path.join(dotfiles, `${name}-current.md`);
+      fs.symlinkSync(path.join(installed, name, "instructions.md"), hop, "file");
+      fs.symlinkSync(hop, path.join(folder, "SKILL.md"), "file");
+      return path.join(folder, "instructions.md");
+    },
+    onward: (folder, name) => {
+      const target = path.join(dotfiles, `${name}.md`);
+      fs.symlinkSync("current.md", path.join(folder, "SKILL.md"), "file");
+      fs.symlinkSync(path.relative(folder, target), path.join(folder, "current.md"), "file");
+      return target;
+    },
+    subfolder: (folder, name) => {
+      const target = path.join(dotfiles, name, "release.md");
+      fs.symlinkSync(path.join("current", "release.md"), path.join(folder, "SKILL.md"), "file");
+      fs.symlinkSync(path.relative(folder, path.dirname(target)), path.join(folder, "current"), "dir");
+      return target;
+    },
   };
   const skills: { name: string; file: string; target: string; script: boolean; hook: boolean; readable: boolean }[] = [];
   fs.mkdirSync(installed, { recursive: true });
@@ -68,14 +91,14 @@ function linkedSkills(t: TestContext) {
       skills.push({ name, file: path.join(installed, name, "SKILL.md"), target, script, hook, readable });
     }
   }
-  assert.equal(skills.length, (links ? 5 : 1) * (readsEverything ? 8 : 16));
+  assert.equal(skills.length, (links ? 9 : 1) * (readsEverything ? 8 : 16));
   return { root, homes, links, installed, put, text, skills };
 }
 
 // Bounded check of one rule on the real engine: whether a skill's SKILL.md is a file or a link to one that exists, after
 // every switch and Restore a profile that holds the skill publishes it for each agent that lacks it, with the text its
 // SKILL.md leads to now and no hook that text declares, or names it as left out when that text cannot be read. Every
-// combination of the five ways to reach a SKILL.md, a plain or linked skill folder, with or without another file, with or
+// combination of the nine ways to reach a SKILL.md, a plain or linked skill folder, with or without another file, with or
 // without a hook, readable or not. A link whose file was deleted is outside the rule and not tried: the scan lists no
 // skill there, so a profile meets it as a deleted skill.
 test("whether a skill's SKILL.md is a file or a link to one that exists, every switch and Restore publishes its current text without its hooks, or names the skill left out", (t) => {
@@ -130,9 +153,12 @@ test("whether a skill's SKILL.md is a file or a link to one that exists, every s
 
 // Intent: a report that the app opened such a skill on another of its files, or on none, instead of its SKILL.md. The app
 // opens SKILL.md when the list it asks for names it, so both answers are checked. Bounded check on the same skills, on,
-// switched off and on again: a switch can move a skill's folder, which leaves a relative link leading nowhere.
+// switched off and on again, each also with the file its link leads to taken away: a switch can move a skill's folder or
+// remove the link to it, and then a link that led somewhere leads nowhere.
 test("whether a skill's SKILL.md is a file or a link, opening the skill, switched on or off, shows its current text or says why it cannot be read", (t) => {
-  const { root, homes, text, skills } = linkedSkills(t);
+  const { root, homes, put, text, skills } = linkedSkills(t);
+  // Where a relative link out of a linked skill folder would lead if it were followed from the installed folder.
+  for (const { name } of skills) put(path.join(homes.claude, "dotfiles", `${name}.md`), "another file");
   // Kimi Code reads Claude Code's folder and has no skill switch of its own, so switching a skill off moves its folder.
   fs.mkdirSync(homes.skillRoots.find((item) => item.id === "kimi-code")!.path, { recursive: true });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
@@ -155,15 +181,13 @@ test("whether a skill's SKILL.md is a file or a link, opening the skill, switche
       assert.deepEqual(read(input).files, ["SKILL.md", ...(beside ? ["instructions.md"] : []), ...(script ? ["scripts/list.sh"] : [])], label);
       if (readable) assert.equal(read({ ...input, file: "SKILL.md" }).text, text(name, index, hook), label);
       else assert.throws(() => read({ ...input, file: "SKILL.md" }), (error: NodeJS.ErrnoException) => /^(EACCES|EPERM)$/.test(error.code!) && ["SKILL.md", now].some((shown) => error.message.includes(shown)), label);
+      if (path.basename(now) === "SKILL.md") continue;
+      fs.renameSync(now, `${now}.gone`);
+      assert.ok(read(input).files.includes("SKILL.md"), label);
+      assert.throws(() => read({ ...input, file: "SKILL.md" }), /^Error: no file SKILL\.md$/, label);
+      fs.renameSync(`${now}.gone`, now);
     }
     for (const undo of allow) undo();
-  }
-  for (const { name, file, target } of skills) {
-    if (!fs.lstatSync(file).isSymbolicLink()) continue;
-    fs.rmSync(target);
-    const input = { pack: "installed:claude", skill: name, relativePath: name };
-    assert.ok(read(input).files.includes("SKILL.md"), name);
-    assert.throws(() => read({ ...input, file: "SKILL.md" }), /^Error: no file SKILL\.md$/, name);
   }
 });
 
