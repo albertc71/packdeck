@@ -18,6 +18,12 @@ export interface SkillRecord {
   unreadable?: string;
 }
 
+// A folder the skill scan could not look inside, with the system's error code.
+export interface UnopenedFolder {
+  path: string;
+  code: string;
+}
+
 export interface PackRecord {
   manifestHome?: string;
   id: string;

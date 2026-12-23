@@ -85,7 +85,7 @@ Skills, hooks, subagents, MCP servers and supported custom commands all live in 
 
 Some tabs have rules of their own:
 
-- **Skills:** If Packdeck cannot read an installed skill's `SKILL.md`, it names the file, locks that skill's switch and lists everything else as usual. `packdeck scan` names the file too.
+- **Skills:** If Packdeck cannot read an installed skill's `SKILL.md`, it names the file, locks that skill's switch and lists everything else as usual. `packdeck scan` names the file too. The hub also names each skill folder Packdeck cannot open, because any skill inside it is missing from the list.
 - **MCP:** Packdeck scans installed MCP servers without running them and redacts what it displays. It can switch them off and on again, and keeps a private record of which entries are its own. MCP servers from your library need your approval first, either in the desktop inspector or with `packdeck parts allow`. The approval is tied to a hash of what you reviewed.
 - **Commands:** Packdeck manages custom Markdown commands for Claude Code, Grok Build, Cursor and OpenCode, plus Pi prompt templates. It flags duplicates and names that collide with a skill. Switching an installed command off moves it to quarantine, and switching it on brings it back. Codex no longer loads its old custom prompt files, so they are not listed here. Packdeck leaves those files alone, and Restore can still recover copies that an earlier version quarantined.
 - **Third-party plugins:** This tab is read-only. It lists native plugins in Claude Code, Codex, Grok Build and Antigravity, showing whether each is on, the parts it contributes, its MCP server names and any overlap with your Packdeck profiles. It never runs an install CLI.
@@ -509,7 +509,7 @@ packdeck account disconnect codex|grok
 - plugins that ship skills beside an MCP config
 - enabled MCP servers within one agent that probably compete
 
-Add `--workspace` to include the project overrides the loadout supports, or `--json` for the full findings. The audit works before a Packdeck library exists. It never starts agents or servers, contacts an endpoint or changes a file. It names any installed `SKILL.md` it cannot read in the warnings and still reports everything else.
+Add `--workspace` to include the project overrides the loadout supports, or `--json` for the full findings. The audit works before a Packdeck library exists. It never starts agents or servers, contacts an endpoint or changes a file. It names any skill folder it cannot open and any installed `SKILL.md` it cannot read in the warnings, and still reports everything else.
 
 The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/settings-reference#skilllistingmaxdescchars) (1,536 characters for `description` plus `when_to_use`, 1% listing budget) and the [Codex skill catalog defaults](https://github.com/openai/codex/blob/main/codex-rs/ext/skills/src/render.rs) (1,024 characters, 2% listing budget). Pass `--context-window` to use your model's size. Otherwise Packdeck assumes 200,000 tokens for Claude Code and uses Codex's 8,000-character fallback. Custom settings, paths, formatting and the state of a running session can change the actual listing. Codex's 32 KiB limit on `AGENTS.md` instructions is separate. Packdeck infers MCP overlap from launch metadata it recognizes. Skills served only through a live MCP connection are reported as unknown, not counted as absent.
 

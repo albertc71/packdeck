@@ -6,7 +6,7 @@ import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-
 import type { DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
 import type { TerminalTestTarget } from "../../../src/terminal-command"
-import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift } from "../../../src/types"
+import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, UnopenedFolder } from "../../../src/types"
 import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
@@ -96,6 +96,7 @@ export type Snapshot = {
   agents?: AgentIdentity[]
   packs: Pack[]
   installed?: InstalledSkill[]
+  unopenedFolders?: UnopenedFolder[]
   hooks?: HookRecord[]
   subagents?: AgentRecord[]
   mcpServers?: McpSourceRead["mcp"][]
