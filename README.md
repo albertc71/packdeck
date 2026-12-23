@@ -103,7 +103,7 @@ Each profile has its own switch, and several can be on at once. A profile can ho
 
 If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. Each skill or profile switch, All off and Restore then name the skill left out, and the first skill or profile switch once the file can be read puts it back.
 
-A `SKILL.md` that is a link loads with the text of the file it leads to. Other links in a skill's folder are not followed, so the files they lead to are not in the profile.
+A `SKILL.md` that is a link loads with the text of the file it leads to. Other links in a skill's folder are not followed, so the files they lead to are not in the profile. Each skill or profile switch and All off then name the links left out. To include such a file, put a copy of it in the skill's folder in place of the link. Anything in a skill's folder named `.git`, `node_modules`, `.trash` or `.staging` is always left out, and no switch names it.
 
 <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
