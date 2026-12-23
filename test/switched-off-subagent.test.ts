@@ -81,7 +81,7 @@ test("whichever subagents, skill and profile are on, every switch, All off and R
     assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER, REVIEWER], [REVIEWER]], label);
     assert.deepEqual(said.filter((line) => /left out|could not/.test(line)), [], label);
     const switchedOff = (["reviewer", "planner"] as const).filter((name) => now[name] && !to[name]);
-    assert.deepEqual(said.filter((line) => line.includes("still gives its agents")), to.daily ? switchedOff.map((name) => `Daily: still gives its agents the subagent ${name}; switch the profile off or take the subagent out of it to stop that`) : [], label);
+    assert.deepEqual(said.filter((line) => line.includes("still gives")), to.daily ? switchedOff.map((name) => `Daily: still gives Claude Code the subagent ${name}; switch the profile off or take the subagent out of it to stop that`) : [], label);
     // Restore turns every profile off and then puts the files back, so what a manifest lists for Claude Code waits for a switch.
     if (action !== "Restore") assert.deepEqual([forClaude("pd-daily"), forClaude("pd-review")], to.reviewer ? [["planner.md"], []] : [["planner.md", "reviewer.md"], ["reviewer.md"]], label);
     now = to;
@@ -164,6 +164,66 @@ test("a switched-off subagent whose moved file cannot be used is left out by nam
   fs.writeFileSync(own.reviewer, "---\nname: reviewer\n---\n\nHow to do it anew\n");
   assert.deepEqual(leftOut(switchSkill(false)), []);
   assert.deepEqual(published("pd-review"), ["reviewer.md: How to do it anew"]);
+});
+
+// VISION.md: "Failures are named, never guessed". The switch says a profile still gives a subagent only when the write it
+// just made gave it to an agent that loads a plugin's subagents.
+test("a subagent's switch says a profile still gives it only when an agent gets it from that profile", (t) => {
+  const { homes, engine, own, ids, published } = setup(t);
+  const still = (said: string[]) => said.filter((line) => line.includes("still gives"));
+  const text = fs.readFileSync(own.reviewer);
+  // Left out because its front matter never ends, so Packdeck cannot tell what it declares.
+  fs.writeFileSync(own.reviewer, "---\nname: reviewer\n\nHow to do reviewer\n");
+  const unread = engine.toggleAgent(ids.reviewer, false).effects;
+  assert.ok(unread.some((line) => line.startsWith("Daily: left out the subagent reviewer.md")), unread.join("\n"));
+  assert.deepEqual([published("pd-daily"), still(unread)], [[PLANNER], []]);
+  engine.toggleAgent(ids.reviewer, true);
+  fs.writeFileSync(own.reviewer, text);
+
+  // Left out for another subagent of its name, which the profile gives instead.
+  const twin = path.join(homes.codex, "agents", "reviewer.md");
+  fs.mkdirSync(path.dirname(twin), { recursive: true });
+  fs.writeFileSync(twin, "---\nname: reviewer\ndescription: Used for reviewer\n---\n\nHow to do another reviewer\n");
+  engine.scan();
+  engine.addToProfile("Daily", "", undefined, undefined, { kind: "agent", memberId: "codex:agent:agents/reviewer.md" });
+  const taken = engine.toggleAgent("codex:agent:agents/reviewer.md", false).effects;
+  assert.ok(taken.some((line) => line.startsWith("Daily: left out the subagent reviewer.md from installed:codex")), taken.join("\n"));
+  assert.deepEqual([published("pd-daily"), still(taken)], [[PLANNER, REVIEWER], []]);
+
+  // Grok Build gets it too once it is here, but not from a plugin folder of the person's own under the profile's name.
+  const theirs = path.join(homes.grok, "plugins", "pd-daily");
+  fs.mkdirSync(theirs, { recursive: true });
+  fs.writeFileSync(path.join(theirs, "notes.md"), "My own notes\n");
+  const line = (agents: string) => [`Daily: still gives ${agents} the subagent planner; switch the profile off or take the subagent out of it to stop that`];
+  assert.deepEqual(still(engine.toggleAgent(ids.planner, false).effects), line("Claude Code"));
+  engine.toggleAgent(ids.planner, true);
+  fs.rmSync(theirs, { recursive: true });
+  assert.deepEqual(still(engine.toggleAgent(ids.planner, false).effects), line("Claude Code and Grok Build"));
+  engine.toggleAgent(ids.planner, true);
+
+  // Codex, the only agent left here, loads no plugin's subagents.
+  for (const home of [homes.claude, homes.grok]) fs.rmSync(home, { recursive: true });
+  assert.deepEqual(still(engine.toggleAgent(ids.planner, false).effects), []);
+  assert.deepEqual(published("pd-daily"), [PLANNER, "reviewer.md: How to do another reviewer"]);
+});
+
+// VISION.md: a switch's "error names each copy that still holds the change". The records a profile is written from are read
+// only after the file moved, so one that cannot be read must not hide the move, nor what stopped a batch.
+test("a record the saved profiles are written from that cannot be read is named beside the subagent's switch, never instead of it", (t) => {
+  const { homes, engine, own, ids } = setup(t);
+  for (const name of ["profiles.json", "switches.json", "approvals.json"]) {
+    const file = path.join(homes.packdeck, name);
+    const before = fs.existsSync(file) ? fs.readFileSync(file) : null;
+    const unwritten = "The switch went through, but Packdeck could not write the saved profiles again: ";
+    fs.writeFileSync(file, "[");
+    const said = engine.toggleAgent(ids.reviewer, false).effects;
+    assert.equal(fs.existsSync(own.reviewer), false, name);
+    assert.equal(said.filter((line) => line.startsWith(unwritten)).length, 1, `${name}: ${said.join("\n")}`);
+    assert.throws(() => engine.toggleAgentsMany([{ id: ids.reviewer, enabled: true }, { id: "claude:agent:agents/nobody.md", enabled: true }]), (error: Error) => error.message.includes(`nobody.md; ${unwritten}`), name);
+    assert.equal(fs.existsSync(own.reviewer), true, name);
+    if (before) fs.writeFileSync(file, before);
+    else fs.rmSync(file);
+  }
 });
 
 // VISION.md: a switch's "error names each copy that still holds the change". Moving a subagent's file needs nothing from the

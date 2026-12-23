@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { applyAfterMove, editGrokSubagentToggle, PROFILES_UNWRITTEN, type ApplyOptions } from "./apply.ts";
+import { applyAfterMove, editGrokSubagentToggle, type ApplyOptions } from "./apply.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
@@ -14,7 +14,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
@@ -654,18 +654,15 @@ export function toggleAgent(
   harness?: HarnessId,
 ): AgentToggleResult {
   const { moved, ...result } = switchAgent(home, options, id, enabled, harness);
-  return moved ? { ...result, ...withProfiles(home, options, result.effects, enabled ? [] : [result.agent]) } : { ...result, commands: [] };
+  const { effects, commands } = withProfiles(home, options, result.effects, moved ? [result.agent] : []);
+  return { ...result, effects, commands };
 }
 
-// Publishes the saved profiles again after subagent files moved, and adds what that says to the switch's own effects.
-function withProfiles(home: string, options: ApplyOptions, effects: string[], off: AgentRecord[]): { effects: string[]; commands: ApplyReport["commands"] } {
-  const report = applyAfterMove(home, options);
-  if (!report) return { effects, commands: [] };
-  const written = !report.effects.some((line) => line.startsWith(PROFILES_UNWRITTEN));
-  const still = (written ? off : []).flatMap((agent) => loadProfiles(home)
-    .filter((profile) => profile.on && profile.members.some((member) => member.kind === "agent" && member.memberId === agent.id))
-    .map((profile) => `${profile.name}: still gives its agents the subagent ${agent.name}; switch the profile off or take the subagent out of it to stop that`));
-  return { effects: [...new Set([...effects, ...report.effects, ...still])], commands: report.commands };
+// Publishes the saved profiles again after the files of these subagents moved, and adds what that says to the effects.
+function withProfiles(home: string, options: ApplyOptions, effects: string[], moved: AgentRecord[]): { effects: string[]; commands: ApplyReport["commands"]; unwritten: string | null } {
+  if (moved.length === 0) return { effects, commands: [], unwritten: null };
+  const { report, unwritten } = applyAfterMove(home, options, moved.filter((agent) => agent.quarantined));
+  return { effects: [...new Set([...effects, ...(report?.effects ?? []), ...(unwritten ? [unwritten] : [])])], commands: report?.commands ?? [], unwritten };
 }
 
 function switchAgent(
@@ -764,22 +761,23 @@ export function toggleAgentsMany(
     const effects = [...new Set(done.flatMap((item) => item.effects))];
     // Each subagent as this batch left it, since one may be named twice.
     const last = new Map(done.filter((item) => item.moved).map((item) => [item.agent.id, item.agent]));
-    return last.size > 0 ? withProfiles(home, options, effects, [...last.values()].filter((agent) => agent.quarantined)) : { effects, commands: [] };
+    return withProfiles(home, options, effects, [...last.values()]);
   };
   try {
     for (const item of items) done.push(switchAgent(home, options, item.id, item.enabled, item.harness));
   } catch (error) {
     // The subagents switched before this one stay switched, so the profiles must match them.
-    const unwritten = settle().effects.find((line) => line.startsWith(PROFILES_UNWRITTEN));
+    const { unwritten } = settle();
     if (unwritten && error instanceof Error) error.message += `; ${unwritten}`;
     throw error;
   }
-  const settled = settle();
+  const { effects, commands } = settle();
   return {
     agents: scanAgents(options.homes, home),
     changed: done.some((item) => item.changed),
+    effects,
     notices: [...new Set(done.flatMap((item) => item.notices))],
-    ...settled,
+    commands,
   };
 }
 
