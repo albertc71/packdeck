@@ -812,23 +812,15 @@ function libraryServerRecord(
   generatedIndex: GeneratedMcpIndex,
   part: ExecPart,
   approvals: ReturnType<typeof loadApprovals>,
-  active: { id: string; where: string; claude?: true }[],
+  active: { id: string; where: string; claude?: true; reader?: HarnessId }[],
   native: { agent: string; pluginId: string }[],
   profiles: ReturnType<typeof loadProfiles>,
 ): McpServerRecord {
   const agreed = approvals.some((approval) => approval.id === part.id);
-  const { activeIn, oldCopies } = placesOf(active, part.id);
+  const { activeIn, activeFor, oldCopies } = placesOf(active, part.id);
   const isApproved = approvedNow(approvals, part);
-  const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> =
-    activeIn.length > 0
-      ? "still-active"
-      : part.refused
-        ? "refused"
-        : isApproved
-          ? "allowed"
-          : agreed
-            ? "changed"
-            : "needs-yes";
+  const withoutCopies = part.refused ? "refused" : isApproved ? "allowed" : agreed ? "changed" : "needs-yes";
+  const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> = activeIn.length > 0 ? "still-active" : withoutCopies;
   const emitted = isApproved && !part.refused ? generatedProfilesForServer(generatedIndex, profiles, part) : { activeProfiles: [], compatibleHarnesses: [] };
   const activeInProfiles = emitted.activeProfiles;
   const effectiveActive = activeIn.length > 0 || activeInProfiles.length > 0;
@@ -852,14 +844,17 @@ function libraryServerRecord(
   const envInfo = redactMcpMap(part.entry.env);
   const headerInfo = redactMcpMap(part.entry.headers ?? part.entry.http_headers);
   const transport = detectTransport(part.entry, urlInfo.url, command);
-  const harnesses: HarnessId[] = emitted.compatibleHarnesses.length > 0 ? emitted.compatibleHarnesses : ["claude", "codex", "grok"];
+  const written: HarnessId[] = emitted.compatibleHarnesses.length > 0 ? emitted.compatibleHarnesses : ["claude", "codex", "grok"];
+  // Packdeck writes no pack's tool server for Antigravity, so Antigravity is listed only while a copy from an earlier
+  // version of Packdeck still holds this one there.
+  const harnesses = [...new Set([...written, ...activeFor])];
   const rawWrites = part.refused ? undefined : shownEntries(part);
   const redactedWrites = rawWrites
     ? Object.fromEntries(Object.entries(rawWrites).map(([agent, entry]) => [agent, redactShownEntry(entry)]))
     : undefined;
   const states: HarnessEntityState[] = harnesses.map((harness) => ({
     harness,
-    status: approvalStatus,
+    status: activeFor.includes(harness) ? "still-active" : withoutCopies,
     canToggle: false,
     mode: "approval",
     ...(part.refused ? { detail: part.refused } : {}),
@@ -902,6 +897,14 @@ function libraryServerRecord(
   };
 }
 
+// The agents that load a record's server now: one held only by a copy without a current yes loads in the agents whose copy
+// holds it, not in every agent listed beside it.
+function loadingAgents(record: McpServerRecord): HarnessId[] {
+  if (!record.effectiveActive) return [];
+  if (record.approvalStatus !== "still-active" || record.activeInProfiles?.length) return record.harnesses;
+  return record.states.filter((state) => state.status === "still-active").map((state) => state.harness);
+}
+
 function assignDuplicateStatuses(records: McpServerRecord[]): void {
   const byName = new Map<string, McpServerRecord[]>();
   for (const rec of records) {
@@ -920,24 +923,25 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
       const overlappingHarnesses = [...new Set(
         others.flatMap((other) => other.harnesses.filter((h) => current.harnesses.includes(h))),
       )];
-      // Only count copies an overlapping agent can actually load (installed enabled, or library actively deployed).
-      const currentLive = current.effectiveActive === true;
-      const otherLive = others.some((other) => other.effectiveActive === true && other.harnesses.some((h) => current.harnesses.includes(h)));
+      const loading = loadingAgents(current);
+      const loadedToo = others
+        .map((other) => ({ file: other.relativePath, agents: loadingAgents(other).filter((h) => loading.includes(h)) }))
+        .filter(({ agents }) => agents.length > 0);
       if (sameReal) {
         current.duplicateStatus = {
           status: "symlink-alias",
           harnesses: overlappingHarnesses,
           detail: `Also reached through a linked config file (${others.map((o) => o.relativePath).join(", ")})`,
         };
-      } else if (currentLive && otherLive && overlappingHarnesses.length > 0) {
+      } else if (loadedToo.length > 0) {
         current.duplicateStatus = {
           status: "active-duplicate",
-          harnesses: overlappingHarnesses,
-          detail: `Active in ${group.filter((g) => g.effectiveActive).length} sources for overlapping agents (${others.filter((o) => o.effectiveActive).map((o) => `${o.harnesses.join("/")}: ${o.relativePath}`).join("; ")})`,
+          harnesses: [...new Set(loadedToo.flatMap(({ agents }) => agents))],
+          detail: `Active in ${loadedToo.length + 1} sources for overlapping agents (${loadedToo.map(({ agents, file }) => `${agents.join("/")}: ${file}`).join("; ")})`,
         };
       } else {
         const otherHarnesses = [...new Set(others.flatMap((o) => o.harnesses))];
-        const approvedInactive = current.sourceKind === "library" && current.approvalStatus === "allowed" && !currentLive;
+        const approvedInactive = current.sourceKind === "library" && current.approvalStatus === "allowed" && !current.effectiveActive;
         current.duplicateStatus = {
           status: "shadowed",
           harnesses: overlappingHarnesses.length ? overlappingHarnesses : otherHarnesses,
@@ -1772,20 +1776,33 @@ export interface McpSourceRead {
   content: string;
 }
 
+type McpPartActions = {
+  allowPart?: (partId: string, hash: string) => { effects: string[] };
+  denyPart?: (partId: string) => { effects: string[] };
+  approvalHash?: string;
+};
+
 export function toggleMcpServer(
   home: string,
   options: ApplyOptions,
   id: string,
   enabled: boolean,
   _harness?: HarnessId,
-  partActions?: {
-    allowPart?: (partId: string, hash: string) => { effects: string[] };
-    denyPart?: (partId: string) => { effects: string[] };
-    approvalHash?: string;
-  },
+  partActions?: McpPartActions,
 ): McpToggleResult {
-  const all = scanMcpServers(options.homes, home);
-  const target = all.find((item) => item.id === id);
+  const done = switchMcpServer(home, options, scanMcpServers(options.homes, home), id, enabled, partActions);
+  return done.changed ? asNowListed(done, id, scanMcpServers(options.homes, home)) : done;
+}
+
+function asNowListed(done: McpToggleResult, id: string, servers: McpServerRecord[]): McpToggleResult {
+  return { ...done, mcp: servers.find((item) => item.id === id) ?? done.mcp };
+}
+
+// The given servers only say where the entry is. The entry, the ownership record, the refusal and the approval are read
+// again right before they are used, here or by the approval handler, so one look may serve a whole set. A changed result
+// still holds the record from before the switch.
+function switchMcpServer(home: string, options: ApplyOptions, servers: McpServerRecord[], id: string, enabled: boolean, partActions?: McpPartActions): McpToggleResult {
+  const target = servers.find((item) => item.id === id);
   if (!target) throw new PackdeckError(`no MCP server found: ${id}`);
 
   if (target.sourceKind === "library") {
@@ -1799,14 +1816,10 @@ export function toggleMcpServer(
         throw new PackdeckError(`approving library MCP server ${target.name} requires the exact 64-character SHA-256 hash`);
       }
       if (!partActions?.allowPart) throw new PackdeckError("approval handler unavailable");
-      const res = partActions.allowPart(partId, hash);
-      const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? target;
-      return { mcp: updated, changed: true, effects: res.effects };
+      return { mcp: target, changed: true, effects: partActions.allowPart(partId, hash).effects };
     }
     if (!partActions?.denyPart) throw new PackdeckError("deny handler unavailable");
-    const res = partActions.denyPart(partId);
-    const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? target;
-    return { mcp: updated, changed: true, effects: res.effects };
+    return { mcp: target, changed: true, effects: partActions.denyPart(partId).effects };
   }
 
   const stashedList = loadStashedMcp(home);
@@ -2034,8 +2047,7 @@ export function toggleMcpServer(
     }
   }
 
-  const updated = scanMcpServers(options.homes, home).find((item) => item.id === id) ?? activeTarget;
-  return { mcp: updated, changed: true, effects: [...new Set(effects)] };
+  return { mcp: activeTarget, changed: true, effects: [...new Set(effects)] };
 }
 
 function makeServerSnapshot(target: McpServerRecord, definitionHash?: string): StashedMcpEntry["serverSnapshot"] {
@@ -2269,21 +2281,34 @@ export function toggleMcpServersMany(
   },
 ): { results: McpToggleResult[]; effects: string[]; errors: Array<{ id: string; error: string }> } {
   const results: McpToggleResult[] = [];
-  const effects: string[] = [];
   const errors: Array<{ id: string; error: string }> = [];
-  for (const item of items) {
+  const asked = new Set<string>();
+  let servers: McpServerRecord[] | undefined;
+  for (const { id, enabled, approvalHash } of items) {
+    // A server named twice is looked at again: its first switch changed what the last look says, or found it out of date.
+    if (asked.has(id)) {
+      servers = undefined;
+      asked.clear();
+    }
+    asked.add(id);
     try {
-      const res = toggleMcpServer(home, options, item.id, item.enabled, item.harness, {
-        ...partActions,
-        ...(item.approvalHash ? { approvalHash: item.approvalHash } : {}),
-      });
-      results.push(res);
-      effects.push(...res.effects);
+      servers ??= scanMcpServers(options.homes, home);
+      results.push(switchMcpServer(home, options, servers, id, enabled, { ...partActions, ...(approvalHash ? { approvalHash } : {}) }));
     } catch (error) {
-      errors.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
+      errors.push({ id, error: error instanceof Error ? error.message : String(error) });
     }
   }
-  return { results, effects: [...new Set(effects)], errors };
+  let listed: McpServerRecord[] = [];
+  try {
+    if (results.some(({ changed }) => changed)) listed = scanMcpServers(options.homes, home);
+  } catch {
+    // The files are already written, so a failed look must not report a switch as failed: each result keeps the record it holds.
+  }
+  return {
+    results: results.map((done) => done.changed ? asNowListed(done, done.mcp.id, listed) : done),
+    effects: [...new Set(results.flatMap(({ effects }) => effects))],
+    errors,
+  };
 }
 
 export function restoreAllStashedMcpServers(

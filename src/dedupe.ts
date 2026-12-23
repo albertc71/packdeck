@@ -226,14 +226,15 @@ export function createSharedReads() {
   let hashes = new Map<string, FolderHash>();
   return {
     // work is synchronous, so nothing else in this process runs while the reads are shared.
-    during<T>(work: () => T): T {
+    // partial is for work that does not meet every folder: what it did not meet stays for the next whole rebuild.
+    during<T>(work: () => T, { partial = false }: { partial?: boolean } = {}): T {
       const outer = sharedReads;
       const reads: SharedReads = { scans: new Map(), last: hashes, next: new Map() };
       sharedReads = reads;
       try {
         const result = work();
-        // Only folders this rebuild met are kept, so nothing is held for a folder that is gone.
-        hashes = reads.next;
+        // Only folders a whole rebuild met are kept, so nothing is held for a folder that is gone.
+        hashes = partial ? new Map([...hashes, ...reads.next]) : reads.next;
         return result;
       } finally {
         sharedReads = outer;
@@ -556,11 +557,11 @@ export function canonicalFileIdentity(
     if (isSymlink) symlinkTarget = realPath;
     const stat = fs.statSync(realPath);
     if (!stat.isFile()) {
-      warnings.push({ code: "unreadable-path", harness, path: filePath, message: `${filePath} is not a regular file` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} is not a regular file` });
       return null;
     }
     if (stat.size > MAX_FILE_BYTES) {
-      warnings.push({ code: "unreadable-path", harness, path: filePath, message: `${filePath} exceeds the deduplication file size limit` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} exceeds the deduplication file size limit` });
       return null;
     }
     const bytes = fs.readFileSync(realPath);
@@ -570,7 +571,7 @@ export function canonicalFileIdentity(
     return { realPath, sha256: hash.digest("hex"), isSymlink, ...(symlinkTarget ? { symlinkTarget } : {}) };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    warnings.push({
+    pushWarningOnce(warnings, {
       code: isSymlink && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
       harness,
       path: filePath,
@@ -609,12 +610,12 @@ export function canonicalSkillIdentity(
     realRoot = fs.realpathSync(directory);
     if (isSymlink) symlinkTarget = realRoot;
     if (!fs.statSync(realRoot).isDirectory()) {
-      warnings.push({ code: "unreadable-path", harness, path: directory, message: `${directory} is not a directory` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} is not a directory` });
       return null;
     }
   } catch (error) {
     const code = (error as NodeJS.ErrnoException)?.code;
-    warnings.push({
+    pushWarningOnce(warnings, {
       code: isSymlink && code === "ENOENT" ? "broken-symlink" : "unreadable-path",
       harness,
       path: directory,
@@ -633,7 +634,7 @@ export function canonicalSkillIdentity(
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
     } catch (error) {
-      warnings.push({ code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
       return;
     }
     for (const entry of entries) {
@@ -650,7 +651,7 @@ export function canonicalSkillIdentity(
         files.push({ rel, real: full });
         if (files.length > MAX_DIR_FILES) {
           limitHit = true;
-          warnings.push({ code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
+          pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
           return;
         }
       } else if (entry.isSymbolicLink()) {
@@ -660,13 +661,13 @@ export function canonicalSkillIdentity(
           target = fs.realpathSync(full);
           stat = fs.statSync(target);
         } catch {
-          warnings.push({ code: "broken-symlink", harness, path: full, message: `${full} is a broken symbolic link` });
+          pushWarningOnce(warnings, { code: "broken-symlink", harness, path: full, message: `${full} is a broken symbolic link` });
           continue;
         }
         if (stat.isDirectory()) {
           const key = normalizePath(target);
           if (activeAncestors.has(key)) {
-            warnings.push({ code: "symlink-cycle", harness, path: full, message: `${full} forms a symbolic link cycle` });
+            pushWarningOnce(warnings, { code: "symlink-cycle", harness, path: full, message: `${full} forms a symbolic link cycle` });
             continue;
           }
           activeAncestors.add(key);
@@ -676,7 +677,7 @@ export function canonicalSkillIdentity(
           files.push({ rel, real: target });
           if (files.length > MAX_DIR_FILES) {
             limitHit = true;
-            warnings.push({ code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
+            pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
             return;
           }
         }
@@ -703,12 +704,12 @@ export function canonicalSkillIdentity(
     try {
       bytes = fs.readFileSync(item.real);
     } catch (error) {
-      warnings.push({ code: "unreadable-path", harness, path: item.real, message: `${item.real} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: item.real, message: `${item.real} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
       return null;
     }
     totalBytes += bytes.length;
     if (totalBytes > MAX_DIR_BYTES) {
-      warnings.push({ code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication total byte limit` });
+      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication total byte limit` });
       return null;
     }
     hashText(hash, item.rel);
@@ -883,6 +884,7 @@ export function readGrokCompatStateFromText(text: string): GrokCompatState {
   };
 }
 
+// The installed scan and every saved profile that holds a file each read it, and one line about it is enough.
 function pushWarningOnce(warnings: DedupeWarning[] | undefined, warning: DedupeWarning): void {
   if (!warnings) return;
   if (warnings.some((existing) => existing.code === warning.code && existing.path === warning.path && existing.message === warning.message)) return;
@@ -1329,8 +1331,8 @@ function extractHooksFromObject(
     const expandRoot = (value: string): string =>
       pluginRoot
         ? value
-            .replaceAll("${CLAUDE_PLUGIN_ROOT}", pluginRoot)
-            .replaceAll("${PLUGIN_ROOT}", pluginRoot)
+            .replaceAll("${CLAUDE_PLUGIN_ROOT}", () => pluginRoot)
+            .replaceAll("${PLUGIN_ROOT}", () => pluginRoot)
             .replace(/\$PLUGIN_ROOT(?![A-Za-z0-9_])/g, () => pluginRoot)
         : value;
     const expandedTarget = expandRoot(rawTarget);
@@ -1383,16 +1385,18 @@ function extractHooksFromObject(
   }
 }
 
-function resolveLocalScriptBytesFromTokens(
+// baseDir is null for words that start only an installed program or a full path, where a bare name is never a file.
+export function resolveLocalScriptBytesFromTokens(
   tokens: readonly string[],
-  baseDir: string,
+  baseDir: string | null,
 ): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
   if (tokens.length === 0) return null;
   const hasInterpreter = tokens.length >= 2 && isInterpreterName(tokens[0]);
   const scriptIndex = hasInterpreter ? 1 : 0;
   const candidate = tokens[scriptIndex];
   if (!candidate || candidate.startsWith("-") || candidate.includes("${")) return null;
-  const resolved = path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
+  if (baseDir === null && !path.isAbsolute(candidate)) return null;
+  const resolved = baseDir === null || path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
   try {
     const stat = fs.statSync(resolved);
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return null;
@@ -1489,7 +1493,12 @@ function readAgentName(filePath: string, fallback: string): string {
 }
 
 function scanBrokenLinksInRoot(rootPath: string, warnings: DedupeWarning[], harness?: HarnessId, _within?: string): void {
-  const rootLstat = lstatIf(rootPath);
+  let rootLstat: fs.Stats | undefined;
+  try {
+    rootLstat = lstatIf(rootPath);
+  } catch (error) {
+    warnings.push({ code: "unreadable-path", harness, path: rootPath, message: `${rootPath} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+  }
   if (!rootLstat) return;
   if (rootLstat.isSymbolicLink()) {
     try {
@@ -2453,6 +2462,41 @@ export function verifyGrokInspect(
   }
 }
 
+// The plugin folders each agent loads for the profiles. Claude Code and Codex are given Packdeck's own, and Grok Build
+// loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
+// it writes for Antigravity runs nowhere: only a copy installed there earlier counts, whose setting Packdeck may have to
+// leave as it is, so Antigravity's config and not the profile's switch says whether that copy runs.
+export function loadedPlugins(
+  home: string,
+  homes: Homes,
+  profiles: readonly Profile[],
+  warnings?: DedupeWarning[],
+): { plugins: { harness: CopyHarness; profile: Profile; slug: string; folder: string }[]; grokFallbacks: GrokFallbackStatus[] } {
+  const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
+  const recordedGrokSlugs = Object.keys(loadState(home).grokPlugins ?? {})
+    .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
+    .map((dest) => path.basename(dest));
+  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
+  const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
+  const agySettings = (readJsonSafe(path.join(homes.gemini, "config.json"), [], "antigravity", homes.userHome ?? "")?.plugins ?? {}) as Record<string, unknown>;
+  const agyDisabled = (slug: string) => agySettings[slug] === false || (agySettings[slug] as { enabled?: unknown } | undefined)?.enabled === false;
+  const generated = path.join(home, "generated", "marketplace", "plugins");
+  const places: Record<CopyHarness, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
+    claude: { root: generated, loads: (_, on) => on },
+    codex: { root: generated, loads: (_, on) => on },
+    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !agyDisabled(slug) },
+    grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
+  };
+  const plugins = COPY_HARNESSES
+    .filter((harness) => !homes.inactiveAgents?.includes(harness))
+    .flatMap((harness) => profiles.flatMap((profile) => {
+      const slug = pluginSlug(profile.name);
+      const folder = path.join(places[harness].root, slug);
+      return places[harness].loads(slug, profile.on) && fs.existsSync(folder) ? [{ harness, profile, slug, folder }] : [];
+    }));
+  return { plugins, grokFallbacks };
+}
+
 function scanPublishedPluginForHarness(
   pluginDir: string,
   profile: Profile,
@@ -2597,16 +2641,7 @@ export function runDedupeCheck(
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode);
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes);
 
-  const grokPluginsResolved = resolveGrokPluginsDir(homes.grok);
-  const grokPluginsDir = normalizePath(grokPluginsResolved);
-  const recordedGrokSlugs = Object.keys(state.grokPlugins ?? {})
-    .filter((dest) => normalizePath(path.dirname(dest)) === grokPluginsDir)
-    .map((dest) => path.basename(dest));
-  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
-
-  const grokEnabledSet = new Set(grokFallbacks.filter((item) => item.inGrokEnabled).map((item) => item.slug));
-  const grokDisabledSet = new Set(grokFallbacks.filter((item) => item.inGrokDisabled).map((item) => item.slug));
-  const generatedPluginsDir = path.join(home, "generated", "marketplace", "plugins");
+  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings);
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
@@ -2621,23 +2656,9 @@ export function runDedupeCheck(
     // Inspect actually-published plugin folders on disk so stale pre-apply duplicates are surfaced before --fix.
     if ((COPY_HARNESSES as readonly string[]).includes(spec.id)) {
       const copyHarness = spec.id as CopyHarness;
-      const publishedItems: DedupeItem[] = [];
-      for (const profile of profiles) {
-        if (!profile.on) continue;
-        const slug = pluginSlug(profile.name);
-        if (copyHarness === "grok") {
-          if (!isFolder(homes.grok) || grokDisabledSet.has(slug)) continue;
-          const grokDir = path.join(grokPluginsResolved, slug);
-          if (fs.existsSync(grokDir) && (grokEnabledSet.has(slug) || recordedGrokSlugs.includes(slug))) {
-            publishedItems.push(...scanPublishedPluginForHarness(grokDir, profile, slug, copyHarness, warnings));
-          }
-        } else {
-          const marketDir = path.join(generatedPluginsDir, slug);
-          if (fs.existsSync(marketDir)) {
-            publishedItems.push(...scanPublishedPluginForHarness(marketDir, profile, slug, copyHarness, warnings));
-          }
-        }
-      }
+      const publishedItems = plugins
+        .filter(({ harness }) => harness === copyHarness)
+        .flatMap(({ folder, profile, slug }) => scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings));
       for (const pub of publishedItems) {
         const rootMatch = selection.activeItems.find(
           (active) =>
@@ -2654,7 +2675,9 @@ export function runDedupeCheck(
             items: [rootMatch, pub],
             sameContent: rootMatch.identity.sha256 === pub.identity.sha256,
             sameRealPath: sameReal,
-            detail: `Published plugin ${pub.slug} still carries ${pub.kind} ${pub.name} for ${copyHarness} while ${copyHarness} also loads it from ${rootMatch.root}; run packdeck dedupe --fix to regenerate`,
+            detail: copyHarness === "antigravity"
+              ? `The copy of ${pub.slug} installed in Antigravity still carries ${pub.kind} ${pub.name} while Antigravity also loads it from ${rootMatch.root}; Packdeck leaves that copy in place`
+              : `Published plugin ${pub.slug} still carries ${pub.kind} ${pub.name} for ${copyHarness} while ${copyHarness} also loads it from ${rootMatch.root}; run packdeck dedupe --fix to regenerate`,
           });
         }
       }

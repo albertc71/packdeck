@@ -1,6 +1,7 @@
 // Pure, side-effect-free MCP connection troubleshooting guidance for the MCP Inspector.
 // Never launches an agent, probes endpoints, reads credentials, persists results, or infers live status.
 import type { HarnessId, McpServerRecord, McpTransportKind } from "../../../src/types.ts"
+import { mcpForAgent } from "./hub-shared.ts"
 
 export const CONNECTION_NOT_CHECKED_LABEL = "Connection not checked" as const
 
@@ -445,7 +446,7 @@ export function buildMcpConnectionGuidance(
 ): McpAgentGuidance {
   const agentLabel = resolveAgentLabel(selectedAgent, labels)
   const scope = resolveMcpConfigScope(mcp)
-  const configState = resolveMcpConfigState(mcp)
+  const configState = resolveMcpConfigState(mcpForAgent(mcp, selectedAgent))
   const transportGuidance = resolveTransportGuidance(mcp.transport, selectedAgent)
   const sameNameSources: McpSameNameSource[] = Array.isArray(allMcpServers)
     ? allMcpServers
@@ -455,7 +456,7 @@ export function buildMcpConnectionGuidance(
           id: other.id,
           agents: other.harnesses,
           scopeLabel: resolveMcpConfigScope(other).label,
-          configStateLabel: resolveMcpConfigState(other).label,
+          configStateLabel: resolveMcpConfigState(mcpForAgent(other, selectedAgent)).label,
           relativePath: other.relativePath,
         }))
     : []

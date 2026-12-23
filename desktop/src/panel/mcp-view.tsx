@@ -21,6 +21,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import {
   mcpCanDirectToggle,
+  mcpForAgent,
   mcpIsOn,
   mcpStateBadgeText,
   mcpStatusLabel,
@@ -81,8 +82,9 @@ function McpStatusBadge({ mcp }: { mcp: McpServerRecord }) {
 }
 
 export function McpView({ search, setSearch }: { search: string; setSearch: (value: string) => void }) {
-  const { state, set, mcpServers, tags, labels, actions } = usePanel()
+  const { state, set, mcpServers: everyServer, tags, labels, actions } = usePanel()
   const { mcpHarness, mcpSource, mcpTransport, mcpStatus, mcpTag } = state
+  const mcpServers = React.useMemo(() => everyServer.map((mcp) => mcpForAgent(mcp, mcpHarness)), [everyServer, mcpHarness])
   const grid = state.skillsLayout === "grid"
   const query = search.trim().toLowerCase()
   const selected = React.useMemo(() => new Set(state.selectedKeys), [state.selectedKeys])
@@ -126,7 +128,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
     for (const mcp of mcpServers) {
       sourceCounts[mcp.sourceKind]++
       for (const h of mcp.harnesses) harnessCounts.set(h, (harnessCounts.get(h) ?? 0) + 1)
-      if (mcp.sourceKind === "library") {
+      if (mcp.sourceKind === "library" && (mcpHarness === "all" || mcp.harnesses.includes(mcpHarness))) {
         if (mcp.refused || mcp.approvalStatus === "refused") refusedCount++
         else if (mcp.approvalStatus === "needs-yes" || mcp.approvalStatus === "changed") needsApproval++
       }
@@ -149,7 +151,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
       refusedCount,
       duplicateCount,
     }
-  }, [mcpServers, tags])
+  }, [mcpServers, mcpHarness, tags])
 
   const activeFilters = [mcpHarness, mcpSource, mcpTransport, mcpStatus, mcpTag].filter((value) => value !== "all").length
   const active = Boolean(query || activeFilters > 0)

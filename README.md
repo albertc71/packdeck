@@ -85,7 +85,7 @@ Skills, hooks, subagents, MCP servers and supported custom commands all live in 
 
 Some tabs have rules of their own:
 
-- **Skills:** If Packdeck cannot read an installed skill's `SKILL.md`, it names the file, locks that skill's switch and lists everything else as usual. `packdeck scan` names the file too.
+- **Skills:** If Packdeck cannot read an installed skill's `SKILL.md`, it names the file, locks that skill's switch and lists everything else as usual. `packdeck scan` names the file too. The hub also names each skill folder Packdeck cannot open, because any skill inside it is missing from the list.
 - **MCP:** Packdeck scans installed MCP servers without running them and redacts what it displays. It can switch them off and on again, and keeps a private record of which entries are its own. MCP servers from your library need your approval first, either in the desktop inspector or with `packdeck parts allow`. The approval is tied to a hash of what you reviewed.
 - **Commands:** Packdeck manages custom Markdown commands for Claude Code, Grok Build, Cursor and OpenCode, plus Pi prompt templates. It flags duplicates and names that collide with a skill. Switching an installed command off moves it to quarantine, and switching it on brings it back. Codex no longer loads its old custom prompt files, so they are not listed here. Packdeck leaves those files alone, and Restore can still recover copies that an earlier version quarantined.
 - **Third-party plugins:** This tab is read-only. It lists native plugins in Claude Code, Codex, Grok Build and Antigravity, showing whether each is on, the parts it contributes, its MCP server names and any overlap with your Packdeck profiles. It never runs an install CLI.
@@ -100,6 +100,8 @@ You only see agents whose folder Packdeck found on this computer. In the hub, a 
 ### Profiles
 
 Each profile has its own switch, and several can be on at once. A profile can hold whole packs or individual skills, hooks, agents, MCP servers and slash commands. If two profiles that are on hold the same item, Packdeck names it. Switching a profile writes settings, registers plugins and names reload steps only for agents whose folder Packdeck found.
+
+If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. Each skill or profile switch, All off and Restore then name the skill left out, and the first skill or profile switch once the file can be read puts it back.
 
 <img src="docs/media/screenshot-profiles.png" alt="The Profiles view with the Daily profile enabled and its skills listed" width="760">
 
@@ -269,6 +271,7 @@ Restore also:
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins))
 - takes Packdeck's own marketplace out of the list Claude Code keeps in `plugins/known_marketplaces.json`. It leaves an entry named `packdeck` that points to another folder. It also leaves Packdeck's own entry if `settings.json` named the same folder before Packdeck changed it, because Claude Code would add it again. It names each entry it leaves, with the command that removes it: `claude plugin marketplace remove packdeck`. That command also uninstalls that marketplace's plugins and deletes what they saved. If only `settings.json` names the folder, it tells you which line to take out. If it cannot read one of the files, it names the file for you to repair.
 - takes back every yes for hooks and tool servers, and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts))
+- removes the generated plugin of each profile you deleted or renamed, if it still matches what Packdeck wrote, and names it if it does not
 - removes each MCP server entry that `packdeck mcp translate` wrote, as recorded in `~/.packdeck/translated-mcp.json`. If nothing else changed, it puts back the settings file's earlier bytes or removes the file it created. If you changed something else, it removes only its own entry. If you changed the entry by hand, it keeps it and names it.
 - takes away each Grok plugin folder Packdeck published, if it still matches what Packdeck left there, and puts `config.toml` back
 
@@ -508,7 +511,7 @@ packdeck account disconnect codex|grok
 - plugins that ship skills beside an MCP config
 - enabled MCP servers within one agent that probably compete
 
-Add `--workspace` to include the project overrides the loadout supports, or `--json` for the full findings. The audit works before a Packdeck library exists. It never starts agents or servers, contacts an endpoint or changes a file. It names any installed `SKILL.md` it cannot read in the warnings and still reports everything else.
+Add `--workspace` to include the project overrides the loadout supports, or `--json` for the full findings. The audit works before a Packdeck library exists. It never starts agents or servers, contacts an endpoint or changes a file. It names any skill folder it cannot open and any installed `SKILL.md` it cannot read in the warnings, and still reports everything else.
 
 The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/settings-reference#skilllistingmaxdescchars) (1,536 characters for `description` plus `when_to_use`, 1% listing budget) and the [Codex skill catalog defaults](https://github.com/openai/codex/blob/main/codex-rs/ext/skills/src/render.rs) (1,024 characters, 2% listing budget). Pass `--context-window` to use your model's size. Otherwise Packdeck assumes 200,000 tokens for Claude Code and uses Codex's 8,000-character fallback. Custom settings, paths, formatting and the state of a running session can change the actual listing. Codex's 32 KiB limit on `AGENTS.md` instructions is separate. Packdeck infers MCP overlap from launch metadata it recognizes. Skills served only through a live MCP connection are reported as unknown, not counted as absent.
 
@@ -519,6 +522,8 @@ The estimate uses the [Claude Code defaults](https://code.claude.com/docs/en/set
 A switch uses the harness's own config where there is one: `enabled` in Antigravity's `hooks.json`, `~/.grok/disabled-hooks` and `[subagents.toggle]` for Grok, and `extensions` in Pi's `settings.json`. Standalone files and Antigravity `agents/<name>/` folders move to quarantine in `~/.packdeck/disabled` with nothing lost. Hook entries written inline in JSON or TOML are stashed in `~/.packdeck/disabled-hooks.json` and can be put back.
 
 You cannot disable Grok hooks enforced by policy (`requirements.toml` or `managed_config.toml` under `/etc/grok`, or signed user requirements). Hooks from library packs still need your approval of their SHA-256 hash, in the desktop Hook Inspector or with `packdeck parts allow`.
+
+`packdeck hooks` marks an approved pack hook that runs the same script as an active hook in an agent's own settings, on the same event and matcher. `active-duplicate` means that the agent loads both, so the script runs twice. `inactive-duplicate` means that no plugin loads the pack's copy for that agent, for example because Packdeck left it out of the profile.
 
 #### Testing a hook
 
@@ -812,7 +817,7 @@ To approve a library hook or MCP server, review its full SHA-256 hash in the des
 
 Packdeck refuses a part that runs a program which is neither inside the pack nor installed on this computer. It also refuses a part that starts through a package runner, unless you turn on Allow package runners in Settings. That setting is off by default. With it on, you can approve only direct `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations pinned to an exact version. The yes then covers the command and the pack files, not the downloaded package or its dependencies. On Windows, `npx` and `pnpm` stay refused because they are `.cmd` batch files. Downloaders and wrappers such as `env` and `cmd` are always refused.
 
-A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify.
+A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify. Both also remove the generated plugin of each profile you deleted or renamed.
 
 [Plugin parts](docs/plugin-parts.md) gives every rule, including what each agent is given, front matter declarations, what is refused, how the agents' copies are checked and what Restore does.
 

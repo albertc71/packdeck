@@ -18,6 +18,12 @@ export interface SkillRecord {
   unreadable?: string;
 }
 
+// A folder the skill scan could not look inside, with the system's error code.
+export interface UnopenedFolder {
+  path: string;
+  code: string;
+}
+
 export interface PackRecord {
   manifestHome?: string;
   id: string;
@@ -128,7 +134,8 @@ export interface HarnessEntityState {
   mode: EntityToggleMode;
 }
 
-export type DuplicateStatusKind = "unique" | "active-duplicate" | "shadowed" | "symlink-alias";
+// inactive-duplicate marks an approved pack hook no plugin loads for the agents that already run the same hook.
+export type DuplicateStatusKind = "unique" | "active-duplicate" | "inactive-duplicate" | "shadowed" | "symlink-alias";
 
 export interface DuplicateStatus {
   status: DuplicateStatusKind;
