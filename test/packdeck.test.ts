@@ -174,7 +174,7 @@ test("two on profiles write both plugins and leave an off profile and unmanaged 
   assert.deepEqual(tomlStringArrayItems(grok, "plugins", "disabled").map((item) => item.value), []);
   assert.ok(fs.existsSync(path.join(homes.grok, "plugins", "pd-daily-mix", ".claude-plugin", "plugin.json")));
   assert.equal(fs.existsSync(path.join(homes.grok, "plugins", "pd-parked")), false);
-  assert.match(calls.join("\n"), /claude plugin enable pd-matt-pocock@packdeck/);
+  assert.match(calls.join("\n"), /claude plugin install pd-matt-pocock /);
   assert.doesNotMatch(calls.join("\n"), /agy plugin/);
   assert.doesNotMatch(calls.join("\n"), /grok plugin/);
 });
@@ -193,10 +193,8 @@ test("a whole-pack profile switches the existing plugin on and off", (t) => {
   assert.equal(claude.enabledPlugins["pd-lauren-tan@packdeck"], false);
   const codex = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
   assert.match(codex, /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = true\r?\n(?![ \t]*enabled[ \t]*=)/);
-  const joined = calls.join("\n");
-  assert.match(joined, /claude plugin enable pstack@cursor-plugins/);
-  assert.match(joined, /claude plugin disable pd-lauren-tan@packdeck/);
-  assert.equal(joined.includes("claude plugin enable pd-lauren-tan@packdeck"), false);
+  // An installed plugin a profile takes over is switched through settings alone, so no command names it.
+  assert.doesNotMatch(calls.join("\n"), /pstack@cursor-plugins/);
   engine.off("Lauren Tan");
   const off = JSON.parse(fs.readFileSync(path.join(homes.claude, "settings.json"), "utf8")) as {
     enabledPlugins: Record<string, boolean>;
@@ -688,7 +686,7 @@ test("turning single-skill-switch off restores the installed plugin's original s
   const codex = fs.readFileSync(path.join(homes.codex, "config.toml"), "utf8");
   assert.match(codex, /\[plugins\."pstack@pstack-claude"\]\r?\nenabled = true\r?\n(?![ \t]*enabled[ \t]*=)/);
   assert.deepEqual(JSON.parse(fs.readFileSync(geminiPath, "utf8")).plugins.pstack, { enabled: true, note: "kept" });
-  assert.match(calls.join("\n"), /claude plugin enable pstack@cursor-plugins/);
+  assert.doesNotMatch(calls.join("\n"), /pstack@cursor-plugins/);
   assert.doesNotMatch(calls.join("\n"), /agy plugin/);
 });
 
