@@ -41,15 +41,17 @@ export function writeDigest(file: string): string {
 }
 
 // The digest of a folder a set reads and does not write. A file or folder in it that refuses to be read counts as that
-// refusal, so the set can still be shown, and one shown before the file could be read again no longer matches.
-export function readDigest(file: string): string {
+// refusal, so the set can still be shown, and one shown before the file could be read again no longer matches. A folder can
+// refuse only its listing: what named holds, which Packdeck opens without one, is then read on its own.
+export function readDigest(file: string, named: string[]): string {
   const read = (at: string): Tree => {
     try {
       return readTree(at, read);
     } catch (error) {
       const { code } = error as NodeJS.ErrnoException;
       if (!code || isGone(error)) throw error;
-      return `x:${code}`;
+      const steps = new Set(named.map((place) => path.relative(at, place).split(path.sep)[0]).filter((step) => step !== "" && step !== ".."));
+      return new Map([["", `x:${code}`], ...[...steps].map((name): [string, Tree] => [name, read(path.join(at, name))])]);
     }
   };
   return treeDigest(read(file));
