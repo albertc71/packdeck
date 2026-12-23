@@ -234,9 +234,9 @@ export function harnessRootForInstalledPack(homes: Homes, packId: string): strin
   return map[rootId] ?? null;
 }
 
-// Resolves a root-relative installed markdown subagent path strictly inside its harness's agents folder,
-// refusing absolute paths, traversal, non-markdown files, symlinks anywhere along the route, and paths outside allowRoots.
-export function resolveInstalledAgentFile(
+// The place a root-relative installed markdown subagent path names strictly inside its harness's agents folder, whether
+// or not a file is there, refusing absolute paths, traversal, non-markdown files and paths outside allowRoots.
+export function installedAgentPlace(
   homes: Homes,
   packId: string,
   relativePath: string,
@@ -255,9 +255,18 @@ export function resolveInstalledAgentFile(
   const candidate = path.resolve(root, ...segments);
   if (!insideRoot(candidate, [root])) return null;
   if (allowRoots && !insideRoot(candidate, allowRoots)) return null;
-  const leaf = routeLeaf(candidate, root);
-  if (!leaf || !leaf.isFile()) return null;
   return { file: candidate, root };
+}
+
+// The same place, only while a plain file is there and nothing on the way to it is a link.
+export function resolveInstalledAgentFile(
+  homes: Homes,
+  packId: string,
+  relativePath: string,
+  allowRoots?: string[],
+): { file: string; root: string } | null {
+  const place = installedAgentPlace(homes, packId, relativePath, allowRoots);
+  return place && routeLeaf(place.file, place.root)?.isFile() ? place : null;
 }
 
 // Only folders the harness still loads as custom commands belong here. Restore uses the

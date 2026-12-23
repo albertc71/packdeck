@@ -940,6 +940,55 @@ journey("a saved profile holding a skill, a skill's file and a subagent that can
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
 });
 
+// Intent: a report that a saved profile lost a subagent once it was switched off, stayed without it after Restore, and
+// blamed the file's path. The window must keep it published, and say that a profile that is on still gives it.
+journey("a subagent switched off in the window stays in the saved profile that holds it, through a skill's switch and Restore, and the window says the profile still gives it", { timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const reviewer = path.join(root, "claude", "agents", "reviewer.md");
+  const text = "---\nname: reviewer\ndescription: Reviews a pull request before it is merged\n---\n\nList each problem.\n";
+  fs.mkdirSync(path.dirname(reviewer), { recursive: true });
+  fs.writeFileSync(reviewer, text);
+  fs.mkdirSync(env.PACKDECK_HOME!);
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [{ packId: "installed:claude", kind: "agent", memberId: "claude:agent:agents/reviewer.md", memberName: "reviewer", relativePath: "agents/reviewer.md" }] }], null, 2)}\n`);
+
+  const { page } = await launch(root, env);
+  await tab(page, "Profiles");
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+  assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
+
+  const messages = page.locator("#messages");
+  const published = path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-daily", "agents", "reviewer.md");
+  const kept = async (step: string, inPlace: boolean) => {
+    await idle(page);
+    const said = await messages.innerText();
+    assert.equal(await messages.locator(".error").count(), 0, `${step}: ${said}`);
+    assert.equal(fs.existsSync(reviewer), inPlace, step);
+    assert.equal(fs.readFileSync(published, "utf8"), text, step);
+    assert.ok(!said.includes("left out"), `${step}: ${said}`);
+    return said;
+  };
+  await tab(page, "Installed");
+  await page.locator('[data-focus-key="hub-tab:agents"]').click();
+  const agent = page.getByRole("switch", { name: "Toggle agent reviewer" });
+  await agent.click();
+  await idle(page);
+  await shot(page, "subagent-off-in-profile");
+  assert.equal(await agent.getAttribute("aria-checked"), "false");
+  assert.ok((await kept("switching the subagent off", false)).includes("Daily: still gives its agents the subagent reviewer; switch the profile off or take the subagent out of it to stop that"));
+
+  await page.locator('[data-focus-key="hub-tab:skills"]').click();
+  await page.locator("[data-skill-key]").filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).click();
+  await kept("switching a skill off", false);
+
+  await tab(page, "Settings");
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  await shot(page, "subagent-restored-in-profile");
+  await kept("restoring the settings", true);
+});
+
 // Intent: a report that an agent's own folder without permission, such as ~/.claude, left the app showing only the error.
 // The app must show every other agent and name that folder.
 journey("an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again", {
