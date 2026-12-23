@@ -108,6 +108,7 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
       'ok 605 - Linux account reads tolerate competing lock claims but not shared permissions # SKIP',
       'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP the Xvfb launcher runs only on Linux',
       "ok 9 - a launch that stalls before its debugging port opens names what Electron's main thread waits on # SKIP the report reads Linux's /proc",
+      "ok 46 - after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk # SKIP records in a built file of the unpacked app, and finds the engine's process in /proc",
       'ok 40 - local view approval, explicit open and CLI withdrawal # SKIP',
     ],
     package: [
@@ -159,6 +160,7 @@ test('macOS accepts only its Windows-only, Linux-only, volume-case and source-on
       'ok 605 - Linux account reads tolerate competing lock claims but not shared permissions # SKIP',
       'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP the Xvfb launcher runs only on Linux',
       "ok 9 - a launch that stalls before its debugging port opens names what Electron's main thread waits on # SKIP the report reads Linux's /proc",
+      "ok 46 - after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk # SKIP records in a built file of the unpacked app, and finds the engine's process in /proc",
       'ok 40 - local view approval, explicit open and CLI withdrawal # SKIP',
     ],
     package: [
