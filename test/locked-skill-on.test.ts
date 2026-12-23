@@ -9,6 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 import type { HarnessId } from "../src/types.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
+import { setup } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 function skill(folder: string, description: string) {
@@ -94,4 +95,59 @@ test("whatever keeps a skill's folder in place, each agent that loads the skill 
     }
   }
   assert.equal(tried, layouts.length * (2 + 4 + 4 + 2));
+});
+
+test("a skill no switch reaches is drawn as its agents load it, and its inspector's switch cannot be pressed and says why on every tab", async (t) => {
+  const { dir, doc, nav, button, until } = await setup(t, undefined, (dir) => {
+    const at = (...parts: string[]) => path.join(dir, ...parts);
+    skill(at("shared", "suite"), "Runs every check the project has");
+    skill(at("shared", "suite", "lint"), "Runs the linter alone");
+    skill(at("shared", "house-style"), "Applies the team's writing style");
+    link(at("shared", "house-style"), at("own", "house-style"));
+    skill(at("shared", "review"), "Reviews a pull request");
+    skill(at("shared", "review", "checklist"), "Lists what a review looks for");
+    skill(at("shared", "release-notes"), "Drafts release notes from merged pull requests");
+    skill(at("own", "deploy"), "Ships the app after a review");
+    for (const agent of ["grok", "kimi"]) fs.mkdirSync(at(agent), { recursive: true });
+    fs.writeFileSync(at("grok", "config.toml"), '[skills]\nignore = ["review", "deploy"]\n');
+    return { homes: { userHome: dir, packdeck: at("packdeck"), claude: at("claude"), codex: at("codex"), gemini: at("gemini"), grok: at("grok"), kimi: at("kimi"), skillRoots: [
+      { id: "agents", path: at("shared"), harnesses: ["grok" as const, "kimi" as const], configHarnesses: [] },
+      { id: "grok", path: at("own"), harnesses: ["grok" as const], configHarnesses: ["grok" as const] },
+    ] } };
+  });
+  const idle = () => doc.querySelector("#app[aria-busy=false]");
+  const card = (key: string) => doc.querySelector(`.skill-card[data-skill-key="installed:${key}"]`)!;
+  const mainSwitch = () => doc.querySelector<HTMLButtonElement>('.inspector-drawer button[role=switch][aria-label^="Switch "]')!;
+  const lock = () => [...doc.querySelectorAll('[data-testid="inspector-lock"] p')].map((line) => line.textContent);
+  nav("installed");
+  await until("the skills are listed", () => card("agents:suite"));
+
+  const nested = "Contains nested skills; cannot quarantine", grokOff = "Disabled in Grok config.toml";
+  const locked: Array<[key: string, on: string, reasons: string[]]> = [
+    ["agents:suite", "true", [nested]],
+    ["agents:house-style", "true", ["Targeted by linked skill (installed:grok:house-style)"]],
+    ["agents:review", "true", [`Grok: ${grokOff}`, `Kimi: ${nested}`]],
+    ["grok:deploy", "false", [grokOff]],
+  ];
+  for (const [key, on, reasons] of locked) {
+    assert.match(card(key).textContent!, /Locked/, key);
+    assert.equal(card(key).querySelector("button[role=switch]")!.getAttribute("aria-checked"), on, `${key} in the list`);
+    card(key).querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+    await until(`${key} opens`, () => mainSwitch() && idle());
+    const tabs = [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer [role="tab"]')];
+    assert.equal(tabs.length, 5);
+    for (const tab of tabs) {
+      tab.click();
+      await until(`${tab.textContent} is shown`, () => tab.getAttribute("aria-selected") === "true" && idle());
+      assert.deepEqual([mainSwitch().getAttribute("aria-checked"), mainSwitch().disabled, lock()], [on, true, reasons], `${key}, ${tab.textContent}`);
+    }
+    button("Close inspector").click();
+    await until("the inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  }
+
+  card("agents:release-notes").querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+  await until("a skill with a switch can still be pressed", () => mainSwitch()?.disabled === false);
+  assert.deepEqual(lock(), []);
+  mainSwitch().click();
+  await until("it is switched off", () => idle() && !fs.existsSync(path.join(dir, "shared", "release-notes")));
 });
