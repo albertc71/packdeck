@@ -23,7 +23,7 @@ test('direct switches record receipts beside Plugins Change set history and fail
   // Repeat toggle on the same unchanged low-risk profile runs directly and writes a direct-switch receipt.
   button('Switch Daily').click();
   await until('repeat direct switch finishes', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Daily')?.on === false);
-  assert.equal(doc.querySelector('[role="dialog"]'), null, 'unchanged low-risk repeat toggle needs no dialog');
+  assert.ok(!doc.querySelector('[role="dialog"]'), 'unchanged low-risk repeat toggle needs no dialog');
   const receipts = requests['packdeck.switch.receipts']();
   assert.ok(receipts.receipts.length >= 1, 'direct switch recorded a receipt');
   assert.match(receipts.receipts[0].action, /Switch profile Daily off/);

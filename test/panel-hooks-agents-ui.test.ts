@@ -395,7 +395,7 @@ test("Hook Inspector supports hash-bound Approve/Deny and interactive Test Run w
   assert.ok(envList.querySelector('[aria-label="Opt in env TEST_SECRET_API_KEY"]'), "Sensitive host env can be opted in");
   assert.match(envList.textContent!, /PACKDECK_JOB_RESULT/);
   assert.match(envList.textContent!, /always blocked/);
-  assert.equal(envList.querySelector('[aria-label="Opt in env PACKDECK_JOB_RESULT"]'), null, "Always-blocked PACKDECK_JOB_* has no opt-in checkbox");
+  assert.ok(!envList.querySelector('[aria-label="Opt in env PACKDECK_JOB_RESULT"]'), "Always-blocked PACKDECK_JOB_* has no opt-in checkbox");
 
   // Manual Refresh preview button re-fetches preview cleanly
   const beforeManualRefresh = calls.filter((c) => c.name === "packdeck.hook.preview").length;
@@ -533,7 +533,7 @@ test("Adding library hook to profile does not mark skills/whole pack as added, C
   // Switching back to All skills must have no leaked hook selection
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-mode:all"]')!.click();
   await tick();
-  assert.equal(doc.querySelector(".batch-toolbar"), null, "Hook selection was cleared on pack navigation");
+  assert.ok(!doc.querySelector(".batch-toolbar"), "Hook selection was cleared on pack navigation");
 
   // Switching between two hooks via Ctrl+K resets local tagDraft because HookInspector is keyed by hookId
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
