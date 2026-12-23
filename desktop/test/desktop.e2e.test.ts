@@ -848,6 +848,9 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
 // through and say on screen what was left out. A later report: a profile that is on and holds a skill whose folder was
 // deleted still stopped every other switch.
 journey("a saved profile holding a skill, a skill's file and folder, a subagent and a slash command that cannot be read, or a skill whose folder was deleted, stops no switch, All off or Restore, and each says what was left out", { skip: readsEverything, timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
+  // Registered before the scratch folder's cleanup, so it runs first: that cleanup cannot remove a closed folder.
+  const undo: (() => void)[] = [];
+  t.after(() => { for (const step of undo) step(); });
   const root = scratchRoot(t);
   const env = scratch(root);
   const notes = path.join(env.PACKDECK_CLAUDE_SKILLS!, "release-notes", "SKILL.md");
@@ -877,7 +880,10 @@ journey("a saved profile holding a skill, a skill's file and folder, a subagent 
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
-  for (const file of [notes, template, assets, reviewer, ship]) denyRead(file);
+  // Turning all skills off moves the changelog folder, so a journey that fails after that has it put back first.
+  const moved = path.join(env.PACKDECK_HOME!, "disabled", "claude", "changelog");
+  undo.push(() => { if (fs.existsSync(moved)) fs.renameSync(moved, path.dirname(template)); });
+  for (const file of [notes, template, assets, reviewer, ship]) undo.push(denyRead(file));
   // The app rescans when a file changes, and refuses a switch whose preview is older than what that rescan recorded. So the
   // first switch waits until the app shows the skill it can no longer read.
   await tab(page, "Installed");
@@ -920,8 +926,8 @@ journey("a saved profile holding a skill, a skill's file and folder, a subagent 
   await page.getByRole("menuitem", { name: "Turn off all skills" }).click();
   await click(page, "Turn off skills");
   // Beside Kimi Code, turning a skill off moves its folder away; release-notes, which Packdeck cannot read, stays.
-  missing.set("a file of the skill changelog", `Packdeck could not read ${path.join(env.PACKDECK_HOME!, "disabled", "claude", "changelog", "template.md")} (`);
-  missing.set("a folder of the skill changelog", `Packdeck could not read ${path.join(env.PACKDECK_HOME!, "disabled", "claude", "changelog", "assets")} (`);
+  missing.set("a file of the skill changelog", `Packdeck could not read ${path.join(moved, "template.md")} (`);
+  missing.set("a folder of the skill changelog", `Packdeck could not read ${path.join(moved, "assets")} (`);
   await leftOut("turning all skills off");
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
 
