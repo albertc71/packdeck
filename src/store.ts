@@ -1021,7 +1021,7 @@ export function withoutGoneSkills(profile: Profile, packs: PackRecord[], onGone?
   return { ...profile, members };
 }
 
-export type LeaveOut = (what: string, pack: PackRecord, them: string, folder: string) => void;
+export type LeaveOut = (what: string, pack: PackRecord, them: string, folder: string, name?: string) => void;
 
 // A saved profile without its installed skills that are gone, those of an added Agent's folder that cannot be used among
 // them, and the packs to read the rest from. Each one left out is told to leaveOut.
@@ -1031,7 +1031,7 @@ export function presentSkills(profile: Profile, packs: PackRecord[], leaveOut: L
     if (profile.members.some((member) => member.packId === pack.id && isWholePackMember(member))) leaveOut("one or more skills", pack, "them", pack.source);
     return { ...pack, libraryOnly: false };
   });
-  return { profile: withoutGoneSkills(profile, usable, (name, pack, folder) => leaveOut(`the skill ${name}`, pack, "it", folder)), packs: usable };
+  return { profile: withoutGoneSkills(profile, usable, (name, pack, folder) => leaveOut(`the skill ${name}`, pack, "it", folder, name)), packs: usable };
 }
 
 // A skill the profile already holds takes its name even while it is gone: another one under that name would clash with it

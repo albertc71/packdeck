@@ -460,8 +460,9 @@ test("whatever has become of the installed skills of a profile that is on, the c
 // Bounded check of one rule on the real engine: whatever has become of the two installed skills a profile holds, before and
 // after a scan, a pack it holds can be updated once the profile is off, as Packdeck asks of every update, and added again
 // with the profile on after its library folder was lost, by either way to add one; the next switch then publishes it. One
-// that brings a skill under a name the profile holds is refused, as it is with that skill there, and leaves nothing in the library.
-test("whatever has become of the installed skills of a profile, a pack it holds can be updated and added again, unless it brings a name the profile holds", { skip: readsEverything }, async (t) => {
+// added again that brings a skill under a name the profile holds is refused, as it is with that skill there, and leaves
+// nothing in the library.
+test("whatever has become of the installed skills of a profile, a pack it holds can be updated once it is off, and added again while it is on unless the pack then brings a name the profile holds", { skip: readsEverything }, async (t) => {
   const { root, homes, engine, skill, published, places } = dailyWithPacks(t);
   const { put, go, pairs } = movable(t, root, skill, places);
   engine.setPackUpdates(true);
@@ -518,8 +519,9 @@ test("whatever has become of the installed skills of a profile, a pack it holds 
 });
 
 // The same intent for two folders Packdeck does not scan: that of an Agent the person added, while it is missing or a link,
-// whose skills are gone, and a custom one taken off its list, whose skills are still there and so are not named as gone.
-test("a profile that is on keeps its library skills, its crew badge and its packs beside a skill of an added Agent's folder that is missing or a link, which is named as gone, and one of a custom folder taken off the list, which is not", (t) => {
+// whose skills are gone, and a custom one taken off its list, whose skills are still there and so are not named as gone. A
+// profile that holds the Agent's whole folder names the folder, since its skills are no longer known.
+test("a profile that is on keeps its library skills, its crew badge and its packs beside skills of an added Agent's folder that is missing or a link, which are named as gone, and one of a custom folder taken off the list, which is not", (t) => {
   const { root, homes, engine, skill, places, badges, capture } = dailyWithPacks(t);
   const { packId, skills } = addAgent(root, engine);
   skill(path.join(skills, "deploy-checks"), "deploy-checks");
@@ -529,6 +531,9 @@ test("a profile that is on keeps its library skills, its crew badge and its pack
   engine.addToProfile("Daily", packId, "deploy-checks", "deploy-checks");
   engine.addToProfile("Daily", "installed:custom-team", "on-call", "on-call");
   engine.on("Daily");
+  engine.createProfile("Harness");
+  engine.addToProfile("Harness", packId);
+  engine.on("Harness");
   engine.removeCustomSkillRoot("custom-team");
   const elsewhere = path.join(root, "elsewhere");
   fs.renameSync(skills, elsewhere);
@@ -537,7 +542,10 @@ test("a profile that is on keeps its library skills, its crew badge and its pack
     assert.deepEqual(badges(), badgesOfDaily, place);
     assert.deepEqual(capture(), {
       saved: [...librarySaved, ...[...places.keys()].map((name) => `installed:claude/${name}`)].sort(),
-      leftOut: [missing("deploy-checks", path.join(skills, "deploy-checks"))],
+      leftOut: [
+        missing("deploy-checks", path.join(skills, "deploy-checks")),
+        ["gone-skill", "one or more skills", `Harness holds them, but Packdeck could not find or open them in ${skills}.`],
+      ],
     }, place);
     fs.rmSync(path.join(homes.packdeck, "library", "handbook"), { recursive: true });
     engine.add(path.join(root, "handbook"));
