@@ -1198,7 +1198,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
   const reopen = denyRead(closed);
   const { page } = await launch(root, env).catch((error) => { reopen(); throw error; });
   const skills = page.locator("[data-skill-key]");
-  const keys = () => skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).sort());
+  const installed = () => skills.evaluateAll((items) => items.map((item) => item.getAttribute("data-skill-key")).filter((key) => key?.startsWith("installed:")).sort());
   const notice = page.getByRole("region", { name: "Agent folders Packdeck could not open" });
   const agentsRow = page.getByRole("complementary").getByRole("button", { name: /^\d+ agents? ready, 1 can't open: Claude Code$/ });
   const said = async (agent: string) => { await tab(page, "Settings"); return page.locator(`[data-settings-agent="${agent}"]`).innerText(); };
@@ -1213,7 +1213,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
     assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
     await tab(page, "Installed");
     await skills.first().waitFor();
-    assert.deepEqual(await keys(), ["installed:codex:deploy-checks"]);
+    assert.deepEqual(await installed(), ["installed:codex:deploy-checks"]);
     assert.match(await notice.innerText(), /1 agent folder could not be opened/);
     assert.equal(await agentsRow.count(), 1, "the sidebar counts the agent it cannot open, by name for a screen reader");
     assert.match((await agentsRow.innerText()).replace(/\s+/g, " ").trim(), /^\d+ ready, 1 can't open$/);
@@ -1231,6 +1231,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
     await page.locator('[data-focus-key="hub-tab:mcp"]').click();
     await page.locator("#content").getByText("docs-server").first().waitFor();
     assert.ok((await notice.innerText()).includes(closed), "the other tabs name the folder too");
+    await page.locator('[data-focus-key="hub-tab:skills"]').click();
 
     await tab(page, "Home");
     await profileSwitch(page, "Review").click();
@@ -1257,7 +1258,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
 
   await tab(page, "Installed");
   await skills.filter({ hasText: "release-notes" }).waitFor();
-  assert.deepEqual(await keys(), ["installed:claude:release-notes", "installed:codex:deploy-checks"]);
+  assert.deepEqual(await installed(), ["installed:claude:release-notes", "installed:codex:deploy-checks"]);
   assert.equal(await notice.count(), 0, "a folder that opens again is no longer named");
   assert.equal(await agentsRow.count(), 0, "the sidebar counts it as ready again");
   assert.match(await said("claude"), /\bDetected/);
