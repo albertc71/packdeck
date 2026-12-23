@@ -54,7 +54,7 @@ export function Ask() {
   const choose = (conversation: string, message: number, suggestion: string, decision: "switch-off" | "keep") => void run(async () => {
     const result = await request("packdeck.ask.suggestion", { conversation, message, suggestion, decision })
     updateAsk({ current: result.conversation, shown: null, pasted: "" })
-    return { effects: [...(result.applied?.effects ?? []), ...[result.warning, result.applied?.cleanupWarning].filter(Boolean)] }
+    return { effects: [...(result.applied?.effects ?? []), ...[result.warning, result.applied?.cleanupWarning].filter(Boolean)], commands: result.applied?.commands ?? [] }
   }, decision === "switch-off" ? "Applying skill suggestion" : "Keeping skill on")
 
   return (
