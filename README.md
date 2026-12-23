@@ -123,7 +123,7 @@ An import never fetches or approves anything by itself. Its preview shows:
 - parts whose pack files could not be read for comparison, or that sit in a pack folder one of the computers could not list (export, preview and Apply each name such a folder)
 - executable parts that need a fresh exact-byte approval on this computer
 
-Two packs in an imported profile may bring a slash command, subagent or MCP server with the same name. A profile uses the one from the pack it reads first, so the preview asks which pack goes first. Pick it in the dialog, or pass `--use <choice>=<pack>` beside `--apply`. You can still pick a pack that this computer lacks, or one whose MCP server has no yes here yet, and the preview marks it. Apply then names the pack that loads the part until the server has a yes, or says the profile cannot be turned on until each pack and skill it names is on this computer.
+Two packs in an imported profile may bring a slash command, subagent or MCP server with the same name. A profile uses the one from the pack it reads first, so the preview asks which pack goes first. Pick it in the dialog, or pass `--use <choice>=<pack>` beside `--apply`. You can still pick a pack that this computer lacks, or one whose MCP server has no yes here yet, and the preview marks it. Apply then names the pack that loads the part until the server has a yes, or says the profile cannot be turned on until each pack it names, and each skill it takes from a library pack, is on this computer. An installed skill that is gone does not hold it back.
 
 When you merge an import, parts the preview does not ask about keep loading from the same pack as before. Apply refuses picks that would change one of those, and picks made before the packs on this computer changed.
 
