@@ -329,6 +329,31 @@ for (const [root, keeps, said] of [
   assert.doesNotMatch(marks().className, /opacity-35|grayscale/, "marks of agents that have the skill are not dimmed");
 });
 
+// Intent: README.md says a switch reaches, in Antigravity, every skill in a folder with the same name. A profile's copy
+// sits in a folder named after the skill, which need not be the folder the library has it in.
+for (const { folder, name, kept } of [{ folder: "plan-first", name: "plan-first", kept: false }, { folder: "planning", name: "plan-ahead", kept: true }])
+  test(`switching off the library skill ${name}, kept in the folder ${folder}, ${kept ? "leaves" : "takes"} a profile's copy ${kept ? "in" : "from"} Antigravity`, async (t) => {
+    const { dir, doc, requests, refresh } = await skillCard(t, "installed:claude:commit-message");
+    const pack = path.join(dir, "team-skills");
+    fs.mkdirSync(path.join(pack, folder), { recursive: true });
+    fs.writeFileSync(path.join(pack, folder, "SKILL.md"), `---\nname: ${name}\ndescription: Writes a short plan first.\n---\n\nWrite the plan before any code.\n`);
+    const added = requests["packdeck.add"]({ source: pack, folders: [] }) as { id: string };
+    requests["packdeck.profile.create"]({ name: "Daily" });
+    requests["packdeck.profile.add"]({ name: "Daily", pack: added.id, skill: name });
+    requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+    refresh();
+    await openProfile(doc, "Daily");
+    const marks = () => doc.querySelector('#app[aria-busy=false] [aria-label="In Daily"] li [role="img"]')?.getAttribute("aria-label")?.split(", ");
+    await waitForDom(doc, "every agent beside the skill", () => marks()?.length === 4);
+    assert.ok(marks()!.includes("Antigravity"));
+    doc.querySelector<HTMLButtonElement>('[aria-label="In Daily"] li button[role="switch"]')!.click();
+    const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
+    await waitForDom(doc, "Undo", message);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "home", ".gemini", "config", "skills.json"), "utf8")).exclude, [folder]);
+    assert.equal(marks()!.includes("Antigravity"), kept, "the marks on the profile's page");
+    assert.equal(message()!.includes("Antigravity"), kept, message()!);
+  });
+
 test("Undo of Use only this profile turns the others back on together", async (t) => {
   const { doc, requests, until, refresh } = await setup(t);
   for (const [name, skill] of [["Daily", "tdd"], ["Review", "grill-with-docs"]]) {

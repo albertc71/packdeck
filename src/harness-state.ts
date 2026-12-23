@@ -95,7 +95,7 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
   const unavailable = new Set([...absent, ...blocked]);
   const claudeOverrides = paused.has("claude") ? {} : readClaudeOverrides(path.join(homes.claude, "settings.json"), read);
   const codexText = paused.has("codex") ? "" : read(path.join(homes.codex, "config.toml"));
-  const geminiExcludes = paused.has("antigravity") ? [] : readGeminiExcludes(path.join(homes.gemini, "skills.json"), read);
+  const geminiExcludes = antigravityExcludes(homes, read);
   const grokDisabled = paused.has("grok") ? { disabled: new Set<string>(), ignored: new Set<string>() } : readGrokDisabled(path.join(homes.grok, "config.toml"), read);
   const codexHasArrayTables = codexText.includes("[[");
   const piExcluded = readPiExcluded(homes.pi && !paused.has("pi") ? path.join(homes.pi, "settings.json") : "", read);
@@ -418,8 +418,10 @@ export function readClaudeOverrides(file: string, read: SettingsReader = readIf)
   }
 }
 
-function readGeminiExcludes(file: string, read: SettingsReader): string[] {
-  const text = read(file);
+// The entries of Antigravity's own list of excluded skills. Each names a skill folder, wherever that folder is.
+export function antigravityExcludes(homes: Homes, read: SettingsReader = readIf): string[] {
+  if (homes.inactiveAgents?.includes("antigravity") || blockedSettingsAgents(homes).has("antigravity")) return [];
+  const text = read(path.join(homes.gemini, "skills.json"));
   if (!text.trim()) return [];
   try {
     const parsed = JSON.parse(text) as { exclude?: unknown };
