@@ -175,7 +175,8 @@ export function quarantineSkill(
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "EXDEV") throw error;
     // Cross-device fallback: read everything, copy, verify digest, record manifest, and only then remove source.
-    // The reading comes first because cpSync ends the whole process on a folder it cannot open (Node 22.18 and 24.24).
+    // The reading comes first to tell a file that cannot be read, which leaves only this skill on, from a copy that
+    // cannot be written, which stops the switch.
     const [unreadable, ...others] = unreadableEntries(skill.directory);
     if (unreadable) {
       pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
@@ -190,7 +191,9 @@ export function quarantineSkill(
     let recorded = false;
     try {
       try {
-        fs.cpSync(skill.directory, quarantinePath, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
+        // The filter keeps Node from copying folders in C++, where on some versions, such as 22.18, a folder it cannot
+        // create ends the whole process instead of throwing, so nothing would be undone.
+        fs.cpSync(skill.directory, quarantinePath, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true, filter: () => true });
       } finally {
         // A copy that stopped part way, as on a full disk, is removed below like one that does not match.
         if (fs.existsSync(quarantinePath)) copy = switchRoutes(quarantinePath);
