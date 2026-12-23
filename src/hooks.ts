@@ -17,6 +17,7 @@ import {
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
 import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { COPY_HARNESSES } from "./copy-switches.ts";
 import {
   antigravityPluginEnabled,
   antigravityRuns,
@@ -1760,6 +1761,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[] | Found
 
 interface LoadedPackHooks {
   loaded: Map<string, { harness: HarnessId; standsBy?: string }[]>;
+  unread: HarnessId[];
   // Hooks that run unconditionally in a loaded plugin copy, even if their pack has since changed or gone.
   held: Map<HarnessId, { slug: string; identity: CanonicalIdentity; stale?: boolean }[]>;
 }
@@ -1788,7 +1790,8 @@ function loadedPackHooks(
 ): LoadedPackHooks {
   const loaded: LoadedPackHooks["loaded"] = new Map();
   const held: LoadedPackHooks["held"] = new Map();
-  const { profiles } = readProfiles(home);
+  const { profiles, error } = readProfiles(home);
+  if (error) return { loaded, held, unread: COPY_HARNESSES.filter((harness) => !homes.inactiveAgents?.includes(harness)) };
   const antigravityEvents = new Set([...ANTIGRAVITY_EVENTS].map(normalizeHookEvent));
   const readPlainJson = (file: string): { state: "missing" } | { state: "invalid" } | { state: "ok"; value: Record<string, unknown> } => {
     try {
@@ -1824,7 +1827,7 @@ function loadedPackHooks(
     return { file: hooksFile, config: declared.value };
   };
   // Antigravity can load an installed copy even when every profile is off.
-  if (profiles.length === 0) return { loaded, held };
+  if (profiles.length === 0) return { loaded, held, unread: [] };
   for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
@@ -1922,7 +1925,7 @@ function loadedPackHooks(
       }
     }
   }
-  return { loaded, held };
+  return { loaded, held, unread: [] };
 }
 
 export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", "antigravity", "grok"];
@@ -2152,7 +2155,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, unread }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -2168,6 +2171,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
       return isActiveStatus(s.status);
     }).map((s) => s.harness);
+  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) => s.status === "allowed" && unread.includes(s.harness)).map((s) => s.harness);
   const active = records.filter(isActive);
   const oldCodexCopies = (held.get("codex") ?? []).filter((copy) => copy.stale);
   // Three agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
@@ -2241,8 +2245,10 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       return [reading, beside.filter((other) => other.id !== hook.id && sameContent(read(hook, reading), read(other, reading)))];
     }));
     const hookIds = [...new Set([...same.values()].flat().map((other) => other.id))];
+    const matching = (harness: HarnessId, agents: typeof runsIn) =>
+      same.get(readingOf(harness))!.filter((other) => agents(other).includes(harness)).map((other) => other.rootId);
     const loadedFrom = (harness: HarnessId): string[] => {
-      const from = same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)).map((other) => other.rootId);
+      const from = matching(harness, runsIn);
       // A pack hook's own row counts the copies that hold it, so only a hook of the person's own is compared with them.
       const copies = held.get(harness);
       if (!copies || from.length > 0 || hook.sourceKind === "library") return from;
@@ -2250,23 +2256,26 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held }: 
       const own = comparedBy(hook, undefined, home, hook.matcher);
       return copies.filter(({ identity }) => sameContent(own, identity)).map(({ slug }) => `${agentName(harness)}'s copy of ${slug}`);
     };
-    const alsoIn = (mine: HarnessId[]) => {
-      const found = mine.map((harness) => ({ harness, from: loadedFrom(harness) })).filter(({ from }) => from.length > 0);
+    const alsoIn = (mine: HarnessId[], possible?: typeof runsIn) => {
+      const found = mine.map((harness) => ({ harness, from: possible ? matching(harness, possible) : loadedFrom(harness) })).filter(({ from }) => from.length > 0);
       return { harnesses: found.map(({ harness }) => harness), from: [...new Set(found.flatMap(({ from }) => from))].join(", ") };
     };
-    const running = runsIn(hook);
+    const running = runsIn(hook), may = mayRunIn(hook);
     const twice = alsoIn(running);
     const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);
     const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
     const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));
+    const perhaps = may.length > 0 ? alsoIn(may, (other) => [...runsIn(other), ...mayRunIn(other)]) : alsoIn(running, mayRunIn);
     const elsewhere = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length === 0));
     hook.duplicateStatus = twice.harnesses.length > 0
       ? { status: "active-duplicate", harnesses: twice.harnesses, hookIds, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
       : standby.harnesses.length > 0
         ? { status: "standby-duplicate", harnesses: standby.harnesses, hookIds, detail: `Stands by in ${standby.harnesses.join(", ")}, where the same hook is already active from ${standby.from}: runs only if the agent cannot find ${program}` }
-        : elsewhere.harnesses.length > 0
-          ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
-          : { status: "unique" };
+        : perhaps.harnesses.length > 0
+          ? { status: "possible-duplicate", harnesses: perhaps.harnesses, hookIds, detail: `Packdeck could not read your profiles to tell whether both this hook and the same one from ${perhaps.from} run in ${perhaps.harnesses.join(", ")}` }
+          : elsewhere.harnesses.length > 0
+            ? { status: "inactive-duplicate", harnesses: elsewhere.harnesses, hookIds, detail: `Not loaded in ${elsewhere.harnesses.join(", ")}, where the same hook is already active from ${elsewhere.from}` }
+            : { status: "unique" };
     if (oldCodexCopies.length && twice.harnesses.includes("codex")) {
       const identity = comparedBy(hook, parts.get(hook.id), hookHome.everywhere, hook.matcher);
       const oldSlugs = [...new Set(oldCodexCopies.filter((copy) => sameContent(copy.identity, identity)).map((copy) => copy.slug))];
