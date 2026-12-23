@@ -14,7 +14,7 @@ import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, withoutGoneSkills, type SlotCheck } from "./store.ts";
+import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, withoutGoneSkills, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
@@ -403,10 +403,10 @@ function virtualWorld(loaded: Plugin[], library: Library): Virtual {
   };
 }
 
-// The refusal the profile commands themselves would give for this profile, or null.
-function profileTrouble(profile: Profile, packs: Map<string, PackRecord>): string | null {
+// The refusal the profile commands themselves would give, or null.
+function profileTrouble(check: () => void): string | null {
   try {
-    assertUniqueNames(profileSkills(profile, [...packs.values()]), profile.name);
+    check();
     return null;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
@@ -498,7 +498,7 @@ function inspectChangeSet(
       if (op.op === "add-member") {
         if (profile.members.some((member) => isSkillMember(member) && member.packId === pack && (member.skillName === undefined || member.skillName === op.skill))) return refuse(n, `${op.profile} already holds ${what}`);
         const member: ProfileMember = { packId: pack, ...(op.skill === undefined ? {} : { skillName: op.skill, ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }) };
-        const trouble = profileTrouble({ ...profile, members: [...profile.members, member] }, world.packs);
+        const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()]));
         if (trouble) return refuse(n, `${op.profile} cannot take ${what}: ${trouble}`);
         profile.members.push(member);
         if (profile.on) settings(n, op);
@@ -699,7 +699,8 @@ function inspectChangeSet(
         if (!profile) return refuse(n, `no profile ${id}`);
         affectedProfiles.add(name);
         if (profile.on !== op.enabled) {
-          const trouble = op.enabled ? profileTrouble(withoutGoneSkills(profile, [...world.packs.values()]), world.packs) : null;
+          const packs = [...world.packs.values()];
+          const trouble = op.enabled ? profileTrouble(() => assertUniqueNames(profileSkills(withoutGoneSkills(profile, packs), packs), name)) : null;
           if (trouble) return refuse(n, `${id} cannot be switched on: ${trouble}`);
           profile.on = op.enabled;
           settings(n, op);

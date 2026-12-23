@@ -15,7 +15,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, withoutGoneSkills, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -1353,14 +1353,9 @@ const CODEX_SERVERS = "codex-mcp.json";
 // What a profile's plugin is written from. Every switch and Restore writes every profile, so an installed skill that is
 // gone, or an added Agent's folder that cannot be used, is left out here and told to leaveOut instead of failing them all;
 // turning a profile on is what refuses such a folder.
-function writable(profile: Profile, packs: PackRecord[], leaveOut: (what: string, pack: PackRecord, them: string, folder: string) => void = () => {}): { profile: Profile; packs: PackRecord[] } {
-  const usable = packs.map((pack) => {
-    if (!pack.manifestHome || !pack.libraryOnly) return pack;
-    if (profile.members.some((member) => member.packId === pack.id && isWholePackMember(member))) leaveOut("one or more skills", pack, "them", pack.source);
-    return { ...pack, libraryOnly: false };
-  });
-  const present = withoutGoneSkills(profile, usable, (name, pack, folder) => leaveOut(`the skill ${name}`, pack, "it", folder));
-  return { profile: profile.on ? present : availableMembers(present, usable, true), packs: usable };
+function writable(profile: Profile, packs: PackRecord[], leaveOut?: LeaveOut): { profile: Profile; packs: PackRecord[] } {
+  const present = presentSkills(profile, packs, leaveOut);
+  return profile.on ? present : { ...present, profile: availableMembers(present.profile, present.packs, true) };
 }
 
 const PROFILE_TEXT_FILE = /^(?:(?:commands|agents|command-skills)\/|(?:(?:claude|codex|antigravity|grok)-)?skills\/[^/]+\/SKILL\.md$)/;
