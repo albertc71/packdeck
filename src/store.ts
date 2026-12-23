@@ -68,17 +68,23 @@ export function ensureHome(home: string): void {
 
 // A cached scan outlives its folder. Never let a replacement link turn a profile, file read or
 // duplicate comparison into access to a different tree. Keep members and the quarantine ledger intact.
+// A pack whose own folder is missing or a link, or with a skill reached through one until the next scan drops that skill,
+// is marked library-only, so no profile holding it can be turned on; it lists only its other skills, which a profile
+// already on is still written with. A skill whose folder or SKILL.md is only missing or closed stays listed, as a
+// built-in agent's does: there is nothing to read there, and a profile is written without it and names it. A lookup of
+// one skill (requested) is about to read it, so it finds none then.
 function checkedSource(home: string, pack: PackRecord, requested?: (skill: SkillRecord) => boolean): PackRecord {
   if (!pack.manifestHome) return pack;
   const plain = routeLeaf(pack.source, pack.manifestHome)?.isDirectory() && !pathsOverlap(pack.source, home);
   const selected = requested && pack.skills.find(requested);
   const skills = requested ? (selected ? [selected] : []) : pack.skills;
-  const safe = plain && skills.every((skill) => {
+  const safe = plain ? skills.filter((skill) => {
     const file = path.join(skill.directory, "SKILL.md");
-    return routeLeaf(file, pack.source)?.isFile() ||
-      (insideSource(file, path.join(home, "disabled", skill.rootId!)) && routeLeaf(file, home)?.isFile());
-  });
-  return safe ? { ...pack, skills } : { ...pack, skills: [], libraryOnly: true };
+    let last = null as fs.BigIntStats | null;
+    const leaf = routeLeaf(file, insideSource(file, path.join(home, "disabled", skill.rootId!)) ? home : pack.source, (_, stat) => { last = stat; });
+    return leaf ? leaf.isFile() : !requested && last !== null && !last.isSymbolicLink();
+  }) : [];
+  return { ...pack, skills: safe, ...(plain && safe.length === skills.length ? {} : { libraryOnly: true }) };
 }
 
 function checkLibrary(home: string): void {
@@ -975,11 +981,11 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
   return skills;
 }
 
-// Missing Agent files must block publication, not deactivation. Only filter the working copy:
+// An Agent folder that cannot be used blocks turning a profile on, never turning one off. Only filter the working copy:
 // once the source is repaired the saved profile must still name the same members.
 // When skipMissing is true (off profiles, and reports that publish nothing), members whose pack or skill is absent on
 // this computer are also skipped so an imported profile never blocks switching other profiles or updating other packs;
-// turning it on still fails naming the missing pack or skill.
+// turning it on still fails naming a missing pack or a library pack's missing skill.
 export function availableMembers(profile: Profile, packs: PackRecord[], skipMissing = false): Profile {
   const members = profile.members.filter((member) => {
     if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") {
@@ -996,6 +1002,21 @@ export function availableMembers(profile: Profile, packs: PackRecord[], skipMiss
     }
     return !pack.manifestHome || (!pack.libraryOnly && (!member.skillName || pack.skills.some((skill) =>
       skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))));
+  });
+  return { ...profile, members };
+}
+
+// The last scan lists no installed skill whose folder was deleted or closed, or whose SKILL.md leads nowhere. Every switch
+// writes every profile, so a profile naming one goes on without it, and onGone lets the writer say so. A library pack's
+// missing skill and an unavailable Agent folder stay in the profile, so turning it on is still refused.
+export function withoutGoneSkills(profile: Profile, packs: PackRecord[], onGone?: (name: string, pack: PackRecord, folder: string) => void): Profile {
+  const members = profile.members.filter((member) => {
+    if (!isSkillMember(member) || member.skillName === undefined) return true;
+    const pack = packs.find((item) => item.id === member.packId);
+    if (pack?.origin !== "installed" || pack.libraryOnly) return true;
+    if (pack.skills.some((skill) => skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath))) return true;
+    onGone?.(member.skillName, pack, path.join(pack.source, member.relativePath ?? ""));
+    return false;
   });
   return { ...profile, members };
 }
