@@ -84,6 +84,7 @@ import {
   goneSkills,
   isSkillMember,
   isWholePackMember,
+  librarySkills,
   loadPack,
   loadPacks,
   loadProfiles,
@@ -200,7 +201,8 @@ export type CurrentStateOmissionReason =
   | "unsupported-subagent"
   | "unsupported-command"
   | "unapproved-part"
-  | "unreadable-skill";
+  | "unreadable-skill"
+  | "gone-skill";
 
 export interface CurrentStateIncludedItem {
   kind: ProfileMemberKind;
@@ -1680,6 +1682,12 @@ export function openEngine(options: EngineOptions) {
       };
 
       const activeProfiles = profiles.filter((p) => p.on);
+      // A pack's record is as old as the last scan, so this one tells which skills went since. It reads no custom folder
+      // taken off the list, whose record stands, nor an added Agent's folder that cannot be used, whose record then lists none.
+      const scannedIds = new Set(homes.skillRoots.map((root) => `installed:${root.id}`));
+      const scannedPacks = packs.map((pack) => pack.origin !== "installed" ? pack : {
+        ...pack, libraryOnly: false, ...(scannedIds.has(pack.id) ? { skills: installedRaw.filter((skill) => skill.packId === pack.id) } : {}),
+      });
       const activeWholePackIds = new Set<string>();
       const activeHookIds = new Set<string>();
       const activeMcpIds = new Set<string>();
@@ -1705,12 +1713,13 @@ export function openEngine(options: EngineOptions) {
           else if (member.kind === "command") activeCommandMembers.push(member);
         }
         let skills: SkillRecord[] = [];
-        try { skills = profileSkills(profile, packs); } catch { skills = []; }
+        try { skills = librarySkills(profile, packs); } catch { skills = []; }
         for (const skill of skills) {
-          if (skill.packId.startsWith("installed:")) continue;
           if (skill.system || librarySkillGloballyOff(skill.packId, skill.name, skill.relativePath)) continue;
           activeLibrarySkills.push({ packId: skill.packId, name: skill.name, relativePath: skill.relativePath });
         }
+        withoutGoneSkills(profile, scannedPacks, (name, _pack, folder) =>
+          omitted.push({ reason: "gone-skill", kind: "skill", name, detail: `${profile.name} holds it, but Packdeck could not find or open it in ${folder}.` }));
       }
 
       activeLibrarySkills.sort((a, b) =>
@@ -2462,7 +2471,7 @@ export function openEngine(options: EngineOptions) {
       const profileSkillsRead = new Map<string, string>();
       for (const profile of skills.size ? loadProfiles(options.home).filter((profile) => profile.on) : []) {
         let members;
-        try { members = profileSkills(profile, packs); } catch { continue; } // A stale profile cannot identify its published copy.
+        try { members = librarySkills(profile, packs); } catch { continue; } // A stale profile cannot identify its published copy.
         for (const skill of members) {
           const winner = skills.get(skillLinkName(skill.name));
           if (winner?.plugin?.id === `${pluginSlug(profile.name)}@packdeck`) profileSkillsRead.set(`${skill.packId}:${skill.relativePath ?? skill.name}`, profile.name);

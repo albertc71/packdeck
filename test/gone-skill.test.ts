@@ -7,6 +7,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { loadPacks } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -389,5 +390,156 @@ test("another pack can be added to a profile holding skills of an added Agent wh
       engine.removeFromProfile(profile, "house-rules");
       if (!whole) assert.throws(() => engine.addToProfile(profile, packId, "sql-tuning", "sql-tuning"), /library-only/, label);
     }
+  }
+});
+
+// Intent: "While a profile that is on holds an installed skill that is gone, a library pack that profile also holds can
+// still be updated, saving the current setup keeps the profile's other library skills, and the crew badge still names the
+// profile."
+// Daily holds the skills in places, the whole pack handbook and one skill of house-rules, and Claude Code's record of its
+// plugin lets the crew read the copies.
+function dailyWithPacks(t: TestContext) {
+  const base = setup(t);
+  const { root, homes, engine, skill } = base;
+  const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  const places = new Map(["release-notes", "sql-tuning"].map((name) => [name, path.join(claude, name)]));
+  for (const [name, folder] of places) skill(folder, name);
+  for (const [pack, names] of Object.entries({ handbook: ["api-design", "commit-messages"], "house-rules": ["pull-requests", "issue-triage"] })) {
+    for (const name of names) skill(path.join(root, pack, "skills", name), name);
+    engine.add(path.join(root, pack));
+  }
+  engine.scan();
+  engine.createProfile("Daily");
+  for (const name of places.keys()) engine.addToProfile("Daily", "installed:claude", name, name);
+  engine.addToProfile("Daily", "handbook");
+  engine.addToProfile("Daily", "house-rules", "pull-requests");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  fs.mkdirSync(path.join(homes.claude, "plugins"));
+  fs.writeFileSync(path.join(homes.claude, "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "pd-daily@packdeck": [{ scope: "user", installPath: plugin }] } }));
+  engine.plugins.apply({ operations: [{ op: "switch", id: "agent:infinitary-crew", enabled: true }] });
+  const badges = () => Object.fromEntries(Object.entries(engine.crewPanel([], loadPacks(homes.packdeck)).badges).map(([key, badge]) => [path.posix.basename(key), badge.text]));
+  const capture = () => {
+    const shown = engine.previewCurrentStateProfile();
+    const { profile } = engine.saveCurrentStateProfile("Saved", shown.digest);
+    engine.deleteProfile("Saved");
+    return {
+      saved: profile.members.map((member) => `${member.packId}/${member.skillName}`).sort(),
+      leftOut: shown.omitted.map(({ reason, name, detail }) => [reason, name, detail]).sort(),
+    };
+  };
+  return { ...base, places, badges, capture };
+}
+const librarySaved = ["handbook/api-design", "handbook/commit-messages", "house-rules/pull-requests"];
+const missing = (name: string, folder: string) => ["gone-skill", name, `Daily holds it, but Packdeck could not find or open it in ${folder}.`];
+const throughDaily = "Infinitary crew: reads it through Daily";
+const badgesOfDaily = { "api-design": throughDaily, "commit-messages": throughDaily, "pull-requests": throughDaily, "issue-triage": "Infinitary crew: not read" };
+
+// Bounded check of one rule on the real engine: whatever has become of the two installed skills a profile that is on holds,
+// before and after a scan, the crew badge names the profile on each library skill it holds and on no other, and saving the
+// current setup keeps those library skills and the installed ones that are there, and names each one that is gone once, with where it was.
+test("whatever has become of the installed skills of a profile that is on, the crew badge names it for its library skills and saving the current setup keeps them", { skip: readsEverything }, (t) => {
+  const { root, engine, skill, places, badges, capture } = dailyWithPacks(t);
+  const { put, go, pairs } = movable(t, root, skill, places);
+  for (const chosen of pairs) for (const scanned of [false, true]) {
+    const label = `${[...places.keys()].map((name, index) => `${name} ${chosen[index]}`).join(", ")}, ${scanned ? "scanned" : "not scanned"}`;
+    put(chosen);
+    engine.scan();
+    engine.on("Daily");
+    const reopen = go(chosen);
+    if (scanned) engine.scan();
+    assert.deepEqual(badges(), badgesOfDaily, label);
+    const [there, gone] = [true, false].map((is) => [...places].filter((_, index) => (chosen[index] === "there") === is));
+    assert.deepEqual(capture(), {
+      saved: [...librarySaved, ...there.map(([name]) => `installed:claude/${name}`)].sort(),
+      leftOut: gone.map(([name, folder]) => missing(name, folder)),
+    }, label);
+    reopen();
+  }
+});
+
+// Bounded check of one rule on the real engine: whatever has become of the two installed skills a profile holds, before and
+// after a scan, a pack it holds can be updated once the profile is off, as Packdeck asks of every update, and added again
+// with the profile on after its library folder was lost, by either way to add one; the next switch then publishes it. One
+// that brings a skill under a name the profile holds is refused, as it is with that skill there, and leaves nothing in the library.
+test("whatever has become of the installed skills of a profile, a pack it holds can be updated and added again, unless it brings a name the profile holds", { skip: readsEverything }, async (t) => {
+  const { root, homes, engine, skill, published, places } = dailyWithPacks(t);
+  const { put, go, pairs } = movable(t, root, skill, places);
+  engine.setPackUpdates(true);
+  const source = path.join(root, "handbook");
+  const copy = path.join(homes.packdeck, "library", "handbook");
+  const ways = {
+    add: () => engine.add(source),
+    import: () => {
+      const draft = engine.stageFolder(source);
+      try {
+        engine.validateDraft(draft.id, { selection: draft.choices.map((choice) => choice.code) });
+        engine.confirmDraft(draft.id);
+      } catch (error) {
+        engine.cancelDraft(draft.id);
+        throw error;
+      }
+    },
+  };
+  let version = 0;
+  for (const chosen of pairs) for (const scanned of [false, true]) for (const [way, bring] of Object.entries(ways)) {
+    const label = `${way}, ${[...places.keys()].map((name, index) => `${name} ${chosen[index]}`).join(", ")}, ${scanned ? "scanned" : "not scanned"}`;
+    const attempt = async (what: string, run: () => unknown) => {
+      try {
+        await run();
+      } catch (error) {
+        throw new Error(`${what}, ${label}: ${(error as Error).message}`);
+      }
+    };
+    put(chosen);
+    engine.scan();
+    engine.on("Daily");
+    const reopen = go(chosen);
+    if (scanned) engine.scan();
+    const there = [...places.keys()].filter((_, index) => chosen[index] === "there");
+
+    fs.rmSync(copy, { recursive: true });
+    for (const name of places.keys()) {
+      skill(path.join(source, "skills", name), name);
+      assert.throws(bring, new RegExp(`Daily already holds a skill named ${name}`), label);
+      assert.equal(fs.existsSync(copy), false, label);
+      fs.rmSync(path.join(source, "skills", name), { recursive: true });
+    }
+    await attempt("add handbook again", bring);
+    await attempt("switch after adding it", () => engine.on("Daily"));
+    assert.deepEqual(published("Daily"), ["api-design", "commit-messages", "pull-requests", ...there].sort(), label);
+
+    engine.off("Daily");
+    const changed = `${text("api-design")}Version ${version += 1}.\n`;
+    fs.writeFileSync(path.join(source, "skills", "api-design", "SKILL.md"), changed);
+    await attempt("update handbook", () => engine.update("handbook"));
+    assert.equal(fs.readFileSync(path.join(copy, "files", "skills", "api-design", "SKILL.md"), "utf8"), changed, label);
+    reopen();
+  }
+});
+
+// The same intent for two folders Packdeck does not scan: that of an Agent the person added, while it is missing or a link,
+// whose skills are gone, and a custom one taken off its list, whose skills are still there and so are not named as gone.
+test("a profile that is on keeps its library skills, its crew badge and its packs beside a skill of an added Agent's folder that is missing or a link, which is named as gone, and one of a custom folder taken off the list, which is not", (t) => {
+  const { root, homes, engine, skill, places, badges, capture } = dailyWithPacks(t);
+  const { packId, skills } = addAgent(root, engine);
+  skill(path.join(skills, "deploy-checks"), "deploy-checks");
+  const team = path.join(root, "team");
+  skill(path.join(team, "on-call"), "on-call");
+  engine.addCustomSkillRoot(team);
+  engine.addToProfile("Daily", packId, "deploy-checks", "deploy-checks");
+  engine.addToProfile("Daily", "installed:custom-team", "on-call", "on-call");
+  engine.on("Daily");
+  engine.removeCustomSkillRoot("custom-team");
+  const elsewhere = path.join(root, "elsewhere");
+  fs.renameSync(skills, elsewhere);
+  for (const place of ["missing", "a link"]) {
+    if (place === "a link") link(elsewhere, skills);
+    assert.deepEqual(badges(), badgesOfDaily, place);
+    assert.deepEqual(capture(), {
+      saved: [...librarySaved, ...[...places.keys()].map((name) => `installed:claude/${name}`)].sort(),
+      leftOut: [missing("deploy-checks", path.join(skills, "deploy-checks"))],
+    }, place);
+    fs.rmSync(path.join(homes.packdeck, "library", "handbook"), { recursive: true });
+    engine.add(path.join(root, "handbook"));
   }
 });
