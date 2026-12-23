@@ -54,7 +54,13 @@ async function open(t: import('node:test').TestContext, answer?: Parameters<type
   Object.defineProperty(panel.dom.window.navigator, 'clipboard', { configurable: true, value: {
     writeText: () => new Promise<void>((resolve, reject) => { writes.push({ finish: resolve, fail: () => reject(new Error('Document is not focused.')) }); }),
   } });
-  const end = async (copy: number, how: 'finish' | 'fail') => { writes[copy]![how](); for (let i = 0; i < 3; i++) await panel.tick(); };
+  // This window has no setImmediate, so React draws a copy's result on a window timer of 0. Once the answer is taken in, a
+  // timer set after React's ends after it, however busy the computer is.
+  const end = async (copy: number, how: 'finish' | 'fail') => {
+    writes[copy]![how]();
+    await panel.tick();
+    await new Promise(resolve => panel.dom.window.setTimeout(resolve, 0));
+  };
   return { ...panel, files: { agent, command, config, script: path.join(dir, 'packdeck', 'library', 'guard-pack', 'files', 'scripts', 'check.mjs') }, inspect, press, control, alerts, end };
 }
 
