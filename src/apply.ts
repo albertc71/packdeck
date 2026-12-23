@@ -5670,8 +5670,11 @@ function routeSwitches(home: string, switches: SkillSwitch[], packs: PackRecord[
 
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
   // Codex and Pi switch a skill by its folder. One moved away goes back to the place it had, so its setting names that.
-  const movedFrom = new Map(loadQuarantine(home).map((entry) => [`${entry.packId}\0${entry.relativePath}`, entry.originalPath]));
-  const folderOf = (record: SkillRecord) => movedFrom.get(`${record.packId}\0${record.relativePath}`) ?? record.directory;
+  let movedFrom: Map<string, string> | undefined;
+  const folderOf = (record: SkillRecord) => {
+    movedFrom ??= new Map(loadQuarantine(home).map((entry) => [`${entry.packId}\0${entry.relativePath}`, entry.originalPath]));
+    return movedFrom.get(`${record.packId}\0${record.relativePath}`) ?? record.directory;
+  };
   for (const sw of switches) {
     const pack = packsById.get(sw.packId);
     if (isSavedCopy(pack, sw.name)) continue;
