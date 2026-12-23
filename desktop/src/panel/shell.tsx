@@ -92,7 +92,7 @@ export function PanelSidebar() {
       </SidebarContent>
       <SidebarFooter className="max-h-[42vh] gap-1.5 overflow-y-auto border-t border-sidebar-border py-3">
         <Cap className="px-1.5 group-data-[collapsible=icon]:hidden">Agents</Cap>
-        {agents.filter((agent) => !off.has(`agent:${agent.id}`) && (agent.folderFound || agent.profile !== "none" || agent.manifest || agent.own.some((root) => packs.some((pack) => pack.id === `installed:${root}`)))).sort((a, b) => Number(harnessCapabilities(b).detected) - Number(harnessCapabilities(a).detected)).map((agent) => {
+        {agents.filter((agent) => !off.has(`agent:${agent.id}`) && (agent.folderFound || agent.folderClosed || agent.profile !== "none" || agent.manifest || agent.own.some((root) => packs.some((pack) => pack.id === `installed:${root}`)))).sort((a, b) => Number(harnessCapabilities(b).detected) - Number(harnessCapabilities(a).detected)).map((agent) => {
           const { id, display: name } = agent
           const cap = harnessCapabilities(agent)
           const method = cap.mode === "quarantine" ? "Packdeck moves skill folders to turn them off." : cap.mode === "mixed" ? "Packdeck uses settings for some skills and moves folders for others." : "Packdeck uses this agent's settings to switch skills."
@@ -100,18 +100,18 @@ export function PanelSidebar() {
             <div
               key={id}
               data-sidebar-agent={id}
-              title={`${name}: ${cap.detected ? "detected" : "not detected"}. ${method}`}
+              title={`${name}: ${cap.detected ? "detected" : cap.closed ? "Packdeck cannot open its folder" : "not detected"}. ${method}`}
               className="flex flex-col gap-0.5 px-2 py-0.5 text-xs group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-0"
             >
               <div className="flex w-full items-center gap-1.5 group-data-[collapsible=icon]:justify-center">
                 <i
-                  aria-label={cap.detected ? `${name} detected` : `${name} not detected`}
-                  title={cap.detected ? `${name} detected on this computer` : `${name} folder not found`}
-                  className={`size-1.5 shrink-0 rounded-full group-data-[collapsible=icon]:hidden ${cap.detected ? "bg-success" : "bg-muted-foreground/35"}`}
+                  aria-label={cap.detected ? `${name} detected` : cap.closed ? `${name} folder cannot be opened` : `${name} not detected`}
+                  title={cap.detected ? `${name} detected on this computer` : cap.closed ? `${name} folder cannot be opened` : `${name} folder not found`}
+                  className={`size-1.5 shrink-0 rounded-full group-data-[collapsible=icon]:hidden ${cap.detected ? "bg-success" : cap.closed ? "bg-warning" : "bg-muted-foreground/35"}`}
                 />
                 <HarnessIcon harness={id} className="size-4 shrink-0" />
                 <span className="min-w-0 flex-1 truncate group-data-[collapsible=icon]:hidden">{name}</span>
-                {!cap.detected ? <span className="text-[10px] text-muted-foreground group-data-[collapsible=icon]:hidden">Not found</span> : null}
+                {!cap.detected ? <span className="text-[10px] text-muted-foreground group-data-[collapsible=icon]:hidden">{cap.closed ? "Can't open" : "Not found"}</span> : null}
               </div>
               {cap.sharesAgents ? (
                 <div className="flex flex-wrap items-center gap-1 pl-3 group-data-[collapsible=icon]:hidden">

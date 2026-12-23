@@ -26,6 +26,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
+import { closedAgentFolders, whileShowing } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
@@ -2460,13 +2461,18 @@ export function openEngine(options: EngineOptions) {
       }
       return { state, source, badges };
     },
+    closedAgentFolders() {
+      return closedAgentFolders(registry().homes);
+    },
     harnesses() {
       const { homes, all, specs } = registry(baseHomes, true);
       return harnessReports({ ...homes, skillRoots: all }, specs);
     },
     installed(filters?: { harness?: string; status?: string }, unopened?: DiscoverOptions["unopened"]): InstalledSkillView[] {
       const skills = scanInstalled(options.homes, options.home, { unopened });
-      let items = buildInstalledInventory(options.homes, options.home, skills, absentAgents(options.homes));
+      // Only a caller told which folders could not be opened goes on without them.
+      const absent = unopened ? whileShowing(() => absentAgents(options.homes)) : absentAgents(options.homes);
+      let items = buildInstalledInventory(options.homes, options.home, skills, absent);
       if (filters?.harness && filters.harness !== "all") {
         items = items.filter((item) => item.harnesses.includes(filters.harness as HarnessId));
       }
