@@ -909,7 +909,7 @@ A Send or a pasted reply keeps the question and the answer on this computer unti
 
 **Attach a skill** includes readable text files from one skill, for the next question only. The preview lists what is included and what is left out, and shows the whole request. Packdeck leaves out links, non-text files and possible credentials, and reads at most 128 KiB of attachment content. To check which files belong to the skill, it separately reads up to 128 KiB of local declarations, including declarations inside that folder. If the text it would send changes, Packdeck asks for a fresh preview.
 
-Ask can suggest switching off an installed skill when a Codex setting identifies that exact file. It does not offer switches that affect a name or folder shared by other skills or harnesses. The **Switch off** button names the copy whose Codex setting it changes, and **Keep as is** dismisses the suggestion. If Packdeck cannot record the final result, it does not offer the same switch again. Check Skills for the current setting.
+Ask can suggest switching off an installed skill when a Codex setting identifies that exact file. It does not offer switches that affect a name or folder shared by other skills or harnesses. The **Switch off** button names the copy whose Codex setting it changes, and **Keep as is** dismisses the suggestion. The press also updates every profile that is on in the same step, so if one of them holds the skill, Codex gets the profile's copy instead. If Packdeck cannot record the final result, it does not offer the same switch again. Check Skills for the current setting.
 
 ### Ask Packdeck
 
