@@ -63,6 +63,6 @@ Deleting or renaming a profile leaves the plugin Packdeck generated for it in Pa
 
 ### Restoring Antigravity's copy
 
-`packdeck restore` forgets each yes and removes hooks and tool servers from generated plugins it can verify, and the whole plugin of a deleted or renamed profile. It does not run `agy` or replace Antigravity copies; those copies may still hold active parts and are reported. A copy in Claude Code's cache is left there too, and named while it holds a hook or tool server. Codex keeps its own trust of each hook, which restore does not change.
+`packdeck restore` forgets each yes and removes hooks and tool servers from generated plugins it can verify, and the whole plugin of a deleted or renamed profile. It does not run `agy` or replace Antigravity copies; those copies may still hold active parts and are reported. A copy in Claude Code's cache is left there too, also when Restore [uninstalls its plugin](agent-commands.md#when-restore-uninstalls-a-claude-code-plugin), and named while it holds a hook or tool server or while Claude Code has no plugin left installed and so never clears it. Codex keeps its own trust of each hook, which restore does not change.
 
 If Restore cannot check an Antigravity copy, it leaves that plugin’s setting alone and keeps the original setting for another `packdeck restore`. The next Restore checks again. It can undo the setting if the copy is gone or the folder and contents match the earlier install record. A replacement folder, even with identical contents, keeps its setting.
