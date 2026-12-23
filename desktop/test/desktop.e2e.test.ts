@@ -1867,28 +1867,30 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
   assert.equal(await (await page.waitForFunction(() => (window as any).zoomNote)).jsonValue(), "110%");
   await waitZoom(1.1);
 
-  for (let i = 0; i < 4; i += 1) await page.getByRole("button", { name: "Zoom in" }).click();
+  // Zooming past 130% folds the sidebar and slides these buttons, so a mouse press can start on one and end beside it,
+  // which is no click. The keyboard presses the button wherever it is.
+  for (let i = 0; i < 4; i += 1) await page.getByRole("button", { name: "Zoom in" }).press("Enter");
   await waitZoom(1.5);
   await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "150%", { timeout: 5000 });
   assert.equal(await page.getByRole("button", { name: "Reset zoom" }).innerText(), "150%");
   assert.equal(await page.getByRole("button", { name: "Zoom in" }).isDisabled(), true);
 
-  await page.getByRole("button", { name: "Zoom out" }).click();
+  await page.getByRole("button", { name: "Zoom out" }).press("Enter");
   await waitZoom(1.4);
-  await page.getByRole("button", { name: "Reset zoom" }).click();
+  await page.getByRole("button", { name: "Reset zoom" }).press("Enter");
   await waitZoom(1);
-  for (let i = 0; i < 3; i += 1) await page.getByRole("button", { name: "Zoom out" }).click();
+  for (let i = 0; i < 3; i += 1) await page.getByRole("button", { name: "Zoom out" }).press("Enter");
   await waitZoom(0.75);
   await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "75%", { timeout: 5000 });
   assert.equal(await page.getByRole("button", { name: "Zoom out" }).isDisabled(), true);
 
-  await page.getByRole("button", { name: "Zoom in" }).click();
+  await page.getByRole("button", { name: "Zoom in" }).press("Enter");
   await waitZoom(0.8);
-  await page.getByRole("button", { name: "Zoom in" }).click();
+  await page.getByRole("button", { name: "Zoom in" }).press("Enter");
   await waitZoom(0.9);
-  await page.getByRole("button", { name: "Zoom in" }).click();
+  await page.getByRole("button", { name: "Zoom in" }).press("Enter");
   await waitZoom(1);
-  await page.getByRole("button", { name: "Zoom in" }).click();
+  await page.getByRole("button", { name: "Zoom in" }).press("Enter");
   await waitZoom(1.1);
 
   await quit(t, app1);
