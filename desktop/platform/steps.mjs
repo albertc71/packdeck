@@ -1,4 +1,4 @@
-// Every step a journey can name, in the order it reaches them; first and second are the app's two starts.
+// Every step a journey can name, in the order it first reaches them; first and second are the app's two starts.
 // platform/output.py holds the same list: a hosted round takes its public words from the base revision, never from here.
 export const STEPS = `boundary files link
 first-start first-panel first-profile first-palette first-switch first-confirm first-turned-on first-saved
