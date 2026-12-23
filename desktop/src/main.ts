@@ -364,7 +364,10 @@ else {
       };
     };
     const runShim = async (action: (options: CliShimOptions) => Promise<Awaited<ReturnType<typeof cliShimStatus>>>) => {
-      try { return { ok: true as const, value: await action(await shimOptions()) }; }
+      try {
+        const options = await shimOptions();
+        return { ok: true as const, value: await requests.finish(() => action(options)) };
+      }
       catch (error) { return { ok: false as const, message: error instanceof Error ? error.message : String(error) }; }
     };
     ipcMain.handle("packdeck:cli-shim-status", (event) =>
