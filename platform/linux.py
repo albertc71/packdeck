@@ -24,6 +24,7 @@ def gnu_timeout():
     raise RuntimeError('Need GNU timeout 9.5+ or an explicitly verified backport')
 
 
+MEMBERSHIP = Path('/proc/self/cgroup')
 CGROUPS = Path('/sys/fs/cgroup')
 
 
@@ -32,21 +33,21 @@ def limit(file):
     return math.inf if text == 'max' else int(text)
 
 
-def memory_limits(group):
-    # Node sizes its heap to the memory limit it finds here, and to the whole computer's memory when it finds none; the
-    # kernel then kills a run held to less. Node reads only its own group and needs both files, but the kernel also
-    # enforces the limits of the groups around it, so show each file from the group where it is lowest. Mounting the
-    # group's folder instead would also show the tests its processes and usage.
-    folder = CGROUPS / group.lstrip('/')
-    groups = [path for path in (folder, *folder.parents) if path.is_relative_to(CGROUPS)]
-    lowest = {}
-    for name in ('memory.max', 'memory.high'):
-        files = [path / name for path in groups if (path / name).is_file()]
-        if files:
-            lowest[name] = min(files, key=limit)
-    if all(limit(file) == math.inf for file in lowest.values()):
+def memory_limits():
+    # Node sizes its heap to the lower of these two files, and to the whole computer's memory when either is missing or
+    # zero; the kernel then kills a run held to less. Node reads only its own group, but the kernel also enforces the
+    # limits of the groups around it, so show the lowest limit above zero under both names. Mounting the group's folder
+    # instead would also show the tests its processes and usage.
+    group = re.search('^0::(.+)$', MEMBERSHIP.read_text(), re.M) if MEMBERSHIP.is_file() else None
+    if not group:
         return []
-    return [arg for name, file in lowest.items() for arg in ('--ro-bind', str(file), '/sys/fs/cgroup/' + name)]
+    folder = CGROUPS / group[1].lstrip('/')
+    groups = [path for path in (folder, *folder.parents) if path.is_relative_to(CGROUPS)]
+    files = [path / name for path in groups for name in ('memory.max', 'memory.high') if (path / name).is_file()]
+    lowest = min((file for file in files if 0 < limit(file) < math.inf), key=limit, default=None)
+    if not lowest:
+        return []
+    return ['--ro-bind', str(lowest), '/sys/fs/cgroup/memory.max', '--ro-bind', str(lowest), '/sys/fs/cgroup/memory.high']
 
 
 def command(work, node, kind, mode):
@@ -130,10 +131,7 @@ def command(work, node, kind, mode):
     (work / 'resolv.conf').write_text('nameserver 192.0.2.53\noptions attempts:1 timeout:1\n')
     for name in ('passwd', 'hosts', 'resolv.conf'):
         args.extend(['--ro-bind', str(work / name), '/etc/' + name])
-    # The line of cgroup v2. Version 1 keeps its limits in other files, which stay hidden as before.
-    group = re.search('^0::(.+)$', Path('/proc/self/cgroup').read_text(), re.M)
-    if group:
-        args.extend(memory_limits(group[1]))
+    args.extend(memory_limits())
     for key, value in {'HOME': '/trial/home', 'PATH': '/opt/node/bin:/opt/rust/bin:/usr/bin', 'LANG': 'C.UTF-8',
                        'SHELL': '/bin/sh', 'TMPDIR': '/tmp', 'USER': 'trial', 'XDG_CACHE_HOME': '/trial/cache',
                        'OUTSIDE_NET': os.readlink('/proc/self/ns/net'), 'OUTSIDE_PID': os.readlink('/proc/self/ns/pid')}.items():
