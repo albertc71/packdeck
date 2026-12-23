@@ -154,7 +154,7 @@ test("a closed folder, a file the manifest names and a pack without skills are n
     { shape: "a plugin in a closed folder of the pack", files: { "plugins/db/.claude-plugin/plugin.json": named, "plugins/db/skills/sql-tuning/SKILL.md": SQL, "plugins/db/commands/deploy.md": DEPLOY }, close: ["plugins/db"], notOnWindows: true,
       says: [["the skill sql-tuning", "plugins/db/skills/sql-tuning/SKILL.md"], [`any ${EVERY_KIND} of any plugin in a closed folder`, "plugins/db"]] },
     { shape: "a skill's own closed folder", files: { ...skill, "plugin.json": JSON.stringify({ name: "team-pack" }) }, close: ["skills/sql-tuning"], notOnWindows: true,
-      says: [["the skill sql-tuning", "skills/sql-tuning/SKILL.md"]] },
+      says: [["the skill sql-tuning", "skills/sql-tuning/SKILL.md"], [`any ${EVERY_KIND} of any plugin in a closed folder`, "skills/sql-tuning"]] },
     { shape: "configs the manifest names", files: { ...skill, ...SCRIPTS, ".claude-plugin/plugin.json": named, "config/guards.json": GUARD, "config/servers.json": JSON.stringify(NOTES) }, close: ["config/guards.json", "config/servers.json"],
       says: [["any hooks declared in config/guards.json", "config/guards.json"], ["any tool servers declared in config/servers.json", "config/servers.json"]] },
     { shape: "one file for hooks and tool servers", files: { ...skill, ...SCRIPTS, "plugin.json": JSON.stringify({ name: "team-pack", hooks: "./setup.json", mcpServers: "./setup.json" }), "setup.json": JSON.stringify({ ...JSON.parse(GUARD), mcpServers: NOTES }) }, close: ["setup.json"],
@@ -200,4 +200,25 @@ test("a command and a hook picked from one of a pack's two plugins are named whi
   reopen();
   denyRead(db);
   assert.deepEqual(named(), [message("Picked", "the command deploy", db), message("Picked", "the hook on PreToolUse matching Bash", db)]);
+});
+
+// Intent: a guard hook picked on its own from a pack that is one skill, with its plugin.json and hooks beside SKILL.md, must
+// not stop unnoticed either: that profile holds no skill whose own line would tell of the closed folder.
+test("a hook picked from a pack that is one skill is named by Restore and by a switch while the pack's folder cannot be opened", { skip: readsEverything || process.platform === "win32" }, (t) => {
+  const { engine, pack, at, switchSkill, published } = library(t, { ...SCRIPTS, "SKILL.md": SQL, "plugin.json": JSON.stringify({ name: "team-pack" }), "hooks/hooks.json": GUARD });
+  engine.createProfile("Picked");
+  engine.addToProfile("Picked", pack.id, undefined, undefined, { kind: "hook", memberName: "hook on PreToolUse matching Bash" });
+  engine.on("Picked");
+  engine.off("Daily");
+  assert.deepEqual(published("Picked"), ["hook"]);
+  const named = (said: string[]) => leftOut(said).filter((line) => line.startsWith("Picked: "));
+  const says = [message("Picked", "the hook on PreToolUse matching Bash", at("."))];
+  const reopen = denyRead(at("."));
+  try {
+    assert.deepEqual(named(engine.restore()), says, "Restore");
+    assert.deepEqual(named(switchSkill()), says, "a switch");
+    assert.deepEqual(published("Picked"), []);
+  } finally {
+    reopen();
+  }
 });
