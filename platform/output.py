@@ -6,6 +6,15 @@ STAGES = ('containment login-path guards npm git rustc cargo worker root-install
           'source-journey package-journey package-integrity dist cleanup mount copy eject install install-previous upgrade '
           'upgrade-seed upgrade-verify uninstall compare-deb extract-zip portable-release').split()
 EVENTS = set(STAGES + 'unpacked-only linked enabled reopened restored preserved quit upgraded uninstalled no-install-registration decoys-intact workers-drained complete'.split())
+JOURNEYS = {'source-journey', 'package-journey', 'upgrade-seed', 'upgrade-verify'}
+# The same list as desktop/platform/steps.mjs, whose test runs every step through this file.
+STEPS = set('''boundary files link
+first-start first-panel first-profile first-palette first-switch first-confirm first-turned-on first-saved
+first-close first-exit first-cleanup
+later-edit
+second-start second-panel second-profile second-kept second-restore second-turned-off second-saved
+second-close second-exit second-cleanup
+results'''.split())
 REASONS = {'separate-fuses', 'source-only', 'volume-case', 'volume-birthtime', 'mac-acl', 'disconnected',
            'windows-job', 'posix-group', 'windows', 'windows-or-mac', 'posix', 'linux-only', 'links'}
 
@@ -16,6 +25,9 @@ def checked(line):
     event = line[6:]
     word, _, stage = event.partition(' ')
     if event in EVENTS or (word in ('failed', 'timeout') and stage in STAGES):
+        return line
+    journey, _, step = stage.partition(' ')
+    if word == 'stopped' and journey in JOURNEYS and step in STEPS:
         return line
     if re.fullmatch(r'(content|cargo-lock|worker-binary|worker-client|deb-built-only|candidate (AppImage|deb|exe|dmg|zip)|unpacked|upgrade-from) [0-9a-f]{64}', event):
         return line
