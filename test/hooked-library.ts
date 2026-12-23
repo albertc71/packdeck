@@ -1,5 +1,5 @@
 // The library both damaged-file checks start from: two skills, a hook and a tool server of the agents' own, a pack with
-// two skills and two hooks, a profile that is on with a yes for one of the hooks, and one that is off.
+// two skills, two hooks and a tool server, a profile that is on with a yes for one of the hooks, and one that is off.
 import fs from "node:fs";
 import path from "node:path";
 import type { TestContext } from "node:test";
@@ -9,7 +9,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // JSON has six kinds of value.
-export const KINDS: Record<string, unknown> = { "an object": {}, "null": null, "true": true, "a number": 3, "text": "release-notes", "a list": [] };
+const KINDS: Record<string, unknown> = { "an object": {}, "null": null, "true": true, "a number": 3, "text": "release-notes", "a list": [] };
 export const except = (...names: string[]) => Object.entries(KINDS).filter(([name]) => !names.includes(name));
 
 export function hookedLibrary(t: TestContext) {
@@ -38,6 +38,8 @@ export function hookedLibrary(t: TestContext) {
     Stop: [{ hooks: [{ type: "command", command }] }],
     PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `${command} --strict` }] }],
   } }));
+  fs.writeFileSync(path.join(source, "tickets.sh"), "#!/bin/sh\nexec cat\n", { mode: 0o755 });
+  fs.writeFileSync(path.join(source, ".mcp.json"), JSON.stringify({ mcpServers: { tickets: { command: "${CLAUDE_PLUGIN_ROOT}/tickets.sh", args: ["--read-only"] } } }));
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   engine.scan();
   const pack = engine.add(source);

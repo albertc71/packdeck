@@ -12,6 +12,7 @@ import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
 import { useMenuFocus } from "./home-parts"
+import { ACTIVE_UNKNOWN } from "./hub-shared"
 import { agentList, count, sharedSwitchText, skillIn, type Pack } from "./model"
 import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
 import { usePanel } from "./panel-state"
@@ -114,8 +115,8 @@ export const switchLabel = (label: string, copies: number, pack = "", reach: Rea
 }
 
 // Switches are native buttons, as before the design system, so a busy panel disables them like its other buttons.
-export function PanelSwitch({ checked, label, disabled, onChange, focusKey, allowedOnly, size }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void; focusKey?: string; allowedOnly?: boolean; size?: "md" | "lg" }) {
-  return <Switch size={size} nativeButton render={<button type="button" />} checked={checked} aria-label={label} title={allowedOnly ? `${label}. Allowed in profiles; not currently active.` : undefined} className={allowedOnly ? "data-checked:bg-muted-foreground" : undefined} data-focus-key={focusKey} disabled={disabled} onCheckedChange={() => onChange()} />
+export function PanelSwitch({ checked, label, disabled, onChange, focusKey, allowedOnly, profilesUnread, size }: { checked: boolean; label: string; disabled?: boolean; onChange: () => void; focusKey?: string; allowedOnly?: boolean; profilesUnread?: boolean; size?: "md" | "lg" }) {
+  return <Switch size={size} nativeButton render={<button type="button" />} checked={checked} aria-label={label} title={allowedOnly ? `${label}. Allowed in profiles${profilesUnread ? `. ${ACTIVE_UNKNOWN}` : "; not currently active."}` : undefined} className={allowedOnly ? "data-checked:bg-muted-foreground" : undefined} data-focus-key={focusKey} disabled={disabled} onCheckedChange={() => onChange()} />
 }
 
 // The left pane of Profiles and Library: a head with its controls over the rows.

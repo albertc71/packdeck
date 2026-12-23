@@ -16,6 +16,8 @@ export const nameList = (names: string[], most = names.length) => {
   const shown = names.length > most ? [...names.slice(0, most), `${names.length - most} more`] : names
   return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown[0] ?? ""
 }
+// Said wherever the window would otherwise call a pack's part inactive: with no profiles read, that is not known.
+export const ACTIVE_UNKNOWN = "Your profiles could not be read, so Packdeck cannot tell whether it is active."
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
 export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>
@@ -542,7 +544,7 @@ export function mcpStateBadgeText(mcp: McpServerRecord): string | null {
   }
   if (mcp.refused || mcp.approvalStatus === "refused") return "Refused"
   if (mcp.approvalStatus === "allowed") {
-    return mcp.effectiveActive ? "Approved · active" : "Approved · inactive"
+    return mcp.effectiveActive ? "Approved · active" : mcp.profilesUnread ? "Approved · profiles not read" : "Approved · inactive"
   }
   if (mcp.approvalStatus === "changed") return "Changed · re-approve"
   if (mcp.approvalStatus === "still-active") return "Still active"

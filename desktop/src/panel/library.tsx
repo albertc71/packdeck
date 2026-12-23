@@ -18,7 +18,7 @@ import { ClearFilters, FilterSelect } from "./skill-filters"
 import { ContentsSummary } from "./contents-summary"
 
 export function Library() {
-  const { state, set, packs, installed, profiles, packFor, enabled, actions } = usePanel()
+  const { state, set, packs, installed, profiles, profilesError, packFor, enabled, actions } = usePanel()
   // With no agent found there is no agent to be off for, so a library skill counts by its saved switch, which its main
   // switch shows. With every agent switched off in Plugins no switch is saved, and an installed folder saves none.
   const hasOverride = React.useCallback((pack: string, skill: Skill) => enabled.agents.length
@@ -80,7 +80,7 @@ export function Library() {
                   onSelect={() => set({ pack: q.id, confirmPack: "" })}
                 >
                   {sw.total > 0 ? (
-                    <PanelSwitch checked={sw.checked} allowedOnly={!q.id.startsWith("installed:") && sw.checked && sw.activeCount === 0} label={`Switch ${title}`} disabled={state.busy} onChange={() => actions.togglePack(q.id, !sw.checked)} />
+                    <PanelSwitch checked={sw.checked} allowedOnly={!q.id.startsWith("installed:") && sw.checked && sw.activeCount === 0} profilesUnread={Boolean(profilesError)} label={`Switch ${title}`} disabled={state.busy} onChange={() => actions.togglePack(q.id, !sw.checked)} />
                   ) : null}
                 </Row>
               )
@@ -105,7 +105,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
   skills: Skill[]
   switchInfo: ReturnType<typeof packSwitchState>
 }) {
-  const { state, set, run, labels, profiles, target, memberSkills, enabled, installed, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts, partsError } = usePanel()
+  const { state, set, run, labels, profiles, profilesError, target, memberSkills, enabled, installed, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts, partsError } = usePanel()
   const busy = state.busy
   // Only the rows on screen are read; another pack, search or view replaces the list, and Refresh, Scan or Add
   // reads them afresh.
@@ -137,7 +137,8 @@ function PackDetail({ pack: p, skills, switchInfo }: {
         </Button>
       </Note>
     )
-  } else {
+  } else if (profilesError) add = <Note>Your profiles could not be read.</Note>
+  else {
     add = (
       <Note>
         Create a profile to add skills from this pack.
@@ -171,7 +172,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
           {switchInfo.total > 0 ? (
             <div className="flex max-w-full items-center gap-2">
               <Badge className="h-auto min-w-0 shrink whitespace-normal" variant={switchInfo.leftOut ? "warning" : switchInfo.checked && (p.id.startsWith("installed:") || activePack) ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
-              <PanelSwitch checked={switchInfo.checked} allowedOnly={!p.id.startsWith("installed:") && switchInfo.checked && !activePack} label={`Switch ${title}`} disabled={busy} onChange={() => actions.togglePack(p.id, !switchInfo.checked)} />
+              <PanelSwitch checked={switchInfo.checked} allowedOnly={!p.id.startsWith("installed:") && switchInfo.checked && !activePack} profilesUnread={Boolean(profilesError)} label={`Switch ${title}`} disabled={busy} onChange={() => actions.togglePack(p.id, !switchInfo.checked)} />
             </div>
           ) : null}
         </div>
@@ -243,7 +244,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">
                       <div className="flex items-center justify-end gap-1.5">
                         <SharedSwitchBadge pack={p.id} name={s.name} copies={switchedCopies(p, s.name)} reach={reach} />
-                        <PanelSwitch checked={isOn} allowedOnly={library && isOn && !activeSkill} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), p.id, reach)} disabled={busy || locked.length > 0 || (noReader && !folder!.quarantined)} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
+                        <PanelSwitch checked={isOn} allowedOnly={library && isOn && !activeSkill} profilesUnread={Boolean(profilesError)} label={switchLabel(`Switch ${s.name}`, switchedCopies(p, s.name), p.id, reach)} disabled={busy || locked.length > 0 || (noReader && !folder!.quarantined)} onChange={() => actions.toggleSkill(p.id, s.name, s.relativePath)} />
                       </div>
                     </TableCell>
                   </TableRow>

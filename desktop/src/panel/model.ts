@@ -377,6 +377,7 @@ export type CatalogSkill = {
   isSymlink: boolean
   canToggle: boolean
   isOn: boolean
+  // Left out for a library skill while the profiles could not be read, which profiles null tells buildCatalogSkills.
   activeInProfile?: boolean
   omissions?: (SkillOmission & { profile: string })[]
   missingFor?: HarnessId[]
@@ -439,7 +440,7 @@ export function buildCatalogSkills(
   tagsMap: Record<string, string[]>,
   labels: Record<string, string> = HARNESS_LABELS,
   crew: Snapshot["crew"] = undefined,
-  profiles: Profile[] = [],
+  profiles: Profile[] | null = [],
 ): CatalogSkill[] {
   const out: CatalogSkill[] = []
   const packMap = new Map(packs.map((p) => [p.id, p]))
@@ -535,7 +536,7 @@ export function buildCatalogSkills(
         isSymlink: Boolean(skill.isSymlink),
         canToggle: !pack.libraryOnly && !skill.system,
         isOn,
-        ...(isOn ? profileActivity(profiles, skill) : { activeInProfile: false }),
+        ...(profiles ? (isOn ? profileActivity(profiles, skill) : { activeInProfile: false }) : { activeInProfile: undefined }),
         hasExternalOff: grokSettings === "off-external",
         tags: tagsMap[key] ?? [],
         copies: switchedCopies(pack, skill.name),

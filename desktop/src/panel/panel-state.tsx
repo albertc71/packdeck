@@ -1051,8 +1051,8 @@ function usePanelState() {
   }, [state.data?.dedupe, installed, unopened, switchesError, profilesError, stateError])
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
-    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profiles)
-  }, [packs, installed, enabled, tags, labels, crew, profiles])
+    return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profilesError ? null : profiles)
+  }, [packs, installed, enabled, tags, labels, crew, profiles, profilesError])
   const getSkillDuplicates = React.useMemo(() => {
     let map: Map<string, DuplicateStatus> | undefined
     return () => {
@@ -1146,7 +1146,7 @@ function usePanelState() {
     },
     openProfile: (name: string) => set({ view: "profiles", profileOpen: name, selected: name, target: name, reader: null, create: false, confirmPack: "", confirmRestore: false }),
     addMember: (pack: string, skill?: string, relativePath?: string) => {
-      if (!target) { set({ error: "Create a profile first to add skills." }); return }
+      if (!target) { set({ error: profilesError ? "Your profiles could not be read." : "Create a profile first to add skills." }); return }
       const p = packFor(pack)
       const what = skill ?? (p ? packTitle(p) : pack)
       void run(
