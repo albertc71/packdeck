@@ -128,8 +128,9 @@ test("whether a skill's SKILL.md is a file or a link to one that exists, every s
 // All off publishes the skill's plain files, nothing from the place another link than SKILL.md leads to, and names each
 // such link once. Every combination of the eight things a name in the folder can be, at the top or in a subfolder, beside
 // another link or not, with SKILL.md and the skill's folder plain or linked. Each switch meets every one of the eight, as
-// the name turns into the next one before each switch.
-test("each switch and All off publishes a skill's plain files, nothing from a link other than SKILL.md, and names each such link once", (t) => {
+// the name turns into the next one before each switch. Anything named .git, node_modules, .trash or .staging is outside the
+// rule and not tried: it is left out and not named, linked or not.
+test("each switch and All off publishes a skill's plain files, nothing from a link other than SKILL.md, and names each such link once, apart from the names it always skips", (t) => {
   const root = scratchFolder(t, "packdeck-linked-files-");
   const links = canLinkFiles(t, root);
   const homes = defaultHomes(root);
