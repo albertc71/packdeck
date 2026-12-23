@@ -69,6 +69,7 @@ export type InstalledSkill = {
   states: HarnessSkillState[]
   quarantined: boolean
   linkedBy?: string[]
+  unreadable?: string
 }
 export type CustomSkillRoot = { id: string; path: string }
 
@@ -101,7 +102,7 @@ export type Snapshot = {
   partSummaries?: PartItem[]
   mcpStashError?: string
   commands?: SlashCommandRecord[]
-  dedupe?: DedupeReport
+  dedupe?: Omit<DedupeReport, "harnesses">
   drift?: SnapshotDrift
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
@@ -411,7 +412,7 @@ export function buildCatalogSkills(
     // Including pack.skills here would serialize all siblings for every copy.
     const { pack, skill, installed, ...fields } = item
     const badge = crew?.badges[item.key]
-    const signature = JSON.stringify([fields, badge, pack.builtWithAi, installed?.relativePath, Boolean(installed), skill.studioKey, item.states.map((state) => labels[state.harness])])
+    const signature = JSON.stringify([fields, badge, pack.builtWithAi, installed?.relativePath, Boolean(installed), installed?.unreadable, skill.studioKey, item.states.map((state) => labels[state.harness])])
     const searchText = [item.name, item.folderName, item.packId, item.packTitle, item.sourceLabel, item.compactPath, ...item.tags, ...item.harnesses, ...item.harnesses.map((id) => labels[id])]
       .join(" ").toLowerCase()
     out.push({ ...item, crew: badge, signature, searchText })

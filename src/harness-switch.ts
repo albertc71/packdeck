@@ -234,7 +234,7 @@ export function harnessSkills(homes: Homes, binding: Binding) {
   if (skills.length > 256) throw refuse(`${binding.name} holds more than 256 skills`);
   return skills.map((skill) => ({
     name: skill.name, directory: skill.directory,
-    problem: skill.isSymlink ? "linked skill folder" : skills.filter((other) => other.name.toLowerCase() === skill.name.toLowerCase()).length > 1 ? "two skills share this name" : null,
+    problem: skill.unreadable ? "SKILL.md could not be read" : skill.isSymlink ? "linked skill folder" : skills.filter((other) => other.name.toLowerCase() === skill.name.toLowerCase()).length > 1 ? "two skills share this name" : null,
   }));
 }
 

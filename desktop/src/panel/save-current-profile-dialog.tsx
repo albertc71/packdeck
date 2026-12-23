@@ -28,6 +28,7 @@ const OMISSION_LABELS: Record<CurrentStateOmittedItem["reason"], string> = {
   "unsupported-subagent": "Local subagent",
   "unsupported-command": "Local command",
   "unapproved-part": "Not approved",
+  "unreadable-skill": "Unreadable",
 }
 
 function defaultCaptureName(existing: string[]): string {

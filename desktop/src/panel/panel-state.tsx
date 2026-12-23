@@ -2,6 +2,7 @@ import * as React from "react"
 import { AgentContext, harnessIconKeyFromPackId, type AgentIdentity } from "@/components/harness-icons"
 import type { PermissionAsk } from "../../../src/types.ts"
 import { HARNESSES } from "../../../src/harness-registry"
+import { createSnapshotHolder } from "../../../src/snapshot-parts"
 import { joinNotices } from "./notice-rule"
 import { flushSync } from "react-dom"
 
@@ -359,6 +360,15 @@ function usePanelState() {
   currentHookRead.current = state.hookRead
   const currentData = React.useRef<State["data"]>(state.data)
   currentData.current = state.data
+  const held = React.useRef(createSnapshotHolder<Snapshot>())
+  // Every answer is taken in, even one a caller then drops, so the next is asked for from the newest version held.
+  const requestSnapshot = React.useCallback(async (): Promise<Snapshot> => {
+    const current = held.current.take(await request("packdeck.snapshot", { since: held.current.since() }))
+    if (current) return current
+    const full = held.current.take(await request("packdeck.snapshot", { since: null }))
+    if (!full) throw new Error("Packdeck could not read the whole library. Press Refresh to try again.")
+    return full
+  }, [])
   const hasSnapshot = React.useRef(false)
   hasSnapshot.current = state.data !== null
   const writeEpoch = React.useRef(0)
@@ -443,7 +453,7 @@ function usePanelState() {
       const result = report(value, state.data?.agents)
       done.notice = result.notice
       done.reload = result.reload
-      done.data = await request("packdeck.snapshot")
+      done.data = await requestSnapshot()
       if (done.data?.partSummaries) {
         done.parts = done.data.partSummaries
         done.partsError = ""
@@ -482,7 +492,7 @@ function usePanelState() {
         scheduleWatchRefreshRef.current()
       }
     }
-  }, [set, state.data, readOpenInspectorPatch])
+  }, [set, state.data, readOpenInspectorPatch, requestSnapshot])
   // Reader requests stay outside the write lock and never mix with a running write. When idle, opening the inspector
   // refreshes snapshot/drafts after showing the file so outside CLI switches are picked up before an inspector write;
   // writeEpoch and refreshSeq drop superseded, closed, or mid-write refreshes without dispatching wasted IPCs.
@@ -508,7 +518,7 @@ function usePanelState() {
         if (!shouldRefresh) return
         if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
         try {
-          const data = await request("packdeck.snapshot")
+          const data = await requestSnapshot()
           if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
           const drafts = await request("packdeck.draft.list")
           if (busy.current || writeEpoch.current !== epoch || refreshSeq.current !== rSeq) return
@@ -532,7 +542,7 @@ function usePanelState() {
         })
       },
     )
-  }, [set])
+  }, [set, requestSnapshot])
   React.useLayoutEffect(() => {
     if (state.busy || !focus.current) return
     const { node, key } = focus.current
@@ -554,7 +564,7 @@ function usePanelState() {
     const stillValid = () => !busy.current && writeEpoch.current === epoch && watchSeq.current === wSeq
     try {
       const shouldForget = watchNeedsDescForget.current
-      const data = await request("packdeck.snapshot") as Snapshot
+      const data = await requestSnapshot()
       if (!stillValid()) return
       const drafts = await request("packdeck.draft.list") as DraftSummary[]
       if (!stillValid()) return
@@ -579,7 +589,7 @@ function usePanelState() {
         scheduleWatchRefreshRef.current()
       }
     }
-  }, [forgetDescriptions, readOpenInspectorPatch])
+  }, [forgetDescriptions, readOpenInspectorPatch, requestSnapshot])
   const scheduleWatchRefresh = React.useCallback(() => {
     if (watchTimer.current !== null) clearTimeout(watchTimer.current)
     watchTimer.current = setTimeout(() => {
@@ -701,9 +711,9 @@ function usePanelState() {
     ...(state.plan.current?.messages ?? []).flatMap((m) => m.route ? [{ at: m.at, route: m.route }] : [])]
     .sort((a, b) => b.at - a.at).map(({ route }) => route))]
   const profiles = state.data?.profiles ?? []
-  const bindings = React.useMemo(() => state.data?.bindings ?? [], [state.data])
+  const bindings = React.useMemo(() => state.data?.bindings ?? [], [state.data?.bindings])
   const bindingsError = state.data?.bindingsError ?? ""
-  const agents = React.useMemo<AgentIdentity[]>(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data])
+  const agents = React.useMemo<AgentIdentity[]>(() => (state.data?.agents ?? HARNESSES.filter((agent) => agent.id !== "custom")).map((agent) => ({ ...agent, paused: state.data?.pluginsOff?.includes(`agent:${agent.id}`) })), [state.data?.agents, state.data?.pluginsOff])
   // Rows take the labels as a property, so they keep one identity until an agent's name changes.
   const named = JSON.stringify(agents.map((agent) => [agent.id, agent.short]))
   const labels = React.useMemo<Record<string, string>>(() => Object.fromEntries([...HARNESSES.map((agent) => [agent.id, agent.short]), ...JSON.parse(named)]), [named])
@@ -711,21 +721,23 @@ function usePanelState() {
     const id = harnessIconKeyFromPackId(pack.id, agents)
     const agent = id && agents.find((agent) => agent.id === id)
     return id ? { ...pack, sourceHarness: id, agent: agent || undefined } : pack
-  }), [state.data, agents])
-  const installed = React.useMemo(() => state.data?.installed ?? [], [state.data])
+  }), [state.data?.packs, agents])
+  const installed = React.useMemo(() => state.data?.installed ?? [], [state.data?.installed])
   const packMap = React.useMemo(() => new Map(packs.map((pack) => [pack.id, pack])), [packs])
   const packFor = (id: string) => packMap.get(id)
   const profileFor = (name: string) => profiles.find((p) => p.name === name)
   // The profile Library and the Reader add to: the chosen one, else the selected one, else the first.
   const target = profileFor(state.target) ?? profileFor(state.selected) ?? profiles[0]
   const memberSkills = (p: Profile) => p.members.flatMap((m) => (!m.kind || m.kind === "skill") ? (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name) : [])
-  const enabled = React.useMemo(() => indexSkillSwitches(state.data, packMap), [state.data, packMap])
-  const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data])
+  const enabled = React.useMemo(() => indexSkillSwitches(state.data, packMap),
+    // The parts it reads: a snapshot that leaves them alone keeps the index, and with it every list built from it.
+    [state.data?.pluginsOff, state.data?.agents, state.data?.packs, state.data?.installed, state.data?.switches, state.data?.grokSkillsOff, packMap])
+  const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data?.tags])
   const crew = state.data?.crew
-  const hooks = React.useMemo(() => state.data?.hooks ?? [], [state.data])
-  const subagents = React.useMemo(() => state.data?.subagents ?? [], [state.data])
-  const mcpServers = React.useMemo(() => state.data?.mcpServers ?? [], [state.data])
-  const commands = React.useMemo(() => state.data?.commands ?? [], [state.data])
+  const hooks = React.useMemo(() => state.data?.hooks ?? [], [state.data?.hooks])
+  const subagents = React.useMemo(() => state.data?.subagents ?? [], [state.data?.subagents])
+  const mcpServers = React.useMemo(() => state.data?.mcpServers ?? [], [state.data?.mcpServers])
+  const commands = React.useMemo(() => state.data?.commands ?? [], [state.data?.commands])
   const parts = state.parts
   const partsError = state.partsError
   const dedupe = state.data?.dedupe

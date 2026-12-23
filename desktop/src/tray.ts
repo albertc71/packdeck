@@ -1,3 +1,4 @@
+import { createSnapshotHolder } from "../../src/snapshot-parts.ts";
 import path from "node:path";
 
 export interface TrayProfile {
@@ -145,14 +146,18 @@ export interface TrayControllerHost {
 // ConfirmOff, error reporting, reload notices, and write serialization live in one place.
 export function createTrayController(host: TrayControllerHost) {
   let snapshot: TraySnapshot | null = null;
+  const held = createSnapshotHolder<Partial<TraySnapshot>>();
   const pending: TrayCommand[] = [];
 
-  const updateSnapshot = (value: unknown) => {
-    if (!value || typeof value !== "object") return;
-    const candidate = value as Partial<TraySnapshot>;
-    if (!Array.isArray(candidate.profiles)) return;
+  // False when the answer builds on a version the tray does not hold, so the full snapshot must be asked for.
+  const updateSnapshot = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return true;
+    const candidate = held.take(value);
+    if (!candidate) return false;
+    if (!Array.isArray(candidate.profiles)) return true;
     snapshot = candidate as TraySnapshot;
     host.onMenuChange();
+    return true;
   };
 
   const dispatch = (command: TrayCommand) => {

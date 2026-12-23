@@ -242,7 +242,10 @@ else {
     ipcMain.handle("packdeck:request", async (event, name: unknown, input: unknown) => {
       if (!isFromPanel(event)) return { ok: false, message: "Unknown sender" };
       const answer = await requests.request(name, input);
-      if (name === "packdeck.snapshot" && answer.ok) trayController.updateSnapshot(answer.value);
+      if (name === "packdeck.snapshot" && answer.ok && !trayController.updateSnapshot(answer.value)) {
+        // Not awaited, so the panel's own answer never waits for the tray's.
+        void requests.request(name, { since: null }).then((full) => { if (full.ok) trayController.updateSnapshot(full.value); });
+      }
       return answer;
     });
     ipcMain.handle(TRAY_TAKE_PENDING_CHANNEL, (event) => {
