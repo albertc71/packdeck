@@ -79,7 +79,7 @@ function skillBatch(items: Picked<"skills">, all: LibraryEntry[], selected: Set<
   if (otherCopies) notes.push({ text: `Also switches ${otherCopies === 1 ? "1 copy" : `${otherCopies} copies`} not selected: library skills switch every copy with their name in their pack.` })
   if (reached.size) notes.push({ text: `Also switches ${count(reached.size, "other skill")} for ${named(reachedAgents)}, which switch by skill name or folder.` })
   if (heldOff) notes.push({ text: `${count(heldOff, "selected skill")} ${heldOff === 1 ? "stays" : "stay"} off for ${named(heldAgents)} after Turn on: ${heldReason} ${heldOff === 1 ? "it" : "them"} off.` })
-  if (skipped > 0) notes.push({ quiet: true, text: `${count(skipped, "library skill")} skipped. Allow this in Settings, Switch many library skills.` })
+  if (skipped > 0) notes.push({ quiet: true, text: `${count(skipped, "library skill")} skipped. Allow this in Settings, Batch switch library skills.` })
   const some = installedTargets.length > 0 || libraryTargets.length > 0
   return {
     on: some || restoreTargets.length ? () => actions.toggleSkillsBatch([...installedTargets, ...restoreTargets, ...unreadTargets], libraryTargets, true) : null,

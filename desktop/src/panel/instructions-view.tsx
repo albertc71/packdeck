@@ -5,12 +5,12 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { FileIcon, GitCompareIcon, InfoIcon, LockIcon, TriangleAlertIcon } from "@/components/icons"
+import { FileIcon, GitCompareIcon, InfoIcon, TriangleAlertIcon } from "@/components/icons"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
+import { Empty, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
@@ -18,14 +18,14 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { oldAgentNames } from "../../../src/harness-registry"
 import type { DriftStatus, InstructionDriftPair, InstructionFileRecord, InstructionsDriftReport } from "../../../src/instructions-drift"
 import { SideBySideTable, SideBySideWhole } from "./diff-view"
-import { request } from "./model"
+import { count, request } from "./model"
 import { usePanel } from "./panel-state"
 
 const DRIFT_BADGE: Record<DriftStatus, { label: string; variant: "warning" | "brand" | "success" | "secondary" }> = {
-  drifted: { label: "Drifted", variant: "warning" },
-  "endings-only": { label: "Line endings", variant: "brand" },
-  identical: { label: "Identical", variant: "success" },
-  "shared-symlink": { label: "Shared symlink", variant: "secondary" },
+  drifted: { label: "Different", variant: "warning" },
+  "endings-only": { label: "Only line endings differ", variant: "brand" },
+  identical: { label: "Same", variant: "success" },
+  "shared-symlink": { label: "One file", variant: "secondary" },
 }
 
 function formatBytes(bytes: number): string {
@@ -40,25 +40,25 @@ function DriftDiffPanel({ pair }: { pair: InstructionDriftPair }) {
     <Card size="sm" data-drift-panel={pair.id} className="shrink-0 gap-0 overflow-hidden p-0">
       <div className="flex flex-wrap items-center gap-2 border-b bg-surface px-3 py-2 text-xs">
         <GitCompareIcon className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="font-mono text-[11px] font-semibold break-all">{pair.leftPath}</span>
-        <span className="text-muted-foreground">vs</span>
-        <span className="font-mono text-[11px] font-semibold break-all">{pair.rightPath}</span>
+        <span className="font-mono text-xs font-semibold break-all">{pair.leftPath}</span>
+        <span className="text-muted-foreground">and</span>
+        <span className="font-mono text-xs font-semibold break-all">{pair.rightPath}</span>
         <Badge variant={meta.variant}>{meta.label}</Badge>
         <Badge variant="outline" className="tabular-nums">{`${pair.similarity}% similar`}</Badge>
         {pair.status !== "identical" && pair.status !== "shared-symlink" ? (
-          <span className="ml-auto font-mono text-[11px] text-muted-foreground tabular-nums">
-            {`+${pair.addedLines} / -${pair.removedLines} lines`}
+          <span className="ml-auto font-mono text-xs text-muted-foreground tabular-nums">
+            {`+${pair.addedLines} −${pair.removedLines} lines`}
           </span>
         ) : null}
       </div>
 
       {pair.status === "shared-symlink" ? (
         <div className="px-3 py-2.5 text-xs text-muted-foreground">
-          Both paths resolve to the same canonical file on disk via symlink. There is no drift between them.
+          One is a link to the other, so they always match.
         </div>
       ) : pair.status === "identical" ? (
         <div className="px-3 py-2.5 text-xs text-muted-foreground">
-          Both files have identical UTF-8 bytes ({pair.sameLines} lines).
+          Both files hold exactly the same {pair.sameLines} lines.
         </div>
       ) : (
         <>
@@ -69,7 +69,7 @@ function DriftDiffPanel({ pair }: { pair: InstructionDriftPair }) {
           ) : null}
           {pair.frontmatterOnly ? (
             <div className="border-b bg-brand-soft/60 px-3 py-1.5 text-xs text-brand-foreground">
-              Only YAML frontmatter differs; rule bodies match.
+              Only the settings at the top differ. The text matches.
             </div>
           ) : null}
           {pair.rows ? (
@@ -104,31 +104,31 @@ function FileRow({ file }: { file: InstructionFileRecord }) {
     <TableRow data-instruction-file={file.id}>
       <TableCell className="min-w-[180px] align-top">
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="font-mono text-[11.5px] font-medium text-foreground break-all">{file.displayPath}</span>
+          <span className="font-mono text-xs font-medium text-foreground break-all">{file.displayPath}</span>
           {file.isSymlink ? (
-            <Badge variant="outline" title={file.symlinkTarget ? `Points to ${file.symlinkTarget}` : "Symbolic link"} className="h-4 px-1 text-[10px]">
-              symlink
+            <Badge variant="outline" title={file.symlinkTarget ? `Points to ${file.symlinkTarget}` : "Symbolic link"} className="h-5 px-1.5 text-xs font-normal">
+              Link
             </Badge>
           ) : null}
         </div>
         {file.frontmatter?.description ? (
-          <div className="mt-0.5 text-[11px] text-muted-foreground">{file.frontmatter.description}</div>
+          <div className="mt-0.5 text-xs text-muted-foreground">{file.frontmatter.description}</div>
         ) : null}
         {fmBits.length > 0 ? (
-          <div className="mt-0.5 font-mono text-[10.5px] text-muted-foreground break-all">{fmBits.join(" · ")}</div>
+          <div className="mt-0.5 font-mono text-xs text-muted-foreground break-all">{fmBits.join(" · ")}</div>
         ) : null}
         {file.overriddenBy ? (
-          <div className="mt-0.5 text-[11px] text-muted-foreground">{`Replaced by ${file.overriddenBy}; not counted in tool totals.`}</div>
+          <div className="mt-0.5 text-xs text-muted-foreground">{`${file.overriddenBy} replaces it, so no agent reads it.`}</div>
         ) : null}
         {file.warnings.length > 0 ? (
-          <div className="mt-1 flex flex-col gap-0.5 text-[11px] text-warning-foreground">
+          <div className="mt-1 flex flex-col gap-0.5 text-xs text-warning-foreground">
             {file.warnings.map((w, idx) => <span key={idx}>{w}</span>)}
           </div>
         ) : null}
       </TableCell>
       <TableCell className="align-top">
-        <Badge variant={file.category === "global-instruction" ? "brand" : "secondary"} className="h-5 text-[10.5px] whitespace-nowrap">
-          {file.category === "global-instruction" ? "Global" : "Rule"}
+        <Badge variant={file.category === "global-instruction" ? "brand" : "secondary"} className="h-5 text-xs whitespace-nowrap">
+          {file.category === "global-instruction" ? "Every project" : "Rule"}
         </Badge>
       </TableCell>
       <TableCell className="min-w-[140px] align-top">
@@ -137,20 +137,20 @@ function FileRow({ file }: { file: InstructionFileRecord }) {
             <Badge
               variant="outline"
               title={`Replaced by ${file.overriddenBy}`}
-              className="h-5 px-1.5 text-[10.5px] font-normal text-muted-foreground whitespace-nowrap"
+              className="h-5 px-1.5 text-xs font-normal text-muted-foreground whitespace-nowrap"
             >
-              Overridden
+              Replaced
             </Badge>
           ) : file.loadedBy.length === 0 ? (
-            <Badge variant="outline" className="h-5 px-1.5 text-[10.5px] font-normal text-muted-foreground whitespace-nowrap">
-              Not loaded
+            <Badge variant="outline" className="h-5 px-1.5 text-xs font-normal text-muted-foreground whitespace-nowrap">
+              No agent
             </Badge>
           ) : file.loadedBy.map((tool) => (
             <Badge
               key={tool.id + ":" + (tool.note ?? "")}
               variant="outline"
               title={tool.note ?? tool.label}
-              className="h-5 gap-1 px-1.5 text-[10.5px] font-normal whitespace-nowrap"
+              className="h-5 gap-1 px-1.5 text-xs font-normal whitespace-nowrap"
             >
               {tool.id !== "agents" ? <HarnessIcon harness={tool.id} className="size-3 shrink-0" /> : null}
               <span>{tool.label}</span>
@@ -158,7 +158,7 @@ function FileRow({ file }: { file: InstructionFileRecord }) {
           ))}
         </div>
       </TableCell>
-      <TableCell className="text-right align-top font-mono text-[11.5px] whitespace-nowrap tabular-nums">
+      <TableCell className="text-right align-top font-mono text-xs whitespace-nowrap tabular-nums">
         {missing ? (
           <span className="text-muted-foreground">—</span>
         ) : !file.readable ? (
@@ -166,17 +166,17 @@ function FileRow({ file }: { file: InstructionFileRecord }) {
         ) : (
           <div>
             <div>{formatBytes(file.bytes)}</div>
-            <div className="text-[10.5px] text-muted-foreground">{`~${file.estimatedTokens.toLocaleString()} tok`}</div>
+            <div className="text-xs text-muted-foreground">{`about ${file.estimatedTokens.toLocaleString()} tokens`}</div>
           </div>
         )}
       </TableCell>
       <TableCell className="text-right align-top whitespace-nowrap">
         {missing ? (
-          <Badge variant="outline" className="h-5 text-[10.5px] text-muted-foreground">Missing</Badge>
+          <Badge variant="outline" className="h-5 text-xs text-muted-foreground">No file</Badge>
         ) : !file.readable ? (
-          <Badge variant="warning" className="h-5 text-[10.5px]">Unreadable</Badge>
+          <Badge variant="warning" className="h-5 text-xs">Unreadable</Badge>
         ) : (
-          <Badge variant="success" className="h-5 text-[10.5px]">{`${file.lines} lines`}</Badge>
+          <span className="font-mono text-xs tabular-nums">{file.lines}</span>
         )}
       </TableCell>
     </TableRow>
@@ -242,58 +242,23 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
   )
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 px-[18px] py-3">
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-surface px-3 py-2">
-        <Badge variant="outline" className="gap-1 text-[11px]">
-          <LockIcon className="size-3" />
-          Read-only
-        </Badge>
-        <div className="min-w-0 flex-1 text-xs text-muted-foreground">
-          Shows which coding tool loads each instruction file, exact UTF-8 byte weight, heuristic token estimate (bytes ÷ 4), and side-by-side drift. Hand-written user files are never edited.
-        </div>
-      </div>
+    <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
+      <div className="mx-auto flex min-h-full w-full max-w-[900px] flex-col gap-3 px-8 pb-12 max-[700px]:pr-4">
+      <p className="text-[13px] text-muted-foreground">These files tell your agents how to work. Packdeck only reads them and never edits one.</p>
 
       {error ? (
         <Alert variant="destructive">
           <TriangleAlertIcon className="size-4" />
-          <AlertDescription>{`Could not inspect instruction files: ${error}`}</AlertDescription>
+          <AlertDescription>{`Packdeck could not read the instruction files: ${error}`}</AlertDescription>
         </Alert>
       ) : null}
 
       {loading && !data ? (
         <div className="m-auto flex items-center gap-2 py-12 text-sm text-muted-foreground">
-          <Spinner />Inspecting instruction files and rules…
+          <Spinner />Reading instruction files…
         </div>
       ) : data ? (
         <>
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="secondary" className="tabular-nums">{`${data.summary.globalFound}/${data.summary.globalExpected} global`}</Badge>
-            <Badge variant="secondary" className="tabular-nums">{`${data.summary.rulesFound} modular rule${data.summary.rulesFound === 1 ? "" : "s"}`}</Badge>
-            <Badge variant="outline" className="font-mono text-[11px] tabular-nums">{`${formatBytes(data.summary.totalBytes)} · ~${data.summary.totalEstimatedTokens.toLocaleString()} tok`}</Badge>
-            {data.summary.driftedPairs > 0 ? (
-              <Badge variant="warning" className="tabular-nums">{`${data.summary.driftedPairs} drifted pair${data.summary.driftedPairs === 1 ? "" : "s"}`}</Badge>
-            ) : data.summary.identicalPairs + data.summary.sharedSymlinkPairs > 0 ? (
-              <Badge variant="success" className="tabular-nums">No drift</Badge>
-            ) : null}
-          </div>
-
-          <div className="grid shrink-0 grid-cols-2 gap-2 min-[720px]:grid-cols-3 min-[1040px]:grid-cols-[repeat(auto-fit,minmax(145px,1fr))]" aria-label="Weight per coding tool">
-            {data.toolWeights.filter((w) => w.fileCount > 0 || ["claude", "codex", "grok", "antigravity", "copilot"].includes(w.id)).map((weight) => (
-              <Card key={weight.id} size="sm" className="gap-1 px-2.5 py-2">
-                <div className="flex items-center gap-1.5 text-xs font-medium">
-                  {weight.id !== "agents" ? <HarnessIcon harness={weight.id} className="size-3.5 shrink-0" /> : null}
-                  <span className="truncate">{weight.label}</span>
-                </div>
-                <div className="font-mono text-[11px] text-foreground tabular-nums">
-                  {weight.fileCount === 0 ? "0 files" : `${formatBytes(weight.bytes)} · ~${weight.estimatedTokens.toLocaleString()} tok`}
-                </div>
-                <div className="text-[10.5px] text-muted-foreground tabular-nums">
-                  {`${weight.globalCount} global · ${weight.ruleCount} rule${weight.ruleCount === 1 ? "" : "s"}`}
-                </div>
-              </Card>
-            ))}
-          </div>
-
           {data.warnings.length > 0 ? (
             <Alert variant="warning">
               <InfoIcon className="size-4" />
@@ -303,17 +268,17 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
             </Alert>
           ) : null}
 
-          <div className="flex flex-wrap items-center gap-2 border-b pb-2.5">
+          <div className="flex flex-wrap items-center gap-2">
             <NativeSelect
               aria-label="Filter instruction files by type"
               size="sm"
               value={categoryFilter}
               onChange={(e) => setCategoryFilter(e.target.value as "all" | "global-instruction" | "modular-rule")}
-              className="h-8 text-xs"
+              className="[&_select]:h-8 [&_select]:text-[13px]"
             >
               <NativeSelectOption value="all">All files</NativeSelectOption>
-              <NativeSelectOption value="global-instruction">Global instructions</NativeSelectOption>
-              <NativeSelectOption value="modular-rule">Modular rules</NativeSelectOption>
+              <NativeSelectOption value="global-instruction">For every project</NativeSelectOption>
+              <NativeSelectOption value="modular-rule">Rules</NativeSelectOption>
             </NativeSelect>
             <Button
               type="button"
@@ -321,11 +286,11 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
               size="sm"
               aria-pressed={presentOnly}
               onClick={() => setPresentOnly((v) => !v)}
-              className="h-8 text-xs"
+              className="h-8 text-[13px]"
             >
-              Present only
+              Only files that exist
             </Button>
-            <span role="status" className="ml-auto text-xs text-muted-foreground tabular-nums">
+            <span role="status" className="ml-auto text-[13px] text-muted-foreground tabular-nums">
               {`${filteredFiles.length} shown`}
             </span>
           </div>
@@ -336,8 +301,7 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
                 <EmptyMedia variant="icon" className="size-10 rounded-xl bg-brand-soft text-brand-foreground">
                   <FileIcon />
                 </EmptyMedia>
-                <EmptyTitle className="text-[14px] font-semibold">No instruction files match</EmptyTitle>
-                <EmptyDescription>Try clearing your search or filters to see expected global instruction paths.</EmptyDescription>
+                <EmptyTitle className="text-sm font-semibold">Nothing matches your search or filters.</EmptyTitle>
               </EmptyHeader>
               <Button variant="outline" size="sm" onClick={() => { setCategoryFilter("all"); setPresentOnly(false); setSearch("") }}>Clear filters</Button>
             </Empty>
@@ -348,9 +312,9 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
                   <TableRow>
                     <TableHead>File</TableHead>
                     <TableHead>Type</TableHead>
-                    <TableHead>Loaded by</TableHead>
-                    <TableHead className="text-right">Weight</TableHead>
-                    <TableHead className="text-right">Status</TableHead>
+                    <TableHead>Read by</TableHead>
+                    <TableHead className="text-right">Size</TableHead>
+                    <TableHead className="text-right">Lines</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -360,14 +324,14 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
             </div>
           )}
 
-          <section aria-label="Side-by-side drift detection" className="flex shrink-0 flex-col gap-2.5 pt-1 pb-4">
+          <section aria-label="Compare two files" className="flex shrink-0 flex-col gap-2.5 pt-2">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-sm font-semibold">Side-by-side drift detection</h2>
-              <span className="text-xs text-muted-foreground">Compares global instruction files and modular rules sharing the same filename stem.</span>
+              <h2 className="text-sm font-semibold">Compare two files</h2>
+              <span className="text-xs text-muted-foreground">{data.summary.driftedPairs ? `${data.summary.driftedPairs} ${data.summary.driftedPairs === 1 ? "pair differs" : "pairs differ"}` : data.drifts.length ? "Nothing differs" : ""}</span>
             </div>
             {data.drifts.length === 0 ? (
               <div className="rounded-lg border bg-surface px-3 py-3 text-xs text-muted-foreground">
-                Add at least two readable global instruction files (or matching rule stems across .claude/rules and .cursor/rules) to compare drift side by side.
+                There is only one file to read, so there is nothing to compare yet.
               </div>
             ) : (
               <>
@@ -377,11 +341,11 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
                     size="sm"
                     value={selectedPairId}
                     onChange={(e) => setSelectedPairId(e.target.value)}
-                    className="h-8 max-w-full min-w-[240px] flex-1 text-xs"
+                    className="max-w-full min-w-[240px] flex-1 [&_select]:h-8 [&_select]:text-[13px]"
                   >
                     {data.drifts.map((d) => (
                       <NativeSelectOption key={d.id} value={d.id}>
-                        {`[${d.scope}] ${d.leftPath} vs ${d.rightPath} — ${DRIFT_BADGE[d.status].label} (${d.similarity}%)`}
+                        {`${d.leftPath} and ${d.rightPath}: ${DRIFT_BADGE[d.status].label.toLowerCase()}`}
                       </NativeSelectOption>
                     ))}
                   </NativeSelect>
@@ -390,8 +354,29 @@ export function InstructionsView({ search, setSearch }: { search: string; setSea
               </>
             )}
           </section>
+
+          <details className="shrink-0">
+            <summary className="w-fit cursor-pointer rounded-sm text-sm font-semibold outline-none select-none focus-visible:outline-2 focus-visible:outline-brand">How much each agent reads</summary>
+            <div className="mt-2.5 grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-2" aria-label="How much each agent reads">
+              {data.toolWeights.filter((w) => w.fileCount > 0 || ["claude", "codex", "grok", "antigravity", "copilot"].includes(w.id)).map((weight) => (
+                <Card key={weight.id} size="sm" className="gap-1 px-2.5 py-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium">
+                    {weight.id !== "agents" ? <HarnessIcon harness={weight.id} className="size-3.5 shrink-0" /> : null}
+                    <span className="truncate">{weight.label}</span>
+                  </div>
+                  <div className="font-mono text-xs text-foreground tabular-nums">
+                    {weight.fileCount === 0 ? "Nothing" : `${formatBytes(weight.bytes)}, about ${weight.estimatedTokens.toLocaleString()} tokens`}
+                  </div>
+                  <div className="text-xs text-muted-foreground tabular-nums">
+                    {count(weight.fileCount, "file")}
+                  </div>
+                </Card>
+              ))}
+            </div>
+          </details>
         </>
       ) : null}
+      </div>
     </div>
   )
 }

@@ -324,7 +324,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
           <div className="flex flex-wrap items-center gap-2">
             <TerminalIcon className="size-4 shrink-0 text-brand-foreground" />
             <DialogTitle className="text-base font-semibold">Test in terminal</DialogTitle>
-            <Badge variant="secondary" className="gap-1 text-[11px]">
+            <Badge variant="secondary" className="gap-1 text-xs">
               {target.kind === "agent" ? <BotIcon className="size-3" /> : <LibraryIcon className="size-3" />}
               {targetBadge}: {targetTitle}
             </Badge>
@@ -365,7 +365,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
               <section className="flex flex-col gap-2">
                 <div className="flex items-center justify-between gap-2">
                   <Label className="text-xs font-semibold">Harness CLI</Label>
-                  <span className="text-[11px] text-muted-foreground tabular-nums">
+                  <span className="text-xs text-muted-foreground tabular-nums">
                     {detectedCount} of {harnesses.length} detected
                   </span>
                 </div>
@@ -397,7 +397,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                         <HarnessIcon harness={item.id} className="size-3.5 shrink-0" />
                         <span className="min-w-0 flex-1 truncate">
                           {item.short}
-                          {item.binary !== item.id ? <span className="ml-1 font-mono text-[10px] opacity-75">{item.binary}</span> : null}
+                          {item.binary !== item.id ? <span className="ml-1 font-mono text-xs opacity-75">{item.binary}</span> : null}
                         </span>
                         <span
                           aria-label={item.detected ? "Detected" : "Not found"}
@@ -410,13 +410,13 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
 
                 {activeHarness ? (
                   activeHarness.detected ? (
-                    <div data-testid="terminal-cli-status" className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted-foreground">
+                    <div data-testid="terminal-cli-status" className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                       <CheckCircle2Icon className="size-3.5 shrink-0 text-success" />
                       <span className="font-medium text-foreground">{activeHarness.label}</span>
-                      <code className="rounded bg-muted px-1 py-px font-mono text-[11px]">{activeHarness.binary}</code>
+                      <code className="rounded bg-muted px-1 py-px font-mono text-xs">{activeHarness.binary}</code>
                       <span>detected</span>
                       {activeHarness.binaryPath ? (
-                        <span className="truncate font-mono text-[10.5px] opacity-75" title={activeHarness.binaryPath}>
+                        <span className="truncate font-mono text-xs opacity-75" title={activeHarness.binaryPath}>
                           · {activeHarness.binaryPath}
                         </span>
                       ) : null}
@@ -463,7 +463,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                     ) : null}
                   </div>
                   {preview && !preview.cwdValid && preview.cwdError ? (
-                    <span role="alert" data-testid="terminal-cwd-error" className="text-[11px] text-destructive">
+                    <span role="alert" data-testid="terminal-cwd-error" className="text-xs text-destructive">
                       {preview.cwdError}
                     </span>
                   ) : null}
@@ -520,7 +520,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                       size="xs"
                       data-testid="terminal-reset-prompt"
                       onClick={resetPrompt}
-                      className="h-5 gap-1 px-1.5 text-[11px] text-muted-foreground"
+                      className="h-6 gap-1 px-1.5 text-xs text-muted-foreground"
                     >
                       <RotateCcwIcon className="size-3" />Reset prompt
                     </Button>
@@ -542,7 +542,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <Label htmlFor="terminal-command-input" className="text-xs font-semibold">Command preview</Label>
-                    <Badge variant={commandCustomized ? "brand" : "secondary"} className="h-4 px-1.5 text-[10px]">
+                    <Badge variant={commandCustomized ? "brand" : "secondary"} className="h-5 px-1.5 text-xs">
                       {commandCustomized ? "Edited" : "Auto-synced"}
                     </Badge>
                   </div>
@@ -554,7 +554,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                         size="xs"
                         data-testid="terminal-reset-command"
                         onClick={resetCommand}
-                        className="h-5 gap-1 px-1.5 text-[11px] text-muted-foreground"
+                        className="h-6 gap-1 px-1.5 text-xs text-muted-foreground"
                       >
                         <RotateCcwIcon className="size-3" />Reset command
                       </Button>
@@ -567,7 +567,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                         data-testid="terminal-copy-with-cwd"
                         disabled={!command.trim()}
                         onClick={() => void copyText("cwd-cmd", formatCopyCommandWithCwd(command, cwd || preview.cwd, preview.platform))}
-                        className="h-5 gap-1 px-1.5 text-[11px] text-muted-foreground"
+                        className="h-6 gap-1 px-1.5 text-xs text-muted-foreground"
                       >
                         {copiedWhich === "cwd-cmd" ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
                         {copiedWhich === "cwd-cmd" ? "Copied" : "Copy with cd"}

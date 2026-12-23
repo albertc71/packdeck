@@ -333,6 +333,9 @@ export function Settings() {
         <section className="flex flex-col gap-2">
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
+            <Setting title="Show details" detail="Show tags, sources and counts on every row in the Library.">
+              <PanelSwitch checked={state.showDetails} label="Show details" onChange={() => actions.setShowDetails(!state.showDetails)} />
+            </Setting>
             <Setting title="Talk panel" detail="Where Ask Packdeck opens when you press Ctrl+J: docked beside every view, or as a thread in Create.">
               <NativeSelect aria-label="Talk panel" size="sm" value={askPanel} disabled={busy} onChange={(e) => { const place = e.target.value; void run(() => request("packdeck.setting.askPanel", { place }), "Saving setting") }}>
                 <NativeSelectOption value="dock">Dock beside every view</NativeSelectOption>
@@ -483,7 +486,7 @@ export function Settings() {
             <Setting title="Single-skill plugin takeover" detail="Turn off the original plugin when a profile uses one of its skills separately.">
               <PanelSwitch checked={takeover} label="Single-skill plugin takeover" disabled={busy} onChange={() => void run(() => request("packdeck.setting", { enabled: !takeover }), "Saving setting")} />
             </Setting>
-            <Setting title="Batch switch library skills" detail="Include skills from library packs when you enable or disable a selection in Skills.">
+            <Setting title="Batch switch library skills" detail="Include skills from library packs when you switch several skills at once in the Library.">
               <PanelSwitch checked={batchLibrary} label="Batch switch library skills" disabled={busy} onChange={() => void run(() => request("packdeck.setting.batchLibrary", { enabled: !batchLibrary }), "Saving setting")} />
             </Setting>
             <Setting title="Take back a yes before removing a pack" detail="A set in Plugins refuses to remove a pack while a yes for its hooks or tool servers stands. Off, Apply takes the yes back as it removes the pack. Undo never gives a yes back.">

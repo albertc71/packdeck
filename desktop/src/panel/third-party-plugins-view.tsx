@@ -3,7 +3,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { InfoIcon, LockIcon, PuzzleIcon, ShieldAlertIcon, TriangleAlertIcon } from "@/components/icons"
+import { InfoIcon, PuzzleIcon, ShieldAlertIcon, TriangleAlertIcon } from "@/components/icons"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -65,7 +65,7 @@ function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; de
   }
   if (plugin.parts.mcpServers.length > 0) {
     out.push({
-      label: `${plugin.parts.mcpServers.length} MCP`,
+      label: `${plugin.parts.mcpServers.length} tool server${plugin.parts.mcpServers.length === 1 ? "" : "s"}`,
       detail: plugin.parts.mcpServers.join(", "),
       kind: "mcp",
     })
@@ -83,7 +83,6 @@ function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; de
 function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
   const badge = STATE_BADGE[plugin.state]
   const parts = partsSummaryText(plugin)
-  const overlapProfiles = [...new Set(plugin.overlaps.map((item) => item.profile))]
   return (
     <Card
       size="sm"
@@ -94,27 +93,15 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <HarnessIcon harness={plugin.agent} className="size-4 shrink-0" />
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="truncate font-semibold text-foreground">{plugin.name}</span>
-              <span className="font-mono text-[11px] text-muted-foreground break-all">{plugin.pluginId}</span>
-            </div>
-            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted-foreground">
-              <span>{plugin.agentLabel}</span>
-              {plugin.version ? <span className="font-mono text-[11px]">v{plugin.version}</span> : null}
-              {plugin.marketplace ? <span>· {plugin.marketplace}</span> : null}
-              <span>· {plugin.source}</span>
-            </div>
+            <div className="truncate text-sm font-semibold">{plugin.name}</div>
+            <div className="text-xs text-muted-foreground">{plugin.agentLabel}{plugin.version ? ` · version ${plugin.version}` : ""}</div>
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
           {plugin.packdeckTakeover ? (
-            <Badge variant="brand" title={`Taken over by Packdeck pack ${plugin.packdeckPackId ?? ""}`}>
-              Takeover
-            </Badge>
+            <Badge variant="brand" title={plugin.packdeckPackId}>Packdeck runs its skills</Badge>
           ) : plugin.origin === "packdeck-generated" ? (
-            <Badge variant="outline" title="Generated and owned by Packdeck">
-              Packdeck
-            </Badge>
+            <Badge variant="outline">Made by Packdeck</Badge>
           ) : null}
           <Badge variant={badge.variant} title={plugin.stateDetail}>
             {badge.label}
@@ -123,39 +110,24 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
       </div>
 
       {plugin.description ? (
-        <p className="text-xs leading-relaxed text-muted-foreground">{plugin.description}</p>
+        <p className="text-[13px] leading-relaxed text-muted-foreground">{plugin.description}</p>
       ) : null}
 
       {parts.length > 0 || (!plugin.unopenedFolders?.length && !plugin.installationUnknown) ? (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {parts.length > 0 ? (
-            parts.map((part) => (
-              <Badge
-                key={part.kind + ":" + part.label}
-                variant={part.kind === "mcp" ? "outline" : "secondary"}
-                title={part.kind === "mcp" ? `Server names only (env and secrets are never shown): ${part.detail}` : part.detail}
-                className="h-5 px-2 text-[11px] font-normal"
-              >
-                {part.kind === "mcp" ? `${part.label}: ${part.detail}` : part.label}
-              </Badge>
-            ))
-          ) : (
-            <span className="text-[11.5px] text-muted-foreground">No contributed parts detected.</span>
-          )}
-        </div>
+        <p className="text-xs text-muted-foreground">{parts.length ? parts.map((part) => part.kind === "mcp" ? `${part.label} (${part.detail})` : part.label).join(" · ") : "Packdeck found nothing inside it."}</p>
       ) : null}
 
       {plugin.overlaps.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-warning-border bg-warning-soft px-2.5 py-1.5 text-[11.5px] text-warning-foreground">
+        <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-warning-border bg-warning-soft px-2.5 py-1.5 text-xs text-warning-foreground">
           <TriangleAlertIcon className="size-3.5 shrink-0" />
-          <span className="font-medium">Overlaps Packdeck profile{overlapProfiles.length === 1 ? "" : "s"}:</span>
+          <span className="font-medium">Your profiles have some of it too:</span>
           {plugin.overlaps.map((item, idx) => (
             <Badge
               key={`${item.profile}:${item.kind}:${item.name}:${idx}`}
               variant="outline"
-              className="h-5 border-warning-border bg-background/80 px-1.5 font-mono text-[10.5px] font-normal text-foreground"
+              className="h-5 border-warning-border bg-background/80 px-1.5 text-xs font-normal text-foreground"
             >
-              {item.profile}{item.profileOn ? " (on)" : " (off)"} · {item.kind}: {item.name}
+              {item.profile}{item.profileOn ? " (on)" : " (off)"}: {item.name}
             </Badge>
           ))}
         </div>
@@ -165,7 +137,7 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
         <div
           role="region"
           aria-label={`Warnings for ${plugin.name}`}
-          className="flex flex-col gap-1 rounded-md border border-warning-border bg-warning-soft/60 px-2.5 py-1.5 text-[11.5px] text-warning-foreground"
+          className="flex flex-col gap-1 rounded-md border border-warning-border bg-warning-soft/60 px-2.5 py-1.5 text-xs text-warning-foreground"
         >
           {plugin.warnings.map((warning, idx) => (
             <div key={idx} className="flex items-start gap-1.5">
@@ -176,13 +148,15 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
         </div>
       ) : null}
 
-      <details className="text-[11.5px] text-muted-foreground">
-        <summary className="cursor-pointer select-none hover:text-foreground">Details</summary>
+      <details className="text-xs text-muted-foreground">
+        <summary className="w-fit cursor-pointer rounded-sm outline-none select-none hover:text-foreground focus-visible:outline-2 focus-visible:outline-brand">Details</summary>
         <div className="mt-2 flex flex-col gap-1.5 rounded-md border bg-surface px-2.5 py-2">
           <div><span className="font-medium text-foreground">State:</span> {plugin.stateDetail}</div>
+          <div><span className="font-medium text-foreground">Id:</span> <span className="font-mono break-all">{plugin.pluginId}</span></div>
+          <div><span className="font-medium text-foreground">From:</span> {[plugin.marketplace, plugin.source].filter(Boolean).join(" · ")}</div>
           <div>
-            <span className="font-medium text-foreground">Path:</span>{" "}
-            <span className="font-mono text-[11px] break-all">{plugin.installPath ?? (plugin.installationUnknown ? "Could not check" : "Not recorded on disk")}</span>
+            <span className="font-medium text-foreground">Folder:</span>{" "}
+            <span className="font-mono text-xs break-all">{plugin.installPath ?? (plugin.installationUnknown ? "Could not check" : "The agent does not say")}</span>
           </div>
           {plugin.unopenedFolders?.length ? (
             <div className="flex flex-col gap-0.5">
@@ -190,7 +164,7 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
               <ul className="flex flex-col gap-0.5">
                 {plugin.unopenedFolders.map((folder) => (
                   <li key={folder.path} className="[overflow-wrap:anywhere]">
-                    <span className="font-mono text-[11px] text-foreground">{folder.path}</span>{" "}
+                    <span className="font-mono text-xs text-foreground">{folder.path}</span>{" "}
                     <span>{`(${folderErrorReason(folder.code)})`}</span>
                   </li>
                 ))}
@@ -208,8 +182,8 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
               {parts.map((part) => (
                 <div key={`detail:${part.kind}:${part.label}`}>
                   <span className="font-medium text-foreground">{part.label}:</span>{" "}
-                  <span className="font-mono text-[11px] break-words">{part.detail}</span>
-                  {part.kind === "mcp" ? <span className="ml-1 text-muted-foreground">(names only; env/secrets omitted)</span> : null}
+                  <span className="font-mono text-xs break-words">{part.detail}</span>
+                  {part.kind === "mcp" ? <span className="ml-1 text-muted-foreground">(names only)</span> : null}
                 </div>
               ))}
             </div>
@@ -290,46 +264,30 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-3 px-[18px] py-3">
-      <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-surface px-3 py-2">
-        <Badge variant="outline" className="gap-1 text-[11px]">
-          <LockIcon className="size-3" />
-          Read-only
-        </Badge>
-        <div className="min-w-0 flex-1 text-xs text-muted-foreground">
-          {`Lists installed native plugins across Claude Code, Codex, ${agentName("grok")}, and Antigravity.`} Packdeck never runs any agent install command and never shows or returns MCP secret values.
-        </div>
-      </div>
+    <div className="min-h-0 flex-1 overflow-auto [scrollbar-gutter:stable]">
+      <div className="mx-auto flex min-h-full w-full max-w-[900px] flex-col gap-3 px-8 pb-12 max-[700px]:pr-4">
+      <p className="text-[13px] text-muted-foreground">These came with your agents. Packdeck only reads them: it changes none, and it never shows a secret value.</p>
 
       {error ? (
         <Alert variant="destructive">
           <TriangleAlertIcon className="size-4" />
-          <AlertDescription>{`Could not scan third-party agent plugins: ${error}`}</AlertDescription>
+          <AlertDescription>{`Packdeck could not read the plugins: ${error}`}</AlertDescription>
         </Alert>
       ) : null}
 
       {loading && !data ? (
         <div className="m-auto flex items-center gap-2 py-12 text-sm text-muted-foreground">
-          <Spinner />Scanning installed agent plugins…
+          <Spinner />Reading your agents' plugins…
         </div>
       ) : data ? (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="secondary" className="tabular-nums">{data.summary.thirdParty} third-party</Badge>
-            <Badge variant="success" className="tabular-nums">{data.summary.on} on</Badge>
-            <Badge variant="outline" className="tabular-nums">{data.summary.off} off</Badge>
-            {data.summary.unknown > 0 ? <Badge variant="warning" className="tabular-nums">{data.summary.unknown} unknown</Badge> : null}
-            {data.summary.overlapping > 0 ? <Badge variant="warning" className="tabular-nums">{data.summary.overlapping} overlapping profiles</Badge> : null}
-            {data.summary.warnings > 0 ? <Badge variant="outline" className="tabular-nums text-warning-foreground">{data.summary.warnings} warning{data.summary.warnings === 1 ? "" : "s"}</Badge> : null}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 border-b pb-2.5">
             <NativeSelect
               aria-label="Filter plugins by agent"
               size="sm"
               value={agentFilter}
               onChange={(e) => setAgentFilter(e.target.value as NativePluginAgent | "all")}
-              className="h-8 text-xs"
+              className="[&_select]:h-8 [&_select]:text-[13px]"
             >
               {AGENT_FILTER_OPTIONS.map(([id, label]) => (
                 <NativeSelectOption key={id} value={id}>{label}</NativeSelectOption>
@@ -340,23 +298,18 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
               size="sm"
               value={stateFilter}
               onChange={(e) => setStateFilter(e.target.value as NativePluginState | "all")}
-              className="h-8 text-xs"
+              className="[&_select]:h-8 [&_select]:text-[13px]"
             >
               <NativeSelectOption value="all">All states</NativeSelectOption>
               <NativeSelectOption value="on">On</NativeSelectOption>
               <NativeSelectOption value="off">Off</NativeSelectOption>
               <NativeSelectOption value="unknown">Unknown</NativeSelectOption>
             </NativeSelect>
-            <Button
-              type="button"
-              variant={onlyOverlaps ? "secondary" : "outline"}
-              size="sm"
-              aria-pressed={onlyOverlaps}
-              onClick={() => setOnlyOverlaps((v) => !v)}
-              className="h-8 text-xs"
-            >
-              Overlaps only
-            </Button>
+            {data.summary.overlapping > 0 || onlyOverlaps ? (
+              <Button type="button" variant={onlyOverlaps ? "secondary" : "outline"} size="sm" aria-pressed={onlyOverlaps} onClick={() => setOnlyOverlaps((v) => !v)} className="h-8 text-[13px]">
+                {`Also in a profile (${data.summary.overlapping})`}
+              </Button>
+            ) : null}
             {data.summary.packdeckGenerated > 0 ? (
               <Button
                 type="button"
@@ -364,12 +317,12 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
                 size="sm"
                 aria-pressed={showPackdeck}
                 onClick={() => setShowPackdeck((v) => !v)}
-                className="h-8 text-xs"
+                className="h-8 text-[13px]"
               >
-                {`Show Packdeck-generated (${data.summary.packdeckGenerated})`}
+                {`Made by Packdeck (${data.summary.packdeckGenerated})`}
               </Button>
             ) : null}
-            <span role="status" className="ml-auto text-xs text-muted-foreground tabular-nums">
+            <span role="status" className="ml-auto text-[13px] text-muted-foreground tabular-nums">
               {`${filtered.length} shown`}
             </span>
           </div>
@@ -394,24 +347,24 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
                   <EmptyMedia variant="icon" className="size-10 rounded-xl bg-brand-soft text-brand-foreground">
                     <PuzzleIcon />
                   </EmptyMedia>
-                  <EmptyTitle className="text-[14px] font-semibold">
+                  <EmptyTitle className="text-sm font-semibold">
                     {data.plugins.length === 0
-                      ? "No native agent plugins found"
+                      ? "No plugins found"
                       : onlyPackdeckExists
-                        ? "No third-party plugins found"
-                        : "No plugins match the current filters"}
+                        ? "No plugins but Packdeck's own"
+                        : "Nothing matches your search or filters."}
                   </EmptyTitle>
                   <EmptyDescription>
                     {data.plugins.length === 0
-                      ? `Packdeck scanned Claude Code, Codex, ${agentName("grok")}, and Antigravity plugin folders and settings without making any changes.`
+                      ? `Packdeck looked in Claude Code, Codex, ${agentName("grok")} and Antigravity.`
                       : onlyPackdeckExists
-                        ? `Only ${data.summary.packdeckGenerated} Packdeck-generated plugin${data.summary.packdeckGenerated === 1 ? " was" : "s were"} found. Toggle below to view them.`
-                        : "Adjust your search or filters to see other installed plugins."}
+                        ? `Packdeck made the ${data.summary.packdeckGenerated === 1 ? "one plugin" : `${data.summary.packdeckGenerated} plugins`} your agents have.`
+                        : "Change them to see your other plugins."}
                   </EmptyDescription>
                 </EmptyHeader>
                 {onlyPackdeckExists ? (
                   <Button variant="outline" size="sm" onClick={() => setShowPackdeck(true)}>
-                    {`Show Packdeck-generated (${data.summary.packdeckGenerated})`}
+                    {`Show what Packdeck made (${data.summary.packdeckGenerated})`}
                   </Button>
                 ) : data.plugins.length > 0 ? (
                   <Button variant="outline" size="sm" onClick={clearFilters}>Clear filters</Button>
@@ -427,6 +380,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           )}
         </>
       ) : null}
+      </div>
     </div>
   )
 }

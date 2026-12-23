@@ -119,17 +119,17 @@ export const MATRIX_STATE_RANK: Record<MatrixCellState, number> = {
 
 export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable">, { short: string; label: string }> = {
   on: { short: "On", label: "On" },
-  "off-packdeck": { short: "Off", label: "Off (Packdeck)" },
-  "off-external": { short: "Ext off", label: "External off" },
-  quarantined: { short: "Quar.", label: "Quarantined" },
+  "off-packdeck": { short: "Off", label: "Off" },
+  "off-external": { short: "Off in agent", label: "Off in the agent's settings" },
+  quarantined: { short: "Moved aside", label: "Moved aside" },
   "on-elsewhere": { short: "Still on", label: "Still on from another folder" },
-  stashed: { short: "Stash", label: "Stashed" },
-  shadowed: { short: "Shadow", label: "Shadowed" },
-  drifted: { short: "Drift", label: "Drifted" },
-  "needs-approval": { short: "Approve", label: "Needs approval" },
+  stashed: { short: "Moved aside", label: "Moved aside" },
+  shadowed: { short: "Hidden", label: "Loads twice or hidden" },
+  drifted: { short: "Differs", label: "Differs between agents" },
+  "needs-approval": { short: "Needs yes", label: "Needs your yes" },
   refused: { short: "Refused", label: "Refused" },
-  enforced: { short: "Policy", label: "Enforced" },
-  "read-only": { short: "Read", label: "Read-only" },
+  enforced: { short: "Always on", label: "Always on" },
+  "read-only": { short: "Read-only", label: "Read-only" },
 }
 
 export function notApplicableCell(harnessName: string, closed = false): MatrixCell {
@@ -181,7 +181,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     return {
       state: "refused",
       label: MATRIX_STATE_META.refused.short,
-      detail: sortedDetail || "Refused by safety policy",
+      detail: sortedDetail || "Packdeck refuses to run it",
       canToggle: false,
     }
   }
@@ -189,17 +189,17 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     return {
       state: "enforced",
       label: MATRIX_STATE_META.enforced.short,
-      detail: sortedDetail || "Enforced by system policy",
+      detail: sortedDetail || "A system policy keeps it on",
       canToggle: false,
     }
   }
   if (input.rawStatus === "needs-yes" || input.rawStatus === "changed" || input.rawStatus === "still-active") {
-    const label = input.rawStatus === "changed" ? "Changed" : input.rawStatus === "still-active" ? "Active!" : "Approve"
+    const label = input.rawStatus === "changed" ? "Changed" : input.rawStatus === "still-active" ? "On, no yes" : MATRIX_STATE_META["needs-approval"].short
     const fallback = input.rawStatus === "changed"
-      ? "Changed since approval; review exact bytes and re-approve"
+      ? "The file changed since you said yes, so it stays off until you say yes again"
       : input.rawStatus === "still-active"
-        ? "Still active on disk while approval is missing or withdrawn"
-        : "Needs exact-byte approval before running"
+        ? "It still runs in this agent without your yes"
+        : "Off until you say yes to its exact file"
     return {
       state: "needs-approval",
       label,
@@ -211,7 +211,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     return {
       state: "quarantined",
       label: MATRIX_STATE_META.quarantined.short,
-      detail: sortedDetail || "Moved to quarantine by Packdeck",
+      detail: sortedDetail || "Packdeck moved it aside, so this agent does not load it",
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
       sharedFolder,
@@ -231,7 +231,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     return {
       state: "stashed",
       label: MATRIX_STATE_META.stashed.short,
-      detail: sortedDetail || "Stashed by Packdeck",
+      detail: sortedDetail || "Packdeck took it out of the agent's settings and kept it",
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
     }
@@ -240,7 +240,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     return {
       state: "off-external",
       label: MATRIX_STATE_META["off-external"].short,
-      detail: sortedDetail || "Disabled outside Packdeck",
+      detail: sortedDetail || "Turned off in the agent's own settings",
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
     }
@@ -249,7 +249,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     return {
       state: "off-packdeck",
       label: MATRIX_STATE_META["off-packdeck"].short,
-      detail: sortedDetail || "Turned off by Packdeck",
+      detail: sortedDetail || "Packdeck turned it off",
       canToggle: safeCanToggle,
       ...(safeCanToggle ? { nextEnabled: true } : {}),
     }
@@ -268,7 +268,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     return {
       state: "drifted",
       label: MATRIX_STATE_META.drifted.short,
-      detail: sortedDetail || "Differs across coding agents",
+      detail: sortedDetail || "This copy differs from another agent's copy",
       canToggle: input.canToggle,
       nextEnabled: false,
       sharedFolder,
@@ -276,11 +276,11 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     }
   }
   if (dupKind === "active-duplicate" || dupKind === "standby-duplicate" || dupKind === "inactive-duplicate" || dupKind === "shadowed") {
-    const label = dupKind === "shadowed" ? MATRIX_STATE_META.shadowed.short : "Duplicate"
+    const label = dupKind === "active-duplicate" ? "Loads twice" : dupKind === "standby-duplicate" ? "On standby" : dupKind === "inactive-duplicate" ? "Not loaded" : MATRIX_STATE_META.shadowed.short
     return {
       state: "shadowed",
       label,
-      detail: sortedDetail || (dupKind === "active-duplicate" ? "Duplicate active load in this agent" : dupKind === "standby-duplicate" ? "Duplicate that runs only where this agent cannot find its program" : dupKind === "inactive-duplicate" ? "Duplicate this agent does not load" : "Shadowed by a higher-precedence root"),
+      detail: sortedDetail || (dupKind === "active-duplicate" ? "This agent loads it twice" : dupKind === "standby-duplicate" ? "Duplicate that runs only where this agent cannot find its program" : dupKind === "inactive-duplicate" ? "This agent runs another copy of it" : "This agent uses another copy with the same name"),
       canToggle: input.canToggle,
       nextEnabled: false,
       sharedFolder,
@@ -289,20 +289,20 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
   }
 
   const label = input.rawStatus === "custom-external"
-    ? "Custom"
+    ? "On"
     : input.rawStatus === "allowed"
-      ? "Approved"
+      ? "Allowed"
       : input.inLibrary && !input.activeInProfile
-        ? "In lib"
+        ? "Not in use"
         : MATRIX_STATE_META.on.short
   const fallback = input.inLibrary && !input.activeInProfile
-    ? "In library (not active in a turned-on profile)"
+    ? "In your library. No profile that is on uses it"
     : input.inLibrary && input.activeInProfile
-      ? "Active in profile"
+      ? "A profile that is on uses it"
       : input.rawStatus === "allowed"
-        ? "Approved for exact bytes"
+        ? "You said yes to this exact file"
         : input.rawStatus === "custom-external"
-          ? "On (custom external setting)"
+          ? "Turned on in the agent's own settings"
           : "On"
   return {
     state: "on",
@@ -664,6 +664,13 @@ export function buildMatrixRows(input: {
   return rows
 }
 
+// The table calls two states by one name, and a pack skill no profile uses is ready but not on.
+function matchesStatus(cell: MatrixCell, status: MatrixStatusFilter): boolean {
+  if (status === "quarantined") return cell.state === "quarantined" || cell.state === "stashed"
+  if (status === "on") return cell.state === "on" && !cell.inLibraryOnly
+  return cell.state === status
+}
+
 export function filterMatrixRows(
   rows: readonly MatrixRow[],
   columns: readonly MatrixColumn[],
@@ -675,8 +682,8 @@ export function filterMatrixRows(
     if (filters.kind !== "all" && row.kind !== filters.kind) return false
     if (query && !row.searchText.includes(query)) return false
     if (filters.status !== "all") {
-      const match = colIds.some((id) => row.cells[id]?.state === filters.status)
-        || (colIds.length === 0 && Object.values(row.cells).some((cell) => cell.state === filters.status))
+      const shows = (cell: MatrixCell | undefined) => cell !== undefined && matchesStatus(cell, filters.status)
+      const match = colIds.some((id) => shows(row.cells[id])) || (colIds.length === 0 && Object.values(row.cells).some(shows))
       if (!match) return false
     }
     return true

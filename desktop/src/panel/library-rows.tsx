@@ -23,7 +23,6 @@ const Busy = React.createContext(false)
 export const PREFIX: Record<LibraryKind, string> = { skills: "skill", hooks: "hook", agents: "agent", mcp: "mcp", commands: "command" }
 const ITEM_ATTRIBUTE: Record<LibraryKind, string> = { skills: "data-skill-key", hooks: "data-hook-id", agents: "data-agent-id", mcp: "data-mcp-id", commands: "data-command-id" }
 
-export const readerKeyOf = (entry: Pick<LibraryEntry, "kind" | "key">) => entry.kind === "skills" ? entry.key : `${PREFIX[entry.kind]}:${entry.key}`
 
 export function openEntry(actions: Actions, entry: LibraryEntry) {
   if (entry.kind === "skills") actions.openReader(entry.packId, entry.name, entry.record.relativePath, entry.key, entry.record.skill.studioKey)

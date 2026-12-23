@@ -23,6 +23,7 @@ import {
   SparklesIcon,
   Table2Icon,
   WebhookIcon,
+  XIcon,
 } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 
@@ -205,8 +206,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-all",
       kind: "action",
-      title: "Switch to All Skills",
-      subtitle: "Open the flat cross-agent Skills grid and list",
+      title: "Go to Skills",
+      subtitle: "Every skill from your agents and your packs in one list",
       badge: "View",
       icon: <LibraryIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "skills") },
@@ -214,8 +215,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-packs",
       kind: "action",
-      title: "Switch to By agent / pack",
-      subtitle: "Browse skills grouped by agent folder and library pack",
+      title: "Group skills by agent or pack",
+      subtitle: "Each agent and each pack under its own heading, with its update and Remove",
       badge: "View",
       icon: <LibraryIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "packs", "skills") },
@@ -223,8 +224,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-hooks",
       kind: "action",
-      title: "Switch to Hooks",
-      subtitle: "Inspect, approve, toggle, and safely test hooks across your agents",
+      title: "Go to Hooks",
+      subtitle: "Code that runs by itself. Say yes, take it back or try one safely",
       badge: "View",
       icon: <WebhookIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "hooks") },
@@ -232,8 +233,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-agents",
       kind: "action",
-      title: "Switch to Subagents",
-      subtitle: "Browse and inspect subagents and personas across your coding agents",
+      title: "Go to Subagents",
+      subtitle: "The helpers your agents can call",
       badge: "View",
       icon: <BotIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "agents") },
@@ -241,8 +242,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-native-plugins",
       kind: "action",
-      title: "Third-Party Agent Plugins",
-      subtitle: `Read-only view of installed native plugins across Claude Code, Codex, ${agentName("grok")} and Antigravity`,
+      title: "Go to Plugins that came with your agents",
+      subtitle: `Claude Code, Codex, ${agentName("grok")} and Antigravity plugins. Packdeck only reads them`,
       badge: "Read-only",
       icon: <PuzzleIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "native-plugins") },
@@ -250,8 +251,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-instructions",
       kind: "action",
-      title: "Global Instructions & Rules",
-      subtitle: "Read-only inspector for CLAUDE.md, AGENTS.md, GEMINI.md, copilot-instructions.md, rules and drift",
+      title: "Go to Instructions",
+      subtitle: "CLAUDE.md, AGENTS.md, GEMINI.md, copilot-instructions.md and rules. Packdeck only reads them",
       badge: "Read-only",
       icon: <FileIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "instructions") },
@@ -259,8 +260,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-mcp",
       kind: "action",
-      title: "Switch to MCP servers",
-      subtitle: "Inspect, approve, deny, and toggle MCP tool servers across your agents",
+      title: "Go to Tool servers",
+      subtitle: "The MCP servers your agents can use. Say yes, take it back or switch one",
       badge: "View",
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "mcp") },
@@ -268,8 +269,8 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-commands",
       kind: "action",
-      title: "Switch to Commands",
-      subtitle: "Browse slash commands and prompts, check collisions, and toggle them",
+      title: "Go to Commands",
+      subtitle: "The slash commands your agents have",
       badge: "View",
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.go("skills", "all", "commands") },
@@ -277,11 +278,31 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     {
       id: "action:view-coverage-matrix",
       kind: "action",
-      title: "Coverage Matrix",
-      subtitle: "Compare skills, hooks, subagents, MCP servers and commands across coding agents",
+      title: "Who has what",
+      subtitle: "A table of what each agent has",
       badge: "View",
       icon: <Table2Icon className="size-4 text-muted-foreground" />,
       run: () => { close(); set({ view: "skills", hubTab: "skills", skillsMode: "all", skillsLayout: "matrix", selectedKeys: [], confirmPack: "", reader: null }) },
+    },
+    {
+      id: "action:refresh",
+      kind: "action",
+      title: "Refresh",
+      subtitle: "Read the agents' skill folders again",
+      badge: "Action",
+      icon: <RefreshCwIcon className="size-4 text-muted-foreground" />,
+      writes: true,
+      run: () => { close(); latestActions.current.refresh() },
+    },
+    {
+      id: "action:all-off",
+      kind: "action",
+      title: "Turn off all skills",
+      subtitle: "Turn off every pack's skills in every agent. Packdeck asks first",
+      badge: "Action",
+      icon: <XIcon className="size-4 text-muted-foreground" />,
+      writes: true,
+      run: () => { close(); latestActions.current.allPacksOff() },
     },
     {
       id: "action:dedupe",
@@ -415,9 +436,9 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       id: `mcp:${mcp.id}`,
       kind: "mcp",
       title: mcp.name,
-      subtitle: `MCP · ${mcp.transport} · ${where} · ${harnessNames} · ${uniqueFlags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
+      subtitle: `Tool server · ${mcp.transport} · ${where} · ${harnessNames} · ${uniqueFlags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
       words: oldAgentNames(mcp.harnesses).join(" "),
-      badge: `MCP · ${stateBadge ?? status}`,
+      badge: `Tool server · ${status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openMcpInspector(mcp.id) },
     })
@@ -520,9 +541,9 @@ export function PaletteResults({ id: resultsId, query, activeIndex, highlighted,
           {item.icon}
           <div className="min-w-0 flex-1">
             <div className="truncate font-semibold">{item.title}</div>
-            <div className="truncate text-[11px] text-muted-foreground">{item.subtitle}</div>
+            <div className="truncate text-xs text-muted-foreground">{item.subtitle}</div>
           </div>
-          {item.badge ? <Badge variant="secondary" title={item.badgeTitle} className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
+          {item.badge ? <Badge variant="secondary" title={item.badgeTitle} className="shrink-0 text-xs">{item.badge}</Badge> : null}
         </button>
       </li>
     )
