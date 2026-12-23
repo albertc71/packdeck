@@ -2373,6 +2373,43 @@ test("Apply refuses a pick made before this computer's packs came to share anoth
   }
 });
 
+test("the import does not say a profile waits for an installed skill that is gone, since it can be turned on without it", () => {
+  // Intent, from the review of the report that a profile holding a skill that is gone blocks every other switch: the
+  // result must not name a skill the profile can be turned on without.
+  const source = makeTempEnv("packdeck-gone-src-");
+  const target = makeTempEnv("packdeck-gone-dst-");
+  try {
+    for (const home of [source.packdeckHome, target.packdeckHome]) {
+      writeNamedPartsPack(home, "acme/code", { servers: ["issues"] });
+      writeNamedPartsPack(home, "acme/writing", { servers: ["issues"] });
+    }
+    source.engine.createProfile("Work");
+    source.engine.addToProfile("Work", "acme/code");
+    source.engine.addToProfile("Work", "acme/writing");
+    const json = source.engine.exportProfiles().json;
+
+    const notes = path.join(target.userHome, ".claude", "skills", "release-notes");
+    fs.mkdirSync(notes, { recursive: true });
+    fs.writeFileSync(path.join(notes, "SKILL.md"), "---\nname: release-notes\ndescription: Drafts the release notes\n---\n\nRead the merged changes first.\n");
+    target.engine.scan();
+    target.engine.createProfile("Work");
+    target.engine.addToProfile("Work", "installed:claude", "release-notes", "release-notes");
+    fs.rmSync(notes, { recursive: true });
+    target.engine.scan();
+
+    const preview = target.engine.previewProfileImport(json);
+    const { effects } = target.engine.importProfiles(json, { digest: preview.digest, picks: { [preview.packChoices[0].id]: "acme/writing" } });
+    assert.deepEqual(effects.filter((line) => line.startsWith("Work ")), [
+      "Work reads acme/writing first for MCP server issues: its MCP server issues loads once it has a yes on this computer, and until then no pack loads MCP server issues",
+    ]);
+    target.engine.on("Work");
+    assert.equal(loadProfiles(target.packdeckHome).find((profile) => profile.name === "Work")!.on, true);
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
 test("the import preview asks which pack goes first where a pack this computer lacks brings a part by a name the bundle shows, and asks again once that pack is here", () => {
   // Intent: the import preview names missing packs and never fetches them (task goal), and the person importing picks
   // the pack that goes first where packs of one profile bring a part by the same name, so a name the bundle shows a

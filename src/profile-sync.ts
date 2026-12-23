@@ -18,6 +18,7 @@ import {
   packageRunnersAllowed,
   saveProfiles,
   saveTags,
+  withoutGoneSkills,
 } from "./store.ts";
 import type { Homes, PackRecord, Profile, ProfileMember, ProfileMemberKind, SkillRecord } from "./types.ts";
 
@@ -1488,10 +1489,12 @@ function mergeMembers(existing: ProfileMember[], incoming: PortableProfileMember
 }
 
 // What a saved profile names that this computer lacks. Switching skips these members only while the profile is off, so
-// turning it on here fails naming them until they are added.
+// turning it on here fails naming them until they are added. An installed skill that is gone is not among them: the
+// profile turns on without it.
 function lackedHere(profile: Profile, packs: PackRecord[]): string[] {
-  const skipped = new Set(availableMembers(profile, packs, true).members);
-  const lacked = availableMembers(profile, packs).members.filter((member) => !skipped.has(member));
+  const present = withoutGoneSkills(profile, packs);
+  const skipped = new Set(availableMembers(present, packs, true).members);
+  const lacked = availableMembers(present, packs).members.filter((member) => !skipped.has(member));
   return [...new Set(lacked.map((member) =>
     member.skillName !== undefined && packs.some((pack) => pack.id === member.packId) ? `${member.packId} skill ${member.skillName}` : member.packId))].sort(compareText);
 }
@@ -2017,9 +2020,9 @@ export function applyPortableProfileImport(
       effects.push(`${choice.profile} ${already}uses ${picked} first for ${choice.names.join(", ")}`);
       continue;
     }
-    // The saved order puts the pick first, but its part cannot load yet. A profile naming a pack or skill this computer
-    // lacks, the picked pack among them when it waits for the pack, cannot be turned on at all until it is added, so only
-    // a profile that can be turned on has a pack that loads the part meanwhile.
+    // The saved order puts the pick first, but its part cannot load yet. A profile naming a pack this computer
+    // lacks, the picked pack among them when it waits for the pack, or a skill its library pack lacks here, cannot be
+    // turned on at all until that is added, so only a profile that can be turned on has a pack that loads the part meanwhile.
     const saved = profiles.find((profile) => profile.name === choice.profile)!;
     const lacked = lackedHere(saved, packs);
     const reads = `${choice.profile} ${already}reads ${picked} first for ${choice.names.join(", ")}`;

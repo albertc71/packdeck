@@ -14,7 +14,7 @@ import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, type SlotCheck } from "./store.ts";
+import { assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, withoutGoneSkills, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
@@ -699,7 +699,7 @@ function inspectChangeSet(
         if (!profile) return refuse(n, `no profile ${id}`);
         affectedProfiles.add(name);
         if (profile.on !== op.enabled) {
-          const trouble = op.enabled ? profileTrouble(profile, world.packs) : null;
+          const trouble = op.enabled ? profileTrouble(withoutGoneSkills(profile, [...world.packs.values()]), world.packs) : null;
           if (trouble) return refuse(n, `${id} cannot be switched on: ${trouble}`);
           profile.on = op.enabled;
           settings(n, op);
