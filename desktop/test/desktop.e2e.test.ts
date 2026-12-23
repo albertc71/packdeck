@@ -1992,12 +1992,9 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
   const env = scratch(root);
   const app1 = await launch(root, env);
   const { page } = app1;
-  const waitZoom = async (expected: number) => {
-    await page.waitForFunction(
-      async (target) => (await (window as any).packdeckZoom.get()) === target,
-      expected,
-      { timeout: 5000 },
-    );
+  // Playwright's waitForFunction takes the promise of an async check as a yes, whatever it resolves to, so this polls here.
+  const waitZoom = async (expected: number, on = page) => {
+    await until(`the app's zoom to be ${expected}`, Date.now() + 30_000, async () => (await on.evaluate(() => (window as any).packdeckZoom.get())) === expected, t.signal);
   };
 
   await tab(page, "Settings");
@@ -2019,7 +2016,7 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
   // which is no click. The keyboard presses the button wherever it is.
   for (let i = 0; i < 4; i += 1) await page.getByRole("button", { name: "Zoom in" }).press("Enter");
   await waitZoom(1.5);
-  await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "150%", { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "150%");
   assert.equal(await page.getByRole("button", { name: "Reset zoom" }).innerText(), "150%");
   assert.equal(await page.getByRole("button", { name: "Zoom in" }).isDisabled(), true);
 
@@ -2029,7 +2026,7 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
   await waitZoom(1);
   for (let i = 0; i < 3; i += 1) await page.getByRole("button", { name: "Zoom out" }).press("Enter");
   await waitZoom(0.75);
-  await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "75%", { timeout: 5000 });
+  await page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "75%");
   assert.equal(await page.getByRole("button", { name: "Zoom out" }).isDisabled(), true);
 
   await page.getByRole("button", { name: "Zoom in" }).press("Enter");
@@ -2047,7 +2044,7 @@ journey("Settings Display zoom controls clamp between 75% and 150%, step on 10% 
   assert.equal(await app2.page.evaluate(() => (window as any).packdeckZoom.get()), 1.1);
   await tab(app2.page, "Settings");
   await app2.page.getByRole("button", { name: "Reset zoom" }).click();
-  await app2.page.waitForFunction(async () => (await (window as any).packdeckZoom.get()) === 1, { timeout: 5000 });
+  await waitZoom(1, app2.page);
   await app2.page.getByRole("button", { name: "Zoom out" }).click();
   await app2.page.waitForFunction(() => document.querySelector('button[aria-label="Reset zoom"]')?.textContent === "90%");
   await quit(t, app2);
