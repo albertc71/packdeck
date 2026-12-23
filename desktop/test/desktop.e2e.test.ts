@@ -3277,6 +3277,24 @@ journey("the Library's list scrolls to its last skill in a narrow window", { tim
   }
   assert.equal(await atEnd(), true, "the list scrolls to its end");
   assert.equal(await page.locator("[data-skill-key]", { hasText: names.at(-1)! }).count(), 1, "the last skill is drawn");
+
+  // Who has what draws 120 of them first. The names, and the buttons that lead to the rest, stay inside the window.
+  await view(page, "Who has what");
+  const table = page.getByTestId("coverage-matrix");
+  const drawn = table.locator("[data-matrix-row]");
+  const inside = async (what: Locator) => {
+    const box = (await what.boundingBox())!;
+    return box.x >= 0 && box.y >= 0 && box.x + box.width <= 720 && box.y + box.height <= 700;
+  };
+  for (const rows of [120, 240]) {
+    assert.equal(await drawn.count(), rows);
+    for (const part of [table.getByRole("columnheader", { name: "Name", exact: true }), drawn.first().getByRole("rowheader"), page.getByRole("button", { name: "Show more" }), page.getByRole("button", { name: "Show all" })]) {
+      assert.ok(await inside(part), `${await part.innerText()} is inside the window with ${rows} rows drawn`);
+    }
+    if (rows === 120) await click(page, "Show more");
+  }
+  await click(page, "Show all");
+  assert.ok(await drawn.filter({ hasText: names.at(-1)! }).count() === 1, "Show all reaches the last skill");
   await quit(t, app);
 });
 
@@ -4599,7 +4617,7 @@ journey("a tool server's panel keeps its state on disk separate from Connection 
   assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
 
   await openMcp("claude-json:mcp:local-stdio");
-  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Stashed by Packdeck/);
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Moved aside/);
   assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
   const stdioTransport = await page.getByTestId("mcp-transport-guidance").innerText();
   assert.match(stdioTransport, /stdio/);
@@ -4617,7 +4635,7 @@ journey("a tool server's panel keeps its state on disk separate from Connection 
   const packEchoId = (await packEchoRow.getAttribute("data-mcp-id"))!;
   await openMcp(packEchoId);
   assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Library pack/);
-  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Needs approval/);
+  assert.match(await page.getByTestId("mcp-config-state").innerText(), /Needs your yes/);
   assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
   await page.locator('[data-focus-key="mcp-guidance-agent:codex"]').click();
   assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);

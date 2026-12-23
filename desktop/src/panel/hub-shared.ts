@@ -1,6 +1,5 @@
-// Pure helpers shared by the unified Skills | Hooks | Subagents hub, Sidebar, Settings,
-// Dedupe banner, and Inspector safety gates. Kept side-effect free so bounded checks can exercise
-// every state combination directly.
+// Pure helpers shared by the Library, the panel beside it, search and Settings. Kept side-effect free so bounded checks
+// can exercise every state combination directly.
 
 import type { AgentIdentity } from "@/components/harness-icons"
 import { agentName } from "../../../src/harness-registry.ts"
@@ -79,10 +78,12 @@ export function hookCanDirectToggle(hook: HookRecord): boolean {
   return hook.states.some((s) => s.canToggle)
 }
 
-// One set of words for whether something is on, wherever the app says it.
+// One set of words for the state of a part, shared by the Library's rows, search and each agent's line in a panel.
 const ENTITY_STATES = {
   on: "On", "off-packdeck": "Off", "off-external": "Off in the agent's settings", quarantined: "Moved aside", stashed: "Moved aside", enforced: "Always on",
   "needs-yes": "Needs your yes", allowed: "Allowed", changed: "Changed since your yes", refused: "Refused", "still-active": "On without your yes",
+  "in-profile": "On in a profile", "not-in-use": "Not in use",
+  "active-duplicate": "Loads twice", "inactive-duplicate": "Another copy runs instead", shadowed: "Hidden by another copy", "symlink-alias": "Same folder as another", collision: "Same name as a skill",
 }
 export const entityStateLabel = (status: string): string => (ENTITY_STATES as Record<string, string>)[status] ?? "Read-only"
 
@@ -342,8 +343,8 @@ export type BatchHookSelection = {
   skippedReadOnly: number
 }
 
-// Batch Enable/Disable never silently approves or toggles library hooks (each requires explicit
-// per-hook SHA-256 review in Overview) and never attempts to toggle policy-enforced hooks.
+// Turning several hooks on or off never allows or switches a pack's hook, since each one needs a yes for its exact file,
+// given in its own panel. It leaves out hooks a policy enforces too.
 export function selectBatchHookTargets(
   hooks: HookRecord[],
   nextEnabled: boolean,
@@ -515,30 +516,28 @@ export function commandReadOnlyLabel(cmd: SlashCommandRecord): string {
   return "Read-only"
 }
 
-export function mcpStateBadgeText(mcp: McpServerRecord): string | null {
-  if (mcp.sourceKind !== "library") {
-    if (mcp.stashed) return "Stashed"
-    if (mcp.readOnlyReason) return "Read-only"
-    return null
-  }
-  if (mcp.refused || mcp.approvalStatus === "refused") return "Refused"
-  if (mcp.approvalStatus === "allowed") {
-    return mcp.effectiveActive ? "Approved · active" : "Approved · inactive"
-  }
-  if (mcp.approvalStatus === "changed") return "Changed · re-approve"
-  if (mcp.approvalStatus === "still-active") return "Still active"
-  return "Needs approval"
-}
+// What search says after whether a part is on. An allowed tool server still starts only while a profile that is on holds
+// it, and a command that was moved aside can still be on through a profile's copy.
+const furtherStates = (part: McpServerRecord | SlashCommandRecord): string[] => [
+  "transport" in part
+    ? part.sourceKind !== "library" || part.refused || part.approvalStatus !== "allowed" ? "" : part.effectiveActive ? "in-profile" : "not-in-use"
+    : part.quarantined && part.activeInProfiles?.length ? "in-profile" : "",
+  part.duplicateStatus.status === "unique" ? "" : part.duplicateStatus.status,
+  "skillCollision" in part && part.skillCollision ? "collision" : "",
+].filter(Boolean)
+export const furtherStateLabels = (part: McpServerRecord | SlashCommandRecord): string[] => furtherStates(part).map(entityStateLabel)
 
-export function commandStateBadgeTexts(cmd: SlashCommandRecord): string[] {
-  const badges: string[] = []
-  if (cmd.quarantined) badges.push("Quarantined")
-  if (cmd.quarantined && cmd.activeInProfiles?.length) badges.push("In profile")
-  if (cmd.duplicateStatus.status === "active-duplicate") badges.push("Duplicate")
-  else if (cmd.duplicateStatus.status === "shadowed") badges.push("Duplicate name")
-  else if (cmd.duplicateStatus.status === "symlink-alias") badges.push("Symlink alias")
-  if (cmd.skillCollision) badges.push("Collides with skill")
-  return badges
+const FORMER_WORDS: Record<string, string> = {
+  "needs-yes": "needs approval", allowed: "approved", changed: "changed re-approve", "still-active": "still active", stashed: "stashed", quarantined: "quarantined",
+  "in-profile": "active in profile", "not-in-use": "inactive",
+  "active-duplicate": "duplicate", shadowed: "duplicate name", "symlink-alias": "duplicate symlink alias", collision: "collides with skill",
+}
+// What a tool server's or command's state was called before, so a search by those words still finds it.
+export function formerStateWords(part: McpServerRecord | SlashCommandRecord): string {
+  const first = "transport" in part
+    ? part.sourceKind === "library" ? part.approvalStatus ?? "needs-yes" : part.stashed ? "stashed" : ""
+    : part.quarantined ? "quarantined" : ""
+  return [first, ...furtherStates(part)].map((state) => FORMER_WORDS[state]).filter(Boolean).join(" ")
 }
 
 export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile | undefined): boolean {
@@ -687,7 +686,7 @@ export const switchesSharedFolder = (state: HarnessSkillState) =>
   movesSharedFolder(state) || (state.status === "quarantined" && Boolean(state.detail?.endsWith("(shared folder)")))
 
 // A skill's row names an agent only when that agent does not do what the skill's one switch shows, since the switches
-// for each agent are in the inspector. "Locked" already covers a skill no switch reaches.
+// for each agent are in the skill's panel. "Locked" already covers a skill no switch reaches.
 export function followsSwitch(item: Pick<CatalogSkill, "isOn" | "canToggle" | "kept">, state: HarnessSkillState) {
   if (item.kept.includes(state.harness)) return false
   if (item.isOn) return state.status === "on"

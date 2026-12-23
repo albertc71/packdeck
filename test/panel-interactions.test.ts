@@ -58,6 +58,12 @@ test('first profile is a single keyboard-cancellable form and Add skills offers 
   assert.deepEqual(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Review').members.map((m: { packId: string; skillName: string }) => [m.packId, m.skillName]), [['matt', 'tdd']]);
   button('Open Review').click();
   assert.equal(doc.querySelector('[data-testid="profile-page"] h1')?.textContent, 'Review');
+  // Done ends picking for Review, so what is picked next can go to any profile.
+  nav('skills');
+  button('Done').click();
+  skillRow(doc, 'matt:skills/grill-with-docs')!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  await chooseMenu(doc, 'Add to profile', 'Daily'); await tick();
+  assert.deepEqual(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Daily').members.map((m: { skillName: string }) => m.skillName), ['tdd', 'grill-with-docs']);
 });
 
 test('clear filters resets search and every skill filter, and the palette can open a filtered-out pack', async t => {
@@ -389,7 +395,8 @@ test('a library skill copy shows each agent switch at the scope the agent applie
   assert.deepEqual([...doc.querySelectorAll('[data-skill-key]')].map(node => node.getAttribute('data-skill-key')).filter(key => key?.startsWith(`${added.id}:`)), [`${added.id}:extra/plan-first`]);
   await chooseFilter(doc, 'Filter by status', 'all');
   const inspect = async (rel: string) => {
-    await openItem(doc, card(rel)); await openPart(doc, 'agents');
+    const panel = await openItem(doc, card(rel)); await openPart(doc, 'agents');
+    assert.match(panel.querySelector('[data-testid="skill-state"]')!.textContent!, /All 2 copies/);
     assert.ok(doc.querySelector('[aria-label="Switch plan-first, all 2 copies in this pack"]'), 'the panel switch names both copies');
     const status = switchReason(doc);
     button('Close panel').click(); await tick();
@@ -450,7 +457,8 @@ test('a library switch names the skills it reaches in other packs, and a switch 
   assert.equal(claudeOff(), 'off');
   assert.match(card('matt').textContent!, /Claude off/);
   assert.equal(card('matt').querySelector('[title^="Off by the switch of"]')?.getAttribute('title'), 'Off by the switch of tdd in pstack: switching tdd on here leaves it off for Claude');
-  await openItem(doc, card('matt'));
+  const panel = await openItem(doc, card('matt'));
+  assert.match(panel.querySelector('[data-testid="skill-state"]')!.textContent!, /Also in 1 other pack/);
   await openPart(doc, 'agents');
   assert.equal(agentLine(doc, 'claude'), 'Off · Off by the switch of tdd in pstack: switching tdd on here leaves it off for Claude');
   button('Close panel').click(); await tick();

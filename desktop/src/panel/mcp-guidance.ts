@@ -2,7 +2,7 @@
 // Never launches an agent, probes endpoints, reads credentials, persists results, or infers live status.
 import { agentName } from "../../../src/harness-registry.ts"
 import type { HarnessId, McpServerRecord, McpTransportKind } from "../../../src/types.ts"
-import { mcpForAgent } from "./hub-shared.ts"
+import { entityStateLabel, mcpForAgent } from "./hub-shared.ts"
 
 export const CONNECTION_NOT_CHECKED_LABEL = "Connection not checked" as const
 
@@ -171,14 +171,14 @@ export function resolveMcpConfigState(mcp: Pick<
     if (mcp.approvalStatus === "still-active") {
       return {
         configured: false,
-        label: "Still active",
+        label: entityStateLabel("still-active"),
         detail: "An older copy is still active outside current approval. Review and remove or re-approve it before relying on it.",
       }
     }
     if (mcp.approvalStatus === "changed") {
       return {
         configured: false,
-        label: "Changed · re-approve",
+        label: entityStateLabel("changed"),
         detail: "This server changed since it was last approved. Packdeck requires a fresh exact-byte approval before writing it again.",
       }
     }
@@ -187,7 +187,7 @@ export function resolveMcpConfigState(mcp: Pick<
       if (mcp.effectiveActive) {
         return {
           configured: true,
-          label: "Approved · active in profile",
+          label: `${entityStateLabel("allowed")} · ${entityStateLabel("in-profile")}`,
           detail: profiles.length > 0
             ? `Exact bytes approved and emitted into active profile output (${profiles.join(", ")}). The agent's live connection has not been checked.`
             : "Exact bytes approved and emitted into active output. The agent's live connection has not been checked.",
@@ -195,13 +195,13 @@ export function resolveMcpConfigState(mcp: Pick<
       }
       return {
         configured: false,
-        label: "Approved · inactive",
+        label: `${entityStateLabel("allowed")} · ${entityStateLabel("not-in-use")}`,
         detail: "Exact bytes approved, but this server is not present in any active generated profile output.",
       }
     }
     return {
       configured: false,
-      label: "Needs approval",
+      label: entityStateLabel("needs-yes"),
       detail: "Not approved yet. Packdeck omits unapproved library MCP servers from generated profile output.",
     }
   }
@@ -209,7 +209,7 @@ export function resolveMcpConfigState(mcp: Pick<
   if (mcp.stashed) {
     return {
       configured: false,
-      label: "Stashed by Packdeck",
+      label: entityStateLabel("stashed"),
       detail: "Disabled by Packdeck and moved into its private stash record. Toggle it on or run Restore to put back the original config bytes.",
     }
   }

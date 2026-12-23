@@ -232,6 +232,9 @@ function savedShowDetails() {
   try { return localStorage.getItem(SHOW_DETAILS_KEY) === "on" } catch { return false }
 }
 
+// Ends Select several. The profile it was picking for goes with it, so the next selection offers every profile again.
+export const NOT_PICKING: Pick<State, "selectedKeys" | "picking" | "addTo"> = { selectedKeys: [], picking: false, addTo: "" }
+
 const openType = (s: State, hubTab: HubTab): Partial<State> =>
   hubTab === s.hubTab ? {} : { hubTab, selectedKeys: [], filters: NO_FILTERS, filtersOpen: false }
 
@@ -892,7 +895,7 @@ function usePanelState() {
     showPack: (pack: string, also: Partial<State> = {}) => {
       librarySearch.set("")
       set((s) => ({
-        view: "skills", hubTab: "skills", selectedKeys: [], picking: false, addTo: "", skillsMode: "packs", skillsLayout: s.skillsLayout === "matrix" ? "list" : s.skillsLayout,
+        view: "skills", hubTab: "skills", ...NOT_PICKING, skillsMode: "packs", skillsLayout: s.skillsLayout === "matrix" ? "list" : s.skillsLayout,
         filters: NO_FILTERS, filtersOpen: false, onlyOn: false, packAim: pack, confirmPack: "", reader: null, ...also,
       }))
     },

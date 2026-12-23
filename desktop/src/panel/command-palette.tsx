@@ -27,9 +27,9 @@ import {
 import { Badge } from "@/components/ui/badge"
 
 import { agentName, HARNESSES, oldAgentNames } from "../../../src/harness-registry"
-import { agentStatusLabel, agentTagKey, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, hookTitle, mcpStateBadgeText, mcpStatusLabel, mcpTagKey, omissionLabel } from "./hub-shared"
+import { agentStatusLabel, agentTagKey, commandStatusLabel, commandTagKey, formerStateWords, furtherStateLabels, hookStatusLabel, hookTagKey, hookTitle, mcpStatusLabel, mcpTagKey, omissionLabel } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, installedPackInfo, packTitle, skillSwitchText, type Snapshot } from "./model"
-import { usePanel, viewOn, type Panel } from "./panel-state"
+import { NOT_PICKING, usePanel, viewOn, type Panel } from "./panel-state"
 
 type PaletteItem = {
   id: string
@@ -38,8 +38,8 @@ type PaletteItem = {
   subtitle: string
   // Found by a search but not shown: the names an agent had before.
   words?: string
-  // A name the title shortens, so a search still finds the item by the part left out.
-  fullName?: string
+  // Words a search also finds it by: a name the title shortens, and what its state was called before.
+  also?: string
   badge?: string
   badgeTitle?: string
   icon?: React.ReactNode
@@ -283,7 +283,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       subtitle: "A table of what each agent has",
       badge: "View",
       icon: <Table2Icon className="size-4 text-muted-foreground" />,
-      run: () => { close(); set({ view: "skills", hubTab: "skills", skillsMode: "all", skillsLayout: "matrix", selectedKeys: [], confirmPack: "", reader: null }) },
+      run: () => { close(); latestActions.current.go("skills", "all", "skills"); set({ skillsLayout: "matrix", ...NOT_PICKING }) },
     },
     {
       id: "action:dedupe",
@@ -366,7 +366,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       id: `hook:${hook.id}`,
       kind: "hook",
       title: hookTitle(hook),
-      fullName: hook.name,
+      also: hook.name,
       subtitle: `Hook · ${hook.event} · ${hook.kind} · ${harnessNames}${hookTags.length ? ` · #${hookTags.join(" #")}` : ""}`,
       words: oldAgentNames(hook.harnesses).join(" "),
       badge: `Hook · ${hookStatusLabel(hook)}`,
@@ -394,32 +394,19 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     const mcpTags = tags[mcpTagKey(mcp.id)] ?? []
     const harnessNames = mcp.harnesses.map((h) => labels[h] ?? h).join(", ")
     const status = mcpStatusLabel(mcp)
-    const stateBadge = mcpStateBadgeText(mcp)
     const where = mcp.host ? mcp.host : mcp.sourceKind === "library" ? mcp.packId : mcp.relativePath
     const flags = [
       status,
-      stateBadge ?? "",
-      mcp.refused ? "refused" : "",
-      mcp.approvalStatus === "needs-yes" ? "needs approval" : "",
-      mcp.approvalStatus === "changed" ? "changed re-approve" : "",
-      mcp.approvalStatus === "still-active" ? "still active" : "",
-      mcp.stashed ? "stashed" : "",
-      mcp.duplicateStatus.status !== "unique" ? "duplicate" : "",
+      ...furtherStateLabels(mcp),
       mcp.declaredIn ? "embedded" : "",
     ].filter(Boolean)
-    const seenFlags = new Set<string>()
-    const uniqueFlags = flags.filter((f) => {
-      const norm = f.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()
-      if (!norm || seenFlags.has(norm)) return false
-      seenFlags.add(norm)
-      return true
-    })
     allItems.push({
       id: `mcp:${mcp.id}`,
       kind: "mcp",
       title: mcp.name,
-      subtitle: `Tool server · ${mcp.transport} · ${where} · ${harnessNames} · ${uniqueFlags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
+      subtitle: `Tool server · ${mcp.transport} · ${where} · ${harnessNames} · ${flags.join(" · ")}${mcpTags.length ? ` · #${mcpTags.join(" #")}` : ""}`,
       words: oldAgentNames(mcp.harnesses).join(" "),
+      also: formerStateWords(mcp),
       badge: `Tool server · ${status}`,
       icon: <ServerIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openMcpInspector(mcp.id) },
@@ -430,19 +417,14 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
     const cmdTags = tags[commandTagKey(cmd.id)] ?? []
     const harnessNames = cmd.harnesses.map((h) => labels[h] ?? h).join(", ")
     const status = commandStatusLabel(cmd)
-    const badgeTexts = commandStateBadgeTexts(cmd)
-    const flags = [
-      status,
-      ...badgeTexts,
-      cmd.quarantined ? "quarantined" : "",
-      cmd.duplicateStatus.status !== "unique" ? "duplicate" : "",
-    ].filter(Boolean)
+    const flags = [status, ...furtherStateLabels(cmd)]
     allItems.push({
       id: `command:${cmd.id}`,
       kind: "command",
       title: cmd.slashName,
-      subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames} · ${[...new Set(flags)].join(" · ")}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
+      subtitle: `Command · ${cmd.sourceKind === "library" ? cmd.packId : cmd.relativePath} · ${harnessNames} · ${flags.join(" · ")}${cmdTags.length ? ` · #${cmdTags.join(" #")}` : ""}`,
       words: oldAgentNames(cmd.harnesses).join(" "),
+      also: formerStateWords(cmd),
       badge: `Cmd · ${status}`,
       icon: <CommandIcon className="size-4 text-muted-foreground" />,
       run: () => { close(); latestActions.current.openCommandInspector(cmd.id) },
@@ -462,7 +444,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
   return offered.map((item) => ({
     ...item,
     lowerTitle: item.title.toLowerCase(),
-    lowerText: `${item.title} ${item.subtitle} ${item.words ?? ""} ${item.fullName ?? ""}`.toLowerCase(),
+    lowerText: `${item.title} ${item.subtitle} ${item.words ?? ""} ${item.also ?? ""}`.toLowerCase(),
     lowerWords: item.words?.toLowerCase() ?? "",
   }))
 }
