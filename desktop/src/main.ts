@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, session, Tray, utilityProcess } from "electron";
 import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
-import { createTrayController, switchNotice } from "./tray.ts";
+import { changesTrayMenu, createTrayController, switchNotice, type TraySnapshot } from "./tray.ts";
 import { readUiPrefs, writeUiPref } from "./ui-prefs.ts";
 import { homesFromEnv } from "../../src/paths.ts";
 import { TRAY_COMMAND_CHANNEL, TRAY_KEEP_GET_CHANNEL, TRAY_KEEP_SET_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
@@ -99,6 +99,7 @@ const requests = createRequests({
   stopFailed: (message) => dialog.showErrorBox("Packdeck could not confirm that its AI work stopped", message),
   onFsChange: (event) => {
     if (window && !window.isDestroyed()) window.webContents.send("packdeck:fs-changed", event);
+    if (tray && changesTrayMenu(event.paths)) void refreshTray();
   },
 });
 
@@ -138,9 +139,11 @@ function releaseWhenIdle(wait = IDLE_MS): void {
   }, wait);
 }
 
+// Whenever no window reads the snapshot, hidden or closed. Never asks for a snapshot: the engine takes one as what the
+// window shows.
 async function refreshTray(): Promise<void> {
   const answer = await requests.request("packdeck.tray.state", {});
-  if (answer.ok) trayController.updateSnapshot(answer.value);
+  if (answer.ok) trayController.updateState(answer.value as TraySnapshot);
   if (answer.notes?.length) notify("Packdeck", answer.notes.join("\n"));
   releaseWhenIdle();
 }
@@ -306,10 +309,8 @@ else {
     ipcMain.handle("packdeck:request", async (event, name: unknown, input: unknown) => {
       if (!isFromPanel(event)) return { ok: false, message: "Unknown sender" };
       const answer = await requests.request(name, input);
-      if (name === "packdeck.snapshot" && answer.ok && !trayController.updateSnapshot(answer.value)) {
-        // Not awaited, so the panel's own answer never waits for the tray's.
-        void requests.request(name, { since: null }).then((full) => { if (full.ok) trayController.updateSnapshot(full.value); });
-      }
+      // Not awaited, so the panel's own answer never waits for the tray's.
+      if (name === "packdeck.snapshot" && answer.ok && !trayController.updateSnapshot(answer.value)) void refreshTray();
       return answer;
     });
     ipcMain.handle(TRAY_TAKE_PENDING_CHANNEL, (event) => {

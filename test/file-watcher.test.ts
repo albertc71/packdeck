@@ -8,14 +8,14 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   createLiveWatcher,
-  MAX_PENDING_PATHS,
   shouldIgnoreChange,
-  type FsChangeEvent,
   type WatchHandle,
 } from "../desktop/src/file-watcher.ts";
+import { MAX_PENDING_PATHS, type FsChangeEvent } from "../desktop/src/requests.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { rebuildReads } from "../src/rebuild-reads.ts";
 
 function rng(seed: number) {
   let state = seed >>> 0;
@@ -25,8 +25,8 @@ function rng(seed: number) {
   };
 }
 
-// Rule: the live filesystem watcher never opens more than maxWatchers handles, never watches a symlinked directory
-// or watches one real directory twice, coalesces bursts within the debounce window into one sorted event, and leaves
+// Rule: the live filesystem watcher never opens more than maxWatchers handles, never hands a link to the system's
+// watch or watches one real directory twice, coalesces bursts within the debounce window into one sorted event, and leaves
 // zero open handles or pending timers after disposal.
 test("property test: watcher respects handle cap, deduplicates realpaths, skips symlinks, coalesces bursts, and disposes cleanly (60 seeded cases)", async () => {
   const next = rng(0x5a11c3);
@@ -45,7 +45,7 @@ test("property test: watcher respects handle cap, deduplicates realpaths, skips 
       realMap.set(dir, aliasesPrev ? realMap.get(path.join(base, `root-${Math.floor(next() * idx)}`))! : dir);
       return { id: `custom-${idx}`, path: dir, custom: true };
     });
-    const homes = { ...defaultHomes(base), packdeck, skillRoots };
+    const reads = rebuildReads({ ...defaultHomes(base), packdeck, skillRoots });
 
     const open = new Set<string>();
     const violations: string[] = [];
@@ -55,7 +55,7 @@ test("property test: watcher respects handle cap, deduplicates realpaths, skips 
     const events: FsChangeEvent[] = [];
 
     const watcher = createLiveWatcher({
-      homes: () => homes,
+      reads: () => reads,
       maxWatchers: cap,
       debounceMs: 15,
       lstat: (target) => ({
@@ -98,7 +98,8 @@ test("property test: watcher respects handle cap, deduplicates realpaths, skips 
         const dir = watchedDirs[Math.floor(next() * watchedDirs.length)]!;
         const isNoise = b % 3 === 0;
         if (!isNoise) expectedReal++;
-        const name = isNoise ? `edit-${b}.json.tmp` : `skill-${b}.json`;
+        const listed = reads.files.filter((file) => path.dirname(file) === dir);
+        const name = isNoise ? `edit-${b}.json.tmp` : listed.length > 0 ? path.basename(listed[b % listed.length]!) : `skill-${b}`;
         listeners.get(dir)?.("change", name);
       }
       await delay(40);
@@ -112,7 +113,7 @@ test("property test: watcher respects handle cap, deduplicates realpaths, skips 
 
     // Schedule a late event, then dispose immediately: it must never fire.
     const countBeforeDispose = events.length;
-    if (watchedDirs.length > 0) listeners.get(watchedDirs[0]!)?.("change", "after-dispose.json");
+    if (watchedDirs.length > 0) listeners.get(watchedDirs[0]!)?.("change", "settings.json");
     watcher.dispose();
     assert.equal(watcher.activeCount(), 0);
     assert.equal(open.size, 0);
@@ -126,30 +127,11 @@ test("property test: watcher respects handle cap, deduplicates realpaths, skips 
   }
 });
 
-test("shouldIgnoreChange filters direct-child internal noise, Packdeck transaction entries, and temp/lock files", () => {
-  assert.equal(shouldIgnoreChange("switches.json.tmp", "packdeck"), true);
-  assert.equal(shouldIgnoreChange("profiles.json.lock", "packdeck"), true);
-  assert.equal(shouldIgnoreChange(".write-lock", "packdeck"), true);
-  assert.equal(shouldIgnoreChange(".lock-Ab12Cd", "packdeck"), true);
-  assert.equal(shouldIgnoreChange(".retired-lock-12345678-1234-1234-1234-1234567890ab", "packdeck"), true);
-  assert.equal(shouldIgnoreChange(".import-Ab12Cd", "packdeck"), true);
-  assert.equal(shouldIgnoreChange(".publish-Ab12Cd", "packdeck"), true);
-  assert.equal(shouldIgnoreChange(".builtin-Ab12Cd", "packdeck"), true);
-  assert.equal(shouldIgnoreChange(".update-Ab12Cd", "packdeck"), true);
-  assert.equal(shouldIgnoreChange(".plugin-write.json", "packdeck"), true);
-  assert.equal(shouldIgnoreChange(".packdeck-directory-Ab12Cd", "packdeck"), true);
-  assert.equal(shouldIgnoreChange("threads", "packdeck"), true);
-  assert.equal(shouldIgnoreChange("conversations", "packdeck"), true);
-  assert.equal(shouldIgnoreChange("command-records", "packdeck"), true);
-  assert.equal(shouldIgnoreChange("switches.json", "packdeck"), false);
-  assert.equal(shouldIgnoreChange("profiles.json", "packdeck"), false);
-  assert.equal(shouldIgnoreChange(".case-Ab12Cd", "library"), true);
-  assert.equal(shouldIgnoreChange("team-kit", "library"), false);
-  assert.equal(shouldIgnoreChange("logs", "harness"), true);
-  assert.equal(shouldIgnoreChange("settings.json", "harness"), false);
-  assert.equal(shouldIgnoreChange(".git", "skills"), true);
-  assert.equal(shouldIgnoreChange("new-skill", "skills"), false);
-  assert.equal(shouldIgnoreChange(null, "skills"), false);
+test("shouldIgnoreChange drops writes in progress and tool bookkeeping from a folder whose every item counts", () => {
+  for (const name of ["SKILL.md.tmp", "notes.lock", "notes.md.swp", "notes.md~", ".DS_Store", ".git", "node_modules", ".case-Ab12Cd", ".packdeck-directory-Ab12Cd"]) {
+    assert.equal(shouldIgnoreChange(name), true, name);
+  }
+  for (const name of ["team-kit", "new-skill", "reviewer.md"]) assert.equal(shouldIgnoreChange(name), false, name);
 });
 
 test("reconcile replaces a handle when the directory device or inode changes", () => {
@@ -160,7 +142,7 @@ test("reconcile replaces a handle when the directory device or inode changes", (
   let opened = 0;
   let closed = 0;
   const watcher = createLiveWatcher({
-    homes: () => homes,
+    reads: () => rebuildReads(homes),
     lstat: (target) => ({
       isDirectory: () => target === packdeck,
       isFile: () => false,
@@ -200,7 +182,7 @@ test("EMFILE/ENOSPC errors pause new watches cleanly and emit one warning withou
   const warnings: string[] = [];
   let attempts = 0;
   const watcher = createLiveWatcher({
-    homes: () => homes,
+    reads: () => rebuildReads(homes),
     lstat: (target) => ({
       isDirectory: () => target === homes.packdeck || target === path.join(base, "r1") || target === path.join(base, "r2"),
       isFile: () => false,
@@ -231,12 +213,13 @@ test("real OS fs.watch ignores packdeck.snapshot locks, detects skill additions 
   fs.mkdirSync(homes.claude, { recursive: true });
   const claudeSkills = path.join(homes.claude, "skills");
   fs.mkdirSync(claudeSkills, { recursive: true });
+  fs.mkdirSync(path.join(homes.packdeck, "drafts"));
 
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   const requests = createPanelRequests(engine);
   const events: FsChangeEvent[] = [];
   const watcher = createLiveWatcher({
-    homes: () => homes,
+    reads: () => rebuildReads(homes),
     debounceMs: 80,
     onChange: (event) => events.push(event),
   });
@@ -274,7 +257,7 @@ test("real OS fs.watch ignores packdeck.snapshot locks, detects skill additions 
     fs.mkdirSync(claudeSkills, { recursive: true });
     events.length = 0;
     watcher.refresh();
-    const edits = [path.join(claudeSkills, `after-recreate-${round}`), path.join(homes.packdeck, `after-rearm-${round}`)];
+    const edits = [path.join(claudeSkills, `after-recreate-${round}`), path.join(homes.packdeck, "drafts", `after-rearm-${round}`)];
     for (const edit of edits) fs.mkdirSync(edit);
     const missing = () => edits.filter((edit) => !events.some((e) => e.paths.includes(edit)));
     for (let i = 0; i < 40 && missing().length > 0; i++) await delay(50);
@@ -304,7 +287,7 @@ test("a folder whose watch fails after every opening is reported once, and again
   let opened = 0;
   const reported: string[] = [];
   const watcher = createLiveWatcher({
-    homes: () => homes,
+    reads: () => rebuildReads(homes),
     debounceMs: 0,
     lstat: (target) => ({ isDirectory: () => target === share && ino !== null, isFile: () => false, isSymbolicLink: () => false, dev: 1n, ino: ino ?? 0n }),
     realpath: (target) => target,
@@ -377,7 +360,7 @@ test("bounded check: no change around a re-arm is lost and nothing older is repo
           ...defaultHomes(root),
           skillRoots: [replaced, added, removed].map((dir) => ({ id: `custom-${path.basename(dir)}`, path: dir, custom: true })),
         };
-        const kept = path.join(homes.codex, "prompts");
+        const kept = path.join(homes.codex, "agents");
         const target = where === "replaced" ? replaced : where === "first watched" ? added : kept;
         // For the folder that stays watched, the merged event names its parent, which is watched too.
         const mergedInto = where === "kept" ? homes.codex : target;
@@ -409,7 +392,7 @@ test("bounded check: no change around a re-arm is lost and nothing older is repo
         const before = new Map<string, unknown>();
         const reported = new Set<string>();
         const watcher = createLiveWatcher({
-          homes: () => homes,
+          reads: () => rebuildReads(homes),
           debounceMs: 0,
           fileWatch: { watchFile: () => () => undefined },
           watchDir: (dir, listener) => {
