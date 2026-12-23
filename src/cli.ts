@@ -5,7 +5,7 @@ import { agentName, isAgentNamed } from "./harness-registry.ts";
 import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
 import { unreadableDetail } from "./skills.ts";
-import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings, readSwitches } from "./store.ts";
+import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings, readProfiles, readState, readSwitches } from "./store.ts";
 import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -173,11 +173,15 @@ async function main(): Promise<void> {
   }
 }
 
-// Without the saved switches these lists cannot tell what Packdeck switched off from what someone else did, and their
-// JSON has no place for the reason, so it goes to the error output.
-function nameUnreadSwitches(): void {
-  const { error } = readSwitches(homesFromEnv(process.env).packdeck);
-  if (error !== undefined) console.error(visible(error));
+// Each list names the saved files it depends on that could not be read: without the switches or state.json it cannot tell
+// what Packdeck switched off from what someone else did, and without the profiles it leaves out what they hold. Its JSON
+// has no place for the reason, so it goes to the error output.
+function nameUnread(...reads: Array<(home: string) => { error?: string }>): void {
+  const home = homesFromEnv(process.env).packdeck;
+  for (const read of reads) {
+    const { error } = read(home);
+    if (error !== undefined) console.error(visible(error));
+  }
 }
 
 async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
@@ -649,6 +653,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(sourceKind ? { sourceKind } : {}),
         ...(event ? { event } : {}),
       });
+      nameUnread(readProfiles, readState);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -785,6 +790,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(sourceKind ? { sourceKind } : {}),
         ...(transport ? { transport } : {}),
       });
+      nameUnread(readProfiles, readState);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -845,6 +851,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(harness ? { harness } : {}),
         ...(sourceKind ? { sourceKind } : {}),
       });
+      nameUnread(readProfiles);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -885,6 +892,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(sourceKind ? { sourceKind } : {}),
         ...(agentKind ? { agentKind } : {}),
       });
+      nameUnread(readState);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -931,7 +939,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "installed") {
     emit(engine.installed({ harness: flag(rest, "--harness"), status: flag(rest, "--status") }));
-    nameUnreadSwitches();
+    nameUnread(readSwitches);
     return;
   }
   if (command === "skill") {
@@ -1095,6 +1103,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "parts") {
     emit(engine.parts(rest[0]));
+    nameUnread(readProfiles, readState);
     return;
   }
   if (command === "restore") {
@@ -1121,7 +1130,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         if (kind === undefined || kind === "view") views.push({ kind: "view", name: "Local code plugins", enabled: false, locked: true, error: (error as Error).message });
       }
       emit([...records, ...views]);
-      nameUnreadSwitches();
+      nameUnread(readSwitches, readProfiles);
       for (const line of local.notices()) console.error(visible(line));
       return;
     }

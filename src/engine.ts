@@ -92,12 +92,14 @@ import {
   loadPack,
   loadPacks,
   loadProfiles,
+  loadProfilesFile,
   readProfiles,
   profilesVersion,
   loadQuarantine,
   loadSettings,
   loadState,
   loadSwitches,
+  readState,
   readSwitches,
   loadSwitchReceipts,
   appendSwitchReceipt,
@@ -601,7 +603,7 @@ export function openEngine(options: EngineOptions) {
     return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
   };
   // What a change set may name besides the built-in parts, read fresh for every check.
-  const pluginLibrary = (saved: ReturnType<typeof readSwitches> = { switches: loadSwitches(options.home) }): Library => {
+  const pluginLibrary = (saved: ReturnType<typeof readSwitches> = { switches: loadSwitches(options.home) }, profiles = loadProfiles(options.home)): Library => {
     const quarantine = loadQuarantine(options.home);
     const { switches } = saved;
     const packs = loadPacks(options.home);
@@ -609,8 +611,8 @@ export function openEngine(options: EngineOptions) {
     return {
       homes: baseHomes, held: quarantine,
       packs,
-      profiles: loadProfiles(options.home),
-      heldNames: loadHeldNames(options.home),
+      profiles,
+      heldNames: loadHeldNames(options.home, profiles),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
       switched: new Set(switches.filter((item) => !isSavedCopy(byId.get(item.packId), item.name)).map((item) => item.packId)),
       approved: loadApprovals(options.home).reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
@@ -1719,7 +1721,7 @@ export function openEngine(options: EngineOptions) {
       return profile;
     },
     renameProfile(name: string, nextName: string): Profile {
-      const { profiles, version: beforeProfiles } = readProfiles(options.home);
+      const { profiles, version: beforeProfiles } = loadProfilesFile(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       if (profile.on) throw new PackdeckError(`turn off ${name} before renaming it`);
@@ -1750,7 +1752,7 @@ export function openEngine(options: EngineOptions) {
       return profile;
     },
     deleteProfile(name: string): void {
-      const { profiles, version: beforeProfiles } = readProfiles(options.home);
+      const { profiles, version: beforeProfiles } = loadProfilesFile(options.home);
       const profile = profiles.find((item) => item.name === name);
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       if (profile.on) throw new PackdeckError(`turn off ${name} before deleting it`);
@@ -2645,7 +2647,7 @@ export function openEngine(options: EngineOptions) {
         }
       }
       const profileSkillsRead = new Map<string, string>();
-      for (const profile of skills.size ? loadProfiles(options.home).filter((profile) => profile.on) : []) {
+      for (const profile of skills.size ? readProfiles(options.home).profiles.filter((profile) => profile.on) : []) {
         let members;
         try { members = librarySkills(profile, packs); } catch { continue; } // A stale profile cannot identify its published copy.
         for (const skill of members) {
@@ -2823,17 +2825,20 @@ export function openEngine(options: EngineOptions) {
     },
     status() {
       const settings = loadSettings(options.home);
-      const profiles = loadProfiles(options.home);
+      const { profiles, error: profilesError } = readProfiles(options.home);
       const { switches, error: switchesError } = readSwitches(options.home);
-      const held = loadHeldNames(options.home);
+      const { error: stateError } = readState(options.home);
+      const held = loadHeldNames(options.home, profiles);
       const packs = held.length > 0 ? loadPacks(options.home) : [];
       return {
         profiles,
+        ...(profilesError ? { profilesError } : {}),
         // Skills gone from a folder a profile holds whole, whose names it still keeps.
         goneNames: profiles.flatMap((profile) => goneHeldNames(profile, packs, held).map(({ packId, name }) => ({ profile: profile.name, packId, name }))),
         clashes: clashes(options.home, profiles, switches),
         switches,
         ...(switchesError ? { switchesError } : {}),
+        ...(stateError ? { stateError } : {}),
         tags: loadTags(options.home),
         singleSkillSwitch: settings.singleSkillSwitch,
         ...(settings.packUpdates ? { packUpdates: settings.packUpdates } : {}),
@@ -2949,7 +2954,8 @@ export function openEngine(options: EngineOptions) {
       const kept = approvals.filter((approval) => !runnerPartIds.has(approval.id));
       const removedPackIds = new Set(removed.map((approval) => approval.packId));
       const removedIds = new Set(removed.map((approval) => approval.id));
-      const holds = loadProfiles(options.home).some((profile) =>
+      // The setting is already saved, so profiles that cannot be read are named by the refresh below.
+      const holds = readProfiles(options.home).profiles.some((profile) =>
         profile.on &&
         profile.members.some((member) =>
           (removedPackIds.has(member.packId) && isWholePackMember(member)) ||
@@ -3331,7 +3337,7 @@ export function openEngine(options: EngineOptions) {
     // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
     // The plugin list and its change sets. Reading and checking take no lock; apply and undo run in the locked wrappers below.
     plugins: {
-      list: () => listAll(options.home, pluginLibrary(readSwitches(options.home))),
+      list: () => listAll(options.home, pluginLibrary(readSwitches(options.home), readProfiles(options.home).profiles)),
       prepare: (set: unknown) => prepareLogos(parseChangeSet(set), options.network),
       check: (set: unknown) => {
         refreshAgents();
@@ -4183,14 +4189,17 @@ function findPart(home: string, id: string): ExecPart {
 // failure on the way can never bring the part back with a later switch, and the copies still holding it are named.
 function reapply(options: EngineOptions, packId: string, approvals: Approval[]): ApplyReport | { effects: string[] } {
   const previous = loadApprovals(options.home);
-  const holds = loadProfiles(options.home).some((profile) => profile.on && profile.members.some((member) => member.packId === packId && (isWholePackMember(member) || member.kind === "hook" || member.kind === "mcp")));
+  const holdsPart = (profiles: Profile[]) => profiles.some((profile) => profile.on && profile.members.some((member) => member.packId === packId && (isWholePackMember(member) || member.kind === "hook" || member.kind === "mcp")));
   const grants = approvals.some((approval) => !previous.some((item) => item.id === approval.id && item.hash === approval.hash));
   const inventory: Inventory = new Map();
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
   if (grants) {
-    // Every plugin is written from the saved switches, so they are read before the yes is saved: a yes saved first
-    // could stay on record after a refusal that nothing about the part caused.
+    // Every plugin is written from the saved profiles and switches, and the agents' copies are recorded in state.json, so
+    // all three are read before the yes is saved: a yes saved first could stay on record after a refusal that nothing
+    // about the part caused.
+    const holds = holdsPart(loadProfiles(options.home));
     loadSwitches(options.home);
+    loadState(options.home);
     saveApprovals(options.home, approvals);
     try {
       if (holds) return apply(options.home, options, { approvals });
@@ -4220,7 +4229,8 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       throw error;
     }
   }
-  return refreshWithdrawnApprovals(options, approvals, holds, "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
+  // Profiles that cannot be read never keep a yes on record: it is taken back first, and the refresh names them.
+  return refreshWithdrawnApprovals(options, approvals, holdsPart(readProfiles(options.home).profiles), "Packdeck took the yes back, but could not refresh the agents' copies", inventory);
 }
 
 function refreshWithdrawnApprovals(

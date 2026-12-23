@@ -176,7 +176,7 @@ export function Reader() {
 
 function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
   const { labels } = usePanel()
-  const { state, set, packFor, installed, tags, getSkillDuplicates, target, memberSkills, enabled, profiles, actions } = usePanel()
+  const { state, set, packFor, installed, tags, getSkillDuplicates, target, memberSkills, enabled, profiles, profilesError, actions } = usePanel()
   const [tagDraft, setTagDraft] = React.useState("")
   const showTags = Boolean(r && state.inspectorTab === "tags")
   const allLibraryTags = React.useMemo(() => showTags
@@ -542,7 +542,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                 <div className="flex flex-wrap gap-1.5">
                   {holders.length
                     ? holders.map((q) => <Badge key={q.name} variant={q.on ? "success" : "secondary"}>{`${q.name} · ${q.on ? "on" : "off"}`}</Badge>)
-                    : <span className="text-xs text-muted-foreground">None yet</span>}
+                    : <span className="text-xs text-muted-foreground">{profilesError ? "Your profiles could not be read" : "None yet"}</span>}
                 </div>
                 {addHere}
               </section>

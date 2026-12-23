@@ -117,7 +117,7 @@ export function AddPackReview() {
 }
 
 function Composer({ addOnly = false }: { addOnly?: boolean }) {
-  const { state, set, run, profiles } = usePanel()
+  const { state, set, run, profiles, profilesError } = usePanel()
   const mixOn = viewOn(state.data, "mix-with-ai")
   // Ask Packdeck is a thread here only when Settings chose AI Studio for it; otherwise it docks beside every view.
   const planOn = state.data?.askPanel === "studio" && viewOn(state.data, "ask-packdeck")
@@ -225,7 +225,7 @@ function Composer({ addOnly = false }: { addOnly?: boolean }) {
                 <Checkbox checked={mixFrom.includes(p.name)} disabled={busy} onCheckedChange={(on) => setMixFrom(on ? [...mixFrom, p.name] : mixFrom.filter((n) => n !== p.name))} />
                 {p.name}<span className="text-muted-foreground">{count(p.members.length, "member")}</span>
               </label>
-            )) : <span className="text-muted-foreground">Create a profile first.</span>}
+            )) : <span className="text-muted-foreground">{profilesError ? "Your profiles could not be read." : "Create a profile first."}</span>}
           </fieldset>
         </>
       ) : null}
@@ -624,7 +624,7 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
 }
 
 function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: string; libraryOnly?: boolean } | null; text: string; addOnly: boolean }) {
-  const { state, set, run, profiles } = usePanel()
+  const { state, set, run, profiles, profilesError } = usePanel()
   const [profile, setProfile] = React.useState(profiles[0]?.name ?? "")
   const [newProfile, setNewProfile] = React.useState(saved?.id ?? "")
   const added = saved?.id ? profiles.find((p) => p.name === profile)?.members.some((m) => isWholePackMember(m) && m.packId === saved.id) : false
@@ -640,7 +640,7 @@ function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: stri
           <Button type="submit" size="sm" disabled={state.busy || !profile || added}>{added ? `In ${profile}` : "Add to profile"}</Button>
         </form>
       ) : null}
-      {saved?.id && !saved.libraryOnly && !profiles.length ? (
+      {saved?.id && !saved.libraryOnly && !profiles.length && !profilesError ? (
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => {
           e.preventDefault()
           const name = newProfile.trim()

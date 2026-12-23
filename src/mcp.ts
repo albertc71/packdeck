@@ -10,7 +10,7 @@ import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { isWholePackMember, loadPacks, packageRunnersAllowed, PackdeckError, readProfiles } from "./store.ts";
 import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, tomlMcpServerDefinition } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
@@ -21,6 +21,7 @@ import type {
   McpServerRecord,
   McpStorageKind,
   McpTransportKind,
+  Profile,
   StashedMcpEntry,
 } from "./types.ts";
 
@@ -701,7 +702,7 @@ function jsonMcpSources(homes: Homes): JsonMcpSource[] {
   ];
 }
 
-function activeProfilesForServer(profiles: ReturnType<typeof loadProfiles>, part: ExecPart): string[] {
+function activeProfilesForServer(profiles: Profile[], part: ExecPart): string[] {
   return profiles
     .filter((p) => p.on)
     .filter((p) =>
@@ -730,7 +731,7 @@ function parseMcpServersMap(raw: string | null): Record<string, unknown> | null 
   return p && isRecord(p.value) && isRecord(p.value.mcpServers) ? (p.value.mcpServers as Record<string, unknown>) : null;
 }
 
-function buildGeneratedMcpIndex(home: string, homes: Homes, profiles: ReturnType<typeof loadProfiles>): GeneratedMcpIndex {
+function buildGeneratedMcpIndex(home: string, homes: Homes, profiles: Profile[]): GeneratedMcpIndex {
   const index: GeneratedMcpIndex = new Map();
   const resolved = resolveHarnessHomes(homes);
   for (const profile of profiles) {
@@ -779,7 +780,7 @@ function entryMatchesPart(emitted: Record<string, unknown>, part: ExecPart, targ
 
 function generatedProfilesForServer(
   index: GeneratedMcpIndex,
-  profiles: ReturnType<typeof loadProfiles>,
+  profiles: Profile[],
   part: ExecPart,
 ): { activeProfiles: string[]; compatibleHarnesses: HarnessId[] } {
   const activeProfiles: string[] = [];
@@ -814,7 +815,7 @@ function libraryServerRecord(
   approvals: ReturnType<typeof loadApprovals>,
   active: { id: string; where: string; claude?: true; reader?: HarnessId }[],
   native: { agent: string; pluginId: string }[],
-  profiles: ReturnType<typeof loadProfiles>,
+  profiles: Profile[],
 ): McpServerRecord {
   const agreed = approvals.some((approval) => approval.id === part.id);
   const { activeIn, activeFor, oldCopies } = placesOf(active, part.id);
@@ -978,7 +979,7 @@ export interface RedactedPartSummary {
 
 export interface McpAuditContext {
   packs: ReturnType<typeof loadPacks>;
-  profiles: ReturnType<typeof loadProfiles>;
+  profiles: Profile[];
   approvals: ReturnType<typeof loadApprovals>;
   inventory: Inventory;
   audited: ReturnType<typeof activeCopies>;
@@ -987,7 +988,7 @@ export interface McpAuditContext {
 
 export function createMcpAuditContext(homes: Homes, home: string): McpAuditContext {
   const packs = loadPacks(home);
-  const profiles = loadProfiles(home);
+  const { profiles } = readProfiles(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
   const audited = activeCopies(home, homes, approvals, inventory);
@@ -2425,7 +2426,7 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
   if (!mcp) {
     // Check library packs directly and return as soon as the matching server part is found (skipping installed config scans).
     const packs = loadPacks(home);
-    const profiles = loadProfiles(home);
+    const { profiles } = readProfiles(home);
     const approvals = loadApprovals(home);
     const generatedIndex = buildGeneratedMcpIndex(home, homes, profiles);
     const inventory: Inventory = new Map();

@@ -16,15 +16,16 @@ export function DedupeBanner() {
   const { state, dedupe: report, installed, labels, actions } = usePanel()
   const [expanded, setExpanded] = React.useState(false)
   const unopened = state.data?.unopenedFolders
-  const switchesError = state.data?.switchesError
+  const { switchesError, profilesError, stateError } = state.data ?? {}
   // The notices above the banner name these files and folders already, and a closed folder's name covers what is in it.
   const dedupe = React.useMemo(() => {
     const named = [...installed.filter((skill) => skill.unreadable).map(skillFile), ...(unopened ?? []).map((folder) => folder.path)]
     const covers = (name: string, path: string) => path === name || path.startsWith(name + (name.includes("\\") ? "\\" : "/"))
-    return report && (named.length || switchesError)
-      ? { ...report, warnings: report.warnings.filter(({ path, message }) => !(path && named.some((name) => covers(name, path))) && !(switchesError && message === switchesError)) }
+    const said = new Set([switchesError, profilesError, stateError].filter(Boolean))
+    return report && (named.length || said.size)
+      ? { ...report, warnings: report.warnings.filter(({ path, message }) => !(path && named.some((name) => covers(name, path))) && !said.has(message)) }
       : report
-  }, [report, installed, unopened, switchesError])
+  }, [report, installed, unopened, switchesError, profilesError, stateError])
   const counts = dedupeIssueCounts(dedupe)
   if (!dedupe || !counts.hasIssues) return null
 
