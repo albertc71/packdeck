@@ -10,6 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createWorker } from "../desktop/src/engine-worker.ts";
 import { createRequests, shellLimit, type Answer, type EngineRequest, type FsChangeEvent } from "../desktop/src/requests.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
+import { rebuildReads } from "../src/rebuild-reads.ts";
 
 test("the login shell has five seconds unless its deadline is set to 1 through 60000 milliseconds", () => {
   assert.equal(shellLimit({}), 5000);
@@ -204,7 +205,7 @@ test("an item added as soon as a list has read its folder is reported, for the f
           fs.mkdirSync(addAfterList);
           return list;
         },
-      }), { onFsChange: (event) => engine.fsChanged(event), watcherOptions: { homes: () => homes, debounceMs: 20 } });
+      }), { onFsChange: (event) => engine.fsChanged(event), watcherOptions: { reads: () => rebuildReads(homes), debounceMs: 20 } });
       const engine = new Engine();
       // As the engine process does, in the order its port brought them: a list, then the refresh, then the answer.
       engine.postMessage = (message) => void setImmediate(() => {

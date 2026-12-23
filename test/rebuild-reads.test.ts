@@ -1,0 +1,296 @@
+// The one list of what a rebuild reads, against a real rebuild and the real file system.
+// Intent source: PACK-609. Packdeck refreshes only for the paths a rebuild reads; a test traces the files a rebuild
+// opens and fails when one is not on the list; a change to each listed file still appears without Refresh.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createLiveWatcher, readsForWatchEnv } from "../desktop/src/file-watcher.ts";
+import { engineFromEnv } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { claudeServersDigest, type RebuildReads } from "../src/rebuild-reads.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+const pack = path.join(import.meta.dirname, "fixtures", "matt");
+const SKILL = "---\nname: release-notes\ndescription: Write release notes from reviewed changes.\n---\nGroup changes by what readers notice.\n";
+const AGENT = "---\nname: reviewer\ndescription: Reviews a change\n---\nCheck the diff.\n";
+
+function put(file: string, text: string) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+}
+
+// The engine and the watcher both find the person's own folder through the system, as the app's engine process does.
+function liveIn(t: TestContext, home: string) {
+  const own = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = process.env.USERPROFILE = home;
+  t.after(() => {
+    for (const [name, value] of Object.entries(own)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+}
+
+const deepseek = {
+  id: "agent:deepseek", kind: "agent", origin: "manifest", enabled: true, settings: {},
+  manifest: {
+    id: "deepseek", name: "DeepSeek Harness", reload: "open a fresh session",
+    skills: [{ path: "~/.deepseek/skills", switch: "quarantine" }],
+    hooks: [{ path: "~/.deepseek/hooks", switch: "quarantine" }],
+    agents: [{ path: "~/.deepseek/agents", switch: "quarantine" }],
+  },
+};
+
+const LAYOUTS: Record<string, { moved: boolean; signature: boolean }> = {
+  "every agent in its usual folder, with Grok Build's signed requirements": { moved: false, signature: true },
+  "every home moved by the environment, own and added agents' folders, the crew reader on and no signature": { moved: true, signature: false },
+};
+
+// Every agent set up, each with a skill, a hook, an agent, a command and a tool server, and a library profile that is on.
+function rich(t: TestContext, { moved, signature }: { moved: boolean; signature: boolean }) {
+  const home = scratchFolder(t, "packdeck-reads-");
+  liveIn(t, home);
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH, HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0",
+    PACKDECK_GROK_SYSTEM_DIR: path.join(home, "etc-grok"),
+    ...(moved ? Object.fromEntries(["", "CLAUDE_", "CODEX_", "GEMINI_", "GEMINI_CLI_", "GROK_", "PI_", "COPILOT_", "KIMI_", "KIMI_CODE_", "OPENCODE_", "CURSOR_", "AGENTS_"]
+      .map((name) => [`PACKDECK_${name}HOME`, path.join(home, "moved", name.toLowerCase() || "packdeck")])) : {}),
+  };
+  const packdeck = env.PACKDECK_HOME ?? path.join(home, ".packdeck");
+  if (moved) {
+    put(path.join(packdeck, "plugins.json"), JSON.stringify({ version: 1, plugins: [{ id: "agent:infinitary-crew", enabled: true }, deepseek] }));
+    for (const kind of ["skills", "hooks", "agents"]) put(path.join(home, ".deepseek", kind, "release-notes", "SKILL.md"), SKILL);
+    put(path.join(home, "own-skills", "release-notes", "SKILL.md"), SKILL);
+    put(path.join(packdeck, "settings.json"), JSON.stringify({ customSkillRoots: [path.join(home, "own-skills")] }));
+  }
+
+  const list = readsForWatchEnv(env);
+  const text = (file: string) => file.endsWith(".sig") ? "sig" : file.endsWith("disabled-hooks") ? "" : file.endsWith(".toml") ? "model = \"fast\"\n" : "{}";
+  for (const file of list.files) {
+    if (file.startsWith(packdeck + path.sep) || (!signature && file.endsWith(".sig"))) continue;
+    put(file, text(file));
+  }
+  const claude = env.PACKDECK_CLAUDE_HOME ?? path.join(home, ".claude");
+  const kit = path.join(claude, "plugins", "cache", "market", "kit", "1.0");
+  put(path.join(kit, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "kit", version: "1.0" }));
+  put(path.join(kit, "skills", "tdd", "SKILL.md"), SKILL);
+  put(path.join(claude, "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "kit@market": [{ scope: "user", installPath: kit, version: "1.0" }] } }));
+  put(list.claudeJson, JSON.stringify({ mcpServers: { github: { command: "node" } }, projects: { "/work/api": { mcpServers: {} } } }));
+  for (const folder of list.folders) {
+    if (folder.startsWith(packdeck + path.sep)) continue;
+    put(path.join(folder, "release-notes", "SKILL.md"), SKILL);
+    put(path.join(folder, "release-notes", "index.ts"), "export default 1;\n");
+    put(path.join(folder, "reviewer.md"), AGENT);
+    put(path.join(folder, "guard.json"), JSON.stringify({ hooks: {} }));
+    put(path.join(folder, "notify.ts"), "export default 1;\n");
+  }
+  return { home, env, packdeck, list };
+}
+
+const READERS = ["accessSync", "existsSync", "lstatSync", "openSync", "opendirSync", "readFileSync", "readdirSync", "readlinkSync", "realpathSync", "statSync"] as const;
+
+// Runs something with every path the program asks the file system about noted.
+function traced(run: () => void): Set<string> {
+  const seen = new Set<string>();
+  const calls = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const real = READERS.map((name) => [name, calls[name]] as const);
+  for (const [name, call] of real) {
+    calls[name] = Object.assign(function (this: unknown, target: unknown, ...rest: unknown[]) {
+      if (typeof target === "string") seen.add(path.resolve(target));
+      return call.call(this, target, ...rest);
+    }, call);
+  }
+  syncBuiltinESMExports();
+  try {
+    run();
+  } finally {
+    for (const [name, call] of real) calls[name] = call;
+    syncBuiltinESMExports();
+  }
+  return seen;
+}
+
+const inside = (file: string, folder: string) => file === folder || file.startsWith(folder + path.sep);
+
+// Read in every rebuild and never changed by a person or an agent: Packdeck's own program files, and the lock and
+// scratch names a rebuild makes for itself.
+const ownWork = (file: string, packdeck: string) =>
+  inside(file, path.resolve(import.meta.dirname, "..")) ||
+  (path.dirname(file) === packdeck && /^\.(?:lock|retired-lock|write-lock)/.test(path.basename(file)));
+
+const readInSomeLayout = new Set<string>();
+
+for (const [layout, options] of Object.entries(LAYOUTS)) {
+  test(`a rebuild reads nothing outside the list: ${layout}`, (t) => {
+    const { home, env, packdeck, list } = rich(t, options);
+    const requests = createPanelRequests(engineFromEnv(env));
+    const library = path.join(home, "matt");
+    fs.cpSync(pack, library, { recursive: true });
+    requests["packdeck.add"]({ source: library, folders: [] });
+    requests["packdeck.scan"]();
+    requests["packdeck.profile.create"]({ name: "Daily" });
+    const added = requests["packdeck.snapshot"]().packs.find(({ id }) => !id.startsWith("installed:"))!;
+    requests["packdeck.profile.add"]({ name: "Daily", pack: added.id });
+    requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+
+    const seen = traced(() => {
+      requests["packdeck.snapshot"]();
+      requests["packdeck.draft.list"]();
+      requests["packdeck.tray.state"]();
+    });
+    const covered = [...list.files, ...list.folders, ...list.unfollowed.map((entry) => entry.path), list.claudeJson];
+    const missing = [...seen].filter((file) =>
+      !covered.some((entry) => inside(file, entry)) &&
+      // A folder above a listed path is looked at only to reach it.
+      !covered.some((entry) => inside(entry, file)) &&
+      !ownWork(file, packdeck));
+    assert.deepEqual(missing.map((file) => path.relative(home, file)).sort(), [], "read by a rebuild, and on neither side of the list");
+    for (const entry of [...list.files, ...list.folders, list.claudeJson]) if (seen.has(entry)) readInSomeLayout.add(path.basename(entry));
+    if (options.moved) {
+      const unread = [...list.files, ...list.folders].filter((entry) => !readInSomeLayout.has(path.basename(entry)));
+      assert.deepEqual(unread, [], "on the list, and read by no rebuild");
+    }
+  });
+}
+
+const DEBOUNCE_MS = 20;
+
+function watching(t: TestContext, reads: () => RebuildReads) {
+  const reported = new Set<string>();
+  const watcher = createLiveWatcher({ reads, debounceMs: DEBOUNCE_MS, onChange: (event) => { for (const file of event.paths) reported.add(file); } });
+  t.after(() => watcher.dispose());
+  const arrive = async (files: string[], label: string) => {
+    for (let i = 0; i < 100 && files.some((file) => !reported.has(file)); i++) await delay(20);
+    assert.deepEqual(files.filter((file) => !reported.has(file)), [], `${label}: not reported`);
+  };
+  return { watcher, reported, arrive };
+}
+
+// Rule: every way a listed file can change is reported under the path on the list, wherever the file is kept.
+// Fewer paths at a time than one report holds, so none is left out for that reason.
+const AT_ONCE = 40;
+
+for (const [layout, options] of Object.entries(LAYOUTS)) {
+  test(`bounded check: each listed file made, edited, replaced and removed is reported, plain or linked: ${layout}`, async (t) => {
+    const { home, list } = rich(t, options);
+    for (const file of list.files) fs.mkdirSync(path.dirname(file), { recursive: true });
+    for (const folder of list.folders) fs.mkdirSync(folder, { recursive: true });
+    const elsewhere = path.join(home, "dotfiles");
+    let made = 0;
+    const ways: Record<string, (file: string) => void> = {
+      removed: (file) => fs.rmSync(file, { force: true }),
+      made: (file) => fs.writeFileSync(file, "made"),
+      edited: (file) => fs.writeFileSync(file, "edited in place"),
+      replaced: (file) => { fs.writeFileSync(`${file}.tmp`, "replaced"); fs.renameSync(`${file}.tmp`, file); },
+    };
+    for (const file of list.files) if (!fs.existsSync(file)) fs.writeFileSync(file, "{}");
+    const { watcher, reported, arrive } = watching(t, () => list);
+    watcher.start();
+    assert.equal(watcher.isLimited(), false);
+    const inBatches = async (run: (file: string) => void, label: string) => {
+      for (let i = 0; i < list.files.length; i += AT_ONCE) {
+        const batch = list.files.slice(i, i + AT_ONCE);
+        reported.clear();
+        for (const file of batch) run(file);
+        await arrive(batch, label);
+        await delay(2 * DEBOUNCE_MS);
+      }
+    };
+    for (const [way, change] of Object.entries(ways)) await inBatches(change, way);
+
+    // A person who keeps settings in a dotfiles folder links each one from its usual place.
+    const targets = new Map<string, string>();
+    await inBatches((file) => {
+      const target = path.join(elsewhere, `${made++}-${path.basename(file)}`);
+      put(target, "kept elsewhere");
+      targets.set(file, target);
+      fs.rmSync(file);
+      fs.symlinkSync(target, file);
+    }, "linked");
+    watcher.refresh();
+    await delay(4 * DEBOUNCE_MS);
+    await inBatches((file) => ways.replaced(targets.get(file)!), "replaced where its link leads");
+  });
+}
+
+test("what agents write that no rebuild reads is reported as nothing, and an item put in a followed folder is", async (t) => {
+  const { home, list } = rich(t, LAYOUTS[Object.keys(LAYOUTS)[0]]);
+  const { watcher, reported, arrive } = watching(t, () => list);
+  watcher.start();
+  // What Codex, Claude Code, Gemini, Grok Build, Cursor and a Packdeck conversation write while they work.
+  const noise = [
+    ".codex/state_5.sqlite-wal", ".codex/history.jsonl", ".codex/sessions/2026/12/23/rollout.jsonl", ".codex/config.toml.tmp",
+    ".claude/history.jsonl", ".claude/projects/-work-api/1.jsonl", ".claude/todos/1.json",
+    ".gemini/projects.json", ".grok/sessions/1.json", ".cursor/ide_state.json", ".packdeck/threads/t1/thread.json",
+  ].map((file) => path.join(home, file));
+  for (const file of noise) { put(file, "1"); put(file, "22"); }
+  await delay(300);
+  assert.deepEqual([...reported], []);
+  const items = list.folders.filter((folder) => fs.existsSync(folder)).map((folder) => path.join(folder, "added-later"));
+  for (const item of items) fs.mkdirSync(item);
+  await arrive(items, "added");
+});
+
+// macOS and Windows find a file whatever the letter case of its name, and macOS can spell an accent as two characters.
+test("an event that spells a listed name in another letter case or accent form is reported under the list's own path", async (t) => {
+  const home = scratchFolder(t, "packdeck-names-");
+  const list: RebuildReads = {
+    files: [path.join(home, "opencode.jsonc"), path.join(home, "R\u00e9glages.json")], folders: [], unfollowed: [], claudeJson: path.join(home, ".claude.json"),
+  };
+  let say = (_name: string) => {};
+  const reported: string[] = [];
+  const watcher = createLiveWatcher({
+    reads: () => list, debounceMs: 0, onChange: (event) => reported.push(...event.paths),
+    watchDir: (_dir, listener) => { say = (name) => listener("change", name); return { close() {} }; },
+  });
+  t.after(() => watcher.dispose());
+  watcher.start();
+  for (const name of ["OpenCode.JSONC", "Re\u0301glages.json", "opencode.jsonc.bak"]) say(name);
+  await delay(20);
+  assert.deepEqual(reported, [...list.files].sort());
+});
+
+// Rule: .claude.json is reported when, and only when, the tool servers in it that a rebuild shows changed, or it could
+// not be read. Every ordered pair of these contents is tried.
+test("bounded check: .claude.json counts only by its tool servers, the person's and each project's (all 81 pairs)", async (t) => {
+  const file = path.join(scratchFolder(t, "packdeck-claude-json-"), ".claude.json");
+  const github = { command: "node", args: ["github.js"] };
+  const claude = (extra: object, servers: unknown = { github }, projects: object = { "/work/api": { mcpServers: { db: { command: "psql" } }, history: ["fix login"] } }) =>
+    JSON.stringify({ numStartups: 1, ...extra, mcpServers: servers, projects });
+  // Those with one group name show the same tool servers.
+  const contents: Array<{ group: string; text: string | null }> = [
+    { group: "same", text: claude({}) },
+    { group: "same", text: claude({ numStartups: 2, tipsHistory: { "new-user": 4 } }) },
+    { group: "same", text: claude({}, { github }, { "/work/api": { mcpServers: { db: { command: "psql" } }, history: ["fix login", "add tests"] }, "/work/web": { history: ["start"] } }) },
+    { group: "edited", text: claude({}, { github: { ...github, args: ["other.js"] } }) },
+    { group: "added", text: claude({}, { github, files: { command: "files" } }) },
+    { group: "project", text: claude({}, { github }, { "/work/api": { mcpServers: {} } }) },
+    // A rebuild does not read a file this large, so its servers leave the screen.
+    { group: "large", text: claude({ padding: "x".repeat(2 * 1024 * 1024) }) },
+    { group: "absent", text: null },
+    // Half-written: nothing can be said about a change, so it always counts.
+    { group: "broken", text: "{\"mcpServers\": {" },
+  ];
+  const write = (text: string | null) => text === null ? fs.rmSync(file, { force: true }) : fs.writeFileSync(file, text);
+  for (const before of contents) {
+    for (const after of contents) {
+      write(before.text);
+      let poll = () => {};
+      let reports = 0;
+      const watcher = createLiveWatcher({
+        reads: () => ({ files: [], folders: [], unfollowed: [], claudeJson: file }), debounceMs: 0, onChange: () => { reports++; },
+        fileWatch: { watchFile: (_file, listener) => { poll = listener; return () => {}; } },
+      });
+      watcher.start();
+      write(after.text);
+      poll();
+      await delay(2);
+      watcher.dispose();
+      assert.equal(reports, before.group === after.group && after.group !== "broken" ? 0 : 1, `${before.group} to ${after.group}`);
+    }
+  }
+  assert.equal(claudeServersDigest(path.dirname(file)), "not a file");
+});

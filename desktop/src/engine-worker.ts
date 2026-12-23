@@ -1,8 +1,9 @@
 import { packagedWorker } from "../../src/code-contracts.ts";
 import { engineFromEnv } from "../../src/engine.ts";
 import { createPanelRequests, createSnapshotMemory } from "../../src/panel-requests.ts";
-import { createLiveWatcher, homesForWatchEnv, type FsChangeEvent, type LiveWatcherOptions } from "./file-watcher.ts";
-import { canSkipPath, type EngineRequest } from "./requests.ts";
+import { createLiveWatcher, readsForWatchEnv, type LiveWatcherOptions } from "./file-watcher.ts";
+import { createLastRead } from "./last-read.ts";
+import { canSkipPath, MAX_PENDING_PATHS, type EngineRequest, type FsChangeEvent } from "./requests.ts";
 
 type Handlers = Record<string, (input: unknown) => unknown>;
 
@@ -40,6 +41,12 @@ export function createWorker(
 
   let engine = open();
   let watcher: ReturnType<typeof createLiveWatcher> | null = null;
+  const reads = options.watcherOptions?.reads ?? (() => readsForWatchEnv(env));
+  const lastRead = createLastRead(reads);
+  const onChange = (event: FsChangeEvent) => {
+    if (event.paths.length < MAX_PENDING_PATHS && lastRead.stillHolds(event.paths)) return;
+    options.onFsChange?.(event);
+  };
   const startWatcher = () => {
     if (!options.onFsChange) return;
     if (watcher && !watcher.isDisposed()) {
@@ -47,10 +54,10 @@ export function createWorker(
       return;
     }
     watcher = createLiveWatcher({
-      homes: () => homesForWatchEnv(env),
-      onChange: (event) => options.onFsChange?.(event),
       onWarning: (warning) => options.onFsChange?.({ paths: [], at: Date.now(), limited: true, warning }),
       ...options.watcherOptions,
+      reads,
+      onChange,
     });
     watcher.start();
   };
@@ -81,7 +88,8 @@ export function createWorker(
     if (!pathReady && !canSkipPath(name)) throw new Error("The Packdeck engine is waiting for PATH.");
     if ("error" in engine) throw engine.error;
     if (!Object.hasOwn(engine.handlers, name)) throw new Error(`Unknown Packdeck request: ${name}`);
-    return engine.handlers[name](input);
+    const { handlers } = engine;
+    return name === "packdeck.snapshot" && watcher ? lastRead.during(() => handlers[name](input)) : handlers[name](input);
   }
   handle.afterRequest = (name: string) => {
     if (WATCH_RECONCILE_REQUESTS.has(name)) watcher?.refresh();
