@@ -6081,6 +6081,23 @@ function routeSwitches(home: string, switches: SkillSwitch[], packs: PackRecord[
   };
 }
 
+// Tells whether Packdeck's record of the settings it wrote holds a skill's off for one agent. Read from that record alone,
+// because the agent's settings may be in a folder that cannot be opened.
+export function writtenSkillOffs(home: string, packs: PackRecord[]): (off: SkillSwitch) => boolean {
+  const written = new Set(Object.values(loadState(home).files).flatMap((book) => book.entries.map((entry) => entry.pointer)));
+  return ({ packId, name, relativePath, harness }) => {
+    const pack = packs.find((item) => item.id === packId);
+    if (isSavedCopy(pack, name)) return false;
+    if (harness === "claude") return written.has(`json:skillOverrides/${name}`);
+    if (harness === "grok") return written.has(`${GROK_SKILL_OFF}${name}`);
+    const folders = (pack?.skills ?? []).filter((skill) => skill.name === name && (!relativePath || skill.relativePath === relativePath));
+    return folders.some(({ directory, folderName }) => written.has(
+      harness === "codex" ? `skill:${path.join(directory, "SKILL.md")}`
+        : harness === "pi" ? `jarrayu:skills/${encodeURIComponent(`-${directory}`)}`
+        : `jarray:exclude/${folderName ?? path.basename(directory)}`));
+  };
+}
+
 function restoreClaudeOverride(state: StateFile, file: string, text: string, name: string): string {
   const book = state.files[file];
   const pointer = `json:skillOverrides/${name}`;
