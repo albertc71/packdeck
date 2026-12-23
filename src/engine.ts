@@ -853,7 +853,7 @@ export function openEngine(options: EngineOptions) {
       return home && leftOutAt(home);
     }).map((spec) => spec.id));
     if (!shut.size) return () => [];
-    const written = writtenSkillOffs(options.home, packs);
+    const written = writtenSkillOffs(options.home, options.homes, packs);
     return (item: SkillSwitch): SkillSwitch[] => item.enabled ? [] : configHarnessesForRoot(item.packId)
       .filter((id) => shut.has(id) && (!item.harness || item.harness === id))
       .map((harness) => ({ ...item, harness })).filter(written);
