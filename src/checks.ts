@@ -77,7 +77,7 @@ export interface ScanSkill {
 }
 
 const INSTRUCTION = /\.(md|mdx|markdown|mdc|txt|rst)$/i;
-export const SCRIPT = /\.(sh|bash|zsh|fish|ksh|ps1|psm1|psd1|bat|cmd|vbs|py|pyw|js|mjs|cjs|ts|mts|cts|rb|pl|php|lua|tcl|applescript|scpt|jxa)$/i;
+const SCRIPT = /\.(sh|bash|zsh|fish|ksh|ps1|psm1|psd1|bat|cmd|vbs|py|pyw|js|mjs|cjs|ts|mts|cts|rb|pl|php|lua|tcl|applescript|scpt|jxa)$/i;
 
 const HIDDEN: [RegExp, string][] = [
   [/[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]/u, "a hidden bidirectional character"],

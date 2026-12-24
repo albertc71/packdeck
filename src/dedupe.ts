@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
-import { SCRIPT } from "./checks.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
@@ -28,8 +27,8 @@ export interface CanonicalIdentity {
   sha256: string;
   // Beside the identity of the script a hook starts, the identity of the words that start it.
   asWritten?: string;
-  // The name of the program one of the person's own hooks starts, where the file may be one of many alike.
-  program?: string;
+  // The name of the file one of the person's own hooks starts.
+  fileName?: string;
   isSymlink: boolean;
   symlinkTarget?: string;
 }
@@ -329,11 +328,12 @@ function filesSignature(files: ReadonlyArray<{ rel: string; real: string }>): st
 }
 
 // A file a hook starts directly may be a copy of a pack's script, which its bytes tell, or an installed program, which
-// its path tells: one file can be many programs, and Packdeck writes a program by the path it found. Between two of the
-// person's own hooks the name alone tells two programs apart, since a second folder may hold a copy of one script.
+// its path tells: one file can be many programs, and Packdeck writes a program by the path it found. Two of the person's
+// own hooks need the same file name too: pyenv writes one shim under every program's name, some of which end in .py, so
+// neither the bytes nor an ending tells two programs from two copies of one script. A copy the person renamed goes unmarked.
 export function sameContent(left: CanonicalIdentity, right: CanonicalIdentity): boolean {
-  const twoPrograms = left.program !== undefined && right.program !== undefined && left.program !== right.program;
-  return !twoPrograms && (left.sha256 === right.sha256 || (left.asWritten ?? left.sha256) === (right.asWritten ?? right.sha256));
+  const twoNames = left.fileName !== undefined && right.fileName !== undefined && left.fileName !== right.fileName;
+  return !twoNames && (left.sha256 === right.sha256 || (left.asWritten ?? left.sha256) === (right.asWritten ?? right.sha256));
 }
 
 function sameContentIn(harness: HarnessId, left: DedupeItem, right: DedupeItem): boolean {
@@ -1490,16 +1490,7 @@ function extractHooksFromObject(
   }
 }
 
-type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; program?: string };
-
-// The name of the file a hook starts, unless its ending says it is a script, which is the same script under any name.
-// pyenv and rbenv write one shim under every program's name, and pyenv-win a .bat file, which Windows starts as a program.
-// A shim started through bash still runs the program its own name says, so an interpreter before the file changes nothing.
-function programName(file: string): string | undefined {
-  const name = path.basename(file);
-  if (SCRIPT.test(name) && !/\.(?:bat|cmd)$/i.test(name)) return undefined;
-  return process.platform === "win32" ? name.toLowerCase() : name;
-}
+type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; fileName?: string };
 
 // baseDir is null for words that start only an installed program or a full path, where a bare name is never a file.
 // within is the folder of the plugin that holds the hook, whose hooks start its own scripts or installed programs.
@@ -1522,7 +1513,8 @@ export function resolveLocalScriptBytesFromTokens(
     const bytes = fs.readFileSync(resolved);
     const argv = tokens.slice(scriptIndex + 1);
     const launcher = hasInterpreter ? normalizeLauncher([tokens[0]]) : [];
-    return { bytes, args: argv.join(" "), argv, launcher, program: within === undefined ? programName(resolved) : undefined };
+    const name = path.basename(resolved);
+    return { bytes, args: argv.join(" "), argv, launcher, fileName: within !== undefined ? undefined : process.platform === "win32" ? name.toLowerCase() : name };
   } catch {
     return null;
   }
@@ -1579,7 +1571,7 @@ export function writtenHookIdentity(
     hook.argv,
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
-  return script?.program === undefined ? identity : { ...identity, program: script.program };
+  return script?.fileName === undefined ? identity : { ...identity, fileName: script.fileName };
 }
 
 function scanAgentDirectory(

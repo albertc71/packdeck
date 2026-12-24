@@ -445,17 +445,19 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
 
 // Intent: two of a person's own hooks that start two different installed programs by full path are not called duplicates, in
 // the Hooks list or packdeck dedupe, even when both files are byte for byte the same, while two copies of one script still
-// are. Rule: on one event and matcher, with the same arguments, they are one hook exactly when they start one program or
-// copies of one script. The shims are what pyenv and pyenv-win write, one text under every program's name.
-test("bounded check: two hooks of a person's own are one hook exactly when they start one program or copies of one script (55 pairs of files, 5 pairs of settings, 4 spellings, 3 changes, 2 ways to add bash, 2 arguments)", (t) => {
+// are. Rule: on one event and matcher, with the same arguments, they are one hook exactly when the files they start have the
+// same name and the same bytes. The project's owner chose the name for every file, which leaves a renamed copy of a person's
+// own script unmarked. The shims are what pyenv and pyenv-win write, one text under every program's name.
+test("bounded check: two hooks of a person's own are one hook exactly when they start files with the same name and the same bytes (78 pairs of files, 5 pairs of settings, 4 spellings, 3 changes, 2 ways to add bash, 2 arguments)", (t) => {
   const shim = '#!/usr/bin/env bash\nset -e\n[ -n "$PYENV_DEBUG" ] && set -x\n\nprogram="${0##*/}"\n\nexport PYENV_ROOT="/opt/pyenv"\nexec "/opt/pyenv/libexec/pyenv" exec "$program" "$@"\n';
   const batch = "@echo off\r\nchcp 1250 > NUL\r\ncall pyenv exec %~n0 %*\r\n", script = "#!/bin/sh\nexit 0\n";
   const files: { at: string; text: string; is: string }[] = [
     { at: "pyenv/shims/black", text: shim, is: "black" }, { at: "pyenv/shims/isort", text: shim, is: "isort" },
     { at: "pyenv/shims/black.bat", text: batch, is: "black on Windows" }, { at: "pyenv/shims/isort.bat", text: batch, is: "isort on Windows" },
+    { at: "pyenv/shims/rst2html.py", text: shim, is: "rst2html" }, { at: "pyenv/shims/rst2latex.py", text: shim, is: "rst2latex" },
     { at: "my hooks/guard", text: script, is: "guard" }, { at: "team hooks/guard", text: script, is: "guard" },
-    { at: "my hooks/guard.sh", text: script, is: "guard" }, { at: "team hooks/guard.sh", text: script, is: "guard" }, { at: "my hooks/guard copy.sh", text: script, is: "guard" },
-    { at: "my hooks/other.sh", text: `${script}\n`, is: "other" },
+    { at: "my hooks/guard.sh", text: script, is: "guard.sh" }, { at: "team hooks/guard.sh", text: script, is: "guard.sh" }, { at: "my hooks/guard copy.sh", text: script, is: "a renamed guard.sh" },
+    { at: "other hooks/guard.sh", text: `${script}\n`, is: "another script named guard.sh" },
   ];
   const pairs = files.flatMap((left, index) => files.slice(index).map((right) => ({ left, right, same: left.is === right.is }))).map((pair, index) => ({ ...pair, matcher: `Tool${index}` }));
   type Entry = { event?: string; matcher: string; command: string; args?: string[] };
