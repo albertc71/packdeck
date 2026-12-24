@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { loadQuarantine } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { onAnotherDisk } from "./two-disks.ts";
@@ -186,4 +187,37 @@ test("a copy that fails part way stops the switch, puts back what moved and leav
   engine.allPacksOff();
   assert.deepEqual(fs.readdirSync(skills), []);
   assert.deepEqual(under(path.join(disabled, "cursor")), names.flatMap((name) => whole.map((file) => `${name}/${file}`)));
+});
+
+// Intent: VISION.md, "nothing lost" on a switch, for a skill as for a subagent: the original is the only whole one until all
+// of it is at the place. Every entry in turn goes from the copy once Packdeck has looked at the last file there for the last
+// time, just before it would remove the original.
+test("a skill switched off keeps its folder when something goes from the copy just before that folder would be removed", (t) => {
+  const { homes, engine, disabled, skill, skillRoot } = setup(t, "cursor");
+  const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog");
+  skill(from, "changelog");
+  engine.scan();
+  const { lstatSync, renameSync } = fs;
+  let losing = "", recorded = false, looks = 0;
+  t.mock.method(fs, "renameSync", (source: string, place: string) => {
+    renameSync(source, place);
+    if (path.basename(place) === "manifest.json") recorded = true;
+  });
+  t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
+    const info = lstatSync(file, options);
+    // Its first look at the copy is ahead of the reading.
+    if (recorded && options?.bigint && file === path.join(to, "templates", "minor.md") && ++looks === 2) fs.rmSync(path.join(to, losing), { recursive: true });
+    return info;
+  });
+  const entries = fs.readdirSync(from, { recursive: true }) as string[];
+  for (losing of entries) {
+    [recorded, looks] = [false, 0];
+    assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false }), (error: Error) => {
+      assert.ok(error.message.includes(`Packdeck left its copy of changelog at ${to}. Check it and move it away before you try again`), `${losing}: ${error.message}`);
+      return true;
+    });
+    assert.deepEqual([looks, fs.existsSync(path.join(to, losing)), under(from), loadQuarantine(homes.packdeck)], [2, false, whole, []], losing);
+    fs.rmSync(to, { recursive: true });
+  }
+  assert.equal(entries.length, 5);
 });
