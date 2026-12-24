@@ -15,7 +15,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { AGENT_PATH_REFUSED, profileAgentFile } from "./quarantine.ts";
@@ -639,6 +639,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   // The profiles read here are the ones the rewrite and the audit work from, so neither reads them a second time.
   const { profiles, version } = read("its profiles", () => readProfiles(home));
   const state = read("its record of the agent settings it changed", () => loadState(home));
+  read("its skill switches", () => loadSwitches(home));
   const inventory: Inventory = new Map();
   const kept = new Map<string, Map<string, Buffer | string>>();
   // Generated plugins left at their names because Packdeck could not verify them as the plugins it published; the audits
@@ -2732,7 +2733,17 @@ class RouteChanged extends PackdeckError {
   }
 }
 
+// The saved switches decide one thing in a generated plugin: which agents load a saved copy of a skill. So when they could
+// not be read, error saying why, only a profile holding such a copy has a plugin Packdeck cannot work out.
+function undecided(profile: Profile, packs: PackRecord[], error: string | undefined): string | undefined {
+  if (error === undefined) return undefined;
+  const written = profile.on ? profile : availableMembers(profile, packs, true);
+  return profileSkills(written, packs).some((skill) => isSavedCopy(packs.find((pack) => pack.id === skill.packId), skill.name)) ? error : undefined;
+}
+
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
+// Saved switches that cannot be read do not keep a part whose yes was taken back in a plugin: every plugin they do not
+// decide is still rewritten, and the others are left and named. Restore, which reads them before it writes, stops instead.
 // kept, which only restore asks for, receives per plugin name every file the plugin was written with: the text of its
 // manifests, commands, subagents and skill instructions, and the digest of every other file.
 // With route given, which only restore gives, with no yes, each plugin is changed in place by restorePlugin; a plugin
@@ -2741,7 +2752,7 @@ class RouteChanged extends PackdeckError {
 // done, so a later plugin's failure does not lose them.
 export function writeProfilePlugins(home: string, approvals: Approval[], inventory: Inventory = new Map(), kept?: Map<string, Map<string, Buffer | string>>, route?: { allows: (slug: string, place?: string, seen?: RouteSeen) => RouteCause | null; absent: (slug: string) => boolean; skipped: string[]; unverified?: string[]; unfinished?: string[]; notices?: string[]; profiles?: Profile[] }, homes?: Homes): string[] {
   const packs = loadPacks(home);
-  const switches = loadSwitches(home);
+  const { switches, error }: ReturnType<typeof readSwitches> = route ? { switches: loadSwitches(home) } : readSwitches(home);
   const profileList = route?.profiles ?? loadProfiles(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
   const dedupePlan = homes ? buildApplyDedupePlan(home, homes, profileList, packs, approvals, inventory, switches, grokMode) : null;
@@ -2762,6 +2773,8 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
         route.skipped.push(`${slug} (${ROUTE_CAUSES[refused]})`);
         return [];
       }
+      const unknown = undecided(profile, packs, error);
+      if (unknown !== undefined) return [`Packdeck left ${path.join(home, "generated", "marketplace", "plugins", slug)} as it is: ${unknown}`];
       const files = kept ? new Map<string, Buffer | string>() : undefined;
       if (files) kept?.set(slug, files);
       try {
@@ -2923,7 +2936,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
   const profiles = loadProfiles(home);
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
-  const switches = loadSwitches(home);
+  const { switches, error } = readSwitches(home);
   const left: string[] = [];
   const inventory: Inventory = new Map();
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
@@ -2938,7 +2951,9 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
     }
     const slug = path.basename(file);
     const profile = profiles.find((item) => pluginSlug(item.name) === slug);
-    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots);
+    const unknown = profile && undecided(profile, packs, error);
+    if (unknown !== undefined) left.push(`Packdeck left ${file} out: ${unknown}, and the next switch writes it again`);
+    else if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots);
   }
   const verified = new Map<string, string>();
   left.push(...refreshUndoPlugins(home, home, true, verified, options.homes, grokOverrides).filter((effect) => effect.startsWith("Packdeck left ")));
@@ -2965,7 +2980,8 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
 }
 
 // Undo prepares the saved tree outside the marketplace. Its executable payload is compared to the output that today's
-// approvals permit, even when no ledger entry changed during the set.
+// approvals permit, even when no ledger entry changed during the set. With managedOnly, which only recovery gives, a plugin
+// that saved switches it cannot read decide is left and named; Undo refuses instead, before it changes anything.
 export function refreshUndoPlugins(home: string, output: string, managedOnly = false, verified?: Map<string, string>, homes?: Homes, grokOverridesOut?: Map<string, GrokPluginOverrides>): string[] {
   const plugins = path.join(output, "generated", "marketplace", "plugins");
   if (missingPlainly(plugins, output)) return [];
@@ -2980,7 +2996,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
   const profiles = new Map(profileList.map((profile) => [pluginSlug(profile.name), profile]));
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
-  const switches = loadSwitches(home);
+  const { switches, error }: ReturnType<typeof readSwitches> = managedOnly ? readSwitches(home) : { switches: loadSwitches(home) };
   const standing = new Set(approvals.map(({ id, hash }) => `${id}\0${hash}`));
   const inventory: Inventory = new Map();
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
@@ -2998,6 +3014,11 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
     // Custody comes before any deep read of the folder, so one that is not Packdeck's, even an unreadable one, is left alone.
     if (managedOnly && !publishedAsWritten(output, slot.name, folder, check)) {
       effects.push(`Packdeck left ${folder} as it is: nothing shows Packdeck wrote it`);
+      continue;
+    }
+    const unknown = profile && undecided(profile, packs, error);
+    if (unknown !== undefined) {
+      effects.push(`Packdeck left ${folder} as it is: ${unknown}`);
       continue;
     }
     // The bytes this pass checks are the bytes a rebuild replaces: a change in between refuses the replacement.
@@ -3078,6 +3099,8 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
 // reader, on a row for a part, is the agent that loads the folder holding it.
+// Without the saved switches, a copy for a profile they decide is unverified and everything it holds is named; every other
+// profile is audited in full.
 export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
   const found: ReturnType<typeof activeCopies> = [];
   const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
@@ -3201,7 +3224,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     ...caches.flatMap((item) => cached(item, item.cache).map((folder) => path.basename(folder))),
   ]);
   const packs = loadPacks(home);
-  const switches = loadSwitches(home);
+  const { switches, error: switchesError } = readSwitches(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
   const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode);
   const eligible = new Set<string>();
@@ -3248,6 +3271,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     let expected = { plugin: nothing, grok: nothing };
     let whole = expected;
     try {
+      const unknown = profile && undecided(profile, packs, switchesError);
+      if (unknown !== undefined) throw new PackdeckError(unknown);
       const dedupe = dedupePlan.bySlug.get(slug);
       const now = payloads(dedupe);
       whole = dedupe?.omitHooks.size ? payloads({ ...dedupe, omitHooks: new Map() }) : now;

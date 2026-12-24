@@ -5,7 +5,7 @@ import { agentName, isAgentNamed } from "./harness-registry.ts";
 import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
 import { unreadableDetail } from "./skills.ts";
-import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings } from "./store.ts";
+import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings, readSwitches } from "./store.ts";
 import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -170,6 +170,13 @@ async function main(): Promise<void> {
   } finally {
     for (const line of engine.recoveryNotices()) console.error(visible(line));
   }
+}
+
+// Without the saved switches these lists cannot tell what Packdeck switched off from what someone else did, and their
+// JSON has no place for the reason, so it goes to the error output.
+function nameUnreadSwitches(): void {
+  const { error } = readSwitches(homesFromEnv(process.env).packdeck);
+  if (error !== undefined) console.error(visible(error));
 }
 
 async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
@@ -925,6 +932,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "installed") {
     emit(engine.installed({ harness: flag(rest, "--harness"), status: flag(rest, "--status") }));
+    nameUnreadSwitches();
     return;
   }
   if (command === "skill") {
@@ -1114,6 +1122,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         if (kind === undefined || kind === "view") views.push({ kind: "view", name: "Local code plugins", enabled: false, locked: true, error: (error as Error).message });
       }
       emit([...records, ...views]);
+      nameUnreadSwitches();
       for (const line of local.notices()) console.error(visible(line));
       return;
     }

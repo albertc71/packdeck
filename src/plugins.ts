@@ -321,6 +321,8 @@ export interface Library {
   withdrawFirst: boolean;
   // Skills that are off, each as its pack id and name joined by a NUL.
   off: Set<string>;
+  // False when the saved switches could not be read, so off holds only the skills moved to the quarantine folder.
+  offKnown: boolean;
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
   checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
@@ -383,7 +385,7 @@ export function libraryPlugins(library: Library): Plugin[] {
       const total = pack.skills.length;
       const off = pack.skills.filter(({ name }) => library.off.has(`${pack.id}\0${name}`)).length;
       const count = `${total} skill ${total === 1 ? "file" : "files"}`;
-      const detail = pack.origin === "installed" ? count : `${count} · ${off} switched off in the library`;
+      const detail = pack.origin === "installed" ? count : library.offKnown ? `${count} · ${off} switched off in the library` : `${count} · switched-off skills not known`;
       return { id: `pack:${pack.id}`, kind: "pack", name: pack.id, origin: packOrigin(pack), enabled: !pack.libraryOnly && off < total, settings: {}, locked: false, detail };
     }),
     ...library.profiles.map((profile): Plugin => ({ id: `profile:${profile.name}`, kind: "profile", name: profile.name, origin: "built-in", enabled: profile.on, settings: {}, locked: false, detail: `${profile.members.length} member${profile.members.length === 1 ? "" : "s"}` })),
