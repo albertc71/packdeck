@@ -17,7 +17,7 @@ import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, fol
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
-import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
+import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -3563,7 +3563,7 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   inParent(parent);
   const folderStat = "held" in folder && folder.held !== null ? fs.fstatSync(folder.held, { bigint: true }) : null;
   const instance: Instance | null = "instance" in folder ? folder.instance : folderStat && folderStat.isDirectory() && folderStat.birthtimeNs !== 0n ? { dev: String(folderStat.dev), ino: String(folderStat.ino), birth: String(folderStat.birthtimeNs) } : null;
-  const next = `${place}.${randomBytes(8).toString("hex")}.next`;
+  const next = preparePluginCopy(`${place}.${randomBytes(8).toString("hex")}.next`);
   inParent(next);
   // On POSIX the record's mode is owner-only within the process's mask, set on the handle rather than left to the create,
   // since a folder's inherited default access list can take the place of the mask there. It gives group and others no
@@ -4217,7 +4217,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
       return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${folder} cannot be made (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`;
     }
   }
-  const stage = path.join(folder, `.${slug}.packdeck-${randomBytes(6).toString("hex")}`);
+  const stage = preparePluginCopy(path.join(folder, `.${slug}.packdeck-${randomBytes(6).toString("hex")}`));
   const aside = `${stage}.old`;
   // mkdir without recursion fails on an existing name, so the folder under the staging name is the one made here.
   fs.mkdirSync(stage);
@@ -4266,7 +4266,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     return null;
   } finally {
     // Only a stage whose identity and contents are the recorded ones is deleted; one whose contents cannot be shown to be
-    // Packdeck's, a half-made copy included, is left and named.
+    // Packdeck's, a half-made copy included, is left and named. In a set, recovery then removes what is left at the name.
     if (pathExists(stage)) {
       const now = antigravityCopy(stage);
       if (staged !== null && now !== null && now.identity === madeId && sameCustody(now, staged)) removeTree(stage, true);
