@@ -2,7 +2,7 @@
 // every panel action, driven through the desktop window, its bridge and its engine process.
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
 import { offlineArgs } from "../platform/offline.ts";
-import { exitOf, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
+import { exitOf, offDesktopBus, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
 import { stallReport } from "./stall-report.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -47,7 +47,8 @@ const QUIT_ROOM_MS = 300_000;
 // The person's own Git configuration (signing, hooks, URL rewrites) must not reach the fixture or the app:
 // every inherited GIT_ variable (a repository, inline -c settings, a template folder) is dropped,
 // and global and system configuration are replaced by an empty file.
-const inherited: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_")));
+// Nothing a test starts from it gets the person's session bus either.
+const inherited: NodeJS.ProcessEnv = offDesktopBus(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_"))));
 delete inherited.PACKDECK_SHELL_TIMEOUT_MS;
 
 function gitIsolation(root: string): NodeJS.ProcessEnv {
@@ -253,8 +254,9 @@ async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop,
   // Its own Electron profile keeps the app's single-instance lock away from a Packdeck already open.
   const userData = path.join(root, "user-data");
   // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
+  const appEnv = offDesktopBus(env);
   const child = spawn(exe, [...args, ...offlineArgs, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
-    env,
+    env: appEnv,
     stdio: parallel ? ["ignore", "ignore", "pipe"] : "ignore",
     detached: !windows,
   });
@@ -266,7 +268,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop,
     await browser?.close().catch(() => undefined);
     return stop();
   });
-  browser = await chromium.connectOverCDP(await debuggerAddress(child, port, env, waitMs));
+  browser = await chromium.connectOverCDP(await debuggerAddress(child, port, appEnv, waitMs));
   const named = await browserPid(browser);
   if (main !== undefined && named !== main) throw new Error(`the debugger names process ${named}, not the launched Electron ${main}, as Electron's main process`);
   main = named;
@@ -1159,6 +1161,26 @@ test("a launch that stalls before its debugging port opens names what Electron's
   const opened = stalled.opened(60_000);
   release();
   await opened;
+});
+
+// Intent: an app a test starts puts no tray icon or notification on the desktop of whoever runs the tests.
+test("a launched app never connects to the session bus the tests were started with", { skip: process.platform !== "linux" && "the session bus check runs only on Linux", timeout: 120_000 }, async (t) => {
+  const root = scratchRoot(t);
+  // A stand-in for the desktop's bus: an app that reaches it could add its icon there.
+  let clients = 0;
+  const bus = net.createServer((connection) => { clients++; connection.destroy(); });
+  t.after(() => { bus.close(); });
+  const address = path.join(root, "desktop-bus");
+  bus.listen(address);
+  await once(bus, "listening");
+  const started = process.env.DBUS_SESSION_BUS_ADDRESS;
+  t.after(() => {
+    if (started === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    else process.env.DBUS_SESSION_BUS_ADDRESS = started;
+  });
+  process.env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${address}`;
+  await quit(t, await launch(root, { ...scratch(root), DBUS_SESSION_BUS_ADDRESS: `unix:path=${address}` }));
+  assert.equal(clients, 0);
 });
 
 // A wait given the test's signal ends when the test times out, so it cannot keep the test process running after it.

@@ -28,7 +28,7 @@ const linuxOnly = new Set([
   'an AI route shows its choice before Send, and a link parser its destination before fetching',
 ]);
 const linuxReasons = new Set(['runs only on Linux x64', "the report reads Linux's /proc", 'the Xvfb launcher runs only on Linux', 'the tray test runs only on Linux',
-  "records in a built file of the unpacked app, and finds the engine's process in /proc"]);
+  "records in a built file of the unpacked app, and finds the engine's process in /proc", 'the session bus check runs only on Linux']);
 // Tests of process groups, POSIX file modes and names that skip with no reason on Windows.
 const posixOnly = new Set([
   'proofs disconnect and quit main first, retaining both UI and exit failures',

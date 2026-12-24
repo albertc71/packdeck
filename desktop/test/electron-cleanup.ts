@@ -22,6 +22,15 @@ function exitedNormally(child: ChildProcess): boolean {
   return child.signalCode === null && child.exitCode === 0;
 }
 
+// The environment for an app a test or proof starts, so that its tray icon and notifications never reach the desktop of
+// whoever runs it. Removing the address would not do that, as D-Bus clients then connect to $XDG_RUNTIME_DIR/bus;
+// `disabled:` names no transport, so connecting fails at once. An address in env that differs from this process's own,
+// such as a stand-in bus's, was set on purpose and is kept.
+export function offDesktopBus(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const address = env.DBUS_SESSION_BUS_ADDRESS;
+  return address && address !== process.env.DBUS_SESSION_BUS_ADDRESS ? env : { ...env, DBUS_SESSION_BUS_ADDRESS: "disabled:" };
+}
+
 // SIGTERM, which Electron treats as its menu's Quit, to Electron's main process.
 export function terminate(child: ChildProcess, main: number | undefined): void {
   if (main === undefined || main === child.pid) child.kill("SIGTERM");
@@ -85,7 +94,7 @@ export async function runElectronProof(
   deadline = CLEANUP_QUIT_MS,
 ): Promise<void> {
   if (process.platform === "win32") throw new Error("Use the desktop suite for Windows proofs");
-  const child = spawn(executable, args, { stdio: "inherit", ...options, detached: true });
+  const child = spawn(executable, args, { stdio: "inherit", ...options, env: offDesktopBus(options.env), detached: true });
   await once(child, "spawn");
   const stop = watchElectron(child, () => child.pid, deadline);
   let browser: { close(): Promise<void> } | undefined;
