@@ -1063,13 +1063,18 @@ export function openEngine(options: EngineOptions) {
   // it was. Where no agent is named and some can switch a skill, those are switched; the lines returned name the others.
   const checkNamed = (items: InstalledSkillView[], input: NamedSwitch, ops: Array<{ packId: string; relativePath: string; harness?: HarnessId }>) => {
     const agent = oneAgent(input);
+    // Names that pick out only skills in closed folders leave nothing to go on with, as one such skill does.
+    if (input.names.every((name) => items.some((item) => item.name === name)) && items.every((item) => closedRoot(item.packId))) assertOpen(items[0].packId);
     const library = loadPacks(options.home).filter((pack) => !pack.id.startsWith("installed:") && (!input.pack || pack.id === input.pack)).flatMap((pack) => pack.skills);
     const lines: string[] = [];
     const warnings: string[] = [];
     let unmatched = false;
     const reasons = [...new Set(input.names)].flatMap((name) => {
-      const copies = items.filter((item) => item.name === name);
       const inLibrary = library.filter((skill) => skill.name === name);
+      const listed = items.filter((item) => item.name === name);
+      const copies = listed.filter((item) => !closedRoot(item.packId));
+      // One that Packdeck moved out of a folder that is closed now is left out and that folder named, so it stops no other name.
+      if (listed.length && !copies.length && !inLibrary.length) return [];
       const asked = copies.flatMap((item) => item.states.filter((state) => !agent || state.harness === agent).map((state) => ({ item, state })));
       // A folder Packdeck moved can be put back even when no agent found here reads it.
       if (!asked.length && (agent || !input.enabled || !copies.some((item) => item.quarantined))) {
@@ -2432,6 +2437,7 @@ export function openEngine(options: EngineOptions) {
       // One in a closed folder cannot be compared with the others or switched, so it is asked for only when it is the only one.
       const open = read.filter((skill) => !closedRoot(skill.packId));
       const skills = open.length ? open : read;
+      if (!open.length) assertOpen(skills[0].packId);
       const lookup = skills.some((skill) => skill.packId.startsWith("installed:")) ? switchLookup() : undefined;
       if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
@@ -2817,8 +2823,9 @@ export function openEngine(options: EngineOptions) {
       const inventory = lookup.inventory();
       // Resolve command-line names here too: a separate inventory request would lose the first folder identities.
       const named = "names" in input ? namedItems(inventory, input) : [];
-      const items = "items" in input ? input.items : named.map(({ packId, relativePath }) => ({ packId, relativePath, harness: input.harness }));
-      if (items.length && items.every((item) => closedRoot(item.packId))) assertOpen(items[0].packId);
+      const requested = "items" in input ? input.items : named.map(({ packId, relativePath }) => ({ packId, relativePath, harness: input.harness }));
+      // A skill moved out of a folder that is closed now is still listed, so it can be asked for beside others.
+      const items = requested.filter((item) => !closedRoot(item.packId));
       const missing = absentAgents(options.homes);
       for (const req of items) if (req.harness && req.harness !== "all" && missing.has(req.harness)) throw notFound(req.harness);
       const ops: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }> = [];
@@ -2845,7 +2852,7 @@ export function openEngine(options: EngineOptions) {
           : leftOut(asked, input.enabled);
       if (ops.length === 0) {
         // checkNamed has stopped a name that no agent can switch, so one that comes this far is as asked for each that can.
-        if ("items" in input && items.length === 1 && items[0].harness === "all") {
+        if ("items" in input && requested.length === 1 && items[0]?.harness === "all") {
           const single = inventory.find((entry) => entry.packId === items[0].packId && entry.relativePath === items[0].relativePath);
           if (single && !single.states.length) throw noReader(single.name);
           if (single && !(input.enabled && single.states.every((s) => isAsAsked(single, s, true)))) throw readOnly(single, input.enabled);
@@ -2859,7 +2866,7 @@ export function openEngine(options: EngineOptions) {
       } catch (error) {
         // One skill asked for by name stays an error. The rest is reported: All off, the app's selection and a name the
         // library also holds have library skills to switch after these.
-        if (!(error instanceof SkillStaysOnError) || ("names" in input && items.length === 1)) throw error;
+        if (!(error instanceof SkillStaysOnError) || ("names" in input && requested.length === 1)) throw error;
         report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
       }
       return { ...report, effects: [...report.effects, ...left] };

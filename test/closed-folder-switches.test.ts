@@ -87,8 +87,14 @@ const LEFT = {
   Restore: "so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.",
 };
 
-// Each switch the app and the command line offer. One of an installed skill needs the folders it names.
-const switches: Array<{ name: string; needs?: string[]; moves?: string; on?: true; run: (engine: World["engine"], writing: string) => string[] }> = [
+// What a person selects in the app beside a skill Packdeck moved out of its folder earlier, as it did with issue-triage.
+const selected = { ".copilot": "issue-triage", ".cursor": "refactor" };
+const selection = (engine: World["engine"], enabled: boolean, without: string[] = []) => engine.toggleInstalledMany({ enabled, items: Object.entries(selected)
+  .filter(([folder]) => !inside(folder, without)).map(([folder, relativePath]) => ({ packId: `installed:${folder.slice(1)}`, relativePath })) }).effects;
+
+// Each switch the app and the command line offer. One of an installed skill needs the folders it names, and a selection
+// can be asked for without the skills in some folders. "moves" is each skill it moves, by the folder that holds it.
+const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, string>; again?: true; run: (engine: World["engine"], writing: string, without?: string[]) => string[] }> = [
   { name: "a profile on", run: (engine) => engine.on("Release").effects },
   { name: "a profile off", run: (engine) => engine.off("Daily").effects },
   { name: "a previewed switch", run: (engine) => {
@@ -96,20 +102,22 @@ const switches: Array<{ name: string; needs?: string[]; moves?: string; on?: tru
     return engine.plugins.apply({ operations }, engine.plugins.check({ operations }).digest).effects;
   } },
   { name: "a library skill off", run: (engine) => engine.skillSwitch("triage", false).effects },
-  { name: "a library skill on", on: true, run: (engine) => engine.skillSwitch("glossary", true).effects },
-  { name: "a library skill on in the app", on: true, run: (engine, writing) => engine.skillSwitchMany([{ packId: writing, name: "outline", enabled: true }]).effects },
-  { name: "a library pack on", on: true, run: (engine, writing) => engine.packSwitch(writing, true).effects },
+  { name: "a library skill on", again: true, run: (engine) => engine.skillSwitch("glossary", true).effects },
+  { name: "a library skill on in the app", again: true, run: (engine, writing) => engine.skillSwitchMany([{ packId: writing, name: "outline", enabled: true }]).effects },
+  { name: "a library pack on", again: true, run: (engine, writing) => engine.packSwitch(writing, true).effects },
   { name: "an installed skill off for one agent", needs: [".agents", ".codex"], run: (engine) => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", harness: "codex", enabled: false }).effects },
-  { name: "an installed skill off by moving it", needs: [".cursor"], moves: "refactor", run: (engine) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "refactor", harness: "cursor", enabled: false }).effects },
+  { name: "an installed skill off by moving it", needs: [".cursor"], moves: { ".cursor": "refactor" }, run: (engine) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "refactor", harness: "cursor", enabled: false }).effects },
+  { name: "selected skills on", again: true, run: (engine, _, without) => selection(engine, true, without) },
+  { name: "selected skills off", again: true, moves: selected, run: (engine, _, without) => selection(engine, false, without) },
   { name: "All off", run: (engine) => engine.allProfilesOff().effects },
 ];
 
 // Bounded check of one rule on the real engine: whichever agents' own folders cannot be opened, each switch, All off and
 // Restore changes the other agents' files exactly as with every folder open, says nothing more than it says then but for
 // one line on each closed folder, and changes nothing inside those; once they open, a later switch leaves every file as if
-// they had never been closed, and Restore puts each back as it was before Packdeck. A library skill switched on is the one
-// switch that has to be asked for again: until then it stays recorded as off for the agents whose folders were closed,
-// since their settings still hold that. Each of the fifteen folders is closed alone, all of them together but for each of the four agents a profile is turned on in, and two that are links into one
+// they had never been closed, and Restore puts each back as it was before Packdeck. Two switches have to be asked for
+// again. A library skill switched on stays recorded as off for the agents whose folders were closed, since their settings
+// still hold that, and selected skills kept in a closed folder stay as they were. Each of the fifteen folders is closed alone, all of them together but for each of the four agents a profile is turned on in, and two that are links into one
 // closed folder.
 test("whichever agents' own folders cannot be opened, every switch and Restore goes on for the other agents, names those folders and keeps the record of what is in them", { skip }, (t) => {
   const cases: Array<{ shut: string[]; linked?: string[] }> = [
@@ -118,15 +126,15 @@ test("whichever agents' own folders cannot be opened, every switch and Restore g
     { shut: [".codex", ".grok"], linked: [".codex", ".grok"] },
   ];
   assert.equal(cases.length, 20);
-  // The same steps with every folder open, for each choice of switches a case leaves out.
+  // The same steps with every folder open, for each choice of switches and selected skills a case leaves out.
   const everyFolderOpen = new Map<string, Array<{ said: string[]; files: Map<string, string> }>>();
   for (const { shut, linked } of cases) {
     const label = `closed: ${shut.join(", ")}${linked ? " through links" : ""}`;
     const hidden = linked ? ["dotfiles"] : shut;
     const run = switches.filter(({ needs }) => !needs?.some((folder) => inside(folder, shut)));
-    const key = [...run.map(({ name }) => name), ...linked ?? []].join();
-    const again = run.filter(({ on }) => on);
-    const steps: Array<(engine: World["engine"], writing: string) => string[]> = [...run, ...again].map((item) => item.run);
+    const key = [...run.map(({ name }) => name), ...Object.keys(selected).filter((folder) => inside(folder, shut)), ...linked ?? []].join();
+    const again = run.filter((item) => item.again);
+    const steps: Array<(engine: World["engine"], writing: string) => string[]> = [...run.map((item): typeof item.run => (engine, writing) => item.run(engine, writing, shut)), ...again.map((item) => item.run)];
     steps.push((engine) => engine.on("Release").effects, (engine) => engine.restore());
     if (!everyFolderOpen.has(key)) {
       const { home, engine, writing } = prepared(t, linked);
@@ -143,7 +151,9 @@ test("whichever agents' own folders cannot be opened, every switch and Restore g
     closed(at, () => {
       for (const [index, { name, moves, run: step }] of run.entries()) {
         const more = step(engine, writing).map((line) => line.replaceAll(home, "~")).filter((line) => !expected[index].said.includes(line));
-        const links = moves ? shut.map((folder) => `Packdeck moved ${moves} out of its folder and could not check ~/${folder} for a link to it; such a link leads nowhere until you switch it back on`) : [];
+        const moved = Object.entries(moves ?? {}).filter(([folder]) => !inside(folder, shut)).map(([, skill]) => skill);
+        const [from, them, it] = moved.length > 1 ? ["their folders", "them", "the skill"] : ["its folder", "it", "it"];
+        const links = moved.length ? shut.map((folder) => `Packdeck moved ${moved.join(", ")} out of ${from} and could not check ~/${folder} for a link to ${them}; such a link leads nowhere until you switch ${it} back on`) : [];
         assert.deepEqual(more.sort(), [...links, ...lines(LEFT.switch)].sort(), `${name} says, ${label}`);
         assert.deepEqual(filesOf(home, hidden), new Map([...expected[index].files].filter(([file]) => !inside(file, hidden))), `${name}, ${label}`);
       }
@@ -282,7 +292,7 @@ test("a skill whose agent's settings Restore still reached beside a closed folde
 
 // The same skill is often kept in two agents' folders. The copy in the closed one was found by an earlier scan and cannot
 // be read now, so it must not pass for a different skill.
-test("a skill with an identical copy in a closed folder is switched by name at once", { skip }, (t) => {
+test("a skill with an identical copy in a closed folder is switched by name at once, and refused when every copy is in one", { skip }, (t) => {
   for (const harness of [undefined, "grok"] as const) {
     const { home, engine, skill, snapshot } = agentFolders(t);
     skill(".claude/skills/house-style", "Applies the team's writing style");
@@ -292,6 +302,60 @@ test("a skill with an identical copy in a closed folder is switched by name at o
       assert.ok(engine.skillSwitch("house-style", false, undefined, { harness }).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.switch}`));
     });
     assert.match(fs.readFileSync(path.join(home, ".grok/config.toml"), "utf8"), /house-style/);
+    engine.skillSwitch("house-style", false);
+    closed([at, path.join(home, ".agents")], () => {
+      assert.throws(() => engine.skillSwitch("house-style", true, undefined, { harness }), /could not open .* \(EACCES\), so it cannot switch the skills in it/);
+    });
+  }
+});
+
+// The app and the command line still offer a skill Packdeck moved out of a folder, so it can be asked for beside others
+// once that folder is closed.
+test("a skill moved out of a closed folder does not stop the others asked for with it, and is refused by name alone", { skip }, (t) => {
+  const { home, engine, snapshot } = agentFolders(t);
+  snapshot();
+  const asked: Record<string, (enabled: boolean) => { effects: string[] }> = {
+    "selected in the app": (enabled) => engine.toggleInstalledMany({ items: [{ packId: "installed:agents", relativePath: "house-style" }, { packId: "installed:cursor", relativePath: "refactor" }], enabled }),
+    "several names": (enabled) => engine.toggleInstalledMany({ names: ["house-style", "refactor"], enabled }),
+  };
+  const at = path.join(home, ".agents");
+  const isOn = (skill: string) => fs.existsSync(path.join(home, skill, "SKILL.md"));
+  for (const [name, ask] of Object.entries(asked)) {
+    engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", enabled: false });
+    closed([at], () => {
+      for (const enabled of [false, true]) {
+        assert.ok(ask(enabled).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.switch}`), name);
+        assert.equal(isOn(".cursor/skills/refactor"), enabled, name);
+        assert.throws(() => engine.toggleInstalledMany({ names: ["house-style"], harness: "all", enabled }), { message: `Packdeck could not open ${at} (EACCES), so it cannot switch the skills in it` });
+      }
+    });
+    assert.equal(isOn(".agents/skills/house-style"), false, name);
+    ask(true);
+    assert.equal(isOn(".agents/skills/house-style"), true, name);
+  }
+});
+
+// Asked for alone, a skill that has to stay on is an error. Beside one in a closed folder it is reported, so that both are named.
+test("a skill that has to stay on and the closed folder of another asked for with it are both named", { skip }, (t) => {
+  const selected = { items: [["installed:agents", "house-style"], ["installed:kimi", "translate"]].map(([packId, relativePath]) => ({ packId, relativePath, harness: "all" as const })) };
+  for (const [what, { keepOn, asked }] of Object.entries({
+    "a partial copy is where it would move to": { keepOn: (home: string) => { fs.mkdirSync(path.join(home, ".packdeck/disabled/kimi/translate"), { recursive: true }); return () => {}; }, asked: { names: ["house-style", "translate"], harness: "all" as const } },
+    // By name, a skill that cannot be read stops the others, so this one is asked for as the app's selection asks.
+    "its SKILL.md cannot be read": { keepOn: (home: string) => denyRead(path.join(home, ".kimi/skills/translate/SKILL.md")), asked: selected },
+  })) {
+    const { home, engine, snapshot } = agentFolders(t);
+    snapshot();
+    engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", enabled: false });
+    const at = path.join(home, ".agents");
+    const undo = keepOn(home);
+    try {
+      closed([at], () => {
+        const said = engine.toggleInstalledMany({ ...asked, enabled: false }).effects.join("\n");
+        assert.match(said, /translate/, what);
+        assert.ok(said.includes(`could not open ${at} (EACCES)`), what);
+      });
+    } finally { undo(); }
+    assert.equal(fs.existsSync(path.join(home, ".kimi/skills/translate/SKILL.md")), true, what);
   }
 });
 
@@ -329,7 +393,8 @@ test("a profile switched on while a folder it holds things from is closed names 
   assert.deepEqual(loaded(), ["code-review", "refactor", "reviewer", "ship", "summaries"]);
 });
 
-// Nothing is left to go on with, so these refuse, as they do for an agent that is not on this computer.
+// Nothing is left to go on with, so these refuse, as they do for an agent that is not on this computer. A selection made in
+// the app says so in its result, because the app switches the library skills selected with it next.
 test("a switch asked for only in a closed folder, or only for its agent, names the folder and changes nothing", { skip }, (t) => {
   const { home, engine } = prepared(t);
   const at = path.join(home, ".claude");
@@ -340,10 +405,11 @@ test("a switch asked for only in a closed folder, or only for its agent, names t
       "a skill in it": () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false }),
       "skills in it, several at once": () => engine.toggleInstalledMany({ names: ["code-review"], pack: "installed:claude", enabled: false }),
       "skills in it by name, several at once": () => engine.toggleInstalledMany({ names: ["code-review"], enabled: false }),
-      "a skill in it, selected in the app": () => engine.toggleInstalledMany({ items: [{ packId: "installed:claude", relativePath: "code-review" }], enabled: false }),
       "another skill for its agent by name": () => engine.skillSwitch("house-style", false, undefined, { harness: "claude" }),
       "another skill for its agent": () => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", harness: "claude", enabled: false }),
     })) assert.throws(ask, (error: Error) => error.message.includes(`could not open ${at} (EACCES)`), name);
+    const { effects } = engine.toggleInstalledMany({ items: [{ packId: "installed:claude", relativePath: "code-review", harness: "all" }], enabled: false });
+    assert.deepEqual(effects, [`Packdeck could not open ${at} (EACCES), ${LEFT.switch}`]);
   });
   assert.deepEqual(filesOf(home), before);
 });
