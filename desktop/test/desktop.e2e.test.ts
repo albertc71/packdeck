@@ -1003,7 +1003,7 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   await leftOut("restoring the settings");
   assert.equal(fs.readFileSync(settings, "utf8"), original, "restore puts Claude Code's settings back");
 
-  await tab(page, "Profiles");
+  await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
   await leftOut("turning the profile that holds the skill on");
