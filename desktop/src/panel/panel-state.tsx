@@ -342,10 +342,10 @@ function usePanelState() {
   const keep = React.useCallback((patch: Partial<State>) => setState((s) => ({ ...s, ...patch })), [])
   const busy = React.useRef(false)
 
-  // Library rows show each skill's front-matter description, which the snapshot does not carry. The panel keeps at
-  // most one SKILL.md read in flight, only for the current pack's rows (or filtered skills in All Skills), and starts
-  // none while a foreground request runs, so background reads never queue ahead of what a person asked for; leaving
-  // a pack or changing filters replaces the waiting list, so earlier reads stop. Refresh, Scan and Add can change a
+  // A skill's line is its front-matter description, which the snapshot does not carry. The panel keeps at most one
+  // SKILL.md read in flight, only for skills on screen (the rows the Library has drawn, a profile's page, the versions
+  // Home compares), and starts none while a foreground request runs, so background reads never queue ahead of what a
+  // person asked for; a scroll, a filter or another screen replaces the waiting list. Refresh, Scan and Add can change a
   // pack's files: Refresh and Scan forget descriptions when they start, and Add forgets them once it succeeds, before
   // its new snapshot is applied. A reply to a read started before that is dropped. A failed read shows nothing.
   // Each answer redraws only the description cells that show it, not the panel (useDescription).

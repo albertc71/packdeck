@@ -5044,7 +5044,7 @@ if (payload.includes("rm -rf")) {
   await grokDedupeSelect.selectOption("smart-omission");
   await idle(page);
 
-  // Only the Grok Build desktop app loads both copies. Its terminal reads just the first.
+  // 2. Only the Grok Build desktop app loads both copies. Its terminal reads just the first.
   await tab(page, "Home");
   assert.doesNotMatch(await page.locator("#content").innerText(), /may load twice/);
   fs.mkdirSync(env.PACKDECK_CURSOR_HOME);

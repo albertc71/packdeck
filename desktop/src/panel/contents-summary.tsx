@@ -1,4 +1,4 @@
-// Expandable Contents counts card shared by Library packs and Profiles, with how many wait for a yes or were refused.
+// What a pack holds, counted by type and opened to its items, with how many wait for a yes or were refused.
 import * as React from "react"
 
 import { BotIcon, ChevronDownIcon, ChevronRightIcon, CommandIcon, ServerIcon, ShieldAlertIcon, WebhookIcon } from "@/components/icons"
