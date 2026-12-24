@@ -1,5 +1,5 @@
-// Panel JSDOM interaction tests for "Test in terminal" buttons on Skill cards/rows,
-// Agent cards/rows, Skill Inspector, Agent Inspector, and the TerminalLaunchDialog flow
+// Panel JSDOM interaction tests for Test in terminal on a skill's row, tile and panel and a subagent's row and panel,
+// and the TerminalLaunchDialog flow
 // (8 harness CLIs, detected vs absent Copy fallback, workspace validation + Browse picker,
 // editable prompt/command sync + Reset, and detached stand-in native terminal launch).
 import assert from "node:assert/strict";
@@ -145,12 +145,12 @@ async function setupTerminalPanel(
   return { dir, dom, doc, workspace, pickedWorkspace, launchLog, terminalLaunches, copied, type, getPickerCalls: () => pickerCalls };
 }
 
-test("Skill card, Compact List, Agent card, and Inspector drawers open Test in terminal dialog with editing, Copy fallback, Browse, and launch", async (t) => {
+test("a skill and a subagent offer Test in terminal in the list and in their panel, with editing, Copy fallback, Browse, and launch", async (t) => {
   const { doc, workspace, pickedWorkspace, launchLog, terminalLaunches, copied, type, getPickerCalls } = await setupTerminalPanel(t);
 
-  // 1. Open from Skill card in Card Grid
+  // 1. Open from the skill's row
   const skillTestBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-terminal:"][aria-label="Test ub-mode in terminal"]');
-  assert.ok(skillTestBtn, "Skill card should render Test in terminal button");
+  assert.ok(skillTestBtn, "the skill's row offers Test in terminal");
   skillTestBtn.click();
 
   await waitForDom(doc, "command input", () => doc.querySelector('[data-testid="terminal-command-input"]'));
@@ -229,17 +229,17 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   const skillInspBtn = doc.querySelector<HTMLButtonElement>('[data-testid="inspector-test-terminal"]')!;
   skillInspBtn.click();
   await waitForDom(doc, "dialog opened from inspector", () => doc.querySelector('[data-testid="terminal-launch-dialog"]'));
-  // Close terminal dialog via Escape -> Skill Inspector remains open behind it
+  // Close the dialog with Escape -> the skill's panel stays open
   doc.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   await waitForDom(doc, "dialog closed via Escape back to inspector", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
-  assert.ok(doc.querySelector("[data-item-panel]"), "Inspector drawer should stay open after pressing Escape in Test in terminal dialog");
-  // Reopen and close via Cancel -> Skill Inspector still stays open
+  assert.ok(doc.querySelector("[data-item-panel]"), "the panel stays open after Escape closes the dialog");
+  // Reopen and close with Cancel -> the skill's panel still stays open
   skillInspBtn.click();
   await waitForDom(doc, "dialog reopened from inspector", () => doc.querySelector('[data-testid="terminal-launch-dialog"]'));
   const cancelBtn = [...doc.querySelectorAll('[data-testid="terminal-launch-dialog"] button')].find((b) => b.textContent?.trim() === "Cancel") as HTMLButtonElement;
   cancelBtn.click();
   await waitForDom(doc, "dialog closed back to inspector", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
-  assert.ok(doc.querySelector("[data-item-panel]"), "Inspector drawer should stay open after closing Test in terminal dialog");
+  assert.ok(doc.querySelector("[data-item-panel]"), "the panel stays open after Cancel closes the dialog");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
   await waitForDom(doc, "inspector closed", () => !doc.querySelector("[data-item-panel]") ? true : null);
 
@@ -249,11 +249,11 @@ test("Skill card, Compact List, Agent card, and Inspector drawers open Test in t
   doc.querySelector<HTMLButtonElement>('[data-focus-key^="agent-inspect:"][title="code-reviewer"]')!.click();
   await waitForDom(doc, "the subagent's panel", () => doc.querySelector('[data-testid="agent-state"]'));
   const agentInspTerm = doc.querySelector<HTMLButtonElement>('[data-testid="inspector-test-terminal"]');
-  assert.ok(agentInspTerm, "Agent Inspector should render Test in terminal button");
+  assert.ok(agentInspTerm, "the subagent's panel offers Test in terminal");
   agentInspTerm.click();
   await waitForDom(doc, "agent prompt prefilled", () => doc.querySelector<HTMLTextAreaElement>('[data-testid="terminal-prompt-input"]')?.value.includes("code-reviewer") ? true : null);
 
-  // Close terminal dialog and Agent Inspector
+  // Close the dialog, then the subagent's panel
   const closeTerm = [...doc.querySelectorAll('[data-testid="terminal-launch-dialog"] button')].find((b) => b.textContent?.trim() === "Cancel") as HTMLButtonElement;
   closeTerm.click();
   await waitForDom(doc, "agent terminal closed", () => !doc.querySelector('[data-testid="terminal-launch-dialog"]') ? true : null);
@@ -270,7 +270,7 @@ test("the files of a staged draft that is not saved offer no Test in terminal", 
     path.join(draftFolder, "skills", "draft-only", "SKILL.md"),
     "---\nname: draft-only\ndescription: Unsaved draft.\n---\n\n# draft-only\n",
   );
-  // Navigate to AI Studio -> Review a folder -> stage draft -> open Files in Inspector
+  // Navigate to AI Studio -> Review a folder -> stage draft -> Open files
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:studio"]')!.click();
   await waitForDom(doc, "studio view", () => doc.querySelector('[data-focus-key="compose:review"]'));
   doc.querySelector<HTMLButtonElement>('[data-focus-key="compose:review"]')!.click();

@@ -832,7 +832,7 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   assert.equal(switchReason(doc), "Packdeck's switch is not applied: profiles decide");
   assert.match(agentLine(doc, 'grok')!, /^Kept on: another skill named tdd is in a folder Grok reads/);
   button('Close panel').click(); await tick();
-  // The main switch asks every agent to switch tdd off; Grok keeps it, so the card counts Grok on and the switch shows
+  // The main switch asks every agent to switch tdd off; Grok keeps it, so the row counts Grok on and the switch shows
   // Packdeck's own request, off.
   card('matt').querySelector<HTMLButtonElement>('button[role="switch"]')!.click(); await tick();
   assert.doesNotMatch(grokConfig(), /"tdd"/);

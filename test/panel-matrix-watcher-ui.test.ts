@@ -170,7 +170,7 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   );
   assert.ok(doc.querySelector('[data-matrix-row-kind="agent"]'));
 
-  // Clicking an item name opens the Inspector drawer
+  // Pressing an item's name in Who has what opens its panel
   doc.querySelector<HTMLButtonElement>('[data-matrix-row="claude-json:mcp:github-tools"] button')!.click();
   await waitForDom(doc, "MCP inspector opens from matrix", () => doc.querySelector("[data-item-panel]"));
   doc.querySelector<HTMLButtonElement>('button[aria-label="Close panel"]')!.click();

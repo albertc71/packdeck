@@ -74,7 +74,6 @@ test("Plugins and Instructions show read-only data and which files differ, and t
   showPdBtn.click();
   await waitForDom(doc, "Packdeck-generated plugin card", () => doc.querySelector('[data-native-plugin="claude:pd-demo@packdeck"]'));
 
-  // Navigate to Instructions tab
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:instructions"]')!.click();
 
   await waitForDom(doc, "CLAUDE.md row", () => doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]'));

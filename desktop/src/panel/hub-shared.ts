@@ -707,9 +707,9 @@ export const keptByLink = (item: Pick<InstalledSkill, "states">, harness?: Harne
   return asked.some((s) => s.canToggle) ? undefined : asked.find((s) => s.offAnyway)
 }
 
-// An empty section takes no tab, except Hooks, which VISION.md keeps visible, the section already on screen, which the
+// An empty type gets no button, except Hooks, which VISION.md keeps visible, the type already on screen, which the
 // command palette can open while it is empty, and one that could not be read, whose notice shows only inside it. A null
-// count is a section that is never counted.
+// count is a type that is never counted.
 export const hubTabShown = (id: HubTab, entries: number | null, open: HubTab, failed: boolean) =>
   id === "skills" || id === "hooks" || id === open || failed || entries !== 0
 
