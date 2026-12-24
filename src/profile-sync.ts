@@ -5,7 +5,7 @@ import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
-import { canonical, namedFilesDigests, packParts, unsearchedFolders, unsearchedHides, type ExecPart, type TextPart } from "./plugin-parts.ts";
+import { canonical, couldNotRead, lostWith, namedFilesDigests, packParts, unreadFor, unsearchedFolders, unsearchedHides, type ExecPart, type TextPart, type UnreadConfig } from "./plugin-parts.ts";
 import { frontmatter } from "./skills.ts";
 import {
   PackdeckError,
@@ -491,12 +491,13 @@ interface PackPartsRead {
   // Slash commands and subagents, each with the plugin root it was found under, relative to the pack's files.
   texts: Array<{ root: string; part: TextPart }>;
   unsearched: string[];
+  unreadConfigs: UnreadConfig[];
 }
 
 // Export reads parts under the default rules, so a bundle never depends on this computer's package-runner setting;
 // the import preview reads this computer's parts under its own setting, as the parts list does.
 function safePackParts(home: string, pack: PackRecord, allowPackageRunners = false): PackPartsRead {
-  if (pack.origin === "installed" || pack.libraryOnly || isInstalledPackId(pack.id)) return { parts: [], texts: [], unsearched: [] };
+  if (pack.origin === "installed" || pack.libraryOnly || isInstalledPackId(pack.id)) return { parts: [], texts: [], unsearched: [], unreadConfigs: [] };
   try {
     const filesRoot = packFilesRoot(home, pack.id);
     const read = packParts(filesRoot, pack, undefined, { allowPackageRunners });
@@ -507,9 +508,10 @@ function safePackParts(home: string, pack: PackRecord, allowPackageRunners = fal
         return [...group.commands, ...group.agents].map((part) => ({ root, part }));
       }),
       unsearched: read.unsearched,
+      unreadConfigs: read.unreadConfigs,
     };
   } catch {
-    return { parts: [], texts: [], unsearched: [] };
+    return { parts: [], texts: [], unsearched: [], unreadConfigs: [] };
   }
 }
 
@@ -1021,6 +1023,11 @@ export function exportPortableProfiles(
     );
     const unsearched = [...new Set(packPartsRead.unsearched.map((folder) => (portableFolderProblem(folder, machinePaths) === null ? folder : UNSHARED_FOLDER)))].sort(compareText);
     if (packPartsRead.unsearched.length > 0) warnings.push(`A plugin or part in ${pack.id} may be left out of this export; this computer ${unsearchedFolders(packPartsRead.unsearched)}.`);
+    // A bundle never lists commands or subagents. It takes a hook's or tool server's tags by the part's id, so with only
+    // some profiles exported it can miss the tags of one that was not read.
+    for (const found of unreadFor(packPartsRead.unreadConfigs, (kind) => kind === "hook" || kind === "server")) {
+      warnings.push(`This export leaves out ${lostWith(found)} from ${pack.id}${selectedNames ? ", and may leave out their tags" : ""}; this computer ${couldNotRead(found)}.`);
+    }
 
     portablePacks.push({
       id: pack.id,

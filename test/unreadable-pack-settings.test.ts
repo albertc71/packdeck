@@ -1,6 +1,7 @@
 // Intent: when a library pack's plugin.json, hooks/hooks.json or .mcp.json cannot be read, each switch and Restore must
 // name that file and say which profile is written without the pack's hooks, tool servers or commands. A guard hook the
-// person allowed must not stop running unnoticed. VISION.md: "Failures are named, never guessed."
+// person allowed must not stop running unnoticed. VISION.md: "Failures are named, never guessed." The parts list and a
+// profile export must name that file too, and say what they leave out.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -8,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { loadApprovals, saveApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, packDir, packFilesRoot } from "../src/paths.ts";
+import { saveTags } from "../src/store.ts";
 import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -65,26 +67,37 @@ const leftOut = (said: string[]) => said.filter((line) => /^\w+: .*\bleft out\b/
 const message = (profile: string, what: string, ...files: string[]) =>
   `${profile}: left out ${what} from team-pack; Packdeck could not read ${files.join(", ")}. The next skill or profile switch tries ${files.length === 1 ? "it" : "them"} again`;
 
+// What the parts list says in place of what it cannot show, and what an export warns of, with the system's reason taken out.
+const withoutReason = (line: string) => line.replace(/ \((?:EACCES|EPERM)\)/, "");
+type Row = { kind: string; packId?: string; file?: string; folder?: string; reason?: string };
+const notShown = (rows: Row[]) => rows.filter((row) => row.reason).map((row) => ({ ...row, reason: withoutReason(row.reason!) })).sort((a, b) => a.reason.localeCompare(b.reason));
+const row = (what: string, file: string) => ({
+  kind: what.endsWith("closed folder") ? "unsearched" : "unread", packId: "team-pack", [what.endsWith("closed folder") ? "folder" : "file"]: file,
+  reason: `${what} cannot be shown; Packdeck could not read ${file}`,
+});
+const warning = (what: string, file: string, tags = "") => `This export leaves out ${what} from team-pack${tags}; this computer could not read ${file}.`;
+
+const EVERY_PART = {
+  ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }),
+  "skills/sql-tuning/SKILL.md": SQL,
+  "commands/deploy.md": DEPLOY,
+  "agents/tester.md": "---\nname: tester\ndescription: Runs the tests a change needs\n---\n\nRun the tests.\n",
+  "hooks/hooks.json": GUARD,
+  ".mcp.json": JSON.stringify({ mcpServers: NOTES }),
+  ...SCRIPTS,
+};
+const PICKS = [["command", "deploy"], ["agent", "tester"], ["hook", "hook on PreToolUse matching Bash"], ["mcp", "notes"]] as const;
+
 // Bounded check of one rule on the real engine: whichever of a pack's plugin.json, hooks/hooks.json and .mcp.json cannot
 // be read, every switch, All off and Restore goes through and names each such file once for each profile holding the pack,
 // or once for each part a profile picked from it that the file may hold, publishes the parts that need none of them, and
 // says nothing for a profile holding only a skill. All 8 combinations of the files are tried with each of the 4 on and off
 // states of two profiles and each of 7 actions.
 test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json cannot be read, every switch goes through and names each file once for each profile written without what it holds", { skip: readsEverything }, (t) => {
-  const { homes, engine, pack, at, switchSkill, published } = library(t, {
-    ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }),
-    "skills/sql-tuning/SKILL.md": SQL,
-    "commands/deploy.md": DEPLOY,
-    "agents/tester.md": "---\nname: tester\ndescription: Runs the tests a change needs\n---\n\nRun the tests.\n",
-    "hooks/hooks.json": GUARD,
-    ".mcp.json": JSON.stringify({ mcpServers: NOTES }),
-    ...SCRIPTS,
-  });
+  const { homes, engine, pack, at, switchSkill, published } = library(t, EVERY_PART);
   const [manifest, hooks, servers] = [".claude-plugin/plugin.json", "hooks/hooks.json", ".mcp.json"].map(at);
   engine.createProfile("Picked");
-  for (const [kind, memberName] of [["command", "deploy"], ["agent", "tester"], ["hook", "hook on PreToolUse matching Bash"], ["mcp", "notes"]] as const) {
-    engine.addToProfile("Picked", pack.id, undefined, undefined, { kind, memberName });
-  }
+  for (const [kind, memberName] of PICKS) engine.addToProfile("Picked", pack.id, undefined, undefined, { kind, memberName });
   engine.createProfile("Reader");
   engine.addToProfile("Reader", pack.id, "sql-tuning");
   for (const profile of ["Picked", "Reader"]) engine.on(profile);
@@ -146,8 +159,70 @@ test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json
   assert.equal(tried, 8 * 4 * 7);
 });
 
+// Bounded check of one rule on the real engine: whichever of the three files cannot be read, the parts list and an export
+// name each one once with what it leaves out, still list every part that needs none of them, and name nothing for a profile
+// whose own parts are all shown. All 8 combinations of the files are tried with the whole library, a profile holding the
+// whole pack, one holding a skill, one for each kind of part picked alone, and an export of all profiles and of one.
+test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json cannot be read, the parts list and a profile export name each file with what they leave out and keep the rest", { skip: readsEverything }, (t) => {
+  const { homes, engine, pack, at } = library(t, EVERY_PART);
+  for (const [kind, memberName] of PICKS) {
+    engine.createProfile(`One ${kind}`);
+    engine.addToProfile(`One ${kind}`, pack.id, undefined, undefined, { kind, memberName });
+  }
+  engine.createProfile("Reader");
+  engine.addToProfile("Reader", pack.id, "sql-tuning");
+  const tagged = Object.fromEntries((engine.parts() as { id?: string; kind: string }[]).flatMap(({ id, kind }) => (kind === "hook" ? [[`hook:${id}`, ["guard"]]] : kind === "server" ? [[`mcp:${id}`, ["notes"]]] : [])));
+  saveTags(homes.packdeck, tagged);
+  assert.equal(Object.keys(tagged).length, 2);
+  const [manifest, hooks, servers] = [".claude-plugin/plugin.json", "hooks/hooks.json", ".mcp.json"];
+  // Each kind of part: its member kind, its words, the files it needs and what an export calls it.
+  const parts = [
+    { kind: "command", member: "command", words: "commands", needs: [manifest] },
+    { kind: "agent", member: "agent", words: "subagents", needs: [manifest] },
+    { kind: "hook", member: "hook", words: "hooks", needs: [manifest, hooks], exported: "hook on PreToolUse matching Bash" },
+    { kind: "server", member: "mcp", words: "tool servers", needs: [manifest, servers], exported: "tool server notes" },
+  ];
+  const lines = <T>(closed: string[], words: string, own: string[], line: (what: string, file: string) => T) => [
+    ...(closed.includes(manifest) ? [line(`any ${words} that need ${manifest}`, manifest)] : []),
+    ...(closed.includes(hooks) && own.includes(hooks) ? [line(`any hooks declared in ${hooks}`, hooks)] : []),
+    ...(closed.includes(servers) && own.includes(servers) ? [line(`any tool servers declared in ${servers}`, servers)] : []),
+  ];
+  const sorted = (rows: ReturnType<typeof row>[]) => rows.sort((a, b) => a.reason.localeCompare(b.reason));
+  // The hooks and tool servers the published copy still holds are listed as unknown once their file is closed.
+  const shown = (profile?: string) => (engine.parts(profile) as Row[]).map(({ kind }) => kind).filter((kind) => parts.some((part) => part.kind === kind)).sort();
+  let tried = 0;
+  for (let denied = 0; denied < 8; denied += 1) {
+    const closed = [manifest, hooks, servers].filter((_, index) => denied & (1 << index));
+    const readable = parts.filter(({ needs }) => !needs.some((file) => closed.includes(file)));
+    const reopen = closed.map((file) => denyRead(at(file)));
+    const label = `unreadable: ${closed.join(", ") || "none"}`;
+    for (const profile of [undefined, "Daily"]) {
+      assert.deepEqual(notShown(engine.parts(profile) as Row[]), sorted(lines(closed, EVERY_KIND, [hooks, servers], row)), `${profile ?? "the library"}, ${label}`);
+      assert.deepEqual(shown(profile), readable.map(({ kind }) => kind).sort(), `${profile ?? "the library"}, ${label}`);
+      tried += 1;
+    }
+    for (const { kind, member, words, needs } of parts) {
+      assert.deepEqual(notShown(engine.parts(`One ${member}`) as Row[]), sorted(lines(closed, words, needs, row)), `One ${member}, ${label}`);
+      assert.deepEqual(shown(`One ${member}`), readable.filter((part) => part.kind === kind).map((part) => part.kind), `One ${member}, ${label}`);
+      tried += 1;
+    }
+    assert.deepEqual(engine.parts("Reader"), [], label);
+    for (const [profiles, tags] of [[undefined, ""], [["Daily"], ", and may leave out their tags"]] as const) {
+      const { bundle, warnings } = engine.exportProfiles(profiles && { profiles: [...profiles] });
+      assert.deepEqual(warnings.map(withoutReason).sort(), lines(closed, "hooks and tool servers", [hooks, servers], (what, file) => warning(what, file, tags)).sort(), `export of ${profiles ?? "all"}, ${label}`);
+      assert.deepEqual(bundle.packs[0].parts.map((part) => part.label).sort(), readable.flatMap(({ exported }) => exported ?? []).sort(), `export of ${profiles ?? "all"}, ${label}`);
+      // Which tags each export then holds, as the warning says.
+      const held = Object.keys(tagged).filter((key) => !profiles || readable.some(({ member }) => key.startsWith(`${member}:`)));
+      assert.deepEqual(Object.keys(bundle.tags).sort(), held.sort(), `export of ${profiles ?? "all"}, ${label}`);
+      tried += 1;
+    }
+    for (const allow of reopen) allow();
+  }
+  assert.equal(tried, 8 * (2 + 4 + 2));
+});
+
 // The same ask, in the other places a pack can keep what it sets up.
-test("a closed folder, a file the manifest names and a pack without skills are named by Restore and by a switch, and a file that takes nothing away is not", { skip: readsEverything }, (t) => {
+test("a closed folder, a file the manifest names and a pack without skills are named by Restore, a switch, the parts list and an export, and a file that takes nothing away is not", { skip: readsEverything }, (t) => {
   const named = JSON.stringify({ name: "team-pack", hooks: "./config/guards.json", mcpServers: "./config/servers.json" });
   const portable = JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json", name: "team-pack" });
   const portableServers = JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json", mcpServers: { notes: { type: "stdio", command: "node", args: ["${PLUGIN_ROOT}/scripts/notes.js"] } } });
@@ -175,7 +250,11 @@ test("a closed folder, a file the manifest names and a pack without skills are n
     const { engine, at, switchSkill } = library(t, files);
     const reopen = close.map((file) => denyRead(at(file)));
     const expected = says.map(([what, file]) => message("Daily", what, at(file))).sort();
+    // Neither the parts list nor an export's list of parts holds a skill, and an export's holds no command or subagent.
+    const parts = says.filter(([what]) => !what.startsWith("the skill "));
     try {
+      assert.deepEqual(notShown(engine.parts() as Row[]), parts.map(([what, file]) => row(what, file)).sort((a, b) => a.reason.localeCompare(b.reason)), `${shape}, the parts list`);
+      assert.deepEqual(engine.exportProfiles().warnings.map(withoutReason).sort(), parts.map(([what, file]) => warning(what.replace(EVERY_KIND, "hooks and tool servers"), file)).sort(), `${shape}, an export`);
       assert.deepEqual(leftOut(engine.restore()), expected, `${shape}, Restore`);
       assert.deepEqual(leftOut(switchSkill()), expected, `${shape}, a switch`);
     } finally {
@@ -185,7 +264,8 @@ test("a closed folder, a file the manifest names and a pack without skills are n
   }
 });
 
-// Intent: a line says what a profile is written without, so a part it still holds is not named.
+// Intent: a line says what a profile is written without, so a part it still holds is not named, and a profile's parts list
+// names only a file that may hold a picked part it cannot show.
 test("a command and a hook picked from one of a pack's two plugins are named while that plugin's manifest cannot be read, and not while only the other's cannot", { skip: readsEverything }, (t) => {
   const plugin = (folder: string, skill: string, command: string, matcher: string) => Object.fromEntries(Object.entries({
     ...SCRIPTS,
@@ -201,9 +281,12 @@ test("a command and a hook picked from one of a pack's two plugins are named whi
   const named = () => leftOut(switchSkill()).filter((line) => line.startsWith("Picked: "));
   const [db, web] = ["db", "web"].map((folder) => at(`plugins/${folder}/.claude-plugin/plugin.json`));
   const reopen = denyRead(web);
+  assert.deepEqual(notShown(engine.parts("Picked") as Row[]), []);
   assert.deepEqual(named(), []);
   reopen();
   denyRead(db);
+  const manifest = "plugins/db/.claude-plugin/plugin.json";
+  assert.deepEqual(notShown(engine.parts("Picked") as Row[]), [row(`any commands and hooks that need ${manifest}`, manifest)]);
   assert.deepEqual(named(), [message("Picked", "the command deploy", db), message("Picked", "the hook on PreToolUse matching Bash", db)]);
 });
 
