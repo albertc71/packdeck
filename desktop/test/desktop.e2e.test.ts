@@ -1080,7 +1080,7 @@ journey("a subagent switched off in the window stays in the saved profile that h
   fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [{ packId: "installed:claude", kind: "agent", memberId: "claude:agent:agents/reviewer.md", memberName: "reviewer", relativePath: "agents/reviewer.md" }] }], null, 2)}\n`);
 
   const { page } = await launch(root, env);
-  await tab(page, "Profiles");
+  await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
