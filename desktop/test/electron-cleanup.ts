@@ -32,10 +32,14 @@ export function offDesktopBus(env: NodeJS.ProcessEnv = process.env): NodeJS.Proc
 }
 
 // Without a session bus Electron puts its tray icon on the X display instead, so on Linux the app also has to be on a
-// display of the test's own: the one PACKDECK_TEST_DISPLAY names, as scripts/with-xvfb.sh sets it.
+// display of the test's own: the one PACKDECK_TEST_DISPLAY names, as scripts/with-xvfb.sh sets it. No display at all is
+// refused too: Electron runs natively on Wayland when XDG_SESSION_TYPE says so, and Wayland clients find the desktop's
+// compositor even with WAYLAND_DISPLAY unset.
 export function requireTestDisplay(env: NodeJS.ProcessEnv = process.env): void {
-  if (process.platform !== "linux" || !env.DISPLAY || env.DISPLAY === process.env.PACKDECK_TEST_DISPLAY) return;
-  throw new Error(`DISPLAY ${env.DISPLAY} is not a test display, so the app could put a tray icon on your desktop. Run this with desktop/scripts/with-xvfb.sh, or name a scratch X display of your own in PACKDECK_TEST_DISPLAY.`);
+  if (process.platform !== "linux") return;
+  if (env.DISPLAY && env.DISPLAY === process.env.PACKDECK_TEST_DISPLAY && !env.WAYLAND_DISPLAY && env.XDG_SESSION_TYPE !== "wayland") return;
+  const named = ["DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE"].map((name) => `${name} ${env[name] || "unset"}`).join(", ");
+  throw new Error(`The app's display (${named}) is not a test display, so it could show on your desktop. Run this with desktop/scripts/with-xvfb.sh, or name a scratch X display of your own in PACKDECK_TEST_DISPLAY, outside any Wayland session.`);
 }
 
 // SIGTERM, which Electron treats as its menu's Quit, to Electron's main process.

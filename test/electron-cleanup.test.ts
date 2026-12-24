@@ -5,8 +5,12 @@ import { text } from "node:stream/consumers";
 import test from "node:test";
 import { offDesktopBus, requireTestDisplay, runElectronProof, watchElectron } from "../desktop/test/electron-cleanup.ts";
 
-// Node stands in for Electron here, so no display is needed, and on Linux the helper refuses a desktop's.
-delete process.env.DISPLAY;
+// Node stands in for Electron here and opens no window. On Linux the helper starts only what is on a test's own display,
+// so these tests name one, and they drop a session bus the outer run opted into.
+const ownDisplay = "/tmp/own-display/X7";
+Object.assign(process.env, { DISPLAY: ownDisplay, PACKDECK_TEST_DISPLAY: ownDisplay, XDG_SESSION_TYPE: "x11" });
+delete process.env.WAYLAND_DISPLAY;
+delete process.env.PACKDECK_TEST_SESSION_BUS;
 
 // The desktop proof incident hid a signal behind passing UI checks and also occurred after a locator timeout.
 test("proofs disconnect and quit main first, retaining both UI and exit failures", { skip: process.platform === "win32" }, async (t) => {
@@ -50,7 +54,7 @@ test("proofs disconnect and quit main first, retaining both UI and exit failures
 });
 
 // Intent: a proof's app puts no tray icon or notification on the desktop of whoever runs it, and a proof can still give it
-// a bus of its own. Every address a driver can start with is tried against every environment it can pass.
+// a bus of its own.
 test("a proof's app gets a session bus only when its driver opts in", { skip: process.platform !== "linux" && "test isolation is checked only on Linux", timeout: 120_000 }, async (t) => {
   const started = process.env.DBUS_SESSION_BUS_ADDRESS;
   const restore = (address: string | undefined) => {
@@ -81,7 +85,7 @@ test("a proof's app gets a session bus only when its driver opts in", { skip: pr
   }
 });
 
-// Intent: without a session bus the app's tray icon goes to the X display, so a proof must not run on the desktop's.
+// Intent: an app on the desktop's display or compositor can show there, so a proof starts one only on the test's own.
 test("a proof starts its app only on a display of the test's own", { skip: process.platform !== "linux" && "test isolation is checked only on Linux", timeout: 120_000 }, async (t) => {
   const started = process.env.PACKDECK_TEST_DISPLAY;
   const restore = (display: string | undefined) => {
@@ -90,19 +94,29 @@ test("a proof starts its app only on a display of the test's own", { skip: proce
   };
   t.after(() => restore(started));
   const script = "process.on('SIGTERM', () => process.exit(0)); process.send('ready'); setTimeout(() => process.exit(99), 10000)";
-  const testDisplay = "/tmp/own-display/X7";
-  for (const own of [undefined, "", testDisplay]) {
+  const passed: Array<[string, NodeJS.ProcessEnv]> = [
+    ["a desktop's X display", { DISPLAY: ":0" }],
+    ["another X display", { DISPLAY: ":1" }],
+    ["a forwarded X display", { DISPLAY: "localhost:10.0" }],
+    ["no display", { DISPLAY: undefined }],
+    ["a Wayland session without X", { DISPLAY: undefined, WAYLAND_DISPLAY: "wayland-1", XDG_SESSION_TYPE: "wayland" }],
+    ["the test's X display beside a Wayland compositor", { DISPLAY: ownDisplay, WAYLAND_DISPLAY: "wayland-1" }],
+    ["the test's X display in a Wayland session", { DISPLAY: ownDisplay, XDG_SESSION_TYPE: "wayland" }],
+    ["the test's X display", { DISPLAY: ownDisplay }],
+  ];
+  for (const own of [undefined, "", ownDisplay]) {
     restore(own);
-    for (const display of [":0", ":1", "localhost:10.0", testDisplay]) {
+    for (const [name, display] of passed) {
       let opened = false;
-      const proof = runElectronProof(process.execPath, ["-e", script], { env: { ...process.env, DISPLAY: display }, stdio: ["ignore", "ignore", "inherit", "ipc"] }, async (child) => {
+      const proof = runElectronProof(process.execPath, ["-e", script], { env: { ...process.env, ...display }, stdio: ["ignore", "ignore", "inherit", "ipc"] }, async (child) => {
         await once(child, "message");
         opened = true;
       });
-      const name = `display ${display} with the test's own ${JSON.stringify(own)}`;
-      if (display === own) await proof;
-      else await assert.rejects(proof, /is not a test display/, name);
-      assert.equal(opened, display === own, name);
+      const allowed = own === ownDisplay && name === "the test's X display";
+      const context = `${name} with the test's own ${JSON.stringify(own)}`;
+      if (allowed) await proof;
+      else await assert.rejects(proof, /is not a test display/, context);
+      assert.equal(opened, allowed, context);
     }
   }
 });
