@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
-import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
+import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, linksBefore, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
@@ -936,16 +936,52 @@ export function recordedName(home: string, root: Homes["skillRoots"][number]): N
   };
 }
 
-export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "knownName" | "unopened">): SkillRecord[] {
+// The folder a listed skill is really in, whichever link or spelling the list names it by.
+export function skillRealFolder(skill: SkillRecord): string {
+  const named = skill.symlinkTarget ?? skill.directory;
+  try { return realPath(named); } catch { return named; }
+}
+
+// What a skill folder's scan lists once the moved skills in back are in it again. A moved folder still holds what its
+// record says, or it is not put back. A moved link is only its record, and what it leads to can have changed since.
+function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[], onDisk: SkillRecord[]): SkillRecord[] {
+  const folder = path.resolve(root.path);
+  const returning = back.flatMap((entry): SkillRecord[] => {
+    // The folder can be spelled in other capitals than when the skill was moved, and its scan uses the folder's own.
+    const start = entry.originalPath.slice(0, folder.length);
+    const rest = entry.originalPath.slice(folder.length);
+    if (!rest.startsWith(path.sep) || (start !== folder && !sameFolderSpelledPlainly(start, folder))) return [];
+    const place = folder + rest;
+    const inFolder = (directory: string) => path.relative(folder, directory).split(path.sep).join("/");
+    if (!entry.isSymlink) return [{ packId: entry.packId, name: entry.name, author: INSTALLED_AUTHOR, directory: place, relativePath: inFolder(place) }];
+    return discoverSkills(entry.symlinkTarget!, entry.packId, INSTALLED_AUTHOR, true, undefined, {
+      keepUnreadable: true,
+      place,
+      knownName: (relativePath) => (relativePath === "." ? entry.name : undefined),
+    }).map((skill) => ({ ...skill, relativePath: inFolder(skill.directory), symlinkTarget: path.join(entry.symlinkTarget!, path.relative(place, skill.directory)) }));
+  });
+  if (!returning.length) return onDisk;
+  // A scan lists a folder it reaches by two names once, by the name it meets first: names in order, and a folder's own
+  // skill before those inside it, which the lowest character in place of "/" gives.
+  const met = ({ relativePath }: SkillRecord) => relativePath!.replaceAll("/", "\0");
+  const listed = new Map<string, SkillRecord>();
+  for (const skill of [...onDisk, ...returning].sort((left, right) => (met(left) < met(right) ? -1 : met(left) > met(right) ? 1 : 0))) {
+    const real = skillRealFolder(skill);
+    if (!listed.has(real)) listed.set(real, skill);
+  }
+  return [...listed.values()];
+}
+
+export function rootSkills(root: Homes["skillRoots"][number], quarantine: QuarantineEntry[], scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "knownName" | "unopened">, back: QuarantineEntry[] = []): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const harnesses = root.harnesses ?? harnessesForRoot(root.id);
-  const onDisk = discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
+  const onDisk = withReturned(root, back, discoverSkills(root.path, packId, INSTALLED_AUTHOR, !root.manifest, undefined, {
     rootId: root.id,
     systemRoot: root.system,
     harnesses,
     keepUnreadable: true,
     ...scan,
-  });
+  }));
   const seenRel = new Set(onDisk.map((skill) => skill.relativePath ?? skill.name));
   const ledTo = linksBefore(quarantine);
   const quarantinedForRoot: SkillRecord[] = quarantine
@@ -971,26 +1007,6 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
   return [...onDisk, ...quarantinedForRoot].sort(
     (left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory),
   );
-}
-
-// Where a moved skill is in a skill folder once it is put back, or null when it goes elsewhere. The folder can be spelled
-// in other capitals than when the skill was moved, and its scan names every skill by the folder's own spelling.
-export function returnPlace(entry: QuarantineEntry, root: Homes["skillRoots"][number]): string | null {
-  const folder = path.resolve(root.path);
-  const start = entry.originalPath.slice(0, folder.length);
-  const rest = entry.originalPath.slice(folder.length);
-  return rest.startsWith(path.sep) && (start === folder || sameFolderSpelledPlainly(start, folder)) ? folder + rest : null;
-}
-
-// What putting a moved skill back at place adds there. A moved folder still holds what its record says, or it is not put
-// back. A moved link is only its record, and what it leads to can have changed since.
-export function returningSkills(entry: QuarantineEntry, place: string): Pick<SkillRecord, "name" | "directory">[] {
-  if (!entry.isSymlink) return [{ name: entry.name, directory: place }];
-  return discoverSkills(entry.symlinkTarget!, entry.packId, INSTALLED_AUTHOR, true, undefined, {
-    keepUnreadable: true,
-    place,
-    knownName: (relativePath) => (relativePath === "." ? entry.name : undefined),
-  });
 }
 
 export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "unopened">): SkillRecord[] {

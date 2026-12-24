@@ -9,12 +9,12 @@ import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-log
 import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
-import { packDir, pathsOverlap, pluginSlug } from "./paths.ts";
+import { packDir, pluginSlug } from "./paths.ts";
 import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, returningSkills, returnPlace, rootSkills, samePackSlot, scanRoot, withoutGoneSkills, type SlotCheck } from "./store.ts";
+import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, SkillRoot, StateFile } from "./types.ts";
@@ -433,7 +433,7 @@ function checkInventorySlot(base: Homes, root: string): void {
   checkPackSlot(base.packdeck, `installed:${root}`, true, base.skillRoots.find((item) => item.id === root)?.path);
 }
 
-function skillPreview(skills: Pick<SkillRecord, "name" | "directory">[]) {
+function skillPreview(skills: SkillRecord[]) {
   return skills.map(({ name, directory }) => ({ name, folder: directory }));
 }
 
@@ -446,7 +446,7 @@ function inspectChangeSet(
   readers = new Map<Operation, Homes>(),
   settingsHomes = new Map<Operation, Homes>(),
   checkedTargets?: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> },
-  returned = new Set<string>(),
+  sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>(),
 ): Checked {
   const world = virtualWorld(loaded, library);
   // Removal must not free an ID for a different Restore destination within this set.
@@ -462,6 +462,7 @@ function inspectChangeSet(
   const drafts = new Map<string, string>();
   const restoredPaths = new Set<string>();
   const quarantined = new Set(library.quarantined);
+  const returned = new Set<string>();
   const added: { n: number; step: Step; agent: AgentStep; roots: SkillRoot[] }[] = [];
   const affectedProfiles = new Set<string>();
   const affectedPacks = new Set<string>();
@@ -734,14 +735,13 @@ function inspectChangeSet(
   const away = library.held.filter((entry) => !returned.has(entry.id));
   for (const { n, step, agent, roots } of added) {
     try {
-      const skills = skillPreview(roots.flatMap((root) => [
-        ...rootSkills(root, away, { knownName: recordedName(library.homes.packdeck, root) }),
-        ...back.flatMap((entry) => {
-          const place = returnPlace(entry, root);
-          return place ? returningSkills(entry, place) : [];
-        }),
-      ].sort((left, right) => left.name.localeCompare(right.name))));
-      agent.skills = skills;
+      const skills = roots.flatMap((root) => rootSkills(root, away, { knownName: recordedName(library.homes.packdeck, root) }, back));
+      agent.skills = skillPreview(skills);
+      // Putting a skill back can change which name of a linked folder a scan meets first, so then the listed name of the
+      // folder may differ. What each skill is called and the folder it is really in may not.
+      const read = (list: SkillRecord[]) => JSON.stringify(list.map((skill) => [skill.name, skillRealFolder(skill), ...(back.length ? [] : [skill.directory])]).sort());
+      const reviewed = read(skills);
+      sameSkills.set(agent, (now) => read(now) === reviewed);
       step.text += ` · ${skills.length} skill${skills.length === 1 ? "" : "s"}${agent.logo ? "" : " · letter tile"}`;
     } catch (error) { refuse(n, error instanceof Error ? error.message : String(error)); }
   }
@@ -869,8 +869,8 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const readers = new Map<Operation, Homes>();
   const settingsHomes = new Map<Operation, Homes>();
   const checkedTargets = { files: new Map<string, "codex" | "antigravity" | undefined>(), grokCopies: new Set<string>() };
-  const returned = new Set<string>();
-  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets, returned);
+  const sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>();
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets, sameSkills);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) throw new PackdeckError("what this set would do differs from what was shown, so nothing changed; review it again");
   const id = newId();
@@ -978,7 +978,6 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     const records = [...byId.values()];
     if (refresh.size) {
       const { homes, resolved, reserved } = agentRegistry(library.homes, records);
-      const back = library.held.filter((entry) => returned.has(entry.id));
       const scanned = new Map<string, SkillRecord[]>();
       const held = referenced();
       for (const rootId of refresh) {
@@ -998,12 +997,8 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         const manifest = byId.get(agent.record.id)?.manifest;
         if (!manifest) continue;
         const actual = resolved.get(manifest);
-        const skills = skillPreview(actual?.roots.flatMap((root) => scanned.get(root.id) ?? rootSkills(root, loadQuarantine(home), { knownName: recordedName(home, root) })) ?? []);
-        // Putting a skill back is the set's own change. It can also add or hide a link to the same folder, since a scan lists
-        // a folder under one name only, so only skills elsewhere can show that someone else changed the list.
-        const places = (actual?.roots ?? []).flatMap((root) => back.flatMap((entry) => returnPlace(entry, root) ?? []));
-        const elsewhere = (list: AgentStep["skills"]) => JSON.stringify(list?.filter(({ folder }) => !places.some((place) => pathsOverlap(folder, place))));
-        if (!actual || JSON.stringify(actual.stamps) !== JSON.stringify(agent.identities) || elsewhere(skills) !== elsewhere(agent.skills)) {
+        const now = (actual?.roots ?? []).flatMap((root) => scanned.get(root.id) ?? rootSkills(root, loadQuarantine(home), { knownName: recordedName(home, root) }));
+        if (!actual || JSON.stringify(actual.stamps) !== JSON.stringify(agent.identities) || !sameSkills.get(agent)!(now)) {
           throw new PackdeckError(`${agent.record.name} folders or skills changed during Apply; review this set again`);
         }
       }

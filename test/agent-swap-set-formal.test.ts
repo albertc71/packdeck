@@ -57,9 +57,8 @@ function setup(t: TestContext, folder: (typeof FOLDERS)[keyof typeof FOLDERS], h
     engine.scan();
     engine.toggleInstalledSkill({ packId: `installed:${folder.root}`, relativePath, harness, enabled: false });
   };
-  // Everything but Packdeck's own History, which an undone set stays in.
   const files = () => Object.fromEntries(fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isDirectory())
-    .map((entry) => path.join(entry.parentPath, entry.name)).filter((file) => !file.startsWith(path.join(homes.packdeck, "plugin-history"))).sort()
+    .map((entry) => path.join(entry.parentPath, entry.name)).sort()
     .map((file) => [path.relative(root, file), fs.lstatSync(file).isSymbolicLink() ? `link to ${fs.readlinkSync(file)}` : fs.readFileSync(file, "utf8")]));
   return { root, homes, engine, skills, steps, switchOff, files };
 }
@@ -127,37 +126,51 @@ test("a set that removes an added agent and gives its own skill folder to anothe
 });
 
 // docs/plugins.md: "If the folders or the list change, review the proposal again".
-test("a swap that puts a skill back is still refused, with nothing changed, when another program changes the folder's other skills during Apply", (t) => {
-  const changes: Record<string, (skills: string) => void> = {
-    "adds a skill": (skills) => write(path.join(skills, "extra"), "extra"),
-    "deletes a skill": (skills) => fs.rmSync(path.join(skills, "code-review"), { recursive: true }),
-    "renames a skill": (skills) => write(path.join(skills, "code-review"), "review-code"),
+test("a swap that puts a skill back is still refused when another program changes any of the folder's skills during Apply", (t) => {
+  // Each is given the skill to change: one that stayed in the folder, or what the skill put back really is.
+  const changes: Record<string, (skill: string) => void> = {
+    "adds a skill inside": (skill) => write(path.join(skill, "extra"), "extra"),
+    "deletes it": (skill) => fs.rmSync(skill, { recursive: true }),
+    "renames it": (skill) => write(skill, "another-name"),
+    "puts a link to a skill of the same name there": (skill) => {
+      const elsewhere = path.join(path.dirname(path.dirname(skill)), "elsewhere", path.basename(skill));
+      fs.cpSync(skill, elsewhere, { recursive: true });
+      fs.rmSync(skill, { recursive: true });
+      linkTo(elsewhere, skill);
+    },
   };
-  for (const [what, change] of Object.entries(changes)) for (const swap of ordersOf(["remove Kimi", "add Orbit"])) {
+  for (const changed of ["code-review", "changelog"]) for (const linked of [false, true]) for (const [what, change] of Object.entries(changes)) for (const swap of ordersOf(["remove Kimi", "add Orbit"])) {
     let wentBack: boolean | undefined;
-    const { homes, engine, skills, steps, switchOff } = setup(t, FOLDERS["Claude Code's"], { beforeWrite() {
+    let left: unknown[] = [];
+    const { root, homes, engine, skills, steps, switchOff, files } = setup(t, FOLDERS["Claude Code's"], { beforeWrite() {
       if (wentBack !== undefined) return;
       wentBack = fs.existsSync(path.join(skills, "changelog"));
-      change(skills);
+      change(changed === "changelog" ? changelog : path.join(skills, changed));
+      if (changed === "changelog" && !linked) left = inPlace();
     } });
-    for (const name of ["changelog", "code-review"]) write(path.join(skills, name), name);
+    const inPlace = () => Object.entries(files()).filter(([file]) => path.join(root, file).startsWith(path.join(skills, "changelog")));
+    const changelog = linked ? path.join(root, "team", "changelog") : path.join(skills, "changelog");
+    write(changelog, "changelog");
+    if (linked) linkTo(changelog, path.join(skills, "changelog"));
+    write(path.join(skills, "code-review"), "code-review");
     switchOff("changelog", "kimi");
     engine.createProfile("Daily");
     // The switch is what gives the other program its moment, after both steps of the swap.
     const set = { operations: [...swap.map((step) => steps[step]), { op: "switch", id: "profile:Daily", enabled: true }] };
-    const kept = () => ["plugins.json", "profiles.json", "plugin-history.json", "disabled/manifest.json", "disabled/claude/changelog/SKILL.md", "library/installed--claude/pack.json"]
+    const kept = () => ["plugins.json", "profiles.json", "plugin-history.json", "disabled/manifest.json", "library/installed--claude/pack.json", ...(linked ? [] : ["disabled/claude/changelog/SKILL.md"])]
       .map((file) => fs.readFileSync(path.join(homes.packdeck, file), "utf8"));
     const before = kept();
-    const label = `${what}: ${swap.join(", ")}`;
+    const label = `${what}, ${changed}, changelog is ${linked ? "a link" : "a folder"}: ${swap.join(", ")}`;
     assert.throws(() => engine.plugins.apply(set, engine.plugins.check(set).digest), /Orbit folders or skills changed during Apply/, label);
     assert.equal(wentBack, true, label);
     assert.deepEqual(kept(), before, label);
-    assert.equal(fs.existsSync(path.join(skills, "changelog")), false, label);
+    // The skill is away again, except where that would throw away what the other program made of its folder.
+    assert.deepEqual(inPlace(), left, label);
   }
 });
 
 // A scan lists a folder once, under the first of its names, so putting one back can hide the other or be hidden by it.
-test("a swap applies when the skill it puts back and a link beside it are one folder", (t) => {
+test("a swap applies, and its review lists the skill once, when the skill it puts back and a link beside it are one folder", (t) => {
   for (const linkName of ["a-link", "notes"]) for (const linkedLater of [false, true]) for (const swap of ordersOf(["remove Kimi", "add Orbit"])) {
     const { engine, skills, steps, switchOff } = setup(t, FOLDERS["Claude Code's"]);
     write(path.join(skills, "changelog"), "changelog");
@@ -171,9 +184,24 @@ test("a swap applies when the skill it puts back and a link beside it are one fo
     switchOff(engine.installed({ harness: "kimi" })[0].relativePath!, "kimi");
     if (linkedLater) link();
     const set = { operations: swap.map((step) => steps[step]) };
-    engine.plugins.apply(set, engine.plugins.check(set).digest);
-    assert.deepEqual(listed(), ["changelog"], `${linkName} ${linkedLater ? "linked while it was away" : "linked before"}: ${swap.join(", ")}`);
+    const label = `${linkName} ${linkedLater ? "linked while it was away" : "linked before"}: ${swap.join(", ")}`;
+    const review = engine.plugins.check(set);
+    assert.deepEqual(review.steps.find((step) => step.op.op === "add")!.agent!.skills!.map(({ name }) => name), ["changelog"], label);
+    engine.plugins.apply(set, review.digest);
+    assert.deepEqual(listed(), ["changelog"], label);
   }
+});
+
+test("the review of a swap lists skills that share a name in the order the new agent has them", (t) => {
+  const { engine, skills, steps, switchOff } = setup(t, FOLDERS["Claude Code's"]);
+  for (const folder of ["ours", "theirs"]) write(path.join(skills, folder), "changelog");
+  switchOff("ours", "kimi");
+  const set = { operations: [steps["remove Kimi"], steps["add Orbit"]] };
+  const review = engine.plugins.check(set);
+  const expected = [path.join(skills, "ours"), path.join(skills, "theirs")];
+  assert.deepEqual(review.steps[1].agent!.skills!.map(({ folder }) => folder), expected);
+  engine.plugins.apply(set, review.digest);
+  assert.deepEqual(engine.installed({ harness: "orbit" }).map(({ directory }) => directory), expected);
 });
 
 // Where the disk ignores letter case, the new agent can name the removed agent's own folder otherwise than its skill's record does.
