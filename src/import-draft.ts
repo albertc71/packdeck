@@ -5,7 +5,7 @@ import { AGENT_PLUGIN_MCP_FILE, agentPluginMcpSchema } from "./agent-plugin-form
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
-import { assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, describePack, loadPacks, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, describePack, ensureHome, loadPacks, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -1381,6 +1381,7 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
   if (valid.checks!.blocked) throw new PackdeckError(`fix or drop the blockers first: ${describeBlockers(valid.checks!)}`);
   const dir = directory(home, id);
   const sourceFiles = path.join(dir, "files");
+  ensureHome(home);
   checkImportSlot(home, valid.packId, roots, "locked");
   const target = packDir(home, valid.packId);
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
