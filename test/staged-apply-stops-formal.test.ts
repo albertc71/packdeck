@@ -12,7 +12,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { heldIn, leavePluginCopy, preparePluginCopy, recoverPluginWrites, replacePluginPath, withPluginWrites } from "../src/plugin-writes.ts";
+import { heldIn, heldLink, leavePluginCopy, preparePluginCopy, recoverPluginWrites, replacePluginPath, withPluginWrites } from "../src/plugin-writes.ts";
 import { readHistory } from "../src/plugins.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
@@ -280,3 +280,82 @@ for (const [state, { stays, stop }] of Object.entries(STOPS)) {
     withPluginWrites(home, () => {});
   });
 }
+
+// The published record is held open while it is written, so a change to it then falls between the writes counted above.
+const RECORDS: Record<string, { at: "closeSync" | "ftruncateSync"; change: (record: string) => void }> = {
+  "is replaced by one with the same bytes once it is written": {
+    at: "closeSync",
+    change(record) {
+      fs.copyFileSync(record, `${record}-other`);
+      fs.renameSync(`${record}-other`, record);
+    },
+  },
+  "is given other permissions once it is written": { at: "closeSync", change: (record) => fs.chmodSync(record, 0o400) },
+  "is replaced by an empty one as the disk fills up": {
+    at: "ftruncateSync",
+    change(record) {
+      fs.writeFileSync(`${record}-other`, "");
+      fs.renameSync(`${record}-other`, record);
+      throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+    },
+  },
+};
+for (const [what, { at, change }] of Object.entries(RECORDS)) {
+  test(`a published record that ${what} is left and named, and its set is not offered again`, async (t) => {
+    const root = plainFolder("packdeck-record-");
+    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+    const homes = defaultHomes(root);
+    for (const home of [homes.packdeck, homes.claude]) fs.mkdirSync(home, { recursive: true });
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+    const kind = KINDS["changes a profile and switches it on"];
+    kind.prepare(engine, root);
+    const { id } = await engine.stagedSets.stage({ name: "set.json", text: JSON.stringify({ operations: kind.operations(root) }) });
+    const { digest } = engine.stagedSets.check({ id });
+    const before = filesIn(root);
+    const [open, real] = [fs.openSync, fs[at] as (...args: unknown[]) => void];
+    let record = "";
+    let handle: number | undefined;
+    t.mock.method(fs, "openSync", (place: fs.PathLike, ...rest: [fs.OpenMode, fs.Mode?]) => {
+      const fd = open(place, ...rest);
+      if (!record && String(place).endsWith(".next") && COPY.test(String(place))) [record, handle] = [String(place), fd];
+      return fd;
+    });
+    t.mock.method(fs, at, (fd: number, ...rest: unknown[]) => {
+      real(fd, ...rest);
+      if (fd !== handle) return;
+      handle = undefined;
+      change(record);
+    });
+    const { warning } = engine.stagedSets.decide({ id, decision: "apply", digest, person: true });
+    t.mock.restoreAll();
+    assert.ok(fs.existsSync(record), "the record is left");
+    assert.ok(warning?.includes(`Packdeck left ${record},`), warning);
+    assert.equal(engine.stagedSets.list()[0].decision, "unconfirmed");
+    fs.rmSync(record, { force: true });
+    recoverPluginWrites(homes.packdeck);
+    assert.deepEqual(changed(before, filesIn(root)), [], "everything is as before once it is moved away");
+  });
+}
+
+// Source: the review of what a stopped set leaves on Windows, where a skill that was a link comes back as a junction.
+test("a stopped set takes away a link it prepared, also where the system removes such a link only as a folder", (t) => {
+  const root = plainFolder("packdeck-link-");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+  const [home, source] = ["packdeck", "source"].map((name) => path.join(root, name));
+  for (const folder of [home, source]) fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(source, "SKILL.md"), "---\nname: changelog\ndescription: How this team writes its changelog\n---\n");
+  const copy = path.join(root, ".packdeck-restore-3f0c2b1e-5a7d-4c1b-9a53-0d6f1c2e4b88");
+  const [unlink, rmdir] = [fs.unlinkSync, fs.rmdirSync];
+  t.mock.method(fs, "unlinkSync", (place: fs.PathLike) => {
+    if (place === copy) throw Object.assign(new Error("EPERM: operation not permitted, unlink"), { code: "EPERM" });
+    unlink(place);
+  });
+  t.mock.method(fs, "rmdirSync", (place: fs.PathLike) => (place === copy && process.platform !== "win32" ? unlink(place) : rmdir(place)));
+  assert.throws(() => withPluginWrites(home, () => {
+    preparePluginCopy(copy, [heldLink(source)]);
+    fs.symlinkSync(source, copy, process.platform === "win32" ? "junction" : "dir");
+    throw new Error("the set stopped");
+  }), /^Error: the set stopped$/);
+  assert.equal(fs.lstatSync(copy, { throwIfNoEntry: false }), undefined);
+  assert.deepEqual(fs.readdirSync(source), ["SKILL.md"], "the folder it led to is as it was");
+});

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
-import { removeTree } from "./remove-tree.ts";
+import { removeLink, removeTree } from "./remove-tree.ts";
 import { isGone } from "./skills.ts";
 
 const ABSENT = "-";
@@ -330,6 +330,7 @@ function removePrepared(pending: Pending): { error: unknown } | undefined {
       if (!found) continue;
       if (!isPrepared(copy)) throw new Error(`Packdeck left ${copy.path}, which it could not show is the copy it made there; move it elsewhere, and the next change lets Packdeck finish`);
       if (found.isDirectory()) removeTree(copy.path, true);
+      else if (found.isSymbolicLink()) removeLink(copy.path);
       else fs.unlinkSync(copy.path);
     } catch (error) { stuck ??= { error }; }
   }
