@@ -908,6 +908,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   }
 
   function writeSet(saved: Saved[]) {
+    const referenced = () => new Set(host.profiles().flatMap((profile) => profile.members.map((member) => member.packId)));
     const generated = saved.findIndex((item) => item.consent && item.before.startsWith("d:"));
     if (generated !== -1) {
       const item = saved[generated];
@@ -925,6 +926,11 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         else byId.set(agent.record.id, agent.record);
         // A later profile switch in this set must see the same readers as it did in Check.
         if (agent.roots) host.useAgents(readers.get(op)!);
+        // A later profile step publishes each skill, and names it in agent settings, from the place this record gives.
+        for (const { pack } of agent.restores ?? []) {
+          const root = readers.get(op)!.skillRoots.find((item) => `installed:${item.id}` === pack);
+          if (root) scanRoot(home, root, referenced());
+        }
       } else if (op.op === "add-member") {
         keep(host.addMember(profileNameOf(op.profile)!, { packId: packIdOf(op.pack)!, ...(op.skill === undefined ? {} : { skillName: op.skill }), ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }, settingsHomes.get(op)));
       } else if (op.op === "remove-member") {
@@ -954,14 +960,14 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     if (refresh.size) {
       const { homes, resolved, reserved } = agentRegistry(library.homes, records);
       const scanned = new Map<string, SkillRecord[]>();
-      const referenced = new Set(host.profiles().flatMap((profile) => profile.members.map((member) => member.packId)));
+      const held = referenced();
       for (const rootId of refresh) {
         const root = homes.skillRoots.find((item) => item.id === rootId);
         const target = saved.find((item) => item.pack === `installed:${rootId}`)!;
         if (previous?.reserved.has(rootId) && !reserved.has(rootId)) target.releasedRoot = true;
         if (root) {
           if (!previousRoots.has(rootId)) target.addedRoot = true;
-          scanned.set(rootId, scanRoot(home, root, referenced));
+          scanned.set(rootId, scanRoot(home, root, held));
         } else {
           checkInventorySlot(library.homes, rootId);
           retireInventory(home, `installed:${rootId}`);
