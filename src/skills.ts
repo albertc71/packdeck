@@ -315,7 +315,7 @@ export function frontmatter(text: string, key: string): string | null {
 let head = Buffer.alloc(0);
 
 // Reads at most maxBytes from the start of a file, so a huge SKILL.md costs no more than the front matter limit.
-function readHead(file: string, maxBytes: number): string {
+export function readHead(file: string, maxBytes: number): string {
   const handle = fs.openSync(file, "r");
   try {
     if (head.length < maxBytes) head = Buffer.allocUnsafe(maxBytes);

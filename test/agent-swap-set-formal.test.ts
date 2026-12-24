@@ -8,10 +8,11 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 type Owner = "kimi" | "comet" | undefined;
-type Kind = "a folder" | "a link" | "a link to a skill renamed since" | "a link to a skill deleted since" | "a link to a skill with another inside";
+type Kind = "a folder" | "a folder whose linked SKILL.md was renamed since" | "a folder whose linked SKILL.md was deleted since" | "a link" | "a link to a skill renamed since" | "a link to a skill deleted since" | "a link to a skill with another inside";
 type Step = "remove Kimi" | "remove Comet" | "remove the folder's record" | "add Orbit" | "pause Orbit";
 type Skill = { name: string; folder: string };
 
@@ -22,7 +23,7 @@ const FOLDERS = {
   "Comet's own": { at: ".comet/skills", root: "agent-comet-0" },
 };
 const OWNERS: Owner[] = [undefined, "kimi", "comet"];
-const KINDS: Kind[] = ["a folder", "a link", "a link to a skill renamed since", "a link to a skill deleted since", "a link to a skill with another inside"];
+const KINDS: Kind[] = ["a folder", "a folder whose linked SKILL.md was renamed since", "a folder whose linked SKILL.md was deleted since", "a link", "a link to a skill renamed since", "a link to a skill deleted since", "a link to a skill with another inside"];
 
 const ordersOf = (steps: Step[]): Step[][] => steps.length < 2 ? [steps] : steps.flatMap((step, at) => ordersOf(steps.toSpliced(at, 1)).map((rest) => [step, ...rest]));
 const SWAPS: Step[][] = [
@@ -70,15 +71,23 @@ function swapEverywhere(t: TestContext, where: keyof typeof FOLDERS, starts: { c
   for (const { changelog, deploy, kind } of starts) {
     const { root, homes, engine, skills, steps, switchOff, files } = setup(t, folder);
     const target = path.join(root, "team", "deploy-checks");
-    const linked = kind !== "a folder";
+    const linked = kind.startsWith("a link");
+    const linkedText = kind.startsWith("a folder whose");
+    if (linkedText && !canLinkFiles(t, root)) continue;
+    const renamed = kind.endsWith("renamed since");
+    const deleted = kind.endsWith("deleted since");
     write(path.join(skills, "changelog"), "changelog");
-    write(linked ? target : path.join(skills, "deploy-checks"), "deploy-checks");
+    write(linked || linkedText ? target : path.join(skills, "deploy-checks"), "deploy-checks");
+    if (linkedText) {
+      fs.mkdirSync(path.join(skills, "deploy-checks"));
+      fs.symlinkSync(path.relative(path.join(skills, "deploy-checks"), path.join(target, "SKILL.md")), path.join(skills, "deploy-checks", "SKILL.md"), "file");
+    }
     if (kind === "a link to a skill with another inside") write(path.join(target, "rollback"), "rollback");
     if (linked) linkTo(target, path.join(skills, "deploy-checks"));
     if (changelog) switchOff("changelog", changelog);
     if (deploy) switchOff("deploy-checks", deploy);
-    if (kind === "a link to a skill renamed since") write(target, "release-checks");
-    if (kind === "a link to a skill deleted since") fs.rmSync(target, { recursive: true });
+    if (renamed) write(target, "release-checks");
+    if (deleted) fs.rmSync(target, { recursive: true });
 
     // What Orbit reads once the set is done. A skill that stays away is named by Packdeck's record of it.
     const reads = (order: Step[]): Skill[] => {
@@ -87,9 +96,9 @@ function swapEverywhere(t: TestContext, where: keyof typeof FOLDERS, starts: { c
       const place = path.join(skills, "deploy-checks");
       const list = [{ name: "changelog", folder: path.join(inPlace(changelog) ? skills : away, "changelog") }];
       if (!inPlace(deploy)) return [...list, { name: "deploy-checks", folder: linked ? target : path.join(away, "deploy-checks") }];
-      if (kind === "a link to a skill deleted since") return list;
+      if (deleted) return list;
       if (kind === "a link to a skill with another inside") list.push({ name: "rollback", folder: path.join(place, "rollback") });
-      return [...list, { name: kind === "a link to a skill renamed since" ? "release-checks" : "deploy-checks", folder: place }];
+      return [...list, { name: renamed ? "release-checks" : "deploy-checks", folder: place }];
     };
     engine.scan();
     const before = files();
