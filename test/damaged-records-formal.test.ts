@@ -21,10 +21,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
 import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import type { Profile, StateFile } from "../src/types.ts";
 import { mcpStateBadgeText } from "../desktop/src/panel/hub-shared.ts";
 import { resolveMcpConfigScope, resolveMcpConfigState } from "../desktop/src/panel/mcp-guidance.ts";
+import { agents as agentCommands } from "./agent-commands.ts";
 import { except, hookedLibrary } from "./hooked-library.ts";
 
 const ADVICE = "fix it or put back a working copy in the Packdeck folder";
@@ -322,6 +324,30 @@ for (const { name, field, damaged, readable } of both) {
     fs.writeFileSync(file, saved);
     engine.off("Daily");
     assert.deepEqual(engine.status().profiles.filter((profile) => profile.on), []);
+  });
+
+  // Restore also uninstalls the profiles' plugins from Claude Code, with Claude Code's own command.
+  test(`bounded check: Restore uninstalls nothing from Claude Code while ${name} is damaged`, (t) => {
+    const { root, homes, at, files } = library(t);
+    const sent: string[] = [];
+    const runner = agentCommands(homes, {}, sent);
+    for (const args of [["marketplace", "add"], ["install", "pd-daily"]]) runner.run("claude", ["plugin", ...args]);
+    const list = path.join(homes.claude, "plugins", "installed_plugins.json");
+    const listed = () => Object.keys((JSON.parse(fs.readFileSync(list, "utf8")) as { plugins: object }).plugins);
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+    const file = at(name), saved = fs.readFileSync(file, "utf8");
+    const besidesTheYes = () => new Map([...files()].filter(([item]) => item !== at("approvals.json")));
+    sent.length = 0;
+    for (const [what, text, error] of damaged.filter(whole)) {
+      fs.writeFileSync(file, text);
+      const before = besidesTheYes();
+      assert.throws(() => engine.restore(), (thrown: Error) => thrown.message.includes(error), what);
+      assert.deepEqual([sent, listed()], [[], ["pd-daily@packdeck"]], what);
+      assert.deepEqual(besidesTheYes(), before, what);
+    }
+    fs.writeFileSync(file, saved);
+    engine.restore();
+    assert.deepEqual([sent, listed()], [["claude uninstall pd-daily@packdeck"], []]);
   });
 
   // Of the agents' own skills only Cursor's are on, and with Grok Build gone nothing but their folders moves.
