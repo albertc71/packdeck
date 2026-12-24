@@ -15,7 +15,7 @@ import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDiges
 import { removeTree } from "./remove-tree.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type SlotCheck } from "./store.ts";
+import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, SkillRoot, StateFile } from "./types.ts";
@@ -311,6 +311,8 @@ export interface Library {
   held: QuarantineEntry[];
   packs: PackRecord[];
   profiles: Profile[];
+  // The skill names profiles keep from folders they hold whole.
+  heldNames: HeldNames[];
   // Packs that have a skill in the quarantine folder.
   quarantined: Set<string>;
   // Packs the settings still switch skills of; removing one needs a Restore first.
@@ -503,7 +505,7 @@ function inspectChangeSet(
       if (op.op === "add-member") {
         if (profile.members.some((member) => isSkillMember(member) && member.packId === pack && (member.skillName === undefined || member.skillName === op.skill))) return refuse(n, `${op.profile} already holds ${what}`);
         const member: ProfileMember = { packId: pack, ...(op.skill === undefined ? {} : { skillName: op.skill, ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }) };
-        const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()]));
+        const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()], library.heldNames));
         if (trouble) return refuse(n, `${op.profile} cannot take ${what}: ${trouble}`);
         profile.members.push(member);
         if (profile.on) settings(n, op);

@@ -79,11 +79,14 @@ import {
   removeCopy,
   retireInventory,
   assertCanAdd,
+  carryHeldNames,
   assertUniqueNames,
   ensureHome,
   fileStep,
+  goneHeldNames,
   goneSkills,
   inventoryOf,
+  loadHeldNames,
   isSkillMember,
   isWholePackMember,
   librarySkills,
@@ -107,6 +110,7 @@ import {
   saveTags,
   saveTagsYielding,
   presentSkills,
+  releaseHeldName,
   profileSkills,
   readableQuarantine,
   recordedName,
@@ -603,6 +607,7 @@ export function openEngine(options: EngineOptions) {
       homes: baseHomes, held: quarantine,
       packs,
       profiles: loadProfiles(options.home),
+      heldNames: loadHeldNames(options.home),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
       switched: new Set(switches.filter((item) => !isSavedCopy(byId.get(item.packId), item.name)).map((item) => item.packId)),
       approved: loadApprovals(options.home).reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
@@ -666,7 +671,7 @@ export function openEngine(options: EngineOptions) {
       if (!hasProfileMember(profile, resolved)) appendProfileMember(profile, resolved);
     }
     const packs = loadPacks(options.home);
-    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs);
+    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home));
     let report: ApplyReport | null = null;
     if (profile.on) report = apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}) });
     else {
@@ -713,6 +718,16 @@ export function openEngine(options: EngineOptions) {
       }
     } else {
       index = profile.members.findIndex(matchMember);
+    }
+    // A skill gone from a folder the profile holds whole has no member of its own, only its kept name.
+    if (index < 0 && skillName !== undefined && (member?.kind ?? "skill") === "skill" && profile.members.some((item) => isWholePackMember(item) && item.packId === packId)) {
+      // The folder's record may predate the skill's going, and only a name the folder no longer has can be let go.
+      scanInstalled(options.homes, options.home);
+      const folder = releaseHeldName(options.home, profile, packId, skillName);
+      if (folder !== null) {
+        const effects = [`${name} no longer keeps the name ${skillName}. A skill of that name put back in ${folder} is part of the profile again`];
+        return { profile, report: { clashes: [], effects, commands: [] } };
+      }
     }
     if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
     const previousProfiles = structuredClone(profiles);
@@ -1713,6 +1728,7 @@ export function openEngine(options: EngineOptions) {
           throw error;
         }
       }
+      carryHeldNames(options.home, name, trimmed);
       return profile;
     },
     duplicateProfile(name: string, nextName: string): Profile {
@@ -1723,6 +1739,7 @@ export function openEngine(options: EngineOptions) {
       const profile = { ...structuredClone(original), name: trimmed, on: false };
       profiles.push(profile);
       saveProfiles(options.home, profiles);
+      carryHeldNames(options.home, name, trimmed);
       return profile;
     },
     deleteProfile(name: string): void {
@@ -2799,8 +2816,12 @@ export function openEngine(options: EngineOptions) {
       const settings = loadSettings(options.home);
       const profiles = loadProfiles(options.home);
       const { switches, error: switchesError } = readSwitches(options.home);
+      const held = loadHeldNames(options.home);
+      const packs = held.length > 0 ? loadPacks(options.home) : [];
       return {
         profiles,
+        // Skills gone from a folder a profile holds whole, whose names it still keeps.
+        goneNames: profiles.flatMap((profile) => goneHeldNames(profile, packs, held).map(({ packId, name }) => ({ profile: profile.name, packId, name }))),
         clashes: clashes(options.home, profiles, switches),
         switches,
         ...(switchesError ? { switchesError } : {}),
