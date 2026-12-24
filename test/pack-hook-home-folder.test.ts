@@ -88,7 +88,7 @@ test("bounded check: a hook that can be switched on gives its program the argume
   }
 });
 
-test("a hook says which ~ Packdeck does not follow, and why", posixOnly, (t) => {
+test("a hook says which ~ Packdeck does not follow, and why", (t) => {
   const root = scratchFolder(t, "packdeck-home-folder-"), pack = path.join(root, "pack");
   t.after(scopeExecutableSearch(path.dirname(writeExecutableStandIn(path.join(root, "bin"), "echo"))));
   const syntax = "its command uses shell syntax Packdeck does not follow, such as several commands, variables, redirections, ~name or name=~/folder";
@@ -102,10 +102,14 @@ test("a hook says which ~ Packdeck does not follow, and why", posixOnly, (t) => 
       restore();
     }
   };
-  assert.deepEqual(refused("/people/lee", ["echo ~", "echo ~/notes", "echo ~lee/notes", "echo ~+/notes", "echo out=~/notes", "echo PATH=/bin:~/bin", "echo --out=~/notes", "echo a~/notes", "echo '~lee/notes'"]), {
+  const windows = process.platform === "win32";
+  assert.deepEqual(refused(windows ? "C:\\people\\lee" : "/people/lee", ["echo ~", "echo ~/notes", "echo ~lee/notes", "echo ~+/notes", "echo out=~/notes", "echo PATH=/bin:~/bin", "echo --out=~/notes", "echo a~/notes", "echo '~lee/notes'"]), {
     "echo ~": null, "echo ~/notes": null, "echo ~lee/notes": syntax, "echo ~+/notes": syntax, "echo out=~/notes": syntax, "echo PATH=/bin:~/bin": syntax, "echo --out=~/notes": null, "echo a~/notes": null, "echo '~lee/notes'": null,
   });
-  assert.deepEqual(refused("people/lee", ["echo ~/notes", "echo '~/notes'", "echo ~lee/notes"]), { "echo ~/notes": unknown, "echo '~/notes'": null, "echo ~lee/notes": syntax });
+  // Each would be another folder in another working folder, or on another drive.
+  for (const home of windows ? ["people\\lee", "C:people\\lee", "\\people\\lee", "/c/people/lee"] : ["people/lee"]) {
+    assert.deepEqual(refused(home, ["echo ~/notes", "echo '~/notes'", "echo ~lee/notes"]), { "echo ~/notes": unknown, "echo '~/notes'": null, "echo ~lee/notes": syntax }, home);
+  }
 });
 
 // Each yes as the version before this change saved it, for a script whose first line names /bin/sh, so no hash depends on
