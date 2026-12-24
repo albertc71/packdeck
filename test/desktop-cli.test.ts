@@ -2,6 +2,8 @@
 // reversible per-user PATH shim ownership invariants, cross-platform Windows/macOS quoting, hook JS runtime under
 // Electron, scratch Windows PATH file adapter, and intact electronFuses.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -16,6 +18,7 @@ import {
   isDirInPath,
   POSIX_SHIM_MARKER,
   posixPathHint,
+  readWithNode,
   removeCliShim,
   removeDirFromPathValue,
   sha256Hex,
@@ -23,6 +26,7 @@ import {
   type CliShimRecord,
   type WinUserPathAdapter,
 } from "../desktop/src/cli-shim.ts";
+import { candidateNode, nodeArgs } from "../src/windows-job.ts";
 import { resolveStandaloneScriptArgv, standaloneJsRuntime } from "../src/hook-runner.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -487,6 +491,65 @@ test("defaultWinPathAdapter uses PACKDECK_WIN_PATH_FILE when set", async (t) => 
   assert.equal(await adapter.read(), "");
   await adapter.write("C:\\a;;C:\\b;");
   assert.equal(await adapter.read(), "C:\\a;;C:\\b;");
+});
+
+// Intent: the packdeck command can be installed and removed on a PC that limits PowerShell, and the user's variables never
+// reach the disk, where a copy would stay if the app were ended.
+test("the Windows PATH is read by PowerShell, or by the app's own Node.js where PowerShell is limited, and written with its kind kept", async () => {
+  const powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", node = "C:\\App\\node.exe";
+  const before = '%USERPROFILE%\\bin;C:\\Städte\\名前;C:\\one "two"';
+  for (const limited of [false, true]) for (const kind of ["String", "ExpandString"]) {
+    const ran: string[] = [];
+    const written: Array<[string, string | undefined]> = [];
+    const adapter = defaultWinPathAdapter({ SystemRoot: "C:\\Windows", PSModulePath: "C:\\7", NODE_OPTIONS: "--x", API_KEY: "secret" }, async (file, args, { env }) => {
+      ran.push(file);
+      const type = /Set-ItemProperty .* -Type (\w+) /.exec(args.at(-1)!)?.[1];
+      assert.deepEqual(env, { SystemRoot: "C:\\Windows", ...(type ? { PACKDECK_NEXT_USER_PATH: `${before};C:\\new` } : {}) });
+      if (type) written.push([type, env?.PACKDECK_NEXT_USER_PATH]);
+      else if (limited && file === powershell) throw new Error("Method invocation is supported only on core types in this language mode.");
+      return { stdout: type ? "" : `${kind} ${Buffer.from(before, "utf16le").toString("base64")}` };
+    }, node);
+    assert.equal(await adapter.read(), before);
+    assert.deepEqual(ran, limited ? [powershell, node] : [powershell]);
+    await adapter.write(`${before};C:\\new`);
+    assert.deepEqual(written, [[kind, `${before};C:\\new`]]);
+  }
+  for (const without of [node, null]) {
+    const refused = defaultWinPathAdapter({}, async () => { throw new Error("refused"); }, without);
+    await assert.rejects(refused.write("C:\\new"), /could not read your user PATH/);
+  }
+});
+
+// Intent: installing or removing the packdeck command rewrites the user's Windows PATH, so what is read first must be
+// exactly what the registry holds, or be refused. The values sit in a key of this test's own.
+const ownNode = candidateNode(process.versions, process.execPath, undefined);
+test("the app's Node.js reads a Path from the Windows registry exactly as it is there", { skip: (process.platform !== "win32" && "only Windows has a registry") || (!ownNode && "this Node.js has no node:ffi") }, (t) => {
+  const key = `Software\\packdeck-test-${randomUUID()}`;
+  const reg = (...args: string[]) => assert.equal(spawnSync("reg.exe", args, { windowsHide: true }).status, 0, args.join(" "));
+  const read = () => spawnSync(ownNode!, nodeArgs(readWithNode(key)), { encoding: "utf8", windowsHide: true });
+  t.after(() => reg("delete", `HKCU\\${key}`, "/f"));
+  assert.equal(read().stdout, "none");
+  for (const [type, kind] of [["REG_SZ", "String"], ["REG_EXPAND_SZ", "ExpandString"]]) {
+    for (const value of ["C:\\bin", "%USERPROFILE%\\bin;C:\\Städte\\名前 😀;;", 'C:\\one "two";\\\\server\\x\\', "x".repeat(30_000)]) {
+      reg("add", `HKCU\\${key}`, "/v", "PATH", "/t", type, "/d", value, "/f");
+      const { stdout } = read();
+      assert.deepEqual([stdout.split(" ")[0], Buffer.from(stdout.split(" ")[1], "base64").toString("utf16le")], [kind, value]);
+    }
+  }
+  reg("add", `HKCU\\${key}`, "/v", "Path", "/t", "REG_DWORD", "/d", "1", "/f");
+  assert.notEqual(read().status, 0);
+});
+
+// Intent: the Windows app carries Node.js's own signed node.exe, unchanged, or is not built.
+test("a Node.js archive that is not the pinned one never reaches the Windows app", (t) => {
+  const root = scratchFolder(t, "packdeck-node-archive-");
+  const archive = path.join(root, "node.zip");
+  fs.writeFileSync(archive, "another archive");
+  const out = path.join(root, "dist-node");
+  const run = spawnSync(process.execPath, [path.join(import.meta.dirname, "..", "desktop", "scripts", "build-node.mjs")], { env: { ...process.env, PACKDECK_NODE_ARCHIVE: archive, PACKDECK_NODE_OUT: out }, encoding: "utf8" });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /does not match its pinned SHA-256/);
+  assert.deepEqual(fs.readdirSync(root), ["node.zip"]);
 });
 
 test("cliShimStatus flags installed-stale when the executable path changes and updates cleanly", async (t) => {

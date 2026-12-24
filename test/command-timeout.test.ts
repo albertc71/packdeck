@@ -10,6 +10,7 @@ import test, { describe } from "node:test";
 import { pathToFileURL } from "node:url";
 import { assertCommandsStopped, newCommandRecord, removeCommandRecord } from "../src/command-records.ts";
 import { commandRunner, openEngine } from "../src/engine.ts";
+import { candidateNode } from "../src/windows-job.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { commandLimit, PackdeckError } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
@@ -336,10 +337,14 @@ test("a Windows record whose job exists before its command starts keeps settings
   assert.deepEqual(fs.readdirSync(path.join(homes.packdeck, "commands")), []);
 });
 
+// The program Packdeck runs its job launcher in here.
+const launcherProgram = candidateNode(process.versions, process.execPath, undefined) ? path.basename(process.execPath) : "powershell.exe";
+
 // Finds the job launcher a Packdeck process starts and holds it by its process handle, so the test sees that very
 // launcher alive and then waits for its exit. Once the launcher's job exists it suspends the launcher at once, before
 // the launcher can write "started" and let the command run; the class is compiled before Packdeck starts, since the
-// launcher compiles its own in about a second. It reads Packdeck's process id, then one word per line: check or
+// launcher needs a second at most. On Node.js 26.1 or newer Packdeck first starts a Node.js that ends at once, to see
+// whether it can call Windows, so a child that ended is no launcher. It reads Packdeck's process id, then one word per line: check or
 // wait.
 const launcherHold = String.raw`$ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
@@ -361,36 +366,50 @@ public static class LauncherHold {
   [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr process);
   [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr process);
   public static Process Launcher;
-  // The process id of the PowerShell that the given process started, or 0.
+  // The process id of the launcher program that the given process started, or 0.
   static int Child(int parent) {
     IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
     Entry entry = new Entry();
     entry.size = Marshal.SizeOf(typeof(Entry));
     int found = 0;
     for (bool more = Process32FirstW(snapshot, ref entry); more; more = Process32NextW(snapshot, ref entry)) {
-      if (entry.parent == parent && string.Equals(entry.file, "powershell.exe", StringComparison.OrdinalIgnoreCase)) found = entry.id;
+      if (entry.parent == parent && string.Equals(entry.file, Environment.GetEnvironmentVariable("PACKDECK_TEST_LAUNCHER"), StringComparison.OrdinalIgnoreCase)) found = entry.id;
     }
     CloseHandle(snapshot);
     return found;
   }
-  public static string Hold(int packdeck, string records) {
-    Stopwatch clock = Stopwatch.StartNew();
-    while (Launcher == null) {
-      if (clock.ElapsedMilliseconds > 20000) return "no launcher";
-      int id = Child(packdeck);
-      if (id == 0) continue;
+  static void Find(int packdeck) {
+    int id = Child(packdeck);
+    if (id == 0) return;
+    try {
       Process found = Process.GetProcessById(id);
       IntPtr held = found.Handle;
-      // The id named this launcher while its handle was opened only if Packdeck is still its parent.
+      // The id named this child while its handle was opened only if Packdeck is still its parent.
       if (Child(packdeck) == id) Launcher = found;
+    } catch (ArgumentException) {
+      // The child ended before its handle was opened.
+    } catch (InvalidOperationException) {
+    } catch (System.ComponentModel.Win32Exception) {
     }
+  }
+  public static string Hold(int packdeck, string records) {
+    Stopwatch clock = Stopwatch.StartNew();
     string record = null;
-    foreach (string folder in Directory.GetDirectories(records)) if (File.Exists(Path.Combine(folder, "job"))) record = folder;
-    if (record == null) return "no record";
+    while (record == null) {
+      if (clock.ElapsedMilliseconds > 20000) return "no record";
+      if (!Directory.Exists(records)) continue;
+      foreach (string folder in Directory.GetDirectories(records)) {
+        FileInfo named = new FileInfo(Path.Combine(folder, "job"));
+        if (named.Exists && named.Length > 0) record = folder;
+      }
+    }
     string job = File.ReadAllText(Path.Combine(record, "job"));
     while (true) {
       if (clock.ElapsedMilliseconds > 20000) return "no job";
-      if (Launcher.HasExited) return "launcher ended";
+      if (Launcher == null || Launcher.HasExited) {
+        Find(packdeck);
+        continue;
+      }
       if (File.Exists(Path.Combine(record, "started"))) return "missed";
       // JOB_OBJECT_QUERY. The handle is closed at once, so the job still ends with the launcher.
       IntPtr probe = OpenJobObject(4, false, job);
@@ -448,7 +467,7 @@ test("a Windows command whose Packdeck was stopped before its launcher let it ru
   const claude = libraryWithProfileOn(root, homes);
   const before = claude();
   const records = path.join(homes.packdeck, "commands");
-  const hold = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", launcherHold], { env: { ...process.env, PACKDECK_TEST_RECORDS: records }, stdio: ["pipe", "pipe", "inherit"] });
+  const hold = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", launcherHold], { env: { ...process.env, PACKDECK_TEST_RECORDS: records, PACKDECK_TEST_LAUNCHER: launcherProgram }, stdio: ["pipe", "pipe", "inherit"] });
   launched = { hold, holdEnded: once(hold, "exit") };
   const lines: string[] = [];
   let buffered = "";
@@ -677,7 +696,7 @@ test("a Windows launcher that ends before it confirms its command stopped leaves
   // The launcher is found by its parent, the Packdeck process this test owns and keeps running. A process handle is
   // opened before the match is checked again, so the number cannot pass to another process before it is stopped.
   const stop = [
-    `$found = Get-CimInstance Win32_Process -Filter "ParentProcessId=${packdeck.pid} AND Name='powershell.exe'"`,
+    `$found = Get-CimInstance Win32_Process -Filter "ParentProcessId=${packdeck.pid} AND Name='${launcherProgram}'"`,
     "if (@($found).Count -ne 1) { exit 3 }",
     "$launcher = Get-Process -Id $found.ProcessId",
     "$null = $launcher.Handle",

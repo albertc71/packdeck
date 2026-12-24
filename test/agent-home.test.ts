@@ -17,7 +17,7 @@ const agents = [
 ] as const;
 
 // The agent command a launch runs. The runner starts agent commands through a launcher that holds everything
-// they start: /bin/sh given the command after its script and the file its group goes in, or on Windows PowerShell given
+// they start: /bin/sh given the command after its script and the file its group goes in, or on Windows a launcher given
 // the command line in PACKDECK_JOB_LINE, where a codex without codex.exe runs as "cmd.exe /d /c codex.cmd".
 // The command line here has no quoted arguments.
 function agentCommand(program: string, args: string[], env: NodeJS.ProcessEnv | undefined): string[] {

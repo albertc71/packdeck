@@ -791,6 +791,29 @@ class WindowsCandidate(unittest.TestCase):
             with self.assertRaises(ValueError):
                 output.checked(bad)
 
+    # Intent: the Windows app carries Node.js's own node.exe, unchanged, so a build cache holds the pinned archive or fails.
+    def test_prepare_stages_only_the_pinned_node_archive(self):
+        import prepare
+        published = b'the archive nodejs.org published'
+        with tempfile.TemporaryDirectory() as folder:
+            root, cache = Path(folder, 'root'), Path(folder, 'cache')
+            (root / 'desktop').mkdir(parents=True)
+            pinned = {'version': '26.15.1', 'archiveSha256': hashlib.sha256(published).hexdigest()}
+            (root / 'desktop/node-windows.json').write_text(json.dumps(pinned))
+
+            def serve(content):
+                def fetch(url, target):
+                    self.assertEqual(url, 'https://nodejs.org/dist/v26.15.1/node-v26.15.1-win-x64.zip')
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(content)
+                return patch.object(prepare, 'fetch', side_effect=fetch)
+
+            with serve(published):
+                prepare.node_windows(root, cache)
+            self.assertEqual((cache / 'node-windows/node.zip').read_bytes(), published)
+            with serve(b'another archive'), self.assertRaisesRegex(ValueError, 'Node.js archive mismatch'):
+                prepare.node_windows(root, cache)
+
 
 if __name__ == '__main__':
     unittest.main()

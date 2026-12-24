@@ -133,6 +133,17 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
   }
 });
 
+// Intent: a Windows round on a Node.js older than 26.1, which has no node:ffi, may leave out the job
+// launcher and the registry read that need it; a newer Node.js without node:ffi, or another system, is a gap the check
+// refuses.
+test('only Windows with a Node.js older than 26.1 may skip the launcher that needs node:ffi', () => {
+  const check = (platform, node, suite = 'root') => report(['ok 1 - passing', 'ok 2 - the Node.js launcher waits # SKIP this Node.js has no node:ffi', '# tests 2', '# pass 1', '# skipped 1'].join('\n'), suite, undefined, undefined, platform, node);
+  for (const node of ['22.18.0', '24.24.0', '26.0.9']) assert.doesNotThrow(() => check('win32', node), node);
+  for (const node of ['26.1.0', '26.15.1', '27.0.0']) assert.throws(() => check('win32', node), /unexpected skip/, node);
+  for (const platform of ['linux', 'darwin']) assert.throws(() => check(platform, '22.18.0'), /unexpected skip/, platform);
+  assert.throws(() => check('win32', '22.18.0', 'e2e'), /unexpected skip/);
+});
+
 // On macOS arm64, only Windows-only, Linux-only, case-insensitive-volume and source-only tests may skip; macOS ACL
 // and subprocess privacy tests must run, and a missing worker or tool is a failure.
 test('macOS accepts only its Windows-only, Linux-only, volume-case and source-only skips, never missing tools', () => {

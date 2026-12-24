@@ -10,7 +10,8 @@ import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { PackdeckError, STOP_CONFIRM_MS, StopNotConfirmed } from "./store.ts";
 import type { OnText } from "./types.ts";
-import { jobLauncher, launcherEnv, quoteWindowsArgument } from "./engine.ts";
+import { quoteWindowsArgument } from "./engine.ts";
+import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 
 // The program to start, with any arguments before Packdeck's own, and the environment it would inherit.
 export interface ClaudeProgram {
@@ -117,7 +118,7 @@ export async function claudeState(program: ClaudeProgram | null | undefined, sig
     if (error instanceof StopNotConfirmed) throw error;
     if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new PackdeckError("Send cancelled");
     if (timeout.signal.aborted) return off((timeout.signal.reason as Error).message);
-    if (error instanceof StartFailure) return off(error.notFound ? NOT_FOUND : `Claude Code did not start (${error.code})`);
+    if (error instanceof StartFailure) return off(error.notFound ? NOT_FOUND : error.message);
     throw error;
   } finally {
     clearTimeout(timer);
@@ -178,7 +179,7 @@ export async function sendWithClaude(program: ClaudeProgram, spec: ClaudeSend): 
     });
     return readResult(run, spec);
   } catch (error) {
-    if (error instanceof StartFailure) throw new PackdeckError(error.notFound ? "Claude Code was not found on this computer" : `Claude Code did not start (${error.code})`);
+    if (error instanceof StartFailure) throw new PackdeckError(error.notFound ? "Claude Code was not found on this computer" : error.message);
     throw error;
   }
 }
@@ -208,8 +209,9 @@ interface Finished {
 class StartFailure extends Error {
   code: string;
   notFound: boolean;
-  constructor(code: string, notFound: boolean) {
-    super(`the program did not start (${code})`);
+  // message is the whole reason, for a failure the person can act on.
+  constructor(code: string, notFound: boolean, message = `Claude Code did not start (${code})`) {
+    super(message);
     this.code = code;
     this.notFound = notFound;
   }
@@ -331,22 +333,21 @@ function runInJob(program: ClaudeProgram, args: string[], options: RunOptions): 
   const record = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-claude-job-"));
   const result = path.join(record, "result");
   const cancel = path.join(record, "cancel");
-  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const command = jobLauncher(env, {
+    line,
+    // No time limit of the launcher's own: the Send's limits reach it through the cancel file.
+    limitMs: 0xfffffffe,
+    name: `Local\\packdeck-claude-${randomUUID()}`,
+    result,
+    cancel,
+    endWithCommand: true,
+  });
   const { signal } = options;
   return new Promise<Finished>((resolve, reject) => {
     // claude's own diagnostics could repeat what it was sent, so they are not read at all.
-    const launcher = spawn(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
+    const launcher = spawn(command.file, command.args, {
       cwd: options.cwd,
-      env: {
-        ...env,
-        PACKDECK_JOB_LINE: line,
-        // No time limit of the launcher's own: the Send's limits reach it through the cancel file.
-        PACKDECK_JOB_LIMIT: String(0xfffffffe),
-        PACKDECK_JOB_NAME: `Local\\packdeck-claude-${randomUUID()}`,
-        PACKDECK_JOB_RESULT: result,
-        PACKDECK_JOB_CANCEL: cancel,
-        PACKDECK_JOB_END_WITH_COMMAND: "1",
-      },
+      env: command.env,
       stdio: ["pipe", "pipe", "ignore"],
       windowsHide: true,
     });
@@ -385,6 +386,7 @@ function runInJob(program: ClaudeProgram, args: string[], options: RunOptions): 
         outcome = "";
       }
       if (outcome === "not-started") return reject(signal.aborted ? cancelReason(signal) : new StartFailure("not started", false));
+      if (outcome === POWERSHELL_LIMITED) return reject(signal.aborted ? cancelReason(signal) : new StartFailure(outcome, false, `Claude Code did not start: ${powershellLimitedNote()}`));
       // Only the launcher's written result confirms the job is empty; it writes stopped only after a cancel.
       if (outcome !== "exited" && !(outcome === "stopped" && stopping)) return reject(unconfirmed());
       if (signal.aborted) return reject(cancelReason(signal));
