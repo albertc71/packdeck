@@ -7,12 +7,15 @@ import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
+import { installStandIns } from "./agent-env.ts";
 import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
 
 const DESKTOP = agentName("cursor");
 
 // The approved plan for a calmer app gives the intent of every test here: its new Home, its two-press first minute, and
 // its list of where each feature goes.
+
+installStandIns("echo");
 
 function tree(dir: string): Record<string, string> {
   return Object.fromEntries(fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => {
@@ -557,6 +560,8 @@ test("a clash says what agents do with each kind of item, on Home and in the swi
     };
     for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(pack, file)), { recursive: true }); fs.writeFileSync(path.join(pack, file), text); }
     requests["packdeck.add"]({ source: pack, folders: [] });
+    // A profile gives a hook or a tool server only once it is approved, so an unapproved one is in no clash.
+    for (const part of requests["packdeck.parts"]({})) if ("hash" in part) requests["packdeck.part.allow"]({ id: part.id, hash: part.hash });
     requests["packdeck.profile.create"]({ name: profile });
     requests["packdeck.profile.add"]({ name: profile, pack: name });
     requests["packdeck.profile.switch"]({ name: profile, enabled: true });
