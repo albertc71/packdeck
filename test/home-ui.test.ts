@@ -7,8 +7,7 @@ import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
-import { installStandIns } from "./agent-env.ts";
-import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
+import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, itemPanel, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
 
 const DESKTOP = agentName("cursor");
 
@@ -835,30 +834,41 @@ test("a whole pack that brings nothing still has a row that can remove it", asyn
   assert.deepEqual(requests["packdeck.snapshot"]().profiles[0].members, []);
 });
 
-// Intent: the last library shows at launch, locked while the files are checked, and a failed check takes it away. The
-// person can still look around meanwhile, and Home says nothing about a library it could not read.
-test("while the files are checked New profile, Restore and a clash's choice can be closed, and a failed check is not called an empty library", async (t) => {
-  let endCheck!: () => void;
+// A launch that shows the last library and holds the check of the files until endCheck, which then fails until pass.
+function launch(t: TestContext, fill: (requests: ReturnType<typeof createPanelRequests>, home: string) => void) {
+  let endCheck!: () => void, failing = true;
   const checked = new Promise<void>((resolve) => { endCheck = resolve; });
   t.after(() => endCheck());
   const { dir, dom, mount } = panelWindow(t);
-  const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+  const home = path.join(dir, "home"), homes = { ...defaultHomes(home), packdeck: path.join(dir, "packdeck") };
   const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }));
-  for (const [name, source] of [["Daily", "matt"], ["Review", "pstack"]]) {
-    requests["packdeck.add"]({ source: path.join(fixtures, source), folders: [] });
-    requests["packdeck.profile.create"]({ name });
-    requests["packdeck.profile.add"]({ name, pack: source });
-    requests["packdeck.profile.switch"]({ name, enabled: true });
-  }
+  fill(requests, home);
   const text = JSON.stringify(requests["packdeck.snapshot"]());
   (dom.window as any).packdeckLastLibrary = async () => text;
-  let failing = true;
   mount(async (name, input) => {
     if (name === "packdeck.snapshot") { await checked; if (failing) throw new Error("The scan failed"); }
     return structuredClone(requests[name](input));
   });
   const doc = dom.window.document;
   const press = (key: string) => doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();
+  const failedCheck = () => {
+    endCheck();
+    return waitForDom(doc, "the failed check", () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector("#messages")?.textContent?.includes("The scan failed"));
+  };
+  return { dom, doc, press, failedCheck, pass: () => { failing = false; } };
+}
+
+// Intent: the last library shows at launch, locked while the files are checked, and a failed check takes it away. The
+// person can still look around meanwhile, and Home says nothing about a library it could not read.
+test("while the files are checked New profile, Restore and a clash's choice can be closed, and a failed check is not called an empty library", async (t) => {
+  const { dom, doc, press, failedCheck, pass } = launch(t, (requests) => {
+    for (const [name, source] of [["Daily", "matt"], ["Review", "pstack"]]) {
+      requests["packdeck.add"]({ source: path.join(fixtures, source), folders: [] });
+      requests["packdeck.profile.create"]({ name });
+      requests["packdeck.profile.add"]({ name, pack: source });
+      requests["packdeck.profile.switch"]({ name, enabled: true });
+    }
+  });
   const inDialog = (name: string) => [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((node) => node.textContent === name);
   await waitForDom(doc, "the last library", () => doc.querySelector('[data-focus-key="new-profile-tile"]'));
   for (const [opener, act] of [["new-profile-tile", "Create"], ["restore-settings", "Restore"]]) {
@@ -876,11 +886,10 @@ test("while the files are checked New profile, Restore and a clash's choice can 
   inDialog("Decide later")!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   await waitForDom(doc, "the versions close", () => !doc.querySelector('[role="dialog"]'));
 
-  endCheck();
-  await waitForDom(doc, "the failed check", () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector("#messages")?.textContent?.includes("The scan failed"));
+  await failedCheck();
   assert.equal(doc.querySelector("#content h1")?.textContent, "Packdeck could not read your library");
   assert.deepEqual([...doc.querySelectorAll("#content button")].map((node) => node.textContent), ["Try again"]);
-  failing = false;
+  pass();
   press("read-again");
   await waitForDom(doc, "the library read again", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
 });
@@ -949,4 +958,35 @@ test("a form opened from a menu has the keyboard at once, while the menu is stil
   await openProfile(doc, "Daily");
   assert.deepEqual([await atOnce("More for this profile", "Rename", rename), await atOnce("More for this profile", "Duplicate", copy)],
     [{ choice: "Rename", at: rename, fading: true }, { choice: "Duplicate", at: copy, fading: true }]);
+});
+
+// Intent: the Library, too, says a library could not be read instead of calling it empty, on every type and in Who has
+// what. An item open beside it is locked while the files are checked and goes with the last library.
+test("after a failed check the Library says it could not read the library, whatever was open in it", async (t) => {
+  for (const type of ["skills", "hooks", "agents", "mcp", "commands", "who has what"]) {
+    const { doc, press, failedCheck, pass } = launch(t, (requests, home) => {
+      fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+      requests["packdeck.add"]({ source: path.join(fixtures, "toolkit"), folders: [] });
+    });
+    const tab = `hub-tab:${type === "who has what" ? "skills" : type}`;
+    await waitForDom(doc, "the sidebar", () => doc.querySelector('[data-focus-key="nav:skills"]'));
+    press("nav:skills");
+    await waitForDom(doc, `the last library's ${type}`, () => doc.querySelector(`[data-focus-key="${tab}"]`));
+    press(tab);
+    if (type === "who has what") await chooseMenu(doc, "View", "Who has what");
+    const item = () => doc.querySelector<HTMLButtonElement>('#content [data-focus-key*="-inspect:"], #content [data-testid="coverage-matrix"] tbody th button');
+    await waitForDom(doc, `an item under ${type}`, item);
+    item()!.click();
+    await waitForDom(doc, "its panel", () => itemPanel(doc)?.querySelector("h2"));
+    if (type === "hooks") await waitForDom(doc, "Allow for a hook that waits for a yes", () => doc.querySelector('[data-focus-key="hook-approve"]'));
+    const working = [...doc.querySelectorAll<HTMLButtonElement>('[role="switch"], [data-focus-key$="-approve"]')].filter((control) => !control.disabled);
+    assert.deepEqual(working.map((control) => control.getAttribute("aria-label") ?? control.textContent), [], `every switch and Allow waits for the check under ${type}`);
+
+    await failedCheck();
+    assert.equal(doc.querySelector("#content")!.textContent, "Packdeck could not read your libraryYour skills, hooks and tool servers show here once it can.Try again", type);
+    assert.ok(!itemPanel(doc), `no item stays open under ${type}`);
+    pass();
+    press("read-again");
+    await waitForDom(doc, `${type} read again`, item);
+  }
 });
