@@ -14,7 +14,7 @@ import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, plac
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
-import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
+import { closedSubagentFolders, runDedupeCheck, type DedupeReport } from "./dedupe.ts";
 import {
   listBindingViews,
   prepareBindingProfileDelete,
@@ -29,7 +29,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -961,14 +961,23 @@ export function openEngine(options: EngineOptions) {
     }
   };
   const couldNotOpen = (folder: ClosedFolder) => `Packdeck could not open ${folder.path} (${folder.error.code})`;
-  // Skill and profile switches, All off and Restore go on for the other agents while an agent's own folder is closed, and
-  // say so for each folder they left out. The result a receipt keeps is this one, so it names the folders too.
-  const leavingClosed = <T,>(run: () => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.") => {
-    const closed = closedAgentFolders(registry().homes);
-    if (!closed.length) return run();
-    return name(leavingOut(closed, run), closed.map((folder) => `${couldNotOpen(folder)}, so ${outcome}`));
+  // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
+  const closedFolders = () => {
+    const { homes } = registry();
+    const agents = closedAgentFolders(homes);
+    return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
   };
-  const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, (report, lines) => ({ ...report, effects: [...report.effects, ...lines] }));
+  // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
+  // folder or one of its subagents' is closed, and say so for each folder they left out. The result a receipt keeps is
+  // this one, so it names the folders too.
+  const leavingClosed = <T,>(run: () => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome) => {
+    const { agents, subagents } = closedFolders();
+    if (!agents.length && !subagents.length) return run();
+    const lines = (closed: ClosedFolder[], said: string) => closed.map((folder) => `${couldNotOpen(folder)}, so ${said}`);
+    return name(leavingOut([...agents, ...subagents], run), [...lines(agents, outcome), ...lines(subagents, subagentOutcome)]);
+  };
+  const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
+  const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
@@ -3017,12 +3026,10 @@ export function openEngine(options: EngineOptions) {
       });
     },
     dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
-      const applied = opts?.fix ? locked(() => apply(options.home, options)) : undefined;
-      const report = runDedupeCheck(options.home, registry().homes, {
-        verifyGrok: opts?.verifyGrok,
-        grokBin: opts?.grokBin,
-      });
-      return applied ? { ...report, applied } : report;
+      const check = () => runDedupeCheck(options.home, registry().homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
+      if (!opts?.fix) return check();
+      const applied = locked(() => leavingClosed(() => apply(options.home, options), named, "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again."));
+      return { ...leavingOut(Object.values(closedFolders()).flat(), check), applied };
     },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
       const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());
@@ -3780,7 +3787,8 @@ export function openEngine(options: EngineOptions) {
       try {
         notices = locked(() => {
           const result = leavingClosed(() => engine.restore(includeReloads), (notices, lines) => [...notices, ...lines],
-            "it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.");
+            "it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.",
+            "it restored nothing there and kept its record of what it wrote there. Once you can open that folder, run Restore again.");
           recordDirectReceipt(options.home, "restore", "Restore agent settings", result, "Your library stays intact; turn profiles back on and re-approve any hooks or MCP servers you want active.");
           return result;
         }, (error) => { trouble = error instanceof Error ? error.message : String(error); }, () => {

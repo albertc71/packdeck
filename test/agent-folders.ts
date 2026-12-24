@@ -9,11 +9,11 @@ import { scratchFolder } from "./scratch-folder.ts";
 
 // Closes the given folders while check runs. The innermost is closed first and the outermost opened first, because a
 // folder inside a closed one cannot be reached to change it.
-export function closed(folders: string[], check: () => void): void {
+export function closed(folders: string[], check: () => void, deny = denyRead): void {
   const inner = [...folders].sort((a, b) => b.length - a.length);
   const reopen: Array<() => void> = [];
   try {
-    for (const folder of inner) reopen.unshift(denyRead(folder));
+    for (const folder of inner) reopen.unshift(deny(folder));
     check();
   } finally {
     for (const open of reopen) open();

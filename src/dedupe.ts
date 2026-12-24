@@ -7,7 +7,7 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
+import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
@@ -1616,6 +1616,59 @@ export function writtenHookIdentity(
   );
 }
 
+// Each folder of the person's own subagents that is compared with what a profile publishes.
+function subagentFolders(homes: Homes): Array<{ folder: string; rootId: string; harness: HarnessId }> {
+  const { grok, claude, codex, gemini, cursor, copilot, kimi, kimiCode, opencode, pi } = resolveHarnessHomes(homes);
+  return [
+    { folder: path.join(grok, "agents"), rootId: "grok", harness: "grok" },
+    { folder: path.join(grok, "personas"), rootId: "grok", harness: "grok" },
+    { folder: path.join(claude, "agents"), rootId: "claude", harness: "claude" },
+    { folder: path.join(codex, "agents"), rootId: "codex", harness: "codex" },
+    { folder: path.join(gemini, "agents"), rootId: "gemini", harness: "antigravity" },
+    { folder: path.join(cursor, "agents"), rootId: "cursor", harness: "cursor" },
+    { folder: path.join(copilot, "agents"), rootId: "copilot", harness: "copilot" },
+    { folder: path.join(kimi, "agents"), rootId: "kimi", harness: "kimi" },
+    { folder: path.join(kimiCode, "agents"), rootId: "kimi-code", harness: "kimi" },
+    { folder: path.join(opencode, "agents"), rootId: "opencode", harness: "opencode" },
+    { folder: path.join(opencode, "agent"), rootId: "opencode", harness: "opencode" },
+    { folder: path.join(pi, "agents"), rootId: "pi", harness: "pi" },
+  ];
+}
+
+const SUBAGENT_FILE = /\.(?:md|toml)$/i;
+
+function leadsToFolder(link: string): boolean {
+  try {
+    return fs.statSync(link).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+// The folders of subagents Packdeck cannot look inside, and the closed folders inside the others. A subagent can be a
+// folder that holds agent.md, so either kind stops the comparison every switch makes unless it is left out.
+export function closedSubagentFolders(homes: Homes): ClosedFolder[] {
+  return subagentFolders(homes).flatMap(({ folder }) => {
+    const error = closedBy(folder);
+    if (error) return [{ path: folder, error }];
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(folder, { withFileTypes: true });
+    } catch {
+      return []; // Missing, or a folder whose listing alone is refused, which the comparison names itself.
+    }
+    return entries.flatMap((entry) => {
+      const at = path.join(folder, entry.name);
+      // A link named like a subagent's file, into a place that cannot be opened, is taken for one to a file.
+      const isFolder = entry.isDirectory() || (entry.isSymbolicLink() && (!SUBAGENT_FILE.test(entry.name) || leadsToFolder(at)));
+      if (SKIP_DIRS.has(entry.name) || !isFolder) return [];
+      const inside = closedBy(at);
+      // A link that leads back to itself leads to no folder, and the comparison names it as broken.
+      return inside && inside.code !== "ELOOP" ? [{ path: at, error: inside }] : [];
+    });
+  });
+}
+
 function scanAgentDirectory(
   dir: string,
   rootId: string,
@@ -1656,8 +1709,8 @@ function scanAgentDirectory(
     items.push({ id: `root:${rootId}:agent:${name}`, kind: "agent", name, root: rootId, sourceKind: "root", path: nested, identity });
   };
   for (const entry of entries) {
-    if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
+    if (SKIP_DIRS.has(entry.name) || isLeftOut(full)) continue;
     if (entry.isDirectory()) {
       scanNestedAgent(full, entry.name);
       continue;
@@ -1674,10 +1727,10 @@ function scanAgentDirectory(
         continue;
       }
     }
-    if (!/\.(?:md|toml)$/i.test(entry.name)) continue;
+    if (!SUBAGENT_FILE.test(entry.name)) continue;
     const identity = canonicalFileIdentity(full, warnings, harness);
     if (!identity) continue;
-    const fallbackName = entry.name.replace(/\.(?:md|toml)$/i, "");
+    const fallbackName = entry.name.replace(SUBAGENT_FILE, "");
     const name = entry.name.endsWith(".md") ? readAgentName(full, fallbackName) : fallbackName;
     items.push({ id: `root:${rootId}:agent:${name}`, kind: "agent", name, root: rootId, sourceKind: "root", path: full, identity });
   }
@@ -2036,18 +2089,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
 
   // 3. User-root agents across supported harnesses.
   const agentsStart = items.length;
-  scanAgentDirectory(path.join(homes.grok, "agents"), "grok", items, warnings, "grok", homeScope);
-  scanAgentDirectory(path.join(homes.grok, "personas"), "grok", items, warnings, "grok", homeScope);
-  scanAgentDirectory(path.join(homes.claude, "agents"), "claude", items, warnings, "claude", homeScope);
-  scanAgentDirectory(path.join(homes.codex, "agents"), "codex", items, warnings, "codex", homeScope);
-  scanAgentDirectory(path.join(homes.gemini, "agents"), "gemini", items, warnings, "antigravity", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.cursor, "agents"), "cursor", items, warnings, "cursor", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.copilot, "agents"), "copilot", items, warnings, "copilot", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.kimi, "agents"), "kimi", items, warnings, "kimi", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.kimiCode, "agents"), "kimi-code", items, warnings, "kimi", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.opencode, "agents"), "opencode", items, warnings, "opencode", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.opencode, "agent"), "opencode", items, warnings, "opencode", homeScope);
-  scanAgentDirectory(path.join(resolvedHomes.pi, "agents"), "pi", items, warnings, "pi", homeScope);
+  for (const { folder, rootId, harness } of subagentFolders(homes)) scanAgentDirectory(folder, rootId, items, warnings, harness, homeScope);
 
   // Mark agents explicitly disabled in Grok's [subagents.toggle] so they are not flagged as active duplicates in Grok.
   for (let i = agentsStart; i < items.length; i += 1) {
