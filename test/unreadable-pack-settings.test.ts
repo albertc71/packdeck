@@ -74,9 +74,9 @@ const message = (profile: string, what: string, ...files: string[]) =>
 const withoutReason = (line: string) => line.replace(/ \((?:EACCES|EPERM)\)/, "");
 type Row = { kind: string; packId?: string; file?: string; folder?: string; reason?: string };
 const notShown = (rows: Row[]) => rows.filter((row) => row.reason).map((row) => ({ ...row, reason: withoutReason(row.reason!) })).sort((a, b) => a.reason.localeCompare(b.reason));
-const row = (what: string, file: string) => ({
+const row = (what: string, file: string, why = "") => ({
   kind: what.endsWith("closed folder") ? "unsearched" : "unread", packId: "team-pack", [what.endsWith("closed folder") ? "folder" : "file"]: file,
-  reason: `${what} cannot be shown; Packdeck could not read ${file}`,
+  reason: `${what} cannot be shown; Packdeck could not read ${file}${why}`,
 });
 const warning = (what: string, file: string, tags = "") => `This export leaves out ${what} from team-pack${tags}; this computer could not read ${file}.`;
 
@@ -362,7 +362,10 @@ test("a settings file whose JSON is broken, or that a link leads to, is named wh
     fs.mkdirSync(outside);
     if (links && !canLinkFiles(t, outside)) continue;
     change(at, outside);
-    const expected = says.map(([what, file, why]) => message("Daily", what, `${at(file)} (${typeof why === "string" ? why : `its folder ${why.folder} is a link, which Packdeck does not follow`})`)).sort();
+    const reasons = says.map(([what, file, why]) => ({ what, file, why: ` (${typeof why === "string" ? why : `its folder ${why.folder} is a link, which Packdeck does not follow`})` }));
+    assert.deepEqual(notShown(engine.parts() as Row[]), reasons.map(({ what, file, why }) => row(what, file, why)).sort((a, b) => a.reason.localeCompare(b.reason)), `${shape}, the parts list`);
+    assert.deepEqual(engine.exportProfiles().warnings.sort(), reasons.map(({ what, file, why }) => warning(what.replace(EVERY_KIND, "hooks and tool servers"), file + why)).sort(), `${shape}, an export`);
+    const expected = reasons.map(({ what, file, why }) => message("Daily", what, at(file) + why)).sort();
     assert.deepEqual(leftOut(switchSkill()), expected, `${shape}, a switch`);
     assert.deepEqual(leftOut(engine.restore()), expected, `${shape}, Restore`);
   }
