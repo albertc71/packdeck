@@ -31,11 +31,12 @@ const PACKDECK_FILES = [
 
 // crew says whether the crew reader is on: it reads the person's own .claude and .agents folders wherever the
 // environment points Packdeck. checked holds the hook and agent folders of agents the person added. scripts, markers,
-// programFolders and shells come from the hooks in the agents' settings, and searchPath holds the folders of PATH.
+// programFolders and shells come from the hooks in the agents' settings, and searchPath holds the folders of PATH. slugs
+// names the plugins of the profiles that are on.
 export function rebuildReads(
   homes: Homes,
-  { crew = false, checked = [], scripts = [], markers = [], programFolders = [], shells = [], searchPath = [] }:
-    { crew?: boolean; checked?: string[]; scripts?: string[]; markers?: string[]; programFolders?: string[]; shells?: string[]; searchPath?: string[] } = {},
+  { crew = false, checked = [], scripts = [], markers = [], programFolders = [], shells = [], searchPath = [], slugs = [] }:
+    { crew?: boolean; checked?: string[]; scripts?: string[]; markers?: string[]; programFolders?: string[]; shells?: string[]; searchPath?: string[]; slugs?: string[] } = {},
 ): RebuildReads {
   const at = resolveHarnessHomes(homes);
   const homeFolders = [at.claude, at.codex, at.gemini, at.geminiCli, at.grok, at.pi, at.copilot, at.kimi, at.kimiCode, at.opencode, at.cursor, at.agents];
@@ -73,9 +74,9 @@ export function rebuildReads(
     path.join(at.opencode, "plugins"),
     // An agent's own plugin put here shows under third-party plugins with no setting naming it.
     ...[at.gemini, at.grok].map((home) => path.join(home, "plugins")),
-    // Codex keeps its copies of the profiles' plugins here. Installing one again changes nothing in Codex's settings, but
-    // works in a folder it makes here and then removes.
-    path.join(at.codex, "plugins", "cache", "packdeck"),
+    // Codex keeps its copies of the profiles' plugins here, each in a folder of its own. Installing one again leaves its
+    // settings as they were and only a new version in that folder.
+    ...["", ...slugs].map((slug) => path.join(at.codex, "plugins", "cache", "packdeck", slug)),
     ...[at.claude, at.cursor].map((home) => path.join(home, "rules")),
     ...(crew ? [path.join(at.userHome, ".agents", "skills"), path.join(at.userHome, ".claude", "skills")] : []),
   ];

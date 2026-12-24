@@ -2650,9 +2650,9 @@ export function verifyGrokInspect(
   }
 }
 
-// The copy of a profile's plugin that Codex runs, or undefined when it holds none. Codex 0.179 picks it this way: only a
-// plain folder with a version's name counts, one named local comes first, and otherwise the highest version. Every
-// version Packdeck writes starts 0.0.0-h, and Codex orders those as text.
+// The copy of a profile's plugin that Codex runs, or undefined when it holds none. Codex 0.179 and 0.180 pick it this
+// way: only a plain folder with a version's name counts, one named local comes first, and otherwise the highest version.
+// Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text.
 function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]): string | undefined {
   const cache = path.join(codexHome, "plugins", "cache", "packdeck", slug);
   try {

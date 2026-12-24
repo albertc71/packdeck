@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { createLiveWatcher, readsForWatchEnv } from "../desktop/src/file-watcher.ts";
+import { createLiveWatcher, readsForWatchEnv, type LiveWatcherOptions } from "../desktop/src/file-watcher.ts";
 import { createLastRead } from "../desktop/src/last-read.ts";
 import { engineFromEnv } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -253,10 +253,10 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
 const DEBOUNCE_MS = 20;
 
 // refreshes: as in the app, each report makes the panel read again, after which the watcher looks at its list anew.
-function watching(t: TestContext, reads: () => RebuildReads, { refreshes = false, maxWatchers }: { refreshes?: boolean; maxWatchers?: number } = {}) {
+function watching(t: TestContext, reads: () => RebuildReads, { refreshes = false, ...options }: { refreshes?: boolean } & Partial<LiveWatcherOptions> = {}) {
   const reported = new Set<string>();
   const watcher = createLiveWatcher({
-    reads, debounceMs: DEBOUNCE_MS, ...(maxWatchers === undefined ? {} : { maxWatchers }),
+    reads, debounceMs: DEBOUNCE_MS, ...options,
     onChange: (event) => {
       for (const file of event.paths) reported.add(file);
       if (refreshes) watcher.refresh();
@@ -638,30 +638,41 @@ test("what agents write that no rebuild reads is reported as nothing, and an ite
 });
 
 // Intent source: PACK-609's rule above, for the copies of the profiles' plugins that the hook, skill and duplicate lists
-// read. The steps are those of codex plugin add, run by hand with Codex 0.179: it writes its settings again with the same
-// words, and only its own folder changes.
-test("Codex installing a profile's plugin again refreshes the app, though its settings keep the same words", async (t) => {
-  const { home, list } = rich(t, LAYOUTS[Object.keys(LAYOUTS)[0]]);
-  const settings = path.join(home, ".codex", "config.toml");
-  const copies = path.join(home, ".codex", "plugins", "cache", "packdeck");
-  const copy = (version: string) => path.join(copies, "pd-work", version);
-  put(path.join(copy("0.0.0-h8e83d8d85bca"), ".codex-plugin", "plugin.json"), "{}");
-  const lastRead = createLastRead(() => list);
-  lastRead.during(() => undefined);
-  const { watcher, reported, arrive } = watching(t, () => list);
-  watcher.start();
-  const work = path.join(copies, ".plugin-install-4yzXxj");
-  put(path.join(work, "pd-work", ".codex-plugin", "plugin.json"), "{\"name\":\"pd-work\"}");
-  fs.renameSync(path.join(work, "pd-work"), copy("0.0.0-hc7f71f39f94f"));
-  fs.rmSync(copy("0.0.0-h8e83d8d85bca"), { recursive: true });
-  fs.rmSync(work, { recursive: true });
-  put(`${settings}.tmp`, fs.readFileSync(settings, "utf8"));
-  fs.renameSync(`${settings}.tmp`, settings);
-  await arrive([settings], "installed again");
-  await delay(4 * DEBOUNCE_MS);
-  assert.equal(lastRead.stillHolds([settings]), true, "the settings say nothing new");
-  assert.equal(lastRead.stillHolds([...reported]), false, "the app refreshes");
-});
+// read. The steps are those of codex plugin add, run by hand with Codex 0.180.0: it writes its settings again with the same
+// words, works in a folder that is gone at the end, and leaves one new folder in the profile's own.
+for (const mac of [false, true]) {
+  test(`Codex installing a profile's plugin again refreshes the app, though its settings keep the same words: ${mac ? "each event read once Codex is done, as a Mac can" : "this system's own events"}`, async (t) => {
+    const { home, env } = rich(t, LAYOUTS[Object.keys(LAYOUTS)[0]]);
+    const requests = createPanelRequests(engineFromEnv(env));
+    requests["packdeck.profile.create"]({ name: "Work" });
+    requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+    const settings = path.join(home, ".codex", "config.toml");
+    const copies = path.join(home, ".codex", "plugins", "cache", "packdeck");
+    const work = path.join(copies, ".plugin-install-4yzXxj");
+    const [before, after] = ["0.0.0-h8e83d8d85bca", "0.0.0-hc7f71f39f94f"].map((version) => path.join(copies, "pd-work", version));
+    put(path.join(before, ".codex-plugin", "plugin.json"), "{}");
+    const reads = () => readsForWatchEnv(env);
+    const lastRead = createLastRead(reads);
+    lastRead.during(() => undefined);
+    const listeners = new Map<string, (eventType: string, filename: string) => void>();
+    const { watcher, reported, arrive } = watching(t, reads, mac ? {
+      watchDir: (dir, listener) => { listeners.set(dir, listener); return { close: () => { listeners.delete(dir); } }; },
+      waitForStream: () => true,
+    } : {});
+    watcher.start();
+    put(path.join(work, "pd-work", ".codex-plugin", "plugin.json"), "{\"name\":\"pd-work\"}");
+    fs.rmSync(before, { recursive: true });
+    fs.renameSync(path.join(work, "pd-work"), after);
+    fs.rmSync(work, { recursive: true });
+    put(`${settings}.tmp`, fs.readFileSync(settings, "utf8"));
+    fs.renameSync(`${settings}.tmp`, settings);
+    for (const changed of [work, before, after, work, settings]) listeners.get(path.dirname(changed))?.("rename", path.basename(changed));
+    await arrive([settings], "installed again");
+    await delay(4 * DEBOUNCE_MS);
+    assert.equal(lastRead.stillHolds([settings]), true, "the settings say nothing new");
+    assert.equal(lastRead.stillHolds([...reported]), false, "the app refreshes");
+  });
+}
 
 // macOS and Windows find a file whatever the letter case of its name, and macOS can spell an accent as two characters.
 test("an event that spells a listed name in another letter case or accent form is reported under the list's own path", async (t) => {

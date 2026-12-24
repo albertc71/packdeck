@@ -284,7 +284,7 @@ test("a skill in the old copy Codex still runs is listed as a duplicate once you
   assert.deepEqual(reported().dedupe, [skill]);
 });
 
-// Codex 0.179 picks these copies: its own list of the hooks it loads gave each answer below.
+// Codex 0.179 and 0.180 pick these copies: its own list of the hooks it loads gave each answer below.
 test("of several copies Codex keeps, the one it runs decides", (t) => {
   const { engine, ids, plugin, cache, reported } = setup(t);
   engine.on("Work");
