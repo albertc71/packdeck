@@ -13,7 +13,7 @@ import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, m
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
-import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type PartKind, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
@@ -1492,9 +1492,6 @@ type GrokPluginOverrides = {
 // Antigravity no profile's plugin, so neither is ever listed.
 type SubagentReaders = Map<string, string[]>;
 
-const PART_WORDS: Record<PartKind, string> = { command: "command", agent: "subagent", hook: "hook", server: "tool server" };
-const wordList = new Intl.ListFormat("en-GB");
-
 // One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
 // .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
 // .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
@@ -1950,11 +1947,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         }
       }
       if (isWhole) {
-        for (const { place, is, kinds, error } of roots.unreadConfigs) {
-          const lost = wordList.format(kinds.map((kind) => `${PART_WORDS[kind]}s`));
-          const source = is === "config" ? `declared in ${place}` : is === "manifest" ? `that need ${place}` : "of any plugin in a closed folder";
-          leaveOutUnread(`any ${lost} ${source}`, pack.id, new Map([[path.join(filesRoot, place), error]]));
-        }
+        for (const found of roots.unreadConfigs) leaveOutUnread(lostWith(found), pack.id, new Map([[path.join(filesRoot, found.place), found.error]]));
         continue;
       }
       const ids = new Set(roots.flatMap((parts) => [...parts.hooks, ...parts.servers].map((part) => part.id)));

@@ -161,6 +161,20 @@ const PART_KINDS: readonly PartKind[] = ["command", "agent", "hook", "server"];
 // folder stands for every manifest and config it may hold. kinds are the parts a plugin can lose with it.
 export type UnreadConfig = { place: string; is: "config" | "manifest" | "folder"; kinds: readonly PartKind[]; error: unknown };
 
+export const PART_WORDS: Record<PartKind, string> = { command: "command", agent: "subagent", hook: "hook", server: "tool server" };
+const wordList = new Intl.ListFormat("en-GB");
+
+// The words every notice of such a file shares: what may be lost with it, and why it was not read.
+export function lostWith({ place, is, kinds }: UnreadConfig): string {
+  const source = is === "config" ? `declared in ${place}` : is === "manifest" ? `that need ${place}` : "of any plugin in a closed folder";
+  return `any ${wordList.format(kinds.map((kind) => `${PART_WORDS[kind]}s`))} ${source}`;
+}
+export const couldNotRead = ({ place, error }: UnreadConfig): string => `could not read ${place} (${(error as NodeJS.ErrnoException).code ?? String(error)})`;
+
+// The files among these that may hold parts of the kinds wanted, each with those kinds alone.
+export const unreadFor = (configs: readonly UnreadConfig[], wanted: (kind: PartKind) => boolean): UnreadConfig[] =>
+  configs.map((found) => ({ ...found, kinds: found.kinds.filter(wanted) })).filter(({ kinds }) => kinds.length > 0);
+
 function posix(value: string): string {
   return value.replaceAll("\\", "/");
 }
