@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, session, Tray, utilityProcess } from "electron";
 import { createLastLibrary, libraryKey } from "./last-library.ts";
 import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
-import { changesTrayMenu, createTrayController, switchNotice, type TraySnapshot } from "./tray.ts";
+import { changesTrayMenu, createTrayController, createTrayFollower, switchNotice } from "./tray.ts";
 import { readUiPrefs, writeUiPref } from "./ui-prefs.ts";
 import { homesFromEnv } from "../../src/paths.ts";
 import { TRAY_COMMAND_CHANNEL, TRAY_KEEP_GET_CHANNEL, TRAY_KEEP_SET_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
@@ -100,7 +100,7 @@ const requests = createRequests({
   stopFailed: (message) => dialog.showErrorBox("Packdeck could not confirm that its AI work stopped", message),
   onFsChange: (event) => {
     if (window && !window.isDestroyed()) window.webContents.send("packdeck:fs-changed", event);
-    if (tray && changesTrayMenu(event.paths)) void refreshTray();
+    if (tray && changesTrayMenu(event.paths)) void trayFollower.refresh();
   },
 });
 
@@ -140,15 +140,6 @@ function releaseWhenIdle(wait = IDLE_MS): void {
   }, wait);
 }
 
-// Whenever no window reads the snapshot, hidden or closed. Never asks for a snapshot: the engine takes one as what the
-// window shows.
-async function refreshTray(): Promise<void> {
-  const answer = await requests.request("packdeck.tray.state", {});
-  if (answer.ok) trayController.updateState(answer.value as TraySnapshot);
-  if (answer.notes?.length) notify("Packdeck", answer.notes.join("\n"));
-  releaseWhenIdle();
-}
-
 // The packdeck command can switch profiles while no engine watches, so the tray menu follows these two files itself.
 let libraryWatch: fs.FSWatcher | undefined;
 let refreshTimer: NodeJS.Timeout | undefined;
@@ -158,7 +149,7 @@ function watchLibrary(): void {
     libraryWatch = fs.watch(homesFromEnv(process.env).packdeck, (_event, file) => {
       if (file !== null && file !== "profiles.json" && file !== "bindings.json") return;
       clearTimeout(refreshTimer);
-      refreshTimer = setTimeout(() => { if (resting()) void refreshTray(); }, 300);
+      refreshTimer = setTimeout(() => { if (resting()) void trayFollower.refresh(); }, 300);
     });
     libraryWatch.on("error", stopLibraryWatch);
   } catch { /* With no library folder there is no profile to follow. */ }
@@ -276,9 +267,13 @@ const trayController = createTrayController({
     if (!result.switched) return { switched: false, notes: answer.notes };
     const { title, body } = switchNotice(command, result.report, answer.notes);
     notify(title, body);
-    await refreshTray();
+    await trayFollower.refresh();
     return { switched: true };
   },
+});
+const trayFollower = createTrayFollower(trayController, (name, input) => requests.request(name, input), (notes) => {
+  if (notes.length > 0) notify("Packdeck", notes.join("\n"));
+  releaseWhenIdle();
 });
 
 function createTray(): void {
@@ -308,17 +303,11 @@ else {
     session.defaultSession.webRequest.onBeforeRequest((details, callback) => callback({ cancel: !isPanelFile(details.url) }));
     // The reader's Copy button is the panel's only use of a permission.
     session.defaultSession.setPermissionRequestHandler((_contents, permission, callback) => callback(permission === "clipboard-sanitized-write"));
-    const takeSnapshot = (value: unknown): boolean => {
-      const fits = trayController.updateSnapshot(value);
-      if (fits && trayController.snapshot) lastLibrary.keep(trayController.snapshot);
-      return fits;
-    };
     ipcMain.handle("packdeck:last-library", (event) => (isFromPanel(event) ? lastLibrary.read() : null));
     ipcMain.handle("packdeck:request", async (event, name: unknown, input: unknown) => {
       if (!isFromPanel(event)) return { ok: false, message: "Unknown sender" };
       const answer = await requests.request(name, input);
-      // Not awaited, so the panel's own answer never waits for the tray's.
-      if (name === "packdeck.snapshot" && answer.ok && !takeSnapshot(answer.value)) void refreshTray();
+      if (name === "packdeck.snapshot" && answer.ok) trayFollower.shown(answer.value, lastLibrary.keep);
       return answer;
     });
     ipcMain.handle(TRAY_TAKE_PENDING_CHANNEL, (event) => {
