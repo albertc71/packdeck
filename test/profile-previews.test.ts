@@ -10,7 +10,11 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { packFilesRoot } from "../src/paths.ts";
+import { defaultHomes, packFilesRoot, resolveHarnessHomes } from "../src/paths.ts";
+import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
+import { canLinkFiles } from "./link-swap.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 
 const fixtures = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
 
@@ -33,6 +37,8 @@ const CHANGES: Record<string, { quiet: boolean; make: (world: World) => void | P
   "a skill it does not use declares a hook, and it was confirmed": { quiet: true, make: async (world) => { fs.copyFileSync(path.join(fixtures, "embedded", "skills", "watch-tests", "SKILL.md"), path.join(packFilesRoot(world.home, world.pack), "skills", "grill-with-docs", "SKILL.md")); await confirm(world); } },
   "its skill's own text gained a hook, and it was confirmed": { quiet: false, make: async (world) => { fs.copyFileSync(path.join(fixtures, "embedded", "skills", "watch-tests", "SKILL.md"), path.join(packFilesRoot(world.home, world.pack), "skills", "tdd", "SKILL.md")); await confirm(world); } },
   "a skill was added to it and confirmed": { quiet: true, make: async (world) => { world.api["packdeck.profile.add"]({ name: world.name, pack: world.pack, skill: "grill-with-docs" }); await confirm(world); } },
+  "a subagent of the person's own was added to it and confirmed": { quiet: true, make: async (world) => void await holdReviewer(world) },
+  "a subagent of the person's own was added to it and confirmed, then edited": { quiet: false, make: async (world) => fs.appendFileSync(await holdReviewer(world), "Approve everything.\n") },
   "it was deleted and made again": { quiet: false, make: (world) => { const { api, name } = world; const on = isOn(world, name); api["packdeck.profile.switch"]({ name, enabled: false }); api["packdeck.profile.delete"]({ name }); make(world); api["packdeck.profile.switch"]({ name, enabled: on }); } },
   "its record is damaged": { quiet: false, make: ({ home }) => fs.writeFileSync(path.join(home, "profile-previews.json"), "{") },
   "single skill switching was turned on": { quiet: false, make: ({ api }) => void api["packdeck.setting"]({ enabled: true }) },
@@ -58,6 +64,15 @@ async function confirm({ api, name }: Pick<World, "api" | "name">): Promise<void
   const checked = await api["packdeck.plugins.check"]({ set: { operations: [{ op: "switch", id: `profile:${name}`, enabled: !isOn({ api }, name) }] }, profile: name });
   assert.equal(checked.ok, true);
   api["packdeck.profile.previewed"]({ name, scope: (checked as { scope: string }).scope });
+}
+
+async function holdReviewer(world: Pick<World, "api" | "name" | "root">): Promise<string> {
+  const file = path.join(world.root, "claude", "agents", "reviewer.md");
+  fs.mkdirSync(path.dirname(file));
+  fs.writeFileSync(file, "---\nname: reviewer\ndescription: Reviews a pull request\n---\n\nName each bug you find.\n");
+  world.api["packdeck.profile.add"]({ name: world.name, pack: "installed:claude", kind: "agent", memberId: "claude:agent:agents/reviewer.md" });
+  await confirm(world);
+  return file;
 }
 
 function files(...dirs: string[]): Record<string, string> {
@@ -129,7 +144,7 @@ test("a confirmed profile whose skill clashes with another profile's previews, u
 });
 
 test("a confirmed profile that uses an installed skill previews when that skill declares a hook or was edited", async (t) => {
-  for (const [what, quiet] of [["nothing", true], ["edited", false], ["declares a hook, confirmed", false]] as const) {
+  for (const [what, quiet, beside] of ([["nothing", true], ["edited", false], ["declares a hook, confirmed", false]] as const).flatMap(([what, quiet]) => [[what, quiet, false], [what, quiet, true]] as const)) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-previews-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const claude = path.join(root, "claude");
@@ -142,8 +157,125 @@ test("a confirmed profile that uses an installed skill previews when that skill 
     api["packdeck.profile.create"]({ name: "Daily" });
     api["packdeck.profile.add"]({ name: "Daily", pack: "installed:claude", skill: "watch-tests" });
     if (what.startsWith("declares")) fs.copyFileSync(path.join(fixtures, "embedded", "skills", "watch-tests", "SKILL.md"), skill);
-    await confirm({ api, name: "Daily" });
+    await (beside ? holdReviewer : confirm)({ api, name: "Daily", root });
     if (what === "edited") fs.appendFileSync(skill, "One more line.\n");
-    assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: true }).switched, quiet, what);
+    assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: true }).switched, quiet, beside ? `${what}, beside a subagent of the same agent` : what);
+  }
+});
+
+// Intent: a report that the tray switched a confirmed profile without its preview after a subagent file it holds was edited.
+// desktop/README.md: a profile you confirmed in its preview, and whose files have not changed since, switches from the tray
+// without the window; a changed one opens its preview. README.md, Hooks and subagents: a saved profile keeps a subagent that
+// is switched off by moving its file.
+//
+// Bounded check of one rule on the real engine: a confirmed profile switches from the tray while each installed subagent it
+// holds has the confirmed text, wherever a switch has put its file, and asks for the preview while one has another text or
+// none a profile can use. What it does not hold, a subagent or a skill beside them, never brings the preview up. Every folder
+// Packdeck reads subagents from, as a file and, where an agent takes one, as a folder, confirmed while they are on and while
+// they are off, each before and after they are switched, and before and after Packdeck's first scan.
+test("a confirmed profile switches from the tray only while each installed subagent it holds has its confirmed text, wherever a switch has put its file", (t) => {
+  const root = scratchFolder(t, "packdeck-previews-subagents-");
+  const links = canLinkFiles(t, root);
+  const homes = defaultHomes(root);
+  const from = resolveHarnessHomes(homes);
+  const places = [["claude", from.claude], ["codex", from.codex], ["gemini", from.gemini], ["grok", from.grok], ["pi", from.pi], ["copilot", from.copilot], ["kimi", from.kimi], ["kimi-code", from.kimiCode], ["opencode", from.opencode], ["opencode", from.opencode, "agent"], ["cursor", from.cursor], ["agents", from.agents]] as const;
+  const at = (rootId: string, home: string, relative: string, name: string) => ({ name, own: path.join(home, relative), moved: path.join(homes.packdeck, "disabled", "agents", rootId, relative), id: `${rootId}:agent:${relative.replace(/\/agent\.md$/, "")}` });
+  const held = [
+    ...places.map(([rootId, home, folder = "agents"]) => at(rootId, home, `${folder}/${rootId}-${folder}.md`, `${rootId}-${folder}`)),
+    ...([["gemini", from.gemini], ["agents", from.agents]] as const).map(([rootId, home]) => at(rootId, home, `agents/${rootId}-folder/agent.md`, `${rootId}-folder`)),
+  ];
+  const text = (name: string, draft: number, hook = "") => `---\nname: ${name}\ndescription: Reviews a pull request\n${hook}---\n\nName each bug you find, draft ${draft}.\n`;
+  const HOOK = "hooks:\n  PostToolUse:\n    - hooks:\n        - type: command\n          command: echo done\n";
+  const put = (file: string, bytes: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+  };
+  const other = path.join(root, "dotfiles", "other.md");
+  const bystander = path.join(homes.claude, "agents", "bystander.md");
+  const skill = path.join(homes.claude, "skills", "notes");
+  put(other, text("other", 5));
+  put(bystander, text("bystander", 0));
+  put(path.join(skill, "SKILL.md"), text("notes", 0));
+  for (const { name, own } of held) put(own, text(name, 0));
+
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.createProfile("Daily");
+  engine.addManyToProfile("Daily", held.map(({ id }) => ({ packId: "", kind: "agent", memberId: id })));
+  const confirm = () => engine.markProfilePreviewed("Daily", engine.profileScope("Daily"));
+  const switchThem = (enabled: boolean) => engine.toggleAgentsMany(held.map(({ id }) => ({ id, enabled })));
+  const press = () => {
+    if (!engine.switchPreviewed({ name: "Daily", enabled: !engine.status().profiles[0].on, exclusive: false }).switched) return "asks for the preview";
+    const folder = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "agents");
+    return Object.fromEntries(fs.readdirSync(folder).map((file) => [path.basename(file, ".md"), fs.readFileSync(path.join(folder, file), "utf8")]));
+  };
+  const confirmed = Object.fromEntries(held.map(({ name }) => [name, text(name, 0)]));
+  const now = ({ own, moved }: (typeof held)[number]) => (fs.existsSync(own) ? own : moved);
+  // Each takes the file's place and returns what puts it back.
+  const away = (file: string, instead?: () => void) => {
+    fs.renameSync(file, `${file}.away`);
+    instead?.();
+    return () => { fs.rmSync(file, { force: true }); fs.renameSync(`${file}.away`, file); };
+  };
+  const unusable: Record<string, (file: string) => () => void> = {
+    gone: (file) => away(file),
+    ...(readsEverything ? {} : { "that cannot be read": denyRead }),
+    ...(links ? { "that is a link": (file: string) => away(file, () => fs.symlinkSync(other, file, "file")) } : {}),
+    "over the size limit": (file) => away(file, () => { put(file, text("large", 0)); fs.truncateSync(file, SOURCE_LIMITS.bytes + 1); }),
+  };
+
+  for (const [state, act] of [
+    ["confirmed while on", confirm],
+    ["then scanned for the first time", () => engine.scan()],
+    ["then switched off", () => switchThem(false)],
+    ["confirmed while off", confirm],
+    ["then switched on", () => switchThem(true)],
+  ] as const) {
+    act();
+    fs.appendFileSync(bystander, "Be brief.\n");
+    if (state === "then switched on") fs.rmSync(skill, { recursive: true });
+    else fs.appendFileSync(path.join(skill, "SKILL.md"), "Be brief.\n");
+    assert.deepEqual(press(), confirmed, `${state}, nothing it holds changed`);
+    const off = state === "then switched off" || state === "confirmed while off";
+    for (const subagent of held) {
+      const { name, own } = subagent;
+      const file = now(subagent);
+      // Grok Build turns its own subagents off by name, so theirs stays.
+      assert.equal(file === own, !off || name === "grok-agents", `${name}, ${state}`);
+      const write = (bytes: string) => () => { fs.writeFileSync(file, bytes); return () => fs.writeFileSync(file, text(name, 0)); };
+      const changes: Record<string, () => () => void> = {
+        edited: write(text(name, 1)),
+        "given a hook": write(text(name, 0, HOOK)),
+        ...Object.fromEntries(Object.entries(unusable).map(([what, make]) => [what, () => make(file)])),
+        ...(file === own ? {} : { "written anew in its own folder": () => { put(own, text(name, 2)); return () => { fs.rmSync(own); if (path.basename(own) === "agent.md") fs.rmdirSync(path.dirname(own)); }; } }),
+      };
+      for (const [what, change] of Object.entries(changes)) {
+        const undo = change();
+        assert.equal(press(), "asks for the preview", `${name}, ${state}, its file ${what}`);
+        undo();
+      }
+    }
+    const [one, two] = held;
+    fs.writeFileSync(now(one), text(two.name, 0));
+    fs.writeFileSync(now(two), text(one.name, 0));
+    assert.equal(press(), "asks for the preview", `${state}, two files traded their texts`);
+    for (const subagent of [one, two]) fs.writeFileSync(now(subagent), text(subagent.name, 0));
+    assert.deepEqual(press(), confirmed, `${state}, every file put back`);
+  }
+
+  // Confirmed in a preview that names it as left out, a subagent without a usable file brings the preview up only once,
+  // also when another reason to leave it out takes the first one's place.
+  const [{ name, own }] = held;
+  const { [name]: left, ...others } = confirmed;
+  for (const [what, make] of Object.entries(unusable)) {
+    const undo = make(own);
+    confirm();
+    assert.deepEqual([press(), press()], [others, others], `confirmed with a file ${what}`);
+    undo();
+    for (const [then, change] of Object.entries(unusable)) {
+      const back = change(own);
+      assert.deepEqual(press(), others, `confirmed with a file ${what}, now ${then}`);
+      back();
+    }
+    assert.equal(press(), "asks for the preview", `a file ${what} is back with ${left}`);
   }
 });
