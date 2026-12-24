@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { crewScanner, crewState, readCrewSkills } from "../src/infinitary-crew.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 const skillText = "---\nname: release-notes\ndescription: Write release notes from reviewed changes.\n---\nGroup changes by what readers notice.\n";
@@ -150,7 +151,7 @@ test("packdeck harnesses reports crew plugin defaults, named skill paths and fol
   const roots = [settings, installed, codex, pi, grok];
   const before = roots.map((file) => fs.readFileSync(file));
   const run = (...args: string[]) => {
-    const env = { ...process.env, HOME: home, USERPROFILE: home, PACKDECK_HOME: path.join(home, ".packdeck"), PACKDECK_REGISTER_CLI: "0", XDG_CONFIG_HOME: path.join(home, ".config"), APPDATA: path.join(home, "AppData", "Roaming") };
+    const env = { ...stripAgentEnv(), HOME: home, USERPROFILE: home, PACKDECK_HOME: path.join(home, ".packdeck"), PACKDECK_REGISTER_CLI: "0", XDG_CONFIG_HOME: path.join(home, ".config"), APPDATA: path.join(home, "AppData", "Roaming") };
     const result = spawnSync(process.execPath, [cli, ...args], { env, encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout;

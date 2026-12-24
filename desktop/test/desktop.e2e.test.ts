@@ -30,6 +30,7 @@ import { defaultHomes, packFilesRoot } from "../../src/paths.ts";
 import { createSnapshotHolder } from "../../src/snapshot-parts.ts";
 import { saveProfiles } from "../../src/store.ts";
 import { addMessage, closeThread, createThread } from "../../src/threads.ts";
+import { stripAgentEnv } from "../../test/agent-env.ts";
 import { denyRead, readsEverything } from "../../test/deny-read.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 import { standInTerminal } from "../../test/terminal-stand-ins.ts";
@@ -49,7 +50,7 @@ const QUIT_ROOM_MS = 300_000;
 // every inherited GIT_ variable (a repository, inline -c settings, a template folder) is dropped,
 // and global and system configuration are replaced by an empty file.
 // Nothing a test starts from it gets the person's session bus either, or a bus the outer run opted into.
-const inherited: NodeJS.ProcessEnv = offDesktopBus(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_") && name !== "PACKDECK_TEST_SESSION_BUS")));
+const inherited: NodeJS.ProcessEnv = offDesktopBus(Object.fromEntries(Object.entries(stripAgentEnv(process.env)).filter(([name]) => !name.toUpperCase().startsWith("GIT_") && name !== "PACKDECK_TEST_SESSION_BUS")));
 delete inherited.PACKDECK_SHELL_TIMEOUT_MS;
 
 function gitIsolation(root: string): NodeJS.ProcessEnv {

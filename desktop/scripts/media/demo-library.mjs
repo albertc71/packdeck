@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { stripAgentEnv } from "../../../test/agent-env.ts";
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const cli = path.join(repository, "src", "cli.ts");
@@ -88,7 +89,7 @@ export function writeFolderPack(folder) {
 function gitEnv(root) {
   const config = path.join(root, "gitconfig");
   if (!fs.existsSync(config)) fs.writeFileSync(config, "");
-  const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_")));
+  const clean = Object.fromEntries(Object.entries(stripAgentEnv(process.env)).filter(([name]) => !name.toUpperCase().startsWith("GIT_")));
   return { ...clean, GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: "1" };
 }
 
@@ -123,6 +124,7 @@ export function createDemoHome(root) {
     PACKDECK_CODEX_HOME: path.join(home, ".codex"),
     PACKDECK_GEMINI_HOME: path.join(home, ".gemini", "config"),
     PACKDECK_GROK_HOME: path.join(home, ".grok"),
+    PACKDECK_GROK_SYSTEM_DIR: "",
     // Agent commands stay off: switching a profile writes only the scratch settings files.
     PACKDECK_REGISTER_CLI: "0",
   };

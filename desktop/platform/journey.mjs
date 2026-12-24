@@ -1,4 +1,5 @@
 import { offlineArgs } from "../platform/offline.ts";
+import { stripAgentEnv } from "../../test/agent-env.ts";
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -125,6 +126,15 @@ async function run() {
   step('boundary');
   const root = win ? 'C:\\Trial' : macHost ? path.resolve(repo, '..') : process.platform === 'linux' && '/trial';
   assert.ok(root && home === path.join(root, 'home') && repo === path.join(root, 'repo'));
+  const kept = stripAgentEnv(process.env, home);
+  for (const key of Object.keys(process.env)) {
+    if (!(key in kept)) delete process.env[key];
+  }
+  process.env.USERPROFILE = home;
+  if (win) {
+    process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
+    process.env.APPDATA = path.join(home, 'AppData', 'Roaming');
+  }
   const boundary = JSON.parse(fs.readFileSync(path.join(home, 'boundary.json')));
   if (macHost) {
     assert.equal(boundary.contained, false);
