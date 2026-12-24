@@ -364,7 +364,10 @@ else {
       };
     };
     const runShim = async (action: (options: CliShimOptions) => Promise<Awaited<ReturnType<typeof cliShimStatus>>>) => {
-      try { return { ok: true as const, value: await action(await shimOptions()) }; }
+      try {
+        const options = await shimOptions();
+        return { ok: true as const, value: await requests.finish(() => action(options)) };
+      }
       catch (error) { return { ok: false as const, message: error instanceof Error ? error.message : String(error) }; }
     };
     ipcMain.handle("packdeck:cli-shim-status", (event) =>
@@ -407,7 +410,8 @@ else {
   app.on("window-all-closed", () => {
     if (process.platform !== "darwin" && !resting()) app.quit();
   });
-  // The engine bounds its git and agent commands, so a stuck command cannot hold the quit forever.
+  // The engine bounds its git and agent commands, and each program the packdeck command's PATH entry needs has 15
+  // seconds, so a stuck one cannot hold the quit forever.
   app.on("before-quit", (event) => {
     if (requests.beginQuit()) event.preventDefault();
   });

@@ -66,6 +66,7 @@ if (validation) {
   const config = manifest.build;
   config.extraResources = [{ from: 'dist-runner-validation', to: 'runner' }];
   delete config.linux.extraResources;
+  delete config.win.extraResources;
   config.directories.output = 'release/validation';
   writeFileSync(join(out, '../release-runner-validation.json'), JSON.stringify(config));
 }

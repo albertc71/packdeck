@@ -113,6 +113,19 @@ def toolchain(cache):
             raise ValueError('Empty Rust component')
 
 
+def node_windows(root, cache):
+    # The node.exe the Windows app carries, which desktop/scripts/build-node.mjs unpacks without a network.
+    pinned = json.loads((root / 'desktop/node-windows.json').read_text())
+    version, digest = pinned['version'], pinned['archiveSha256']
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+        raise ValueError('Expected a pinned Node.js release')
+    archive = cache / 'node-windows' / 'node.zip'
+    fetch(f'https://nodejs.org/dist/v{version}/node-v{version}-win-x64.zip', archive)
+    with archive.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
+            raise ValueError('Node.js archive mismatch')
+
+
 TARGETS = {'linux': 'linux-x64', 'win32': 'win32-x64', 'darwin': 'darwin-arm64'}
 
 
@@ -181,6 +194,7 @@ def prepare(root, cache, broad, cli=False, *, source_worker=False, rust=False, t
             tools += [('appimage-12.0.1', 'appimage-12.0.1.7z'), ('fpm@2.1.4', 'fpm-1.17.0-ruby-3.4.3-linux-amd64.7z')]
         if target == 'win32-x64':
             tools += [(name, name + '.7z') for name in ('nsis-3.0.4.1', 'nsis-resources-3.4.1', 'winCodeSign-2.6.0')]
+            node_windows(root, cache)
         if target == 'darwin-arm64':
             tools.append(('dmg-builder@1.2.5', 'dmgbuild-bundle-arm64-75c8a6c.tar.gz'))
         for tag, name in tools:

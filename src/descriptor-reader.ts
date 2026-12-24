@@ -26,8 +26,8 @@ type Running = {
 };
 
 // One long-running program answers request after request, so a caller pays its start once rather than on every
-// request. Each request goes to it as one line, its number and then its text in base64, never as part of its command
-// line, so no request can be read as code. It answers each with its lines, then END or FAILED with that number, in the
+// request. Each request goes to it as one line of JSON with its number and its text, never as part of its command line,
+// so no request can be read as code. It answers each with its lines, then END or FAILED with that number, in the
 // order asked; a request is answered by the program at the moment it is read, never from an earlier answer. Numbers
 // are never reused, even after a restart, and a request takes only the answer bearing its own number: any other answer
 // stops the program, failing every request still waiting on it.
@@ -119,7 +119,9 @@ export function descriptorReader(command: () => ReaderCommand, limits: { timeout
         state.waiting.push(waiter);
         signal?.addEventListener("abort", abandon, { once: true });
         hold(state);
-        state.child.stdin.write(`${waiter.id} ${Buffer.from(request, "utf8").toString("base64")}\n`);
+        // Only ASCII, since Windows PowerShell reads its input in the PC's own code page.
+        const line = JSON.stringify({ id: waiter.id, text: request }).replace(/[\u007f-\uffff]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+        state.child.stdin.write(`${line}\n`);
       });
     },
     close() {
