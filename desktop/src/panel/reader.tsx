@@ -1,7 +1,7 @@
 // What the panel beside the list holds: the open skill, hook, subagent, tool server or command.
 import * as React from "react"
 
-import { FileIcon, SparklesIcon, TerminalIcon } from "@/components/icons"
+import { FileIcon, LockIcon, SparklesIcon, TerminalIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 
@@ -19,6 +19,8 @@ import {
   frontMatter,
   grokOnly,
   inProfile,
+  keptByLink,
+  lockReasons,
   NO_READER_NOTE,
   packTitle,
   readerless,
@@ -125,10 +127,12 @@ function SkillReader({ r }: { r: SkillReaderTarget }) {
 }
 
 function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
-  const { state, profiles, enabled, packFor, actions } = usePanel()
+  const { state, profiles, enabled, labels, packFor, actions } = usePanel()
   const pack = packFor(r.pack)
   const entry = skillEntry(item, undefined)
   const { installed } = item
+  const kept = keptByLink(item)
+  const reasons = kept ? [kept.detail] : installed ? lockReasons(installed, labels) : []
   const unread = Boolean(installed && readerless(installed))
   const using = entry.on ? item.states.filter((s) => isUsing(s.status)).length : 0
   const holders = profiles.filter((profile) => inProfile(profile, r.pack, r.skill, r.relativePath))
@@ -142,9 +146,9 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
     : entry.on ? [using ? `On in ${count(using, "agent")}` : "On", where] : ["Off", where]
   const copies = switchedCopies(pack, r.skill)
   // Rows and this box ask the same questions, so they always offer the same switch.
-  const locked = !item.canToggle || (unread && !item.quarantined)
+  const locked = !(item.canToggle || kept) || (unread && !item.quarantined)
   return (
-    <StateBox title={title} detail={<>{detail}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
+    <StateBox title={title} detail={<>{detail}{reasons.length ? <span data-testid="skill-lock" className="mt-1.5 flex gap-1.5"><LockIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /><span>{reasons.map((reason) => <span key={reason} className="block">{reason}</span>)}</span></span> : null}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
       <PanelSwitch size="md" checked={item.isOn} allowedOnly={idle} focusKey="panel-switch" label={switchLabel(`Switch ${r.skill}`, copies, r.pack, item.reach)} disabled={state.busy || state.readerRefreshing || locked}
         onChange={() => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !item.isOn) : actions.toggleSkill(r.pack, r.skill, r.relativePath)} />
     </StateBox>
@@ -199,7 +203,7 @@ function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) 
         label: installed
           ? `Toggle ${r.skill} for ${agent}${shared ? `. ${SHARED_FOLDER_WARNING} ${s.detail ?? ""}` : ""}`
           : switchLabel(`Toggle ${r.skill} for ${agent}`, item.copies, r.pack, enabled.reach(r.pack, r.skill, [s.harness], !on)),
-        onToggle: !s.canToggle ? null : () => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !on, s.harness) : actions.toggleSkillFor(r.pack, r.skill, s.harness, !on),
+        onToggle: !(s.canToggle || s.offAnyway) ? null : () => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !on, s.harness) : actions.toggleSkillFor(r.pack, r.skill, s.harness, !on),
       }
     })}>
       {installed ? null : <SwitchReason r={r} />}

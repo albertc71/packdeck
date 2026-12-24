@@ -565,9 +565,9 @@ export const readerless = (item: Pick<InstalledSkill, "states">) => !item.states
 export const NO_READER_NOTE = "No agent found on this computer reads this folder."
 export const restorable = (item: Pick<InstalledSkill, "states" | "quarantined">) => readerless(item) && item.quarantined
 
-// Whether an installed skill counts as on for its switch in the list, for its folder's switch, and for the inspector's
-// switch when the skill is locked. An agent no switch reaches counts only when that is every agent: counted beside the
-// others, it would hold a switch on that has nothing left to switch off.
+// Whether an installed skill counts as on for its switches in the list and in its panel, and for its folder's switch. An
+// agent no switch reaches counts only when that is every agent: counted beside the others, it would hold a switch on that
+// has nothing left to switch off.
 export const installedOn = (item: Pick<InstalledSkill, "states" | "quarantined">) => {
   if (readerless(item)) return !item.quarantined
   const toggleable = item.states.filter((s) => s.canToggle)
