@@ -25,6 +25,13 @@ export const tick = () => new Promise(resolve => setImmediate(resolve));
 // assert.equal inspects its actual value in depth, and a rendered element reaches the whole React tree through its
 // fiber, so the process grows until memory runs out instead of reporting the failure.
 
+// Node's test runner keeps every finished test, with its hooks, until the file ends. A hook that still reached its
+// window would keep all of them, several MB each, so this one drops its work as it runs.
+function afterTest(t: import('node:test').TestContext, work: () => Promise<void>) {
+  let left: typeof work | undefined = work;
+  t.after(() => { const run = left!; left = undefined; return run(); });
+}
+
 export function panelWindow(t: import('node:test').TestContext) {
   const dom = new JSDOM(panelHtml, { runScripts: 'outside-only', url: 'https://packdeck.invalid/' });
   if (!dom.window.requestAnimationFrame) {
@@ -38,7 +45,7 @@ export function panelWindow(t: import('node:test').TestContext) {
   // React reports uncaught render failures to the window instead of rejecting the bridge call.
   dom.window.reportError = (error: unknown) => { errors.push(error); };
   dom.window.addEventListener('error', event => errors.push(event.error ?? event.message));
-  t.after(async () => {
+  afterTest(t, async () => {
     try {
       // Route discovery can outlive the last assertion. Closing JSDOM first removes document,
       // making Base UI skip its client-only ref hooks during the final render.
@@ -69,7 +76,7 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
   // the bridge, even when an assertion prevented the normal release or Cancel click.
   let releaseSnapshot: (() => void) | undefined;
   let stop: (() => Promise<unknown>) | undefined;
-  t.after(async () => {
+  afterTest(t, async () => {
     releaseSnapshot?.();
     if (!t.passed) await stop?.();
   });
