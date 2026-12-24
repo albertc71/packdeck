@@ -368,7 +368,7 @@ function unquoteShellWord(word: string): string {
 // A generated plugin holds an apostrophe inside a quoted word as '\'', which the readers here take for shell syntax, so a
 // hook is compared with it respelled as '"'"'. No other \' is, since on Windows that \ can end a folder's name.
 function plainApostrophes(command: string): string {
-  return command.replace(/\\[^]|"(?:[^"\\]|\\[^])*"|'[^']*'(?:\\''[^']*')*/g, (part) => (part.startsWith("'") ? part.replaceAll("'\\''", `'"'"'`) : part));
+  return command.replace(/\\[^]|"(?:[^"\\]|\\[^])*(?:"|\\?$)|'[^']*'(?:\\''[^']*')*/g, (part) => (part.startsWith("'") ? part.replaceAll("'\\''", `'"'"'`) : part));
 }
 
 const SHELL_KEYWORDS = new Set([

@@ -437,6 +437,8 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     { pack: "echo '~/notes'", own: { command: 'echo "~/notes"' }, same: true },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s'" }, same: true },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s not'" }, same: false },
+    // A shell refuses the settings hook, whose double quote is never closed.
+    { pack: `echo "''"'"'`, own: { command: `echo "''\\''''` }, same: false },
     // Two installed programs with the same bytes, as the programs of a multi-call package are.
     { pack: `"${installed(bin, "echo")}" hi`, own: { command: `"${installed(bin, "true")}" hi` }, same: false },
   ];
