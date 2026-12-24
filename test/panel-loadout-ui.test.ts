@@ -184,3 +184,34 @@ test("Loadout lists all an agent loads for its whole name, old ones included, an
   }
   await search("curs", []);
 });
+
+// Two changes that met: every switch goes on beside an agent's own closed folder, and may still be refused beside a closed
+// folder of subagents. With both closed, one notice said that switches work and the next that they may be refused.
+test("the notice of a closed agent folder says that switches still work, but not while a subagent folder is closed too", {
+  skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
+}, async (t) => {
+  const { dir, doc, button, nav } = await setup(t);
+  const reviewer = path.join(dir, "claude", "agents", "reviewer");
+  fs.mkdirSync(reviewer, { recursive: true });
+  fs.writeFileSync(path.join(reviewer, "agent.md"), "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nReport each problem with its line.\n");
+  const notice = (label: string) => doc.querySelector(`section[aria-label="${label}"]`)?.textContent ?? "";
+  const agents = () => notice("Agent folders Packdeck could not open");
+  const subagents = () => notice("Subagent folders Packdeck could not open");
+
+  // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
+  const reopen = [denyRead(path.join(dir, "codex"))];
+  try {
+    nav("skills");
+    button("Refresh").click();
+    await waitForDom(doc, "the closed agent folder", agents);
+    assert.match(agents(), /switches, All off and Restore still work for your other agents/);
+    reopen.push(denyRead(reviewer));
+    button("Refresh").click();
+    await waitForDom(doc, "the closed subagent folder", subagents);
+    assert.match(subagents(), /may refuse to switch skills and profiles/);
+    assert.match(agents(), /nothing in it changes until you can open it again/);
+    assert.doesNotMatch(agents(), /still work/);
+  } finally {
+    for (const open of reopen) open();
+  }
+});
