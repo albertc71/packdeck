@@ -223,6 +223,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
   const activeInProfile = librarySkill && skillEnabled && holders.some((q) => q.on)
   const reach = librarySkill ? enabled.reach(r.pack, r.skill, enabled.agents, !skillEnabled) : []
   const kept = librarySkill ? enabled.kept(r.pack, r.skill) : []
+  const stillHas = kept.length ? `, but ${agentList(kept)} still ${kept.length === 1 ? "has" : "have"} ${r.skill}` : ""
   const grokSettings = librarySkill ? enabled.grokSettingsOff(r.pack, r.skill) : undefined
   const elsewhere = librarySkill ? enabled.offElsewhere(r.pack, r.skill, r.relativePath) : []
 
@@ -481,9 +482,10 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                       {grok
                         ? `${agentName("grok")}: switched in ~/.grok/config.toml`
                         : (enabled.agents.length ? offFor.length === enabled.agents.length : !enabled(r.pack, r.skill, undefined, r.relativePath)) ? "Packdeck switched it off"
-                        : offFor.length ? `Off for ${offFor.map((id) => labels[id]).join(", ")}. Profiles decide for other agents.`
+                        : offFor.length && enabled.agents.every((id) => offFor.includes(id) || kept.includes(id)) ? `Packdeck switched it off${stillHas}`
+                        : offFor.length ? `Off for ${offFor.map((id) => labels[id]).join(", ")}${stillHas}. Profiles decide for other agents.`
                         : override?.enabled ? "Packdeck switched it on"
-                        : override && kept.length ? `Packdeck switched it off, but ${agentList(kept)} still ${kept.length === 1 ? "has" : "have"} ${r.skill}`
+                        : override && kept.length ? `Packdeck switched it off${stillHas}`
                         : "No Packdeck switch: profiles decide"}
                     </div>
                     {kept.length || grokSettings || elsewhere.length ? (

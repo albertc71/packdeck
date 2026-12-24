@@ -406,6 +406,8 @@ test("a library skill switched off names the agent whose own installed plugin st
   fs.writeFileSync(path.join(claude, "settings.json"), JSON.stringify({ enabledPlugins: { "handbook@acme": true } }));
   fs.writeFileSync(path.join(claude, "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "handbook@acme": [{ scope: "user", installPath: installed, version: "1.0.0" }] } }));
   const added = requests["packdeck.add"]({ source: pack, folders: [] }) as { id: string };
+  writeSkill(path.join(dir, "checklists"), "plan-first");
+  const other = requests["packdeck.add"]({ source: path.join(dir, "checklists"), folders: [] }) as { id: string };
   requests["packdeck.profile.create"]({ name: "Daily" });
   requests["packdeck.profile.add"]({ name: "Daily", pack: added.id });
   requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
@@ -419,11 +421,19 @@ test("a library skill switched off names the agent whose own installed plugin st
   await waitForDom(doc, "Undo", message);
   assert.equal(message(), "plan-first is off here, but Claude Code still has itUndo");
   assert.match(card().textContent!, /Claude kept on/);
+  // Claude Code goes by skill name, so the switch also names the other pack's copy, which Claude Code has as much.
+  assert.match(doc.querySelector(`.skill-card[data-skill-key="${other.id}:plan-first"]`)!.textContent!, /Claude kept on/);
   card().querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
   await waitForDom(doc, "the skill's panel", () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector(".inspector-drawer"));
   [...doc.querySelectorAll<HTMLButtonElement>(".inspector-drawer button")].find((node) => node.textContent?.trim() === "Agents & Security")!.click();
   await waitForDom(doc, "why Claude Code keeps it", () => doc.querySelector(".inspector-switch-notes"));
   assert.equal(doc.querySelector(".inspector-switch-notes")!.textContent, "Kept on for Claude: Claude's own plugin handbook@acme gives plan-first, and Packdeck switches an installed plugin only as a whole.");
+  const status = () => doc.querySelector(".inspector-override-status")!.textContent;
+  assert.equal(status(), "Packdeck switched it off, but Claude still has plan-first");
+  requests["packdeck.skill.switch"]({ pack: added.id, name: "plan-first", enabled: true, harness: "grok" });
+  refresh();
+  await waitForDom(doc, "Grok Build with the skill again", () => doc.querySelector("#app[aria-busy=false]") && status() !== "Packdeck switched it off, but Claude still has plan-first");
+  assert.equal(status(), "Off for Codex, Antigravity, but Claude still has plan-first. Profiles decide for other agents.");
   // Turned off, the profile switches the installed plugin off with it.
   requests["packdeck.profile.switch"]({ name: "Daily", enabled: false });
   refresh();

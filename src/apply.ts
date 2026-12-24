@@ -14,7 +14,7 @@ import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { isLeftOut } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
-import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
@@ -91,12 +91,12 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
   };
   for (const profile of profiles.filter((item) => item.on)) {
     // The app reads this to open, so a skill whose folder is gone or closed must not throw here and hide every screen.
-    // It still counts under its recorded name, also once a switch has left it out: the profile holds it, and loads it
-    // again when it is back.
+    // It still counts under its recorded name for as long as an agent would get it back: the profile holds it, and loads
+    // it again when it is back.
     const kept = availableMembers(profile, packs);
     const avail = availableMembers(kept, packs, true);
     const gone = kept.members.flatMap((member) =>
-      isSkillMember(member) && member.skillName && !avail.members.includes(member) ? [{ packId: member.packId, name: member.skillName }] : []);
+      isSkillMember(member) && member.skillName && !avail.members.includes(member) ? [{ packId: member.packId, name: member.skillName, relativePath: member.relativePath }] : []);
     for (const skill of [...profileSkills(avail, packs), ...gone]) {
       if (given(skill).length === 0) continue;
       const holders = names.get(skill.name) ?? [];
@@ -404,11 +404,9 @@ export function apply(
       (spec.id !== "grok" || Object.keys(state.grokPlugins ?? {}).some((folder) => path.basename(folder) === slug)));
     return given.length > 0 ? [`${profile.name}: still gives ${given.map((spec) => spec.display).join(" and ")} the subagent ${name}; switch the profile off or take the subagent out of it to stop that`] : [];
   }));
-  // A switch of a few skills names only those; any other write names every skill an agent still has this way.
-  const asked = pending?.selectedSwitches && new Set(pending.selectedSwitches.filter((item) => !item.enabled).map((item) => item.name));
+  // A switch of a few skills names only what it reaches; any other write names every skill an agent still has this way.
   const keptSkills = new Map<string, { agent: string; pluginId: string; names: Set<string> }>();
-  for (const { harness, pluginId, name } of skillsKeptByPlugins(options.homes, packs, switches, state.takeovers, state)) {
-    if (asked && !asked.has(name)) continue;
+  for (const { harness, pluginId, name } of skillsKeptByPlugins(options.homes, packs, pending?.selectedSwitches ?? switches, state.takeovers, state)) {
     const agent = HARNESSES.find((spec) => spec.id === harness)!.display;
     const entry = keptSkills.get(`${harness}/${pluginId}`) ?? { agent, pluginId, names: new Set<string>() };
     keptSkills.set(`${harness}/${pluginId}`, { ...entry, names: entry.names.add(name) });
@@ -1512,7 +1510,6 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
 
 // Lists each hook and tool server written into a generated plugin, so an agent's copy of it can be checked later.
 export const PARTS_RECORD = ".packdeck-parts.json";
-export const COMMANDS_RECORD = ".packdeck-commands.json";
 // Codex's own hook and tool server files in a generated plugin, which its manifest names so Codex never reads
 // hooks/hooks.json or .mcp.json, which hold the Claude Code forms.
 const CODEX_HOOKS = "hooks/codex-hooks.json";
@@ -4737,8 +4734,8 @@ function writeAgentSettings(
   switched?: (settings: string, id: string) => void,
 ): { codexPlace: string; claudePlace: string } {
   const routed = routeSwitches(home, switches, packs, options.homes);
-  grok?.notices.push(...routed.grok.held.map((name) => `${GROK_NAME} still has a skill named ${name}: another one is in a folder ${GROK_NAME} reads, and ${GROK_NAME}'s switch is by name, so Packdeck left that one on`));
-  const selectedCodex = selectedSwitches && new Set(routeSwitches(home, selectedSwitches, packs, options.homes).codex.map(({ skillMd }) => skillMd));
+  const selected = selectedSwitches ? routeSwitches(home, selectedSwitches, packs, options.homes) : routed;
+  const selectedCodex = selectedSwitches && new Set(selected.codex.map(({ skillMd }) => skillMd));
 
   let codexPlace = "";
   let claudePlace = "";
@@ -4839,6 +4836,12 @@ function writeAgentSettings(
           : grok ? syncGrokPlugins(home, options, state, profiles, grok, effectiveClaudePd, grokOverrides) : { enabled: draftGrokEnabled(options, state, profiles, effectiveClaudePd), notices: [] as string[] };
         grok?.notices.push(...synced.notices);
         grokSettings(edit, state, options, synced.enabled, grokWanted, grok, grokHere ? grokMode : "smart-omission");
+        if (grok && selected.grok.held.length > 0) {
+          // Read once the settings are written: a name they switch off is off, whoever listed it.
+          const off = new Set(grokSkillsOff(home, options).map(({ name }) => name));
+          grok.notices.push(...selected.grok.held.filter((name) => !off.has(name)).map((name) =>
+            `${GROK_NAME} still has a skill named ${name}: another skill with that name is in a folder ${GROK_NAME} reads, and ${GROK_NAME}'s switch is by name, so Packdeck left that one on`));
+        }
       }
     },
   };

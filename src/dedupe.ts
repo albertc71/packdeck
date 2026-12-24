@@ -11,7 +11,7 @@ import { isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
-import { gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, linksBefore } from "./skills.ts";
@@ -2822,8 +2822,13 @@ export function runDedupeCheck(
       selection.activeDuplicates = selection.activeDuplicates.filter(({ kind, items }) =>
         items.some((item) => item.sourceKind === "root") || (kind !== "hook" && loadsBoth(items)));
       const publishedItems = mine.flatMap(({ folder, profile, slug }) => scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings));
-      // A command written as a skill for Codex can share a switched-off skill's name, and it is not that skill.
-      selection.publishedSkills = publishedItems.flatMap((item) => item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" ? [item.name] : []);
+      // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
+      // skill. Where one of the two agents has the skill, the command sits among the other's skills.
+      const commandSkills = new Set(mine.flatMap(({ folder }) => {
+        const written = readJsonSafe(path.join(folder, COMMANDS_RECORD), [], copyHarness)?.commands;
+        return Array.isArray(written) ? written.flatMap((item) => typeof item?.skillFile === "string" ? [normalizePath(path.join(folder, path.dirname(item.skillFile)))] : []) : [];
+      }));
+      selection.publishedSkills = publishedItems.flatMap((item) => item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" && !commandSkills.has(normalizePath(item.path)) ? [item.name] : []);
       const loadedHooks: DedupeItem[] = [];
       // A skill's own hooks come last and never join loadedHooks: they run while their skill is in use, beside every
       // hook that always runs but not beside another skill's.
