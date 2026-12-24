@@ -19,7 +19,9 @@ export function ProfileImpact() {
   const change = { operations: switches.map((item) => ({ op: "switch" as const, id: `profile:${item.name}`, enabled: item.enabled })) }
   const { fresh, checking, checkError } = useFreshCheck(true, "packdeck.plugins.check", { set: change, profile: impact.name })
   // Not the page's error, which can be older than this preview or come from another action.
-  const [refused, setRefused] = React.useState<{ impact: typeof impact; reason: string } | null>(null)
+  const [refused, setRefused] = React.useState<{ impact: typeof impact; reason: string; digest: string; current: boolean } | null>(null)
+  // A press that failed for another reason leaves the same check, and pressing again would not help.
+  const checkedAgain = refused?.current && !checking && fresh?.ok && fresh.digest !== refused.digest
   const goingOff = switches.filter((item) => !item.enabled && item.name !== impact.name).map((item) => item.name)
   const goingOn = switches.filter((item) => item.enabled && item.name !== impact.name).map((item) => item.name)
   const contents = profile ? contentsOf(profile) : null
@@ -53,8 +55,9 @@ export function ProfileImpact() {
   }
   const confirm = () => void run(async () => {
     setRefused(null)
-    const result = await request("packdeck.plugins.apply", { set: fresh!.prepared ?? change, digest: fresh!.digest }).catch((error: unknown) => {
-      setRefused({ impact, reason: (error as Error)?.message || String(error) })
+    const result = await request("packdeck.plugins.apply", { set: fresh!.prepared ?? change, digest: fresh!.digest }).catch(async (error: unknown) => {
+      const current = await actions.readAfterRefusal()
+      setRefused({ impact, reason: (error as Error)?.message || String(error), digest: fresh!.digest, current })
       throw error
     })
     markProfileImpactSeen(impact.name, profile)
@@ -99,6 +102,7 @@ export function ProfileImpact() {
       {partsError ? <Refusal>{partsError}</Refusal> : null}
       {checkError ? <Refusal>{checkError}</Refusal> : fresh?.refusals.length ? <Refusal>{fresh.refusals.map((item) => item.text).join("\n")}</Refusal> : null}
       {refused?.impact === impact ? <Refusal>{refused.reason}</Refusal> : null}
+      {refused?.impact === impact && checkedAgain ? <p role="status" className="mt-3 text-[13px] text-muted-foreground">Packdeck has checked again, and the preview above shows what would happen now. Press {verb} again to go ahead.</p> : null}
       {checking && !fresh ? <p role="status" className="mt-3 text-[13px] text-muted-foreground">Checking what will change</p> : null}
       {fresh && !checkError ? (
         <Fold title="Files Packdeck will write">
