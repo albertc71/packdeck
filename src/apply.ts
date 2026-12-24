@@ -1970,14 +1970,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // How a notice about one of the person's own files starts while that file is switched off. Restore repeats only these
     // notices, since it would otherwise take the published copy out without a word, and says was, since it tries to put the
     // file itself back next.
-    const switchedOff = (own: object) => "moved" in own ? `it ${unread ? "was" : "is"} switched off, and ` : "";
-    const notMoved = (file: string) => `its file at ${file} does not match Packdeck's record of what it moved`;
+    const switchedOff = (own: object) => "notMoved" in own ? `it ${unread ? "was" : "is"} switched off, and ` : "";
     for (const member of selectedAgentMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
       const what = `the subagent ${member.memberName ?? member.relativePath}`;
       const resolved: ReturnType<typeof profileOwnFile> = homes ? profileOwnFile("agent", home, homes, member.packId, member.relativePath, allowRoots) : { why: PATH_REFUSED.agent };
       if ("unread" in resolved) {
-        leaveOutUnread(what, member.packId, resolved.unread);
+        leaveOutUnread(what, member.packId, resolved.unread, resolved.off);
         continue;
       }
       if ("why" in resolved) {
@@ -1997,8 +1996,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         leaveOutUnread(what, member.packId, new Map([[resolved.file, error]]), off);
         continue;
       }
-      if (resolved.moved?.(rawBytes) === false) {
-        leaveOut(what, null, `${off}${notMoved(resolved.file)}`);
+      const changed = resolved.notMoved?.(rawBytes);
+      if (changed) {
+        leaveOut(what, null, off + changed);
         continue;
       }
       const fallbackName = path.basename(resolved.file).replace(/\.(?:agent\.md|md)$/i, "");
@@ -2035,7 +2035,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const what = `the command ${member.memberName ?? member.relativePath}`;
       const resolved: ReturnType<typeof profileOwnFile> = homes ? profileOwnFile("command", home, homes, member.packId, member.relativePath, allowRoots) : { why: PATH_REFUSED.command };
       if ("unread" in resolved) {
-        leaveOutUnread(what, member.packId, resolved.unread);
+        leaveOutUnread(what, member.packId, resolved.unread, resolved.off);
         continue;
       }
       if ("why" in resolved) {
@@ -2055,8 +2055,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         leaveOutUnread(what, member.packId, new Map([[resolved.file, error]]), off);
         continue;
       }
-      if (resolved.moved?.(rawBytes) === false) {
-        leaveOut(what, null, `${off}${notMoved(resolved.file)}`);
+      const changed = resolved.notMoved?.(rawBytes);
+      if (changed) {
+        leaveOut(what, null, off + changed);
         continue;
       }
       const subRel = member.relativePath.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");

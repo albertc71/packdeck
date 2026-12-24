@@ -2,10 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { activeLinkTargets, liesInside } from "./harness-state.ts";
-import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
+import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, readPlain, routeLeaf, skillRootMeta } from "./paths.ts";
+import { eachEntry, SOURCE_LIMITS } from "./plugin-parts.ts";
 import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
-import { isGone, linkedInsideDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
+import { isGone, linkedInsideDetail, listSkillFiles, SKIP, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
 
@@ -344,17 +345,62 @@ function removeLink(target: string, confirm: () => void): void {
   }
 }
 
-// known gives a file's bytes as already read, so the digest is over those very bytes.
-function hashSkill(directory: string, known?: { file: string; bytes: Buffer }): string {
+function hashSkill(directory: string): string {
   try {
     const files = listSkillFiles(directory);
     const lines = files.map((file) => {
-      const digest = createHash("sha256").update(file === known?.file ? known.bytes : fs.readFileSync(path.join(directory, file))).digest("hex");
+      const digest = createHash("sha256").update(fs.readFileSync(path.join(directory, file))).digest("hex");
       return `${digest}  ${file}`;
     });
     return createHash("sha256").update(lines.join("\n")).digest("hex");
   } catch {
     return "";
+  }
+}
+
+// hashSkill's digest for a profile's write, which every switch makes beside all the other profiles. No more of the folder
+// is read than of a pack, each file a piece at a time, and this throws where hashSkill passes over a folder it cannot
+// open, since a move may have recorded the digest without it. known gives a file's bytes as already read, so the digest is
+// over those very bytes.
+function hashWholeSkill(directory: string, known: { file: string; bytes: Buffer }): string {
+  const left = { ...SOURCE_LIMITS };
+  const spend = (of: keyof typeof left, amount: number) => {
+    left[of] -= amount;
+    if (left[of] < 0) throw new PackdeckError(`over the limit of ${SOURCE_LIMITS.files} files and folders and ${SOURCE_LIMITS.bytes / 1024 / 1024} MB for one folder`);
+  };
+  const files: string[] = [];
+  const folders = [""];
+  const chunk = Buffer.allocUnsafe(64 * 1024);
+  let at = directory;
+  try {
+    for (const folder of folders) {
+      at = path.join(directory, folder);
+      eachEntry(at, (entry) => {
+        spend("files", 1);
+        if (SKIP.has(entry.name)) return true;
+        if (entry.isDirectory()) folders.push(`${folder}${entry.name}/`);
+        else if (entry.isFile()) files.push(folder + entry.name);
+        return true;
+      });
+    }
+    const lines = files.sort().map((name) => {
+      const hash = createHash("sha256");
+      at = path.join(directory, name);
+      if (name === known.file) hash.update(known.bytes);
+      else {
+        const seen = routeLeaf(at, directory);
+        if (!seen) throw new PackdeckError("changed while being read");
+        spend("bytes", Number(seen.size));
+        readPlain(at, directory, seen, (fd) => {
+          for (let count; (count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0;) hash.update(chunk.subarray(0, count));
+        });
+      }
+      return `${hash.digest("hex")}  ${name}`;
+    });
+    return createHash("sha256").update(lines.join("\n")).digest("hex");
+  } catch (error) {
+    // Node's own message for a folder it cannot open leaves out which one.
+    throw new PackdeckError(`${at}: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}`, { cause: error });
   }
 }
 
@@ -424,40 +470,48 @@ export const PATH_REFUSED = {
 
 // The file a saved profile reads one of the person's own subagents or commands from, and the folder it is reached from
 // without a link: the one in its agent's folder or, while it is switched off, the one Packdeck moved away. That one comes
-// with a check that bytes read from it are the ones Packdeck moved, since Restore puts back nothing else. unread is the
-// one in its agent's folder that Packdeck could not look at, such as in a folder that cannot be entered, with the error.
-// why says what to tell the person when there is none of these, and maybeOff that the file is switched off or that
-// Packdeck cannot tell.
-export function profileOwnFile(kind: "agent" | "command", home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[]): { file: string; root: string; moved?: (bytes: Buffer) => boolean } | { why: string; maybeOff?: true } | { unread: Map<string, unknown> } {
+// with notMoved, which says why bytes read from it are not the ones Packdeck moved, since Restore puts back nothing else.
+// unread is the one in its agent's folder that Packdeck could not look at, such as in a folder that cannot be entered, with
+// the error, and off how the notice about it starts when the file is switched off or Packdeck cannot tell. why says what to
+// tell the person when there is none of these, and maybeOff that the file is switched off or that Packdeck cannot tell.
+export function profileOwnFile(kind: "agent" | "command", home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[]): { file: string; root: string; notMoved?: (bytes: Buffer) => string | undefined } | { why: string; maybeOff?: true } | { unread: Map<string, unknown>; off: string } {
   const place = (kind === "agent" ? installedAgentPlace : installedCommandPlace)(homes, packId, relativePath, allowRoots);
   const refused = { why: PATH_REFUSED[kind] };
   if (!place) return refused;
   let blocked: unknown = null;
   if (routeLeaf(place.file, place.root, undefined, (error) => { if (!isGone(error)) blocked = error; })?.isFile()) return place;
-  if (blocked) return { unread: new Map([[place.file, blocked]]) };
-  // A link, a folder or something Packdeck cannot look at is there instead, so the switch is not why the file is missing.
-  if (!missingPlainly(place.file, place.root)) return refused;
+  const unread = blocked ? new Map([[place.file, blocked]]) : null;
+  const missing = missingPlainly(place.file, place.root);
   let entry: EntityQuarantineEntry | undefined;
   try {
     // A subagent kept as a folder is recorded by that folder, and the profile names the agent.md in it.
     entry = loadEntityQuarantine(home).find((item) => item.entityKind === kind && item.originalPath === (item.isDirectory ? path.dirname(place.file) : place.file));
   } catch (error) {
     // Thrown on, this would stop every switch of a profile, and Restore before it puts anything back.
-    return { why: `it is not in its folder, and Packdeck could not read its record of switched-off files (${error instanceof Error ? error.message : String(error)})`, maybeOff: true };
+    const unsure = `Packdeck could not read its record of switched-off files (${error instanceof Error ? error.message : String(error)})`;
+    return unread ? { unread, off: `${unsure}, and ` } : { why: `${missing ? "it is not in its folder" : refused.why}, and ${unsure}`, maybeOff: true };
   }
+  if (unread) return { unread, off: entry ? "it is switched off, and " : "" };
   if (!entry) return refused;
+  // The moved copy is not used either then, as Restore will not put it back over what is there.
+  if (!missing) return { why: `it is switched off, and something else, such as a link or a folder, has taken its place at ${place.file}`, maybeOff: true };
   const { isDirectory, sha256 } = entry;
   // Worked out again and not taken from the record, which an edit could point at another file and which may spell home in
   // another way than Restore does.
   const file = movedPlace(home, kind, packId.slice("installed:".length), path.relative(place.root, place.file));
   const root = path.join(home, "disabled");
   if (!file || !routeLeaf(file, root)?.isFile()) return { why: `it is switched off, and Packdeck has no plain copy of its file at ${file}`, maybeOff: true };
-  const moved = (bytes: Buffer) => {
-    const found = isDirectory ? hashSkill(path.dirname(file), { file: path.basename(file), bytes }) : createHash("sha256").update(bytes).digest("hex");
-    // A folder that cannot be read has no digest, and neither has the record of a link.
-    return found !== "" && found === sha256;
+  const folder = path.dirname(file);
+  const notMoved = (bytes: Buffer): string | undefined => {
+    let found: string;
+    try {
+      found = isDirectory ? hashWholeSkill(folder, { file: path.basename(file), bytes }) : createHash("sha256").update(bytes).digest("hex");
+    } catch (error) {
+      return `Packdeck could not check its folder at ${folder} against its record of what it moved (${error instanceof Error ? error.message : String(error)})`;
+    }
+    return found === sha256 ? undefined : `its ${isDirectory ? `folder at ${folder}` : `file at ${file}`} does not match Packdeck's record of what it moved`;
   };
-  return { file, root, moved };
+  return { file, root, notMoved };
 }
 
 export function quarantineEntity(
