@@ -13,7 +13,7 @@ import { buildInstalledInventory, normalizePath, type SettingsReader } from "./h
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
-import { profileAgentFile } from "./quarantine.ts";
+import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, linksBefore } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readSwitches, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
@@ -2194,8 +2194,8 @@ export function buildProfileItems(
     if (homes) {
       for (const member of selectedAgentMembers) {
         if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
-        const resolved = profileAgentFile(home, homes, member.packId, member.relativePath);
-        if ("why" in resolved) continue;
+        const resolved = profileOwnFile("agent", home, homes, member.packId, member.relativePath);
+        if (!("file" in resolved)) continue;
         const identity = canonicalFileIdentity(resolved.file, warnings);
         if (!identity) continue;
         const fallbackName = path.basename(resolved.file).replace(/\.(?:agent\.md|md)$/i, "");

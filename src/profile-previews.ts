@@ -6,7 +6,7 @@ import path from "node:path";
 import { packFilesRoot } from "./paths.ts";
 import { SOURCE_LIMITS } from "./plugin-parts.ts";
 import { writeDigest } from "./plugin-writes.ts";
-import { profileAgentFile } from "./quarantine.ts";
+import { profileOwnFile } from "./quarantine.ts";
 import { isLink, skillTextFile } from "./skills.ts";
 import { loadPacks, loadProfiles, PackdeckError, packStorage } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -42,8 +42,8 @@ export function profileScope(home: string, name: string, homes: Homes, allowRoot
 // A switch leaves out a subagent it finds no plain file for, finds too large or cannot read, and names it. Failing here
 // instead would bring up the preview at every press, also after the person confirmed one that names it.
 function subagentText(home: string, homes: Homes, packId: string, relativePath: string, allowRoots: string[]): string {
-  const found = profileAgentFile(home, homes, packId, relativePath, allowRoots);
-  if ("why" in found) return "left out";
+  const found = profileOwnFile("agent", home, homes, packId, relativePath, allowRoots);
+  if (!("file" in found)) return "left out";
   try {
     const stat = fs.lstatSync(found.file);
     return stat.isFile() && stat.size <= SOURCE_LIMITS.bytes ? writeDigest(found.file) : "left out";
