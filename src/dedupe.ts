@@ -12,7 +12,7 @@ import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { antigravityHookGrouped, askedProgram, asksFirst, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
@@ -30,6 +30,9 @@ export interface CanonicalIdentity {
   asWritten?: string;
   // The name of the file one of the person's own hooks starts.
   fileName?: string;
+  // A settings hook that starts that script directly, by its full path and with nothing beside the command that could
+  // change whether or where it runs, so it runs whenever the agent's shell finds the program its first line names.
+  starts?: true;
   isSymlink: boolean;
   symlinkTarget?: string;
 }
@@ -60,6 +63,9 @@ export interface DedupeItem {
   disabledIn?: HarnessId[];
   targetHarnesses?: HarnessId[];
   hookMeta?: HookMeta;
+  // For a pack hook that can ask for its script's program first: that program, the identity of a settings hook that
+  // starts the same script directly, and the plain command as each agent's file holds it.
+  asks?: { program: string; startedDirectly: string; plain: Partial<Record<CopyHarness, string>> };
 }
 
 export type DedupeWarningCode =
@@ -104,6 +110,13 @@ export interface DedupeOmission {
   reason: string;
 }
 
+// A profile's hook that stays in the plugin but runs for this agent only where the agent does not find program, since
+// coveredBy, a hook in the agent's settings, starts the same script wherever it does.
+export interface DedupeStandby extends Omit<DedupeOmission, "skillKey" | "partId"> {
+  partId: string;
+  program: string;
+}
+
 export interface GrokCompatCategories {
   skills: boolean;
   agents: boolean;
@@ -128,6 +141,7 @@ export interface HarnessDedupeSelection {
   activeDuplicates: DedupeOverlap[];
   symlinkAliases: DedupeOverlap[];
   omissions: DedupeOmission[];
+  standbys: DedupeStandby[];
   warnings: DedupeWarning[];
 }
 
@@ -161,6 +175,7 @@ export interface DedupeReport {
   shadowed: DedupeOverlap[];
   symlinkAliases: DedupeOverlap[];
   omissions: DedupeOmission[];
+  standbys: DedupeStandby[];
   grokFallbacks: GrokFallbackStatus[];
   warnings: DedupeWarning[];
   grokInspect?: GrokInspectVerification;
@@ -169,6 +184,7 @@ export interface DedupeReport {
 export interface ProfilePluginDedupe {
   omitSkills: Map<string, Set<CopyHarness>>;
   omitHooks: Map<string, Set<CopyHarness>>;
+  askHooks: Map<string, Set<CopyHarness>>;
   omitAgents: Map<string, Set<CopyHarness>>;
 }
 
@@ -340,9 +356,10 @@ export function sameContent(left: CanonicalIdentity, right: CanonicalIdentity): 
   return !twoNames && (left.sha256 === right.sha256 || (left.asWritten ?? left.sha256) === (right.asWritten ?? right.sha256));
 }
 
+const identityIn = (harness: HarnessId, item: DedupeItem) => (harness === "claude" ? item.claudeIdentity : undefined) ?? item.identity;
+
 function sameContentIn(harness: HarnessId, left: DedupeItem, right: DedupeItem): boolean {
-  const identityOf = (item: DedupeItem) => (harness === "claude" ? item.claudeIdentity : undefined) ?? item.identity;
-  return sameContent(identityOf(left), identityOf(right));
+  return sameContent(identityIn(harness, left), identityIn(harness, right));
 }
 
 export function normalizeHookEvent(event: string): string {
@@ -1155,6 +1172,7 @@ export function selectHarnessDedupe(
   const activeDuplicates: DedupeOverlap[] = [];
   const symlinkAliases: DedupeOverlap[] = [];
   const omissions: DedupeOmission[] = [];
+  const standbys: DedupeStandby[] = [];
   const warnings: DedupeWarning[] = [];
 
   const everyCopy = harnessSpec(harness)?.loadsEveryCopy;
@@ -1326,6 +1344,25 @@ export function selectHarnessDedupe(
         continue;
       }
 
+      const { asks } = item;
+      const started = asks?.plain[harness as CopyHarness] === undefined ? undefined : activeForKind.find((prior) => {
+        const identity = identityIn(harness, prior);
+        return identity.starts && identity.sha256 === asks.startedDirectly;
+      });
+      if (asks && started) {
+        standbys.push({
+          harness,
+          kind,
+          name: item.name,
+          profileName: item.profileName ?? "",
+          slug: item.slug ?? "",
+          partId: item.partId!,
+          coveredBy: started.id,
+          program: asks.program,
+          reason: `${harness} starts the same script from ${started.root} wherever it finds ${asks.program}`,
+        });
+      }
+
       // Separate enabled profiles stay faithful to their own members (Packdeck surfaces profile overlap
       // via clashes). What is written for an agent is not always loaded there, so runDedupeCheck keeps such a
       // pair of skills or agents only where the agent loads both plugins, and reads hooks from the plugins.
@@ -1371,6 +1408,7 @@ export function selectHarnessDedupe(
     activeDuplicates,
     symlinkAliases,
     omissions,
+    standbys,
     warnings,
   };
 }
@@ -1503,7 +1541,7 @@ function extractHooksFromObject(
   const hooksVal = obj.hooks;
   if (!hooksVal || typeof hooksVal !== "object" || Array.isArray(hooksVal)) return;
   let index = 0;
-  const pushHook = (event: string, matcher: string, record: Record<string, unknown>): void => {
+  const pushHook = (event: string, matcher: string, record: Record<string, unknown>, group: string[] = []): void => {
     const hookType = typeof record.type === "string" ? record.type : typeof record.url === "string" ? "http" : "command";
     const command = typeof record.command === "string" ? record.command : undefined;
     const explicitArgs = Array.isArray(record.args)
@@ -1514,7 +1552,8 @@ function extractHooksFromObject(
       : typeof record.url === "string"
         ? record.url
         : "";
-    if (!rawTarget) return;
+    // A plugin's copy that asks first stands by for the settings' copy, so the two never both run.
+    if (!rawTarget || (fromPlugin && asksFirst(rawTarget))) return;
     const expandRoot = (value: string): string =>
       pluginRoot
         ? value
@@ -1527,7 +1566,8 @@ function extractHooksFromObject(
       ? [expandRoot(command), ...explicitArgs.map(expandRoot)]
       : null;
     const within = fromPlugin ? pluginRoot : undefined;
-    const identityWith = (home?: HomeReader | null) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, anyLauncher, home });
+    const plain = onlyPlainFields([...group, ...Object.keys(record)]);
+    const identityWith = (home?: HomeReader | null) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, anyLauncher, home, plain });
     const everywhere = hookHome?.everywhere, claude = rootId === "claude" ? hookHome?.claude(record.shell) : null;
     const identity = identityWith(everywhere);
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
@@ -1551,7 +1591,7 @@ function extractHooksFromObject(
       const matcher = typeof rec.matcher === "string" ? rec.matcher : "";
       if (Array.isArray(rec.hooks)) {
         for (const inner of rec.hooks) {
-          if (inner && typeof inner === "object") pushHook(event, matcher, inner as Record<string, unknown>);
+          if (inner && typeof inner === "object") pushHook(event, matcher, inner as Record<string, unknown>, Object.keys(rec));
         }
       } else if (typeof rec.command === "string" || typeof rec.url === "string") {
         pushHook(event, matcher, rec);
@@ -1567,7 +1607,7 @@ export function pluginHookIdentities(declared: Record<string, unknown>, file: st
   return items.map(({ identity }) => identity);
 }
 
-type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; fileName?: string };
+type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; file: string; fileName?: string };
 
 // Where a hook's words would start a local script, whether or not a file is there.
 // baseDir is null for words that start only an installed program or a full path, where a bare name is never a file.
@@ -1599,7 +1639,7 @@ export function resolveLocalScriptBytesFromTokens(
     const argv = tokens.slice(place.scriptIndex + 1);
     const launcher = place.scriptIndex === 1 ? normalizeLauncher([tokens[0]]) : [];
     const name = path.basename(place.file);
-    return { bytes, args: argv.join(" "), argv, launcher, fileName: within !== undefined ? undefined : process.platform === "win32" ? name.toLowerCase() : name };
+    return { bytes, args: argv.join(" "), argv, launcher, file: tokens[place.scriptIndex], fileName: within !== undefined ? undefined : process.platform === "win32" ? name.toLowerCase() : name };
   } catch {
     return null;
   }
@@ -1628,12 +1668,26 @@ export function homeWrittenOut(command: string, home: HomeReader | null | undefi
   return plain.replace(shellWord(options), (word) => home(words, at++) ?? word);
 }
 
+// The fields of a settings hook that leave open neither whether it runs nor where its shell looks for a program. Any
+// other, such as a condition, a shell or an environment of its own, could keep it from running where the pack's would.
+const PLAIN_HOOK_FIELDS = new Set(["type", "command", "args", "timeout", "matcher", "hooks", "name", "description", "statusMessage"]);
+const onlyPlainFields = (fields: readonly string[]) => fields.every((field) => PLAIN_HOOK_FIELDS.has(field));
+
+function canStart(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report
 // agree; anyLauncher is for the list alone, which counts one script as one hook whichever program starts it.
 export function writtenHookIdentity(
   hook: { event: string; matcher: string; hookType: string; target: string; argv: readonly string[] | null },
   baseDir: string | null,
-  options?: { within?: string; anyLauncher?: boolean; home?: HomeReader | null },
+  options?: { within?: string; anyLauncher?: boolean; home?: HomeReader | null; plain?: boolean },
 ): CanonicalIdentity {
   const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
   const script = hook.hookType !== "command"
@@ -1653,7 +1707,13 @@ export function writtenHookIdentity(
     hook.argv,
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
-  return script?.fileName === undefined ? identity : { ...identity, fileName: script.fileName };
+  // A relative path is read from whatever folder the agent works in, not from the settings' own.
+  const starts = options?.plain && script?.launcher.length === 0 && path.isAbsolute(script.file) && process.platform !== "win32" && canStart(script.file);
+  return {
+    ...identity,
+    ...(script?.fileName === undefined ? {} : { fileName: script.fileName }),
+    ...(starts ? { starts } : {}),
+  };
 }
 
 // Each folder of the person's own subagents that is compared with what a profile publishes.
@@ -1918,7 +1978,7 @@ function extractTomlHooks(
     const explicitArgv = parsed.type === "command" && parsed.command && parsed.args !== undefined
       ? [parsed.command, ...parsed.args]
       : null;
-    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir, { home: hookHome?.everywhere });
+    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir, { home: hookHome?.everywhere, plain: onlyPlainFields(parsed.fields) });
     const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:toml:${idx++}:${identity.sha256.slice(0, 12)}`,
@@ -2272,6 +2332,7 @@ export function buildProfileItems(
             entry: { entry: Record<string, unknown>; matcher?: string } | null,
             matcher: string,
             targetHarnesses: HarnessId[],
+            ask = false,
           ) => {
             const hookType = typeof entry?.entry.type === "string" ? entry.entry.type : hook.host ? "http" : "command";
             const target = typeof entry?.entry.command === "string"
@@ -2294,6 +2355,9 @@ export function buildProfileItems(
             const normEvent = normalizeHookEvent(hook.event ?? "");
             const normMatcher = matcher.trim();
             const normTarget = target.trim();
+            const program = ask ? askedProgram(hook) : null;
+            const inCodex = program ? targetEntry(hook, "codex") : null;
+            const codexCommand = inCodex && !("reason" in inCodex) ? String(inCodex.entry.command) : undefined;
             items.push({
               id,
               kind: "hook",
@@ -2307,6 +2371,13 @@ export function buildProfileItems(
               identity,
               targetHarnesses,
               hookMeta: { event: normEvent, matcher: normMatcher, hookType, target: normTarget },
+              ...(program ? {
+                asks: {
+                  program,
+                  startedDirectly: comparableHookIdentity(hook.event ?? "", matcher, hookType, target, null, scriptBytes, scriptArgs, scriptArgv, null, []).sha256,
+                  plain: { claude: target, grok: target, ...(codexCommand ? { codex: codexCommand } : {}) },
+                },
+              } : {}),
             });
           };
           const claudeResult = targetEntry(hook, "claude");
@@ -2316,6 +2387,7 @@ export function buildProfileItems(
             claudeEntry,
             claudeEntry?.matcher ?? "",
             COPY_HARNESSES.filter((harness) => harness !== "antigravity"),
+            true,
           );
           // Antigravity's hooks.json holds only what targetEntry writes there, with Antigravity's tool names and no
           // matcher outside grouped tool events, so hooks Packdeck leaves out for Antigravity never produce omissions.
@@ -2425,7 +2497,7 @@ export function buildApplyDedupePlan(
   const ensureSlug = (slug: string): ProfilePluginDedupe => {
     let entry = bySlug.get(slug);
     if (!entry) {
-      entry = { omitSkills: new Map(), omitHooks: new Map(), omitAgents: new Map() };
+      entry = { omitSkills: new Map(), omitHooks: new Map(), askHooks: new Map(), omitAgents: new Map() };
       bySlug.set(slug, entry);
     }
     return entry;
@@ -2458,6 +2530,11 @@ export function buildApplyDedupePlan(
         omissions.push(omission);
         notices.push(`${omission.profileName}: omitted ${omission.kind} ${omission.name} for ${harness} (${omission.reason})`);
       }
+    }
+    for (const standby of selection.standbys) {
+      const { askHooks } = ensureSlug(standby.slug);
+      askHooks.set(standby.partId, new Set([...(askHooks.get(standby.partId) ?? []), harness]));
+      if (activeSlugs.has(standby.slug)) notices.push(`${standby.profileName}: hook ${standby.name} runs for ${harness} only where it cannot find ${standby.program} (${standby.reason})`);
     }
   }
 
@@ -3010,6 +3087,7 @@ export function runDedupeCheck(
   const shadowed: DedupeOverlap[] = [];
   const symlinkAliases: DedupeOverlap[] = [];
   const omissions: DedupeOmission[] = [];
+  const standbys: DedupeStandby[] = [];
 
   for (const spec of HARNESSES) {
     if (spec.id === "custom" || homes.inactiveAgents?.includes(spec.id)) continue;
@@ -3043,10 +3121,15 @@ export function runDedupeCheck(
       // A skill's own hooks come last and never join loadedHooks: they run while their skill is in use, beside every
       // hook that always runs but not beside another skill's.
       for (const pub of [...publishedItems.filter((item) => !item.declaredBySkill), ...publishedItems.filter((item) => item.declaredBySkill)]) {
+        // A copy written before the settings started the same script does not ask first yet, so both run.
+        const source = pub.kind === "hook" && !pub.declaredBySkill
+          ? profileItems.find(({ slug, asks, hookMeta }) => slug === pub.slug && asks?.plain[copyHarness] === pub.hookMeta!.target && hookMeta!.event === pub.hookMeta!.event && hookMeta!.matcher === pub.hookMeta!.matcher)
+          : undefined;
+        const standby = source && selection.standbys.find(({ slug, partId }) => slug === source.slug && partId === source.partId);
         const rootMatch = selection.activeItems.find(
           (active) =>
             active.kind === pub.kind &&
-            (sameRealPath(active.identity.realPath, pub.identity.realPath) || sameContentIn(copyHarness, active, pub)),
+            (sameRealPath(active.identity.realPath, pub.identity.realPath) || sameContentIn(copyHarness, active, pub) || active.id === standby?.coveredBy),
         );
         // Two plugins that hold one pack's hook write it alike, though a pack file among its words has two paths.
         const loadedMatch = pub.kind === "hook"
@@ -3061,7 +3144,7 @@ export function runDedupeCheck(
           kind: pub.kind,
           name: pub.name,
           items: [twin, pub],
-          sameContent: sameContentIn(copyHarness, twin, pub),
+          sameContent: sameContentIn(copyHarness, twin, pub) || twin.id === standby?.coveredBy,
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
           detail: publishedTwinDetail(copyHarness, twin, pub, mine.some(({ slug, installedInCodex }) => installedInCodex && slug === pub.slug)),
         });
@@ -3073,6 +3156,7 @@ export function runDedupeCheck(
     shadowed.push(...selection.shadowed);
     symlinkAliases.push(...selection.symlinkAliases);
     omissions.push(...selection.omissions);
+    standbys.push(...selection.standbys);
     warnings.push(...selection.warnings);
   }
 
@@ -3151,6 +3235,7 @@ export function runDedupeCheck(
     shadowed,
     symlinkAliases,
     omissions,
+    standbys,
     grokFallbacks,
     warnings,
     ...(grokInspect ? { grokInspect } : {}),

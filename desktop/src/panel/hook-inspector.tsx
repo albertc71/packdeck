@@ -136,12 +136,13 @@ export function HookInspector({ hookId }: { hookId: string }) {
   const inTarget = Boolean(target && holders.some((p) => p.name === target.name))
   const approveAllowed = canApproveHook(hook, busy)
   const denyAllowed = canDenyHook(hook, busy)
-  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers. It leaves alone two starts of one script by
-  // different programs, which this list still counts as one hook, and any copy installed in Antigravity.
+  // Deduplicate leaves a pack's hook out of the plugins Packdeck delivers, or has it stand by there. It leaves alone two
+  // starts of one script by different programs, which this list still counts as one hook, and any copy installed in
+  // Antigravity.
   const same = [hook.id, ...(hook.duplicateStatus.hookIds ?? [])]
   const packCopies = hooks.filter((item) => item.storage === "library-part" && same.includes(item.id) && item.duplicateStatus.status === "active-duplicate")
-  const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && (packCopies.length === 0 || packCopies.some(({ id, duplicateStatus }) =>
-    dedupe?.omissions.some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness))))
+  const offersDeduplicate = hook.duplicateStatus.status !== "inactive-duplicate" && hook.duplicateStatus.status !== "standby-duplicate" && (packCopies.length === 0 || packCopies.some(({ id, duplicateStatus }) =>
+    dedupe && [...dedupe.omissions, ...dedupe.standbys].some((left) => left.partId === id && left.harness !== "antigravity" && duplicateStatus.harnesses?.includes(left.harness))))
 
   return (
     <>
@@ -156,6 +157,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
             {hook.stashed ? <Badge variant="warning">Stashed</Badge> : null}
             {hook.quarantined ? <Badge variant="warning">Quarantined</Badge> : null}
             {hook.duplicateStatus.status === "active-duplicate" ? <Badge variant="destructive">Duplicate load</Badge> : null}
+            {hook.duplicateStatus.status === "standby-duplicate" ? <Badge variant="secondary">Duplicate, on standby</Badge> : null}
             {hook.duplicateStatus.status === "inactive-duplicate" ? <Badge variant="warning">Duplicate, not loaded</Badge> : null}
             {hook.duplicateStatus.status === "shadowed" ? <Badge variant="warning">Shadowed</Badge> : null}
           </div>
@@ -303,7 +305,7 @@ export function HookInspector({ hookId }: { hookId: string }) {
                 <Cap>Duplicate / shadow status</Cap>
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-border bg-warning-soft p-3 text-xs text-warning-foreground">
                   <div className="min-w-0 flex-1">
-                    <b className="font-semibold">{hook.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : hook.duplicateStatus.status === "inactive-duplicate" ? "Duplicate, not loaded" : hook.duplicateStatus.status === "shadowed" ? "Shadowed hook" : "Symlink alias"}</b>
+                    <b className="font-semibold">{hook.duplicateStatus.status === "active-duplicate" ? "Active duplicate load" : hook.duplicateStatus.status === "standby-duplicate" ? "Duplicate, on standby" : hook.duplicateStatus.status === "inactive-duplicate" ? "Duplicate, not loaded" : hook.duplicateStatus.status === "shadowed" ? "Shadowed hook" : "Symlink alias"}</b>
                     {hook.duplicateStatus.detail ? <div className="mt-0.5 text-foreground">{hook.duplicateStatus.detail}</div> : null}
                   </div>
                   {offersDeduplicate ? (
