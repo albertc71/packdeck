@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { resolveLinks } from "./resolve-links.ts";
 import { PackdeckError } from "./store.ts";
+import { inStorePackage, outsidePackageWindow } from "./store-package.ts";
 import {
   buildHarnessArgv,
   defaultTestPrompt,
@@ -51,6 +52,8 @@ export interface NativeTerminalSpawnPlan {
   windowsHide: boolean;
   platform: NodeJS.Platform;
   terminal: NativeTerminalInfo;
+  // For a standalone PowerShell on Windows: the arguments of the window it opens.
+  windowArgs?: string[];
 }
 
 export interface TerminalSpawnResult {
@@ -436,6 +439,7 @@ export function buildNativeTerminalSpawnPlan(
     return {
       executable: psExe,
       args: ["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encodePowerShellScript(launcherScript)],
+      windowArgs: ["-NoExit", "-EncodedCommand", encoded],
       cwd,
       detached: true,
       windowsHide: true,
@@ -688,6 +692,7 @@ export interface ExecuteLaunchOptions extends BuildPreviewOptions {
   confirmed?: boolean;
   previewHash?: string;
   spawnFn?: TerminalSpawnFn;
+  storePackage?: boolean;
 }
 
 function fallbackBinDir(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, binaryPath: string | null): string | undefined {
@@ -728,16 +733,20 @@ export async function executeTerminalLaunch(opts: ExecuteLaunchOptions): Promise
 
   const runSpawn: TerminalSpawnFn = opts.spawnFn ?? ((exe, args, spawnOpts) => spawn(exe, args, spawnOpts));
 
+  // In the Store package, a PowerShell window Packdeck started itself would be inside the package, with its new AppData
+  // folders redirected. Windows Terminal is a Store app of its own, so what it starts is outside already.
+  const window = (opts.storePackage ?? inStorePackage()) && plan.windowArgs ? outsidePackageWindow(plan.executable, plan.windowArgs, env) : undefined;
+
   const pid = await new Promise<number | null>((resolve, reject) => {
     let settled = false;
     let child: TerminalSpawnResult;
     try {
-      child = runSpawn(plan.executable, plan.args, {
+      child = runSpawn(window?.executable ?? plan.executable, window?.args ?? plan.args, {
         cwd: plan.cwd,
-        env,
+        env: window?.env ?? env,
         detached: true,
         stdio: "ignore",
-        windowsHide: plan.windowsHide,
+        windowsHide: window ? true : plan.windowsHide,
       });
     } catch (error) {
       reject(new PackdeckError(`Could not launch ${preview.terminal!.label}: ${error instanceof Error ? error.message : String(error)}`));
@@ -749,12 +758,22 @@ export async function executeTerminalLaunch(opts: ExecuteLaunchOptions): Promise
       settled = true;
       reject(new PackdeckError(`Could not launch ${preview.terminal!.label}: ${error instanceof Error ? error.message : String(error)}`));
     });
-    child.once("spawn", () => {
-      if (settled) return;
-      settled = true;
-      try { child.unref?.(); } catch { /* detached handle cleanup */ }
-      resolve(typeof child.pid === "number" ? child.pid : null);
-    });
+    if (window) {
+      // The window starter exits once the window is open; its own process id says nothing about the window.
+      child.once("exit", (code) => {
+        if (settled) return;
+        settled = true;
+        if (code === 0) resolve(null);
+        else reject(new PackdeckError(`Could not launch ${preview.terminal!.label}: Windows did not open the window`));
+      });
+    } else {
+      child.once("spawn", () => {
+        if (settled) return;
+        settled = true;
+        try { child.unref?.(); } catch { /* detached handle cleanup */ }
+        resolve(typeof child.pid === "number" ? child.pid : null);
+      });
+    }
   });
 
   return {

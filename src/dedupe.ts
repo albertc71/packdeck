@@ -23,6 +23,7 @@ import { resolveLinks } from "./resolve-links.ts";
 import { DISK, type FolderView } from "./returned-skills.ts";
 import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
 import { collectingSettingsErrors, type inventorySkills, entrySettingsText, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, PackdeckError, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
+import { inStorePackage, spawnSyncOutsidePackage } from "./store-package.ts";
 import { assignmentValue, hasDottedTableConflict, parseTomlHookLayout, readTomlTableBooleans, tomlStringArrayItems, type TomlHookLayout } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
@@ -3298,12 +3299,11 @@ export function verifyGrokInspect(
     const args = isWindowsCmdShim
       ? ["/d", "/c", bin, "inspect", "--json", "--leader-socket", leaderSock]
       : ["inspect", "--json", "--leader-socket", leaderSock];
-    const res = spawnSync(command, args, {
-      cwd: workDir,
-      env,
-      encoding: "utf8",
-      timeout: options?.timeoutMs ?? 15_000,
-    });
+    const timeout = options?.timeoutMs ?? 15_000;
+    // The Store package runs grok outside itself, or the new folders grok makes would be redirected.
+    const res = inStorePackage()
+      ? spawnSyncOutsidePackage(command, args, { cwd: workDir, env, timeout })
+      : spawnSync(command, args, { cwd: workDir, env, encoding: "utf8", timeout });
     if (res.error) {
       const code = (res.error as NodeJS.ErrnoException).code;
       return {

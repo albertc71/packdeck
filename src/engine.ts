@@ -12,7 +12,7 @@ import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
 import { GROK_EFFECT, publicationHome, publicationPacks, profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, dedupeCopyChange, draftDedupeFix, previewDedupeApply, switchOffCodexSkill, grokClosedRecorded, grokCopies, grokCustodyOf, grokRecordOf, grokUndoUnopened, isGrokSettingsFile, confirmUndoAntigravitySettings, discoverTakeovers, finishRestore, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, refreshWithdrawnGrokCopies, restore, safeUndoAgentSettings, safeUndoGrokSettings, stillActive, undoNativeOwnership, watchAgentFolders, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type GrokPluginOverrides, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
-import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
+import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote, quoteWindowsArgument } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { assertPluginsOpen, closedSubagentFolders, runDedupeCheck, type DedupeReport, type DedupeWarning, type UnopenedPlugin } from "./dedupe.ts";
 import {
@@ -4785,10 +4785,7 @@ function emptyGroup(leader: number, deadline: number, command: string, home: str
   return !killedAt;
 }
 
-export function quoteWindowsArgument(argument: string): string {
-  if (argument !== "" && !/[\s"]/.test(argument)) return argument;
-  return `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
-}
+export { quoteWindowsArgument };
 
 function isFile(file: string): boolean {
   try {

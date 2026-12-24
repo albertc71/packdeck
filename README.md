@@ -61,9 +61,13 @@ npm start
 
 The app and the command share one library, so a profile you make in one shows up in the other. [desktop/README.md](desktop/README.md) explains how to build the installers and the Windows ZIP.
 
+The Microsoft Store package for Windows 11 brings the `packdeck` command with it, so it has no setup under Command line and leaves your PATH alone. [The Microsoft Store package](docs/windows-store.md) says what else differs.
+
 ### Windows x64 downloads
 
 Use the NSIS installer, or extract the whole of `Packdeck-<version>-win.zip` to a folder and open `Packdeck.exe` there without installing. Keep the other files beside the executable. You need not install Node.js for either; releases after 0.3.0 carry Node.js's own signed `node.exe`, which runs agent commands. The ZIP uses the same user-profile data, `~/.packdeck` library and agent settings as the installed app, so your data does not travel with it. Unsigned builds can trigger SmartScreen warnings, and Smart App Control can block them.
+
+The release workflow also builds an unsigned [Microsoft Store package](docs/windows-store.md) for Windows 11. It is for the Store to sign, not for installing by hand.
 
 ### Install the app on a Mac
 

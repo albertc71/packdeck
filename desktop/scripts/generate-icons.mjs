@@ -1,6 +1,6 @@
 // Deterministic icon generator: rasterizes desktop/assets/icon.svg with Electron's Chromium
 // renderer and packages icon.png (512x512), icon-256.png (256x256), multi-resolution
-// Windows icon.ico (16/24/32/48/64/128/256), and macOS icon.icns.
+// Windows icon.ico (16/24/32/48/64/128/256), macOS icon.icns, and the Microsoft Store package's images in appx/.
 import { offlineArgs } from "../platform/offline.ts";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -26,16 +26,29 @@ const ICNS_CHUNKS = [
 ];
 const ALL_SIZES = [...new Set([...ICO_SIZES, ...ICNS_CHUNKS.map(([, size]) => size)])].sort((a, b) => a - b);
 
+// The Store package's images, under the names its manifest and Windows look up: [name, width, height, side of the art].
+// The taskbar, the Start list and the Store logo show the art whole; the Start tiles keep a margin around it.
+const STORE_TILES = [
+  ...[1, 2].flatMap((scale) => [
+    ["StoreLogo", 50, 50, 50],
+    ["Square44x44Logo", 44, 44, 44],
+    ["Square150x150Logo", 150, 150, 96],
+    ["Wide310x150Logo", 310, 150, 96],
+  ].map(([name, width, height, side]) => [`${name}${scale === 1 ? "" : ".scale-200"}.png`, width * scale, height * scale, side * scale])),
+  // Without the unplated form, Windows draws a colored square behind the icon on the taskbar.
+  ...[16, 24, 32, 48, 256].flatMap((size) => ["", "_altform-unplated"].map((form) => [`Square44x44Logo.targetsize-${size}${form}.png`, size, size, size])),
+];
+
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
-function assertValidPng(png, expectedSize) {
+function assertValidPng(png, expectedWidth, expectedHeight) {
   if (png.length < 24 || !png.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    throw new Error(`Invalid PNG header for ${expectedSize}x${expectedSize}`);
+    throw new Error(`Invalid PNG header for ${expectedWidth}x${expectedHeight}`);
   }
   const width = png.readUInt32BE(16);
   const height = png.readUInt32BE(20);
-  if (width !== expectedSize || height !== expectedSize) {
-    throw new Error(`Expected ${expectedSize}x${expectedSize} PNG, got ${width}x${height}`);
+  if (width !== expectedWidth || height !== expectedHeight) {
+    throw new Error(`Expected ${expectedWidth}x${expectedHeight} PNG, got ${width}x${height}`);
   }
 }
 
@@ -80,7 +93,8 @@ function buildIcns(chunks) {
   return Buffer.concat([fileHeader, ...blocks]);
 }
 
-function rasterizeSvg(svgText, sizes) {
+// Draws the SVG once for each [name, width, height, side]: side x side, centered on a transparent width x height.
+function rasterizeSvg(svgText, renders) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-icons-"));
   const outPath = path.join(tmp, "renders.json");
   const htmlPath = path.join(tmp, "render.html");
@@ -98,7 +112,6 @@ function rasterizeSvg(svgText, sizes) {
 import fs from "node:fs";
 import { app, BrowserWindow } from "electron";
 
-const sizes = ${JSON.stringify(sizes)};
 const svgDataUrl = ${JSON.stringify(svgDataUrl)};
 const htmlPath = ${JSON.stringify(htmlPath)};
 const outPath = ${JSON.stringify(outPath)};
@@ -122,16 +135,16 @@ app.whenReady().then(async () => {
         img.src = \${JSON.stringify(svgDataUrl)};
         await img.decode();
         const out = {};
-        for (const size of \${JSON.stringify(sizes)}) {
+        for (const [name, width, height, side] of ${JSON.stringify(renders)}) {
           const canvas = document.createElement("canvas");
-          canvas.width = size;
-          canvas.height = size;
+          canvas.width = width;
+          canvas.height = height;
           const ctx = canvas.getContext("2d");
-          ctx.clearRect(0, 0, size, size);
+          ctx.clearRect(0, 0, width, height);
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = "high";
-          ctx.drawImage(img, 0, 0, size, size);
-          out[size] = canvas.toDataURL("image/png").split(",")[1];
+          ctx.drawImage(img, (width - side) / 2, (height - side) / 2, side, side);
+          out[name] = canvas.toDataURL("image/png").split(",")[1];
         }
         return out;
       })()
@@ -159,14 +172,14 @@ app.whenReady().then(async () => {
     }
     const raw = JSON.parse(fs.readFileSync(outPath, "utf8"));
     const buffers = new Map();
-    for (const size of sizes) {
-      const b64 = raw[String(size)];
+    for (const [name, width, height] of renders) {
+      const b64 = raw[name];
       if (typeof b64 !== "string" || b64.length === 0) {
-        throw new Error(`Missing rasterized PNG for size ${size}`);
+        throw new Error(`Missing rasterized PNG for ${name}`);
       }
       const png = Buffer.from(b64, "base64");
-      assertValidPng(png, size);
-      buffers.set(size, png);
+      assertValidPng(png, width, height);
+      buffers.set(name, png);
     }
     return buffers;
   } finally {
@@ -183,7 +196,8 @@ export function generateIcons(svgPath = defaultSvg, outDir = assets) {
     throw new Error(`Invalid SVG source: ${svgPath}`);
   }
 
-  const pngs = rasterizeSvg(svgText, ALL_SIZES);
+  const rendered = rasterizeSvg(svgText, [...ALL_SIZES.map((size) => [String(size), size, size, size]), ...STORE_TILES]);
+  const pngs = new Map(ALL_SIZES.map((size) => [size, rendered.get(String(size))]));
   const ico = buildIco(ICO_SIZES.map((size) => ({ size, data: pngs.get(size) })));
   const icns = buildIcns(ICNS_CHUNKS.map(([type, size]) => ({ type, data: pngs.get(size) })));
 
@@ -192,6 +206,8 @@ export function generateIcons(svgPath = defaultSvg, outDir = assets) {
   fs.writeFileSync(path.join(outDir, "icon-256.png"), pngs.get(256));
   fs.writeFileSync(path.join(outDir, "icon.ico"), ico);
   fs.writeFileSync(path.join(outDir, "icon.icns"), icns);
+  fs.mkdirSync(path.join(outDir, "appx"), { recursive: true });
+  for (const [name] of STORE_TILES) fs.writeFileSync(path.join(outDir, "appx", name), rendered.get(name));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

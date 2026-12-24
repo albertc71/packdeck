@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { descriptorReader } from "./descriptor-reader.ts";
 import { envValue, realPath } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
+import { inStorePackage, makeRealFolder } from "./store-package.ts";
 
 export type RouteId = "codex" | "grok";
 export const ACCOUNT_ROUTES: RouteId[] = ["codex", "grok"];
@@ -371,6 +372,8 @@ export function isRoute(value: string): value is RouteId {
 // others there, to replay an order of steps exactly; cleanup runs just before each of a lock's leftovers is
 // removed, so a test can make that removal fail. preparingPrivateLock lets a second store start before setup finishes.
 export interface AccountHooks extends PrivacyHooks {
+  // Makes the folder that holds the accounts folder before anything is written there; only the Store package needs it.
+  makeParent?: (folder: string) => void;
   recovery?: (step: "judged" | "claimed") => void | Promise<void>;
   cleanup?: (leftover: string) => void;
   preparingPrivateLock?: (candidate: string) => void | Promise<void>;
@@ -413,6 +416,8 @@ export function openAccounts(home: string, library: string, hooks?: AccountHooks
 
   function createHome(): boolean {
     assertOutsideLibrary();
+    // In the Store package, a folder Packdeck made itself would be redirected, and removal would delete the sign-ins.
+    (hooks?.makeParent ?? (inStorePackage() ? makeRealFolder : undefined))?.(path.dirname(home));
     fs.mkdirSync(path.dirname(home), { recursive: true });
     let made = true;
     try {

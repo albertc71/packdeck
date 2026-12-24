@@ -13,6 +13,8 @@ import { createRequests, shellLimit, type EngineProcess } from "./requests.ts";
 import { changesTrayMenu, createTrayController, createTrayFollower, switchNotice } from "./tray.ts";
 import { readUiPrefs, writeUiPref } from "./ui-prefs.ts";
 import { homesFromEnv } from "../../src/paths.ts";
+import { inStorePackage } from "../../src/store-package.ts";
+import { STORE_PACKAGE_ARGUMENT } from "./store-argument.ts";
 import { TRAY_COMMAND_CHANNEL, TRAY_KEEP_GET_CHANNEL, TRAY_KEEP_SET_CHANNEL, TRAY_TAKE_PENDING_CHANNEL } from "./tray-channels.ts";
 
 const panelDir = path.join(import.meta.dirname, "panel");
@@ -219,6 +221,7 @@ function createWindow(): void {
       sandbox: true,
       nodeIntegration: false,
       zoomFactor: currentZoom,
+      additionalArguments: inStorePackage() ? [STORE_PACKAGE_ARGUMENT] : [],
     },
   });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -408,7 +411,8 @@ else {
       isFromPanel(event) ? runShim(cliShimStatus) : { ok: false, message: "Unknown sender" },
     );
     ipcMain.handle("packdeck:cli-shim-install", (event) =>
-      isFromPanel(event) ? runShim(installCliShim) : { ok: false, message: "Unknown sender" },
+      // The Store package's command comes from its app execution alias. A PATH entry would outlast the package.
+      isFromPanel(event) && !inStorePackage() ? runShim(installCliShim) : { ok: false, message: "Unknown sender" },
     );
     ipcMain.handle("packdeck:cli-shim-remove", (event) =>
       isFromPanel(event) ? runShim(removeCliShim) : { ok: false, message: "Unknown sender" },
