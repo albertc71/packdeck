@@ -1,17 +1,15 @@
-// What the Hooks view draws beside each agent after a yes is taken back while Codex keeps an old copy. The ask: "The Hooks
+// What a hook's panel says beside each agent after a yes is taken back while Codex keeps an old copy. The ask: "The Hooks
 // view marks a withdrawn hook as still active only for the agent whose old copy holds it". The filters follow the same
-// labels: a review of that change found a picked agent's label and its status filter disagreeing.
+// labels: a review of that change found a picked agent's label and its status filter disagreeing. Over all agents the
+// hook is both on and waiting, as the approved Library puts a dot on a type that waits for a yes.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { chooseFilter, fixtures, setup, waitForDom } from "./panel-setup.ts";
-import { agentName } from "../src/harness-registry.ts";
+import { chooseFilter, fixtures, openItem, openPart, setup, waitForDom } from "./panel-setup.ts";
 
-const GROK = agentName("grok");
-
-test("the Hooks view says Still active only beside the agent whose copy holds the hook, and its filters agree", async (t) => {
-  const { dir, service, doc, button, nav, refresh } = await setup(t);
+test("a hook is still on only beside the agent whose copy holds it, and the Library's filters agree", async (t) => {
+  const { dir, service, doc, nav, refresh } = await setup(t);
   const pack = service.add(path.join(fixtures, "toolkit"));
   service.createProfile("Work");
   service.addToProfile("Work", pack.id);
@@ -22,30 +20,27 @@ test("the Hooks view says Still active only beside the agent whose copy holds th
   service.denyPart(hook.id);
 
   const find = (selector: string) => doc.querySelector<HTMLElement>(selector);
-  const expected = ["Claude Needs approval", "Codex Still active", "Antigravity Needs approval", `${GROK} Needs approval`];
-  nav("skills");
-  refresh();
+  await nav("skills");
+  await refresh();
   await waitForDom(doc, "the Hooks tab", () => find('[data-focus-key="hub-tab:hooks"]'));
   find('[data-focus-key="hub-tab:hooks"]')!.click();
-  await waitForDom(doc, "the hook's card", () => find(`.hook-card[data-hook-id="${hook.id}"]`));
-  const card = find(`.hook-card[data-hook-id="${hook.id}"]`)!;
-  const labels = [...card.querySelectorAll('[data-slot="badge"]')].map((badge) => [...badge.querySelectorAll("span")].map((part) => part.textContent).join(" "));
-  assert.deepEqual(labels.filter((text) => new RegExp(`^(Claude|Codex|Antigravity|${GROK}) `).test(text)), expected);
+  const row = () => find(`[data-hook-id="${hook.id}"]`);
+  await waitForDom(doc, "the hook's row", row);
 
   const shown = [];
   for (const agent of ["all", "claude", "codex", "antigravity", "grok"]) {
-    await chooseFilter(doc, "Filter hooks by agent", agent);
+    await chooseFilter(doc, "Filter by agent", agent);
     for (const status of ["on", "off", "needs-approval"]) {
-      await chooseFilter(doc, "Filter hooks by status", status);
-      if (find(`.hook-card[data-hook-id="${hook.id}"]`)) shown.push(`${agent}: ${status}`);
+      await chooseFilter(doc, "Filter by status", status);
+      if (row()) shown.push(`${agent}: ${status}`);
     }
   }
-  assert.deepEqual(shown, ["all: on", "claude: off", "claude: needs-approval", "codex: on", "antigravity: off", "antigravity: needs-approval", "grok: off", "grok: needs-approval"]);
-  await chooseFilter(doc, "Filter hooks by agent", "all");
-  await chooseFilter(doc, "Filter hooks by status", "all");
+  assert.deepEqual(shown, ["all: on", "all: needs-approval", "claude: off", "claude: needs-approval", "codex: on", "antigravity: off", "antigravity: needs-approval", "grok: off", "grok: needs-approval"]);
+  await chooseFilter(doc, "Filter by agent", "all");
+  await chooseFilter(doc, "Filter by status", "all");
 
-  find(`[data-focus-key="hook-inspect:${hook.id}"]`)!.click();
-  await waitForDom(doc, "the hook's page", () => find('[data-testid="hook-overview"]'));
-  const page = find('[data-testid="hook-overview"]')!.textContent!;
-  assert.deepEqual([...page.matchAll(new RegExp(`(Claude|Codex|Antigravity|${GROK})(Still active|Needs approval) · approval`, "g"))].map(([, agent, label]) => `${agent} ${label}`), expected);
+  await openItem(doc, row());
+  const lines = [...(await openPart(doc, "agents")).querySelectorAll<HTMLElement>("[data-agent-line]")];
+  assert.deepEqual(lines.map((line) => [line.dataset.agentLine, line.querySelector("span span")!.textContent!.split(" · ")[0]]),
+    [["claude", "Needs your yes"], ["codex", "On without your yes"], ["antigravity", "Needs your yes"], ["grok", "Needs your yes"]]);
 });

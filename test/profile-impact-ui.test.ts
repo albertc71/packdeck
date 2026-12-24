@@ -9,7 +9,7 @@ test('profile switch previews before applying and records the change', async t =
   const { requests, doc, button, tick, until, dir, refresh } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
-  refresh();
+  await refresh();
   await until('profile is ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
   const before = fs.readFileSync(path.join(dir, 'packdeck', 'profiles.json'), 'utf8');
   const settings = fs.readFileSync(path.join(dir, 'claude', 'settings.json'), 'utf8');
@@ -34,7 +34,7 @@ test('a refused profile switch says why in its own dialog until the next press',
   const { requests, doc, button, tick, until, refresh } = await setup(t, (name, result) => name === 'packdeck.plugins.apply' && held ? held.then(() => result) : result);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
-  refresh();
+  await refresh();
   await until('profile is ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
   const reason = () => doc.querySelector('[role="dialog"] [role="alert"]')?.textContent;
   const checked = () => until('impact is checked', () => confirmButton(doc)?.disabled === false);

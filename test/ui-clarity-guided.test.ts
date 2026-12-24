@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { openEngine } from '../src/engine.ts';
 import { createPanelRequests } from '../src/panel-requests.ts';
-import { chooseFilter, confirmProfileImpact, fixtures, setup, tick, waitForDom, waitForResults, profileSwitch, confirmButton, openProfile, profileTitle, chooseMenu } from './panel-setup.ts';
+import { chooseFilter, chooseMenu, confirmProfileImpact, fixtures, openItem, openPart, profileSwitch, profileTitle, setup, showDetails, skillRow, tick, waitForResults } from './panel-setup.ts';
 import { scratchFolder } from './scratch-folder.ts';
 
 // PACK-391: direct switches record receipts beside Plugins Change set history, while read-only checks write none.
@@ -12,7 +12,7 @@ test('direct switches record receipts beside Plugins Change set history and fail
   const { doc, button, nav, until, requests, refresh } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
-  refresh();
+  await refresh();
   await until('Daily appears', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
 
   // First profile switch shows impact preview and lands in Change set history on confirm.
@@ -31,7 +31,7 @@ test('direct switches record receipts beside Plugins Change set history and fail
 
   // Adding a skill changes the profile's scope, so the next switch previews again.
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'grill-with-docs' });
-  refresh();
+  await refresh();
   await until('updated profile loads', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-focus-key="profile:Daily"]')?.textContent === 'Daily2 skills');
   profileSwitch(doc, 'Daily').click();
   await until('changed scope triggers preview again', () => doc.querySelector('[role="dialog"]')?.textContent?.includes('Nothing is written until you press'));
@@ -40,7 +40,7 @@ test('direct switches record receipts beside Plugins Change set history and fail
   assert.equal(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Daily')?.on, false);
 
   // Plugins view (opened via Settings Advanced) surfaces both Change set history and Direct switch receipts.
-  nav('settings');
+  await nav('settings');
   const advanced = doc.querySelector<HTMLDetailsElement>('details')!;
   assert.ok(advanced, 'Settings has an Advanced section');
   assert.equal(advanced.open, false, 'Advanced starts collapsed');
@@ -56,16 +56,17 @@ test('direct switches record receipts beside Plugins Change set history and fail
 
 // PACK-391: switch labels distinguish active-in-profile, in-library, and excluded states, and Home says Nothing is on / 1 profile on.
 test('switch clarity labels distinguish active-in-profile, in-library, and excluded states across views', async t => {
-  const { doc, button, nav, row, until, requests, refresh } = await setup(t);
+  const { doc, nav, until, requests, refresh } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
-  refresh();
+  await refresh();
   await until('Daily ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
   assert.equal(doc.querySelector('#content h1')?.textContent, 'Nothing is on');
 
-  // With Daily off, matt skills are In library (not green Active in profile).
-  nav('skills');
-  await until('skill cards render', () => doc.querySelector('[data-skill-key="matt:skills/tdd"]'));
+  // With Daily off, matt skills are In library (not Active in profile). Show details says so on each row.
+  await showDetails(doc);
+  await nav('skills');
+  await until('skill rows render', () => doc.querySelector('[data-skill-key="matt:skills/tdd"]'));
   assert.match(doc.querySelector('[data-skill-key="matt:skills/tdd"]')!.textContent!, /In library/);
   assert.doesNotMatch(doc.querySelector('[data-skill-key="matt:skills/tdd"]')!.textContent!, /Active in profile/);
 
@@ -76,27 +77,27 @@ test('switch clarity labels distinguish active-in-profile, in-library, and exclu
   await until('tdd back in library', () => /In library/.test(doc.querySelector('[data-skill-key="matt:skills/tdd"]')?.textContent ?? ''));
 
   // Turning Daily on makes tdd Active in profile and Home say 1 profile on.
-  nav('profiles');
+  await nav('profiles');
   profileSwitch(doc, 'Daily').click();
   await confirmProfileImpact(doc, until);
   assert.equal(doc.querySelector('#content h1')?.textContent, '1 profile on');
 
-  nav('skills');
+  await nav('skills');
   await until('tdd active in profile', () => /Active in profile/.test(doc.querySelector('[data-skill-key="matt:skills/tdd"]')?.textContent ?? ''));
   assert.match(doc.querySelector('[data-skill-key="matt:skills/grill-with-docs"]')!.textContent!, /In library/);
 
-  // Pack view and Inspector reflect the same distinction.
-  nav('library');
-  row('matt').click();
-  assert.match(doc.querySelector('.detail-head')!.textContent!, /1 active · 2\/2 in library/);
-  button('tdd').click();
-  await until('Inspector shows Active in profile', () => /Active in profile/.test(doc.querySelector('.inspector-drawer')?.textContent ?? ''));
-  button('Close inspector').click();
+  // The pack's heading and the skill's panel draw the same distinction.
+  await nav('library');
+  assert.match(doc.querySelector('[data-pack-heading="matt"]')!.parentElement!.textContent!, /1 active · 2\/2 in library/);
+  const panel = await openItem(doc, skillRow(doc, 'matt:skills/tdd'));
+  assert.match(panel.querySelector('[data-testid="skill-state"]')!.textContent!, /From your Daily profile/);
+  await openItem(doc, skillRow(doc, 'matt:skills/grill-with-docs'));
+  await until('the panel of a skill no profile holds says so', () => /No profile uses it/.test(doc.querySelector('[data-testid="skill-state"]')?.textContent ?? ''));
 });
 
 // PACK-391: Profile rename, duplicate, delete; per-pack update; guided pack removal; Browse folder via packdeck:pick-directory.
 test('profile lifecycle, guided pack removal, per-pack update, and Browse folder work in the panel', async t => {
-  const { dir, doc, dom, button, nav, row, type, until, requests } = await setup(t);
+  const { dir, doc, dom, button, nav, type, until, requests } = await setup(t);
   const pickedFolder = path.join(dir, 'picked-pack');
   fs.cpSync(path.join(dir, 'matt'), pickedFolder, { recursive: true });
   dom.window.packdeckPickDirectory = async () => pickedFolder;
@@ -143,35 +144,38 @@ test('profile lifecycle, guided pack removal, per-pack update, and Browse folder
   await until('duplicate deleted', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[data-focus-key="profile:Daily"]') && requests['packdeck.snapshot']().profiles.length === 1);
 
   // Guided pack removal lists holding profiles with jump buttons and disables Confirm remove while held.
-  nav('library');
-  await until('picked-pack row appears', () => [...doc.querySelectorAll('.list .row-main b')].some(node => node.textContent === 'picked-pack'));
-  row('picked-pack').click();
-  await until('picked-pack detail opens', () => [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Enable pack updates'));
-  assert.ok(button('Enable pack updates'), 'disabled pack updates offers Settings shortcut');
-  button('Remove pack').click();
-  await until('guided removal lists holding profiles', () => /First remove this pack from each profile/.test(doc.querySelector('.detail')?.textContent ?? ''));
+  const heading = () => [...doc.querySelectorAll<HTMLElement>('[data-pack-heading]')].find(node => node.textContent === 'picked-pack');
+  const packPart = async () => {
+    await nav('library');
+    await until('the heading of picked-pack appears', heading);
+    const ofPack = [...doc.querySelectorAll<HTMLElement>('[data-skill-key]')].map(node => node.dataset.skillKey!).filter(key => key.startsWith(`${heading()!.dataset.packHeading}:`));
+    assert.ok(ofPack[0], `picked-pack (${heading()!.dataset.packHeading}) has a skill in the list: ${[...doc.querySelectorAll<HTMLElement>('[data-skill-key]')].map(node => node.dataset.skillKey)}`);
+    await openItem(doc, skillRow(doc, ofPack[0]));
+    return openPart(doc, 'pack');
+  };
+  const offers = (part: HTMLElement) => [...part.querySelectorAll('button')].map(node => node.textContent?.trim());
+  assert.ok(offers(await packPart()).includes('Enable pack updates'), 'disabled pack updates offers Settings shortcut');
+  await chooseMenu(doc, 'More for picked-pack', 'Remove pack');
+  await until('guided removal lists holding profiles', () => /First remove this pack from each profile/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ''));
   assert.equal(button('Confirm remove').disabled, true);
   button('Open Daily').click();
   await until('jumps back to holding profile', () => profileTitle(doc) === 'Daily');
 
   // Turning pack updates on enables per-pack Update pack button, and Browse folder works in Custom skill folders.
-  nav('settings');
+  await nav('settings');
   await until('settings renders Browse folder', () => doc.querySelector('#input-custom-root'));
   button('Browse folder').click();
   await until('custom root input filled by picker', () => doc.querySelector<HTMLInputElement>('#input-custom-root')?.value === pickedFolder);
   doc.querySelector<HTMLButtonElement>('button[aria-label="Allow pack updates"]')!.click();
   await until('pack updates saved', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().packUpdates === 'on');
-  nav('library');
-  await until('picked-pack row reappears', () => [...doc.querySelectorAll('.list .row-main b')].some(node => node.textContent === 'picked-pack'));
-  row('picked-pack').click();
+  await packPart();
   await until('Update pack enabled', () => {
-    const btn = [...doc.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === 'Update pack');
+    const btn = [...doc.querySelectorAll<HTMLButtonElement>('[data-item-panel] button')].find(b => b.textContent?.trim() === 'Update pack');
     return btn && !btn.disabled;
   });
-  assert.equal(button('Update pack').disabled, false);
 });
 
-// PACK-391: Subagents naming, Filters popover active count, and empty-home adaptive first run.
+// PACK-391: Subagents naming, a filtered list saying so, and empty-home adaptive first run.
 test('hub renames Agents to Subagents, replaces All harnesses, and adapts empty first-run guidance', async t => {
   const { doc, button, nav, until, requests, refresh } = await setup(t, undefined, dir => ({
     homes: {
@@ -186,23 +190,26 @@ test('hub renames Agents to Subagents, replaces All harnesses, and adapts empty 
   // Remove pre-seeded packs to test truly empty home.
   requests['packdeck.pack.remove']({ pack: 'matt' });
   requests['packdeck.pack.remove']({ pack: 'pstack' });
-  refresh();
+  await refresh();
   await until('empty first-run appears', () => doc.body.textContent!.includes('No skills found yet'));
   assert.ok(button('Add a link or folder'));
   assert.ok(button('Create a profile'));
   assert.ok(button('Hooks and approvals'));
   assert.ok(button('Restore agent settings'));
 
-  // Re-add matt and check the tabs + Filters active count.
+  // Re-add matt and check the type buttons, and that a filter says how much of the list it leaves.
   requests['packdeck.add']({ source: path.join(fixtures, 'matt'), folders: [] });
-  refresh();
+  await refresh();
   await until('matt added', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('#content h1')?.textContent === 'You have 2 skills, none on yet');
-  nav('skills');
-  // User request (fewer controls on Skills): an empty section has no tab, except Hooks.
-  assert.deepEqual([...doc.querySelectorAll('.hub-switcher [role="tab"]')].map(tab => tab.textContent?.trim()), ['Skills2', 'Hooks0', 'Third-party plugins', 'Instructions']);
-  assert.ok(![...doc.querySelectorAll('[role="tab"]')].some(tab => /^Agents\d*$/.test(tab.textContent?.trim() ?? '')));
+  await nav('skills');
+  // The approved new Library has one button for each type the person has, and Hooks always. The agents' settings here
+  // name two plugins.
+  const types = () => [...doc.querySelectorAll('[aria-label="Types"] button')].map(node => node.textContent?.trim());
+  await until('plugins are counted', () => types().length > 2);
+  assert.deepEqual(types(), ['Skills2', 'Hooks', 'Plugins']);
   await chooseFilter(doc, 'Filter by source', 'local');
-  assert.match(doc.querySelector('[data-filters-trigger]')!.textContent!, /Filters1/);
+  assert.equal(doc.querySelector('.skills-hub [role="status"]')!.textContent, '2 of 2');
+  assert.ok(button('Clear filters'));
 
   // Command palette uses Subagents and lets users reach Plugins/History.
   button('Search or ask').click();
@@ -211,9 +218,9 @@ test('hub renames Agents to Subagents, replaces All harnesses, and adapts empty 
   Object.getOwnPropertyDescriptor(doc.defaultView!.HTMLInputElement.prototype, 'value')!.set!.call(input, 'Subagents');
   input.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
   await waitForResults(doc);
-  assert.match(doc.querySelector('.command-palette [role="listbox"]')!.textContent!, /Switch to Subagents/);
-  [...doc.querySelectorAll<HTMLButtonElement>('.command-palette button')].find(node => node.textContent?.includes('Switch to Subagents'))!.click();
-  await until('the empty section keeps its tab while it is open', () => doc.querySelector('.hub-switcher [role="tab"][aria-selected="true"]')?.textContent?.trim() === 'Subagents0');
+  assert.match(doc.querySelector('.command-palette [role="listbox"]')!.textContent!, /Go to Subagents/);
+  [...doc.querySelectorAll<HTMLButtonElement>('.command-palette button')].find(node => node.textContent?.includes('Go to Subagents'))!.click();
+  await until('an empty type keeps its button while it is open', () => doc.querySelector('[aria-label="Types"] [aria-pressed="true"]')?.textContent?.trim() === 'Subagents0');
   await tick();
 });
 
@@ -272,13 +279,13 @@ test('first-run Save current setup previews supported items, discloses omitted l
   // Remove seeded library packs so this exercises an installed-only first run.
   requests['packdeck.pack.remove']({ pack: 'matt' });
   requests['packdeck.pack.remove']({ pack: 'pstack' });
-  refresh();
+  await refresh();
   await until('Save my current setup leads on an installed-only first run', () =>
     [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Save my current setup'),
   );
   // Saving without turning on is New, Save what is on now, once there is a profile; the first screen's own button turns it on.
   requests['packdeck.profile.create']({ name: 'Empty' });
-  refresh();
+  await refresh();
   await until('Home is drawn', () => doc.querySelector('[data-focus-key="home-new"]'));
   await chooseMenu(doc, 'New', 'Save what is on now');
   await until('capture preview renders included and omitted lists', () =>
@@ -323,7 +330,7 @@ test('first screen leads with Save my current setup only while an installed skil
   });
   const shown = () => [...doc.querySelectorAll('#content button')].map(node => node.textContent?.trim());
   const rescan = async (what: string, ready: () => unknown) => {
-    refresh();
+    await refresh();
     await until(what, () => doc.querySelector('#app[aria-busy=false]') && ready());
   };
 

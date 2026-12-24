@@ -44,7 +44,7 @@ async function withSkills(t: TestContext, answer?: Answer) {
     return { homes };
   });
   for (const pack of ["matt", "pstack"]) panel.requests["packdeck.pack.remove"]({ pack });
-  panel.refresh();
+  await panel.refresh();
   await waitForDom(panel.doc, "the first screen with its skills", () => panel.doc.querySelector('#app[aria-busy=false] [data-testid="first-open"] table'));
   return { ...panel, agents: found.agents };
 }
@@ -103,7 +103,7 @@ test("after the first switch the gain comes first, then the agents to reload, th
 test("with no skills found the first screen leads with Add a link or folder and Create a profile", async (t) => {
   const { doc, requests, refresh } = await setup(t);
   for (const pack of ["matt", "pstack"]) requests["packdeck.pack.remove"]({ pack });
-  refresh();
+  await refresh();
   await waitForDom(doc, "the empty first screen", () => doc.querySelector("#content h1")?.textContent === "No skills found yet");
   assert.deepEqual([...doc.querySelectorAll('[data-testid="first-open"] button')].map((node) => node.textContent), ["Add a link or folder", "Create a profile", "Other ways to start"]);
 });
@@ -118,7 +118,7 @@ test("with only an agent no profile can reach, the first screen promises no shar
     return { homes };
   });
   for (const pack of ["matt", "pstack"]) requests["packdeck.pack.remove"]({ pack });
-  refresh();
+  await refresh();
   await waitForDom(doc, "the first screen", () => doc.querySelector('#app[aria-busy=false] [data-testid="first-open"] h1')?.textContent === "You already have 1 skill");
   assert.match(doc.querySelector("#content")!.textContent!, /no agent that a profile can reach yet/);
   assert.match(doc.querySelector("#content")!.textContent!, /Profiles do not reach Pi\./);
@@ -218,7 +218,7 @@ function holdUndoTimer(window: Window & typeof globalThis) {
   const real = window.setTimeout.bind(window);
   const waiting: Array<() => void> = [];
   window.setTimeout = ((run: () => void, ms?: number) => (ms! > 5000 && ms! <= 6000 ? waiting.push(run) : real(run, ms))) as typeof window.setTimeout;
-  return () => { for (const run of waiting.splice(0)) run(); };
+  return Object.assign(() => { for (const run of waiting.splice(0)) run(); }, { waiting });
 }
 
 test("a switch shows Undo for 6 seconds, and Undo is the opposite switch", async (t) => {
@@ -226,7 +226,7 @@ test("a switch shows Undo for 6 seconds, and Undo is the opposite switch", async
   const sixSeconds = holdUndoTimer(dom.window as unknown as Window & typeof globalThis);
   requests["packdeck.profile.create"]({ name: "Daily" });
   requests["packdeck.profile.add"]({ name: "Daily", pack: "matt", skill: "tdd" });
-  refresh();
+  await refresh();
   await waitForDom(doc, "Home", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="profile-switch:Daily"]'));
   const on = () => requests["packdeck.snapshot"]().profiles[0].on;
   const message = () => doc.querySelector('[data-testid="undo-message"]');
@@ -252,33 +252,35 @@ async function skillCard(t: TestContext, key: string, root = "claude") {
     return { homes };
   });
   const sixSeconds = holdUndoTimer(panel.dom.window as unknown as Window & typeof globalThis);
-  panel.refresh();
-  panel.nav("installed");
-  const card = () => panel.doc.querySelector(`#app[aria-busy=false] .skill-card[data-skill-key="${key}"]`)!;
+  await panel.refresh();
+  await panel.nav("installed");
+  const card = () => panel.doc.querySelector(`#app[aria-busy=false] [data-skill-key="${key}"]`)!;
   await waitForDom(panel.doc, "the skill's card", card);
   return { ...panel, sixSeconds, card };
 }
 
 test("Undo in a library skill's open panel puts it back, and its 6 seconds run on when the panel closes", async (t) => {
-  const { doc, dom, button, requests, card } = await skillCard(t, "matt:skills/tdd");
+  const { doc, button, requests, sixSeconds, card } = await skillCard(t, "matt:skills/tdd");
   const off = () => requests["packdeck.snapshot"]().switches.some((item) => item.packId === "matt" && item.name === "tdd" && !item.enabled);
   card().querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
-  // The open panel keeps the keyboard inside it, so the message must be in there with it.
-  const drawer = () => doc.querySelector(".inspector-drawer");
-  const message = () => doc.querySelector("#app[aria-busy=false]") && drawer()?.querySelector('[data-testid="undo-message"]')?.textContent;
+  const drawer = () => doc.querySelector("[data-item-panel]");
+  const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
   await waitForDom(doc, "the skill's panel", () => doc.querySelector("#app[aria-busy=false]") && drawer()?.querySelector('button[role="switch"]'));
   assert.equal(off(), false);
   drawer()!.querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
-  await waitForDom(doc, "Undo inside the panel", () => message() === "tdd is offUndo");
+  await waitForDom(doc, "Undo beside the open panel", () => drawer() && message() === "tdd is offUndo");
   assert.equal(off(), true);
-  drawer()!.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
   await waitForDom(doc, "the undone switch", () => message() === "tdd is onUndo");
   assert.equal(off(), false);
 
-  const now = dom.window.Date.now;
-  dom.window.Date.now = () => now() + 6000;
-  button("Close inspector").click();
-  await waitForDom(doc, "the message leaves with its time over", () => !drawer() && !doc.querySelector('[data-testid="undo-message"]'));
+  const running = sixSeconds.waiting.length;
+  button("Close panel").click();
+  await waitForDom(doc, "the panel closes", () => !drawer());
+  assert.equal(message(), "tdd is onUndo");
+  assert.equal(sixSeconds.waiting.length, running, "closing the panel starts no new 6 seconds");
+  sixSeconds();
+  await waitForDom(doc, "the message leaves", () => !doc.querySelector('[data-testid="undo-message"]'));
 });
 
 test("Undo of an installed skill's switch puts it back", async (t) => {
@@ -469,7 +471,7 @@ test("Undo of Use only this profile turns the others back on together", async (t
     requests["packdeck.profile.create"]({ name });
     requests["packdeck.profile.add"]({ name, pack: "matt", skill });
   }
-  refresh();
+  await refresh();
   await waitForDom(doc, "Home", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="profile-switch:Daily"]'));
   const states = () => Object.fromEntries(requests["packdeck.snapshot"]().profiles.map((profile) => [profile.name, profile.on]));
   profileSwitch(doc, "Daily").click();
@@ -497,7 +499,7 @@ test("a profile that brings a hook and a tool server names both as waiting, on e
   requests["packdeck.add"]({ source: pack, folders: [] });
   requests["packdeck.profile.create"]({ name: "Shipping" });
   requests["packdeck.profile.add"]({ name: "Shipping", pack: "guard-kit" });
-  refresh();
+  await refresh();
   await waitForDom(doc, "Home", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="profile-switch:Shipping"]'));
   for (const verb of ["Turn on", "Turn off", "Turn on"]) {
     profileSwitch(doc, "Shipping").click();
@@ -547,10 +549,10 @@ test("Hooks and approvals and Restore agent settings are in the sidebar on every
   };
   await both("the first screen");
   requests["packdeck.profile.create"]({ name: "Daily" });
-  refresh();
+  await refresh();
   await waitForDom(doc, "Home", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
   for (const view of ["profiles", "skills", "studio", "settings"]) {
-    nav(view);
+    await nav(view);
     await waitForDom(doc, view, () => doc.querySelector(`#nav [data-focus-key="nav:${view}"][aria-current=page]`));
     await both(view);
   }
@@ -564,7 +566,7 @@ test("reload steps wait in Needs you until Done, and the sidebar's count follows
   const { doc, requests, until, refresh, button } = await setup(t);
   requests["packdeck.profile.create"]({ name: "Daily" });
   requests["packdeck.profile.add"]({ name: "Daily", pack: "matt", skill: "tdd" });
-  refresh();
+  await refresh();
   await waitForDom(doc, "Home", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="profile-switch:Daily"]'));
   const count = () => doc.querySelector('[data-testid="needs-count"]')?.textContent;
   assert.equal(count(), undefined);
@@ -620,7 +622,7 @@ async function clashing(t: TestContext, daily: string, review: string, kits: str
     panel.requests["packdeck.profile.add"]({ name, pack });
     panel.requests["packdeck.profile.switch"]({ name, enabled: true });
   }
-  panel.refresh();
+  await panel.refresh();
   await waitForDom(panel.doc, "the clash", () => panel.doc.querySelector('#app[aria-busy=false] [data-need="clash"]'));
   return panel;
 }
@@ -700,7 +702,7 @@ test("a whole pack that brings nothing still has a row that can remove it", asyn
   requests["packdeck.add"]({ source: pack, folders: [] });
   requests["packdeck.profile.create"]({ name: "Daily" });
   requests["packdeck.profile.add"]({ name: "Daily", pack: "bare-kit" });
-  refresh();
+  await refresh();
   await openProfile(doc, "Daily");
   assert.deepEqual([...doc.querySelectorAll('[aria-label="In Daily"] > li')].map((row) => row.querySelector(".font-semibold")!.textContent), ["bare-kit"]);
   await chooseMenu(doc, "More for bare-kit", "Remove bare-kit from Daily");

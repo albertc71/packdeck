@@ -114,35 +114,32 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
   }
   // Buttons are found by their visible text, or by their accessible name when they show only an icon.
   const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text || node.getAttribute('aria-label') === text); assert.ok(found, `Button ${text} exists`); return found; };
-  const nav = (view: string): void | Promise<void> => {
-    if (view === 'plugins') return (async () => {
+  // 'library' is the Library with its skills under the pack or agent they come from, and 'installed' is its plain list.
+  const nav = async (view: string): Promise<void> => {
+    if (view === 'plugins') {
       button('Search or ask').click();
       await waitForDom(doc, 'the command palette opens', () => doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]'));
       type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'Go to Plugins');
+      const found = () => [...doc.querySelectorAll<HTMLButtonElement>('.command-palette button')].find(node => node.textContent?.startsWith('Go to PluginsSwitch parts of Packdeck'));
+      await waitForDom(doc, 'the Plugins action appears', () => doc.querySelector('.command-palette [role="listbox"][aria-busy="false"]') && found());
+      found()!.click();
       await tick();
-      await waitForDom(doc, 'the Plugins action appears', () => doc.querySelector('.command-palette [role="listbox"][aria-busy="false"]') && [...doc.querySelectorAll<HTMLButtonElement>('.command-palette button')].find(node => node.textContent?.includes('Go to Plugins')));
-      [...doc.querySelectorAll<HTMLButtonElement>('.command-palette button')].find(node => node.textContent?.includes('Go to Plugins'))!.click();
-      await tick();
-    })();
+      return;
+    }
     const target = view === 'library' || view === 'installed' ? 'skills' : view;
     const found = doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${target}"]`);
     assert.ok(found, `Section ${view} exists`);
     found.click();
-    if (view === 'library') {
-      const packsBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'By agent / pack');
-      packsBtn?.click();
-    } else if (view === 'installed') {
-      const allBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'All Skills');
-      allBtn?.click();
-    }
+    if (target !== view && Boolean(doc.querySelector('[data-pack-heading]')) !== (view === 'library')) await chooseMenu(doc, 'View', 'Group by agent or pack');
   };
-  // Refresh stands in the Library's heading. From Home, which has none, a test goes there and back.
-  const refresh = () => {
-    const back = [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Refresh') ? null : doc.querySelector('#nav [aria-current=page]')?.getAttribute('data-focus-key');
-    if (back) nav('skills');
-    button('Refresh').click();
+  // Refresh stands in the Library's View menu. From another screen a test goes there and back.
+  const refresh = async () => {
+    const back = doc.querySelector('#library-view') ? null : doc.querySelector('#nav [aria-current=page]')?.getAttribute('data-focus-key');
+    if (back) await nav('skills');
+    await chooseMenu(doc, 'View', 'Refresh');
     if (back) doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="${back}"]`)!.click();
   };
+  // A thread's row in AI Studio, by its title.
   const row = (name: string) => { const found = [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find(node => node.querySelector('b')?.textContent === name); assert.ok(found, `Row ${name} exists`); return found; };
   // React wraps each input's value setter to track changes, so a test types through the prototype's setter, as the
   // browser does for a keypress; setting input.value directly would look like no change to React.
@@ -166,7 +163,7 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
     button('Stage for review').click();
     await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
   };
-  return { dir, service, requests, doc, dom, button, nav, refresh, row, tick, holdSnapshot, type, until, stage };
+  return { dir, service, requests, doc, dom, button, nav, row, refresh, tick, holdSnapshot, type, until, stage };
 }
 
 // A profile's own switch, on its deck or its page. Its name says what a press does, so it is found by its key.
@@ -195,25 +192,58 @@ export function markProfileConfirmed(dom: JSDOM, requests: ReturnType<typeof cre
   dom.window.localStorage.setItem('packdeck-profile-impact-scopes', JSON.stringify(scopes));
 }
 
-// The switches for each agent are in a skill's inspector. Opens them for one card or row; "Close inspector" ends it.
-export async function openAgentSwitches(doc: Document, skill: Element) {
-  skill.querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
-  const agentsTab = () => [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer [role="tab"]')].find(node => node.textContent?.trim() === 'Agents & Security');
-  await waitForDom(doc, 'the inspector opens', () => doc.querySelector('#app[aria-busy=false]') && agentsTab());
-  agentsTab()!.click();
-  await waitForDom(doc, 'the agent switches are drawn', () => doc.querySelector('.inspector-drawer')?.textContent?.includes('Per-agent status'));
-  const switches = () => [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button[role="switch"][aria-label*=" for "]')];
+// A skill's row or tile in the Library, by its pack and folder, such as 'matt:skills/tdd'.
+export const skillRow = (doc: Document, key: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${key}"]`);
+
+export const itemPanel = (doc: Document) => doc.querySelector<HTMLElement>('[data-item-panel]');
+
+// Opens one item from its row, or from anything else with a button that opens it, and waits until its panel is read.
+export async function openItem(doc: Document, opener: Element | null) {
+  assert.ok(opener, 'the item is in the list');
+  (opener.querySelector<HTMLButtonElement>('[data-focus-key*="-inspect:"]') ?? opener as HTMLButtonElement).click();
+  await waitForDom(doc, 'the panel opens', () => itemPanel(doc)?.querySelector('h2') && doc.querySelector('#app[aria-busy=false]'));
+  return itemPanel(doc)!;
+}
+
+// Unfolds one part of the open panel, such as 'agents' or 'says', and returns it.
+export async function openPart(doc: Document, id: string) {
+  const part = () => itemPanel(doc)?.querySelector<HTMLElement>(`[data-part="${id}"]`);
+  await waitForDom(doc, `the panel has the part ${id}`, part);
+  const fold = part()!.querySelector<HTMLButtonElement>('h3 button')!;
+  if (fold.getAttribute('aria-expanded') !== 'true') fold.click();
+  await waitForDom(doc, `the part ${id} opens`, () => part()?.querySelector('h3 button')?.getAttribute('aria-expanded') === 'true');
+  return part()!;
+}
+
+export async function closePanel(doc: Document) {
+  itemPanel(doc)!.querySelector<HTMLButtonElement>('[aria-label="Close panel"]')!.click();
+  await waitForDom(doc, 'the panel closes', () => !itemPanel(doc));
+}
+
+// The switches for each agent are in a skill's panel, under Agents.
+export async function openAgentSwitches(doc: Document, skill: Element | null) {
+  await openItem(doc, skill);
+  await openPart(doc, 'agents');
+  const switches = () => [...doc.querySelectorAll<HTMLButtonElement>('[data-item-panel] button[role="switch"][aria-label*=" for "]')];
   return { switches, find: (agent: string) => switches().find(node => node.getAttribute('aria-label')!.split('. ')[0]!.endsWith(` for ${agent}`)) };
 }
 
+// Settings has Show details, which puts tags, sources and what each agent does on every Library row.
+export async function showDetails(doc: Document) {
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:settings"]')!.click();
+  const details = () => doc.querySelector<HTMLButtonElement>('[role="switch"][aria-label="Show details"]');
+  await waitForDom(doc, 'Settings offers Show details', details);
+  if (details()!.getAttribute('aria-checked') !== 'true') details()!.click();
+  await tick();
+}
+
 export async function chooseFilter(doc: Document, label: string, value: string) {
-  let select = doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
-  if (!select) {
-    (doc.querySelector<HTMLButtonElement>('button[data-filters-trigger]')
-      ?? [...doc.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.getAttribute('aria-label') === 'Filters' || button.textContent?.trim() === 'Filters'))?.click();
-    await waitForDom(doc, `${label} opens`, () => doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`));
-    select = doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
+  const found = () => doc.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`);
+  if (!found()) {
+    await chooseMenu(doc, 'View', 'Filter by tag…');
+    await waitForDom(doc, `${label} opens`, found);
   }
+  const select = found();
   assert.ok(select && !select.disabled, `${label} is available`);
   select.focus();
   select.value = value;
@@ -264,14 +294,18 @@ export async function openProfile(doc: Document, name: string) {
 }
 export const profileTitle = (doc: Document) => doc.querySelector('[data-testid="profile-page"] h1')?.textContent;
 
-// Opens a menu by the words or the label of its button and presses one item.
+// Opens a menu by the words or the label of its button and presses one item. A menu stays open after an item with a
+// tick, so it is closed here by its button.
 export async function chooseMenu(doc: Document, trigger: string, item: string) {
   const found = [...doc.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.trim() === trigger || node.getAttribute('aria-label') === trigger);
   assert.ok(found, `Menu ${trigger} exists`);
   found.click();
-  const choice = () => [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(node => node.textContent?.trim() === item);
+  const choice = () => [...doc.querySelectorAll<HTMLElement>('[role^="menuitem"]')].find(node => node.textContent?.trim() === item);
   await waitForDom(doc, `${item} in the menu ${trigger}`, choice);
   choice()!.click();
+  await tick();
+  if (!found.isConnected || found.getAttribute('aria-expanded') !== 'true') return;
+  found.click();
   await tick();
 }
 

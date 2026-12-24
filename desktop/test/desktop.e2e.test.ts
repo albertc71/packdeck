@@ -4,7 +4,7 @@
 import { offlineArgs } from "../platform/offline.ts";
 import { exitOf, offDesktopBus, requireTestDisplay, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
 import { stallReport } from "./stall-report.ts";
-import { writeSkill } from "../scripts/media/demo-library.mjs";
+import { createDemoHome, seedLibrary, writeSkill } from "../scripts/media/demo-library.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -334,7 +334,17 @@ async function click(page: Page, name: string | RegExp): Promise<void> {
 // Reads the agents' folders again from the Library, where Refresh stands, and leaves the window there.
 async function rescan(page: Page): Promise<void> {
   await page.locator('#nav [data-focus-key="nav:skills"]').click();
-  await click(page, "Refresh");
+  await view(page, "Refresh");
+}
+
+// Presses one line of Library's View menu. A line that ticks leaves the menu open, so it is closed after.
+async function view(page: Page, line: string): Promise<void> {
+  await page.locator("#library-view").click();
+  const menu = page.getByRole("menu");
+  await menu.locator('[role^="menuitem"]', { hasText: line }).click();
+  if (await menu.isVisible()) await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "detached" });
+  await idle(page);
 }
 
 // Opens the new profile's dialog from Home. The first screen offers it itself when no skill is found, and among Other
@@ -394,8 +404,9 @@ async function openAdvancedSettings(page: Page): Promise<void> {
 async function tab(page: Page, name: string): Promise<void> {
   if (name === "Library" || name === "Installed") {
     await page.getByRole("navigation", { name: "Packdeck sections" }).getByRole("button", { name: /^Library/ }).click();
-    const sub = name === "Library" ? "By agent / pack" : "All Skills";
-    await page.getByRole("button", { name: sub, exact: true }).click();
+    await page.locator('[data-focus-key="hub-tab:skills"]').click();
+    // "Library" is its skills under the heading of the pack or agent they came with, "Installed" the same as one list.
+    if ((await page.locator("[data-pack-heading]").count() > 0) !== (name === "Library")) await view(page, "Group by agent or pack");
     return;
   }
   if (name === "Plugins") {
@@ -418,8 +429,7 @@ async function confirmImpactIfOpen(page: Page): Promise<void> {
 }
 
 async function openFilters(page: Page): Promise<void> {
-  const trigger = page.locator("[data-filters-trigger]").first();
-  if (await trigger.count()) await trigger.click();
+  await view(page, "Filter by tag");
 }
 
 // A link import first asks the network whether the host answers, so this offline test adds a GitHub link (rewritten
@@ -463,25 +473,65 @@ async function addPack(page: Page, source: string): Promise<void> {
   await tab(page, "Library");
 }
 
-// The names in the list pane of the Library or Create, and selecting one to show it in the detail pane.
-async function rows(page: Page): Promise<string[]> {
-  return page.locator(".list .row-main b").allInnerTexts();
+// The packs the grouped Library names in its headings.
+async function packs(page: Page): Promise<string[]> {
+  return page.locator("[data-pack-heading]").allInnerTexts();
 }
 
-async function select(page: Page, name: string): Promise<void> {
-  await page.locator(".list .row-main", { has: page.locator("b", { hasText: new RegExp(`^${name.replace(/[/.]/g, "\\$&")}$`) }) }).click();
+// The panel beside Library's list: what it shows, one of its folded parts opened, and closing it.
+const panelOf = (page: Page): Locator => page.locator("[data-item-panel]");
+
+// Library draws only the rows near its window, so one further down is there once the list has scrolled to it.
+async function reveal(page: Page, row: Locator): Promise<void> {
+  await idle(page);
+  const list = page.locator(".library-list");
+  await list.or(panelOf(page)).first().waitFor();
+  if (await row.count()) return;
+  await list.evaluate((node) => { node.scrollTop = 0; });
+  while (!(await row.count())) {
+    const moved = await list.evaluate((node) => new Promise<boolean>((done) => {
+      const from = node.scrollTop;
+      node.scrollTop += node.clientHeight / 2;
+      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => done(node.scrollTop > from))));
+    }));
+    if (!moved) return row.waitFor({ timeout: 5000 });
+  }
 }
 
-// The switches for each agent are in a skill's inspector, which "Close inspector" ends.
+// A pack's skill row by its name. Its key holds the skill's folder, which a folder reviewed on the way in can move.
+const packSkill = (page: Page, pack: string, name: string): Locator =>
+  page.locator(`[data-skill-key^="${pack}:"]`).filter({ has: page.locator('[data-focus-key^="skill-inspect:"]').getByText(name, { exact: true }) });
+
+async function openItem(page: Page, row: Locator): Promise<Locator> {
+  await reveal(page, row);
+  const button = row.locator('[data-focus-key*="-inspect:"]');
+  const name = await button.innerText();
+  await button.click();
+  await panelOf(page).getByRole("heading", { level: 2, name, exact: true }).waitFor();
+  await idle(page);
+  return panelOf(page);
+}
+
+async function openPart(page: Page, id: string): Promise<Locator> {
+  const part = panelOf(page).locator(`[data-part="${id}"]`);
+  const fold = part.locator("h3 button");
+  if (await fold.getAttribute("aria-expanded") !== "true") await fold.click();
+  return part;
+}
+
 async function agentSwitch(page: Page, skill: Locator, agent: string): Promise<Locator> {
-  await skill.locator('[data-focus-key^="skill-inspect:"]').click();
-  await page.locator(".inspector-drawer").getByRole("tab", { name: "Agents & Security" }).click();
-  return page.locator(".inspector-drawer").getByRole("switch", { name: new RegExp(` for ${agent}(\\.|$)`) });
+  await openItem(page, skill);
+  return (await openPart(page, "agents")).getByRole("switch", { name: new RegExp(` for ${agent}(\\.|$)`) });
 }
 
 async function closeInspector(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Close inspector" }).click();
-  await page.locator(".inspector-drawer").waitFor({ state: "detached" });
+  await panelOf(page).getByRole("button", { name: "Close panel" }).click();
+  await panelOf(page).waitFor({ state: "detached" });
+}
+
+// What a pack's own menu does, from its heading in the grouped Library.
+async function packMenu(page: Page, pack: string, item: string): Promise<void> {
+  await chooseMenu(page, `More for ${pack}`, item);
 }
 
 function plugins(settings: string): Record<string, boolean> {
@@ -495,7 +545,7 @@ function profileSwitch(page: Page, name: string) {
 }
 
 async function on(page: Page, name: string): Promise<boolean> {
-  return (await page.locator(".list, .inspector-drawer, .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
+  return (await page.locator("[data-item-panel], .settings").getByRole("switch", { name }).getAttribute("aria-checked")) === "true";
 }
 
 // On a private display, run only independent profiles together. Copy needs exclusive
@@ -626,16 +676,12 @@ journey("desktop window drives every panel action through the shared engine", { 
   await addGitHubPack(page, root, "https://github.com/example/ponytail");
   assert.equal(await page.locator("#messages .error").count(), 0, await page.locator("#messages").innerText());
   await rescan(page);
-  const library = await rows(page);
+  const library = await packs(page);
   for (const pack of ["matt", "example/ponytail", "Claude Code"]) assert.ok(library.includes(pack), `${pack} is in the library: ${library}`);
-  // Part 1: no purple left stripe on selected row, harness SVG icon present, no Installed badge, Ctrl zoom + Settings Display
-  const selectedBoxShadow = await page.locator(".list li.selected").evaluate((el) => getComputedStyle(el).boxShadow);
-  assert.equal(selectedBoxShadow, "none", "selected row has no purple inset border");
-  assert.equal(await page.locator('.list [data-focus-key="pack:installed:claude"] svg').count(), 1, "Claude Code row has harness SVG icon");
-  assert.equal(await page.locator('.list [data-slot="badge"]', { hasText: "Installed" }).count(), 0, "no redundant Installed badge");
+  assert.equal(await page.locator('[role="list"] > *', { has: page.locator('[data-pack-heading="installed:claude"]') }).locator(":scope svg").first().isVisible(), true, "Claude Code's heading has its icon");
   await tab(page, "Installed");
   assert.match(await page.locator("#content").innerText(), /ub-mode/);
-  const ubMode = page.locator('.skill-card[data-skill-key="installed:claude:ub-mode"]').getByRole("switch");
+  const ubMode = page.locator('[data-skill-key="installed:claude:ub-mode"]').getByRole("switch");
   await ubMode.click();
   await page.waitForFunction(() => !document.getElementById("app")?.getAttribute("aria-busy") || document.getElementById("app")?.getAttribute("aria-busy") === "false");
   assert.equal(await ubMode.getAttribute("aria-checked"), "false");
@@ -688,12 +734,11 @@ journey("desktop window drives every panel action through the shared engine", { 
   // Profiles: a single skill in one, a whole pack in another, each with its own switch.
   for (const name of ["Daily", "Review"]) await createProfile(page, name);
   await tab(page, "Library");
-  await select(page, "matt");
-  await page.getByLabel("Profile to add to").selectOption("Daily");
-  await click(page, "Add tdd to Daily");
-  await select(page, "example/ponytail");
-  await page.getByLabel("Profile to add to").selectOption("Review");
-  await click(page, "Add whole pack to Review");
+  await openItem(page, packSkill(page, "matt", "tdd"));
+  await openPart(page, "profiles");
+  await click(page, "Add to Daily");
+  await closeInspector(page);
+  await packMenu(page, "example/ponytail", "Add whole pack to Review");
   assert.deepEqual(await (await openProfile(page, "Daily")).locator('ul[aria-label="In Daily"] .font-semibold').allInnerTexts(), ["tdd"]);
   assert.deepEqual(await (await openProfile(page, "Review")).locator('ul[aria-label="In Review"] .font-semibold').allInnerTexts(), ["ponytail"]);
   await tab(page, "Home");
@@ -743,20 +788,19 @@ journey("desktop window drives every panel action through the shared engine", { 
 
   // Reader: a skill's files, and the engine's error for a file gone from the library.
   await tab(page, "Library");
-  await select(page, "matt");
-  await page.locator(".detail").getByRole("button", { name: "tdd", exact: true }).click();
-  await idle(page);
-  assert.equal(await page.locator(".document h1").innerText(), "Test-Driven Development");
+  const tdd = await openItem(page, packSkill(page, "matt", "tdd"));
+  await openPart(page, "says");
+  assert.equal(await tdd.locator(".document h1").innerText(), "Test-Driven Development");
   await shot(page, "reader-skill");
   const copied = fs.readdirSync(path.join(root, "packdeck", "library"), { recursive: true, encoding: "utf8" }).find((file) => file.endsWith("notes.md"))!;
   fs.rmSync(path.join(root, "packdeck", "library", copied));
-  await page.getByRole("tab", { name: "Files" }).click();
+  const files = await openPart(page, "files");
   await click(page, "notes.md");
-  assert.equal(await errorText(page), "no file notes.md");
-  await page.locator(".inspector-drawer").getByRole("switch", { name: "Switch tdd" }).click();
+  await files.getByText(/no file notes\.md/).waitFor();
+  await tdd.getByRole("switch", { name: "Switch tdd" }).click();
   await idle(page);
   assert.equal(await on(page, "Switch tdd"), false);
-  await page.getByRole("button", { name: "Close inspector" }).click();
+  await closeInspector(page);
 
   // Settings: the single-skill setting, fingerprints, and restore.
   await tab(page, "Settings");
@@ -784,10 +828,9 @@ journey("desktop window drives every panel action through the shared engine", { 
   await openProfile(page, "Daily");
   await chooseMenu(page, "More for tdd", "Remove from Daily");
   await tab(page, "Library");
-  await select(page, "matt");
-  await page.locator(".detail").getByRole("button", { name: "Remove pack" }).click();
+  await packMenu(page, "matt", "Remove pack");
   await click(page, "Confirm remove");
-  assert.ok(!(await rows(page)).includes("matt"));
+  assert.ok(!(await packs(page)).includes("matt"));
 });
 
 // Intent: a report that one SKILL.md without read permission left the app showing only the error, with a setting switched
@@ -815,7 +858,7 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   assert.match(await notice.innerText(), /1 skill file could not be read/);
   assert.ok((await notice.innerText()).includes(notes), "the notice names the file");
   const locked = skills.filter({ hasText: "release-notes" });
-  assert.match(await locked.innerText(), /Locked[\s\S]*Unreadable/);
+  assert.match(await locked.innerText(), /Can't be read/);
   assert.equal(await locked.getByRole("switch", { name: "Toggle release-notes" }).isDisabled(), true);
   assert.equal(await skills.filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).isEnabled(), true);
   assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the file a second time as a duplicate check's warning");
@@ -845,7 +888,7 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
   await page.locator("#content").getByText("npm run lint").first().waitFor();
   await page.locator('[data-focus-key="hub-tab:mcp"]').click();
-  await page.locator("#content").getByText("docs-server").first().waitFor();
+  await page.locator("[data-mcp-id]").getByText("docs", { exact: true }).waitFor();
   await page.locator('[data-focus-key="hub-tab:skills"]').click();
 
   await tab(page, "Settings");
@@ -868,14 +911,15 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
   }
   const reopenLint = denyRead(lint);
   try {
-    await click(page, "Refresh");
+    await rescan(page);
     const held = skills.filter({ hasText: "suite" });
-    assert.match(await held.innerText(), /Locked/);
-    assert.equal(await held.getByRole("switch", { name: "Toggle suite" }).isDisabled(), true);
+    const toggle = held.getByRole("switch", { name: "Toggle suite" });
+    assert.equal(await toggle.isDisabled(), true);
+    assert.ok((await toggle.locator("xpath=ancestor::*[@title][1]").getAttribute("title"))?.startsWith(`Packdeck could not open ${lint} (`), "the locked switch says which folder keeps the skill on");
     assert.ok((await folderNotice.locator("li").innerText()).startsWith(lint), "the notice names the folder inside the skill");
     assert.match(await folderNotice.locator("li").innerText(), /so Packdeck does not move suite$/);
     for (const name of ["release-notes", "suite", "ub-mode"]) await skills.getByRole("checkbox", { name: `Select ${name}`, exact: true }).click();
-    await page.locator(".batch-toolbar").getByRole("button", { name: "Disable" }).click();
+    await page.locator(".batch-toolbar").getByRole("button", { name: "Turn off", exact: true }).click();
     await idle(page);
     assert.ok(fs.existsSync(suite), "the skill holding the closed folder stays where it is");
     assert.ok((await page.locator("#messages").innerText()).includes(`Packdeck could not open ${lint} (`), "the report names the folder that kept it there");
@@ -1601,7 +1645,7 @@ journey("a closed folder inside a third-party plugin is named on the Third-party
 const calm = (page: Page) => page.evaluate(() => {
   const seen = (box: DOMRect) => box.width > 1 && box.height > 1 && box.bottom > 0 && box.top < innerHeight;
   const presses = [...document.querySelectorAll("button, a[href], input, select, textarea, summary")]
-    .filter((node) => seen(node.getBoundingClientRect()) && !node.closest('[aria-hidden="true"], [inert]')).length;
+    .filter((node) => seen(node.getBoundingClientRect()) && !node.closest('[aria-hidden="true"], [inert]') && node.checkVisibility({ opacityProperty: true })).length;
   const sizes = new Set<number>(), walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const range = document.createRange();
@@ -1772,6 +1816,85 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
   assert.ok(fs.existsSync(planner), "Restore still knows what Packdeck moved out of the folder");
 });
 
+// The approved plan for the Library: "one search box, one View button and one button for each type the person has, Hooks
+// always"; at most 45 things to press and at least 9 skills in a 1180 by 760 window with the demo library; a panel "beside
+// the list, without dim or blur". The answer to its question about details: a switch in Settings that puts them on each row.
+journey("the Library shows the demo library calmly, its panel leaves the list in use, and Show details stays on after a restart", { timeout: 180_000 + 4 * SHOT_ROOM_MS + 2 * QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-calm-");
+  const demo: Record<string, string> = createDemoHome(path.join(root, "demo"));
+  seedLibrary(demo);
+  const env = { ...scratch(root), ...Object.fromEntries(Object.entries(demo).filter(([name]) => /^(PACKDECK|GIT_CONFIG)_/.test(name))) };
+  const app = await launch(root, env);
+  const { page } = app;
+  await page.setViewportSize({ width: 1180, height: 760 });
+  await tab(page, "Installed");
+  const rows = page.locator("[data-skill-key]");
+  await page.waitForFunction(() => [...document.querySelectorAll("[data-skill-key]")].every((row) => row.querySelector("[id$='-line']")!.textContent));
+  const whole = () => rows.evaluateAll((nodes) => nodes.filter((node) => {
+    const row = node.getBoundingClientRect(), list = node.closest(".library-list")!.getBoundingClientRect();
+    return row.top >= list.top && row.bottom <= Math.min(list.bottom, innerHeight);
+  }).length);
+  const limits = async (what: string) => {
+    await settled(page);
+    const { presses, sizes, wide } = await calm(page);
+    assert.ok(presses <= 45, `${presses} things to press ${what}, at most 45`);
+    assert.ok(sizes[0] >= 12 && sizes.length <= 6, `text sizes ${what}: ${sizes}`);
+    assert.equal(wide, false, `nothing is cut off ${what}`);
+    t.diagnostic(`${what}: ${presses} things to press, ${await whole()} whole rows, text sizes ${sizes}`);
+  };
+  await limits("in the list");
+  assert.ok(await whole() >= 9, `${await whole()} whole skills in the list, at least 9`);
+  assert.equal(await page.getByRole("searchbox").count(), 1);
+  assert.equal(await page.getByRole("button", { name: "View", exact: true }).count(), 1);
+  assert.deepEqual(await page.getByRole("group", { name: "Types" }).getByRole("button").allInnerTexts().then((all) => all.map((text) => text.replace(/\s+/g, " ").trim())), ["Skills 12", "Hooks"]);
+  await shot(page, "library-calm");
+
+  // The list beside the open panel is neither covered nor blurred, so its next row takes one press.
+  const panel = await openItem(page, rows.first());
+  const second = rows.nth(1);
+  const reached = await second.evaluate((node) => {
+    const { left, top, height } = node.getBoundingClientRect();
+    return node.contains(document.elementFromPoint(left + 40, top + height / 2));
+  });
+  assert.equal(reached, true, "nothing lies over the list");
+  // An element that slides in reports blur(0px) on the way, which blurs nothing.
+  assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll("*")].filter((node) => { const style = getComputedStyle(node); return node.checkVisibility() && /blur\((?!0px\))/.test(`${style.backdropFilter} ${style.filter}`); }).map((node) => node.className)), []);
+  await limits("beside the panel");
+  await second.locator('[data-focus-key^="skill-inspect:"]').click();
+  await page.waitForFunction((name) => document.querySelector("#item-panel-name")?.textContent === name, await second.locator('[data-focus-key^="skill-inspect:"]').innerText());
+  await shot(page, "library-calm-panel");
+  await panel.getByRole("button", { name: "Close panel" }).click();
+  await panel.waitFor({ state: "detached" });
+  await page.setViewportSize({ width: 760, height: 760 });
+  await limits("at 760 px");
+  await page.setViewportSize({ width: 1180, height: 760 });
+
+  const review = page.locator('[data-skill-key="example-labs/review-kit:skills/code-review"]');
+  const own = await openItem(page, review);
+  await openPart(page, "tags");
+  await own.getByLabel("Add tag").fill("careful");
+  await click(page, "Add tag");
+  await own.getByRole("list", { name: "Tags" }).getByText("careful").waitFor();
+  await closeInspector(page);
+  assert.doesNotMatch(await review.innerText(), /example.labs|careful/i);
+  const details = page.getByRole("switch", { name: "Show details" });
+  await tab(page, "Settings");
+  assert.equal(await details.getAttribute("aria-checked"), "false");
+  await details.click();
+  await quit(t, app);
+
+  const again = await launch(root, env);
+  await again.page.setViewportSize({ width: 1180, height: 760 });
+  await tab(again.page, "Installed");
+  const now = again.page.locator('[data-skill-key="example-labs/review-kit:skills/code-review"]');
+  await reveal(again.page, now);
+  assert.match(await now.innerText(), /example.labs[^]*careful/i);
+  await shot(again.page, "library-details");
+  await tab(again.page, "Settings");
+  assert.equal(await again.page.getByRole("switch", { name: "Show details" }).getAttribute("aria-checked"), "true");
+  await quit(t, again);
+});
+
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
 // clipboard is the system's, so its check runs only on Linux with an X display of the test's own named in
 // PACKDECK_TEST_DISPLAY (such as a scratch Xvfb). The platform guard keeps a display variable left over on Windows or
@@ -1783,30 +1906,24 @@ test("the reader shows a file rendered and raw, and Copy copies its exact text",
   const file = fs.readFileSync(path.join(root, "matt", "skills", "tdd", "SKILL.md"), "utf8");
   await addPack(page, path.join(root, "matt"));
   await tab(page, "Library");
-  await select(page, "matt");
-  await page.locator(".detail").getByRole("button", { name: "tdd", exact: true }).click();
-  await idle(page);
-  const document = page.locator(".doc-scroll .document");
-  await assert.doesNotReject(document.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
-  assert.equal(await document.locator("pre").count(), 0, "rendered Markdown shows no raw text");
-  await page.getByRole("tab", { name: "Raw" }).click();
-  assert.equal(await document.locator("pre.raw").textContent(), file);
+  await openItem(page, packSkill(page, "matt", "tdd"));
+  const says = await openPart(page, "says");
+  await assert.doesNotReject(says.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
+  assert.equal(await says.locator("pre").count(), 0, "rendered Markdown shows no raw text");
+  const files = await openPart(page, "files");
+  assert.equal(await files.locator("pre").textContent(), file);
   if (testDisplay) {
     await page.bringToFront();
     await click(page, "Copy");
-    // Copy finishes asynchronously, and the open inspector keeps focus inside its dialog.
-    await page.locator("#messages").getByText("Copied", { exact: true }).waitFor();
-    await page.locator(".inspector-drawer").evaluate((dialog) => { const box = document.createElement("textarea"); box.id = "paste-check"; dialog.append(box); box.focus(); });
+    // Copy finishes asynchronously.
+    await files.getByRole("button", { name: "Copied", exact: true }).waitFor();
+    await page.evaluate(() => { const box = document.createElement("textarea"); box.id = "paste-check"; document.body.append(box); box.focus(); });
     await page.keyboard.press("Control+V");
-    assert.ok(await page.locator(".inspector-drawer").getByRole("button", { name: "Copied", exact: true }).isVisible());
     assert.equal(await page.locator("#paste-check").inputValue(), file, "the pasted text is the file's exact text");
     t.diagnostic(`Copy's clipboard check passed on X display ${testDisplay}`);
   } else {
     t.diagnostic("Copy's clipboard check skipped: it runs only on Linux with an X display of its own in PACKDECK_TEST_DISPLAY");
   }
-  await page.getByRole("tab", { name: "Rendered" }).click();
-  await assert.doesNotReject(document.getByRole("heading", { name: "Test-Driven Development" }).waitFor());
-  assert.equal(await document.locator("pre").count(), 0, "Rendered after Raw shows no raw text");
 });
 
 journey("the window loads only the panel's own files and refuses navigation", { timeout: 60_000 }, async (t) => {
@@ -1987,7 +2104,8 @@ journey("a stalled login shell gives way at its deadline and the app still quits
   const app = await launch(root, { ...env, PACKDECK_SHELL_TIMEOUT_MS: "2000" });
   await addPack(app.page, path.join(root, "matt"));
   assert.equal(await app.page.locator("#messages .error").count(), 0, await app.page.locator("#messages").innerText());
-  assert.ok((await rows(app.page)).includes("matt"));
+  await tab(app.page, "Library");
+  assert.ok((await packs(app.page)).includes("matt"));
   assert.equal(alive(recordedPid(root, "shell.pid")), false, "the stalled shell was stopped at the deadline");
   terminate(app.process, app.main);
   await until("the app to quit", Date.now() + 30_000, () => electronEnded(app.process, app.main));
@@ -2041,28 +2159,27 @@ test("keys typed while the palette's results load stay in the palette, and Escap
   const { page } = await launch(root, env, folder);
   await addPack(page, path.join(root, "matt"));
   await tab(page, "Installed");
-  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
-  await page.locator(".inspector-drawer").waitFor();
+  await openItem(page, page.locator("[data-skill-key]").first());
 
   const search = page.getByLabel("Command palette search");
   await page.keyboard.press("Control+k");
   await page.keyboard.press("Escape");
   await page.locator(".command-palette").waitFor({ state: "detached" });
-  assert.equal(await page.locator(".inspector-drawer").count(), 1, "Escape closed only the palette");
+  assert.equal(await panelOf(page).count(), 1, "Escape closed only the palette");
 
   await page.keyboard.press("Control+k");
-  await page.keyboard.type("By agent");
+  await page.keyboard.type("Group skills");
   assert.equal(await page.getByRole("listbox", { name: "Command palette results" }).count(), 0, "the results were still loading");
-  assert.equal(await search.inputValue(), "By agent");
+  assert.equal(await search.inputValue(), "Group skills");
   await page.waitForFunction(() => "release_palette" in window);
   await releaseChunk(page, "palette");
-  await page.getByRole("option", { name: /Switch to By agent/ }).waitFor();
+  await page.getByRole("option", { name: /Group skills by agent or pack/ }).waitFor();
   await page.keyboard.press("Enter");
   await page.locator(".command-palette").waitFor({ state: "detached" });
 });
 
-// Escape dismissed the inspector at once before it loaded on first open, and must still.
-test("Escape dismisses the inspector while its file is still loading", { skip: packaged && "holds a built file of the unpacked app", timeout: 90_000 }, async (t) => {
+// Escape dismissed an item's panel at once before what it shows loaded on first open, and must still.
+test("Escape dismisses an item's panel while its file is still loading", { skip: packaged && "holds a built file of the unpacked app", timeout: 90_000 }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const folder = appCopy(root);
@@ -2071,16 +2188,16 @@ test("Escape dismisses the inspector while its file is still loading", { skip: p
   const { page } = await launch(root, env, folder);
   await addPack(page, path.join(root, "matt"));
   await tab(page, "Installed");
-  const inspect = page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first();
+  const inspect = page.locator('[data-focus-key^="skill-inspect:"]').first();
 
   await inspect.click();
   await idle(page);
   await page.waitForFunction(() => "release_reader" in window);
   await page.keyboard.press("Escape");
   await releaseChunk(page, "reader");
-  assert.equal(await page.locator(".inspector-drawer").count(), 0, "a dismissed inspector does not open once it loads");
+  assert.equal(await panelOf(page).count(), 0, "a dismissed panel does not open once its file loads");
   await inspect.click();
-  await page.locator(".inspector-drawer").waitFor();
+  await panelOf(page).getByRole("heading", { level: 2 }).waitFor();
 });
 
 // A screen loaded on first open can fail to load; the panel must say so and stay usable.
@@ -2097,9 +2214,9 @@ test("a screen whose file cannot load says so and leaves the panel usable", { sk
     await page.getByRole("button", { name: "Dismiss error" }).click();
   };
 
-  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
+  await page.locator('[data-focus-key^="skill-inspect:"]').first().click();
   await said();
-  assert.equal(await page.locator(".inspector-drawer").count(), 0);
+  assert.equal(await panelOf(page).count(), 0);
 
   await page.keyboard.press("Control+k");
   await said();
@@ -2108,7 +2225,7 @@ test("a screen whose file cannot load says so and leaves the panel usable", { sk
   await tab(page, "Settings");
   await said();
   await tab(page, "Installed");
-  await page.locator(".skill-card").first().waitFor();
+  await page.locator("[data-skill-key]").first().waitFor();
 });
 
 // A Finder or menu launch gives the app a short PATH; git and the agents' commands come from the login shell.
@@ -2125,10 +2242,10 @@ journey("with a short inherited PATH the app finds git and agent commands throug
   assert.match(fs.readFileSync(path.join(root, "git.log"), "utf8"), /clone/);
   await createProfile(page, "Daily");
   await tab(page, "Library");
-  await select(page, "example/ponytail");
-  await page.getByLabel("Profile to add to").selectOption("Daily");
-  await click(page, "Add whole pack to Daily");
-  assert.equal(await page.getByRole("button", { name: "Whole pack added to Daily" }).count(), 1, "the pack is in Daily before Daily is switched on");
+  await packMenu(page, "example/ponytail", "Add whole pack to Daily");
+  await page.getByRole("button", { name: "More for example/ponytail", exact: true }).click();
+  assert.equal(await page.getByRole("menuitem", { name: "All of it is in Daily", exact: true }).count(), 1, "the pack is in Daily before Daily is switched on");
+  await page.keyboard.press("Escape");
   await tab(page, "Home");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
@@ -2939,8 +3056,11 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
     await crewPlugin.getByRole("switch", { name: `Infinitary crew ${on ? "on" : "off"}`, exact: true }).waitFor();
     assert.equal(await toggle.getAttribute("aria-checked"), String(on));
   };
+  // Show details puts the badge on each row; without it the skill's panel says the same.
+  await tab(page, "Settings");
+  await page.getByRole("switch", { name: "Show details" }).click();
   await tab(page, "Installed");
-  await page.locator('.skill-card[data-skill-key="installed:claude:ub-mode"]').waitFor();
+  await page.locator('[data-skill-key="installed:claude:ub-mode"]').getByTestId("row-details").waitFor();
   assert.equal(await badge.count(), 0);
   await setBadge(true);
   assert.equal(fs.readFileSync(file, "utf8"), initialSettings, "the badge switch writes only Packdeck's record");
@@ -2959,15 +3079,15 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   await closeInspector(page);
   await (await agentSwitch(page, claude, "Claude")).click();
   await idle(page);
+  await panelOf(page).getByText("Off for Claude Code, but Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: true }).waitFor();
   await closeInspector(page);
   await claude.getByText("Off for Claude Code, but Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: true }).waitFor();
   await page.locator("#messages").getByText("Infinitary's crew still reads ub-mode from ~/.agents/skills.", { exact: false }).waitFor();
   await page.locator("#messages").getByText("Infinitary crew: start a new task", { exact: false }).waitFor();
   await shot(page, "crew-card-warning");
-  await page.getByRole("button", { name: "Compact List" }).click();
+  await view(page, "Tiles");
   await claude.getByTestId("crew-badge").waitFor();
-  assert.equal(await claude.evaluate((node) => [...node.querySelectorAll(".overflow-auto")].every((cell) => cell.scrollHeight <= cell.clientHeight)), true, "the compact row fits the crew chip and warning");
-  await shot(page, "crew-compact-warning");
+  await shot(page, "crew-tiles-warning");
   await (await agentSwitch(page, copy("agents"), "Kimi")).click();
   await idle(page);
   await closeInspector(page);
@@ -3028,8 +3148,8 @@ journey("Infinitary crew badges show the winning copy and stay read-only", { tim
   await quit(t, app);
 });
 
-// User request (fewer controls on Skills): a skill shows its name, description and one switch. The tick box and Test show
-// when someone points at the skill or reaches it by keyboard, in space kept for them; the rest is in its inspector.
+// User request (fewer controls in the Library): a skill shows its name, one line, its agents and one switch. The tick box
+// and Test show when someone points at the skill or reaches it by keyboard, in space kept for them; the rest is in its panel.
 test("a skill shows its tick box and Test only when pointed at or reached by keyboard, and nothing moves", { timeout: 120_000 + 2 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-quiet-");
   const env = scratch(root);
@@ -3066,8 +3186,8 @@ test("a skill shows its tick box and Test only when pointed at or reached by key
   }));
   const away = async () => { await page.mouse.move(600, 4); await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur()); };
 
-  for (const layout of ["Card Grid", "Compact List"]) {
-    await page.getByRole("button", { name: layout }).click();
+  for (const layout of ["List", "Tiles"]) {
+    await view(page, layout);
     await away();
     await shows("commit-message", false);
     assert.equal(await seen(skill("commit-message").getByRole("switch")), true);
@@ -3078,16 +3198,16 @@ test("a skill shows its tick box and Test only when pointed at or reached by key
     assert.match(tree, /button "Test commit-message in terminal"/);
 
     const before = await places();
-    await skill("commit-message").getByText("Writes the commit message").hover();
+    await skill("commit-message").hover();
     await shows("commit-message", true);
     assert.equal(await seen(test("release-notes")), false, "only the skill pointed at shows them");
     assert.deepEqual(await places(), before);
-    await shot(page, `skills-pointed-${layout === "Card Grid" ? "grid" : "list"}`);
+    await shot(page, `skills-pointed-${layout.toLowerCase()}`);
     await tick("commit-message").click();
     await page.locator(".batch-toolbar").waitFor();
     // Once one skill is ticked, every tick box shows, so the selection can go on.
     await page.waitForFunction((node) => getComputedStyle(node!).opacity === "1", await tick("release-notes").elementHandle());
-    await page.locator(".batch-toolbar").getByRole("button", { name: "Clear" }).click();
+    await page.locator(".batch-toolbar").getByRole("button", { name: "Done" }).click();
     await away();
     await shows("commit-message", false);
 
@@ -3101,8 +3221,8 @@ test("a skill shows its tick box and Test only when pointed at or reached by key
     await page.keyboard.press("Space");
     assert.equal(await tick(name).getAttribute("aria-checked"), "true");
     await page.keyboard.press("Space");
-    // Test comes after the switch on a card and before it in a row.
-    for (let i = 0; i < (layout === "Card Grid" ? 3 : 2); i++) await page.keyboard.press("Tab");
+    // The name comes between them.
+    for (let i = 0; i < 2; i++) await page.keyboard.press("Tab");
     assert.equal(await test(name).evaluate((node) => node === document.activeElement), true);
     await page.keyboard.press("Enter");
     await page.locator('[data-testid="terminal-launch-dialog"]').waitFor();
@@ -3112,8 +3232,8 @@ test("a skill shows its tick box and Test only when pointed at or reached by key
   await quit(t, app);
 });
 
-// approved plan: faster lists. The compact list draws only the rows on screen, and every skill stays reachable.
-journey("the compact list scrolls to its last skill in a narrow window", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
+// approved plan: faster lists. The Library draws only the rows on screen, and every skill stays reachable.
+journey("the Library's list scrolls to its last skill in a narrow window", { timeout: 120_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-rows-");
   const env = scratch(root);
   const names = Array.from({ length: 410 }, (_, i) => `review-step-${String(i).padStart(3, "0")}`);
@@ -3128,9 +3248,8 @@ journey("the compact list scrolls to its last skill in a narrow window", { timeo
   await idle(page);
   await page.setViewportSize({ width: 720, height: 700 });
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.getByRole("button", { name: "Compact List" }).click();
   // Scroll the way a reader does, one part of a screen at a time, so rows leave from above as others arrive.
-  const list = page.locator(".skill-results");
+  const list = page.locator(".library-list");
   const atEnd = () => list.evaluate((n) => n.scrollTop + n.clientHeight >= n.scrollHeight - 2);
   for (let turn = 0; turn < 260 && !(await atEnd()); turn++) {
     await list.evaluate((n) => new Promise<void>((done) => {
@@ -3139,11 +3258,11 @@ journey("the compact list scrolls to its last skill in a narrow window", { timeo
     }));
   }
   assert.equal(await atEnd(), true, "the list scrolls to its end");
-  assert.equal(await page.locator("tr[data-skill-key]", { hasText: names.at(-1)! }).count(), 1, "the last skill is drawn");
+  assert.equal(await page.locator("[data-skill-key]", { hasText: names.at(-1)! }).count(), 1, "the last skill is drawn");
   await quit(t, app);
 });
 
-test("unified Skills hub persists tags across restart, renders Inspector drawer, batch toolbar, and Ctrl+K palette", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
+journey("the Library keeps its tags after a restart, and its layouts, panel, several picked skills and Ctrl+K work", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 3 * SHOT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t, "packdeck-desktop-hub-");
   const env = scratch(root);
   const app1 = await launch(root, env);
@@ -3153,11 +3272,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   await rescan(page);
   for (const name of ["Daily", "Review"]) await createProfile(page, name);
   await tab(page, "Library");
-  await select(page, "matt");
-  await page.getByLabel("Profile to add to").selectOption("Daily");
-  await click(page, "Add whole pack to Daily");
-  await page.getByLabel("Profile to add to").selectOption("Review");
-  await click(page, "Add whole pack to Review");
+  for (const name of ["Daily", "Review"]) await packMenu(page, "matt", `Add whole pack to ${name}`);
 
   // Both profiles hold the whole pack, so turning both on asks which one keeps each skill
   await tab(page, "Home");
@@ -3168,64 +3283,69 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   assert.match(await page.locator('[data-need="clash"]').first().innerText(), /Two profiles hold/);
   await tab(page, "Installed");
 
-  // Card Grid -> Compact List -> Card Grid
-  assert.ok((await page.locator(".skill-card").count()) >= 3);
-  await shot(page, "skills-hub-grid");
-  await page.getByRole("button", { name: "Compact List" }).click();
-  assert.equal(await page.locator(".skill-card").count(), 0);
-  assert.ok((await page.locator("tr[data-skill-key]").count()) >= 3);
-  await page.getByRole("button", { name: "Card Grid" }).click();
+  const skills = page.locator("[data-skill-key]");
+  assert.ok((await skills.count()) >= 3);
+  await shot(page, "skills-hub-list");
+  // Tiles stand side by side, rows one under the other.
+  const tops = () => skills.evaluateAll((nodes) => new Set(nodes.map((node) => Math.round(node.getBoundingClientRect().top))).size);
+  assert.equal(await tops(), await skills.count());
+  await view(page, "Tiles");
+  assert.ok((await tops()) < await skills.count());
+  assert.deepEqual(await skills.evaluateAll((nodes) => nodes.filter((node) => [...node.querySelectorAll("*")].some((part) => part.getBoundingClientRect().right > node.getBoundingClientRect().right)).map((node) => node.textContent)), [], "nothing sticks out of its tile, with its Test button and a warning in it");
+  assert.equal(await skills.filter({ hasText: "Loads twice" }).count(), 2);
+  await shot(page, "skills-hub-tiles");
+  await view(page, "List");
 
-  // Search + slide-over Inspector drawer across all 5 tabs
+  // Search, then the panel of the skill it leaves
   await page.keyboard.press("Control+f");
   assert.equal(await page.evaluate(() => document.activeElement?.id), "skills-search");
   await page.keyboard.type("ub-mode");
   await page.locator('#skills-search[aria-busy="false"]').waitFor();
-  assert.equal(await page.locator(".skill-card").count(), 1);
-  await page.getByRole("button", { name: "Skill actions" }).click();
-  await page.getByRole("menuitem", { name: "Turn off all skills" }).click();
+  assert.equal(await skills.count(), 1);
+  await chooseMenu(page, "View", "Turn off all skills");
   await page.getByRole("dialog", { name: "Turn off all skills?" }).waitFor();
   await page.keyboard.press("Escape");
   await page.getByRole("dialog").waitFor({ state: "detached" });
   assert.equal(await page.locator("#skills-search").inputValue(), "ub-mode");
   assert.equal(await page.getByRole("switch", { name: "Toggle ub-mode" }).getAttribute("aria-checked"), "true");
-  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
-  // The first open loads the reader's own file, which waiting for the engine's requests does not cover.
-  await page.locator(".inspector-drawer").waitFor();
-  await page.getByRole("tab", { name: "Raw" }).click();
-  await page.getByRole("tab", { name: "Files" }).click();
-  await page.getByRole("tab", { name: "Agents & Security" }).click();
-  await page.getByRole("tab", { name: "Tags" }).click();
-  await page.getByLabel("Add tag").fill("workflow");
+  const panel = await openItem(page, skills);
+  for (const part of ["says", "check", "files", "agents"]) await openPart(page, part);
+  await openPart(page, "tags");
+  await panel.getByLabel("Add tag").fill("workflow");
   await click(page, "Add tag");
-  await shot(page, "skills-hub-inspector-tags");
-  await page.getByRole("button", { name: "Close inspector" }).click();
-  assert.equal(await page.locator(".inspector-drawer").count(), 0);
+  await panel.getByRole("list", { name: "Tags" }).getByText("workflow").waitFor();
+  await shot(page, "skills-hub-panel-tags");
+  await closeInspector(page);
   assert.equal(await page.locator("#skills-search").inputValue(), "ub-mode");
   await page.locator("#skills-search").fill("");
+  await page.locator('#skills-search[aria-busy="false"]').waitFor();
 
-  // Multi-select batch toolbar: tag, disable, enable, add-to-profile (all asserted)
-  const boxes = page.locator('.skill-card [role="checkbox"]');
-  await boxes.nth(0).click();
-  await boxes.nth(1).click();
-  assert.match(await page.locator(".batch-toolbar").innerText(), /2 selected/);
+  // Several picked: tag, turn off, turn on, add to a profile
+  const bar = page.locator(".batch-toolbar");
+  await view(page, "Select several");
+  for (const n of [0, 1]) await skills.nth(n).getByRole("checkbox").click();
+  assert.match(await bar.innerText(), /2 selected/);
+  await bar.getByRole("button", { name: "Tag", exact: true }).click();
   await page.getByLabel("Batch tag").fill("batch-e2e");
-  await page.locator(".batch-toolbar").getByRole("button", { name: "Add tag" }).click();
+  await page.getByRole("dialog", { name: "Tag what is selected" }).getByRole("button", { name: "Add tag" }).click();
   await idle(page);
-  await page.locator(".batch-toolbar").getByRole("button", { name: "Disable" }).click();
+  const first = skills.nth(0).getByRole("switch");
+  await bar.getByRole("button", { name: "Turn off", exact: true }).click();
   await idle(page);
-  assert.equal(await page.locator('.skill-card button[role="switch"]').nth(0).getAttribute("aria-checked"), "false", "batch Disable turns first selected skill off");
-  await page.locator(".batch-toolbar").getByRole("button", { name: "Enable" }).click();
+  assert.equal(await first.getAttribute("aria-checked"), "false", "Turn off turns the first picked skill off");
+  await bar.getByRole("button", { name: "Turn on", exact: true }).click();
   await idle(page);
-  assert.equal(await page.locator('.skill-card button[role="switch"]').nth(0).getAttribute("aria-checked"), "true", "batch Enable turns first selected skill back on");
-  await page.locator(".batch-toolbar").getByLabel("Target profile for batch add").selectOption("Daily");
-  await page.locator(".batch-toolbar").getByRole("button", { name: "Add to profile" }).click();
+  assert.equal(await first.getAttribute("aria-checked"), "true", "Turn on turns the first picked skill back on");
+  await bar.getByRole("button", { name: "Add to profile" }).click();
+  await page.getByRole("menuitem", { name: "Daily" }).click();
   await idle(page);
-  assert.equal(await page.locator("#messages .error").count(), 0, "batch Add to profile succeeds");
-  await page.locator(".batch-toolbar").getByRole("button", { name: "Clear" }).click();
+  assert.equal(await page.locator("#messages .error").count(), 0, "Add to profile succeeds");
+  await bar.getByRole("button", { name: "Done" }).click();
+  assert.equal(await bar.count(), 0);
 
-  // Switch one agent in the Inspector & test Escape in Inspector + Ctrl+K over open drawer
-  const claudeSwitch = await agentSwitch(page, page.locator('.skill-card[data-skill-key="installed:claude:ub-mode"]'), "Claude");
+  // One agent's own switch, then Escape with the palette over the open panel
+  const ubMode = page.locator('[data-skill-key="installed:claude:ub-mode"]');
+  const claudeSwitch = await agentSwitch(page, ubMode, "Claude");
   for (const checked of ["false", "true"]) {
     await claudeSwitch.click();
     await idle(page);
@@ -3233,17 +3353,25 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   }
   await closeInspector(page);
 
-  await page.locator('.skill-card button[data-focus-key^="skill-inspect:"]').first().click();
-  await idle(page);
-  assert.ok(await page.locator(".inspector-drawer").isVisible());
+  // The approved new Library: the panel stands beside a list that still works, and another row takes its place.
+  await openItem(page, ubMode);
+  const beside = await page.evaluate(() => {
+    const list = document.querySelector(".library-list")!.getBoundingClientRect(), panel = document.querySelector("[data-item-panel]")!.getBoundingClientRect();
+    return list.right <= panel.left + 1 && list.width > 300;
+  });
+  assert.equal(beside, true, "the panel covers none of the list");
+  const tdd = packSkill(page, "matt", "tdd");
+  await openItem(page, tdd);
+  assert.equal(await panelOf(page).count(), 1);
   await page.keyboard.press("Control+k");
   // The dialog opens at once; its results load on first open.
   await page.locator(".command-palette").waitFor();
   await page.keyboard.press("Escape");
-  assert.equal(await page.locator(".command-palette").count(), 0, "Escape closes Command Palette first");
-  assert.ok(await page.locator(".inspector-drawer").isVisible(), "Inspector stays open when palette closes");
+  assert.equal(await page.locator(".command-palette").count(), 0, "Escape closes the palette first");
+  assert.ok(await panelOf(page).isVisible(), "the panel stays open when the palette closes");
   await page.keyboard.press("Escape");
-  assert.equal(await page.locator(".inspector-drawer").count(), 0, "Escape closes Inspector drawer");
+  await panelOf(page).waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => (document.activeElement as HTMLElement).dataset.focusKey), `skill-inspect:${await tdd.getAttribute("data-skill-key")}`, "the keyboard is back on the row");
 
   // Verify tags.json on disk and persistence across restart
   const tagsFile = path.join(root, "packdeck", "tags.json");
@@ -3266,10 +3394,11 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
     const option = node.getBoundingClientRect();
     return option.top >= list.top && option.bottom <= list.bottom;
   }));
-  await page.getByLabel("Command palette search").fill("By agent");
+  await page.getByLabel("Command palette search").fill("Group skills by agent");
+  await page.locator('.command-palette [role="listbox"][aria-busy="false"]').waitFor();
   await page.keyboard.press("Enter");
-  assert.equal(await page.locator(".command-palette").count(), 0);
-  assert.ok(await page.locator(".list").isVisible());
+  await page.locator(".command-palette").waitFor({ state: "detached" });
+  assert.deepEqual((await packs(page)).filter((name) => name === "matt"), ["matt"]);
 
   await quit(t, app1);
 
@@ -3280,7 +3409,7 @@ test("unified Skills hub persists tags across restart, renders Inspector drawer,
   const tagFilter = app2.page.getByLabel("Filter by tag");
   assert.ok(await tagFilter.isVisible());
   await tagFilter.selectOption("workflow");
-  assert.equal(await app2.page.locator(".skill-card").count(), 1);
+  assert.equal(await app2.page.locator("[data-skill-key]").count(), 1);
   await quit(t, app2);
 });
 
@@ -4057,11 +4186,11 @@ test("local view approval, explicit open and CLI withdrawal", { skip: process.pl
   assert.equal(cli("inspect", id).enabled, true);
   await press("navigate");
   await local.getByRole("alert").waitFor();
-  assert.equal(await page.locator(".inspector-drawer").count(), 0);
+  assert.equal(await panelOf(page).count(), 0);
   await press("open");
   await result.waitFor();
   await press("navigate");
-  await page.locator(".inspector-drawer").waitFor();
+  await panelOf(page).waitFor();
   assert.equal(cli("deny", id).approved, false);
   assert.equal(cli("inspect", id).enabled, false);
 });
@@ -4259,10 +4388,10 @@ test("an AI route shows its choice before Send, and a link parser its destinatio
   await form.getByRole("button", { name: "Stage for review" }).waitFor();
 });
 
-// Source: MCP Inspector Check in agent keeps config state separate from Connection not checked, restricts /mcp steps
+// Source: "Check it in your agent" in a tool server's panel keeps config state separate from Connection not checked, restricts /mcp steps
 // to Claude Code and Codex, shows same-name sources and distinct transport guidance, fits 760x560 without container
 // overflow, and writes no files or launches no agent stand-ins while inspecting.
-journey("MCP Inspector Check in agent keeps config state separate from Connection not checked", { timeout: 180_000 + 8 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
+journey("a tool server's panel keeps its state on disk separate from Connection not checked", { timeout: 180_000 + 8 * SHOT_ROOM_MS + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const grokSystem = path.join(root, "grok-system");
@@ -4348,8 +4477,8 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   await page.locator('[data-focus-key="hub-tab:mcp"]').click();
 
   // Stash local-stdio via the real UI switch so disabled-mcp.json contains a Packdeck-stashed entry.
-  const stashToggle = page.getByRole("switch", { name: "Switch MCP server local-stdio" });
-  await stashToggle.waitFor();
+  const stashToggle = page.getByRole("switch", { name: "Toggle tool server local-stdio" });
+  await reveal(page, page.locator('[data-mcp-id="claude-json:mcp:local-stdio"]'));
   await stashToggle.click();
   await idle(page);
 
@@ -4368,12 +4497,9 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.equal(beforeHashes[5][1], null, "approvals.json does not exist before any approval");
 
   const openMcp = async (id: string) => {
-    const closeBtn = page.getByRole("button", { name: "Close inspector" });
-    if (await closeBtn.count()) {
-      await closeBtn.click();
-      await closeBtn.waitFor({ state: "detached" });
-    }
-    await page.locator(`[data-mcp-id="${id}"]`).click();
+    if (await panelOf(page).count()) await closeInspector(page);
+    await openItem(page, page.locator(`[data-mcp-id="${id}"]`));
+    await openPart(page, "connect");
     await page.getByTestId("mcp-check-in-agent").waitFor();
   };
 
@@ -4382,8 +4508,8 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
 
   const assertNoHorizontalOverflow = async (label: string) => {
     const metrics = await page.evaluate(() => {
-      const drawer = document.querySelector(".inspector-drawer");
-      const scroll = document.querySelector(".inspector-drawer .doc-scroll");
+      const drawer = document.querySelector("[data-item-panel]");
+      const scroll = document.querySelector("[data-item-panel] .doc-scroll");
       const section = document.querySelector('[data-testid="mcp-check-in-agent"]');
       const scrollRect = scroll?.getBoundingClientRect();
       const sectionRect = section?.getBoundingClientRect();
@@ -4421,7 +4547,7 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.match(await page.getByTestId("mcp-check-in-agent").innerText(), /Unspecified editors, remote clients, and cloud sessions/);
   const httpTransport = await page.getByTestId("mcp-transport-guidance").innerText();
   assert.match(httpTransport, /HTTP/);
-  assert.equal((await page.getByTestId("mcp-overview").innerText()).includes(secretSentinel), false);
+  assert.equal((await panelOf(page).innerText()).includes(secretSentinel), false);
   for (const theme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme: theme });
     await settled(page);
@@ -4443,13 +4569,9 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   await page.getByTestId("mcp-help-topic:connected").scrollIntoViewIfNeeded();
   await assertNoHorizontalOverflow("light 760x560 help topics open");
   await shot(page, "after-mcp-help-connected-light-760x560");
-  await page.locator('[data-focus-key="mcp-tab:config"]').click();
+  await openPart(page, "says");
   await page.getByTestId("mcp-config").waitFor();
   assert.equal((await page.getByTestId("mcp-config").innerText()).includes(secretSentinel), false);
-  await page.locator('[data-focus-key="mcp-tab:tags"]').click();
-  await page.getByTestId("mcp-tags").waitFor();
-  await page.locator('[data-focus-key="mcp-tab:overview"]').click();
-  await page.getByTestId("mcp-check-in-agent").waitFor();
   await openMcp("claude-json:mcp:docs-http");
   assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
 
@@ -4472,7 +4594,8 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.notEqual(sseTransport, stdioTransport);
 
   const packEchoRow = page.locator('[data-mcp-id]').filter({ hasText: "pack-echo" });
-  await packEchoRow.waitFor();
+  if (await panelOf(page).count()) await closeInspector(page);
+  await reveal(page, packEchoRow);
   const packEchoId = (await packEchoRow.getAttribute("data-mcp-id"))!;
   await openMcp(packEchoId);
   assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Library pack/);
@@ -4482,7 +4605,8 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
 
   const packRefusedRow = page.locator('[data-mcp-id]').filter({ hasText: "pack-refused" });
-  await packRefusedRow.waitFor();
+  if (await panelOf(page).count()) await closeInspector(page);
+  await reveal(page, packRefusedRow);
   const packRefusedId = (await packRefusedRow.getAttribute("data-mcp-id"))!;
   await openMcp(packRefusedId);
   assert.match(await page.getByTestId("mcp-config-scope").innerText(), /Library pack/);
@@ -4712,9 +4836,9 @@ journey("Home gives duplicate, shadowed and plugin explanations room below long 
 
 // Offline harness SVG icons (Copilot, Kimi, OpenCode), live-detected Infinitary harnesses
 // in Sidebar and Settings with plain-English switching and .agents sharing explanations, Grok dedupe mode setting,
-// Skills | Hooks | Subagents hub switcher with Deduplicate banner, Hook Inspector (Overview, hash-bound Approve/Deny,
-// interactive Test Run tab), Agent Inspector Overview, and Ctrl+K integration.
-test("Skills, Hooks, and Agents hub with harness icons, deduplicate, hash-bound hook approval, Test Run, and Agent overview", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+// the Library's Hooks and Subagents with Deduplicate, a hook's panel (a yes for its exact file, taking it back, Try it),
+// a subagent's panel, and Ctrl+K integration.
+test("Hooks and Subagents in the Library: harness icons, deduplicate, a yes for one exact file, Try it, and a subagent's panel", { timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const grokSystem = path.join(root, "grok-system");
@@ -4854,10 +4978,13 @@ if (payload.includes("rm -rf")) {
   await idle(page);
   await page.locator('#nav [data-focus-key="nav:skills"]').click();
 
-  // 3. Hooks tab: library hook Approve/Deny + installed hook interactive Test Run
+  // 3. Hooks: a yes for a pack's hook and taking it back, then Try it on an installed one
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
-  await page.locator(".hook-card").first().waitFor();
+  await page.locator("[data-hook-id]").first().waitFor();
   await page.locator('[data-focus-key^="hook-review:"]').first().click();
+  // The person reads what it runs before the yes, in the panel itself.
+  assert.match(await page.locator('[data-testid="runs-exactly"]').innerText(), /scripts\/check\.mjs/);
+  await openPart(page, "files");
   const hashText = (await page.locator('[data-testid="hook-approval-hash"]').innerText()).trim();
   assert.match(hashText, /^[0-9a-f]{64}$/);
   await page.locator('[data-focus-key="hook-approve"]').click();
@@ -4867,14 +4994,18 @@ if (payload.includes("rm -rf")) {
   await page.locator('[data-focus-key="hook-deny"]').click();
   await idle(page);
   assert.doesNotMatch(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText));
-  await page.locator('[data-focus-key="close-inspector"]').click();
+  await closeInspector(page);
 
   // Snapshot after Approve/Deny (which registers Packdeck's marketplace) so we prove Check trigger itself writes nothing.
   const claudeSettingsBeforePreview = fs.readFileSync(claudeSettingsPath, "utf8");
   const approvalsBeforePreview = fs.readFileSync(approvalsPath, "utf8");
 
+  // A row's heading is short, and its title holds the full name with the event and matcher these hooks differ by.
+  const hookNamed = (...parts: string[]) =>
+    page.locator("[data-hook-id]", { has: page.locator(`button${parts.map((part) => `[title*=${JSON.stringify(part)}]`).join("")}`) }).first();
   // Check trigger preview: PostToolUse Edit|Write against success Write, failure Write, Read, wildcard, regex, if condition, and Antigravity dialect
-  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "Edit|Write" }).first().click();
+  await openItem(page, hookNamed("Edit|Write"));
+  await openPart(page, "when");
   await page.locator('[data-testid="hook-check-trigger"]').waitFor();
   await page.locator("#hook-trigger-event").selectOption("PostToolUse");
   await page.locator("#hook-trigger-tool").fill("Write");
@@ -4887,38 +5018,43 @@ if (payload.includes("rm -rf")) {
   await page.locator("#hook-trigger-tool").fill("Read");
   assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
   assert.match(await page.locator('[data-testid="hook-trigger-matcher-check"]').innerText(), /Read/);
-  await page.locator('[data-focus-key="close-inspector"]').click();
+  await closeInspector(page);
 
-  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "PreToolUse:*:" }).first().click();
+  await openItem(page, hookNamed("PreToolUse:*:"));
+  await openPart(page, "when");
   await page.locator("#hook-trigger-tool").fill("WebFetch");
   assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Match");
-  await page.locator('[data-focus-key="close-inspector"]').click();
+  await closeInspector(page);
 
-  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "mcp__memory__.*" }).first().click();
+  await openItem(page, hookNamed("mcp__memory__.*"));
+  await openPart(page, "when");
   await page.locator("#hook-trigger-tool").fill("mcp__memory__get");
   assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
   await page.locator("#hook-trigger-event").selectOption("PostToolUseFailure");
   assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
-  await page.locator('[data-focus-key="close-inspector"]').click();
+  await closeInspector(page);
 
-  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "format-on-save.mjs" }).filter({ hasText: "PreToolUse:Bash:" }).first().click();
+  await openItem(page, hookNamed("PreToolUse:Bash:", "format-on-save.mjs"));
+  await openPart(page, "when");
   await page.locator('[data-testid="hook-trigger-conditions-check"]').waitFor();
   await page.locator("#hook-trigger-tool").fill("Bash");
   assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
   assert.match(await page.locator('[data-testid="hook-trigger-conditions-check"]').innerText(), /Bash\(rm \*\)/);
   await page.locator("#hook-trigger-tool").fill("Read");
   assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Does not match");
-  await page.locator('[data-focus-key="close-inspector"]').click();
+  await closeInspector(page);
 
-  await page.locator('[data-focus-key^="hook-inspect:"]', { hasText: "PreToolUse:run_command:" }).first().click();
+  await openItem(page, hookNamed("PreToolUse:run_command:"));
+  await openPart(page, "when");
   assert.equal((await page.locator('[data-testid="hook-trigger-status"]').innerText()).trim(), "Not evaluated");
-  await page.locator('[data-focus-key="close-inspector"]').click();
+  await closeInspector(page);
 
   assert.equal(fs.existsSync(triggerMarker), false, "Check trigger never executes the hook script");
   assert.equal(fs.readFileSync(claudeSettingsPath, "utf8"), claudeSettingsBeforePreview, "Check trigger never edits settings.json");
   assert.equal(fs.readFileSync(approvalsPath, "utf8"), approvalsBeforePreview, "Check trigger never edits approvals.json");
 
-  await page.locator(".hook-card", { hasText: "guard.mjs" }).locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first().click();
+  await openItem(page, page.locator("[data-hook-id]", { hasText: "guard.mjs" }).first());
+  await openPart(page, "try");
   await page.locator('[data-testid="hook-preview-hash"]').waitFor();
   const envText = await page.locator('[data-testid="hook-env-list"]').innerText();
   assert.match(envText, /TEST_SECRET_API_KEY/);
@@ -4934,12 +5070,12 @@ if (payload.includes("rm -rf")) {
   assert.match(await page.locator('[data-testid="hook-stderr"]').innerText(), /guard stderr/);
   assert.match(await page.locator('[data-testid="hook-scratch-diff"]').innerText(), /hook-audit\.txt/);
   assert.doesNotMatch(fs.readFileSync(approvalsPath, "utf8"), new RegExp(hashText), "Test Run never writes approvals.json");
-  await page.locator('[data-focus-key="close-inspector"]').click();
+  await closeInspector(page);
 
-  // 4. Subagents tab & Agent Overview Inspector + Ctrl+K Command Palette
+  // 4. A subagent's panel, from its row and from Ctrl+K
   await page.locator('[data-focus-key="hub-tab:agents"]').click();
-  await page.locator(".agent-card").first().waitFor();
-  await page.locator('[data-focus-key^="agent-inspect:"]', { hasText: "code-reviewer" }).click();
+  await openItem(page, page.locator("[data-agent-id]", { hasText: "code-reviewer" }));
+  for (const part of ["says", "setup"]) await openPart(page, part);
   await page.locator('[data-testid="agent-raw-prompt"]').waitFor();
   assert.match(await page.locator('[data-testid="agent-model"]').innerText(), /claude-sonnet-4-5/);
   assert.match(await page.locator('[data-testid="agent-tools"]').innerText(), /Read/);
@@ -4950,7 +5086,8 @@ if (payload.includes("rm -rf")) {
   await page.keyboard.press("Control+k");
   await page.getByLabel("Command palette search").fill("security-auditor");
   await page.locator('.command-palette [role="option"]', { hasText: "security-auditor" }).first().click();
-  await page.locator('[data-testid="agent-overview"]').waitFor();
+  await panelOf(page).getByRole("heading", { level: 2, name: "security-auditor", exact: true }).waitFor();
+  await openPart(page, "setup");
   assert.match(await page.locator('[data-testid="agent-model"]').innerText(), /grok-code/);
   await page.locator('[data-focus-key="close-inspector"]').click();
 });
@@ -4983,7 +5120,7 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   await page.locator('[data-focus-key="nav:skills"]').click();
   await page.locator('[data-focus-key="hub-tab:commands"]').click();
   const library = page.locator('[data-command-id="library:review-tools:.:commands/check-tests.md"]');
-  const toggle = page.getByRole("switch", { name: "Switch command /review-patch" });
+  const toggle = page.getByRole("switch", { name: "Toggle command /review-patch" });
   await toggle.waitFor();
   await library.waitFor();
   await shot(page, "native-commands");
@@ -4995,7 +5132,7 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   await toggle.waitFor({ state: "detached" });
   assert.ok(await library.isVisible());
   await agent.selectOption("all");
-  await page.keyboard.press("Escape");
+  await click(page, "Close filters");
   assert.equal(await page.locator('[data-command-id="codex:command:branch-summary.md"]').count(), 0);
   await toggle.click();
   await idle(page);
@@ -5004,13 +5141,12 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   await idle(page);
   assert.equal(fs.existsSync(review), true);
 
-  await library.click();
-  const overview = page.getByTestId("command-overview");
-  await overview.waitFor();
-  await shot(page, "native-command-inspector");
-  assert.match(await overview.innerText(), /Loaded by: Claude Code/);
-  assert.doesNotMatch(await overview.innerText(), /Codex|Antigravity/);
-  await page.getByRole("button", { name: "Close inspector" }).click();
+  await openItem(page, library);
+  const agents = await openPart(page, "agents");
+  await shot(page, "native-command-panel");
+  assert.match(await agents.innerText(), /Loaded by Claude Code/);
+  assert.doesNotMatch(await agents.innerText(), /Codex|Antigravity/);
+  await closeInspector(page);
 
   await page.locator('[data-focus-key="open-palette"]').click();
   const search = page.getByLabel("Command palette search");
@@ -5042,7 +5178,7 @@ journey("Commands exposes native file controls, not retired Codex prompts", { ti
   await quit(t, app);
 });
 
-test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawer", { timeout: 240_000 + QUIT_ROOM_MS }, async (t) => {
+test("Test in terminal starts from a skill's row, its panel and a subagent's panel", { timeout: 240_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const bin = programFolder(root);
@@ -5073,7 +5209,7 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
   await page.locator('#nav [data-focus-key="nav:skills"]').click();
   await idle(page);
 
-  // 1. Skill card "Test in terminal" opens dialog with all 8 harness CLIs
+  // 1. "Test in terminal" on a skill's row opens the dialog with all 8 harness CLIs
   const skillCardBtn = page.locator('[data-focus-key^="skill-terminal:"][aria-label="Test ub-mode in terminal"]').first();
   await skillCardBtn.waitFor();
   await skillCardBtn.click();
@@ -5146,17 +5282,17 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
     await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
   }
 
-  // 4. Skill Inspector drawer exposes Test in terminal and stays open when dialog closes via Escape
+  // 4. A skill's panel offers it too, and stays open when Escape closes the dialog
   await page.locator('[data-focus-key^="skill-inspect:"][title="ub-mode"]').first().click();
   await page.locator('[data-testid="inspector-test-terminal"]').waitFor();
   await page.locator('[data-testid="inspector-test-terminal"]').click();
   await page.locator('[data-testid="terminal-launch-dialog"]').waitFor();
   await page.keyboard.press("Escape");
   await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
-  assert.equal(await page.locator(".inspector-drawer").isVisible(), true);
+  assert.equal(await panelOf(page).isVisible(), true);
   await page.locator('[data-focus-key="close-inspector"]').click();
 
-  // 5. Agent card and Agent Inspector drawer also expose Test in terminal
+  // 5. So do a subagent's row and panel
   await page.locator('[data-focus-key="hub-tab:agents"]').click();
   await page.locator('[data-focus-key^="agent-terminal:"]').first().waitFor();
   await page.locator('[data-focus-key^="agent-inspect:"][title="code-reviewer"]').first().click();
@@ -5878,7 +6014,7 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   write(settings, JSON.stringify(config));
   const app = await launch(root, env);
   const { page } = app;
-  const reach = page.getByRole("region", { name: "Capability reach" });
+  const reach = page.getByLabel("Capability reach", { exact: true });
   await tab(page, "Library");
   await page.click("#open-add");
   await page.locator("#input-source").fill(pack);
@@ -5896,12 +6032,12 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   await addDialog.waitFor({ state: "detached" });
   await page.locator('[data-focus-key="nav:skills"]').click();
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
-  const openTest = page.locator('[data-focus-key^="hook-test-open:"][data-focus-key*="claude"]').first();
-  await openTest.click();
-  await page.getByRole("tab", { name: "Overview", exact: true }).click();
+  const guardHook = page.locator("[data-hook-id]", { hasText: "guard.mjs" });
+  await openItem(page, guardHook);
+  await openPart(page, "check");
   await reach.getByText("Hook events: PreToolUse.", { exact: true }).waitFor();
-  await shot(page, "after-hook-overview");
-  await page.getByRole("tab", { name: "Test Run", exact: true }).click();
+  await shot(page, "after-hook-check");
+  await openPart(page, "try");
   const guardrails = page.getByRole("region", { name: "Saved guardrails" });
   const name = guardrails.getByLabel("Guardrail name");
   const expectation = guardrails.getByLabel("Expected decision");
@@ -5921,8 +6057,9 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
     await guardrails.getByText(`${title} · Expect ${expect}`, { exact: true }).waitFor();
   }
   assert.equal(fs.existsSync(marker), false, "saving cases never runs the hook");
-  await page.getByRole("button", { name: "Close inspector" }).click();
-  await openTest.click();
+  await closeInspector(page);
+  await openItem(page, guardHook);
+  await openPart(page, "try");
   await guardrails.getByText("Inspect branch · Expect allow", { exact: true }).waitFor();
   await guardrails.getByText("Block force push · Expect deny", { exact: true }).waitFor();
   await preview.click();
@@ -5951,21 +6088,24 @@ process.exit(payload.tool_input?.command === "git push --force" ? 2 : 0);
   await results.getByText("Fail", { exact: true }).waitFor();
   await results.scrollIntoViewIfNeeded();
   await shot(page, "after-guardrail-regression");
-  await page.getByRole("button", { name: "Close inspector" }).click();
+  await closeInspector(page);
 
   await page.locator('[data-focus-key="hub-tab:skills"]').click();
-  await page.getByRole("button", { name: "issue-review", exact: true }).first().click();
-  const binding = page.getByRole("region", { name: "Skill agent binding" });
+  await openItem(page, page.locator('[data-skill-key="installed:claude:issue-review"]'));
+  await openPart(page, "check");
+  const binding = page.getByRole("group", { name: "Skill agent binding" });
   await binding.getByText("Explore", { exact: true }).waitFor();
   await shot(page, "after-skill-binding");
-  await page.getByRole("button", { name: "Close inspector" }).click();
-  await page.getByRole("button", { name: "ub-mode", exact: true }).first().click();
+  await closeInspector(page);
+  await openItem(page, page.locator('[data-skill-key="installed:claude:ub-mode"]'));
+  await openPart(page, "check");
   await reach.waitFor();
   assert.equal(await binding.count(), 0);
   assert.equal(await reach.getByText("Combined risk.", { exact: true }).count(), 0);
-  await page.getByRole("button", { name: "Close inspector" }).click();
+  await closeInspector(page);
   await page.locator('[data-focus-key="hub-tab:mcp"]').click();
-  await page.locator('[data-mcp-id]', { hasText: "hostedIssues" }).first().click();
+  await openItem(page, page.locator("[data-mcp-id]", { hasText: "hostedIssues" }));
+  await openPart(page, "check");
   await reach.getByText("Combined risk.", { exact: true }).waitFor();
   assert.doesNotMatch(await reach.innerText(), /ISSUE_TRACKER_TOKEN/);
   await shot(page, "after-mcp-reach");
@@ -6189,7 +6329,7 @@ test("after the engine stops, and after changes that do not fit, the panel gets 
   helperSkill(place("written-while-stopped"), "written-while-stopped", 1);
   fs.rmSync(place("helper-3"), { recursive: true });
   await page.locator("#skills-search").fill("written-while-stopped");
-  await click(page, "Refresh");
+  await view(page, "Refresh");
   await row("written-while-stopped").waitFor();
   const restarted = await read("after the engine stopped");
   // The first engine can still answer a refresh before it is stopped.
