@@ -12,3 +12,15 @@ export function onAnotherDisk(t: TestContext, folder: string): void {
     rename(from, to);
   });
 }
+
+// Has a folder on a disk that ignores case, as disks on Windows and macOS do, as far as looking for a name goes: what is
+// there under the same name in another case is found.
+export function ignoresCase(t: TestContext, folder: string): void {
+  const lstat = fs.lstatSync;
+  t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
+    const beside = path.dirname(file);
+    const found = !file.startsWith(folder + path.sep) || lstat(file, { throwIfNoEntry: false }) || !fs.existsSync(beside)
+      ? undefined : fs.readdirSync(beside).find((name) => name.toLowerCase() === path.basename(file).toLowerCase());
+    return lstat(found ? path.join(beside, found) : file, options);
+  });
+}

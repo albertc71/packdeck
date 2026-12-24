@@ -121,10 +121,70 @@ function unreadableDetailIn(file: string): string | undefined {
   return first && `Packdeck could not read ${first.file} (${first.why})${others.length ? ` and ${others.length} more` : ""}`;
 }
 
-function copyTree(from: string, to: string, errorOnExist = true): void {
-  // The filter keeps Node from copying folders in C++, where on some versions, such as 22.18, a folder it cannot open or
-  // create ends the whole process instead of throwing, so nothing would be undone.
-  fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist, filter: () => true });
+function copyTree(from: string, to: string): void {
+  fs.cpSync(from, to, {
+    recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true,
+    // With a filter Node does not copy folders in C++, where on some versions, such as 22.18, a folder it cannot open or
+    // create ends the whole process instead of throwing, so nothing would be undone.
+    filter: (source, copy) => {
+      const info = fs.lstatSync(source);
+      if (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink()) throw new Error(`${source} is not a plain file`);
+      // On a disk that ignores case, some versions of Node, such as 22.18, merge two folders whose names differ in case only.
+      if (fs.lstatSync(copy, { throwIfNoEntry: false })) throw new Error(`${source} and something beside it have the same name on the other disk, which may ignore case`);
+      return true;
+    },
+  });
+}
+
+// A copy keeps the modes of what it copies, and outside Windows nothing can be removed from a read-only folder.
+function removeMoved(target: string, beforeRetry?: (error: unknown) => void): void {
+  const open = (file: string): void => {
+    const info = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!info?.isDirectory()) return;
+    if ((info.mode & 0o700) !== 0o700) fs.chmodSync(file, info.mode | 0o700);
+    for (const name of fs.readdirSync(file)) open(path.join(file, name));
+  };
+  open(target);
+  removeTree(target, true, beforeRetry);
+}
+
+interface DiskCopy {
+  name: string;
+  confirm: () => void;
+  verify: (copy: string) => void;
+  record?: { save: () => void; undo: () => void };
+  explain?: (error: unknown) => unknown;
+}
+
+// Stands in for a rename between two disks, up to the removal of the original. The copy is made under a hidden name beside
+// its place and takes the place as the last step, so an undo removes only what Packdeck wrote, whatever someone else put
+// at the place meanwhile. When the undo itself fails, the error names the copy that is left.
+function copyToOtherDisk(home: string, from: string, to: string, { name, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
+  const staged = path.join(path.dirname(to), `.packdeck-move-${randomUUID()}`);
+  let recorded = false;
+  let made: string | null = null;
+  try {
+    confirm();
+    try {
+      copyTree(from, staged);
+    } finally {
+      made = entityIdentity(staged);
+    }
+    verify(staged);
+    record?.save();
+    recorded = true;
+    confirm();
+    // A rename would replace a file or an empty folder without a word.
+    if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} already exists`);
+    fs.renameSync(staged, to);
+  } catch (error) {
+    undoOrReport(explain(error), `Packdeck could not clean up its copy of ${name}. Check ${staged}.`, () => {
+      if (recorded) record?.undo();
+      if (entityIdentity(staged) !== made) throw new PackdeckError(`${staged} was moved or replaced`);
+      removeMoved(staged);
+      pruneEmptyDirs(path.dirname(to), path.join(home, "disabled"));
+    });
+  }
 }
 
 // Called before a folder is copied to another disk. check throws once that folder or one above it is another one, or it
@@ -310,39 +370,21 @@ export function quarantineSkill(
       pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
       throw SkillStaysOnError.withCode("RUNTIME_ERROR", `${unreadable}, so it could not copy the skill's folder to ${path.join(home, "disabled")}, which is on another disk`);
     }
-    checkWriteRoute(quarantinePath);
-    checkFree();
-    confirm();
-    let copy: ReturnType<typeof switchRoutes> | undefined;
-    const confirmCopy = () => copy?.confirm(quarantinePath, skill.name, "folder");
-    let recorded = false;
-    try {
-      const source = asCopied(skill.directory);
-      try {
-        copyTree(skill.directory, quarantinePath);
-      } finally {
-        // A copy that stopped part way, as on a full disk, is removed below like one that does not match.
-        if (fs.existsSync(quarantinePath)) copy = switchRoutes(quarantinePath);
-      }
-      if (!sha256 || hashSkill(quarantinePath) !== sha256) {
-        throw new PackdeckError(`Quarantine copy verification failed for ${skill.name}; original folder left intact`);
-      }
-      saveQuarantine(home, [...manifest, entry]);
-      recorded = true;
-      confirmCopy();
-      confirm();
-      source.check();
-    } catch (error) {
-      undoOrReport(error, `Packdeck could not clean up the copy of ${skill.name}. Check ${quarantinePath}.`, () => {
-        if (recorded) saveQuarantine(home, manifest);
-        confirmCopy();
-        removeTree(quarantinePath, true, confirmCopy);
-        pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
-      });
-    }
+    copyToOtherDisk(home, skill.directory, quarantinePath, {
+      name: skill.name,
+      confirm: () => {
+        checkWriteRoute(quarantinePath);
+        checkFree();
+        confirm();
+      },
+      verify: (copy) => {
+        if (!sha256 || hashSkill(copy) !== sha256) throw new PackdeckError(`Quarantine copy verification failed for ${skill.name}; original folder left intact`);
+      },
+      record: { save: () => saveQuarantine(home, [...manifest, entry]), undo: () => saveQuarantine(home, manifest) },
+    });
     let firstFailure: unknown;
     try {
-      removeTree(skill.directory, true, (error) => {
+      removeMoved(skill.directory, (error) => {
         firstFailure = error;
         confirm();
       });
@@ -903,45 +945,23 @@ function makeParent(name: string, file: string): void {
   }
 }
 
-// Stands in for a rename between two disks, up to the removal of the original. When any of it fails, nothing of the copy
-// stays, so the next try finds the place free.
-function copyEntity(
-  home: string,
-  entry: EntityQuarantineEntry,
-  from: string,
-  to: string,
-  confirm: () => void,
-  record?: { save: () => void; undo: () => void },
-): void {
-  let copy: string | null | undefined;
-  try {
-    const unreadable = unreadableDetailIn(from);
-    if (unreadable) throw new PackdeckError(`Cannot switch ${entry.name}: ${unreadable}, so it could not copy ${path.basename(from)} to ${path.dirname(to)}, which is on another disk`);
-    confirm();
-    // A folder is made before it is filled, so that the place is Packdeck's own when an undo clears it.
-    if (entry.isDirectory) fs.mkdirSync(to);
-    else fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
-    copy = entityIdentity(to);
-    if (entry.isDirectory) {
-      // On newer versions of Node, such as 24.24, errorOnExist refuses the folder made above. Without it a file someone
-      // put there meanwhile is passed over, which the digest below sees.
-      copyTree(from, to, false);
-      fs.chmodSync(to, fs.statSync(from).mode);
-    }
-    if (entry.sha256 && (entry.isDirectory ? hashSkill(to) : hashFile(to)) !== entry.sha256) {
-      throw new PackdeckError(`Cannot switch ${entry.name}: its copy at ${to} does not match ${from}, which is left as it was`);
-    }
-    record?.save();
-  } catch (error) {
-    undoOrReport(entitySwitchError(entry.name, error), `Packdeck could not clean up the copy of ${entry.name}. Check ${to}.`, () => {
-      record?.undo();
-      if (copy !== undefined) {
-        if (entityIdentity(to) !== copy) throw new PackdeckError(`${to} changed while it was being copied`);
-        removeTree(to, true);
+function copyEntity(home: string, entry: EntityQuarantineEntry, from: string, to: string, confirm: () => void, record?: DiskCopy["record"]): void {
+  copyToOtherDisk(home, from, to, {
+    name: entry.name,
+    confirm,
+    record,
+    verify: (copy) => {
+      if (entry.sha256 && (entry.isDirectory ? hashSkill(copy) : hashFile(copy)) !== entry.sha256) {
+        throw new PackdeckError(`Cannot switch ${entry.name}: its copy does not match ${from}, which is left as it was`);
       }
-      pruneEmptyDirs(path.dirname(to), path.join(home, "disabled"));
-    });
-  }
+    },
+    explain: (error) => {
+      const unreadable = error instanceof PackdeckError ? undefined : unreadableDetailIn(from);
+      return entitySwitchError(entry.name, unreadable
+        ? new Error(`${unreadable}, so it could not copy ${path.basename(from)} to ${path.dirname(to)}, which is on another disk`, { cause: error })
+        : error);
+    },
+  });
 }
 
 export interface QuarantineEntityInput {
@@ -1112,20 +1132,12 @@ export function quarantineEntity(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "EXDEV") throw error;
-    let recorded = false;
     copyEntity(home, entry, target, quarantinePath, confirm, {
-      save: () => {
-        saveEntityQuarantine(home, [...manifest, entry]);
-        recorded = true;
-        confirmTarget();
-      },
-      undo: () => {
-        if (recorded) saveEntityQuarantine(home, manifest);
-      },
+      save: () => saveEntityQuarantine(home, [...manifest, entry]),
+      undo: () => saveEntityQuarantine(home, manifest),
     });
     try {
-      if (isDirectory) removeTree(target, true);
-      else fs.unlinkSync(target);
+      removeMoved(target);
     } catch (removeError) {
       throw new PackdeckError(
         `${input.name} is recorded as switched off at ${quarantinePath}, but removal of ${target} did not finish: ${removeError instanceof Error ? removeError.message : String(removeError)}`,
@@ -1200,8 +1212,7 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EXDEV") throw error;
       copyEntity(home, entry, entry.quarantinePath, entry.originalPath, () => assertEntityRestoreRoute(entry, allowRoots));
-      if (entry.isDirectory) removeTree(entry.quarantinePath, true);
-      else fs.rmSync(entry.quarantinePath, { force: true });
+      removeMoved(entry.quarantinePath);
     }
   }
   const remaining = loadEntityQuarantine(home).filter((item) => !(item.entityKind === entry.entityKind && item.id === entry.id));
