@@ -398,7 +398,8 @@ test("another pack can be added to a profile holding skills of an added Agent wh
 // profile."
 // Daily holds the skills in places, the whole pack handbook and one skill of house-rules, and Claude Code's record of its
 // plugin lets the crew read the copies.
-function dailyWithPacks(t: TestContext) {
+// whole: Daily holds Claude Code's folder whole instead of naming its two skills.
+function dailyWithPacks(t: TestContext, whole = false) {
   const base = setup(t);
   const { root, homes, engine, skill } = base;
   const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
@@ -410,7 +411,8 @@ function dailyWithPacks(t: TestContext) {
   }
   engine.scan();
   engine.createProfile("Daily");
-  for (const name of places.keys()) engine.addToProfile("Daily", "installed:claude", name, name);
+  if (whole) engine.addToProfile("Daily", "installed:claude");
+  else for (const name of places.keys()) engine.addToProfile("Daily", "installed:claude", name, name);
   engine.addToProfile("Daily", "handbook");
   engine.addToProfile("Daily", "house-rules", "pull-requests");
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
@@ -472,14 +474,16 @@ test("whatever has become of the installed skills of a profile that is on, the c
 });
 
 // Intent: "Updating or adding again a pack never leaves a profile holding two different skills under one name because its
-// installed one was gone at that moment, whether the profile is on or off."
-// Bounded check of one rule on the real engine: whatever has become of the two installed skills a profile names, a pack it
-// holds is updated or added again exactly when it brings neither name, and a refusal leaves the library as it was. For
-// every pair of ways two skills can go, before and after a scan, and while Packdeck's record of the skills' own folder is
-// lost with the pack's: by an update with the profile off, as Packdeck asks of every update, and by either way to add a pack
-// whose library folder was lost, with the profile off and on.
-test("whatever has become of the installed skills a profile names, a pack it holds can be updated and added again unless it then brings one of those names, whether the profile is on or off", { skip: readsEverything }, async (t) => {
-  const { root, homes, engine, skill, published, places, bringing } = dailyWithPacks(t);
+// installed one was gone at that moment, whether the profile is on or off", and "when a profile holds an installed skill
+// folder whole and one of its skills goes missing, that skill's name stays taken until it is removed from the profile, so no
+// pack can bring a second skill under it, also after a scan".
+// Bounded check of one rule on the real engine: whatever has become of two installed skills a profile names, or has in a
+// folder it holds whole, a pack it holds is updated or added again exactly when it brings neither name, and a refusal
+// leaves the library as it was. For both ways to hold them, every pair of ways two skills can go, before and after a scan,
+// and while Packdeck's record of the skills' own folder is lost with the pack's: by an update with the profile off, as
+// Packdeck asks of every update, and by either way to add a pack whose library folder was lost, with the profile off and on.
+for (const whole of [false, true]) test(`whatever has become of the installed skills ${whole ? "of a folder a profile holds whole" : "a profile names"}, a pack it holds can be updated and added again unless it then brings one of those names, whether the profile is on or off`, { skip: readsEverything }, async (t) => {
+  const { root, homes, engine, skill, published, places, bringing } = dailyWithPacks(t, whole);
   const { put, go, pairs } = movable(t, root, skill, places);
   engine.setPackUpdates(true);
   const source = path.join(root, "handbook");
@@ -537,9 +541,8 @@ test("whatever has become of the installed skills a profile names, a pack it hol
   assert.equal(version, pairs.length * (3 * 3 + 2 * 3));
 });
 
-// The same intent for the skill folder of an Agent the person added, which Packdeck goes without while it is missing or a
-// link, and whose other skills it still lists while one became a link. A profile that holds the folder whole names no
-// skill of it, so there only the skills Packdeck still lists keep their names.
+// The same intents for the skill folder of an Agent the person added, which Packdeck goes without while it is missing or a
+// link, and whose other skills it still lists while one became a link.
 test("a pack that brings the name of a skill in an added Agent's folder is refused while the folder, or another skill in it, is missing or a link, whether the profile is on or off", async (t) => {
   for (const whole of [false, true]) for (const on of [false, true]) {
     const { root, homes, engine, skill } = setup(t);
@@ -557,7 +560,7 @@ test("a pack that brings the name of a skill in an added Agent's folder is refus
     if (on) engine.on("Daily");
     skill(path.join(source, "skills", "release-notes"), "release-notes");
     const files = fs.readdirSync(path.join(copy, "files", "skills"));
-    for (const place of [path.join(skills, "sql-tuning"), ...(whole ? [] : [skills])]) for (const became of ["missing", "a link"]) for (const scanned of [false, true]) {
+    for (const place of [path.join(skills, "sql-tuning"), skills]) for (const became of ["missing", "a link"]) for (const scanned of [false, true]) {
       const label = `${place} ${became}, ${scanned ? "scanned" : "not scanned"}, Daily ${on ? "on" : "off"} and holding ${whole ? "the whole folder" : "one skill"}`;
       fs.renameSync(place, elsewhere);
       if (became === "a link") link(elsewhere, place);
@@ -758,4 +761,121 @@ test("after the whole library was lost, each pack of a profile that is on can be
       ["lost-pack", "standup", "Daily holds it from installed:custom-team, but Packdeck could not find or open that pack in the library."],
     ],
   });
+});
+
+// Intent: "When a profile holds an installed skill folder whole and one of its skills goes missing, that skill's name stays
+// taken until it is removed from the profile", with the way to remove it that the choice of this asked for.
+test("a skill gone from a folder a profile holds whole keeps its name there until the profile lets it go or stops holding the folder", (t) => {
+  const { root, homes, engine, skill } = setup(t);
+  const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  skill(path.join(claude, "sql-tuning"), "sql-tuning");
+  const notes = path.join(root, "notes");
+  skill(path.join(notes, "skills", "release-notes"), "release-notes");
+  engine.add(notes);
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:claude");
+  // Comes to the folder after the profile took it.
+  skill(path.join(claude, "release-notes"), "release-notes");
+  engine.scan();
+  const kept = () => engine.status().goneNames.map(({ profile, name }) => `${profile}: ${name}`).sort();
+  const refused = (profile: string) => ({
+    message: `${profile} already holds a skill named release-notes. release-notes is gone from ${claude}, which ${profile} holds whole; remove release-notes from ${profile} to free the name`,
+  });
+  assert.deepEqual(kept(), []);
+
+  fs.rmSync(path.join(claude, "release-notes"), { recursive: true });
+  engine.scan();
+  engine.scan();
+  assert.deepEqual(kept(), ["Daily: release-notes"]);
+  assert.throws(() => engine.addToProfile("Daily", "notes"), refused("Daily"));
+  // A skill the folder still has is held with the folder, so it cannot be let go.
+  assert.throws(() => engine.removeFromProfile("Daily", "installed:claude", "sql-tuning"), /does not contain that member/);
+
+  engine.duplicateProfile("Daily", "Review");
+  engine.renameProfile("Daily", "Work");
+  assert.deepEqual(kept(), ["Review: release-notes", "Work: release-notes"]);
+  assert.throws(() => engine.addToProfile("Work", "notes"), refused("Work"));
+
+  assert.deepEqual(engine.removeFromProfile("Work", "installed:claude", "release-notes").report.effects, [
+    `Work no longer keeps the name release-notes. A skill of that name put back in ${claude} is part of the profile again`,
+  ]);
+  assert.deepEqual(kept(), ["Review: release-notes"]);
+  engine.addToProfile("Work", "notes");
+  assert.throws(() => engine.addToProfile("Review", "notes"), refused("Review"));
+
+  engine.removeFromProfile("Review", "installed:claude");
+  engine.addToProfile("Review", "installed:claude");
+  assert.deepEqual(kept(), []);
+  engine.addToProfile("Review", "notes");
+
+  // A new profile under a deleted one's name starts with the folder as it is now.
+  fs.rmSync(path.join(claude, "sql-tuning"), { recursive: true });
+  engine.scan();
+  assert.deepEqual(kept(), ["Review: sql-tuning", "Work: sql-tuning"]);
+  engine.deleteProfile("Work");
+  engine.createProfile("Work");
+  engine.addToProfile("Work", "installed:claude");
+  assert.deepEqual(kept(), ["Review: sql-tuning"]);
+});
+
+// The same intent for a profile that held the folder before Packdeck kept names, which has none saved.
+test("a profile saved before names were kept keeps the name of a skill the folder had at the last scan", (t) => {
+  const { homes, engine, skill } = setup(t);
+  const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  for (const name of ["release-notes", "sql-tuning"]) skill(path.join(claude, name), name);
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:claude");
+  fs.rmSync(path.join(homes.packdeck, "held-names.json"));
+  fs.rmSync(path.join(claude, "release-notes"), { recursive: true });
+  engine.scan();
+  assert.deepEqual(engine.status().goneNames, [{ profile: "Daily", packId: "installed:claude", name: "release-notes" }]);
+});
+
+// Intent: "The same clash also comes from putting such a skill in the folder by hand", which this does not stop: deleting
+// the copy put there stays the way out of it.
+test("a skill put by hand into a folder a profile holds whole, under a name its pack has, leaves no name behind once deleted", (t) => {
+  const { root, homes, engine, skill } = setup(t);
+  const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  skill(path.join(claude, "sql-tuning"), "sql-tuning");
+  const source = path.join(root, "handbook");
+  skill(path.join(source, "skills", "api-design"), "api-design");
+  engine.add(source);
+  engine.scan();
+  engine.setPackUpdates(true);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:claude");
+  engine.addToProfile("Daily", "handbook");
+  skill(path.join(claude, "api-design"), "api-design");
+  engine.scan();
+  fs.rmSync(path.join(claude, "api-design"), { recursive: true });
+  engine.scan();
+  assert.deepEqual(engine.status().goneNames, []);
+  fs.writeFileSync(path.join(source, "skills", "api-design", "SKILL.md"), `${text("api-design")}Second version.\n`);
+  return engine.update("handbook");
+});
+
+// Intent: "that skill's name stays taken until it is removed from the profile, so no pack can bring a second skill under
+// it": a profile file brought from another computer can add a pack to a profile of this one.
+test("an imported profile file cannot add a pack under a name kept for a folder held whole", (t) => {
+  const { root, homes, engine, skill } = setup(t);
+  const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  skill(path.join(claude, "release-notes"), "release-notes");
+  const notes = path.join(root, "notes");
+  skill(path.join(notes, "skills", "release-notes"), "release-notes");
+  engine.add(notes);
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:claude");
+  engine.createProfile("Shared");
+  engine.addToProfile("Shared", "notes");
+  const file = JSON.parse(engine.exportProfiles({ profiles: ["Shared"] }).json);
+  file.profiles[0].name = "Daily";
+  fs.rmSync(path.join(claude, "release-notes"), { recursive: true });
+  engine.scan();
+
+  const preview = engine.previewProfileImport(file);
+  assert.deepEqual(preview.blockedProfiles, ["Daily"]);
+  assert.match(preview.warnings.join("\n"), /Daily already holds a skill named release-notes/);
 });

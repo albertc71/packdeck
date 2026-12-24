@@ -218,7 +218,124 @@ export function profilesVersion(home: string): string | null {
 }
 
 export function saveProfiles(home: string, profiles: Profile[], confirm?: () => void): void {
-  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n", confirm);
+  let before: Profile[] = [];
+  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n", () => {
+    confirm?.();
+    // Read only where a whole folder is held, and after confirm, which words its own refusal of a file it cannot read.
+    if (profiles.some((profile) => wholeFolders(profile).length > 0)) before = loadProfiles(home);
+  });
+  beginHolds(home, before, profiles);
+}
+
+// The skill names a profile has seen in an installed folder it holds whole. A scan drops a gone skill from the folder's
+// record, so this is what keeps its name taken. It lies outside the library, so a lost library keeps it.
+export interface HeldNames {
+  profile: string;
+  packId: string;
+  names: string[];
+}
+
+export function loadHeldNames(home: string): HeldNames[] {
+  return readJson<HeldNames[]>(path.join(home, "held-names.json")) ?? [];
+}
+
+function saveHeldNames(home: string, held: HeldNames[]): void {
+  atomicWrite(path.join(home, "held-names.json"), JSON.stringify(held, null, 2) + "\n");
+}
+
+function wholeFolders(profile: Profile): string[] {
+  return profile.members.filter((member) => isWholePackMember(member) && member.packId.startsWith("installed:")).map((member) => member.packId);
+}
+
+// The folder's record as the last scan wrote it. loadPacks would leave out skills it cannot reach now.
+function recordedSkills(home: string, packId: string): SkillRecord[] {
+  const file = path.join(packDir(home, packId), "pack.json");
+  return routeLeaf(file, libraryRoot(home))?.isFile() ? (readJson<PackRecord>(file)?.skills ?? []) : [];
+}
+
+// A folder skill under a name the profile also takes from a library pack is a clash already made. It is not remembered,
+// so that deleting that copy ends the clash.
+function rememberNames(names: string[], skills: SkillRecord[], profile: Profile, packs: PackRecord[]): string[] {
+  const library = new Set(profile.members.flatMap((member) => {
+    if (!isSkillMember(member) || member.packId.startsWith("installed:")) return [];
+    const taken = member.skillName === undefined ? (packs.find((pack) => pack.id === member.packId)?.skills.map((skill) => skill.name) ?? []) : [member.skillName];
+    return taken.map(skillLinkName);
+  }));
+  const next = new Set(names);
+  for (const skill of skills) {
+    // An unreadable skill is listed under its last recorded name or its folder's, neither of them read from it now.
+    if (skill.unreadable) continue;
+    if (library.has(skillLinkName(skill.name))) next.delete(skill.name);
+    else next.add(skill.name);
+  }
+  return [...next].sort();
+}
+
+// A hold that begins starts from what the folder has then, so no name comes back from an earlier hold.
+function beginHolds(home: string, before: Profile[], after: Profile[]): void {
+  const begun = after.flatMap((profile) => {
+    const earlier = before.find((item) => item.name === profile.name);
+    const had = new Set(earlier ? wholeFolders(earlier) : []);
+    return wholeFolders(profile).filter((packId) => !had.has(packId)).map((packId) => ({ profile, packId }));
+  });
+  if (begun.length === 0) return;
+  const packs = loadPacks(home);
+  const held = loadHeldNames(home).filter((entry) => !begun.some((hold) => hold.profile.name === entry.profile && hold.packId === entry.packId));
+  saveHeldNames(home, [...held, ...begun.map(({ profile, packId }) =>
+    ({ profile: profile.name, packId, names: rememberNames([], recordedSkills(home, packId), profile, packs) }))]);
+}
+
+// Called before a scan replaces a folder's record with what it found.
+function followHeldNames(home: string, packId: string, found: SkillRecord[]): void {
+  const holders = loadProfiles(home).filter((profile) => wholeFolders(profile).includes(packId));
+  if (holders.length === 0) return;
+  const held = loadHeldNames(home);
+  const packs = loadPacks(home);
+  let changed = false;
+  for (const profile of holders) {
+    let entry = held.find((item) => item.profile === profile.name && item.packId === packId);
+    // A hold made before names were kept starts from the last scan's record too.
+    const names = rememberNames(entry?.names ?? [], entry ? found : [...recordedSkills(home, packId), ...found], profile, packs);
+    if (entry && JSON.stringify(entry.names) === JSON.stringify(names)) continue;
+    if (!entry) held.push((entry = { profile: profile.name, packId, names }));
+    entry.names = names;
+    changed = true;
+  }
+  if (changed) saveHeldNames(home, held);
+}
+
+// A renamed or duplicated profile keeps the names the one it came from had.
+export function carryHeldNames(home: string, from: string, to: string): void {
+  const held = loadHeldNames(home);
+  const carried = held.filter((entry) => entry.profile === from).map((entry) => ({ ...entry, profile: to }));
+  if (carried.length === 0) return;
+  saveHeldNames(home, [...held.filter((entry) => entry.profile !== to || !carried.some((item) => item.packId === entry.packId)), ...carried]);
+}
+
+// The names a profile holds from its whole folders that no skill it holds from an installed folder has now.
+export function goneHeldNames(profile: Profile, packs: PackRecord[], held: HeldNames[]): { packId: string; name: string; folder: string }[] {
+  const taken = new Set(profile.members.flatMap((member) => {
+    if (!isSkillMember(member) || !member.packId.startsWith("installed:")) return [];
+    const names = member.skillName === undefined ? (packs.find((pack) => pack.id === member.packId)?.skills.map((skill) => skill.name) ?? []) : [member.skillName];
+    return names.map(skillLinkName);
+  }));
+  return wholeFolders(profile).flatMap((packId) => {
+    const names = held.find((entry) => entry.profile === profile.name && entry.packId === packId)?.names ?? [];
+    const folder = packs.find((pack) => pack.id === packId)?.source ?? packId;
+    return names.filter((name) => !taken.has(skillLinkName(name)) && Boolean(taken.add(skillLinkName(name)))).map((name) => ({ packId, name, folder }));
+  });
+}
+
+// Lets a gone name of a whole folder go and returns that folder, or null where the profile keeps no such name. A skill
+// the folder still has cannot be let go: the profile holds it with the folder.
+export function releaseHeldName(home: string, profile: Profile, packId: string, name: string): string | null {
+  const held = loadHeldNames(home);
+  const gone = goneHeldNames(profile, loadPacks(home), held);
+  const named = held.find((entry) => entry.profile === profile.name && entry.packId === packId)?.names.includes(name);
+  const kept = gone.find((item) => item.name === name);
+  if (!named || !kept) return null;
+  saveHeldNames(home, held.map((entry) => (entry.profile === profile.name ? { ...entry, names: entry.names.filter((item) => item !== name) } : entry)));
+  return kept.folder;
 }
 
 export const SWITCHES_FILE = "switches.json";
@@ -1079,6 +1196,7 @@ export function scanRoot(home: string, root: Homes["skillRoots"][number], refere
     return [];
   }
   const pack = inventoryOf(root, skills);
+  if (referenced.has(packId)) followHeldNames(home, packId, skills);
   if (pluginWriteActive()) ensurePluginDirectory(packDir(home, packId));
   // Every snapshot scans, so an unchanged record is left as it is.
   if (!alreadySaved(home, pack)) savePack(home, pack);
@@ -1138,20 +1256,21 @@ export function presentSkills(profile: Profile, packs: PackRecord[], leaveOut: L
   return { profile: withoutGoneSkills(profile, usable, (name, pack, folder) => leaveOut(`the skill ${name}`, pack, "it", folder, name)), packs: usable };
 }
 
-// An installed skill the profile names takes its name even while it is gone: another one under that name would clash with
-// it once it is back. With skipMissing, library packs and skills this computer lacks are left out as in availableMembers
-// and take no name, and an installed folder's lost record leaves its names taken; without it, a lost record is an error.
-function heldSkills(profile: Profile, packs: PackRecord[], skipMissing = false): { present: SkillRecord[]; gone: { packId: string; name: string }[] } {
-  const held = presentSkills(profile, packs);
-  const here = skipMissing ? availableMembers(held.profile, held.packs, true) : held.profile;
+// An installed skill the profile names, or has had in a folder it holds whole, takes its name even while it is gone:
+// another one under that name would clash with it once it is back. With skipMissing, library packs and skills this
+// computer lacks are left out as in availableMembers and take no name, and an installed folder's lost record leaves its
+// names taken; without it, a lost record is an error.
+function heldSkills(profile: Profile, packs: PackRecord[], held: HeldNames[], skipMissing = false): { present: SkillRecord[]; gone: { packId: string; name: string; folder?: string }[] } {
+  const usable = presentSkills(profile, packs);
+  const here = skipMissing ? availableMembers(usable.profile, usable.packs, true) : usable.profile;
   const gone = profile.members.flatMap((member) =>
     isSkillMember(member) && member.skillName !== undefined && member.packId.startsWith("installed:") && !here.members.includes(member) ? [{ packId: member.packId, name: member.skillName }] : []);
-  return { present: profileSkills(here, held.packs), gone };
+  return { present: profileSkills(here, usable.packs), gone: [...gone, ...goneHeldNames(profile, usable.packs, held)] };
 }
 
 // What is added has to be there.
-export function assertCanAdd(profile: Profile, added: ProfileMember[], packs: PackRecord[]): void {
-  const { present, gone } = heldSkills(profile, packs);
+export function assertCanAdd(profile: Profile, added: ProfileMember[], packs: PackRecord[], held: HeldNames[]): void {
+  const { present, gone } = heldSkills(profile, packs, held);
   const whole = new Set(added.filter(isWholePackMember).map((member) => member.packId));
   assertUniqueNames([
     ...present, ...gone,
@@ -1179,14 +1298,17 @@ export function goneSkills(profile: Profile, packs: PackRecord[]): string[] {
 
 export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord): void {
   const packs = [...loadPacks(home).filter((item) => item.id !== pack.id), pack];
+  const held = loadHeldNames(home);
   for (const profile of loadProfiles(home)) {
     if (!profile.members.some((member) => member.packId === pack.id)) continue;
     // Lost packs are added again one at a time, so the others of a profile that is on may still be missing. A skill held by
-    // name from one of those keeps its name, as a gone one does; what a whole pack brought is not known until that pack is
+    // name from one of those keeps its name, as a gone one does; what a whole library pack brought is not known until it is
     // back. A profile that is off may name packs this computer never had, so what it lacks from the library takes no name.
     const lost = profile.on ? lostMembers(profile, packs) : [];
-    const { present, gone } = heldSkills({ ...profile, members: profile.members.filter((member) => !lost.includes(member)) }, packs, !profile.on);
-    const kept = lost.flatMap((member) => (member.skillName === undefined ? [] : [{ name: member.skillName }]));
+    const { present, gone } = heldSkills({ ...profile, members: profile.members.filter((member) => !lost.includes(member)) }, packs, held, !profile.on);
+    // A lost record of a folder held whole leaves its kept names known. Which of them are gone is not, so none is called gone.
+    const unrecorded = goneHeldNames({ ...profile, members: lost.filter(isWholePackMember) }, packs, held).map(({ name }) => ({ name }));
+    const kept = [...lost.flatMap((member) => (member.skillName === undefined ? [] : [{ name: member.skillName }])), ...unrecorded];
     assertUniqueNames([...present, ...gone, ...kept], profile.name);
   }
 }
@@ -1278,20 +1400,24 @@ function sameSkillText(skills: SkillRecord[], boundary?: string): boolean {
   return files.every((file) => fs.readFileSync(file, "utf8") === text);
 }
 
-export function assertUniqueNames(skills: Pick<SkillRecord, "name">[], profileName: string): void {
-  const seen = new Map<string, string>();
+// folder is set on a gone name kept for a whole folder. The profile lists no such skill, so the refusal says where the
+// name comes from and how to free it.
+export function assertUniqueNames(skills: (Pick<SkillRecord, "name"> & { folder?: string })[], profileName: string): void {
+  const seen = new Map<string, (typeof skills)[number]>();
   for (const skill of skills) {
     const link = skillLinkName(skill.name);
     const earlier = seen.get(link);
     if (earlier !== undefined) {
-      const named = earlier === skill.name ? skill.name : link;
+      const named = earlier.name === skill.name ? skill.name : link;
+      const kept = skill.folder !== undefined ? skill : earlier.folder !== undefined ? earlier : undefined;
       throw new PackdeckError(
-        earlier === skill.name
+        (earlier.name === skill.name
           ? `${profileName} already holds a skill named ${named}`
-          : `${profileName} already holds ${earlier}, which links as ${link}`,
+          : `${profileName} already holds ${earlier.name}, which links as ${link}`)
+        + (kept ? `. ${kept.name} is gone from ${kept.folder}, which ${profileName} holds whole; remove ${kept.name} from ${profileName} to free the name` : ""),
       );
     }
-    seen.set(link, skill.name);
+    seen.set(link, skill);
   }
 }
 
