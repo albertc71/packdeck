@@ -1492,8 +1492,9 @@ function extractHooksFromObject(
 
 type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; program?: string };
 
-// The name of a file started directly, unless its ending says it is a script, which is the same script under any name.
+// The name of the file a hook starts, unless its ending says it is a script, which is the same script under any name.
 // pyenv and rbenv write one shim under every program's name, and pyenv-win a .bat file, which Windows starts as a program.
+// A shim started through bash still runs the program its own name says, so an interpreter before the file changes nothing.
 function programName(file: string): string | undefined {
   const name = path.basename(file);
   if (SCRIPT.test(name) && !/\.(?:bat|cmd)$/i.test(name)) return undefined;
@@ -1521,7 +1522,7 @@ export function resolveLocalScriptBytesFromTokens(
     const bytes = fs.readFileSync(resolved);
     const argv = tokens.slice(scriptIndex + 1);
     const launcher = hasInterpreter ? normalizeLauncher([tokens[0]]) : [];
-    return { bytes, args: argv.join(" "), argv, launcher, program: hasInterpreter || within !== undefined ? undefined : programName(resolved) };
+    return { bytes, args: argv.join(" "), argv, launcher, program: within === undefined ? programName(resolved) : undefined };
   } catch {
     return null;
   }

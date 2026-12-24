@@ -447,7 +447,7 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
 // the Hooks list or packdeck dedupe, even when both files are byte for byte the same, while two copies of one script still
 // are. Rule: on one event and matcher, with the same arguments, they are one hook exactly when they start one program or
 // copies of one script. The shims are what pyenv and pyenv-win write, one text under every program's name.
-test("bounded check: two hooks of a person's own are one hook exactly when they start one program or copies of one script (55 pairs of files, 5 pairs of settings, 4 spellings, 3 changes, 2 arguments)", (t) => {
+test("bounded check: two hooks of a person's own are one hook exactly when they start one program or copies of one script (55 pairs of files, 5 pairs of settings, 4 spellings, 3 changes, 2 ways to add bash, 2 arguments)", (t) => {
   const shim = '#!/usr/bin/env bash\nset -e\n[ -n "$PYENV_DEBUG" ] && set -x\n\nprogram="${0##*/}"\n\nexport PYENV_ROOT="/opt/pyenv"\nexec "/opt/pyenv/libexec/pyenv" exec "$program" "$@"\n';
   const batch = "@echo off\r\nchcp 1250 > NUL\r\ncall pyenv exec %~n0 %*\r\n", script = "#!/bin/sh\nexit 0\n";
   const files: { at: string; text: string; is: string }[] = [
@@ -474,10 +474,15 @@ test("bounded check: two hooks of a person's own are one hook exactly when they 
     "one more argument": (entry) => ({ ...entry, command: `${entry.command} --fast` }), "another matcher": (entry) => ({ ...entry, matcher: `Other${entry.matcher}` }), "another event": (entry) => ({ ...entry, event: "PostToolUse" }),
   };
   // Only a shell fills in $FILE, so Packdeck has no words to compare a command that holds it by. No shell reads an args list.
-  type Right = [name: string, argument: string, entry: (at: string, matcher: string) => Entry, alike: boolean];
+  // The list counts one file as one hook whichever program starts it, and the report does not.
+  type Right = [name: string, argument: string, entry: (at: string, matcher: string) => Entry, alike: { list: boolean; report: boolean }, first?: Spell];
+  const both = { list: true, report: true }, neither = { list: false, report: false };
+  const bash: Spell = (at, argument) => ({ command: `bash ${full(at)} ${argument}` });
   const rights = ["--quiet", '"$FILE"'].flatMap((argument): Right[] => [
-    ...Object.entries(spellings).filter(([name]) => name !== "args list" || argument === "--quiet").map(([name, spell]): Right => [name, argument, (at, matcher) => ({ matcher, ...spell(at, argument) }), true]),
-    ...Object.entries(changes).map(([name, change]): Right => [name, argument, (at, matcher) => change({ matcher, ...spellings["full path"](at, argument) }), false]),
+    ...Object.entries(spellings).filter(([name]) => name !== "args list" || argument === "--quiet").map(([name, spell]): Right => [name, argument, (at, matcher) => ({ matcher, ...spell(at, argument) }), both]),
+    ...Object.entries(changes).map(([name, change]): Right => [name, argument, (at, matcher) => change({ matcher, ...spellings["full path"](at, argument) }), neither]),
+    ["bash before the file", argument, (at, matcher) => ({ matcher, ...bash(at, argument) }), { list: true, report: false }],
+    ["bash before the file, as the first has", argument, (at, matcher) => ({ matcher, ...bash(at, argument) }), both, bash],
   ]);
   const own = { claude: path.join(homes.claude, "settings.json"), codex: path.join(homes.codex, "hooks.json"), antigravity: path.join(homes.gemini, "hooks.json"), grok: path.join(homes.grok, "config.toml") };
   // Where the two hooks are, and the agents that read both.
@@ -489,19 +494,19 @@ test("bounded check: two hooks of a person's own are one hook exactly when they 
     ? entries.map(({ event = "PreToolUse", matcher, command, args }) => `[[hooks.${event}]]\nmatcher = "${matcher}"\ncommand = ${JSON.stringify(command)}\n${args ? `args = ${JSON.stringify(args)}\n` : ""}`).join("\n")
     : JSON.stringify({ hooks: Object.fromEntries(["PreToolUse", "PostToolUse"].map((on) => [on, entries.filter(({ event = "PreToolUse" }) => event === on).map(({ matcher, command, args }) => ({ matcher, hooks: [{ type: "command", command, args }] }))])) }));
   for (const { left, right, runs } of places) {
-    for (const [name, argument, entry, alike] of rights) {
-      const lefts = pairs.map(({ left: { at }, matcher }): Entry => ({ matcher, ...spellings["full path"](at, argument) })), others = pairs.map(({ right: { at }, matcher }) => entry(at, matcher));
+    for (const [name, argument, entry, alike, first = spellings["full path"]] of rights) {
+      const lefts = pairs.map(({ left: { at }, matcher }): Entry => ({ matcher, ...first(at, argument) })), others = pairs.map(({ right: { at }, matcher }) => entry(at, matcher));
       if (left === right) settings(left, [...lefts, ...others]);
       else {
         settings(left, lefts);
         settings(right, others);
       }
-      const where = `${left}'s and ${right}'s settings, both with ${argument}, the second hook with ${name}`, same = pairs.filter((pair) => alike && pair.same).map(({ matcher }) => matcher);
+      const where = `${left}'s and ${right}'s settings, both with ${argument}, the second hook with ${name}`, same = pairs.filter((pair) => pair.same).map(({ matcher }) => matcher);
       const listed = panel["packdeck.hooks.list"]({});
       assert.equal(listed.length, 2 * pairs.length, where);
       assert.deepEqual(listed.filter(({ duplicateStatus }) => duplicateStatus.status !== "unique").map(({ matcher, duplicateStatus: { status, harnesses } }) => `${matcher} ${status} ${harnesses}`).sort(),
-        same.flatMap((matcher) => Array(2).fill(`${matcher} active-duplicate ${runs}`)).sort(), `the Hooks list: ${where}`);
-      assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, name }) => `${harness} ${name.split(":")[1]}`).sort(), runs.flatMap((agent) => same.map((matcher) => `${agent} ${matcher}`)).sort(), `packdeck dedupe: ${where}`);
+        (alike.list ? same : []).flatMap((matcher) => Array(2).fill(`${matcher} active-duplicate ${runs}`)).sort(), `the Hooks list: ${where}`);
+      assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, name }) => `${harness} ${name.split(":")[1]}`).sort(), runs.flatMap((agent) => (alike.report ? same : []).map((matcher) => `${agent} ${matcher}`)).sort(), `packdeck dedupe: ${where}`);
     }
     for (const agent of new Set([left, right])) fs.rmSync(own[agent]);
   }
