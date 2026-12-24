@@ -2663,7 +2663,7 @@ test('the command palette lists what belongs to an old name of a Grok Build app 
 
 // The ask: a skill never shows as off for the desktop app while another folder it reads still holds that skill.
 test('a moved copy the desktop app still loads from another folder is listed as on for it, and the inspector puts it back', async t => {
-  const { dir, service, doc, nav, button, until } = await setup(t, undefined, (dir) => {
+  const { dir, service, doc, nav, button, until, refresh } = await setup(t, undefined, (dir) => {
     for (const folder of ['.cursor', '.codex']) {
       fs.mkdirSync(path.join(dir, folder, 'skills/review-pr'), { recursive: true });
       fs.writeFileSync(path.join(dir, folder, 'skills/review-pr/SKILL.md'), '---\nname: review-pr\ndescription: Reviews a pull request.\n---\n');
@@ -2673,7 +2673,7 @@ test('a moved copy the desktop app still loads from another folder is listed as 
   const copy = path.join(dir, '.cursor/skills/review-pr/SKILL.md');
   service.toggleInstalledMany({ items: [{ packId: 'installed:cursor', relativePath: 'review-pr', harness: 'all' }], enabled: false });
   assert.equal(fs.existsSync(copy), false, 'the copy is moved away');
-  button('Refresh').click();
+  refresh();
   await until('Refresh finished', () => doc.querySelector('#app[aria-busy=false]'));
   nav('installed');
   const listed = () => [...doc.querySelectorAll('.skill-card[data-skill-key^="installed:"]')].map(card => card.getAttribute('data-skill-key')!).sort().join();

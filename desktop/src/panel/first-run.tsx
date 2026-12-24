@@ -35,7 +35,7 @@ function Coverage({ rows, agents, picked, onPick, gets }: { rows: CoverageRow[];
           <tr className="border-b">
             <th scope="col"><span className="sr-only">Skill</span></th>
             {agents.map((agent) => (
-              <th key={agent.id} scope="col" className="w-[84px] pb-2 text-center text-xs font-medium text-muted-foreground max-[520px]:w-12">
+              <th key={agent.id} scope="col" className="w-[84px] pb-2 text-center align-top text-xs font-medium text-muted-foreground max-[520px]:w-12">
                 <HarnessIcon harness={agent.id} className="mx-auto mb-1 size-6" /><span className="max-[520px]:sr-only">{agent.display}</span>
               </th>
             ))}
