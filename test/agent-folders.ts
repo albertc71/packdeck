@@ -55,4 +55,25 @@ export function agentFolders(t: TestContext, options?: { beforeWrite: (file: str
   return { home, homes, engine, write, skill, snapshot: () => createPanelRequests(engine)["packdeck.snapshot"]() };
 }
 
+export const inside = (folder: string, shut: string[]) => shut.some((other) => folder === other || folder.startsWith(`${other}/`));
+
+// Every file and link outside the closed folders: in the home folder, but for Packdeck's own, and in the plugins Packdeck
+// generates there for agents to load.
+export function filesOf(home: string, shut: string[] = []): Map<string, string> {
+  const files = new Map<string, string>();
+  const walk = (at: string) => {
+    for (const entry of fs.readdirSync(path.join(home, at), { withFileTypes: true })) {
+      const name = path.posix.join(at, entry.name);
+      if (name === ".packdeck" || inside(name, shut)) continue;
+      if (entry.isDirectory()) walk(name);
+      else files.set(name, (entry.isSymbolicLink() ? `link to ${fs.readlinkSync(path.join(home, name))}` : fs.readFileSync(path.join(home, name), "utf8")).replaceAll(home, "~"));
+    }
+  };
+  walk("");
+  if (fs.existsSync(path.join(home, ".packdeck/generated/marketplace"))) walk(".packdeck/generated/marketplace");
+  return files;
+}
+// Restore leaves the plugins Packdeck generated in its own folder, where no agent is told to load them any more.
+export const agentFiles = (home: string, shut?: string[]) => new Map([...filesOf(home, shut)].filter(([name]) => !name.startsWith(".packdeck/")));
+
 export const passesThrough = process.platform === "win32" && "Windows lets a path pass through a folder it may not list";
