@@ -34,23 +34,20 @@ function recordActions() {
   return { calls, actions };
 }
 
+function rows(snapshot: TraySnapshot | null) {
+  return buildTrayMenuTemplate(snapshot, recordActions().actions).map((item) => item.type === "separator" ? "---" : [item.label, item.enabled]);
+}
+
 test("escapeMenuLabel escapes ampersands so Electron menus do not consume them as mnemonics", () => {
   assert.equal(escapeMenuLabel("R&D & Ops"), "R&&D && Ops");
   assert.equal(escapeMenuLabel("Daily"), "Daily");
 });
 
-test("buildTrayMenuTemplate renders loading, empty, active, clash, and bound folders cleanly", () => {
+test("buildTrayMenuTemplate renders loading, active, clash, and bound folders cleanly", () => {
   const { calls, actions } = recordActions();
 
-  const loading = buildTrayMenuTemplate(null, actions);
-  assert.equal(loading[0].label, "Loading Packdeck…");
+  assert.deepEqual(rows(null), [["Loading Packdeck…", false], "---", ["Loading profiles…", false], "---", ["Turn off all profiles", false], "---", ["Show Packdeck", undefined], ["Quit Packdeck", undefined]]);
   assert.equal(trayTooltip(null), "Packdeck");
-
-  const empty = buildTrayMenuTemplate({ profiles: [] }, actions);
-  assert.equal(empty[0].label, "No profiles on");
-  assert.equal(empty.find((item) => item.label === "No profiles yet")?.enabled, false);
-  assert.equal(empty.find((item) => item.label === "Turn off all profiles")?.enabled, false);
-  assert.equal(trayTooltip({ profiles: [] }), "Packdeck — No profiles on");
 
   const snap: TraySnapshot = {
     profiles: [
@@ -583,4 +580,20 @@ test("the tray names a profiles.json that cannot be read instead of saying there
   menu.find((item) => item.label === "Show Packdeck")!.click!();
   assert.deepEqual(calls, ["show"]);
   assert.equal(trayTooltip(unread), "Packdeck — Cannot read profiles.json");
+});
+
+// Intent source: the report that a menu with no saved profile read both "No profiles on" and "No profiles yet".
+test("with no saved profile the tray says so once and offers no switch", () => {
+  const none: TraySnapshot = { profiles: [], bindings: [], clashes: [] };
+  assert.deepEqual(rows(none), [["No profiles yet", false], "---", ["Show Packdeck", undefined], ["Quit Packdeck", undefined]]);
+  assert.equal(trayTooltip(none), "Packdeck — No profiles yet");
+
+  // A folder binding can outlive its profile, and stays listed.
+  const bound: TraySnapshot = { ...none, bindings: [{ directory: "/home/dev/work/alpha", profile: "Daily", exists: true, profileExists: false, active: false }] };
+  assert.deepEqual(rows(bound), [["No profiles yet", false], "---", ["Bound folders", undefined], "---", ["Show Packdeck", undefined], ["Quit Packdeck", undefined]]);
+
+  // A saved profile that is off keeps the line that says so, and the greyed switch.
+  const off: TraySnapshot = { ...none, profiles: [{ name: "Daily", on: false }] };
+  assert.deepEqual(rows(off), [["No profiles on", false], "---", ["Daily", undefined], "---", ["Turn off all profiles", false], "---", ["Show Packdeck", undefined], ["Quit Packdeck", undefined]]);
+  assert.equal(trayTooltip(off), "Packdeck — No profiles on");
 });

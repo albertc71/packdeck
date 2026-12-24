@@ -101,6 +101,7 @@ export function escapeMenuLabel(text: string): string {
 
 function activeLabel({ profiles, profilesError }: TraySnapshot): string {
   if (profilesError) return "Cannot read profiles.json";
+  if (!profiles.length) return "No profiles yet";
   const count = profiles.filter((profile) => profile.on).length;
   if (count === 0) return "No profiles on";
   return count === 1 ? "1 profile on" : `${count} profiles on`;
@@ -156,13 +157,13 @@ export function buildTrayMenuTemplate(
     items.push({ type: "separator" });
   }
 
-  items.push(
-    { label: snapshot ? activeLabel(snapshot) : "Loading Packdeck…", enabled: false },
-    { type: "separator" },
-  );
+  const noneSaved = snapshot !== null && !profiles.length && !snapshot.profilesError;
+  items.push({ label: snapshot ? activeLabel(snapshot) : "Loading Packdeck…", enabled: false });
+  // With nothing saved the line above says all there is, so no second line repeats it.
+  if (!noneSaved) items.push({ type: "separator" });
 
   if (!profiles.length) {
-    items.push({ label: snapshot?.profilesError ? "Profiles show here once it is fixed" : snapshot ? "No profiles yet" : "Loading profiles…", enabled: false });
+    if (!noneSaved) items.push({ label: snapshot?.profilesError ? "Profiles show here once it is fixed" : "Loading profiles…", enabled: false });
   } else {
     for (const profile of profiles) {
       const hasClash = clashes.some((clash) => clash.profiles.includes(profile.name));
@@ -201,12 +202,14 @@ export function buildTrayMenuTemplate(
     });
   }
 
-  items.push({ type: "separator" });
-  items.push({
-    label: "Turn off all profiles",
-    enabled: activeCount > 0,
-    click: () => actions.allProfilesOff(),
-  });
+  if (!noneSaved) {
+    items.push({ type: "separator" });
+    items.push({
+      label: "Turn off all profiles",
+      enabled: activeCount > 0,
+      click: () => actions.allProfilesOff(),
+    });
+  }
   items.push({ type: "separator" });
   items.push({
     label: "Show Packdeck",
