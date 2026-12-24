@@ -1,4 +1,4 @@
-// Intent: PACK-863 - packdeck mcp off claude-json:mcp:notes --harness codex exited 0 and switched off Claude Code's server.
+// Intent: a fixed bug - packdeck mcp off claude-json:mcp:notes --harness codex exited 0 and switched off Claude Code's server.
 // Given --harness, mcp on and off must switch the server for that agent only, or stop, say why and change nothing. The
 // desktop app's switches pass the same agent, so they keep the same rule.
 import assert from "node:assert/strict";
