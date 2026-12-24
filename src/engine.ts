@@ -760,7 +760,7 @@ export function openEngine(options: EngineOptions) {
     grokCopies: () => grokCopies(options.home, undoneHomes()),
     grokCustody: (dest) => grokCustodyOf(options.home, dest),
     undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),
-    safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
+    safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, undoneHomes(), agent, file, text),
     confirmUndoAntigravitySettings: (file, text) => confirmUndoAntigravitySettings(options.home, file, text),
     undoTrouble: (removed, restored, profiles, existingQuarantine, existingSwitches) => {
       // A legacy copy can have an installed: ID. Its whole folder comes back, not just
@@ -788,7 +788,7 @@ export function openEngine(options: EngineOptions) {
     notices: (files) => [
       ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
-      ...stillActive(options.home, options.homes, loadApprovals(options.home)),
+      ...stillActive(options.home, undoneHomes(), loadApprovals(options.home)),
     ],
   });
   const crewEnv = options.crewEnv ?? process.env;

@@ -1336,8 +1336,8 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       if (!whole || read.whole !== whole.after || digestOf === undefined) throw new PackdeckError(`the generated plugin for ${item.path} could not be verified`);
       return digestOf;
     };
-    // What Undo installed for each Grok folder: the digest of the verified source and the identity of the staged folder,
-    // which the replacement keeps, so ownership is recorded for that folder and no other.
+    // What Undo installed for each Grok folder: the digest and custody of the copy it staged. The replacement keeps that
+    // folder's identity, so ownership is recorded for that folder and no other.
     const installed = new Map<string, { digest: string; custody: { identity: string; hash: string } | null }>();
     let writeGrokCopy: ReturnType<Host["grokCopies"]> | undefined;
     putBack(entry.targets, copies, (item) => !changed(item) || item.grokCopy !== true || (item.before !== "-" && verifiedFor(item) === "-"), (item, copy, staged) => {

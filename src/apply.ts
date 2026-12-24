@@ -3056,7 +3056,10 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
         if (hash !== null && unchanged(basis)) verified?.set(slot.name, hash);
       } catch { /* a folder that cannot be read twice is not verified, so no copy is made from it */ }
     };
-    if (recorded && unexpectedPayload(readPayload(source), readPayload(filesSource(expected))).length === 0) {
+    // Packdeck lays a plugin out for the agents switched on when it writes it, which need not be the ones on now. That excuses
+    // its layout only: a hook left out now because an agent runs the person's own copy does not come back.
+    const now = readPayload(filesSource(expected));
+    if (recorded && unexpectedPayload(readPayload(source), now, false, { layouts: "plugin", whole: now, idle: false }).length === 0) {
       verify(false);
       continue;
     }
@@ -4113,7 +4116,9 @@ function copyTreeInto(from: string, to: string, grok?: GrokProjection, relative 
 
 // Writes Grok Build's copy of a generated plugin at a new folder, as a switch would publish it from the profiles, yeses and
 // agents' own skills as they stand now. Returns the hash that copy has in Packdeck's record of the folders it owns.
-export function grokCopies(home: string, homes: Homes): (source: string, to: string) => string {
+export function grokCopies(home: string, agents: Homes): (source: string, to: string) => string {
+  // Packdeck leaves the folder alone while Grok Build is switched off, so the copy it holds was made while it was on.
+  const homes = { ...agents, inactiveAgents: agents.inactiveAgents?.filter((id) => id !== "grok") };
   const profiles = loadProfiles(home);
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
