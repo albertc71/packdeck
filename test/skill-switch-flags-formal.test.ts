@@ -60,7 +60,7 @@ const UNKNOWN: Record<string, RegExp> = {
   "-harness": / does not take -harness;/,
   "--harness=codex": /^--harness takes its value as the next argument/,
 };
-const KNOWN = ["tidy", "codex", "--pack", "--harness", "--path"];
+const KNOWN = ["tidy", "codex", "--pack", "--harness", "--path", "--anyway"];
 
 // Bounded check of one rule: whatever words follow packdeck skill on or off, a flag it does not know stops it, is the
 // one named, and nothing on disk changes. Every line of up to four words is run, whether the flag stands before the
@@ -87,15 +87,15 @@ test("packdeck skill on or off refuses a flag it does not know wherever it stand
       }
     }
   }
-  // Nine words in every order less the five known ones in every order, for one to four words, on and off.
-  assert.equal(refused, 2 * ((9 + 81 + 729 + 6561) - (5 + 25 + 125 + 625)));
+  // Ten words in every order less the six known ones in every order, for one to four words, on and off.
+  assert.equal(refused, 2 * ((10 + 100 + 1000 + 10000) - (6 + 36 + 216 + 1296)));
   assert.deepEqual(files(), before);
 });
 
 test("packdeck skill refuses a flag it does not know, or one without its value, before it makes a folder of its own", async (t) => {
   const { home, packdeck } = setup(t);
   assert.match((await packdeck("skill", "off", "tidy", "--agent", "codex")).stderr, UNKNOWN["--agent"]);
-  for (const words of [["--harness"], ["--harness", ""], ["--harness", "--pack", "installed:agents"]]) {
+  for (const words of [["--harness"], ["--harness", ""], ["--harness", "--pack", "installed:agents"], ["--harness", "--anyway"]]) {
     const result = await packdeck("skill", "off", "tidy", ...words);
     assert.equal(result.status, 1, words.join(" "));
     assert.equal(result.stderr, "--harness needs a value", words.join(" "));

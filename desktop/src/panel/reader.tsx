@@ -15,6 +15,7 @@ import { CommandInspector } from "./command-inspector"
 import { HookInspector } from "./hook-inspector"
 import { CapabilityReach } from "./reach-card"
 import { McpInspector } from "./mcp-inspector"
+import { SwitchOffAnyway } from "./switch-off-anyway"
 import { TerminalLaunchDialog } from "./terminal-launch-dialog"
 
 import {
@@ -257,7 +258,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
     : "Read-only"
 
   return (
-    <Dialog open={Boolean(r)} onOpenChange={(open) => { if (!open && !state.terminalTarget) actions.closeReader() }}>
+    <Dialog open={Boolean(r)} onOpenChange={(open) => { if (!open && !state.terminalTarget && !state.confirmOff) actions.closeReader() }}>
       <DialogContent
         showCloseButton={false}
         aria-label={`Inspect ${r.skill}`}
@@ -442,7 +443,8 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                               {stateLabel(st.status)}{st.mode ? ` · ${st.mode}` : ""}{st.detail ? ` · ${st.detail}` : ""}
                             </div>
                           </div>
-                          {st.canToggle ? (
+                          {st.offAnyway ? <Badge variant="warning" className="gap-1 text-[10.5px]"><LockIcon className="size-2.5" />Locked</Badge> : null}
+                          {st.canToggle || st.offAnyway ? (
                             <PanelSwitch
                               checked={isOn}
                               label={`Toggle ${r.skill} for ${label}${shared ? `. ${SHARED_FOLDER_WARNING} ${st.detail ?? ""}` : ""}`}
@@ -600,6 +602,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
         </div>
         <InspectorAlerts reader={r} />
       </DialogContent>
+      {typeof state.confirmOff === "object" && state.confirmOff ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
       {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
     </Dialog>
   )
