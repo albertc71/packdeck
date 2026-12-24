@@ -41,7 +41,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
-import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import type { DiscoverOptions } from "./skills.ts";
@@ -370,7 +370,8 @@ function packHookFingerprint(hook: ExecPart, matcher: string, kind: HookKind, ro
 const isHookFile = (hook: HookRecord) => hook.storage === "standalone-file" || hook.storage === "extension";
 
 // What the list compares hooks by, as packdeck dedupe does. A hook's sha256 is not it: that tells one program under two
-// spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it.
+// spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it. The matcher is
+// left out, since agents can name one tool differently: annotateHookDuplicates compares it for each agent.
 function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeReader | null): CanonicalIdentity {
   if (isHookFile(hook)) return { realPath: null, sha256: hook.sha256, isSymlink: false };
   // The pack's own words, since the installed command names a folder only a written plugin has.
@@ -378,7 +379,7 @@ function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeRead
   const target = part ? rooted(part.command) : hook.command ?? hook.url ?? "";
   const argv = hook.kind !== "command" ? null : part ? (part.launch ?? splitShellWords(part.command)).map(rooted) : hook.explicitArgv ? hook.argv! : null;
   return writtenHookIdentity(
-    { event: hook.rawEvent ?? hook.event, matcher: hook.matcher, hookType: hook.kind, target, argv },
+    { event: hook.rawEvent ?? hook.event, matcher: "", hookType: hook.kind, target, argv },
     part ? null : path.dirname(hook.sourceFile),
     { anyLauncher: true, within: part && hook.pluginRoot, home },
   );
@@ -1801,13 +1802,22 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
   const runsIn = (hook: HookRecord) =>
     hook.states.filter((s) => (s.status === "allowed" ? loaded.get(hook.id)?.includes(s.harness) : isActiveStatus(s.status))).map((s) => s.harness);
   const active = records.filter(isActive);
+  // Two agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
+  // loads those hooks too. Antigravity has other names for the tools, so there a pack's hook has the matcher Packdeck
+  // writes for Antigravity, and is the same as no other where Packdeck has no name to write.
+  type Reading = keyof HookHome | "antigravity";
+  const readingOf = (harness: HarnessId): Reading => (harness === "claude" || harness === "antigravity" ? harness : "everywhere");
+  const readingsOf = (hook: HookRecord) => [...new Set(hook.states.map((s) => readingOf(s.harness)))];
   // Only hooks that share an event and a matcher can be the same, so no other hook's script is read again.
-  const placeOf = (hook: HookRecord) => (isHookFile(hook) ? "" : JSON.stringify([normalizeHookEvent(hook.rawEvent ?? hook.event), comparableMatcher(hook.matcher)]));
+  const placeOf = (hook: HookRecord, reading: Reading) => {
+    if (isHookFile(hook)) return JSON.stringify([reading]);
+    const matcher = reading === "antigravity" && parts.has(hook.id) ? antigravityMatcher(hook.matcher) : hook.matcher;
+    return typeof matcher === "string" ? JSON.stringify([reading, normalizeHookEvent(hook.rawEvent ?? hook.event), comparableMatcher(matcher)]) : null;
+  };
   const byPlace = new Map<string, HookRecord[]>();
-  // Grok Build loads the hooks in Claude Code's settings too, but may read a path in one another way.
   const hookHome = readHookHome(homes);
   const compared = { everywhere: new Map<HookRecord, CanonicalIdentity>(), claude: new Map<HookRecord, CanonicalIdentity>() };
-  const read = (hook: HookRecord, reading: keyof HookHome): CanonicalIdentity => {
+  const read = (hook: HookRecord, reading: Reading): CanonicalIdentity => {
     const home = reading === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
     const known = compared[home === hookHome.everywhere ? "everywhere" : "claude"];
     const identity = known.get(hook) ?? comparedBy(hook, parts.get(hook.id), home);
@@ -1817,7 +1827,10 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
   const byRealPath = new Map<string, HookRecord[]>();
 
   for (const hook of active) {
-    byPlace.set(placeOf(hook), [...(byPlace.get(placeOf(hook)) ?? []), hook]);
+    for (const reading of readingsOf(hook)) {
+      const place = placeOf(hook, reading);
+      if (place) byPlace.set(place, [...(byPlace.get(place) ?? []), hook]);
+    }
     if (isHookFile(hook)) {
       const rp = safeRealPath(hook.sourceFile);
       if (rp) {
@@ -1849,11 +1862,13 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
       }
     }
 
-    const sameAs = (reading: keyof HookHome) => byPlace.get(placeOf(hook))!.filter((other) => other.id !== hook.id && sameContent(read(hook, reading), read(other, reading)));
-    const same = { everywhere: sameAs("everywhere"), claude: sameAs("claude") };
-    const hookIds = [...new Set([...same.everywhere, ...same.claude].map((other) => other.id))];
+    const same = new Map(readingsOf(hook).map((reading) => {
+      const beside = byPlace.get(placeOf(hook, reading) ?? "") ?? [];
+      return [reading, beside.filter((other) => other.id !== hook.id && sameContent(read(hook, reading), read(other, reading)))];
+    }));
+    const hookIds = [...new Set([...same.values()].flat().map((other) => other.id))];
     const alsoIn = (mine: HarnessId[]) => {
-      const found = mine.map((harness) => ({ harness, from: same[harness === "claude" ? "claude" : "everywhere"].filter((other) => runsIn(other).includes(harness)) })).filter(({ from }) => from.length > 0);
+      const found = mine.map((harness) => ({ harness, from: same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)) })).filter(({ from }) => from.length > 0);
       return { harnesses: found.map(({ harness }) => harness), from: [...new Set(found.flatMap(({ from }) => from.map((other) => other.rootId)))].join(", ") };
     };
     const running = runsIn(hook);
