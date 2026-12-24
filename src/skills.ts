@@ -170,12 +170,13 @@ export function linkedParentDetail(skill: { name: string; linkedParent?: string 
   return skill.linkedParent && `${skill.name} is inside a linked folder (${skill.linkedParent}), so Packdeck leaves it in place`;
 }
 
-// The nearest link among a skills folder and the folders above it.
+// The nearest link among a skills folder and the folders above it. The top folder of a disk is never one, and a refresh
+// must not read it.
 function linkAbove(root: string): string | undefined {
-  for (let folder = path.resolve(root); ; folder = path.dirname(folder)) {
+  for (let folder = path.resolve(root); folder !== path.dirname(folder); folder = path.dirname(folder)) {
     if (isLink(folder)) return folder;
-    if (folder === path.dirname(folder)) return undefined;
   }
+  return undefined;
 }
 
 // Looked at afresh for every skill: a switch moves the folder by what this says, and a parent can become a link
