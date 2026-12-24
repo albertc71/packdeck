@@ -211,17 +211,20 @@ test("the CLI shows the destination without fetching and refuses any other one",
     assert.throws(() => cli("stage", "import", link, option), /takes its value as the next argument/);
   }
   assert.deepEqual(drafts(), []);
-  // --text is no option of import, so it takes nothing with it: the parser is still chosen, shown and not fetched.
-  // Each name the child looks up is written down and fails.
+  // The parser is chosen, shown and not fetched, and a line that hides it stops. Each name the child looks up is written
+  // down and fails.
   const names = path.join(dir, "names");
   const resolver = path.join(dir, "resolver.mjs");
   fs.writeFileSync(resolver, `import dns from "node:dns"; import fs from "node:fs";
 dns.promises.lookup = async (host) => { fs.appendFileSync(${JSON.stringify(names)}, host + "\\n"); throw new Error("no network here"); };`);
   const observed = (...args: string[]) => execFileSync(process.execPath, ["--import", resolver, entry, ...args], { env, encoding: "utf8", stdio: "pipe" });
-  assert.deepEqual(JSON.parse(observed("stage", "import", link, "--text", "--source", id, "--json")), await engine.sourceChoice(link, id));
-  for (const parser of [["--source", id], [`--source=${id}`]]) {
-    assert.throws(() => observed("stage", "import", link, "--entry", ...parser), /--entry needs a value/);
-  }
+  assert.deepEqual(JSON.parse(observed("stage", "import", link, "--source", id, "--json")), await engine.sourceChoice(link, id));
+  const hidden: Array<[string[], RegExp]> = [
+    [["--text", "--source", id], /stage import does not take --text/],
+    [["--entry", "--source", id], /--entry needs a value/],
+    [["--entry", `--source=${id}`], /--source takes its value as the next argument/],
+  ];
+  for (const [words, message] of hidden) assert.throws(() => observed("stage", "import", link, ...words), message);
   assert.deepEqual([fs.existsSync(names), drafts()], [false, []]);
   // Without a parser the same link is looked up at once, so the empty record above means something.
   assert.throws(() => observed("stage", "import", link), /could not be found/);

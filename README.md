@@ -534,7 +534,7 @@ packdeck account list
 packdeck account disconnect codex|grok
 ```
 
-`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself and without `--harness all`. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. If you give either command a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing. It does the same when a name matches no skill it can switch, or when `--harness` names an agent it cannot switch skills for: it says which one, and the other names are not switched either.
+`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself and without `--harness all`. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. When a name matches no skill it can switch, or `--harness` names an agent it cannot switch skills for, it stops, says which one and changes nothing: the other names are not switched either.
 
 When you give several names, or one name with `--harness all`, the command also stops, gives the reason and changes nothing if one of them would not be switched as you asked:
 
@@ -544,7 +544,7 @@ When you give several names, or one name with `--harness all`, the command also 
 
 If such a switch is for every agent and only some of them can switch a skill, the command switches it for those and says why it was left on for the rest.
 
-`on`, `off`, `pack on|off`, `profile add`, `restore`, and the list, read and switch forms of `hooks`, `agents`, `mcp` and `commands` also stop at a flag they do not know or one without its value, name it and change nothing. None of them has a dry run, so `packdeck restore --dry-run` is refused.
+If you give any command a flag it does not know, an extra word it would not use, or a flag without its value, it stops, names it and changes nothing. So `packdeck skill off tidy --agent codex`, `packdeck on work drafts` and `packdeck restore --dry-run` are refused. Only `packdeck use` and `packdeck hooks test` take `--dry-run`. A flag that takes one value can be given once.
 
 ### Finding skills an agent does not see
 
