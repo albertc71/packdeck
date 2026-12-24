@@ -175,6 +175,19 @@ test("switching a name off switches the library's skill when the installed one o
   assert.ok(fs.existsSync(path.join(homes.cursor!, "skills", "changelog", "SKILL.md")));
 });
 
+// Intent: VISION.md, "A file or folder that someone edited by hand is left as it is and named, never overwritten or removed", for
+// an empty folder that the skill would move to: nothing tells whether Packdeck made it.
+test("a skill that stays on since a file in it cannot be read leaves an empty folder that was there before", { skip: readsEverything }, (t) => {
+  const { engine, disabled, skill, skillRoot } = setup(t, "cursor"), there = path.join(disabled, "cursor"), folder = path.join(skillRoot("cursor"), "changelog");
+  skill(folder, "changelog");
+  engine.scan();
+  fs.mkdirSync(there, { recursive: true, mode: 0o750 });
+  const look = () => { const { ino, mode } = fs.lstatSync(there); return [ino, mode, fs.readdirSync(there)]; }, before = look();
+  denyRead(path.join(folder, "templates", "minor.md"));
+  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false }), /changelog stays on for Cursor: Packdeck could not read /);
+  assert.deepEqual(look(), before);
+});
+
 // Intent: "leave no partial copy behind", and VISION.md: "A switch that fails part way is undone". A copy that cannot be
 // written, as on a full disk, stops the switch, which must leave nothing in the next one's way. The failure is real: the
 // skill's deepest folder is as long as a path may be, and its copy's path is longer. On Node 22.18 the copy Node makes in

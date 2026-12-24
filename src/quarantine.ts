@@ -110,6 +110,12 @@ function eachBlock(file: string, take: (part: Buffer) => void): void {
   }
 }
 
+function sumOf(file: string): string {
+  const sum = createHash("sha256");
+  eachBlock(file, (part) => sum.update(part));
+  return sum.digest("hex");
+}
+
 // What in a folder cannot be read, and why. It looks at everything a copy takes, .git included, which the skill scan
 // passes over. A link is copied as a link, so nothing behind it is read.
 function unreadableEntries(file: string): { file: string; why: string }[] {
@@ -206,9 +212,9 @@ function marker(folder: string): { file: string; remove: () => void } {
   return {
     file,
     remove: () => {
+      // The watch goes by the name of the folder, and would wait in vain for a file that is in another one.
       confirmOwn(file, made);
-      if (fs.lstatSync(file).size) throw lost(file);
-      fs.unlinkSync(inFolder(file));
+      takeAway(file, { made, sum: createHash("sha256").digest("hex") });
     },
   };
 }
@@ -331,7 +337,7 @@ function whileWatched(folder: string, inside: Inside): { make: Make; confirmRetu
     if (why) throw refuse(why);
   };
   confirmReported(folder, unwatched(folder));
-  const linux = process.platform === "linux";
+  const linux = process.platform === "linux", unfollowed = "more changes there than it can follow";
   const { port1: port, port2 } = new MessageChannel(), turn = new Int32Array(new SharedArrayBuffer(8));
   const worker = new Worker(linux ? LINUX_WATCHER : WINDOWS_WATCHER, { eval: true, execArgv: [], workerData: { port: port2, turn }, transferList: [port2] });
   worker.unref();
@@ -372,7 +378,7 @@ function whileWatched(folder: string, inside: Inside): { make: Make; confirmRetu
     // The end of the watch before this one is still in the queue.
     if (!takeQueued(queue!).includes(null)) return end;
     end();
-    throw refuse("more changes there than it can follow");
+    throw refuse(unfollowed);
   };
   return {
     make: (entry, create) => inside(path.dirname(entry), () => {
@@ -390,7 +396,7 @@ function whileWatched(folder: string, inside: Inside): { make: Make; confirmRetu
     confirmReturn: (back) => {
       const refuse = (why: string) => refused(`put it back in ${back} later`, why);
       confirmReported(back, refuse);
-      within(back, entityIdentity(back), () => watch(back, refuse)());
+      if (within(back, entityIdentity(back), () => watch(back, refuse)()).includes(null)) throw refuse(unfollowed);
     },
     end: () => {
       port.close();
@@ -402,7 +408,8 @@ function whileWatched(folder: string, inside: Inside): { make: Make; confirmRetu
 // What Packdeck made in a hidden copy, a folder ahead of what is in it: which entry it is, for a file what it wrote there and,
 // but for a folder that is still being filled, how Packdeck left it. mark is what it wrote on Windows to tell that the file came
 // from the web.
-type Own = Map<string, { made: string | null; left?: string; sum?: string; mark?: Buffer }>;
+type Made = { made: string | null; left?: string; sum?: string; mark?: Buffer };
+type Own = Map<string, Made>;
 
 // Another entry that is there by now does not take the place of the one first noted.
 function note(own: Own, file: string, info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }), filling = false): void {
@@ -411,7 +418,7 @@ function note(own: Own, file: string, info = fs.lstatSync(file, { bigint: true, 
   if (known.made === made) own.set(file, { ...known, left: filling ? undefined : leftAs(info) });
 }
 
-const leftAs = (info: fs.BigIntStats) => [info.mode, info.size, info.mtimeNs, info.ctimeNs].join("/");
+const leftAs = (info: fs.BigIntStats, changed: bigint | "" = info.ctimeNs) => [info.mode, info.size, info.mtimeNs, changed].join("/");
 
 function confirmMade(file: string, own: Own): fs.BigIntStats {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }), known = own.get(file);
@@ -425,11 +432,33 @@ function confirmMade(file: string, own: Own): fs.BigIntStats {
 function confirmLeft(file: string, own: Own): fs.BigIntStats {
   const info = confirmMade(file, own);
   if (info.isFile() && (process.platform === "win32" || info.ctimeNs <= 0n || info.ctimeNs === info.mtimeNs)) {
-    const sum = createHash("sha256");
-    eachBlock(file, (part) => sum.update(part));
-    if (sum.digest("hex") !== own.get(file)!.sum) throw lost(file);
+    if (sumOf(file) !== own.get(file)!.sum) throw lost(file);
   }
   return info;
+}
+
+// Removes an entry of Packdeck's own from the current folder. No system removes one by which entry it is, only what has its name
+// at that moment. So it first gets a name that nobody else knows, and goes only when it is still Packdeck's there, as Packdeck
+// left it. Any other file gets its name back as a second one, which replaces nothing. Anything else stays under the new name,
+// since only a rename could give it back, and that could replace an empty folder. at hears where the entry is.
+function takeAway(file: string, { made, left, sum }: Made, at: (file: string) => void = () => {}): void {
+  const aside = hiddenIn(path.dirname(file)), name = inFolder(file), hidden = inFolder(aside);
+  fs.renameSync(name, hidden);
+  at(aside);
+  const info = fs.lstatSync(hidden, { bigint: true });
+  try {
+    // The new name moves its change time on, so for a file the content tells.
+    if (identityOf(info) !== made || (left && !left.startsWith(leftAs(info, ""))) || (info.isFile() && sumOf(hidden) !== sum)) throw lost(info.isFile() ? file : aside);
+    if (info.isDirectory()) fs.rmdirSync(hidden);
+    else fs.unlinkSync(hidden);
+  } catch (error) {
+    if (info.isFile()) {
+      fs.linkSync(hidden, name);
+      fs.unlinkSync(hidden);
+      at(file);
+    }
+    throw error;
+  }
 }
 
 // Removes a hidden copy, or nothing of it when anything in it is not as Packdeck left it. The entries go one by one and a
@@ -466,14 +495,16 @@ function removeMade(copy: string, own: Own, inside: Inside, at: (file: string) =
     }
   };
   each([...own.keys()], (file, info) => {
-    const folder = info.isDirectory();
-    // Windows can refuse to remove a read-only file, and elsewhere a read-only folder gives up nothing.
-    const needed = info.isSymbolicLink() ? 0n : process.platform === "win32" ? 0o200n : folder ? 0o700n : 0n;
-    const shut = (info.mode & needed) !== needed;
-    if (shut) fs.chmodSync(inFolder(file), Number(info.mode | needed));
-    if (folder || shut) note(own, file, undefined, folder);
+    if (!info.isDirectory()) return;
+    // Outside Windows a read-only folder gives up nothing that is in it. Its mode is set from inside it, which reaches no other
+    // folder. An empty one can stay as it is, and could be one that nobody may enter.
+    if (process.platform !== "win32" && (info.mode & 0o700n) !== 0o700n && fs.readdirSync(inFolder(file)).length) inside(file, () => fs.chmodSync(".", Number(info.mode | 0o700n)));
+    note(own, file, undefined, true);
   });
-  each([...own.keys()].reverse(), (file, info) => info.isDirectory() ? fs.rmdirSync(inFolder(file)) : fs.unlinkSync(inFolder(file)));
+  each([...own.keys()].reverse(), (file, info) => {
+    if (info.isDirectory() && fs.readdirSync(inFolder(file)).length) throw lost(file);
+    takeAway(file, own.get(file)!, at);
+  });
 }
 
 const wouldLose = (file: string, what: string) => new MoveRefusedError(`Packdeck cannot copy ${file} to another disk with all that Windows keeps with it (${what}), so it moved nothing`);
@@ -532,10 +563,13 @@ function confirmCarried(from: string): void {
 }
 
 // Writes a copy of a file at a free place, and notes how it leaves it, finished or not. The handle that made the file tells
-// which one it is and sets everything on it, so that nothing put there meanwhile is changed.
+// which one it is and sets everything on it, so that nothing put there meanwhile is changed. Only the mark of Windows goes by
+// the name of the file. There the handle shares the file with nobody, so that the name leads to this very file until it closes.
 function writeNew(from: string, to: string, original: fs.Stats, own: Own, inside: Inside): void {
   const windows = process.platform === "win32", sum = createHash("sha256");
-  const handle = inside(path.dirname(to), () => fs.openSync(inFolder(to), "wx", 0o600));
+  // Node has no name for that flag, the last one, which libuv calls UV_FS_O_EXLOCK.
+  const alone = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | 0x10000000;
+  const handle = inside(path.dirname(to), () => fs.openSync(inFolder(to), windows ? alone : "wx", 0o600));
   // Until it can be told from others, it is there and nobody's.
   own.set(to, { made: null });
   try {
@@ -630,14 +664,15 @@ function linked(file: string, to: string): boolean {
 // whole and with its time. That comes from the original, as the finished file's did, so that a disk rounds both alike.
 function placeCopy(from: string, to: string, original: fs.Stats, inside: Inside): string | null {
   const own: Own = new Map();
+  let left = to;
   try {
     writeNew(from, to, original, own, inside);
     if (fs.lstatSync(to).mtimeMs !== fs.lstatSync(from).mtimeMs) throw new Error(`${to} did not keep its time`);
   } catch (error) {
-    undoOrReport(error, `Packdeck could not clean up its unfinished copy. Check ${to}.`, () => {
+    undoOrReport(error, () => `Packdeck could not clean up its unfinished copy. Check ${left}.`, () => {
       if (!own.has(to)) return;
       checkWriteRoute(to);
-      removeMade(to, own, inside);
+      removeMade(to, own, inside, (file) => { left = file; });
     });
   }
   return own.get(to)!.made;
@@ -686,8 +721,8 @@ interface DiskCopy {
 // Packdeck fills, changes and removes only what it surely made, and writes only in a folder that is still the one it knows. The
 // handle that makes a file tells, and for a folder the system's reports of what happens to it do. Where those cannot be had in
 // full, no folder is moved. An undo removes the hidden copy only when every entry in it is as Packdeck left it, and names one
-// that is not. Once the copy is there, Packdeck removes nothing of it, since no check could tell for sure that nobody changed
-// it: a later failure names it instead.
+// that is not. It leaves the folders above the copy, since one that is empty could be somebody's. Once the copy is there,
+// Packdeck removes nothing of it, since no check could tell for sure that nobody changed it: a later failure names it instead.
 function copyToOtherDisk(home: string, from: string, to: string, { name, returns, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
   const beside = path.dirname(to), hidden = hiddenIn(beside);
   const own: Own = new Map();
@@ -762,7 +797,6 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
       () => {
         if (recorded) record.undo();
         removeHidden();
-        pruneEmptyDirs(beside, path.join(home, "disabled"));
       },
     );
   } finally {
@@ -950,7 +984,6 @@ export function quarantineSkill(
     // cannot be written, which stops the switch.
     const unreadable = unreadableDetailIn(skill.directory);
     if (unreadable) {
-      pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
       throw SkillStaysOnError.withCode("RUNTIME_ERROR", `${unreadable}, so it could not copy the skill's folder to ${path.join(home, "disabled")}, which is on another disk`);
     }
     checkFree();

@@ -71,21 +71,31 @@ export function asOn(t: TestContext, name: NodeJS.Platform): void {
   t.after(() => Object.defineProperty(process, "platform", system));
 }
 
-// Somebody who, right before one step of a move between disks after another, puts a folder that looks just like it in place of the
-// one that step is about to write in. The first time is as soon as Packdeck knows which folder the copy goes to. Each round of the
-// test is a new move and waits for the next step. Windows lets nobody take away the folder a move writes in, only one that it is
-// about to enter.
+// Tells whether a file is opened to make it, for which a move between disks gives Windows flags that have no letters.
+export const makesFile = (flags: unknown): boolean => flags === "wx" || typeof flags === "number";
+
+// Somebody who, right before one step of a move between disks after another, puts a folder that looks just like it, or an empty
+// one, in place of the one that step is about to write in. The first time is as soon as Packdeck knows which folder the copy goes
+// to. Each round of the test is a new move and waits for the next step. Windows lets nobody take away the folder a move writes in,
+// only one that it is about to enter.
 // look tells what stands at a place.
 export function lookAlikes(t: TestContext, folder: string, look: (file: string) => unknown) {
   const holds = (at: string) => `${at}${path.sep}`.startsWith(folder + path.sep);
-  let step = 0, awaited = 0, theirs = "", put: unknown, reached = true;
+  let step = 0, awaited = 0, theirs = "", put: unknown, reached = true, empty = false;
   const ahead = (at: string, entering: boolean) => {
     if (reached || !holds(at) || step++ !== awaited) return;
     reached = true;
     if (windows && !entering) return assert.throws(() => fs.renameSync(at, `${at}-moved`), /^Error: (EBUSY|EPERM|EACCES)/);
     fs.renameSync(at, `${at}-moved`);
-    fs.cpSync(`${at}-moved`, at, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
-    fs.writeFileSync(path.join(at, "notes.md"), "Kept by hand");
+    if (empty) fs.mkdirSync(at);
+    else {
+      fs.cpSync(`${at}-moved`, at, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+      // Packdeck also enters a folder that nobody may write in, to open it.
+      const { mode } = fs.lstatSync(at);
+      fs.chmodSync(at, 0o755);
+      fs.writeFileSync(path.join(at, "notes.md"), "Kept by hand");
+      fs.chmodSync(at, mode);
+    }
     [theirs, put] = [at, look(at)];
   };
   const { chdir } = process, { lstatSync } = fs;
@@ -100,15 +110,16 @@ export function lookAlikes(t: TestContext, folder: string, look: (file: string) 
     t.mock.method(fs, call as "openSync", (...args: unknown[]) => {
       const here = process.cwd();
       // Packdeck first tries to move the original itself. On Windows PowerShell gives the copy its name, out of reach of a stand-in.
-      const writes = call === "openSync" ? args[1] === "wx" : call === "writeFileSync" ? String(args[0]).endsWith(":Zone.Identifier") : call !== "renameSync" || (process.platform !== "win32" && path.basename(String(args[0])).startsWith(".packdeck-move-"));
+      const [hides, shows] = [args[1], args[0]].map((file) => path.basename(String(file)).startsWith(".packdeck-move-"));
+      const writes = call === "openSync" ? makesFile(args[1]) : call === "writeFileSync" ? String(args[0]).endsWith(":Zone.Identifier") : call !== "renameSync" || hides || (process.platform !== "win32" && shows);
       if (writes) ahead(holds(here) ? here : path.dirname(path.resolve(String(args[named]))), false);
       return run(...args);
     });
   }
   return {
     // Returns whether the move came to that step, and which folder somebody put there, if they could, with what stood there.
-    during: (next: number, move: () => void): { reached: boolean; theirs: string; put: unknown } => {
-      [step, awaited, theirs, reached] = [0, next, "", false];
+    during: (next: number, move: () => void, bare = false): { reached: boolean; theirs: string; put: unknown } => {
+      [step, awaited, theirs, reached, empty] = [0, next, "", false, bare];
       move();
       const came = reached;
       reached = true;
