@@ -1532,7 +1532,7 @@ journey("the first minute shares installed skills by keyboard alone, and the fir
 // folder, such as ~/.claude/agents/reviewer, still made every switch, All off and Restore refuse. They must go on outside
 // it, name it and keep Packdeck's record of what it wrote there.
 journey("beside a closed folder of subagents, a skill switch, a profile switch, All off and Restore go on and name it, and Restore puts a subagent back once its folder opens", {
-  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 5 * SHOT_ROOM_MS,
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 6 * SHOT_ROOM_MS,
 }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
