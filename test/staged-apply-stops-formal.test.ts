@@ -32,8 +32,8 @@ const KINDS: Record<string, Kind> = {
 };
 
 // How the disk fails from the chosen write on: that write alone, that write although it was done, or every write after it too,
-// so that putting back fails as well.
-const FAILURES = ["fails once", "is reported as failed though it was done", "fails, and every write after it"] as const;
+// so that putting back fails as well, or only those in an agent's folders, so that Packdeck's own record still works.
+const FAILURES = ["fails once", "is reported as failed though it was done", "fails, and every write after it", "fails, and every write after it in an agent's folders"] as const;
 const WRITES = ["writeFileSync", "renameSync", "mkdirSync", "mkdtempSync", "copyFileSync", "cpSync", "rmSync", "rmdirSync", "unlinkSync", "symlinkSync", "chmodSync", "appendFileSync", "utimesSync"] as const;
 
 // The card's own record and the write lock are left out: a disk that cannot take the record back either leaves the set closed.
@@ -78,7 +78,8 @@ async function stopAt(t: TestContext, kind: Kind, failure: (typeof FAILURES)[num
       t.mock.method(fs, name, (...args: unknown[]) => {
         if (args.some((arg) => typeof arg === "string" && NOT_THE_SET.test(arg))) return real(...args);
         writes++;
-        if (writes < at || (writes > at && failure !== FAILURES[2])) return real(...args);
+        const agents = args.some((arg) => typeof arg === "string" && path.isAbsolute(arg) && !arg.startsWith(homes.packdeck + path.sep));
+        if (writes < at || (writes > at && failure !== FAILURES[2] && !(failure === FAILURES[3] && agents))) return real(...args);
         if (failure === FAILURES[1]) real(...args);
         throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
       });

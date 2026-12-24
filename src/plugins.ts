@@ -861,9 +861,9 @@ export function readHistory(home: string): HistoryFile {
   return file as HistoryFile;
 }
 
-// Called before an Apply; what it returns says, once that Apply has stopped, whether nothing of its set is left. The error
-// cannot say so: its words are written where Apply stops, before putting back has worked. History is compared as well as the
-// pending record because a commit can take effect and still report a failure.
+// Called under the write lock before an Apply; what it returns says, once that Apply has stopped, whether nothing of its set
+// is left. The error cannot say so: its words are written where Apply stops, before putting back has worked. History is
+// compared as well as the pending record because a commit can take effect and still report a failure.
 export function nothingLeftSince(home: string): () => boolean {
   const history = path.join(home, HISTORY_FILE);
   const before = readText(history);
