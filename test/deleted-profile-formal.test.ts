@@ -272,8 +272,9 @@ test("a plugin that cannot be taken out of the marketplace stays whole and named
   assert.ok(!fs.existsSync(work));
 });
 
-// Source: VISION.md: what Packdeck leaves, it names.
-test("a plugin taken out of the marketplace that cannot be deleted whole is named where the rest is", { skip: UNWRITABLE }, (t) => {
+// Source: VISION.md: what Packdeck leaves, it names. A folder its owner closed does not stop a removal, so the
+// system's refusal to delete is stood in for.
+test("a plugin taken out of the marketplace that cannot be deleted whole is named where the rest is", (t) => {
   const { root, engine, pack, part, work, allow, profile } = setup(t);
   allow(HOOK);
   profile("Work", pack);
@@ -283,14 +284,15 @@ test("a plugin taken out of the marketplace that cannot be deleted whole is name
   const generated = path.join(defaultHomes(root).packdeck, "generated");
   const rest = () => fs.readdirSync(generated).filter((name) => name.startsWith(".pd-work.removed-")).map((name) => path.join(generated, name));
   const hook = part(HOOK.label).id;
-  fs.chmodSync(path.join(work, "hooks"), 0o555);
-  try {
-    const { effects } = engine.denyPart(hook);
-    assert.equal(rest().length, 1);
-    assert.ok(effects.some((line) => line.startsWith(`Packdeck took ${work}, which no profile uses any more, out of its marketplace but could not delete all of it (EACCES`) && line.endsWith(`; what is left is in ${rest()[0]}, where no agent looks for plugins`)), effects.join("\n"));
-    assert.ok(!fs.existsSync(work));
-    assert.equal(part(HOOK.label).status, "needs-yes");
-  } finally {
-    for (const folder of [work, ...rest()]) if (fs.existsSync(path.join(folder, "hooks"))) fs.chmodSync(path.join(folder, "hooks"), 0o755);
-  }
+  const remove = fs.rmSync;
+  const refused = t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+    if (path.basename(String(target)).startsWith(".pd-work.removed-")) throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
+    return remove(target, options);
+  });
+  const { effects } = engine.denyPart(hook);
+  refused.mock.restore();
+  assert.equal(rest().length, 1);
+  assert.ok(effects.some((line) => line.startsWith(`Packdeck took ${work}, which no profile uses any more, out of its marketplace but could not delete all of it (EACCES`) && line.endsWith(`; what is left is in ${rest()[0]}, where no agent looks for plugins`)), effects.join("\n"));
+  assert.ok(!fs.existsSync(work));
+  assert.equal(part(HOOK.label).status, "needs-yes");
 });

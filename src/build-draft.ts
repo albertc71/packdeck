@@ -427,7 +427,8 @@ function removeLeftovers(dir: string, keep: string | null): boolean {
   let removed = true;
   for (const entry of fs.readdirSync(dir)) {
     if (entry === keep || !(entry === "files" || REVISION.test(entry) || /^(?:incoming|retired)-/.test(entry) || /^\.draft\.json\..+\.tmp$/.test(entry))) continue;
-    try { removeTree(path.join(dir, entry), true); } catch { removed = false; }
+    // Packdeck wrote everything here, so a folder that will not go was closed by someone else. removeTree would open it.
+    try { fs.rmSync(path.join(dir, entry), { recursive: true, force: true }); } catch { removed = false; }
   }
   return removed;
 }

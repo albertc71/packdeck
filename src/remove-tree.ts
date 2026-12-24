@@ -5,14 +5,19 @@ export function removeTree(target: string, force = false, beforeRetry?: (error: 
   try {
     fs.rmSync(target, { recursive: true, force });
   } catch (error) {
-    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
-    // Windows Git clones contain read-only object files that some Node versions cannot remove recursively.
+    // Windows refuses with EPERM to remove a read-only file, such as a Git object, on some Node versions. Elsewhere a
+    // folder without its owner's write bit refuses with EACCES to give up its entries, and a copy keeps that mode.
+    const windows = process.platform === "win32";
+    if ((error as NodeJS.ErrnoException).code !== (windows ? "EPERM" : "EACCES")) throw error;
     const makeWritable = (entry: string): void => {
       const stat = fs.lstatSync(entry);
       if (stat.isSymbolicLink()) return;
-      if (!(stat.mode & 0o200)) {
+      // Outside Windows only folders change: a file's mode is shared with its hard links, which may lie outside this
+      // tree, as a clone of a local Git repository leaves them.
+      const needed = windows ? 0o200 : stat.isDirectory() ? 0o700 : 0;
+      if ((stat.mode & needed) !== needed) {
         beforeRetry?.(error);
-        fs.chmodSync(entry, stat.mode | 0o200);
+        fs.chmodSync(entry, stat.mode | needed);
       }
       if (stat.isDirectory()) for (const child of fs.readdirSync(entry)) makeWritable(path.join(entry, child));
     };
