@@ -970,11 +970,12 @@ export function openEngine(options: EngineOptions) {
   // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
   // folder or one of its subagents' is closed, and say so for each folder they left out. The result a receipt keeps is
   // this one, so it names the folders too.
-  const leavingClosed = <T,>(run: () => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome) => {
+  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome) => {
     const { agents, subagents } = closedFolders();
-    if (!agents.length && !subagents.length) return run();
-    const lines = (closed: ClosedFolder[], said: string) => closed.map((folder) => `${couldNotOpen(folder)}, so ${said}`);
-    return name(leavingOut([...agents, ...subagents], run), [...lines(agents, outcome), ...lines(subagents, subagentOutcome)]);
+    const closed = [...agents, ...subagents];
+    if (!closed.length) return run(closed);
+    const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}`);
+    return name(leavingOut(closed, () => run(closed)), [...lines(agents, outcome), ...lines(subagents, subagentOutcome)]);
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
@@ -3026,10 +3027,17 @@ export function openEngine(options: EngineOptions) {
       });
     },
     dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
-      const check = () => runDedupeCheck(options.home, registry().homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
-      if (!opts?.fix) return check();
-      const applied = locked(() => leavingClosed(() => apply(options.home, options), named, "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again."));
-      return { ...leavingOut(Object.values(closedFolders()).flat(), check), applied };
+      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
+      if (!opts?.fix) return check(registry().homes);
+      let left: ClosedFolder[] = [];
+      const applied = locked(() => leavingClosed((closed) => {
+        left = closed;
+        return apply(options.home, options);
+      }, named, "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again."));
+      // The check leaves out the folders the fix named and no others, so one that closed since then stops it by name. It
+      // looks only at the agents the fix looked at: the plugin of any other still holds each skill ~/.agents/skills gives
+      // that agent too, and running the fix again would not take those out.
+      return { ...leavingOut(left, () => check(withPresentAgents(registry().homes))), applied };
     },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
       const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());

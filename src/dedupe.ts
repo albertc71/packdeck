@@ -1648,23 +1648,25 @@ function leadsToFolder(link: string): boolean {
 // The folders of subagents Packdeck cannot look inside, and the closed folders inside the others. A subagent can be a
 // folder that holds agent.md, so either kind stops the comparison every switch makes unless it is left out.
 export function closedSubagentFolders(homes: Homes): ClosedFolder[] {
-  return subagentFolders(homes).flatMap(({ folder }) => {
+  // A link that leads back to itself leads to no folder, and the comparison names it as broken.
+  const closedAt = (folder: string): ClosedFolder[] => {
     const error = closedBy(folder);
-    if (error) return [{ path: folder, error }];
+    return error && error.code !== "ELOOP" ? [{ path: folder, error }] : [];
+  };
+  return subagentFolders(homes).flatMap(({ folder }) => {
+    const closed = closedAt(folder);
+    if (closed.length) return closed;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(folder, { withFileTypes: true });
     } catch {
-      return []; // Missing, or a folder whose listing alone is refused, which the comparison names itself.
+      return []; // Missing, a link that leads nowhere, or a folder whose listing alone is refused, which the comparison names itself.
     }
     return entries.flatMap((entry) => {
       const at = path.join(folder, entry.name);
       // A link named like a subagent's file, into a place that cannot be opened, is taken for one to a file.
       const isFolder = entry.isDirectory() || (entry.isSymbolicLink() && (!SUBAGENT_FILE.test(entry.name) || leadsToFolder(at)));
-      if (SKIP_DIRS.has(entry.name) || !isFolder) return [];
-      const inside = closedBy(at);
-      // A link that leads back to itself leads to no folder, and the comparison names it as broken.
-      return inside && inside.code !== "ELOOP" ? [{ path: at, error: inside }] : [];
+      return SKIP_DIRS.has(entry.name) || !isFolder ? [] : closedAt(at);
     });
   });
 }
