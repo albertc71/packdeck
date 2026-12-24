@@ -1467,6 +1467,7 @@ function extractHooksFromObject(
   hookHome?: HookHome,
   pluginRoot?: string,
   fromPlugin = pluginRoot !== undefined,
+  anyLauncher = false,
 ): void {
   const hooksVal = obj.hooks;
   if (!hooksVal || typeof hooksVal !== "object" || Array.isArray(hooksVal)) return;
@@ -1495,7 +1496,7 @@ function extractHooksFromObject(
       ? [expandRoot(command), ...explicitArgs.map(expandRoot)]
       : null;
     const within = fromPlugin ? pluginRoot : undefined;
-    const identityWith = (home?: HomeReader | null) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, home });
+    const identityWith = (home?: HomeReader | null) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, anyLauncher, home });
     const everywhere = hookHome?.everywhere, claude = rootId === "claude" ? hookHome?.claude(record.shell) : null;
     const identity = identityWith(everywhere);
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
@@ -1526,6 +1527,13 @@ function extractHooksFromObject(
       }
     }
   }
+}
+
+// What the hooks in a plugin's hooks file are compared by in the Hooks list.
+export function pluginHookIdentities(events: Record<string, unknown>, file: string, pluginRoot: string): CanonicalIdentity[] {
+  const items: DedupeItem[] = [];
+  extractHooksFromObject({ hooks: events }, "", file, items, path.dirname(file), undefined, pluginRoot, true, true);
+  return items.map(({ identity }) => identity);
 }
 
 // Where a hook's words would start a local script, whether or not a file is there.

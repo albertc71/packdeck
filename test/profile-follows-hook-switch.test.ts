@@ -71,18 +71,18 @@ function setup(t: TestContext) {
   ];
   // What packdeck parts says of the copies beyond the parts of the pack itself, by what it is.
   const named = () => Object.fromEntries(engine.parts().flatMap((item) => (item.kind === "unknown" && "activeIn" in item && item.activeIn ? [[item.id, [...item.activeIn].sort()]] : [])));
-  // What packdeck hooks and the Hooks page say of the person's own Codex hook, unless it is off, and of the pack's, then the
-  // duplicates packdeck dedupe --check lists for Codex, a skill by its name.
+  // What packdeck hooks and the Hooks page say of the person's own Codex hook, unless it is off, and of the pack's, unless
+  // the pack was removed, then the duplicates packdeck dedupe --check lists for Codex, a skill by its name.
   const reported = () => {
     const hooks = engine.hooks();
     const { activeDuplicates } = engine.dedupe();
     return {
       own: hooks.find((hook) => hook.sourceFile === settings.codex && !hook.stashed)?.duplicateStatus.status ?? "off",
-      pack: hooks.find((hook) => hook.id === part.id)!.duplicateStatus.status,
+      pack: hooks.find((hook) => hook.id === part.id)?.duplicateStatus.status ?? "gone",
       dedupe: activeDuplicates.filter(({ harness }) => harness === "codex").map(({ kind, name }) => (kind === "hook" ? kind : name)),
     };
   };
-  return { homes, engine, settings, ids, plugin, cache, codex, given, named, reported };
+  return { homes, engine, pack, settings, ids, plugin, cache, codex, given, named, reported };
 }
 
 const TWICE = { own: "active-duplicate", pack: "active-duplicate", dedupe: ["hook"] };
@@ -198,9 +198,10 @@ test("when Codex cannot install the profile again, switching your own hook on re
 
 // Bounded check of one rule on the real engine: the hooks list and the duplicate check say that Codex runs the hook twice
 // exactly when the person's own copy is on, the profile is on, and the copy Codex holds has the hook, or Packdeck's own
-// plugin does where Codex holds no copy. Every combination of the two switches, that plugin and Codex's copy is tried.
+// plugin does where Codex holds no copy. Every combination of the two switches, that plugin and Codex's copy is tried with
+// the hook's pack in the library, and again with the pack removed, when Packdeck's own plugin no longer has the hook.
 test("Codex is said to run a hook twice exactly when your own copy, the profile and the copy Codex holds all give it one", (t) => {
-  const { homes, engine, settings, ids, plugin, codex, given, reported } = setup(t);
+  const { homes, engine, pack, settings, ids, plugin, codex, given, reported } = setup(t);
   engine.on("Work");
   engine.toggleHook(ids.claude, false);
   const own = fs.readFileSync(settings.codex);
@@ -212,21 +213,28 @@ test("Codex is said to run a hook twice exactly when your own copy, the profile 
   assert.deepEqual([given(kept.without), given(kept.with)], [["claude"], ["claude", "codex"]]);
 
   let states = 0;
-  for (const profile of [true, false]) {
-    if (profile) engine.on("Work");
-    else engine.off("Work");
-    for (const offered of ["without", "with"] as const) for (const copy of ["without", "with", "none"] as const) for (const on of [true, false]) {
-      for (const [folder, held] of [[plugin, offered], [path.dirname(codex.copy), "none"], [codex.copy, copy]] as const) {
-        fs.rmSync(folder, { recursive: true, force: true });
-        if (held !== "none") fs.cpSync(kept[held], folder, { recursive: true });
+  for (const removed of [false, true]) {
+    if (removed) {
+      engine.removeFromProfile("Work", pack.id);
+      engine.removePack(pack.id);
+    }
+    for (const profile of [true, false]) {
+      if (profile) engine.on("Work");
+      else engine.off("Work");
+      for (const offered of removed ? (["without"] as const) : (["without", "with"] as const)) for (const copy of ["without", "with", "none"] as const) for (const on of [true, false]) {
+        for (const [folder, held] of [[plugin, offered], [path.dirname(codex.copy), "none"], [codex.copy, copy]] as const) {
+          fs.rmSync(folder, { recursive: true, force: true });
+          if (held !== "none") fs.cpSync(kept[held], folder, { recursive: true });
+        }
+        fs.writeFileSync(settings.codex, on ? own : off);
+        const said = profile && (copy === "none" ? offered : copy) === "with" ? TWICE : ONCE;
+        const expected = on ? said : { own: "off", pack: "unique", dedupe: [] };
+        assert.deepEqual(reported(), removed ? { ...expected, pack: "gone" } : expected, JSON.stringify({ removed, profile, offered, copy, on }));
+        states += 1;
       }
-      fs.writeFileSync(settings.codex, on ? own : off);
-      const runs = copy === "none" ? offered : copy;
-      assert.deepEqual(reported(), !on ? { own: "off", pack: "unique", dedupe: [] } : profile && runs === "with" ? TWICE : ONCE, JSON.stringify({ profile, offered, copy, on }));
-      states += 1;
     }
   }
-  assert.equal(states, 24);
+  assert.equal(states, 36);
 });
 
 test("a hook Codex's old copy runs twice stays reported until Codex installs the profile again", (t) => {
@@ -245,6 +253,23 @@ test("a hook Codex's old copy runs twice stays reported until Codex installs the
   codex.fails = false;
   engine.dedupe({ fix: true });
   assert.deepEqual(reported(), ONCE, "once Codex has the new copy");
+});
+
+// The hooks list has no row for the pack's hook then, so the person's own must say by itself what else runs it.
+test("a hook left in Codex's old copy after its pack was deleted is named by that copy on your own hook", (t) => {
+  const { engine, pack, settings, ids, codex, given } = setup(t);
+  engine.on("Work");
+  engine.toggleHook(ids.codex, false);
+  codex.fails = true;
+  engine.removeFromProfile("Work", pack.id);
+  engine.removePack(pack.id);
+  engine.toggleHook(ids.codex, true);
+  assert.deepEqual(given(codex.copy), ["codex"]);
+  const own = () => engine.hooks().find((hook) => hook.sourceFile === settings.codex)!.duplicateStatus;
+  assert.deepEqual([own().status, own().harnesses, own().detail], ["active-duplicate", ["codex"], "Also active from Codex's copy of pd-work in codex"]);
+  codex.fails = false;
+  engine.dedupe({ fix: true });
+  assert.equal(own().status, "unique", "once Codex has the new copy");
 });
 
 // The later report left the same case for a skill unchecked.
