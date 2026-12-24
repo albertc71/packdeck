@@ -96,7 +96,7 @@ Each pack that registers a folder is checked against its own boundary. So the sa
 
 ## Compatibility rules
 
-Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and Grok Build. For every kind of plugin part the draft holds (skills, commands, subagents, hooks, tool servers and language servers), it records whether the agent:
+Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and the Grok Build terminal. For every kind of plugin part the draft holds (skills, commands, subagents, hooks, tool servers and language servers), it records whether the agent:
 
 - loads it;
 - loads it as a skill;

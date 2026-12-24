@@ -57,7 +57,7 @@ test("scanner skips .trash/.staging, tags .system and symlinks, prunes empty roo
   const inv = engine.installed();
   assert.equal(inv.some((s) => s.relativePath.includes(".trash") || s.relativePath.includes(".staging")), false);
   const alpha = inv.find((s) => s.packId === "installed:claude" && s.relativePath === "alpha")!;
-  assert.deepEqual(alpha.harnesses, ["claude", "grok", "kimi"]);
+  assert.deepEqual(alpha.harnesses, ["claude", "grok", "kimi", "cursor"]);
   assert.equal(alpha.states[0].status, "off-external");
   assert.equal(alpha.states[1].harness, "grok");
   assert.equal(alpha.states[1].mode, "config");

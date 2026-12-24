@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
 import { dedupeIssueCounts } from "./hub-shared"
+import { agentName } from "../../../src/harness-registry"
 import { count } from "./model"
 import { usePanel } from "./panel-state"
 import { skillFile } from "./unread-notices"
@@ -27,7 +28,7 @@ export function DedupeBanner() {
   const hasActive = counts.activeDuplicates > 0 || counts.leakedFallbacks > 0
   const parts: string[] = []
   if (counts.activeDuplicates > 0) parts.push(`${count(counts.activeDuplicates, "duplicate-load warning")}`)
-  if (counts.leakedFallbacks > 0) parts.push(`${count(counts.leakedFallbacks, "leaked Grok fallback plugin")}`)
+  if (counts.leakedFallbacks > 0) parts.push(`${count(counts.leakedFallbacks, `leaked ${agentName("grok")} fallback plugin`)}`)
   if (counts.shadowed > 0) parts.push(`${count(counts.shadowed, "shadowed item")}`)
   if (counts.warnings > 0) parts.push(`${count(counts.warnings, "dedupe warning")}`)
 
@@ -87,7 +88,7 @@ export function DedupeBanner() {
           className="flex flex-col gap-1.5 border-t border-current/15 pt-2 text-[11.5px] text-foreground"
         >
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-            <span>Grok dedupe mode:</span>
+            <span>{agentName("grok")} dedupe mode:</span>
             <Badge variant="outline" className="font-mono text-[10.5px]">
               {dedupe.grokMode === "disable-compat" ? "disable-compat" : "smart-omission"}
             </Badge>
@@ -109,14 +110,14 @@ export function DedupeBanner() {
 
           {leaked.map((item) => (
             <div key={`leak:${item.slug}`} className="flex flex-wrap items-start gap-1.5 rounded-md border bg-background/80 px-2.5 py-1.5">
-              <Badge variant="destructive" className="text-[10px]">Grok leak</Badge>
+              <Badge variant="destructive" className="text-[10px]">{agentName("grok")} leak</Badge>
               <Badge variant="secondary" className="gap-1 text-[10px]">
                 <HarnessIcon harness="grok" className="size-3" />
-                Grok
+                {agentName("grok")}
               </Badge>
               <b className="font-mono font-semibold">{item.slug}</b>
               <span className="min-w-0 flex-1 text-muted-foreground">
-                Claude plugin slug is reachable by Grok without explicit Grok config override. Click Deduplicate to sync Grok’s plugin list.
+                {`Claude plugin slug is reachable by ${agentName("grok")} without an explicit override in ~/.grok/config.toml. Click Deduplicate to sync its plugin list.`}
               </span>
             </div>
           ))}

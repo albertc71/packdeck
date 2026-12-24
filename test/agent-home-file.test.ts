@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { agentName } from "../src/harness-registry.ts";
 import { activeCopies, activeLine, assertGrokSettingsProtected, stillActive } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -150,7 +151,7 @@ test("multiple blocked agent homes leave every plain file intact across switches
   const restored = engine.restore();
   assert.ok(!restored.some((line) => /ENOTDIR|cannot check|could not be checked/i.test(line)), restored.join("\n"));
 
-  assert.throws(() => engine.skillSwitch("tdd", false, pack.id, { harness: "grok" }), /Packdeck found no Grok Build folder/);
+  assert.throws(() => engine.skillSwitch("tdd", false, pack.id, { harness: "grok" }), new RegExp(`Packdeck found no ${agentName("grok")} folder`));
   assert.throws(() => engine.skillSwitch("tdd", false, pack.id, { harness: "codex" }), /Packdeck found no Codex folder/);
 
   for (const name of blockers) {
@@ -355,8 +356,8 @@ test("a plain file below an aliased home directory is skipped while links below 
   assert.equal(engine.skillSwitch("notes", false, "installed:claude").effects.some((line) => line.includes("Codex:")), false);
   const onReport = engine.on("Daily");
   const offReport = engine.off("Daily");
-  assert.ok(!onReport.effects.some((line) => line.includes("Codex:") || line.includes("Grok Build:") || /ENOTDIR/.test(line)));
-  assert.ok(!offReport.effects.some((line) => line.includes("Codex:") || line.includes("Grok Build:") || /ENOTDIR/.test(line)));
+  assert.ok(!onReport.effects.some((line) => line.includes("Codex:") || line.includes(`${agentName("grok")}:`) || /ENOTDIR/.test(line)));
+  assert.ok(!offReport.effects.some((line) => line.includes("Codex:") || line.includes(`${agentName("grok")}:`) || /ENOTDIR/.test(line)));
   const saved = JSON.parse(fs.readFileSync(claudeSettings, "utf8"));
   assert.equal(saved.skillOverrides?.tdd, "off");
   assert.equal(saved.skillOverrides?.notes, "off");
@@ -416,8 +417,8 @@ test("a plain file below an aliased home directory is skipped while links below 
       assert.equal(varEngine.dedupe().warnings.length, 0);
       const varOn = varEngine.on("VarDaily");
       const varOff = varEngine.off("VarDaily");
-      assert.ok(!varOn.effects.some((line) => line.includes("Grok Build:") || /ENOTDIR/.test(line)));
-      assert.ok(!varOff.effects.some((line) => line.includes("Grok Build:") || /ENOTDIR/.test(line)));
+      assert.ok(!varOn.effects.some((line) => line.includes(`${agentName("grok")}:`) || /ENOTDIR/.test(line)));
+      assert.ok(!varOff.effects.some((line) => line.includes(`${agentName("grok")}:`) || /ENOTDIR/.test(line)));
       assert.equal(fs.readFileSync(realGrokFile, "utf8"), "keep var grok\n");
     } finally {
       if (origPlatform) Object.defineProperty(process, "platform", origPlatform);
@@ -506,7 +507,7 @@ test("a recorded Grok copy under a plain-file home gives no false removal advice
   assert.deepEqual(activeCopies(plain.homes.packdeck, plain.homes, loadApprovals(plain.homes.packdeck)), []);
   assert.ok(!offReport.effects.some((line) => line.includes("pd-daily") || line.includes("cannot verify")), offReport.effects.join("\n"));
   const restored = plain.engine.restore();
-  assert.ok(!restored.some((line) => line.includes("pd-daily") || line.includes("Grok Build:")), restored.join("\n"));
+  assert.ok(!restored.some((line) => line.includes("pd-daily") || line.includes(`${agentName("grok")}:`)), restored.join("\n"));
   assert.equal(fs.readFileSync(plain.homes.grok, "utf8"), "keep plain grok\n");
 
   fs.unlinkSync(plain.homes.grok);

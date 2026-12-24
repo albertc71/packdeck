@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { agentName } from "../src/harness-registry.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
 import { SKILL_MD_BYTES } from "../src/front-matter.ts";
@@ -308,7 +309,7 @@ test("library servers that reach Grok Build only through its generated plugin co
   assert.equal(fs.existsSync(path.join(homes.grok, "plugins", "pd-browse", ".mcp.json")), true);
   const grokCompeting = () =>
     computeBlindSpots(homes, homes.packdeck).competingServers
-      .filter((item) => item.display === "Grok Build")
+      .filter((item) => item.display === agentName("grok"))
       .map(({ group, servers }) => ({ group, servers }));
 
   assert.deepEqual(grokCompeting(), [{

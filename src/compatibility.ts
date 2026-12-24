@@ -1,3 +1,4 @@
+import { agentName } from "./harness-registry.ts";
 import type { AgentId } from "./types.ts";
 
 // Bump when a rule below changes, so a stored draft says which rules it was judged by.
@@ -18,7 +19,7 @@ export const AGENTS: { id: AgentId; label: string; manifest: string }[] = [
   { id: "claude", label: "Claude Code", manifest: "Reads .claude-plugin/plugin.json." },
   { id: "codex", label: "Codex", manifest: "Reads .codex-plugin/plugin.json before a root plugin.json." },
   { id: "antigravity", label: "Antigravity", manifest: "Reads a root plugin.json, agents/, hooks.json and mcp_config.json." },
-  { id: "grok", label: "Grok Build", manifest: "Loads the Claude Code plugin Packdeck publishes to its plugins folder; its own manifest path is unconfirmed." },
+  { id: "grok", label: agentName("grok"), manifest: "Loads the Claude Code plugin Packdeck publishes to its plugins folder; its own manifest path is unconfirmed." },
 ];
 
 // Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04; Antigravity's rows
@@ -51,7 +52,7 @@ export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   },
   grok: {
     skills: { support: "loads" },
-    commands: { support: "unconfirmed", note: "Grok Build reads a commands folder, not plugin commands." },
+    commands: { support: "unconfirmed", note: `${agentName("grok")} reads a commands folder, not plugin commands.` },
     agents: { support: "loads" },
     hooks: { support: "loads", runsCode: true },
     mcpServers: { support: "loads", runsCode: true },

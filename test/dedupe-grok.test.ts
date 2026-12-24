@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { agentName } from "../src/harness-registry.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -254,7 +255,7 @@ test("refused symlinked Grok plugins folder stays untouched even when Claude has
   const report = engine.on("Daily");
 
   assert.equal(readConfig(), original);
-  assert.match(report.effects.join("\n"), /outside Grok Build's own folder/);
+  assert.match(report.effects.join("\n"), new RegExp(`outside ${agentName("grok")}'s own folder`));
 });
 
 test("dedupe --fix repairs stale Grok enabled profile slugs and Claude leaks even when Claude is paused", (t) => {

@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -77,7 +78,7 @@ const obstacles: Record<string, Obstacle | undefined> = {
 // tried with every action, once where Codex's settings also switch the skills and once where only moving the folder does.
 for (const { packId, agents, readers } of [
   { packId: "installed:agents", agents: ["codex", "kimi", "opencode"], readers: "Kimi Code CLI and OpenCode" },
-  { packId: "installed:cursor", agents: ["cursor"], readers: "Cursor" },
+  { packId: "installed:cursor", agents: ["cursor"], readers: agentName("cursor") },
 ] as const) test(`whatever keeps two skills of ${packId} from moving to another disk, each stays on whole and is named, and every other switch goes through`, { skip: readsEverything }, (t) => {
   const { homes, engine, disabled, skill, skillRoot } = setup(t, ...agents);
   const id = packId.slice("installed:".length);
@@ -123,7 +124,7 @@ for (const { packId, agents, readers } of [
         assert.equal(lines.length, staying.includes(name) ? 1 : 0, `${name}, ${label}:\n${said.join("\n")}`);
         if (!staying.includes(name)) continue;
         const { named, more, met: reason } = met.get(name)!;
-        const kept = action.endsWith("for one agent") ? (id === "agents" ? "Kimi Code CLI" : "Cursor") : readers;
+        const kept = action.endsWith("for one agent") ? (id === "agents" ? "Kimi Code CLI" : agentName("cursor")) : readers;
         assert.ok(lines[0].startsWith(reason ? `${reason} ${named[0]} (` : `${name} stays on for ${kept}: `), `${label}: ${lines[0]}`);
         assert.ok(named.some((file) => lines[0].includes(file)), `${label}: ${lines[0]}`);
         assert.equal(lines[0].includes(" and 1 more, "), Boolean(more), `${label}: ${lines[0]}`);
@@ -154,7 +155,7 @@ test("switching a name off switches the library's skill when the installed one o
   const template = path.join(skillRoot("cursor"), "changelog", "templates", "minor.md");
   denyRead(template);
   const { effects } = engine.skillSwitch("changelog", false);
-  assert.equal(effects.filter((line) => line.startsWith(`changelog stays on for Cursor: Packdeck could not read ${template} (`)).length, 1, effects.join("\n"));
+  assert.equal(effects.filter((line) => line.startsWith(`changelog stays on for ${agentName("cursor")}: Packdeck could not read ${template} (`)).length, 1, effects.join("\n"));
   assert.deepEqual(engine.status().switches.map(({ packId, name, enabled }) => ({ packId, name, enabled })), [{ packId: pack.id, name: "changelog", enabled: false }]);
   assert.ok(fs.existsSync(path.join(homes.cursor!, "skills", "changelog", "SKILL.md")));
 });

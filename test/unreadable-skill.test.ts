@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
@@ -17,10 +18,11 @@ import { scratchFolder } from "./scratch-folder.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 
-function setup(t: TestContext) {
+// withDesktop is false where Claude Code must be the only reader of its folder, which the Grok Build desktop app reads too.
+function setup(t: TestContext, withDesktop = true) {
   const root = scratchFolder(t, "packdeck-unreadable-");
   const homes = defaultHomes(root);
-  for (const home of [homes.packdeck, homes.claude, homes.codex, homes.cursor!]) fs.mkdirSync(home, { recursive: true });
+  for (const home of [homes.packdeck, homes.claude, homes.codex, ...(withDesktop ? [homes.cursor!] : [])]) fs.mkdirSync(home, { recursive: true });
   const rootPath = (id: string) => homes.skillRoots.find((item) => item.id === id)!.path;
   const write = (file: string, text: string) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -133,7 +135,7 @@ test("other skills, profiles and All off still switch beside a SKILL.md that can
 
   engine.skillSwitch("sql-tuning", false, pack.id);
   const held = engine.skillSwitch("release-notes", false, pack.id);
-  assert.ok(held.effects.some((line) => line.startsWith("Packdeck did not switch release-notes off for Grok Build: another skill with that name")), held.effects.join("\n"));
+  assert.ok(held.effects.some((line) => line.startsWith(`Packdeck did not switch release-notes off for ${agentName("grok")}: another skill with that name`)), held.effects.join("\n"));
   engine.on("Daily");
   engine.off("Daily");
 
@@ -152,7 +154,7 @@ test("other skills, profiles and All off still switch beside a SKILL.md that can
 });
 
 test("a skill whose SKILL.md cannot be read is not counted as loaded, and does not replace or repeat a readable one", { skip: readsEverything }, (t) => {
-  const { homes, engine, rootPath, skill } = setup(t);
+  const { homes, engine, rootPath, skill } = setup(t, false);
   const workspace = path.join(homes.userHome!, "web-shop");
   const files = [
     skill(path.join(rootPath("claude"), "release-notes"), "release-notes", "Drafts release notes from merged pull requests"),
@@ -199,7 +201,7 @@ test("packdeck blind-spots and packdeck scan name a SKILL.md they cannot read an
   const audit = run("blind-spots");
   assert.equal(audit.status, 0, audit.stderr);
   assert.ok(audit.stdout.includes(`${file}: Could not read SKILL.md: `), audit.stdout);
-  assert.match(audit.stdout, /Claude Code.*\n.*deploy-checks/);
+  assert.match(audit.stdout, /Claude Code does not read .*deploy-checks/);
 
   const scan = run("scan");
   assert.equal(scan.status, 0, scan.stderr);
@@ -399,7 +401,7 @@ const waysToSwitch = [
 // Intent: a profile that holds an unreadable skill must not stop other switches, All off or Restore, which say which
 // skill was left out.
 for (const { where, kimi } of waysToSwitch) test(`${where}whichever skills of two saved profiles cannot be read, every switch goes through, publishes the readable ones and names the rest, warning once about each file`, { skip: readsEverything }, (t) => {
-  const scratch = setup(t);
+  const scratch = setup(t, false);
   const { homes, engine, rootPath, skill } = scratch;
   if (kimi) fs.mkdirSync(homes.kimi!);
   const files = {
@@ -424,7 +426,7 @@ for (const { where, kimi } of waysToSwitch) test(`${where}whichever skills of tw
 // in one place whatever can be read, while an installed skill's copy moves once Packdeck cannot tell which agents load the
 // original, so only the library's template stays where Restore could keep its earlier copy.
 for (const { where, kimi } of waysToSwitch) test(`${where}whichever of a skill's files and a subagent's file cannot be read, every switch goes through, publishes the readable ones and names the rest`, { skip: readsEverything }, (t) => {
-  const scratch = setup(t);
+  const scratch = setup(t, false);
   const { root, homes, engine, rootPath, skill } = scratch;
   if (kimi) fs.mkdirSync(homes.kimi!);
   const folder = path.join(rootPath("claude"), "release-notes");
@@ -465,7 +467,7 @@ for (const { where, kimi } of waysToSwitch) test(`${where}whichever of a skill's
 // command it cannot read, each switch and Restore must name what the profile lacks. Both kinds are tried installed for an
 // agent and in a library pack, and the folders at both depths: straight in the skill's folder and one further down.
 for (const { where, kimi } of waysToSwitch) test(`${where}whichever folders of two skills and slash commands cannot be read, every switch goes through, publishes the readable files and names the rest`, { skip: readsEverything }, (t) => {
-  const scratch = setup(t);
+  const scratch = setup(t, false);
   const { root, homes, engine, rootPath, write, skill } = scratch;
   if (kimi) fs.mkdirSync(homes.kimi!);
   const notes = path.join(rootPath("claude"), "release-notes");

@@ -203,7 +203,7 @@ test("comparableHookIdentity on Windows gives one hook for every separator spell
   assert.notEqual(id(`'${programs[2]}'`), id(`'${programs[2].replaceAll("\\", "/")}'`), "an installed hook id changed with its spelling");
 });
 
-test("harnessReads models exact per-harness reader precedence for all Infinitary harnesses and Cursor", () => {
+test("harnessReads models exact per-harness reader precedence for all Infinitary harnesses and the Grok Build desktop app", () => {
   assert.deepEqual(harnessReads("grok", "smart-omission").skills, ["grok", "agents", "claude", "cursor"]);
   assert.deepEqual(harnessReads("grok", "disable-compat").skills, ["grok", "agents"]);
   assert.deepEqual(harnessReads("grok", "smart-omission").hooks, ["grok", "claude", "cursor"]);
@@ -215,7 +215,7 @@ test("harnessReads models exact per-harness reader precedence for all Infinitary
   assert.deepEqual(harnessReads("opencode", "smart-omission").skills, ["opencode", "agents"]);
   assert.deepEqual(harnessReads("antigravity", "smart-omission").skills, ["agents", "gemini"]);
   assert.deepEqual(harnessReads("claude", "smart-omission").skills, ["claude"]);
-  assert.deepEqual(harnessReads("cursor", "smart-omission").skills, ["cursor", "cursor-system"]);
+  assert.deepEqual(harnessReads("cursor", "smart-omission").skills, ["cursor", "claude", "codex", "grok", "agents", "cursor-system"]);
 });
 
 test("selectHarnessDedupe distinguishes shadowed skill overrides from active 2x hook execution and different-name duplicates", () => {

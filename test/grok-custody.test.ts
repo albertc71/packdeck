@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
+import { agentName } from "../src/harness-registry.ts";
 import { engineFromEnv, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { tomlStringArrayItems } from "../src/toml-edit.ts";
@@ -68,7 +69,7 @@ test("an installed skill disabled under both its name and its folder name is rea
   const state = () => engine.installed({ harness: "grok" }).find((entry) => entry.relativePath === "tdd-copy")?.states.find((item) => item.harness === "grok");
   assert.equal(state()?.canToggle, false);
   const before = read();
-  assert.throws(() => engine.skillSwitch("tdd", true, undefined, { harness: "grok", path: "tdd-copy" }), /Disabled in Grok|read-only/);
+  assert.throws(() => engine.skillSwitch("tdd", true, undefined, { harness: "grok", path: "tdd-copy" }), /Disabled in ~\/\.grok\/config\.toml|read-only/);
   assert.equal(read(), before);
   fs.writeFileSync(file, `${CONFIG}\n[skills]\ndisabled = ["tdd-copy"]\n`);
   assert.equal(state()?.canToggle, false);
@@ -125,7 +126,7 @@ test("a library switch creates no Grok home or config when Grok is not installed
   const report = engine.skillSwitch("tdd", false, pack.id);
   engine.skillSwitch("tdd", true, pack.id);
   assert.equal(fs.existsSync(homes.grok), false);
-  assert.doesNotMatch(report.effects.join("\n"), /Grok Build/);
+  assert.doesNotMatch(report.effects.join("\n"), new RegExp(agentName("grok")));
 });
 
 test("switching a Pi skill back on removes the entry however its folder was spelled", (t) => {
@@ -286,7 +287,7 @@ test("a batch switch with no harness named still refuses an installed skill that
   engine.scan();
   const entry = engine.installed({ harness: "grok" }).find((item) => item.relativePath === "tdd-copy")!;
   const before = read();
-  assert.throws(() => engine.skillSwitchMany([{ packId: entry.packId, relativePath: "tdd-copy", name: "tdd", enabled: true }]), /Disabled in Grok|read-only/);
+  assert.throws(() => engine.skillSwitchMany([{ packId: entry.packId, relativePath: "tdd-copy", name: "tdd", enabled: true }]), /Disabled in ~\/\.grok\/config\.toml|read-only/);
   assert.equal(read(), before);
 });
 
@@ -420,7 +421,7 @@ test("restore stops when the folder is replaced after its entries were read, and
   engine.on(profile);
   const before = read();
   swap = true;
-  assert.throws(() => engine.restore(), /changed while Grok Build's settings were being restored/);
+  assert.throws(() => engine.restore(), new RegExp(`changed while ${agentName("grok")}'s settings were being restored`));
   assert.equal(read(), before);
   assert.ok(fs.existsSync(path.join(plugin, "mine.txt")));
 });

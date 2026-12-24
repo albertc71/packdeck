@@ -116,7 +116,8 @@ export interface SkillSwitch {
   relativePath?: string;
 }
 
-export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "read-only";
+// on-elsewhere is a copy Packdeck moved away while the agent still loads a same-named one from another folder.
+export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "on-elsewhere" | "read-only";
 
 export interface HarnessSkillState {
   harness: HarnessId;
