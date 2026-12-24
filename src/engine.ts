@@ -1063,30 +1063,35 @@ export function openEngine(options: EngineOptions) {
   // it was. Where no agent is named and some can switch a skill, those are switched; the lines returned name the others.
   const checkNamed = (items: InstalledSkillView[], input: NamedSwitch, ops: Array<{ packId: string; relativePath: string; harness?: HarnessId }>) => {
     const agent = oneAgent(input);
+    // A closed folder explains nothing about an agent that never reads it.
+    const read = items.filter((item) => !agent || item.harnesses.includes(agent));
     // Names that pick out only skills in closed folders leave nothing to go on with, as one such skill does.
-    if (input.names.every((name) => items.some((item) => item.name === name)) && items.every((item) => closedRoot(item.packId))) assertOpen(items[0].packId);
+    if (input.names.every((name) => read.some((item) => item.name === name)) && read.every((item) => closedRoot(item.packId))) assertOpen(read[0].packId);
     const library = loadPacks(options.home).filter((pack) => !pack.id.startsWith("installed:") && (!input.pack || pack.id === input.pack)).flatMap((pack) => pack.skills);
     const lines: string[] = [];
     const warnings: string[] = [];
     let unmatched = false;
     const reasons = [...new Set(input.names)].flatMap((name) => {
       const inLibrary = library.filter((skill) => skill.name === name);
+      const alsoIn = new Set(inLibrary.filter((skill) => (!agent || skillRootMeta(skill).harnesses.includes(agent)) && (!input.path || skill.relativePath === input.path)).map((skill) => skill.packId));
       const listed = items.filter((item) => item.name === name);
       const copies = listed.filter((item) => !closedRoot(item.packId));
+      // The closed folder each copy is in, undefined for one in an open folder.
+      const folders = read.filter((item) => item.name === name).map((item) => closedRoot(item.packId));
       // Packdeck moved this one out of a folder that is closed now: it is off already and cannot be put back until that folder opens.
-      const folder = !copies.length && !inLibrary.length && listed.map((item) => closedRoot(item.packId)).find(Boolean);
+      const folder = !alsoIn.size && folders.every(Boolean) && folders[0];
       if (folder) return input.enabled ? `${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${couldNotOpen(folder)}` : [];
       const asked = copies.flatMap((item) => item.states.filter((state) => !agent || state.harness === agent).map((state) => ({ item, state })));
       // A folder Packdeck moved can be put back even when no agent found here reads it.
       if (!asked.length && (agent || !input.enabled || !copies.some((item) => item.quarantined))) {
         unmatched = true;
-        if (copies.length) return agent ? `${name} is not loaded by ${agent}` : `no agent Packdeck found on this computer reads ${name}`;
+        if (listed.length && !folders.length) return `${name} is not loaded by ${agent}`;
+        if (copies.length && !agent) return `no agent Packdeck found on this computer reads ${name}`;
         return inLibrary.length ? `${name} is a library skill, switched only by itself and without --harness all` : noSkill(name, input.pack, input.path);
       }
       const left = asked.filter(({ item, state }) => !isAsAsked(item, state, input.enabled)
         && !ops.some((op) => op.packId === item.packId && op.relativePath === item.relativePath && (!op.harness || op.harness === state.harness)));
       if (left.some(({ item, state }) => item.system && state.canToggle)) return `${name} is a system skill, switched off only by itself or with --harness`;
-      const alsoIn = new Set(inLibrary.filter((skill) => (!agent || skillRootMeta(skill).harnesses.includes(agent)) && (!input.path || skill.relativePath === input.path)).map((skill) => skill.packId));
       const stops: string[] = [];
       if (left.length && (agent || left.length === asked.length)) {
         if (!agent && !alsoIn.size && input.names.length === 1) {
