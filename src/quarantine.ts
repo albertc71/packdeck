@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { activeLinkTargets, liesInside } from "./harness-state.ts";
-import { insideRoot, installedAgentPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
+import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { isGone, linkedInsideDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
@@ -416,32 +416,37 @@ function movedPlace(home: string, entityKind: EntityQuarantineEntry["entityKind"
   return safeRel ? path.join(home, "disabled", bucket, rootId, safeRel) : null;
 }
 
-export const AGENT_PATH_REFUSED = "its path is outside allowed agent folders, linked, or not a plain markdown file";
+export const PATH_REFUSED = {
+  agent: "its path is outside allowed agent folders, linked, or not a plain markdown file",
+  command: "its path is outside allowed command folders, linked, or not a plain markdown file",
+};
 
-// The file a saved profile reads one of the person's own subagents from: the one in its agent's folder or, while the
-// subagent is switched off, the one Packdeck moved away. why says what to tell the person when there is neither.
-// unread, when given, receives the one in its agent's folder when Packdeck could not look at it, such as in a folder that
-// cannot be entered.
-export function profileAgentFile(home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[], unread?: (file: string, error: unknown) => void): { file: string } | { why: string } {
-  const place = installedAgentPlace(homes, packId, relativePath, allowRoots);
-  if (!place) return { why: AGENT_PATH_REFUSED };
-  const leaf = routeLeaf(place.file, place.root, undefined, (error) => { if (!isGone(error)) unread?.(place.file, error); });
-  if (leaf?.isFile()) return { file: place.file };
+// The file a saved profile reads one of the person's own subagents or commands from, and the folder it is reached from
+// without a link: the one in its agent's folder or, while it is switched off, the one Packdeck moved away. unread is the
+// one in its agent's folder that Packdeck could not look at, such as in a folder that cannot be entered, with the error.
+// why says what to tell the person when there is none of these.
+export function profileOwnFile(kind: "agent" | "command", home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[]): { file: string; root: string } | { why: string } | { unread: Map<string, unknown> } {
+  const place = (kind === "agent" ? installedAgentPlace : installedCommandPlace)(homes, packId, relativePath, allowRoots);
+  if (!place) return { why: PATH_REFUSED[kind] };
+  let blocked: unknown = null;
+  if (routeLeaf(place.file, place.root, undefined, (error) => { if (!isGone(error)) blocked = error; })?.isFile()) return place;
+  if (blocked) return { unread: new Map([[place.file, blocked]]) };
   // A link, a folder or something Packdeck cannot look at is there instead, so the switch is not why the file is missing.
-  if (!missingPlainly(place.file, place.root)) return { why: AGENT_PATH_REFUSED };
+  if (!missingPlainly(place.file, place.root)) return { why: PATH_REFUSED[kind] };
   let entry: EntityQuarantineEntry | undefined;
   try {
     // A subagent kept as a folder is recorded by that folder, and the profile names the agent.md in it.
-    entry = loadEntityQuarantine(home).find((item) => item.entityKind === "agent" && item.originalPath === (item.isDirectory ? path.dirname(place.file) : place.file));
+    entry = loadEntityQuarantine(home).find((item) => item.entityKind === kind && item.originalPath === (item.isDirectory ? path.dirname(place.file) : place.file));
   } catch (error) {
     // Thrown on, this would stop every switch of a profile, and Restore before it puts anything back.
     return { why: `it is not in its folder, and Packdeck could not read its record of switched-off files (${error instanceof Error ? error.message : String(error)})` };
   }
-  if (!entry) return { why: AGENT_PATH_REFUSED };
+  if (!entry) return { why: PATH_REFUSED[kind] };
   // Worked out again and not taken from the record, which an edit could point at another file and which may spell home in
   // another way than Restore does.
-  const file = movedPlace(home, "agent", packId.slice("installed:".length), path.relative(place.root, place.file));
-  if (file && routeLeaf(file, path.join(home, "disabled"))?.isFile()) return { file };
+  const file = movedPlace(home, kind, packId.slice("installed:".length), path.relative(place.root, place.file));
+  const root = path.join(home, "disabled");
+  if (file && routeLeaf(file, root)?.isFile()) return { file, root };
   return { why: `it is switched off, and Packdeck has no plain copy of its file at ${file}` };
 }
 

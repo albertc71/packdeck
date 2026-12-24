@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { COMMANDS_RECORD, type ApplyOptions } from "./apply.ts";
+import { applyAfterMove, COMMANDS_RECORD, type ApplyOptions } from "./apply.ts";
 import { AGENTS, PACKDECK_WRITES_FOR, RULES } from "./compatibility.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -11,6 +11,7 @@ import { packParts, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import type {
+  ApplyReport,
   CommandSkillCollision,
   EntityQuarantineEntry,
   HarnessEntityState,
@@ -673,7 +674,11 @@ export interface CommandToggleResult {
   command: SlashCommandRecord;
   changed: boolean;
   effects: string[];
+  // The agents' own commands that writing the saved profiles ran.
+  commands: ApplyReport["commands"];
 }
+
+type CommandSwitch = Omit<CommandToggleResult, "commands">;
 
 export interface CommandSourceRead {
   command: SlashCommandRecord;
@@ -686,6 +691,30 @@ export function toggleCommand(
   id: string,
   enabled: boolean,
 ): CommandToggleResult {
+  const { results: [result], effects, commands } = withProfiles(home, options, [switchCommand(home, options, id, enabled)]);
+  return { ...result, effects, commands };
+}
+
+// Publishes the saved profiles again once after these switches, then reads each command back as that left it.
+function withProfiles(home: string, options: ApplyOptions, switched: CommandSwitch[]): { results: CommandSwitch[]; effects: string[]; commands: ApplyReport["commands"] } {
+  if (!switched.some((item) => item.changed)) return { results: switched, effects: [], commands: [] };
+  const { report, unwritten } = applyAfterMove(home, options);
+  const now = new Map(scanCommands(options.homes, home).map((command) => [command.id, command]));
+  const results = switched.map((item) => {
+    const command = now.get(item.command.id) ?? item.command;
+    const kept = item.changed && command.quarantined ? command.activeInProfiles ?? [] : [];
+    return { ...item, command, effects: [...item.effects, ...(kept.length > 0 ? [`Standalone file quarantined; generated copy remains active in profile(s): ${kept.join(", ")}`] : [])] };
+  });
+  const effects = [...new Set([...results.flatMap((item) => item.effects), ...(report?.effects ?? []), ...(unwritten ? [unwritten] : [])])];
+  return { results, effects, commands: report?.commands ?? [] };
+}
+
+function switchCommand(
+  home: string,
+  options: ApplyOptions,
+  id: string,
+  enabled: boolean,
+): CommandSwitch {
   const qState = commandQuarantineState(options.homes, home, id);
   if (id.endsWith("#quarantined") || qState?.status === "occupied" || (enabled && qState?.status === "unverified")) {
     const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
@@ -741,33 +770,25 @@ export function toggleCommand(
     restoreQuarantinedEntity(home, entry, allowRoots);
   }
 
-  const updated = scanCommands(options.homes, home).find((item) => item.id === id) ?? target;
   const reload = target.harnesses.map(harnessReloadLine).filter((line): line is string => Boolean(line));
-  const profileNote =
-    !enabled && target.activeInProfiles?.length
-      ? [`Standalone file quarantined; generated copy remains active in profile(s): ${target.activeInProfiles.join(", ")}`]
-      : [];
-  return { command: updated, changed: true, effects: [...new Set([...reload, ...profileNote])] };
+  return { command: target, changed: true, effects: [...new Set(reload)] };
 }
 
 export function toggleCommandsMany(
   home: string,
   options: ApplyOptions,
   items: Array<{ id: string; enabled: boolean }>,
-): { results: CommandToggleResult[]; effects: string[]; errors: Array<{ id: string; error: string }> } {
-  const results: CommandToggleResult[] = [];
-  const effects: string[] = [];
+): { results: CommandSwitch[]; effects: string[]; errors: Array<{ id: string; error: string }>; commands: ApplyReport["commands"] } {
+  const switched: CommandSwitch[] = [];
   const errors: Array<{ id: string; error: string }> = [];
   for (const item of items) {
     try {
-      const res = toggleCommand(home, options, item.id, item.enabled);
-      results.push(res);
-      effects.push(...res.effects);
+      switched.push(switchCommand(home, options, item.id, item.enabled));
     } catch (error) {
       errors.push({ id: item.id, error: error instanceof Error ? error.message : String(error) });
     }
   }
-  return { results, effects: [...new Set(effects)], errors };
+  return { ...withProfiles(home, options, switched), errors };
 }
 
 export function readCommandSource(homes: Homes, home: string, id: string): CommandSourceRead {
