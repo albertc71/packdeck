@@ -123,14 +123,14 @@ function unreadableDetailIn(file: string): string | undefined {
 
 function copyTree(from: string, to: string): void {
   fs.cpSync(from, to, {
-    recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true,
+    recursive: true, verbatimSymlinks: true, force: false,
     // With a filter Node does not copy folders in C++, where on some versions, such as 22.18, a folder it cannot open or
     // create ends the whole process instead of throwing, so nothing would be undone.
     filter: (source, copy) => {
       const info = fs.lstatSync(source);
       if (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink()) throw new Error(`${source} is not a plain file`);
       // On a disk that ignores case, some versions of Node, such as 22.18, merge two folders whose names differ in case only.
-      if (fs.lstatSync(copy, { throwIfNoEntry: false })) throw new Error(`${source} and something beside it have the same name on the other disk, which may ignore case`);
+      if (copy !== to && fs.lstatSync(copy, { throwIfNoEntry: false })) throw new Error(`${source} and something beside it have the same name on the other disk, which may ignore case`);
       return true;
     },
   });
@@ -141,11 +141,17 @@ function removeMoved(target: string, beforeRetry?: (error: unknown) => void): vo
   const open = (file: string): void => {
     const info = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!info?.isDirectory()) return;
-    if ((info.mode & 0o700) !== 0o700) fs.chmodSync(file, info.mode | 0o700);
+    if ((info.mode & 0o700) !== 0o700 && info.uid === process.getuid?.()) fs.chmodSync(file, info.mode | 0o700);
     for (const name of fs.readdirSync(file)) open(path.join(file, name));
   };
-  open(target);
-  removeTree(target, true, beforeRetry);
+  try {
+    removeTree(target, true, beforeRetry);
+  } catch (error) {
+    if (process.platform === "win32" || !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    beforeRetry?.(error);
+    open(target);
+    removeTree(target, true, beforeRetry);
+  }
 }
 
 interface DiskCopy {
@@ -157,31 +163,62 @@ interface DiskCopy {
 }
 
 // Stands in for a rename between two disks, up to the removal of the original. The copy is made under a hidden name beside
-// its place and takes the place as the last step, so an undo removes only what Packdeck wrote, whatever someone else put
-// at the place meanwhile. When the undo itself fails, the error names the copy that is left.
+// its place, so an undo removes only what Packdeck wrote, whatever someone else put at the place meanwhile, and is recorded
+// once it is at its place. When the undo itself fails, the error names the copy that is left.
 function copyToOtherDisk(home: string, from: string, to: string, { name, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
   const staged = path.join(path.dirname(to), `.packdeck-move-${randomUUID()}`);
   let recorded = false;
-  let made: string | null = null;
+  let copy = staged;
+  let made: string | null | undefined;
+  const confirmCopy = () => {
+    checkWriteRoute(copy);
+    if (!made || entityIdentity(copy) !== made) throw new PackdeckError(`${copy} was moved or replaced, or could not be checked`);
+  };
   try {
     confirm();
-    try {
+    const folder = fs.lstatSync(from).isDirectory();
+    if (folder) fs.mkdirSync(staged, { mode: 0o700 });
+    else fs.copyFileSync(from, staged, fs.constants.COPYFILE_EXCL);
+    made = entityIdentity(staged);
+    confirmCopy();
+    if (folder) {
       copyTree(from, staged);
-    } finally {
-      made = entityIdentity(staged);
+      fs.chmodSync(staged, fs.lstatSync(from).mode);
     }
     verify(staged);
+    confirm();
+    confirmCopy();
+    if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} already exists`);
+    // A rename would replace a file or an empty folder without a word, so the place is taken by a step that fails when
+    // something is there. Windows and some network disks rename nothing onto a folder, not even an empty one. There a file
+    // someone makes at the place between the last two steps is replaced, as Node has no rename that refuses it.
+    if (folder) {
+      fs.mkdirSync(to);
+      try {
+        fs.renameSync(staged, to);
+      } catch {
+        fs.rmdirSync(to);
+        fs.renameSync(staged, to);
+      }
+    } else {
+      fs.copyFileSync(staged, to, fs.constants.COPYFILE_EXCL);
+      made = entityIdentity(to);
+      fs.rmSync(staged);
+    }
+    copy = to;
     record?.save();
     recorded = true;
     confirm();
-    // A rename would replace a file or an empty folder without a word.
-    if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} already exists`);
-    fs.renameSync(staged, to);
+    confirmCopy();
   } catch (error) {
-    undoOrReport(explain(error), `Packdeck could not clean up its copy of ${name}. Check ${staged}.`, () => {
+    undoOrReport(explain(error), `Packdeck could not clean up its copy of ${name}. Check ${copy}.`, () => {
       if (recorded) record?.undo();
-      if (entityIdentity(staged) !== made) throw new PackdeckError(`${staged} was moved or replaced`);
-      removeMoved(staged);
+      if (made !== undefined) {
+        confirmCopy();
+        // At its place someone may have edited it.
+        if (copy === to) verify(copy);
+        removeMoved(copy, confirmCopy);
+      }
       pruneEmptyDirs(path.dirname(to), path.join(home, "disabled"));
     });
   }
@@ -370,11 +407,11 @@ export function quarantineSkill(
       pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
       throw SkillStaysOnError.withCode("RUNTIME_ERROR", `${unreadable}, so it could not copy the skill's folder to ${path.join(home, "disabled")}, which is on another disk`);
     }
+    checkFree();
     copyToOtherDisk(home, skill.directory, quarantinePath, {
       name: skill.name,
       confirm: () => {
         checkWriteRoute(quarantinePath);
-        checkFree();
         confirm();
       },
       verify: (copy) => {
@@ -1137,7 +1174,7 @@ export function quarantineEntity(
       undo: () => saveEntityQuarantine(home, manifest),
     });
     try {
-      removeMoved(target);
+      removeMoved(target, confirmTarget);
     } catch (removeError) {
       throw new PackdeckError(
         `${input.name} is recorded as switched off at ${quarantinePath}, but removal of ${target} did not finish: ${removeError instanceof Error ? removeError.message : String(removeError)}`,
@@ -1212,7 +1249,7 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EXDEV") throw error;
       copyEntity(home, entry, entry.quarantinePath, entry.originalPath, () => assertEntityRestoreRoute(entry, allowRoots));
-      removeMoved(entry.quarantinePath);
+      removeMoved(entry.quarantinePath, () => assertEntityRestoreRoute(entry, allowRoots));
     }
   }
   const remaining = loadEntityQuarantine(home).filter((item) => !(item.entityKind === entry.entityKind && item.id === entry.id));

@@ -156,13 +156,11 @@ for (const failure of ["bulk undo", "link undo", "manifest save", "copy cleanup"
       }
       remove(file, opts);
     });
-    // The copy keeps a hidden name until it takes its place, which here it never does.
-    const left = () => failure === "copy cleanup" ? fs.readdirSync(moved)[0] : "triage";
     const item = { packId: "installed:cursor", relativePath: "team/triage", harness: "cursor" };
     const toggle = () => bulk ? engine.toggleInstalledMany({ items: [item, { ...item, relativePath: "team/release" }], enabled: false })
       : engine.toggleInstalledSkill({ ...item, enabled: false });
     assert.throws(toggle, (error: Error) => {
-      assert.ok(error.message.includes(linked ? target : path.join(path.dirname(held), left())), error.message);
+      assert.ok(error.message.includes(linked ? target : held), error.message);
       if (bulk) {
         assert.match(error.message, /triage.*stays switched off/);
         assert.ok(error.cause instanceof Error && error.cause.message.includes("release"));
@@ -172,7 +170,7 @@ for (const failure of ["bulk undo", "link undo", "manifest save", "copy cleanup"
       }
       return true;
     });
-    assert.equal(read(linked ? target : failure === "copy cleanup" ? path.join(moved, left()) : held), text("triage", "support"));
+    assert.equal(read(linked ? target : failure === "copy cleanup" ? path.join(moved, "triage") : held), text("triage", "support"));
     assert.equal(read(failure === "copy cleanup" ? held : source), text("triage", "sales"));
     assert.deepEqual(loadQuarantine(homes.packdeck).map((entry) => entry.name), bulk || failure === "source removal" ? ["triage"] : []);
   });
