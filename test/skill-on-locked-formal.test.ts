@@ -1,9 +1,10 @@
 // Intent: a report that packdeck skill on naming one skill whose folder only links to another skill and that no agent
 // can switch exited 1 suggesting --anyway, which only skill off takes, and described switching the skill off though it
 // was on already.
-// Rule (bounded check): switching one skill on never suggests --anyway or a switch-off warning: when every target
-// agent already loads the skill or can switch it on, packdeck skill on exits 0 and puts any switched-off copy back;
-// otherwise it exits 1 with why it could not switch the skill on and changes nothing on disk.
+// Rule (bounded check): switching one skill on never suggests --anyway or a switch-off warning; it exits 1 and changes
+// nothing when the agent named, or with no agent named every agent not already loading the skill, cannot switch it on
+// (and with --harness all, when no agent already loads or can switch it on; where some agent does, it exits 0 and names
+// the others).
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -77,12 +78,13 @@ function setup(t: TestContext, agents = [".claude", ".codex", ".grok", ".copilot
 }
 
 // Bounded check on the real command: every single-name packdeck skill on form across every lock kind (linked folder,
-// nested skill, link target, built-in system skill, shared folder with switchable + linked agents, mixed linked +
-// externally disabled in Grok, installed linked + library copy, and unreadable SKILL.md), with every combination of
-// --harness (none, all, each reader), --pack (none, installed pack) and --path (none, relative path).
-test("bounded check: packdeck skill on with one name never suggests --anyway, succeeds when already on or switchable, and otherwise names why without changing disk", async (t) => {
+// nested skill, link target, built-in system skill, shared folder with switchable + linked agents, shared folder with
+// Codex switchable + Grok ignore + linked agents, mixed linked + Grok ignore, installed linked + library copy, and
+// unreadable SKILL.md), with every combination of --harness (none, all, each reader), --pack (none, installed pack) and
+// --path (none, relative path).
+test("bounded check: packdeck skill on with one name never suggests --anyway and exits 1 only when the named agent or every non-loading agent cannot switch it on", async (t) => {
   const { home, skill, link, packdeck, files, withoutReceipts, off } = setup(t);
-  fs.writeFileSync(path.join(home, ".grok/config.toml"), '[skills]\nignore = ["mixed"]\n');
+  fs.writeFileSync(path.join(home, ".grok/config.toml"), '[skills]\nignore = ["mixed", "partial"]\n');
 
   skill(".copilot/skills/lint");
   skill(".copilot/skills/suite");
@@ -95,6 +97,8 @@ test("bounded check: packdeck skill on with one name never suggests --anyway, su
   skill(".agents/skills/plain");
   skill(".agents/skills/shared");
   link(".agents/skills/plain", ".agents/skills/shared/related");
+  skill(".agents/skills/partial");
+  link(".agents/skills/plain", ".agents/skills/partial/related");
   skill(".cursor/skills/cursor-plain");
   skill(".cursor/skills/mixed");
   link(".cursor/skills/cursor-plain", ".cursor/skills/mixed/related");
@@ -120,6 +124,7 @@ test("bounded check: packdeck skill on with one name never suggests --anyway, su
     readers: string[];
     inLibrary?: boolean;
     grokIgnored?: boolean;
+    hasSwitchable?: boolean;
     unreadable?: boolean;
     turnOff?: () => Promise<void>;
     assertOn?: (startOff: boolean, harness?: string, pack?: string, relPath?: string) => void;
@@ -135,6 +140,7 @@ test("bounded check: packdeck skill on with one name never suggests --anyway, su
       pack: "installed:agents",
       relPath: "shared",
       readers: ["codex", "grok", "copilot", "cursor"],
+      hasSwitchable: true,
       turnOff: async () => {
         assert.equal((await packdeck("skill", "off", "shared", "--harness", "codex")).status, 0);
         assert.equal((await packdeck("skill", "off", "shared", "--harness", "grok")).status, 0);
@@ -143,6 +149,21 @@ test("bounded check: packdeck skill on with one name never suggests --anyway, su
         const now = off();
         assert.equal(now.codex.includes(".agents/skills/shared"), startOff && Boolean(harness && harness !== "all" && harness !== "codex"));
         assert.equal(now.grok.includes("shared"), startOff && Boolean(harness && harness !== "all" && harness !== "grok"));
+      },
+    },
+    {
+      name: "partial",
+      pack: "installed:agents",
+      relPath: "partial",
+      readers: ["codex", "grok", "copilot", "cursor"],
+      grokIgnored: true,
+      hasSwitchable: true,
+      turnOff: async () => {
+        assert.equal((await packdeck("skill", "off", "partial", "--harness", "codex")).status, 0);
+      },
+      assertOn: (startOff, harness) => {
+        const now = off();
+        assert.equal(now.codex.includes(".agents/skills/partial"), startOff && Boolean(harness && harness !== "all" && harness !== "codex"));
       },
     },
     { name: "mixed", pack: "installed:cursor", relPath: "mixed", readers: ["cursor", "grok"], grokIgnored: true },
@@ -196,7 +217,7 @@ test("bounded check: packdeck skill on with one name never suggests --anyway, su
               expectedError = new RegExp(`Packdeck could not read ${shutFile.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
             } else if (spec.inLibrary && harness === "all" && !pack && !relPath) {
               expectedError = /^hybrid is also a library skill in team-pack, switched only by itself and without --harness all \(add --pack installed:copilot for the installed copy alone\); nothing was switched$/;
-            } else if (spec.grokIgnored && (harness === "grok" || !harness)) {
+            } else if (spec.grokIgnored && (harness === "grok" || (!harness && !spec.hasSwitchable))) {
               expectedError = /^Disabled in ~\/\.grok\/config\.toml$/;
             }
 
@@ -209,21 +230,32 @@ test("bounded check: packdeck skill on with one name never suggests --anyway, su
             } else {
               succeeded += 1;
               assert.equal(result.status, 0, `${said}: ${result.stderr}`);
+              const notSwitched = result.stderr.split("\n").filter((line) => line.includes(" was not switched for "));
               if (spec.grokIgnored && harness === "all") {
-                assert.equal(result.stderr, "mixed was not switched for Grok Build terminal: Disabled in ~/.grok/config.toml.", said);
-                assert.deepEqual(withoutReceipts(files()), withoutReceipts(before), said);
+                assert.deepEqual(notSwitched, [`${spec.name} was not switched for Grok Build terminal: Disabled in ~/.grok/config.toml.`], said);
+                if (!startOff && !spec.hasSwitchable) assert.deepEqual(withoutReceipts(files()), withoutReceipts(before), said);
+                else spec.assertOn?.(startOff, harness, pack, relPath);
               } else if (!startOff) {
+                assert.deepEqual(notSwitched, [], said);
                 const lockedOnly = !spec.turnOff
                   && (spec.name !== "target" || Boolean(pack || relPath || harness === "copilot"));
                 if (lockedOnly) assert.deepEqual(withoutReceipts(files()), withoutReceipts(before), `${said}: already-on locked skill changed disk`);
                 else {
                   spec.assertOn?.(false, harness, pack, relPath);
-                  assert.equal(fs.existsSync(path.join(home, spec.name === "shared" ? ".agents/skills/shared/SKILL.md" : spec.name === "hybrid" ? ".copilot/skills/hybrid/SKILL.md" : ".copilot/skills/target/SKILL.md")), true, said);
+                  const folder = spec.name === "shared" ? ".agents/skills/shared/SKILL.md"
+                    : spec.name === "partial" ? ".agents/skills/partial/SKILL.md"
+                    : spec.name === "hybrid" ? ".copilot/skills/hybrid/SKILL.md"
+                    : ".copilot/skills/target/SKILL.md";
+                  assert.equal(fs.existsSync(path.join(home, folder)), true, said);
                 }
               } else {
+                assert.deepEqual(notSwitched, [], said);
                 spec.assertOn?.(true, harness, pack, relPath);
                 // Put switchable copies back on so the next case starts clean.
-                await packdeck("skill", "on", spec.name, ...(spec.inLibrary ? [] : ["--harness", "all"]));
+                assert.equal((await packdeck("skill", "on", spec.name, ...(spec.inLibrary ? [] : ["--harness", "all"]))).status, 0);
+              }
+              if (startOff && spec.grokIgnored && harness === "all") {
+                assert.equal((await packdeck("skill", "on", spec.name, "--harness", "all")).status, 0);
               }
             }
           }
@@ -232,9 +264,7 @@ test("bounded check: packdeck skill on with one name never suggests --anyway, su
     }
   }
 
-  // Exact case count: 6 single-state specs (or 5 without shut on root) + 2 two-state specs, each over (2 + readers) * 2 * 2.
-  const expected = cases.reduce((sum, spec) => sum + (spec.turnOff ? 2 : 1) * (2 + spec.readers.length) * 2 * 2, 0);
-  assert.equal(tried, expected);
+  assert.equal(tried, readsEverything ? 184 : 196);
   assert.ok(succeeded > 0 && refused > 0);
   t.diagnostic(`${tried} command lines: ${succeeded} succeeded, ${refused} refused`);
   } finally {
@@ -333,4 +363,35 @@ test("skill off still offers --anyway, restores via skill on and stays idempoten
   const ghost = await empty.packdeck("skill", "on", "ghost");
   assert.equal(ghost.status, 1);
   assert.match(ghost.stderr, /^no agent Packdeck found on this computer reads ghost/);
+});
+
+test("packdeck skill off still offers --anyway beside an uncheckable Codex config, while skill on names the Codex error without --anyway", async (t) => {
+  const { home, skill, link, packdeck, files } = setup(t, [".codex", ".copilot"]);
+  skill(".agents/skills/plain");
+  const suiteDir = skill(".agents/skills/suite");
+  link(".agents/skills/plain", ".agents/skills/suite/related");
+  const skillMd = path.join(suiteDir, "SKILL.md");
+  fs.writeFileSync(
+    path.join(home, ".codex/config.toml"),
+    `[[skills.config]]\npath = '${skillMd}'\nenabled = true\n\n[[skills.config]]\npath = '${skillMd}'\nenabled = true\n`,
+  );
+  assert.equal((await packdeck("scan")).status, 0);
+
+  const before = files();
+  const offRefused = await packdeck("skill", "off", "suite");
+  assert.equal(offRefused.status, 1);
+  assert.match(offRefused.stderr, /^suite links to another skill \(plain\), so Packdeck leaves its folder in place\..*To do that, run the same command with --anyway\.$/);
+  assert.deepEqual(files(), before);
+
+  const onRefused = await packdeck("skill", "on", "suite");
+  assert.equal(onRefused.status, 1);
+  assert.equal(onRefused.stderr, "more than one Codex setting names this skill file");
+  assert.doesNotMatch(onRefused.stderr, /--anyway|off anyway/i);
+  assert.deepEqual(files(), before);
+
+  const offAnyway = await packdeck("skill", "off", "suite", "--anyway");
+  assert.equal(offAnyway.status, 0, offAnyway.stderr);
+  assert.equal(fs.existsSync(suiteDir), false);
+  assert.equal((await packdeck("skill", "on", "suite", "--harness", "copilot")).status, 0);
+  assert.equal(fs.existsSync(path.join(suiteDir, "related", "SKILL.md")), true);
 });
