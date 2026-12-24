@@ -138,7 +138,8 @@ function copyTree(from: string, to: string, confirm: () => void): void {
       return true;
     },
   });
-  // Node keeps the times of the files in a folder only, and no mode of what was there already.
+  // Some versions of Node, such as 22.18, keep the times of the files in a folder only. None sets the mode of a folder that
+  // was there already.
   const finish = (source: string, copy: string): void => {
     const info = fs.lstatSync(source);
     if (info.isDirectory()) for (const entry of fs.readdirSync(source, { withFileTypes: true })) if (entry.isDirectory()) finish(path.join(source, entry.name), path.join(copy, entry.name));

@@ -201,20 +201,26 @@ function aroundRecord(t: TestContext, home: string, before: () => void, after: (
   t.mock.method(fs, "rmSync", (file: string, options: fs.RmOptions) => step(file, () => rmSync(file, options)));
 }
 
-// Runs something right before a finished folder takes its place. On Windows, where PowerShell does that, it is once Packdeck
-// has seen for the last time that the place is free.
-function beforePlacing(t: TestContext, to: string, run: () => void): void {
-  const hidden = (file: string) => path.basename(file).startsWith(".packdeck-move-");
-  const { lstatSync, renameSync } = fs;
+const isHidden = (file: string) => path.basename(file).startsWith(".packdeck-move-");
+
+// Runs something once Packdeck has seen for the last time that the place of a finished folder is free.
+function afterLastLook(t: TestContext, to: string, run: () => void): void {
+  const { lstatSync } = fs;
   let last = "";
-  if (windows) t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
+  t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
     const info = lstatSync(file, options);
-    if (file === to && !info && hidden(last)) run();
+    if (file === to && !info && isHidden(last)) run();
     last = file;
     return info;
   });
-  else t.mock.method(fs, "renameSync", (from: string, at: string) => {
-    if (at === to && hidden(from)) run();
+}
+
+// Runs something as a finished folder takes its place. On Windows PowerShell does that, out of reach of a stand-in.
+function whilePlacing(t: TestContext, to: string, run: () => void): void {
+  if (windows) return afterLastLook(t, to, run);
+  const { renameSync } = fs;
+  t.mock.method(fs, "renameSync", (from: string, at: string) => {
+    if (at === to && isHidden(from)) run();
     renameSync(from, at);
   });
 }
@@ -225,9 +231,9 @@ function beforePlacing(t: TestContext, to: string, run: () => void): void {
 type Meanwhile = (at: { from: string; to: string; hidden: string }) => void;
 type Mishap = {
   what: string;
-  // When it happens: once the hidden copy is made, it is about to take its place, the switch is about to be recorded or just
-  // was, or Packdeck has just read the last file it compares.
-  copied?: Meanwhile; placing?: Meanwhile; recording?: Meanwhile; recorded?: Meanwhile; compared?: Meanwhile;
+  // When it happens: once the hidden copy is made, its last file has just been read, it is about to take its place, the
+  // switch is about to be recorded or just was, or Packdeck has just read the last file it compares.
+  copied?: Meanwhile; checked?: Meanwhile; placing?: Meanwhile; recording?: Meanwhile; recorded?: Meanwhile; compared?: Meanwhile;
   // What is found at the end: the original's files, everything beside the place, and of that what a person put there.
   left?: string[]; place?: Record<string, string[]>; byHand?: string[]; says: RegExp;
 };
@@ -239,10 +245,10 @@ const gone = "Packdeck no longer finds its copy of planner at \\S+release-notes,
 const refused = "Cannot switch planner: ENOSPC: refused by the disk\\. ";
 const mishaps: Mishap[] = [
   { what: "loses a file on the way", copied: ({ hidden }) => fs.rmSync(path.join(hidden, "templates", "minor.md")), says: /^Cannot switch planner: its copy does not match .*release-notes, which is left as it was$/ },
-  {
-    what: "has its hidden folder replaced", copied: ({ hidden }) => { moveAway(hidden); fs.cpSync(`${hidden}-moved`, hidden, { recursive: true, verbatimSymlinks: true }); },
+  ...(["copied", "checked"] as const).map((when) => ({
+    what: `has its hidden folder replaced once it is ${when}`, [when]: ({ hidden }: Parameters<Meanwhile>[0]) => { moveAway(hidden); fs.cpSync(`${hidden}-moved`, hidden, { recursive: true, verbatimSymlinks: true }); },
     place: { hidden: whole, "hidden-moved": whole }, byHand: ["hidden"], says: /packdeck-move-\S+ was moved or replaced.*could not clean up its copy of planner\. Check .*packdeck-move-[0-9a-f-]+\.$/,
-  },
+  })),
   { what: "finds a folder someone made in its place", copied: ({ to }) => addByHand(to), place: { "release-notes": ["notes.md"] }, byHand: ["release-notes"], says: /^Cannot switch planner: .*release-notes already exists$/ },
   ...["EIO", "ENOSPC"].map((code) => ({ what: `cannot take its place (${code})`, placing: () => failWith(code), says: new RegExp(`^Cannot switch planner: ${code}: refused by the disk$`) })),
   { what: "cannot be recorded", recording: () => failWith("ENOSPC"), place: { "release-notes": whole }, says: new RegExp(`^${refused}${stays}`) },
@@ -253,7 +259,7 @@ const mishaps: Mishap[] = [
   { what: "is compared while someone replaces the folder", compared: ({ from }) => { moveAway(from); addByHand(from); }, left: ["notes.md"], place: { "release-notes": whole }, says: new RegExp(`^Cannot switch planner: \\S+release-notes changed while Packdeck moved it\\. ${stays}`) },
   { what: "is compared while someone replaces its copy", compared: ({ to }) => { moveAway(to); addByHand(to); }, place: { "release-notes": ["notes.md"], "release-notes-moved": whole }, byHand: ["release-notes"], says: new RegExp(`^Cannot switch planner: \\S+release-notes changed while Packdeck moved it\\. ${gone}`) },
 ];
-for (const on of [false, true]) for (const { what, copied, placing, recording, recorded: afterwards, compared, left = whole, place = {}, byHand = [], says } of mishaps) {
+for (const on of [false, true]) for (const { what, copied, checked, placing, recording, recorded: afterwards, compared, left = whole, place = {}, byHand = [], says } of mishaps) {
   test(`a subagent whose move ${on ? "back on" : "off"} ${what} stays where it was, nothing at the place is replaced or removed, and a later try works`, (t) => {
     const { homes, live, parked, recorded, turn } = setup(t);
     if (on) turn(false);
@@ -273,11 +279,12 @@ for (const on of [false, true]) for (const { what, copied, placing, recording, r
       hidden ||= copy;
       meanwhile(copied);
     });
-    beforePlacing(t, to, () => meanwhile(placing));
+    whilePlacing(t, to, () => meanwhile(placing));
     aroundRecord(t, homes.packdeck, () => meanwhile(recording), () => { saved = true; meanwhile(afterwards); });
     t.mock.method(fs, "readFileSync", (file: string, options?: BufferEncoding) => {
       const text = readFileSync(file, options);
       if (saved && file === lastRead(from)) meanwhile(compared);
+      if (hidden && file === lastRead(hidden)) meanwhile(checked);
       return text;
     });
     assert.throws(() => turn(on), (error: Error) => { assert.match(error.message, says); return true; });
@@ -308,7 +315,7 @@ for (const on of [false, true]) test(`nothing someone puts in the way of a subag
   const [from, to] = on ? [parked, live] : [live, parked];
   const original = stand(from), before = recorded();
   let put: (() => void) | undefined;
-  beforePlacing(t, to, () => { const hand = put; put = undefined; hand?.(); });
+  afterLastLook(t, to, () => { const hand = put; put = undefined; hand?.(); });
   for (const [what, make] of Object.entries(inTheWay)) {
     let found: unknown;
     put = () => { make(to); found = stand(to); };
