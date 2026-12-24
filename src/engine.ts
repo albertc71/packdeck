@@ -957,8 +957,9 @@ export function openEngine(options: EngineOptions) {
   // A name that would not be switched as asked stops the whole switch before anything changes: whoever reads the exit
   // status takes every name as switched, and a word left over, such as the codex in tidy codex, can mean the switch was
   // meant for one agent and not for all. ops are the switches about to be made, so what they leave out is what stays as
-  // it was. Where no agent is named and some can switch a skill, those are switched; the lines returned name the others.
-  const checkNamed = (items: InstalledSkillView[], input: NamedSwitch, ops: Array<{ packId: string; relativePath: string; harness?: HarnessId }>) => {
+  // it was. Where no agent is named and some can switch a skill, those are switched; the lines returned name the others,
+  // except for a reason that said, the lines the report has already, gives.
+  const checkNamed = (items: InstalledSkillView[], input: NamedSwitch, ops: Array<{ packId: string; relativePath: string; harness?: HarnessId }>, said: string[]) => {
     const agent = oneAgent(input);
     const library = loadPacks(options.home).filter((pack) => !pack.id.startsWith("installed:") && (!input.pack || pack.id === input.pack)).flatMap((pack) => pack.skills);
     const lines: string[] = [];
@@ -975,18 +976,19 @@ export function openEngine(options: EngineOptions) {
       const left = asked.filter(({ item, state }) => !isAsAsked(item, state, input.enabled)
         && !ops.some((op) => op.packId === item.packId && op.relativePath === item.relativePath && (!op.harness || op.harness === state.harness)));
       if (left.some(({ item, state }) => item.system && state.canToggle)) return `${name} is a system skill, switched off only by itself or with --harness`;
-      if (left.length && (agent || left.length === asked.length)) {
-        if (input.names.length === 1 && copies.length === 1) throw readOnly(copies[0]);
-        if (left.every(({ state }) => state.offAnyway)) warnings.push([...new Set(left.map(({ state }) => state.offAnyway))].join(" "));
-        return `${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${left[0].state.detail}`;
-      }
       const alsoIn = new Set(inLibrary.filter((skill) => (!agent || skillRootMeta(skill).harnesses.includes(agent)) && (!input.path || skill.relativePath === input.path)).map((skill) => skill.packId));
+      const stops: string[] = [];
+      if (left.length && (agent || left.length === asked.length)) {
+        if (!agent && !alsoIn.size && input.names.length === 1 && copies.length === 1) throw readOnly(copies[0]);
+        if (left.every(({ state }) => state.offAnyway)) warnings.push([...new Set(left.map(({ state }) => state.offAnyway))].join(" "));
+        stops.push(`${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${left[0].state.detail}`);
+      }
       if (alsoIn.size) {
         const installed = [...new Set(copies.map((item) => item.packId))].join(" or ");
-        return `${name} is also a library skill in ${[...alsoIn].join(" and ")}, switched only by itself and without --harness all (add --pack ${installed} for the installed copy alone)`;
+        stops.push(`${name} is also a library skill in ${[...alsoIn].join(" and ")}, switched only by itself and without --harness all (add --pack ${installed} for the installed copy alone)`);
       }
-      // leftOut already says why for a file that cannot be read and for a folder heldBy names.
-      const unsaid = left.filter(({ item, state }) => !item.unreadable && state.detail !== heldBy(item));
+      if (stops.length) return stops;
+      const unsaid = left.filter(({ state }) => !said.includes(`${state.detail}.`));
       for (const detail of new Set(unsaid.map(({ state }) => state.detail))) {
         const agents = new Set(unsaid.filter(({ state }) => state.detail === detail).map(({ state }) => registry().specs.find((spec) => spec.id === state.harness)?.display ?? state.harness));
         lines.push(`${name} was not switched for ${agentNames.format(agents)}: ${detail}.`);
@@ -994,7 +996,8 @@ export function openEngine(options: EngineOptions) {
       return [];
     });
     const refused = `${reasons.join("; ")}; nothing was switched`;
-    // Only when --anyway would let the whole switch through is it offered, with what it does to each of these skills.
+    // Only when --anyway would let the whole switch through is it offered, with what it does to each of these skills. Any
+    // other reason, such as a library copy of the same skill, makes reasons the longer list.
     if (reasons.length && warnings.length === reasons.length) throw new LinkedSkillKept(`${refused}. ${warnings.join(" ")}`);
     if (reasons.length) throw new PackdeckError(refused);
     return lines;
@@ -2694,14 +2697,16 @@ export function openEngine(options: EngineOptions) {
           ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled, anyway: input.anyway });
         }
       }
-      const notSwitched = "names" in input ? checkNamed(named, input, ops) : [];
+      const said = leftOut(asked, input.enabled);
+      const left = "names" in input ? [...said, ...checkNamed(named, input, ops, said)] : said;
       if (ops.length === 0) {
-        if (items.length === 1 && items[0].harness === "all") {
+        // checkNamed has stopped a name that no agent can switch, so one that comes this far is as asked for each that can.
+        if ("items" in input && items.length === 1 && items[0].harness === "all") {
           const single = inventory.find((entry) => entry.packId === items[0].packId && entry.relativePath === items[0].relativePath);
           if (single && !single.states.length) throw noReader(single.name);
           if (single) throw readOnly(single);
         }
-        return { clashes: clashes(options.home), effects: leftOut(asked, input.enabled), commands: [] };
+        return { clashes: clashes(options.home), effects: left, commands: [] };
       }
       let report: ApplyReport;
       try {
@@ -2712,7 +2717,7 @@ export function openEngine(options: EngineOptions) {
         if (!(error instanceof SkillStaysOnError) || ("names" in input && items.length === 1)) throw error;
         report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
       }
-      return { ...report, effects: [...report.effects, ...leftOut(asked, input.enabled), ...notSwitched] };
+      return { ...report, effects: [...report.effects, ...left] };
     },
     addCustomSkillRoot(folderPath: string) {
       const resolved = path.resolve(folderPath);
