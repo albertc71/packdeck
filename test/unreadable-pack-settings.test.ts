@@ -322,6 +322,7 @@ test("a settings file whose JSON is broken, or that a link leads to, is named wh
   type Shape = { shape: string; files: Record<string, string>; spoil: (at: (name: string) => string, outside: string) => void; says: [what: string, file: string, why: string | { folder: string }][]; links?: true };
   const allNeeding = (place: string) => `any ${EVERY_KIND} that need ${place}`;
   const BROKEN = "its JSON is broken";
+  const FILES_LINKED = "the pack's files folder is a link, which Packdeck does not follow";
   const shapes: Shape[] = [
     { shape: "an empty file and JSON that is a list", files: { ...pack, ".mcp.json": JSON.stringify(NOTES) }, spoil: (at) => { fs.writeFileSync(at("hooks/hooks.json"), ""); fs.writeFileSync(at(".mcp.json"), "[]"); },
       says: [["any hooks declared in hooks/hooks.json", "hooks/hooks.json", BROKEN], ["any tool servers declared in .mcp.json", ".mcp.json", "its JSON is not an object"]] },
@@ -331,6 +332,8 @@ test("a settings file whose JSON is broken, or that a link leads to, is named wh
       says: [["any hooks declared in config/guards.json", "config/guards.json", BROKEN]] },
     { shape: "the portable format's tool servers", files: { ...skill, ...SCRIPTS, ...portable }, spoil: (at) => cut(at("mcp.json")), says: [["any tool servers declared in mcp.json", "mcp.json", BROKEN]] },
     { shape: "the portable format's manifest beside another", files: { ...pack, ...portable }, spoil: (at) => cut(at("plugin.json")), says: [["any tool servers that need plugin.json", "plugin.json", BROKEN]] },
+    { shape: "the portable format's manifest beside another, with its tool servers behind a link", files: { ...pack, ...portable }, spoil: (at, outside) => { cut(at("plugin.json")); link(at("mcp.json"), outside); }, links: true,
+      says: [["any tool servers that need plugin.json", "plugin.json", BROKEN]] },
     { shape: "a manifest that comes after the one Packdeck reads", files: { ...pack, "plugin.json": manifest }, spoil: (at) => cut(at("plugin.json")), says: [] },
     { shape: "linked folders of the manifest and the hooks", files: pack, spoil: (at, outside) => { link(at(".claude-plugin"), outside); link(at("hooks"), outside); },
       says: [[allNeeding(".claude-plugin/plugin.json"), ".claude-plugin/plugin.json", { folder: ".claude-plugin" }], ["any hooks declared in hooks/hooks.json", "hooks/hooks.json", { folder: "hooks" }]] },
@@ -341,8 +344,17 @@ test("a settings file whose JSON is broken, or that a link leads to, is named wh
     { shape: "a linked manifest folder of a pack without skills", files: withoutSkill, spoil: (at, outside) => link(at(".claude-plugin"), outside), says: [[allNeeding(".claude-plugin/plugin.json"), ".claude-plugin/plugin.json", { folder: ".claude-plugin" }]] },
     { shape: "a linked plugin folder of a pack without skills", files: inDb({ ...SCRIPTS, "plugin.json": manifest, "commands/deploy.md": DEPLOY }), spoil: (at, outside) => link(at("plugins/db"), outside),
       says: [[allNeeding("plugins/db/plugin.json"), "plugins/db/plugin.json", { folder: "plugins/db" }]] },
+    { shape: "a linked files folder", files: pack, spoil: (at, outside) => link(at("."), outside),
+      says: [[allNeeding(".claude-plugin/plugin.json"), ".claude-plugin/plugin.json", FILES_LINKED], ["any hooks declared in hooks/hooks.json", "hooks/hooks.json", FILES_LINKED]] },
+    { shape: "a linked files folder of a pack without skills", files: withoutSkill, spoil: (at, outside) => link(at("."), outside),
+      says: [[allNeeding(".claude-plugin/plugin.json"), ".claude-plugin/plugin.json", FILES_LINKED], ["any hooks declared in hooks/hooks.json", "hooks/hooks.json", FILES_LINKED]] },
+    { shape: "a linked files folder of a pack without skills, its plugin one folder down", files: inDb(withoutSkill), spoil: (at, outside) => link(at("."), outside),
+      says: [[`any ${EVERY_KIND} of any plugin in a closed folder`, ".", LINKED]] },
     { shape: "links to a README and to nowhere in a pack without skills", files: { ...withoutSkill, "README.md": "Guards each deploy.\n", "docs/setup.md": "Run the setup once.\n" }, spoil: (at, outside) => { link(at("README.md"), outside); fs.rmSync(link(at("docs"), outside), { recursive: true }); }, links: true, says: [] },
     { shape: "a manifest that is a link to the one Packdeck reads", files: { ...pack, "plugin.json": manifest }, spoil: (at) => { fs.rmSync(at(".claude-plugin/plugin.json")); fs.symlinkSync("../plugin.json", at(".claude-plugin/plugin.json"), "file"); }, links: true, says: [] },
+    { shape: "a link to the manifest Packdeck reads, beside an mcp.json", files: { ...pack, "mcp.json": portable["mcp.json"] }, spoil: (at) => fs.symlinkSync(".claude-plugin/plugin.json", at("plugin.json"), "file"), links: true, says: [] },
+    { shape: "a link to a manifest of the portable format, beside its tool servers", files: { ...pack, ".claude-plugin/plugin.json": portable["plugin.json"], "mcp.json": portable["mcp.json"] }, spoil: (at) => fs.symlinkSync(".claude-plugin/plugin.json", at("plugin.json"), "file"), links: true,
+      says: [["any tool servers that need plugin.json", "plugin.json", LINKED]] },
   ];
   for (const { shape, files, spoil: change, says, links } of shapes) {
     const { root, engine, at, switchSkill } = library(t, files);
