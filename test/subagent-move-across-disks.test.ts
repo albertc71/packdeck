@@ -81,8 +81,8 @@ const beside = (place: string) => fs.existsSync(path.dirname(place)) ? fs.readdi
 // to take it away.
 type Obstacle = (from: string, to: string) => { named: string; clear: () => void };
 const deny = (file: string): Obstacle => (from) => {
-  const named = path.join(from, file);
-  return { named, clear: denyRead(named) };
+  const denied = path.join(from, file);
+  return { named: `could not read ${denied}`, clear: denyRead(denied) };
 };
 const obstacles: Record<string, Obstacle> = {
   "an unreadable file": deny("templates/minor.md"),
