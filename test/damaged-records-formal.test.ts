@@ -494,3 +494,21 @@ test("no saved pack is dropped while the profiles that may hold it cannot be rea
   requests["packdeck.snapshot"]();
   assert.ok(fs.existsSync(record));
 });
+
+// Intent: after a switch of a person's own hook, applyAfterHookSwitch reads profiles.json (and state.json via apply when
+// a profile is on). On a damaged file the hook switch stands, the file keeps its bytes, and effects names the file.
+test("switching an own hook off on a damaged profiles.json or state.json keeps the switch and names the file", (t) => {
+  for (const { name, damaged } of both) {
+    const { engine, at, claudeSettings, settingsRunStop } = hookedLibrary(t);
+    settingsRunStop();
+    const own = engine.hooks({ sourceKind: "installed", harness: "claude" }).find((item) => item.sourceFile === claudeSettings && item.event === "Stop")!;
+    const [, text, error] = damaged.at(-1)!;
+    const file = at(name);
+    fs.writeFileSync(file, text);
+    const result = engine.toggleHook(own.id, false, "claude");
+    assert.deepEqual([result.changed, result.hook.states.find((s) => s.harness === "claude")?.status], [true, "stashed"], name);
+    assert.equal(engine.hooks({ sourceKind: "installed", harness: "claude" }).find((item) => item.id === own.id)?.states.find((s) => s.harness === "claude")?.status, "stashed", name);
+    assert.ok(result.effects.includes(`The switch went through, but Packdeck could not write the saved profiles again: ${error}`), `${name}: ${JSON.stringify(result.effects)}`);
+    assert.equal(fs.readFileSync(file, "utf8"), text, name);
+  }
+});
