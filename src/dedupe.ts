@@ -11,7 +11,7 @@ import { isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
-import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
+import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
@@ -1283,6 +1283,9 @@ export function selectHarnessDedupe(
         });
         continue;
       }
+      // The writer gives an agent one skill of a name from a profile, the first it holds, so a later one is not loaded
+      // and covers no copy of itself.
+      if (kind === "skill" && emittedForKind.some((prior) => prior.slug === item.slug && skillNameKey(prior.name) === skillNameKey(item.name))) continue;
 
       // Separate enabled profiles stay faithful to their own members (Packdeck surfaces profile overlap
       // via clashes). What is written for an agent is not always loaded there, so runDedupeCheck keeps such a
