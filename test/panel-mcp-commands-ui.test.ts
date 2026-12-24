@@ -341,7 +341,7 @@ test("the batch bar with an agent chosen leaves a picked tool server and command
     await chooseFilter(doc, "Filter by agent", agent);
     doc.querySelector<HTMLElement>(`[aria-label="Select ${own}"]`)!.click();
     await waitForDom(doc, "both picked, one hidden", () => /2 selected \(including 1 hidden\)/.test(bar()));
-    assert.match(bar(), /(Cursor|Grok) only/);
+    assert.ok(bar().includes(`${agentName(agent)} only`), bar());
     [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((b) => b.textContent?.trim() === "Turn off")!.click();
     await waitForDom(doc, `${own} off`, () => off().length && doc.querySelector("#app[aria-busy=false]"));
     assert.deepEqual(off(), [own]);
@@ -544,10 +544,10 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
   // Source: the Library's Group by agent or pack. Grok Build has this server and no skills folder, so only the
   // server's own id can name the group and where the server came from.
   await chooseMenu(doc, "View", "Group by agent or pack");
-  assert.equal(doc.querySelector('[data-pack-heading="installed:grok"]')?.textContent, "Grok Build");
+  assert.equal(doc.querySelector('[data-pack-heading="installed:grok"]')?.textContent, agentName("grok"));
   await openPart(doc, "files");
   const cameFrom = itemPanel(doc)!.querySelector('[data-part="files"]')!.textContent ?? "";
-  assert.match(cameFrom, /Grok Build/);
+  assert.ok(cameFrom.includes(agentName("grok")), cameFrom);
   assert.doesNotMatch(cameFrom, /installed:/);
   // A pack's switch turns its skills alone on or off. demo-pack and Claude Code both hold a skill, and neither heading
   // offers that switch over their tool servers.

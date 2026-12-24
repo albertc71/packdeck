@@ -7,6 +7,7 @@ import { EllipsisIcon, LibraryIcon } from "@/components/icons"
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 
+import { agentName } from "../../../src/harness-registry"
 import { ContentsSummary } from "./contents-summary"
 import { MENU, MENU_ITEM, MEDIUM, Refusal, Sheet, SheetEnd, SMALL } from "./home-parts"
 import { isUpdatablePack } from "./hub-shared"
@@ -108,7 +109,7 @@ export function PackCare({ packId, skills }: { packId: string; skills: boolean }
         {skills || !info ? <span className="block [overflow-wrap:anywhere]" title={pack.source}>{info ? info.compactPath : `${pack.author} · ${pack.source}`}</span> : null}
         {skills && care.sw.total ? <span className="block">{care.sw.statusText}{care.sw.systemCount ? ` · ${care.sw.systemCount} system kept on` : ""}</span> : null}
       </div>
-      {skills && grokOnly(pack) ? <p>These are Grok Build's own skills. Packdeck turns them off in Grok's config.toml.</p> : null}
+      {skills && grokOnly(pack) ? <p>{`These skills are in ~/.grok/skills. Packdeck turns them off in ~/.grok/config.toml and moves the folder of any that ${agentName("cursor")} reads too.`}</p> : null}
       {pack.libraryOnly ? <p>This pack stays in the library. No profile can hold it.</p> : null}
       <ContentsSummary
         label="Contents"

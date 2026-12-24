@@ -1197,7 +1197,7 @@ test("a seven-agent folder names every agent that does not follow its switch, on
     if (grid) await chooseMenu(doc, "View", "Tiles");
     const shared = results.querySelector<HTMLElement>('[data-skill-key="installed:agents:check-api-compatibility-before-release"]')!;
     const details = shared.querySelector<HTMLElement>('[data-testid="row-details"]')!;
-    assert.deepEqual([...details.querySelectorAll('[data-slot="badge"]')].map((node) => node.textContent), ["Codex off", "Grok off", "Pi off"]);
+    assert.deepEqual([...details.querySelectorAll('[data-slot="badge"]')].map((node) => node.textContent), ["Codex off", `${GROK} off`, "Pi off"]);
     assert.match(details.textContent!, /4\/7 on/);
     const height = () => results.querySelector<HTMLElement>('[role="presentation"]')!.style.height;
     const before = height();

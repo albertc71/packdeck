@@ -130,7 +130,7 @@ export function ReadText({ text, error, children }: { text: string | null | unde
   return text === null || text === undefined ? <p>Loading…</p> : <>{children(text)}</>
 }
 
-export type AgentLine = { harness: HarnessId; on: boolean; idle?: boolean; text: string; warn?: boolean; label: string; onToggle: (() => void) | null; fixed?: string }
+export type AgentLine = { harness: HarnessId; on: boolean; idle?: boolean; text: string; warn?: boolean; label: string; onToggle: (() => void) | null; press?: string; fixed?: string }
 
 // A character that draws nothing, or turns the text around, could make a command read as another one. It shows as the
 // `packdeck` command prints it, such as \u{202e}. Line breaks and tabs can be seen as they are.
@@ -208,7 +208,9 @@ export function AgentsPart({ lines, everyAgent, note, children }: { lines: Agent
           <li key={line.harness} data-agent-line={line.harness} className="flex min-h-9 items-center gap-2.5">
             <HarnessIcon harness={line.harness} className="size-[18px] shrink-0 text-foreground" />
             <span className="min-w-0 flex-1 text-sm text-foreground">{name(line.harness)}<span className={`block text-[13px] ${line.warn ? "text-warning-foreground" : "text-muted-foreground"}`}>{line.text}</span></span>
-            {line.onToggle
+            {line.onToggle && line.press
+              ? <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} aria-label={line.label} data-focus-key={`agent-switch:${line.harness}`} disabled={busy} onClick={line.onToggle}>{line.press}</Button>
+              : line.onToggle
               ? <PanelSwitch checked={line.on} allowedOnly={line.idle} label={line.label} focusKey={`agent-switch:${line.harness}`} disabled={busy} onChange={line.onToggle} />
               : <span role="img" aria-label={line.fixed ?? "Packdeck cannot switch this"} title={line.fixed ?? "Packdeck cannot switch this"} className="shrink-0"><LockIcon aria-hidden="true" className="size-3.5" /></span>}
           </li>
