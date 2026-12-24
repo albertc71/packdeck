@@ -4,6 +4,9 @@
 // Intent: a second report that packdeck skill off tidy codex, where no skill is called codex, did the same, and that
 // tidy notes --harness codx switched nothing and exited 0. A name or an agent that matches nothing must be named, and the
 // command must not report success.
+// Intent: a third report that packdeck skill off tidy sys, where sys is one of Codex's own skills, exited 0 and left sys on
+// without a word. The same happened to a skill that is locked for the agent named, and to the library copy of a skill that
+// is also installed. The command must say so and must not report full success.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,6 +14,7 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // Importing the command file runs the command unless this is set, as the desktop app sets it.
@@ -207,6 +211,214 @@ test("packdeck skill on or off names every name or agent that matches nothing an
   assert.equal(run, (5 + 25) * (4 * 3 + 5) * 2);
 });
 
+// The skills of the next check: the agents that load each, and whether a library pack holds it too. Copilot has no setting
+// for a skill, so its switch moves the skill's folder.
+const RULED: Record<string, { folder: string; readers: string[]; system?: boolean; inLibrary?: boolean; locked?: string }> = {
+  notes: { folder: ".agents/skills/notes", readers: ["codex", "grok", "copilot"] },
+  sys: { folder: ".codex/skills/.system/sys", readers: ["codex"], system: true },
+  // Holds a skill of its own, so its folder has to stay and Copilot keeps loading it.
+  base: { folder: ".agents/skills/base", readers: ["codex", "grok", "copilot"], locked: "copilot" },
+  libby: { folder: ".agents/skills/libby", readers: ["codex", "grok", "copilot"], inLibrary: true },
+  // Holds a skill of its own too, and Copilot is the only agent that loads it, so no switch reaches it.
+  bundle: { folder: ".copilot/skills/bundle", readers: ["copilot"], locked: "copilot" },
+};
+// Why a switch of several stops at this name, or undefined where the switch leaves nothing of it undone.
+function stopsAt(name: string, which: string, harness?: string, pack?: string): string | undefined {
+  const skill = RULED[name];
+  if (!skill || (pack && !skill.folder.startsWith(".agents/"))) return `no skill ${name}${pack ? ` in ${pack}` : ""}`;
+  const agent = harness === "all" ? undefined : harness;
+  if (agent && !skill.readers.includes(agent)) return `${name} is not loaded by ${agent}`;
+  if (skill.system && which === "off" && !harness) return `${name} is a system skill, switched off only by itself or with --harness`;
+  if (skill.locked && which === "off" && (agent ? agent === skill.locked : skill.readers.length === 1)) return `${name} cannot be switched${agent ? ` for ${agent}` : ""}: Contains nested skills; cannot quarantine`;
+  // Copilot reads no library skill, so for it the installed copy is all there is.
+  if (skill.inLibrary && !pack && agent !== "copilot") return `${name} is also a library skill in team-pack, switched only by itself and without --harness all (add --pack installed:agents for the installed copy alone)`;
+  return undefined;
+}
+
+// Bounded check of one rule: packdeck skill on or off with several names exits 0 only when every skill the names pick
+// out, a library copy included, ends as asked for the agent given or, with none given, for every agent that can switch
+// it, with a line for each agent that cannot. Otherwise it gives the reason for each name it stops at, and nothing on
+// disk changes. Every line of two names is run in every order, and every single name with --harness all, which takes the
+// same way.
+test("packdeck skill on or off with several names says which skill it would leave as it was and then changes nothing", async (t) => {
+  const { home, packdeck, files, off, skill } = setup(t);
+  fs.mkdirSync(path.join(home, ".copilot"));
+  for (const { folder } of Object.values(RULED)) skill(folder);
+  for (const holder of ["base", "bundle"]) skill(`${RULED[holder].folder}/part`);
+  skill("team-pack/skills/libby");
+  for (const words of [["scan"], ["add", path.join(home, "team-pack")]]) assert.equal((await packdeck(...words)).status, 0);
+  const names = [...Object.keys(RULED), "codex"];
+  // What each agent loads, read from the disk: a skill whose folder is there and that its settings do not switch off.
+  const loaded = () => {
+    const { codex, grok } = off();
+    return Object.fromEntries(Object.entries(RULED).map(([name, { folder, readers }]) => [name, readers.filter((agent) =>
+      fs.existsSync(path.join(home, folder, "SKILL.md")) && !(agent === "codex" && codex.includes(folder)) && !(agent === "grok" && grok.includes(name)))]));
+  };
+  const everything = loaded();
+  assert.deepEqual(everything, Object.fromEntries(Object.entries(RULED).map(([name, { readers }]) => [name, readers])));
+  const pairs = names.flatMap((first) => names.map((second) => [first, second]));
+  const scopes = [undefined, "all", "codex", "grok", "copilot"].flatMap((harness) => [{ harness, pack: undefined }, { harness, pack: "installed:agents" }]);
+  let run = 0;
+  let refused = 0;
+  for (const { harness, pack } of scopes) for (const line of harness === "all" ? [...pairs, ...names.map((name) => [name])] : pairs) for (const which of ["off", "on"]) {
+    const words = ["skill", which, ...line, ...(harness ? ["--harness", harness] : []), ...(pack ? ["--pack", pack] : [])];
+    const said = `packdeck ${words.join(" ")}`;
+    const picked = [...new Set(line)];
+    const stops = picked.flatMap((name) => stopsAt(name, which, harness, pack) ?? []);
+    const before = files();
+    const result = await packdeck(...words);
+    run += 1;
+    if (stops.length) {
+      refused += 1;
+      // One name that no agent can switch gets its reason alone, as it does without --harness all.
+      const alone = line.length === 1 && stops[0].startsWith("bundle cannot be switched");
+      assert.equal(result.stderr, alone ? "Contains nested skills; cannot quarantine" : `${stops.join("; ")}; nothing was switched`, said);
+      assert.equal(result.status, 1, said);
+      assert.equal(result.stdout, "", said);
+      assert.deepEqual(files(), before, said);
+      continue;
+    }
+    assert.equal(result.status, 0, `${said}: ${result.stderr}`);
+    const now = loaded();
+    const agent = harness === "all" ? undefined : harness;
+    for (const [name, { readers, locked }] of Object.entries(RULED)) {
+      if (!picked.includes(name)) assert.deepEqual(now[name], everything[name], `${said} leaves ${name} alone`);
+      else for (const reader of readers) if (!agent || agent === reader) assert.equal(now[name].includes(reader), which === "on" || reader === locked, `${said}: ${name} for ${reader}`);
+    }
+    const left = which === "off" && !agent && picked.includes("base");
+    assert.deepEqual(result.stderr.split("\n").filter((text) => text.includes(" was not switched for ")),
+      left ? ["base was not switched for GitHub Copilot CLI: Contains nested skills; cannot quarantine."] : [], said);
+  }
+  assert.equal(run, (5 * 2 * 36 + 2 * 6) * 2);
+  assert.ok(refused > 0 && refused < run);
+  assert.deepEqual(loaded(), everything);
+});
+
+test("packdeck skill off with several names stops at a skill a link locks and at one it cannot read, and takes a system skill that is off already", async (t) => {
+  const { home, packdeck, files, off, skill } = setup(t);
+  for (const folder of [".agents/skills/base", ".codex/skills/.system/sys", ".codex/skills/shut", ".agents/skills/notes", ".codex/skills/.system/notes"]) skill(folder);
+  fs.mkdirSync(path.join(home, ".copilot/skills"), { recursive: true });
+  const base = path.join(home, ".agents/skills/base");
+  fs.symlinkSync(base, path.join(home, ".copilot/skills/linked"), process.platform === "win32" ? "junction" : "dir");
+  assert.equal((await packdeck("scan")).status, 0);
+  let before = files();
+  const locked = await packdeck("skill", "off", "tidy", "base", "--harness", "copilot");
+  assert.match(locked.stderr, /^base cannot be switched for copilot: Targeted by linked skill \(.+\)[^;]*; nothing was switched$/);
+  assert.equal(locked.status, 1);
+  assert.deepEqual(files(), before);
+
+  assert.equal((await packdeck("skill", "off", "sys")).status, 0);
+  assert.deepEqual(off().codex, [".codex/skills/.system/sys"]);
+  const both = await packdeck("skill", "off", "review", "sys");
+  assert.equal(both.status, 0, both.stderr);
+  assert.deepEqual(off().codex, [".agents/skills/review", ".codex/skills/.system/sys", ".codex/skills/review"]);
+
+  if (readsEverything) return;
+  const shut = path.join(home, ".codex/skills/shut/SKILL.md");
+  const allow = denyRead(shut);
+  // The inventory Packdeck keeps notes a file it could not read, so what a refusal leaves alone is compared after a look.
+  assert.equal((await packdeck("scan")).status, 0);
+  allow();
+  before = files();
+  denyRead(shut);
+  const unread = await packdeck("skill", "off", "tidy", "shut");
+  allow();
+  assert.ok(unread.stderr.startsWith(`shut cannot be switched: Packdeck could not read ${shut} (`), unread.stderr);
+  assert.ok(unread.stderr.endsWith("; nothing was switched"), unread.stderr);
+  assert.equal(unread.status, 1);
+  assert.deepEqual(files(), before);
+
+  // Codex's own copy of notes stays, and the copy beside it is switched.
+  const own = path.join(home, ".codex/skills/.system/notes/SKILL.md");
+  const open = denyRead(own);
+  const twin = await packdeck("skill", "off", "tidy", "notes");
+  open();
+  assert.equal(twin.status, 0, twin.stderr);
+  assert.ok(off().codex.includes(".agents/skills/notes"));
+  assert.equal(twin.stderr.split("\n").filter((line) => line.startsWith(`notes was not switched for Codex: Packdeck could not read ${own} (`)).length, 1, twin.stderr);
+});
+
+test("packdeck skill with several names says which agent keeps a system skill on, and only when it is switched off", async (t) => {
+  const { home, packdeck, off, skill } = setup(t);
+  // Kimi Code reads Codex's folder too. It has no setting for a skill, and Packdeck never moves a system skill's folder.
+  fs.mkdirSync(path.join(home, ".kimi"));
+  skill(".codex/skills/.system/sys");
+  assert.equal((await packdeck("scan")).status, 0);
+  const kept = async (...words: string[]) => {
+    const result = await packdeck("skill", ...words);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stderr.split("\n").filter((line) => line.includes(" was not switched for "));
+  };
+  const kimi = "sys was not switched for Kimi Code CLI: Built-in system skill cannot be quarantined.";
+  assert.deepEqual(await kept("off", "tidy", "sys", "--harness", "all"), [kimi]);
+  assert.ok(off().codex.includes(".codex/skills/.system/sys"));
+  // Off for Codex already, so nothing is left to switch and Kimi Code still loads it.
+  assert.deepEqual(await kept("off", "sys", "sys"), [kimi]);
+  assert.deepEqual(await kept("on", "tidy", "sys", "--harness", "all"), []);
+  assert.deepEqual(off().codex, []);
+});
+
+test("packdeck skill off with several names offers --anyway only where it lets the whole switch through, and does it with --anyway", async (t) => {
+  const { home, packdeck, files, skill } = setup(t);
+  for (const name of ["lint", "suite", "bundle", "bundle/part"]) skill(`.cursor/skills/${name}`);
+  const cursor = (name: string) => path.join(home, ".cursor/skills", name);
+  fs.symlinkSync(cursor("lint"), cursor("suite/related"), process.platform === "win32" ? "junction" : "dir");
+  assert.equal((await packdeck("scan")).status, 0);
+  const before = files();
+  const kept = "suite links to another skill (lint), so Packdeck leaves its folder in place";
+  const offered = await packdeck("skill", "off", "suite", "lint", "--harness", "cursor");
+  assert.ok(offered.stderr.startsWith(`suite cannot be switched for cursor: ${kept}; nothing was switched. Switching suite off anyway moves its folder until you switch it on again.`), offered.stderr);
+  assert.ok(offered.stderr.endsWith("To do that, run the same command with --anyway."), offered.stderr);
+  assert.equal(offered.status, 1);
+  const nested = "bundle cannot be switched for cursor: Contains nested skills; cannot quarantine; nothing was switched";
+  for (const [words, said] of [
+    [["suite", "bundle", "--harness", "cursor"], `suite cannot be switched for cursor: ${kept}; ${nested}`],
+    [["suite", "bundle", "--harness", "cursor", "--anyway"], nested],
+  ] as Array<[string[], string]>) {
+    const result = await packdeck("skill", "off", ...words);
+    assert.equal(result.stderr, said);
+    assert.equal(result.status, 1);
+  }
+  assert.deepEqual(files(), before);
+  // Grok Build reads the folder too and has a setting for a skill, so with no agent named the folder stays only for Cursor.
+  const some = await packdeck("skill", "off", "suite", "lint");
+  assert.equal(some.status, 0, some.stderr);
+  assert.ok(some.stderr.split("\n").includes(`${kept}.`), some.stderr);
+  assert.ok(fs.existsSync(cursor("suite")));
+  assert.equal((await packdeck("skill", "on", "suite", "lint")).status, 0);
+  for (const scope of [[], ["--harness", "cursor"], ["--harness", "all"]]) {
+    const done = await packdeck("skill", "off", "suite", "lint", "--anyway", ...scope);
+    assert.equal(done.status, 0, done.stderr);
+    assert.deepEqual([fs.existsSync(cursor("suite")), fs.existsSync(cursor("lint"))], [false, false], scope.join(" "));
+    const on = await packdeck("skill", "on", "suite", "lint", ...scope);
+    assert.equal(on.status, 0, on.stderr);
+    assert.ok(fs.existsSync(cursor("suite/related/SKILL.md")), "its link leads there again");
+  }
+});
+
+test("packdeck skill off does not offer --anyway while a library copy of the same skill stops the switch as well", async (t) => {
+  const { home, packdeck, files, skill } = setup(t);
+  // Copilot has no setting for a skill, so no agent can switch suite while its folder has to stay.
+  for (const folder of [".copilot/skills/lint", ".copilot/skills/suite", "team-pack/skills/suite"]) skill(folder);
+  fs.symlinkSync(path.join(home, ".copilot/skills/lint"), path.join(home, ".copilot/skills/suite/related"), process.platform === "win32" ? "junction" : "dir");
+  for (const words of [["scan"], ["add", path.join(home, "team-pack")]]) assert.equal((await packdeck(...words)).status, 0);
+  const before = files();
+  const library = "suite is also a library skill in team-pack, switched only by itself and without --harness all (add --pack installed:copilot for the installed copy alone); nothing was switched";
+  for (const words of [["suite", "lint"], ["suite", "--harness", "all"]]) {
+    const refused = await packdeck("skill", "off", ...words);
+    assert.equal(refused.stderr, `suite cannot be switched: suite links to another skill (lint), so Packdeck leaves its folder in place; ${library}`);
+    assert.equal(refused.status, 1);
+    const anyway = await packdeck("skill", "off", ...words, "--anyway");
+    assert.equal(anyway.stderr, library);
+    assert.equal(anyway.status, 1);
+  }
+  assert.deepEqual(files(), before);
+  const installed = await packdeck("skill", "off", "suite", "lint", "--pack", "installed:copilot");
+  assert.ok(installed.stderr.endsWith("To do that, run the same command with --anyway."), installed.stderr);
+  assert.equal((await packdeck("skill", "off", "suite", "lint", "--pack", "installed:copilot", "--anyway")).status, 0);
+  assert.ok(!fs.existsSync(path.join(home, ".copilot/skills/suite")));
+});
+
 test("packdeck skill names a flag typed with a long dash, an agent beside one name, and a name left empty", async (t) => {
   const { packdeck, files } = setup(t);
   assert.equal((await packdeck("scan")).status, 0);
@@ -230,6 +442,18 @@ test("the engine refuses a switch by name that is given no names, and records no
   const engine = openEngine({ home: path.join(home, ".packdeck"), homes: homesFromEnv(process.env), allowRoots: [], registerWithCli: false });
   const before = files();
   for (const enabled of [false, true]) assert.throws(() => engine.toggleInstalledMany({ names: [], enabled }), /^PackdeckError: skill needs a name$/);
+  assert.deepEqual(files(), before);
+});
+
+// The command switches one name for one agent another way, so only a caller of the engine gets here.
+test("the engine says why one name stays on for the agent it is given, not for the first agent that loads the skill", async (t) => {
+  const { home, packdeck, files, skill } = setup(t);
+  fs.mkdirSync(path.join(home, ".copilot"));
+  for (const folder of [".agents/skills/base", ".agents/skills/base/part"]) skill(folder);
+  assert.equal((await packdeck("scan")).status, 0);
+  const engine = openEngine({ home: path.join(home, ".packdeck"), homes: homesFromEnv(process.env), allowRoots: [], registerWithCli: false });
+  const before = files();
+  assert.throws(() => engine.toggleInstalledMany({ names: ["base"], harness: "copilot", enabled: false }), /^PackdeckError: base cannot be switched for copilot: Contains nested skills; cannot quarantine; nothing was switched$/);
   assert.deepEqual(files(), before);
 });
 

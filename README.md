@@ -266,7 +266,7 @@ Two switches do not need a found agent:
 
 Before Packdeck moves a skill or removes its link, it checks that the skill and its parent folders still match the ones it found during the switch. If a folder was replaced or a parent is a link, the switch stops. Refresh the list and check the folder before you try again. Packdeck also refuses to move a system skill, a folder that contains another skill, or the target of an active skill link. A skill that contains another, or that a link leads to, still shows as on for each agent that loads it. **Save current setup** includes it, or names it as left out when it already includes a skill with the same name. Its switch is locked only when no agent can switch it in its own settings, and the inspector then says why.
 
-A skill whose folder only links to another skill is locked too, and stays on when you switch several skills off together. You can still switch it off by itself. Packdeck first warns you that links in that folder, and links that lead through it, may not work until you switch the skill on again. In the app, press its switch and choose **Switch off anyway**. With the command, add `--anyway` to `packdeck skill off`.
+A skill whose folder only links to another skill is locked too, and stays on when you switch several skills off together. You can still switch it off by itself. Packdeck first warns you that links in that folder, and links that lead through it, may not work until you switch the skill on again. In the app, press its switch and choose **Switch off anyway**. With the command, add `--anyway` to `packdeck skill off`, for one skill or several.
 
 When `~/.packdeck` is on another disk than the skill, Packdeck copies the folder there and then removes the original, so it first checks that it can read everything in the folder. If it cannot, the skill stays on for the agents that needed the move. The same happens when something is already at the skill's place in `~/.packdeck/disabled`. The switch still goes through for everything else and names the skill, those agents and what was in the way. If you switch a single skill and nothing could be switched, Packdeck stops with that message instead. A copy that cannot be finished, for example on a full disk, is removed again and the switch is undone.
 
@@ -534,7 +534,15 @@ packdeck account list
 packdeck account disconnect codex|grok
 ```
 
-`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. If you give either command a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing. It does the same when a name matches no skill it can switch, or when `--harness` names an agent it cannot switch skills for: it says which one, and the other names are not switched either.
+`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself and without `--harness all`. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. If you give either command a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing. It does the same when a name matches no skill it can switch, or when `--harness` names an agent it cannot switch skills for: it says which one, and the other names are not switched either.
+
+When you give several names, or one name with `--harness all`, the command also stops, gives the reason and changes nothing if one of them would not be switched as you asked:
+
+- An agent's own system skill, such as one that comes with Codex, is switched off only by itself or with `--harness`.
+- A skill that is locked for the agent you name, or for every agent that reads it, stays as it is. The other names switch once you leave it out.
+- A skill that is also in your library is switched by itself and without `--harness all`, which switches both copies. To switch only the installed copy, add `--pack` with the pack the message names.
+
+If such a switch is for every agent and only some of them can switch a skill, the command switches it for those and says why it was left on for the rest.
 
 ### Finding skills an agent does not see
 
