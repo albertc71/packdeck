@@ -407,16 +407,16 @@ else {
       }
       catch (error) { return { ok: false as const, message: error instanceof Error ? error.message : String(error) }; }
     };
-    ipcMain.handle("packdeck:cli-shim-status", (event) =>
-      isFromPanel(event) ? runShim(cliShimStatus) : { ok: false, message: "Unknown sender" },
-    );
-    ipcMain.handle("packdeck:cli-shim-install", (event) =>
-      // The Store package's command comes from its app execution alias. A PATH entry would outlast the package.
-      isFromPanel(event) && !inStorePackage() ? runShim(installCliShim) : { ok: false, message: "Unknown sender" },
-    );
-    ipcMain.handle("packdeck:cli-shim-remove", (event) =>
-      isFromPanel(event) ? runShim(removeCliShim) : { ok: false, message: "Unknown sender" },
-    );
+    // The Store package's command comes from its app execution alias. A PATH entry would outlast the package, and the
+    // launcher and PATH entry of an installer's app are not the Store package's to read or remove.
+    const shimRequest = (event: Electron.IpcMainInvokeEvent, action: Parameters<typeof runShim>[0]) => {
+      if (!isFromPanel(event)) return { ok: false as const, message: "Unknown sender" };
+      if (inStorePackage()) return { ok: false as const, message: "The Microsoft Store package brings the packdeck command itself." };
+      return runShim(action);
+    };
+    ipcMain.handle("packdeck:cli-shim-status", (event) => shimRequest(event, cliShimStatus));
+    ipcMain.handle("packdeck:cli-shim-install", (event) => shimRequest(event, installCliShim));
+    ipcMain.handle("packdeck:cli-shim-remove", (event) => shimRequest(event, removeCliShim));
     ipcMain.handle("packdeck:pick-directory", async (event, defaultPath?: unknown) => {
       if (!isFromPanel(event) || !window) return null;
       const raw = typeof defaultPath === "string" ? defaultPath.trim() : "";

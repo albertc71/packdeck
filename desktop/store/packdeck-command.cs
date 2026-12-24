@@ -56,7 +56,9 @@ static class PackdeckCommand
         ProcessInfo info;
         if (!CreateProcessW(null, line, IntPtr.Zero, IntPtr.Zero, true, 0, IntPtr.Zero, null, ref startup, out info))
         {
-            Console.Error.WriteLine("Packdeck did not start: " + new Win32Exception().Message);
+            // Read before Console.Error is first used, which makes Windows calls of its own.
+            int error = Marshal.GetLastWin32Error();
+            Console.Error.WriteLine("Packdeck did not start: " + new Win32Exception(error).Message);
             return 1;
         }
         WaitForSingleObject(info.process, 0xFFFFFFFF);

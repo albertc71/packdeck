@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openAccounts, type Account, type AccountHooks } from "../src/accounts.ts";
-import { makeRealFolder, spawnOutsidePackage, spawnSyncOutsidePackage } from "../src/store-package.ts";
+import { makeRealFolder, spawnOutsidePackage, spawnSyncOutsidePackage, windowStarter } from "../src/store-package.ts";
 import { PackdeckError } from "../src/store.ts";
 import { buildTerminalLaunchPreview, executeTerminalLaunch } from "../src/terminal-launch.ts";
 import { candidateNode } from "../src/windows-job.ts";
@@ -63,16 +63,27 @@ for (const [name, operation] of operations) {
   });
 }
 
-// What Electron sets in a process that has package identity.
-function asStorePackage(t: TestContext): void {
+// What Electron sets in its own processes. With them Packdeck runs the Node.js its app carries, here from a folder that
+// holds none, so nothing can be launched.
+function insideTheApp(t: TestContext): string {
+  const own = process as { resourcesPath?: string };
+  const resources = scratchFolder(t, "packdeck-store-app-");
+  Object.defineProperty(process.versions, "electron", { value: "45.6.1", configurable: true });
+  own.resourcesPath = resources;
+  t.after(() => {
+    delete (process.versions as { electron?: string }).electron;
+    delete own.resourcesPath;
+  });
+  return path.join(resources, "node", "node.exe");
+}
+
+// Where the launcher cannot run, the Store package must not fall back to a folder of its own making.
+test("the Store package saves no account when its data folder cannot be made outside the package", async (t) => {
+  // What Electron sets in a process that has package identity.
   const own = process as { windowsStore?: boolean };
   own.windowsStore = true;
   t.after(() => { delete own.windowsStore; });
-}
-
-// Where the launcher cannot run, as off Windows, the Store package must not fall back to a folder of its own making.
-test("the Store package saves no account when its data folder cannot be made outside the package", { skip: windows && "the launcher makes the folder on Windows" }, async (t) => {
-  asStorePackage(t);
+  insideTheApp(t);
   const { data, accounts, library } = accountFolders(t);
   const store = openAccounts(accounts, library);
   assert.throws(() => store.save(account()), PackdeckError);
@@ -80,7 +91,59 @@ test("the Store package saves no account when its data folder cannot be made out
   assert.equal(fs.existsSync(data), false);
 });
 
-test("the Store package opens a PowerShell window through the window starter, and Windows Terminal as before", { skip: !withFfi && "this Node.js has no node:ffi" }, async (t) => {
+test("a folder path that would break out of its quotes in cmd is refused before cmd reads it", () => {
+  for (const folder of ["", 'C:\\Users\\dev" & calc & "', "C:\\Users\\dev\nPackdeck", "C:\\Users\\dev\rPackdeck", "C:\\Users\\dev\0Packdeck"]) {
+    assert.throws(() => makeRealFolder(folder), /that is not a name Windows allows/, JSON.stringify(folder));
+  }
+});
+
+// Intent: the window starter opens the window outside the package, and says so when Windows refuses. Bounded check:
+// the real script in a simulated Windows, with each of its calls failing in turn.
+test("the window starter opens its command line in a new console outside the package, or reports Windows' error", () => {
+  const start = new Function("require", "process", windowStarter) as (...world: unknown[]) => void;
+  for (const fails of ["nothing", "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "CreateProcessW"]) {
+    const env: Record<string, string> = { Path: "C:\\Windows", PACKDECK_WINDOW_LINE: "powershell.exe -NoExit", PACKDECK_WINDOW_ASIDE: JSON.stringify({ NODE_OPTIONS: "--agent" }) };
+    let policy: [bigint, number] | undefined;
+    const windows: unknown[] = [];
+    const functions = {
+      InitializeProcThreadAttributeList(list: Buffer | null, _count: number, _flags: number, size: Buffer) {
+        if (!list) {
+          size.writeBigUInt64LE(48n, 0);
+          return 0;
+        }
+        return fails === "InitializeProcThreadAttributeList" ? 0 : 1;
+      },
+      UpdateProcThreadAttribute(_list: Buffer, _flags: number, attribute: bigint, value: Buffer) {
+        if (fails === "UpdateProcThreadAttribute") return 0;
+        policy = [attribute, value.readUInt32LE(0)];
+        return 1;
+      },
+      CreateProcessW(_file: null, line: Buffer, _a: null, _b: null, inherit: number, flags: number, _env: null, _dir: null, startup: Buffer) {
+        if (fails === "CreateProcessW") return 0;
+        windows.push({ line: line.toString("utf16le"), inherit, flags, size: startup.readUInt32LE(0), attributes: startup.readBigUInt64LE(104), policy, env: { ...env } });
+        return 1;
+      },
+      GetLastError: () => 87,
+    };
+    let code = 0;
+    let said = "";
+    const simulated = { env, stderr: { write: (text: string) => { said += text; } }, exit: (value: number) => { code = value; throw new Error("exit"); } };
+    try {
+      start(() => ({ dlopen: () => ({ functions }), getRawPointer: () => 0x1000n }), simulated);
+    } catch (error) {
+      assert.equal((error as Error).message, "exit", fails);
+    }
+    if (fails === "nothing") {
+      // CREATE_NEW_CONSOLE and EXTENDED_STARTUPINFO_PRESENT, with the desktop app policy that leaves the package.
+      assert.deepEqual([code, said, windows], [0, "", [{ line: "powershell.exe -NoExit\0", inherit: 0, flags: 0x80010, size: 112, attributes: 0x1000n, policy: [0x20012n, 1], env: { Path: "C:\\Windows", NODE_OPTIONS: "--agent" } }]]);
+    } else {
+      assert.deepEqual([code, said, windows], [1, "Windows error 87\n", []], fails);
+    }
+  }
+});
+
+test("the Store package opens a PowerShell window through the window starter, and Windows Terminal as before", async (t) => {
+  const bundledNode = insideTheApp(t);
   const workspace = scratchFolder(t, "packdeck-store-launch-");
   const claude = "C:\\Users\\dev\\.local\\bin\\claude.exe";
   const powershell = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
@@ -118,7 +181,7 @@ test("the Store package opens a PowerShell window through the window starter, an
   const window = await launch([claude, powershell], 0);
   await window.done;
   assert.equal(window.spawned.length, 1);
-  assert.equal(window.spawned[0].executable, process.execPath);
+  assert.equal(window.spawned[0].executable, bundledNode);
   const words = window.spawned[0].env.PACKDECK_WINDOW_LINE!.split(" ");
   assert.deepEqual(words.slice(0, -1), [powershell, "-NoExit", "-EncodedCommand"]);
   assert.deepEqual(windowsLaunchScript(words.at(-1)!), { cwd: workspace, command: window.preview.command });
@@ -185,4 +248,6 @@ test("property test (seed 20261225, 10 commands): a program started outside the 
     const run = spawnSyncOutsidePackage(process.execPath, args, { cwd, env: { ...process.env }, timeout: 30_000 });
     assert.deepEqual([run.error, run.status, JSON.parse(run.stdout)], [undefined, code, { words, input: "" }], run.stderr);
   }
+  const missing = spawnSyncOutsidePackage(path.join(cwd, "no such.exe"), [], { cwd, env: { ...process.env }, timeout: 30_000 });
+  assert.equal(missing.error?.code, "ENOENT", missing.stderr);
 });

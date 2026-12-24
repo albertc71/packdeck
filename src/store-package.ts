@@ -41,11 +41,14 @@ function outside(line: string, env: NodeJS.ProcessEnv, limitMs: number) {
 
 // Makes a folder, and any above it, so that it is a real one. Call it before anything in the package writes there: a
 // folder the package made first stays redirected.
-export function makeRealFolder(folder: string, env: NodeJS.ProcessEnv = process.env): void {
+export function makeRealFolder(folder: string): void {
+  // cmd expands the folder's variable once, inside quotes. A quote or line break, which no Windows name holds, would end
+  // them and let the rest of the value run as commands.
+  if (!folder || /["\r\n\0]/.test(folder)) throw new PackdeckError(`Packdeck cannot make the folder ${JSON.stringify(folder)}: that is not a name Windows allows`);
   if (fs.existsSync(folder)) return;
-  const cmd = path.win32.join(env.SystemRoot ?? "C:\\Windows", "System32", "cmd.exe");
-  // The folder travels in a variable, which cmd expands once, so no character of its name is read as part of the command.
-  const { launcher, ended } = outside(`"${cmd}" /d /e:on /v:off /s /c "mkdir "%PACKDECK_REAL_FOLDER%""`, { ...env, PACKDECK_REAL_FOLDER: folder }, 30_000);
+  // process.env reads names in any case on Windows, as a copy of it would not.
+  const cmd = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "cmd.exe");
+  const { launcher, ended } = outside(`"${cmd}" /d /e:on /v:off /s /c "mkdir "%PACKDECK_REAL_FOLDER%""`, { ...process.env, PACKDECK_REAL_FOLDER: folder }, 30_000);
   const run = spawnSync(launcher.file, launcher.args, { env: launcher.env, encoding: "utf8", timeout: 60_000, windowsHide: true });
   const outcome = ended();
   // Another Packdeck may have made it meanwhile, which fails this mkdir.
@@ -62,18 +65,27 @@ export function spawnOutsidePackage(file: string, args: string[], options: Spawn
   return child;
 }
 
-// spawnSync for a program that must run outside the package.
+// The launcher ends the program and all it started at options.timeout; the longer limit around it only catches a
+// launcher that hangs.
 export function spawnSyncOutsidePackage(file: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; timeout: number }) {
   const { launcher, ended } = outside([file, ...args].map(quoteWindowsArgument).join(" "), options.env, options.timeout);
   const run = spawnSync(launcher.file, launcher.args, { cwd: options.cwd, env: launcher.env, encoding: "utf8", timeout: options.timeout + 60_000, windowsHide: true });
   const outcome = ended();
-  const error = run.error ?? (outcome === "stopped" ? new Error(`${file} did not finish in ${options.timeout} ms`) : undefined);
-  return { status: run.status, stdout: run.stdout ?? "", stderr: run.stderr ?? "", error };
+  const stderr = run.stderr ?? "";
+  let error: NodeJS.ErrnoException | undefined;
+  // A launcher that did not run says nothing about the program, so its code is left out.
+  if (run.error) error = new Error(run.error.message);
+  else if (outcome === "stopped") error = new Error(`${file} did not finish in ${options.timeout} ms`);
+  else if (outcome === "not-started") {
+    // Windows errors 2 and 3, no such file or folder, are what spawnSync calls ENOENT.
+    error = Object.assign(new Error(stderr.trim()), /\(Windows error [23]\)/.test(stderr) ? { code: "ENOENT" } : {});
+  }
+  return { status: run.status, stdout: run.stdout ?? "", stderr, error };
 }
 
 // Starts the command line it is given in a new console window and outside the package, then exits. The job launcher
 // cannot: it waits for its command, and the command ends with it.
-const windowStarter = `const ffi = require("node:ffi");
+export const windowStarter = `const ffi = require("node:ffi");
 const p = "pointer", u = "uint32", i = "int32";
 const { functions: k } = ffi.dlopen("kernel32.dll", {
   InitializeProcThreadAttributeList: { return: i, arguments: [p, u, u, p] },

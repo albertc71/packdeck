@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "desktop");
 
 // Stands in for Packdeck.exe: prints each word and its input as base64, then exits with the code it is told.
 const standIn = `using System;
@@ -39,7 +39,7 @@ function makeRng(seed: number) {
 // Pieces a command line could split or read as something else.
 const pieces = ["a", "B", "-", " ", "\t", "\"", "\\", "&", "|", "<", ">", "%", "^", "!", "'", "=", "é", "漢"];
 
-test("property test (seed 20261226, 60 commands): the packdeck command passes the typed words, input and exit code through", { skip: process.platform !== "win32" && "the Store package is for Windows", timeout: 240_000 }, (t) => {
+test("property test (seed 20261226, 60 commands): the packdeck command passes the typed words, input and exit code through", { skip: process.platform !== "win32" && "only Windows has the Store package's command", timeout: 240_000 }, (t) => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck store command "));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true, maxRetries: 10 }));
   const csc = path.join(process.env.SystemRoot ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
@@ -64,4 +64,11 @@ test("property test (seed 20261226, 60 commands): the packdeck command passes th
     });
     assert.deepEqual([run.status, printed], [code, [...["--cli", ...words].map((word) => ["word", word]), ["input", input]]], `${JSON.stringify(words)} ${run.stderr}`);
   }
+
+  // Without Packdeck.exe beside it, the command says why Windows did not start it.
+  fs.rmSync(path.join(folder, "Packdeck.exe"), { maxRetries: 10 });
+  const alone = spawnSync(command, ["list"], { encoding: "utf8" });
+  assert.equal(alone.status, 1);
+  assert.match(alone.stderr, /^Packdeck did not start: /);
+  assert.doesNotMatch(alone.stderr, /success/i);
 });
