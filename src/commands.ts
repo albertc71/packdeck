@@ -695,10 +695,12 @@ export function toggleCommand(
   return { ...result, effects, commands };
 }
 
-// Publishes the saved profiles again once after these switches, then reads each command back as that left it.
+// Publishes the saved profiles again once after these switches when one of them holds a command that moved, then reads each
+// command back as that left it. Nothing else a profile publishes depends on where a command's file is.
 function withProfiles(home: string, options: ApplyOptions, switched: CommandSwitch[]): { results: CommandSwitch[]; effects: string[]; commands: ApplyReport["commands"] } {
-  if (!switched.some((item) => item.changed)) return { results: switched, effects: [], commands: [] };
-  const { report, unwritten } = applyAfterMove(home, options);
+  const moved = new Set(switched.filter((item) => item.changed).map((item) => item.command.id));
+  if (moved.size === 0) return { results: switched, effects: [], commands: [] };
+  const { report, unwritten } = applyAfterMove(home, options, undefined, (profile) => profile.members.some((member) => member.kind === "command" && moved.has(member.memberId!)));
   const now = new Map(scanCommands(options.homes, home).map((command) => [command.id, command]));
   const results = switched.map((item) => {
     const command = now.get(item.command.id) ?? item.command;
