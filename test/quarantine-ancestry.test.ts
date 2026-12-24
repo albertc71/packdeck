@@ -47,7 +47,7 @@ for (const bulk of [false, true]) for (const kind of ["folder", "link", "copy"])
       if (bulk) skill(first, "release", "release");
 
       const rename = fs.renameSync;
-      let swapped = false;
+      let swapped = false, message = "";
       function exchange() {
         if (swapped) return;
         swapped = true;
@@ -92,7 +92,7 @@ for (const bulk of [false, true]) for (const kind of ["folder", "link", "copy"])
         } else assert.equal(read(destination), text("triage", "support"));
         toggle(true);
       } else {
-        assert.throws(() => toggle(false), /triage.*changed|plain directory/);
+        assert.throws(() => toggle(false), (error: Error) => { message = error.message; return /triage.*changed|plain directory/.test(message); });
         assert.ok(swapped);
       }
       if (bulk) assert.equal(read(first), text("release", "release"));
@@ -104,7 +104,10 @@ for (const bulk of [false, true]) for (const kind of ["folder", "link", "copy"])
         assert.equal(read(target), text("triage", "support"));
       } else if (original !== source) assert.equal(read(source), text("triage", role));
       assert.deepEqual(loadQuarantine(homes.packdeck), []);
-      assert.equal(fs.existsSync(destination), false);
+      // Intent: a copy that reached its place is left there and named, since nothing tells for sure that nobody changed it.
+      const stays = kind === "copy" && moment === "record";
+      assert.equal(fs.existsSync(destination), stays);
+      if (stays) assert.ok(message.includes(`left its copy of triage at ${destination}`), message);
     });
   }
 }

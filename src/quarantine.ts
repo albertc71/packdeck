@@ -123,14 +123,14 @@ function unreadableDetailIn(file: string): string | undefined {
 
 function copyTree(from: string, to: string): void {
   fs.cpSync(from, to, {
-    recursive: true, verbatimSymlinks: true, force: false,
+    recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false,
     // With a filter Node does not copy folders in C++, where on some versions, such as 22.18, a folder it cannot open or
     // create ends the whole process instead of throwing, so nothing would be undone.
     filter: (source, copy) => {
       const info = fs.lstatSync(source);
       if (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink()) throw new Error(`${source} is not a plain file`);
       // On a disk that ignores case, some versions of Node, such as 22.18, merge two folders whose names differ in case only.
-      if (copy !== to && fs.lstatSync(copy, { throwIfNoEntry: false })) throw new Error(`${source} and something beside it have the same name on the other disk, which may ignore case`);
+      if (fs.lstatSync(copy, { throwIfNoEntry: false })) throw new Error(`${source} and something beside it have the same name on the other disk, which may ignore case`);
       return true;
     },
   });
@@ -154,13 +154,56 @@ function removeMoved(target: string, beforeRetry?: (error: unknown) => void): vo
   }
 }
 
-// Every entry of a copy as the disk lists it, to see whether someone changed one since: the saved digest passes over .git,
-// links and empty folders. A rename changes the change time of what it moves, so that of the copy itself is left out.
-function entriesOf(copy: string, file = copy): string {
-  const info = fs.lstatSync(file, { bigint: true });
-  const names = info.isDirectory() ? fs.readdirSync(file).sort() : [];
-  const own = JSON.stringify([path.relative(copy, file), `${info.ino}:${info.mode}:${info.size}:${info.mtimeNs}:${file === copy ? "" : info.ctimeNs}`]);
-  return [own, ...names.map((name) => entriesOf(copy, path.join(file, name)))].join("\n");
+// Puts a finished copy at its place by steps that each fail when something is already there. Node has no rename that does:
+// a rename replaces a file without a word and, outside Windows, an empty folder. So the copy arrives piece by piece, and an
+// agent that reads the place meanwhile may see only some of it. The files directly in a folder come after its subfolders,
+// so that whoever finds a subagent's agent.md finds the folders it points to.
+function putInPlace(copy: string, original: string, to: string, confirmCopy: () => void, begun?: (made: string | null) => void): void {
+  const info = fs.lstatSync(copy);
+  if (info.isDirectory()) {
+    fs.mkdirSync(to, { mode: 0o700 });
+    const made = entityIdentity(to);
+    begun?.(made);
+    // Nothing can be taken out of a read-only folder.
+    confirmCopy();
+    fs.chmodSync(copy, 0o700);
+    for (const { name } of fs.readdirSync(copy, { withFileTypes: true }).sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()))) {
+      confirmOwn(to, made);
+      putInPlace(path.join(copy, name), path.join(original, name), path.join(to, name), confirmCopy);
+    }
+    // Last, since each entry put in a folder changes its time, and nothing can be put in a read-only one.
+    const { atime, mtime } = fs.lstatSync(original);
+    confirmOwn(to, made);
+    fs.lutimesSync(to, atime, mtime);
+    fs.chmodSync(to, info.mode);
+    return;
+  }
+  const copied = info.isFile() && !linked(copy, to);
+  if (copied) fs.copyFileSync(copy, to, fs.constants.COPYFILE_EXCL);
+  else if (!info.isFile()) fs.symlinkSync(fs.readlinkSync(copy), to);
+  begun?.(entityIdentity(to));
+  if (copied) fs.lutimesSync(to, info.atime, info.mtime);
+  // Taken out at once, so that the disk needs room for one file more and not for a second copy.
+  confirmCopy();
+  removeTree(copy, true);
+}
+
+// Gives a file its second name, which takes no room. Some disks have none. On Windows the two names share the read-only
+// mark, which removing the first would clear.
+function linked(file: string, to: string): boolean {
+  if (process.platform === "win32") return false;
+  try {
+    fs.linkSync(file, to);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+    return false;
+  }
+}
+
+function confirmOwn(file: string, made: string | null | undefined): void {
+  checkWriteRoute(file);
+  if (!made || entityIdentity(file) !== made) throw new PackdeckError(`${file} was moved or replaced, or could not be checked`);
 }
 
 interface DiskCopy {
@@ -171,69 +214,53 @@ interface DiskCopy {
   explain?: (error: unknown) => unknown;
 }
 
-// Stands in for a rename between two disks, up to the removal of the original. A folder is copied under a hidden name beside
-// its place, so an undo removes only what Packdeck wrote, whatever someone else put at the place meanwhile. The copy is
-// recorded once it is at its place. When the undo itself fails, the error names the copy that is left.
+// Stands in for a rename between two disks, up to the removal of the original. The copy is made and checked in a hidden
+// folder beside its place, which goes again whatever happens. Once something of it is at the place, Packdeck removes
+// nothing there, since no check could tell for sure that nobody changed it meanwhile: a later failure names it instead.
 function copyToOtherDisk(home: string, from: string, to: string, { name, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
-  const staged = path.join(path.dirname(to), `.packdeck-move-${randomUUID()}`);
-  let recorded = false;
-  let copy = staged;
-  let made: string | null | undefined, written: string | undefined;
-  const confirmCopy = () => {
-    checkWriteRoute(copy);
-    if (!made || entityIdentity(copy) !== made) throw new PackdeckError(`${copy} was moved or replaced, or could not be checked`);
+  const hidden = path.join(path.dirname(to), `.packdeck-move-${randomUUID()}`);
+  const copy = path.join(hidden, "copy"), room = path.join(hidden, "room");
+  let made: string | null | undefined, placed: string | null | undefined;
+  let finished = false, recorded = false;
+  const confirmHidden = () => confirmOwn(hidden, made);
+  const remove = (own: string) => {
+    confirmHidden();
+    removeMoved(own, confirmHidden);
   };
   try {
     confirm();
-    const folder = fs.lstatSync(from).isDirectory();
-    if (!folder) copy = to;
-    if (folder) fs.mkdirSync(staged, { mode: 0o700 });
-    else fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
-    made = entityIdentity(copy);
-    confirmCopy();
-    if (folder) {
-      copyTree(from, staged);
-      confirmCopy();
-      fs.chmodSync(staged, fs.lstatSync(from).mode);
-    }
-    written = entriesOf(copy);
+    fs.mkdirSync(hidden, { mode: 0o700 });
+    made = entityIdentity(hidden);
+    confirmHidden();
+    copyTree(from, copy);
+    // The place takes each folder a second time, and each file or link while it is still in the copy. That many entries are
+    // held until then, so that a disk that fills does so while nothing is at the place.
+    fs.mkdirSync(room);
+    fs.cpSync(copy, path.join(room, "folders"), { recursive: true, filter: (file) => fs.lstatSync(file).isDirectory() });
     verify(copy);
     confirm();
-    confirmCopy();
-    if (folder) {
-      if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} already exists`);
-      // A rename would replace a file or an empty folder without a word, so the place is taken by a step that fails when
-      // something is there. Windows and some network disks rename nothing onto a folder, not even an empty one, so there
-      // that folder goes first and one someone else makes is refused. A file someone makes at the place between the last
-      // two steps is replaced there, as Node has no rename that refuses it.
-      fs.mkdirSync(to);
-      const taken = entityIdentity(to);
-      try {
-        fs.renameSync(staged, to);
-      } catch (error) {
-        if (!taken || entityIdentity(to) !== taken) throw error;
-        fs.rmdirSync(to);
-        if (!["EPERM", "EACCES", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-        fs.renameSync(staged, to);
-      }
-      copy = to;
-    }
+    remove(room);
+    if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} already exists`);
+    putInPlace(copy, from, to, confirmHidden, (at) => { placed = at; });
+    finished = true;
+    remove(hidden);
+    made = undefined;
     record?.save();
     recorded = true;
     confirm();
-    confirmCopy();
+    confirmOwn(to, placed);
   } catch (error) {
-    undoOrReport(explain(error), `Packdeck could not clean up its copy of ${name}. Check ${copy}.`, () => {
-      if (recorded) record?.undo();
-      if (made !== undefined) {
-        confirmCopy();
-        if (written !== undefined && entriesOf(copy) !== written) throw new PackdeckError(`${copy} was changed`);
-        // Its entries look the same after an edit within one tick of the disk's clock.
-        if (copy === to) verify(copy);
-        removeMoved(copy, confirmCopy);
-      }
-      pruneEmptyDirs(path.dirname(to), path.join(home, "disabled"));
-    });
+    const cause = explain(error);
+    const left = `Packdeck left ${finished ? "its" : "an unfinished"} copy of ${name} at ${to}. Check it and move it away before you try again`;
+    undoOrReport(
+      placed === undefined ? cause : new PackdeckError(`${cause instanceof Error ? cause.message : String(cause)}. ${left}`, { cause: error }),
+      `Packdeck could not clean up its copy of ${name}. Check ${recorded ? path.join(home, "disabled") : hidden}.`,
+      () => {
+        if (recorded) record?.undo();
+        if (made !== undefined) remove(hidden);
+        pruneEmptyDirs(path.dirname(to), path.join(home, "disabled"));
+      },
+    );
   }
 }
 
