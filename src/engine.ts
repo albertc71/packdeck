@@ -3368,7 +3368,7 @@ export function openEngine(options: EngineOptions) {
       const { profiles, clashes: active, singleSkillSwitch } = engine.status();
       const { partSummaries, stashError } = engine.mcpSnapshot();
       const quiet = (profile: Profile | undefined) => {
-        return profile !== undefined && !declaresParts(profile) && !needsPreview({ confirmed: previewedUnchanged(options.home, profile.name), profile, clashes: active, parts: partSummaries, partsUnknown: stashError !== undefined, singleSkillSwitch, exclusive });
+        return profile !== undefined && !declaresParts(profile) && !needsPreview({ confirmed: previewedUnchanged(options.home, profile.name, options.homes, options.allowRoots), profile, clashes: active, parts: partSummaries, partsUnknown: stashError !== undefined, singleSkillSwitch, exclusive });
       };
       return quiet(profiles.find((profile) => profile.name === name))
         && (!exclusive || profiles.every((other) => other.name === name || !other.on || quiet(other)));
@@ -3411,7 +3411,7 @@ export function openEngine(options: EngineOptions) {
       engine.deleteProfile(...args);
       forgetPreviewed(options.home, args[0]);
     }),
-    profileScope: (name: string) => profileScope(options.home, name),
+    profileScope: (name: string) => profileScope(options.home, name, options.homes, options.allowRoots),
     markProfilePreviewed: (name: string, scope: string) => locked(() => markPreviewed(options.home, name, scope)),
     // The tray's switch while no window is open. The check and the switch share one lock, so no change made with
     // Packdeck can land between them; whatever cannot be read needs the preview.
