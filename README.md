@@ -168,7 +168,7 @@ Agent cards, and the Inspector drawers of skills and agents, also have a **Test 
 
 ## Keys
 
-Ctrl+K opens the command palette from any view, and Esc closes it. Ctrl+F searches the current view when Skills is open. Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window in, out and back to 100%. On macOS, use Command in place of Ctrl.
+Ctrl+K opens the command palette from any view, and Esc closes it. Ctrl+F searches the current view when the Library is open. Ctrl+Plus, Ctrl+Minus and Ctrl+0 zoom the window in, out and back to 100%. On macOS, use Command in place of Ctrl.
 
 ## Reference
 
@@ -957,7 +957,7 @@ A Send or a pasted reply keeps the question and the answer on this computer unti
 
 **Attach a skill** includes readable text files from one skill, for the next question only. The preview lists what is included and what is left out, and shows the whole request. Packdeck leaves out links, non-text files and possible credentials, and reads at most 128 KiB of attachment content. To check which files belong to the skill, it separately reads up to 128 KiB of local declarations, including declarations inside that folder. If the text it would send changes, Packdeck asks for a fresh preview.
 
-Ask can suggest switching off an installed skill when a Codex setting identifies that exact file. It does not offer switches that affect a name or folder shared by other skills or harnesses. The **Switch off** button names the copy whose Codex setting it changes, and **Keep as is** dismisses the suggestion. The press also updates every profile that is on in the same step, so if one of them holds the skill, Codex gets the profile's copy instead. If Packdeck cannot record the final result, it does not offer the same switch again. Check Skills for the current setting.
+Ask can suggest switching off an installed skill when a Codex setting identifies that exact file. It does not offer switches that affect a name or folder shared by other skills or harnesses. The **Switch off** button names the copy whose Codex setting it changes, and **Keep as is** dismisses the suggestion. The press also updates every profile that is on in the same step, so if one of them holds the skill, Codex gets the profile's copy instead. If Packdeck cannot record the final result, it does not offer the same switch again. Check the Library for the current setting.
 
 ### Ask Packdeck
 
