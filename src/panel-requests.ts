@@ -355,7 +355,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.plugins.check": async ({ set, profile }: { set: unknown; profile?: string }) => {
       // Read before the check, so a file changed in between leaves a scope that no longer matches, never one unseen.
       let scope: string | undefined;
-      try { if (profile !== undefined) scope = engine.profileScope(profile); } catch { /* without a scope nothing is remembered, and the check names the trouble */ }
+      try { if (profile !== undefined) scope = engine.profileScope(profile); } catch { /* without a scope nothing is remembered, and the check names whatever stops the switch */ }
       try {
         const prepared = await engine.plugins.prepare(set);
         return { ...engine.plugins.check(prepared), prepared, ...(scope === undefined ? {} : { scope }) };

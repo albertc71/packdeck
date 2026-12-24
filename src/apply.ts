@@ -13,7 +13,7 @@ import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, m
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
-import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type PartKind, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
@@ -21,7 +21,7 @@ import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirector
 import { AGENT_PATH_REFUSED, profileAgentFile } from "./quarantine.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 const active = (homes: Homes, spec: HarnessSpec) => !homes.inactiveAgents?.includes(spec.id);
 
@@ -1492,6 +1492,9 @@ type GrokPluginOverrides = {
 // Antigravity no profile's plugin, so neither is ever listed.
 type SubagentReaders = Map<string, string[]>;
 
+const PART_WORDS: Record<PartKind, string> = { command: "command", agent: "subagent", hook: "hook", server: "tool server" };
+const wordList = new Intl.ListFormat("en-GB");
+
 // One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
 // .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
 // .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
@@ -1500,8 +1503,9 @@ type SubagentReaders = Map<string, string[]>;
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
-// it is gone, and of each skill, file or folder of a skill, subagent or command left out because it could not be read, and
-// the place in the plugin of each such file or folder of a skill it still holds.
+// it is gone, of each skill, file or folder of a skill, subagent or command left out because it could not be read and of
+// each pack manifest or config that could not be, and the place in the plugin of each such file or folder of a skill it
+// still holds.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
@@ -1849,6 +1853,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     let claudeOmittedAnyAgent = false;
     const antigravityKeptAgents: string[] = [];
     let antigravityOmittedAnyAgent = false;
+    // The picked commands and subagents found in their packs, readable or not.
+    const met = new Set<ProfileMember>();
+    const picks = (members: ProfileMember[], matches: (member: ProfileMember) => boolean): boolean => {
+      const picked = members.filter(matches);
+      for (const member of picked) met.add(member);
+      return picked.length > 0;
+    };
     for (const { pack, filesRoot, isWhole, roots } of partSources) {
       for (const parts of roots) {
         const rootRel = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
@@ -1861,14 +1872,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           taken[kind].set(key.toLowerCase(), pack.id);
           return true;
         };
-        const commandSelected = (part: { name: string; file: string }) => isWhole || selectedCommandMembers.some(
+        const commandSelected = (part: { name: string; file: string }) => isWhole || picks(
+          selectedCommandMembers,
           (member) =>
             member.packId === pack.id &&
             (member.memberId
               ? member.memberId === libraryCommandId(pack.id, rootRel, part.file)
               : member.memberName?.toLowerCase() === part.name.replace(/\.md$/i, "").toLowerCase()),
         );
-        const agentSelected = (part: { name: string }, agentName: string) => isWhole || selectedAgentMembers.some(
+        const agentSelected = (part: { name: string }, agentName: string) => isWhole || picks(
+          selectedAgentMembers,
           (member) =>
             member.packId === pack.id &&
             (member.memberId === `library:${pack.id}:agent:${part.name}` ||
@@ -1935,6 +1948,23 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
             grokExtraFiles.set(`agents/${part.name}`, rendered);
           }
         }
+      }
+      if (isWhole) {
+        for (const { place, is, kinds, error } of roots.unreadConfigs) {
+          const lost = wordList.format(kinds.map((kind) => `${PART_WORDS[kind]}s`));
+          const source = is === "config" ? `declared in ${place}` : is === "manifest" ? `that need ${place}` : "of any plugin in a closed folder";
+          leaveOutUnread(`any ${lost} ${source}`, pack.id, new Map([[path.join(filesRoot, place), error]]));
+        }
+        continue;
+      }
+      const ids = new Set(roots.flatMap((parts) => [...parts.hooks, ...parts.servers].map((part) => part.id)));
+      for (const member of profile.members) {
+        const kind = member.kind === "mcp" ? "server" : member.kind;
+        if (member.packId !== pack.id || !kind || kind === "skill" || met.has(member) || (member.memberId && ids.has(member.memberId))) continue;
+        const failed = new Map(roots.unreadConfigs.filter((found) => found.kinds.includes(kind)).map((found) => [path.join(filesRoot, found.place), found.error]));
+        // A hook's name already says that it is one.
+        const what = kind === "hook" && member.memberName ? member.memberName : `${PART_WORDS[kind]} ${member.memberName ?? member.memberId}`;
+        if (failed.size > 0) leaveOutUnread(`the ${what}`, pack.id, failed);
       }
     }
     for (const member of selectedAgentMembers) {

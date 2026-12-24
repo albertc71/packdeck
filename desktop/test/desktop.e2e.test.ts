@@ -844,10 +844,10 @@ journey("one SKILL.md the app cannot read is named and locked and a skill folder
 });
 
 // Intent: beside a saved profile holding a skill whose SKILL.md cannot be read, one with another file and one with a folder
-// that cannot be read, and a subagent and a slash command whose files cannot be read, every switch, All off and Restore must
-// go through and say on screen what was left out. A later report: a profile that is on and holds a skill whose folder was
-// deleted still stopped every other switch.
-journey("a saved profile holding a skill, a skill's file, a skill's folder, a subagent and a slash command that cannot be read, or a skill whose folder was deleted, stops no switch, All off or Restore, and each says what was left out", { skip: readsEverything, timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
+// that cannot be read, a subagent and a slash command whose files cannot be read, and a library pack whose plugin.json,
+// hooks.json and .mcp.json cannot be read, every switch, All off and Restore must go through and say on screen what was
+// left out. A later report: a profile that is on and holds a skill whose folder was deleted still stopped every other switch.
+journey("a saved profile holding a skill, a skill's file, a skill's folder, a subagent, a slash command and a pack's settings files that cannot be read, or a skill whose folder was deleted, stops no switch, All off or Restore, and each says what was left out", { skip: readsEverything, timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
   // Registered before the scratch folder's cleanup, so it runs first: that cleanup cannot remove a closed folder.
   let reopen = () => {};
   t.after(() => reopen());
@@ -871,18 +871,37 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   const reviewer = path.join(root, "claude", "agents", "reviewer.md");
   fs.mkdirSync(path.dirname(reviewer), { recursive: true });
   fs.writeFileSync(reviewer, "---\nname: reviewer\ndescription: Reviews a pull request before it is merged\n---\n\nList each problem.\n");
+  const team = path.join(root, "team-pack");
+  for (const [name, text] of Object.entries({
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }),
+    "skills/sql-tuning/SKILL.md": "---\nname: sql-tuning\ndescription: Finds slow queries\n---\n\nRead the query plan first.\n",
+    "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/scripts/guard.js" }] }] } }),
+    ".mcp.json": JSON.stringify({ mcpServers: { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/notes.js"] } } }),
+    "scripts/guard.js": "process.exit(0);\n",
+    "scripts/notes.js": "process.stdin.resume();\n",
+  })) {
+    fs.mkdirSync(path.dirname(path.join(team, name)), { recursive: true });
+    fs.writeFileSync(path.join(team, name), text);
+  }
+  const inPack = (name: string) => path.join(env.PACKDECK_HOME!, "library", "team-pack", "files", name);
   const settings = path.join(root, "claude", "settings.json");
   const original = fs.readFileSync(settings, "utf8");
   fs.mkdirSync(env.PACKDECK_HOME!);
   const member = (skillName: string) => ({ packId: "installed:claude", skillName, relativePath: skillName });
-  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [member("release-notes"), member("changelog"), member("house-style"), member("ub-mode"), { packId: "installed:claude", kind: "agent", memberId: "claude:agent:agents/reviewer.md", memberName: "reviewer", relativePath: "agents/reviewer.md" }, { packId: "installed:claude", kind: "command", memberId: "claude:command:commands/ship.md", memberName: "ship", relativePath: "commands/ship.md" }] }, { name: "Review", on: false, members: [member("ub-mode")] }], null, 2)}\n`);
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [member("release-notes"), member("changelog"), member("house-style"), member("ub-mode"), { packId: "installed:claude", kind: "agent", memberId: "claude:agent:agents/reviewer.md", memberName: "reviewer", relativePath: "agents/reviewer.md" }, { packId: "installed:claude", kind: "command", memberId: "claude:command:commands/ship.md", memberName: "ship", relativePath: "commands/ship.md" }, { packId: "team-pack" }] }, { name: "Review", on: false, members: [member("ub-mode")] }], null, 2)}\n`);
 
   const { page } = await launch(root, env);
+  await addPack(page, team);
   await tab(page, "Profiles");
   await profileSwitch(page, "Daily").click();
   await confirmImpactIfOpen(page);
   assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
-  for (const file of [notes, template, reviewer, ship]) denyRead(file);
+  const packFiles = [
+    ["any commands, subagents, hooks and tool servers that need .claude-plugin/plugin.json", inPack(".claude-plugin/plugin.json")],
+    ["any hooks declared in hooks/hooks.json", inPack("hooks/hooks.json")],
+    ["any tool servers declared in .mcp.json", inPack(".mcp.json")],
+  ];
+  for (const file of [notes, template, reviewer, ship, ...packFiles.map(([, file]) => file)]) denyRead(file);
   reopen = denyRead(assets);
   // The app rescans when a file changes, and refuses a switch whose preview is older than what that rescan recorded. So the
   // first switch waits until the app shows the skill it can no longer read.
@@ -896,6 +915,7 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
     await idle(page);
     assert.equal(await messages.locator(".error").count(), 0, `${step}: ${await messages.innerText()}`);
     for (const [what, why] of missing) assert.ok((await messages.innerText()).includes(`Daily: left out ${what} from installed:claude; ${why}`), `${step}, ${what}: ${await messages.innerText()}`);
+    for (const [what, file] of packFiles) assert.ok((await messages.innerText()).includes(`Daily: left out ${what} from team-pack; Packdeck could not read ${file} (`), `${step}, ${what}: ${await messages.innerText()}`);
     await click(page, "Dismiss notice");
   };
   const states = () => Promise.all(["Daily", "Review"].map((name) => profileSwitch(page, name).getAttribute("aria-checked")));
