@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -10,6 +11,7 @@ import { spellOut } from "./resolve-links.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { cliCodeOf, loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine, type CliErrorCode } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord, SkillRoot } from "./types.ts";
+import { powershell } from "./windows-job.ts";
 import { exclusiveOwner, quarantineOwnerAgent, type RestoreRun } from "./restore-plan.ts";
 
 // Directory times and link counts change when a sibling is switched. Keep identity, not contents, for
@@ -121,8 +123,10 @@ function unreadableDetailIn(file: string): string | undefined {
   return first && `Packdeck could not read ${first.file} (${first.why})${others.length ? ` and ${others.length} more` : ""}`;
 }
 
-function copyTree(from: string, to: string): void {
-  fs.cpSync(from, to, {
+// Fills an empty folder with a whole copy of another, or finishes a file's copy, with the modes and times of the original.
+// confirm runs before each of those is set, so that nothing somebody put there meanwhile is changed.
+function copyTree(from: string, to: string, confirm: () => void): void {
+  if (fs.lstatSync(from).isDirectory()) fs.cpSync(from, to, {
     recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false,
     // With a filter Node does not copy folders in C++, where on some versions, such as 22.18, a folder it cannot open or
     // create ends the whole process instead of throwing, so nothing would be undone.
@@ -130,10 +134,21 @@ function copyTree(from: string, to: string): void {
       const info = fs.lstatSync(source);
       if (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink()) throw new Error(`${source} is not a plain file`);
       // On a disk that ignores case, some versions of Node, such as 22.18, merge two folders whose names differ in case only.
-      if (fs.lstatSync(copy, { throwIfNoEntry: false })) throw new Error(`${source} and something beside it have the same name on the other disk, which may ignore case`);
+      if (source !== from && fs.lstatSync(copy, { throwIfNoEntry: false })) throw new Error(`${source} and something beside it have the same name on the other disk, which may ignore case`);
       return true;
     },
   });
+  // Node keeps the times of the files in a folder only, and no mode of what was there already.
+  const finish = (source: string, copy: string): void => {
+    const info = fs.lstatSync(source);
+    if (info.isDirectory()) for (const entry of fs.readdirSync(source, { withFileTypes: true })) if (entry.isDirectory()) finish(path.join(source, entry.name), path.join(copy, entry.name));
+    confirm();
+    fs.utimesSync(copy, info.atime, info.mtime);
+    if (source !== from) return;
+    confirm();
+    fs.chmodSync(copy, info.mode);
+  };
+  finish(from, to);
 }
 
 // A copy keeps the modes of what it copies, and outside Windows nothing can be removed from a read-only folder.
@@ -154,44 +169,11 @@ function removeMoved(target: string, beforeRetry?: (error: unknown) => void): vo
   }
 }
 
-// Puts a finished copy at its place by steps that each fail when something is already there. Node has no rename that does:
-// a rename replaces a file without a word and, outside Windows, an empty folder. So the copy arrives piece by piece, and an
-// agent that reads the place meanwhile may see only some of it. The files directly in a folder come after its subfolders,
-// so that whoever finds a subagent's agent.md finds the folders it points to.
-// confirm runs before every step and looks at each folder made on the way down, so that one somebody replaced meanwhile
-// gets no more than the single step that was already under way.
-function putInPlace(copy: string, original: string, to: string, confirm: () => void, begun?: (made: string | null) => void): void {
-  const info = fs.lstatSync(copy);
-  confirm();
-  if (info.isDirectory()) {
-    fs.mkdirSync(to, { mode: 0o700 });
-    const made = entityIdentity(to);
-    begun?.(made);
-    const confirmBoth = () => {
-      confirm();
-      confirmOwn(to, made);
-    };
-    for (const { name } of fs.readdirSync(copy, { withFileTypes: true }).sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()))) {
-      putInPlace(path.join(copy, name), path.join(original, name), path.join(to, name), confirmBoth);
-    }
-    // Last, since each entry put in a folder changes its time, and nothing can be put in a read-only one.
-    const { atime, mtime } = fs.lstatSync(original);
-    confirmBoth();
-    fs.lutimesSync(to, atime, mtime);
-    confirmBoth();
-    fs.chmodSync(to, info.mode);
-    return;
-  }
-  const copied = info.isFile() && !linked(copy, to);
-  if (copied) fs.copyFileSync(copy, to, fs.constants.COPYFILE_EXCL);
-  else if (!info.isFile()) fs.symlinkSync(fs.readlinkSync(copy), to);
-  const made = entityIdentity(to);
-  begun?.(made);
-  if (copied) {
-    confirm();
-    confirmOwn(to, made);
-    fs.lutimesSync(to, info.atime, info.mtime);
-  }
+// What every entry of a folder reports about itself. Each change shows in it, and unlike a digest it is quick to take.
+function stampOf(file: string): string {
+  const info = fs.lstatSync(file, { bigint: true });
+  const own = [path.basename(file), info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].join(" ");
+  return info.isDirectory() ? [own, ...fs.readdirSync(file).sort().map((name) => stampOf(path.join(file, name)))].join("\n") : own;
 }
 
 // Gives a file its second name, which takes no room. Some disks have none. On Windows the two names share the read-only
@@ -207,6 +189,23 @@ function linked(file: string, to: string): boolean {
   }
 }
 
+// Gives a finished folder the name of its place, in one step that never replaces a file. On Windows Node's own rename asks
+// for that, so PowerShell does it there, with a command that works where Windows limits PowerShell too.
+function renameFolder(from: string, to: string): void {
+  if (process.platform !== "win32") return fs.renameSync(from, to);
+  const own = entityIdentity(from);
+  // A module path from PowerShell 7 can keep Rename-Item from loading.
+  const { file, args } = powershell(`$env:PSModulePath = "$PSHOME\\Modules"
+Rename-Item -LiteralPath $env:PACKDECK_MOVE_FROM -NewName $env:PACKDECK_MOVE_NAME -ErrorAction Stop`);
+  const { error } = spawnSync(file, args, {
+    stdio: "ignore", windowsHide: true, timeout: 60_000,
+    env: { ...process.env, PACKDECK_MOVE_FROM: from, PACKDECK_MOVE_NAME: path.basename(to) },
+  });
+  // Looks at the place and not at how PowerShell ended, which may be late when the folder is there already.
+  if (own && entityIdentity(to) === own) return;
+  throw error ?? new Error(fs.lstatSync(to, { throwIfNoEntry: false }) ? `${to} already exists` : `PowerShell could not rename ${from} to ${to}`);
+}
+
 function confirmOwn(file: string, made: string | null | undefined): void {
   checkWriteRoute(file);
   if (!made || entityIdentity(file) !== made) throw new PackdeckError(`${file} was moved or replaced, or could not be checked`);
@@ -220,56 +219,66 @@ interface DiskCopy {
   explain?: (error: unknown) => unknown;
 }
 
-// Stands in for a rename between two disks, up to the removal of the original. The copy is made and checked in a hidden
-// folder beside its place, which goes again whatever happens. Once something of it is at the place, Packdeck removes
-// nothing there, since no check could tell for sure that nobody changed it meanwhile: a later failure names it instead.
+// Stands in for a rename between two disks, up to the removal of the original. The copy is made and checked under a hidden
+// name beside its place and takes the place in one step, as a folder does on one disk: all of it is there or nothing is, and
+// the step refuses anything there except, outside Windows, an empty folder made since the look just before it. Once the copy
+// is there, Packdeck removes nothing of it, since no check could tell for sure that nobody changed it: a later failure
+// names it instead.
 function copyToOtherDisk(home: string, from: string, to: string, { name, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
   const hidden = path.join(path.dirname(to), `.packdeck-move-${randomUUID()}`);
-  const copy = path.join(hidden, "copy"), room = path.join(hidden, "room");
   let made: string | null | undefined, placed: string | null | undefined;
-  let finished = false, recorded = false;
+  let recorded = false;
   const confirmHidden = () => confirmOwn(hidden, made);
-  const remove = (own: string) => {
+  const removeHidden = () => {
     confirmHidden();
-    removeMoved(own, confirmHidden);
+    removeMoved(hidden, confirmHidden);
+    made = undefined;
   };
   try {
     confirm();
-    const original = entityIdentity(from);
-    fs.mkdirSync(hidden, { mode: 0o700 });
+    const original = stampOf(from), folder = fs.lstatSync(from).isDirectory();
+    if (folder) fs.mkdirSync(hidden, { mode: 0o700 });
+    else fs.copyFileSync(from, hidden, fs.constants.COPYFILE_EXCL);
     made = entityIdentity(hidden);
     confirmHidden();
-    copyTree(from, copy);
-    // Holds all that the place will take, file contents too where a file cannot have a second name, so that a disk that fills
-    // does so while nothing is at the place.
-    fs.cpSync(copy, room, { recursive: true, verbatimSymlinks: true, filter: (file, at) => !fs.lstatSync(file).isFile() || !linked(file, at) });
-    verify(copy);
-    const whole = writeDigest(copy);
+    copyTree(from, hidden, confirmHidden);
+    verify(hidden);
+    const whole = writeDigest(hidden);
     confirm();
-    remove(room);
+    confirmHidden();
     if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} already exists`);
-    putInPlace(copy, from, to, confirmHidden, (at) => { placed = at; });
-    finished = true;
-    remove(hidden);
-    made = undefined;
+    if (folder) {
+      renameFolder(hidden, to);
+      placed = made;
+      made = undefined;
+    } else {
+      // A rename would replace a file.
+      const second = linked(hidden, to), { atime, mtime } = fs.lstatSync(hidden);
+      if (!second) fs.copyFileSync(hidden, to, fs.constants.COPYFILE_EXCL);
+      placed = entityIdentity(to);
+      if (!second) fs.utimesSync(to, atime, mtime);
+      removeHidden();
+    }
     record.save();
     recorded = true;
-    // The original goes next, so nothing may be missing from the copy by now, nor be new in the original.
+    // The original goes next, so nothing may be missing from the copy by now, nor be new in the original, not even something
+    // that changed after its turn to be read.
+    const installed = stampOf(to);
     for (const place of [to, from]) if (writeDigest(place) !== whole) throw new Error(`${place} changed while Packdeck moved it`);
-    if (entityIdentity(from) !== original) throw new Error(`${from} changed while Packdeck moved it`);
+    for (const [place, stamp] of [[to, installed], [from, original]] as const) if (stampOf(place) !== stamp) throw new Error(`${place} changed while Packdeck moved it`);
     confirm();
     confirmOwn(to, placed);
   } catch (error) {
     const cause = explain(error);
     const left = entityIdentity(to) === placed
-      ? `Packdeck left ${finished ? "its" : "an unfinished"} copy of ${name} at ${to}. Check it and move it away before you try again`
+      ? `Packdeck left its copy of ${name} at ${to}. Check it and move it away before you try again`
       : `Packdeck no longer finds its copy of ${name} at ${to}, and left what is there as it is`;
     undoOrReport(
       placed === undefined ? cause : new PackdeckError(`${cause instanceof Error ? cause.message : String(cause)}. ${left}`, { cause: error }),
       `Packdeck could not clean up its copy of ${name}. Check ${recorded ? path.join(home, "disabled") : hidden}.`,
       () => {
         if (recorded) record.undo();
-        if (made !== undefined) remove(hidden);
+        if (made !== undefined) removeHidden();
         pruneEmptyDirs(path.dirname(to), path.join(home, "disabled"));
       },
     );

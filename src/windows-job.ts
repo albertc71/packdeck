@@ -244,7 +244,7 @@ export function nodeWithFfi(): string | null {
   return (workingNode = node);
 }
 
-function powershell(script: string): { file: string; args: string[] } {
+export function powershell(script: string): { file: string; args: string[] } {
   return {
     file: path.win32.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
     args: ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
