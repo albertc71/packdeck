@@ -927,7 +927,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     }
   } catch (error) {
     if (!pluginRecoveryPending(home)) {
-      try { fs.rmSync(folder, { recursive: true, force: true }); } catch { /* The next committed set prunes unused History copies. */ }
+      try { removeTree(folder, true); } catch { /* The next committed set prunes unused History copies. */ }
     }
     throw error;
   }
@@ -1086,10 +1086,14 @@ onPluginRebound((home, file, from, to) => {
   });
 });
 
-// Drops the Undo copies of sets History no longer names, once nothing is waiting to be recovered from them.
+// Drops the Undo copies of sets History no longer names, once nothing is waiting to be recovered from them. One the
+// system will not delete, such as a copy holding another account's folder, must not keep the rest.
 function pruneSaves(home: string, sets: HistoryEntry[], id: string): void {
   const kept = new Set([...sets.map((item) => item.id), id]);
-  for (const name of fs.readdirSync(historyDir(home))) if (!kept.has(name)) fs.rmSync(saves(home, name), { recursive: true, force: true });
+  for (const name of fs.readdirSync(historyDir(home))) {
+    if (kept.has(name)) continue;
+    try { removeTree(saves(home, name), true); } catch { /* the next set tries again */ }
+  }
 }
 
 // A set that writes plain files of its own, such as one harness skill switch, kept in History like a change set so it has
@@ -1113,7 +1117,7 @@ export function applyFileSet(home: string, summary: string, files: string[], wri
     }, saved.map((item) => [item.path, item.before] as const));
   } catch (error) {
     if (!pluginRecoveryPending(home)) {
-      try { fs.rmSync(folder, { recursive: true, force: true }); } catch { /* The next committed set prunes unused History copies. */ }
+      try { removeTree(folder, true); } catch { /* The next committed set prunes unused History copies. */ }
     }
     throw error;
   }
@@ -1456,7 +1460,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
   }, entry.targets.filter((item) => changed(item) || item.addedRoot || item.releasedRoot).map((item) => [item.path, item.after!] as const));
   if (pluginRecoveryPending(home)) effects.push("Undo finished; the next Packdeck write will retry recovery cleanup.");
   else try {
-    fs.rmSync(folder, { recursive: true, force: true });
+    removeTree(folder, true);
     // A History with no set left is the state before the first set, which had no copies folder.
     if (earlier === null) fs.rmdirSync(historyDir(home));
   } catch { /* other copies remain */ }
