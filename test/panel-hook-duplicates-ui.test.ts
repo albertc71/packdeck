@@ -71,3 +71,35 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${kind === "installed" && matcher === "Read" ? agyRead : matcher}`)).sort());
   for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher === agyRead ? "Read" : matcher || "*"]);
 });
+
+// Intent source: the report that Codex runs a hook twice after it could not install a profile again. Deduplicate must then
+// say what is left without calling Codex's copy of the profile, which Packdeck had installed, a manual one.
+test("Deduplicate says how many duplicate loads remain when Codex's old copy still holds your hook, and Details names that copy", async (t) => {
+  const { dir, requests, doc, button } = await setup(t);
+  const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+  const declared = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo hi" }] }] } });
+  const pack = path.join(dir, "guard");
+  write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  write(path.join(pack, "hooks", "hooks.json"), declared);
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  for (const { id, approvalHash } of requests["packdeck.hooks.list"]({ sourceKind: "library" })) requests["packdeck.part.allow"]({ id, hash: approvalHash! });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: "guard" });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+  // Agent commands are off here, so what Codex installed stays as it is, as when it cannot install.
+  fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "codex", "plugins", "cache", "packdeck", "pd-work", "1.0.0"), { recursive: true });
+  write(path.join(dir, "codex", "hooks.json"), declared);
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+  button("Refresh").click();
+  const press = async (key: string) => {
+    await waitForDom(doc, `${key}, to press`, () => doc.querySelector(`[data-focus-key="${key}"]:not(:disabled)`));
+    doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();
+  };
+  await press("dedupe-fix");
+  const said = () => doc.querySelector("#messages")?.textContent ?? "";
+  await waitForDom(doc, "what Deduplicate did", () => said().includes("Deduplication"));
+  assert.match(said(), /Deduplication applied\. 1 duplicate load and 0 shadowed items remain\. Open Details to see why\./);
+  await press("dedupe-details-toggle");
+  await waitForDom(doc, "Details to name the copy", () => doc.querySelector('[data-testid="dedupe-details"]')?.textContent?.includes("The copy of pd-work installed in Codex still carries hook"));
+});
