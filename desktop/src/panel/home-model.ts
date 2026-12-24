@@ -99,10 +99,11 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
   for (const [key, clash] of clashes) {
     const n = clash.profiles.length, versions = input.versions?.(clash) ?? n
     const what = `${CLASH_NOUN[clash.kind ?? "skill"]}${clash.name}`
+    // A second copy of a hook runs its command again, so its row says that even when the profiles hold the same one.
     needs.push({
       id: `clash:${key}`, kind: "clash", clash, versions,
       title: versions === 1 ? `${(NUMBER[n] ?? `${n}`)} profiles hold ${what}` : `${versionsText(versions)} of ${what}`,
-      detail: versions === 1 ? `${list(clash.profiles)} hold the same one. Agents need it once.` : `${list(clash.profiles)} each have one. ${clashEffect(clash)}`,
+      detail: versions === 1 ? `${list(clash.profiles)} hold the same one. ${clash.kind === "hook" ? clashEffect(clash) : "Agents need it once."}` : `${list(clash.profiles)} each have one. ${clashEffect(clash)}`,
     })
   }
   const waiting = new Map<string, PartItem[]>()

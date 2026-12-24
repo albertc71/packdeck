@@ -507,8 +507,26 @@ test("Restore says settings are back only when nothing was left undone", async (
   assert.equal(doc.querySelector('[data-testid="undo-message"]')?.textContent, "Agent settings are back to before Packdeck");
 });
 
-async function clashing(t: TestContext, daily: string, review: string) {
+// A pack with one item of each kind. Two such packs share every name, and their files differ.
+function addKit({ dir, requests }: Pick<Awaited<ReturnType<typeof setup>>, "dir" | "requests">, name: string) {
+  const pack = path.join(dir, name);
+  writeSkill(path.join(pack, "skills"), "tidy");
+  const files = {
+    ".claude-plugin/plugin.json": JSON.stringify({ name, version: "1.0.0" }),
+    "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo hi" }] }] } }),
+    "agents/reviewer.md": `---\nname: reviewer\ndescription: Reviews a change, from ${name}.\n---\n\nRead the staged changes first.\n`,
+    "commands/ship.md": `---\ndescription: Ships a release, from ${name}.\n---\n\nRead the staged changes first.\n`,
+    ".mcp.json": JSON.stringify({ mcpServers: { notes: { command: "echo", args: [name] } } }),
+  };
+  for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(pack, file)), { recursive: true }); fs.writeFileSync(path.join(pack, file), text); }
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  // A profile gives a hook or a tool server only once it is approved, so an unapproved one is in no clash.
+  for (const part of requests["packdeck.parts"]({})) if ("hash" in part) requests["packdeck.part.allow"]({ id: part.id, hash: part.hash });
+}
+
+async function clashing(t: TestContext, daily: string, review: string, kits: string[] = []) {
   const panel = await setup(t);
+  for (const kit of kits) addKit(panel, kit);
   for (const [name, pack] of [["Daily", daily], ["Review", review]]) {
     panel.requests["packdeck.profile.create"]({ name });
     panel.requests["packdeck.profile.add"]({ name, pack });
@@ -518,6 +536,7 @@ async function clashing(t: TestContext, daily: string, review: string) {
   await waitForDom(panel.doc, "the clash", () => panel.doc.querySelector('#app[aria-busy=false] [data-need="clash"]'));
   return panel;
 }
+const clashRows = (doc: Document) => [...doc.querySelectorAll('[data-need="clash"] p')].map((node) => [node.firstChild!.textContent, node.querySelector("span")!.textContent]);
 const badges = (doc: Document) => [...doc.querySelectorAll('[data-testid="profile-page"] [data-slot="badge"]')].map((node) => node.textContent);
 
 test("one skill in two profiles asks which keeps it, and names the whole pack the choice takes apart", async (t) => {
@@ -547,28 +566,8 @@ test("two different skills with one name are named as versions", async (t) => {
 // A clash row once said agents use only one of two hooks, which Claude Code 2.1.356, Codex 0.179.0 and Grok Build 2.0.15 both
 // run, so a person could leave a hook running twice. With two such packs, only Codex and Grok Build used one tool server.
 test("a clash says what agents do with each kind of item, on Home and in the switch preview", async (t) => {
-  const { dir, doc, requests, refresh } = await setup(t);
-  for (const [profile, name] of [["Daily", "first-kit"], ["Review", "second-kit"]]) {
-    const pack = path.join(dir, name);
-    writeSkill(path.join(pack, "skills"), "tidy");
-    const files = {
-      ".claude-plugin/plugin.json": JSON.stringify({ name, version: "1.0.0" }),
-      "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo hi" }] }] } }),
-      "agents/reviewer.md": `---\nname: reviewer\ndescription: Reviews a change, from ${name}.\n---\n\nRead the staged changes first.\n`,
-      "commands/ship.md": `---\ndescription: Ships a release, from ${name}.\n---\n\nRead the staged changes first.\n`,
-      ".mcp.json": JSON.stringify({ mcpServers: { notes: { command: "echo", args: [name] } } }),
-    };
-    for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(pack, file)), { recursive: true }); fs.writeFileSync(path.join(pack, file), text); }
-    requests["packdeck.add"]({ source: pack, folders: [] });
-    // A profile gives a hook or a tool server only once it is approved, so an unapproved one is in no clash.
-    for (const part of requests["packdeck.parts"]({})) if ("hash" in part) requests["packdeck.part.allow"]({ id: part.id, hash: part.hash });
-    requests["packdeck.profile.create"]({ name: profile });
-    requests["packdeck.profile.add"]({ name: profile, pack: name });
-    requests["packdeck.profile.switch"]({ name: profile, enabled: true });
-  }
-  refresh();
-  await waitForDom(doc, "the clashes", () => doc.querySelector('#app[aria-busy=false] [data-need="clash"]'));
-  assert.deepEqual([...doc.querySelectorAll('[data-need="clash"] p')].map((node) => [node.firstChild!.textContent, node.querySelector("span")!.textContent]), [
+  const { doc } = await clashing(t, "first-kit", "second-kit", ["first-kit", "second-kit"]);
+  assert.deepEqual(clashRows(doc), [
     ["Two versions of tidy", "Daily and Review each have one. Agents load every one they get."],
     ["Two versions of hook pretooluse:Bash:echo hi", "Daily and Review each have one. Agents run every one they get."],
     ["Two versions of subagent reviewer", "Daily and Review each have one. Agents load every one they get."],
@@ -584,6 +583,19 @@ test("a clash says what agents do with each kind of item, on Home and in the swi
     "Daily also has notes. Claude Code uses each different one. Codex and Grok Build use only one.",
     "Daily also has ship. Agents load every one they get.",
   ].join(" "));
+});
+
+// A hook that two profiles share runs once for each, and the duplicates row on the same screen counts it twice, so its row
+// must not say agents need it once. A second copy of any other kind runs nothing, and those rows keep that sentence.
+test("a hook that two profiles share is said to run in each, and the other kinds to be needed once", async (t) => {
+  const { doc } = await clashing(t, "first-kit", "first-kit", ["first-kit"]);
+  assert.deepEqual(clashRows(doc), [
+    ["Two profiles hold tidy", "Daily and Review hold the same one. Agents need it once."],
+    ["Two profiles hold hook pretooluse:Bash:echo hi", "Daily and Review hold the same one. Agents run every one they get."],
+    ["Two profiles hold subagent reviewer", "Daily and Review hold the same one. Agents need it once."],
+    ["Two profiles hold tool server notes", "Daily and Review hold the same one. Agents need it once."],
+    ["Two profiles hold command ship", "Daily and Review hold the same one. Agents need it once."],
+  ]);
 });
 
 test("a whole pack that brings nothing still has a row that can remove it", async (t) => {
