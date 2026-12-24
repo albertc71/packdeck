@@ -1561,13 +1561,15 @@ export function resolveLocalScriptBytes(
   return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
 }
 
-// The command with each home folder it names written out, so a hook that uses ~ or $HOME compares as one that gives the
-// full path does, and as a pack's hook, whose words Packdeck writes out when it reads them.
+// The command with its apostrophes spelled plainly and each home folder it names written out, so a hook that uses ~ or
+// $HOME compares as one that gives the full path does, and as a pack's hook, whose words Packdeck writes out when it reads
+// them. The live watcher finds the scripts to follow in the same text, or it would miss one the comparison reads.
 export function homeWrittenOut(command: string, home: HomeReader | null | undefined, options?: { posixBlanks?: boolean }): string {
-  if (!home) return command;
-  const words = quotedShellWords(command, options);
+  const plain = plainApostrophes(command);
+  if (!home) return plain;
+  const words = quotedShellWords(plain, options);
   let at = 0;
-  return command.replace(shellWord(options), (word) => home(words, at++) ?? word);
+  return plain.replace(shellWord(options), (word) => home(words, at++) ?? word);
 }
 
 // What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report
@@ -1577,7 +1579,7 @@ export function writtenHookIdentity(
   baseDir: string | null,
   options?: { within?: string; anyLauncher?: boolean; home?: HomeReader | null },
 ): CanonicalIdentity {
-  const target = hook.hookType === "command" ? homeWrittenOut(plainApostrophes(hook.target), options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
+  const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
   const script = hook.hookType !== "command"
     ? null
     : hook.argv

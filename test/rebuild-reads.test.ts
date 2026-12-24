@@ -67,7 +67,8 @@ const HOOKS_TOML: Array<[home: string, file: string]> = [
 ];
 
 // Hooks as people write them, in every agent's settings: a script beside the settings, in the agent's hooks folder, deeper
-// in it, in a folder of the person's own, one not made yet, and a script and a program named through the home folder.
+// in it, in a folder of the person's own, one not made yet, a script and a program named through the home folder, and a
+// script in a folder with an apostrophe in its name.
 function putHooks(home: string, homeOf: (name: string) => string) {
   const scriptsOf = (at: string, name: string) => {
     const scripts = [
@@ -78,8 +79,8 @@ function putHooks(home: string, homeOf: (name: string) => string) {
     return [...scripts, path.join(at, `not-made-${name}.mjs`)];
   };
   // In one file only: each also makes the watcher follow a folder called ~ or $HOME beside the settings.
-  for (const script of ["checks/tilde.mjs", "my scripts/variable.mjs"]) put(path.join(home, script), "process.exit(0);\n");
-  const homeNamed = ["node ~/checks/tilde.mjs", 'node "$HOME/my scripts/variable.mjs" --strict', "~/own-tools/node --check"]
+  for (const script of ["checks/tilde.mjs", "my scripts/variable.mjs", "it's mine/written.mjs"]) put(path.join(home, script), "process.exit(0);\n");
+  const homeNamed = ["node ~/checks/tilde.mjs", 'node "$HOME/my scripts/variable.mjs" --strict', "~/own-tools/node --check", `node '${path.join(home, "it's mine", "written.mjs").replaceAll("'", "'\\''")}'`]
     .map((command) => ({ type: "command", command }));
   for (const [at, file] of HOOKS_JSON) {
     const folder = homeOf(at);
