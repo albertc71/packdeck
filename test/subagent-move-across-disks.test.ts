@@ -797,8 +797,9 @@ for (const on of [false, true]) for (const { copy, call, at, says } of swaps) te
 
 // Intent: the same ruling, on a disk without hard links that keeps a time in steps of 10 ms and rounds it down, as exFAT
 // does. Node hands 0.120 s over as a little less, which is the step before, and hands a time it reads back over as another
-// one, as with 0.123078 s. So touch sets the exact time first. On Windows Packdeck sets no time.
-if (!windows) for (const { fraction, step, kept } of [{ fraction: "123", step: 10, kept: 120 }, { fraction: "120", step: 10, kept: 120 }, { fraction: "123078", step: 0, kept: 123 }]) test(`a subagent in a single file written at 09:30:00.${fraction} moves to a disk ${step ? `that keeps times in steps of ${step} ms` : "without hard links"} and back with its time`, (t) => {
+// one: Node 22 does so with 0.123005 s, later ones with 0.123078 s. So touch sets the exact time first. On Windows Packdeck
+// sets no time.
+if (!windows) for (const { fraction, step, kept } of [{ fraction: "123", step: 10, kept: 120 }, { fraction: "120", step: 10, kept: 120 }, { fraction: "123005", step: 0, kept: 123 }, { fraction: "123078", step: 0, kept: 123 }]) test(`a subagent in a single file written at 09:30:00.${fraction} moves to a disk ${step ? `that keeps times in steps of ${step} ms` : "without hard links"} and back with its time`, (t) => {
   const { homes, file, turn, entries } = single(t);
   const second = Date.UTC(2026, 2, 1, 9, 30), steps = BigInt(step) * 1_000_000n;
   execFileSync("touch", ["-d", `2026-03-01T09:30:00.${fraction}Z`, file]);
