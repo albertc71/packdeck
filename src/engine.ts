@@ -65,7 +65,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { gateFrontMatter, packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { couldNotRead, gateFrontMatter, lostWith, packParts, shownEntries, unlistedFolder, unreadFor, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
@@ -3115,6 +3115,7 @@ export function openEngine(options: EngineOptions) {
         selectedMcpIds: Set<string>;
         selectedAgents: ProfileMember[];
         selectedCommands: ProfileMember[];
+        members: ProfileMember[];
       } | null = null;
       if (profileName !== undefined) {
         const profile = loadProfiles(options.home).find((item) => item.name === profileName);
@@ -3131,7 +3132,7 @@ export function openEngine(options: EngineOptions) {
             .map((member) => member.packId),
         ]);
         chosen = packs.filter((pack) => candidatePackIds.has(pack.id));
-        profileFilter = { wholePackIds, selectedHookIds, selectedMcpIds, selectedAgents, selectedCommands };
+        profileFilter = { wholePackIds, selectedHookIds, selectedMcpIds, selectedAgents, selectedCommands, members: profile.members };
       }
       const approvals = loadApprovals(options.home);
       const inventory: Inventory = new Map();
@@ -3141,6 +3142,13 @@ export function openEngine(options: EngineOptions) {
       const takeovers = discoverTakeovers({ ...options.homes, inactiveAgents: [] }, packs);
       const listed = new Set<string>();
       const allowPackageRunners = packageRunnersAllowed(options.home);
+      // The picked commands and subagents the list shows.
+      const met = new Set<ProfileMember>();
+      const picks = (members: ProfileMember[], matches: (member: ProfileMember) => boolean): boolean => {
+        const picked = members.filter(matches);
+        for (const member of picked) met.add(member);
+        return picked.length > 0;
+      };
       const rows = chosen.flatMap((pack) => {
         const filesRoot = packFilesRoot(options.home, pack.id);
         // An agent can run the pack's own installed plugin, parts included, without any yes given here.
@@ -3149,7 +3157,7 @@ export function openEngine(options: EngineOptions) {
         const read = packParts(filesRoot, pack, inventory, { allowPackageRunners });
         // A folder Packdeck could not list may hold a plugin it cannot show, so the folder is listed in its place.
         const unsearched = read.unsearched.map((folder) => ({ kind: "unsearched" as const, packId: pack.id, folder, reason: `${unlistedFolder(folder)}, so what it holds cannot be shown` }));
-        return [...read.flatMap((parts) => {
+        const partRows = read.flatMap((parts) => {
           const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : parts.servers.filter((part) => profileFilter!.selectedMcpIds.has(part.id));
@@ -3158,7 +3166,8 @@ export function openEngine(options: EngineOptions) {
             : parts.commands.filter((part) => {
                 const cmdName = part.name.replace(/\.md$/i, "");
                 const cmdId = libraryCommandId(pack.id, root, part.file);
-                return profileFilter!.selectedCommands.some(
+                return picks(
+                  profileFilter!.selectedCommands,
                   (member) =>
                     member.packId === pack.id &&
                     (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
@@ -3168,7 +3177,8 @@ export function openEngine(options: EngineOptions) {
             ? parts.agents
             : parts.agents.filter((part) => {
                 const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
-                return profileFilter!.selectedAgents.some(
+                return picks(
+                  profileFilter!.selectedAgents,
                   (member) =>
                     member.packId === pack.id &&
                     (member.memberId === `library:${pack.id}:agent:${part.name}` ||
@@ -3188,7 +3198,14 @@ export function openEngine(options: EngineOptions) {
             loadedBy: PACKDECK_WRITES[part.kind],
           }));
           return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
-        }), ...unsearched];
+        });
+        // A manifest or config it could not read is listed too, unless every part picked that the file may hold is shown.
+        const lost = new Set(profileFilter?.members.filter((member) => member.packId === pack.id && !met.has(member) && !listed.has(member.memberId ?? "")).map(({ kind }) => (kind === "mcp" ? "server" : kind)));
+        const unread = unreadFor(read.unreadConfigs, (kind) => isWhole || lost.has(kind)).map((found) => ({
+          ...(found.is === "folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.place } : { kind: "unread" as const, packId: pack.id, file: found.place }),
+          reason: `${lostWith(found)} cannot be shown; Packdeck ${couldNotRead(found)}`,
+        }));
+        return [...partRows, ...unsearched, ...unread];
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin.
