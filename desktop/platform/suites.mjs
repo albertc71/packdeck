@@ -61,13 +61,17 @@ function category(name, reason, suite, exe, platform, node) {
     // because the hosted controller comes from the base revision and refuses a category it does not know.
     if (win && olderThanFfi(node) && reason === 'this Node.js has no node:ffi') return 'windows-job';
     if (win && !reason && /^(cancelling a Claude Code Send|a Claude Code Send whose output)/.test(name)) return 'posix-group';
-    // A standard Windows account may not make symbolic links.
-    if (win && /^(this computer cannot make links|this account cannot make file links|links cannot be made here)$/.test(reason)) return 'links';
+    // A standard Windows account may not make links to files, and Packdeck compares a hook's program there by its written
+    // path, through no linked folder.
+    if (win && /^(this computer cannot make links|this account cannot make file links|links cannot be made here|Links to files need a right that Windows accounts lack by default\.|Packdeck follows no folder link on Windows)$/.test(reason)) return 'links';
+    // chmod closes no folder on Windows. Elsewhere this reason means that the tests run as root, which stays refused.
+    if (win && reason === 'needs a folder its owner cannot write to') return 'posix';
   }
   // The offline boundary offers no session bus and no PyGObject.
   if (platform === 'linux' && suite === 'e2e' && name.startsWith('PACK-586 kept in the tray') && reason === 'needs dbus-daemon and python3 with PyGObject') return 'disconnected';
   if (platform !== 'linux' && (reason ? linuxReasons.has(reason) : linuxOnly.has(name))) return 'linux-only';
   if (win && !reason && posixOnly.has(name)) return 'posix';
+  if (win && reason === 'Windows lets a path pass through a folder it may not list') return 'posix';
   if (!win && /^(only Windows|folder owners apart|the job launcher runs only on Windows|jobs exist only on Windows|Git's read-only object)/.test(reason)) return 'windows';
   if (win && /^(Windows (has no|reads no|finds only)|a Windows console|the watcher runs only|the (slow git|stuck git|login shell)|POSIX (stand-in|executable search|access bits)|needs macOS or Linux|needs script\(1\)|the [\d.]+ personal command has no native Windows launcher)/.test(reason)) return 'posix';
 }

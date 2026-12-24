@@ -74,6 +74,8 @@ test('Linux accepts only the matching OS and source-only skips, and missing tool
       'ok 605 - Linux account reads tolerate competing lock claims but not shared permissions # SKIP',
       'ok 701 - restore writes nothing through a settings file that became a link # SKIP this account cannot make file links',
       'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',
+      'ok 560 - a plugin that cannot be taken out of the marketplace stays whole and named, and the next try removes it # SKIP needs a folder its owner cannot write to',
+      "ok 5 - an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again # SKIP Windows lets a path pass through a folder it may not list",
     ],
   };
   for (const { target, suite, pass, exe } of suites) {
@@ -96,6 +98,9 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
       'ok 655 - the Organizer leaves a skill out of the audit when its folder cannot be fingerprinted completely, and an Improve refuses a skill with a link # SKIP this computer cannot make links',
       'ok 701 - restore writes nothing through a settings file that became a link # SKIP this account cannot make file links',
       "ok 433 - a plugins folder that is a dangling link keeps the copy's settings and record on restore # SKIP links cannot be made here",
+      'ok 1290 - a published SKILL.md that is a link to itself is named, and packdeck dedupe still reports # SKIP Links to files need a right that Windows accounts lack by default.',
+      "ok 1010 - a plugin that holds one hook twice, as an earlier version wrote two packs' spellings of one program or of every tool, is listed until --fix # SKIP Packdeck follows no folder link on Windows",
+      'ok 560 - a plugin that cannot be taken out of the marketplace stays whole and named, and the next try removes it # SKIP needs a folder its owner cannot write to',
     ],
     any: [
       'ok 41 - PACK-586 kept in the tray, a confirmed profile switches with no window, a changed one opens its preview, and an idle app stops its engine # SKIP the tray test runs only on Linux',
@@ -109,6 +114,7 @@ test('Windows accepts only its POSIX-only, Linux-only and source-only skips, nev
       'ok 1349 - the Xvfb launcher leaves every other display and its clients alone and picks a free number # SKIP the Xvfb launcher runs only on Linux',
       "ok 9 - a launch that stalls before its debugging port opens names what Electron's main thread waits on # SKIP the report reads Linux's /proc",
       "ok 46 - after the engine stops, and after changes that do not fit, the panel gets the whole library as it is on disk # SKIP records in a built file of the unpacked app, and finds the engine's process in /proc",
+      "ok 5 - an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again # SKIP Windows lets a path pass through a folder it may not list",
       'ok 40 - local view approval, explicit open and CLI withdrawal # SKIP',
     ],
     package: [
@@ -173,6 +179,9 @@ test('macOS accepts only its Windows-only, Linux-only, volume-case and source-on
       "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
       'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',
       'ok 502 - a command record holding a file Packdeck did not write outlasts its command # SKIP the watcher runs only on macOS and Linux',
+      'ok 701 - restore writes nothing through a settings file that became a link # SKIP this account cannot make file links',
+      'ok 560 - a plugin that cannot be taken out of the marketplace stays whole and named, and the next try removes it # SKIP needs a folder its owner cannot write to',
+      "ok 5 - an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again # SKIP Windows lets a path pass through a folder it may not list",
     ],
   };
   for (const { target, suite, pass } of suites) {
