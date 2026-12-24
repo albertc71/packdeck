@@ -141,7 +141,8 @@ test("a refused server and a wrong approval stop only themselves in a set", (t) 
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(root, ".claude.json"), "utf8")).mcpServers), ["postgres", "sentry"]);
 });
 
-// Intent: PACK-863 - a server is switched for the agent named only, or not at all. A library server's yes counts for every agent.
+// Intent: a fixed bug - mcp on and off passed over the agent named. A server is switched for that agent only, or not at all.
+// A library server's yes counts for every agent.
 test("a library server named with one agent keeps its yes as it is, alone and in a set", (t) => {
   const root = scratchFolder(t, "packdeck-mcp-set-");
   setUp(root);
