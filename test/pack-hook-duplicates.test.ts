@@ -506,8 +506,9 @@ function settingsOf({ homes }: Pick<ReturnType<typeof open>, "homes">, owner: Ag
 }
 
 // For the list the intent is that it marks a pack hook as the report does when the settings name its installed program by
-// the full path or through a linked folder, or when only one of the two gives every tool as *.
-test("bounded check: packdeck dedupe lists a pack's hook once for each copy an agent loads beyond the first, and the Hooks list marks it where the settings hold a copy (4 agents' settings, 5 sets of plugins, 8 ways to spell the settings hook, 7 hooks)", (t) => {
+// the full path or through a linked folder, when only one of the two gives every tool as *, or when Antigravity's settings
+// name the tool as Antigravity does, and that a tool named as another agent does is not the pack's.
+test("bounded check: packdeck dedupe lists a pack's hook once for each copy an agent loads beyond the first, and the Hooks list marks it where the settings hold a copy (4 agents' settings, 5 sets of plugins, 9 ways to spell the settings hook, 7 hooks)", (t) => {
   const own = (s: ReturnType<typeof open>, file: string) => path.join(s.homes.userHome!, "my hooks", file);
   // The word that starts each settings hook. The other program has the same bytes, so only its name tells it apart.
   const program = (name: string, other: string) => (s: ReturnType<typeof open>, way: string) => {
@@ -529,7 +530,7 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
     { matcher: "WebFetch", agy: "read_url_content", pack: `echo -f "${ROOT}/list.txt"`, starts: () => "", rest: () => "" },
   ];
   // Whether the settings hook is the pack's own hook, spelled this way.
-  const ways: Record<string, boolean> = { "bare name": true, "full path": true, "linked folder": true, "another program": false, "one more argument": false, "another matcher": false, "another event": false, "no settings hook": false };
+  const ways: Record<string, boolean> = { "bare name": true, "full path": true, "linked folder": true, "another program": false, "one more argument": false, "another matcher": false, "another agent's tool name": false, "another event": false, "no settings hook": false };
   // How many plugins with the pack's hooks each agent loads.
   const sets: { profiles: string[]; disabledInGrok?: string; copiesInAntigravity?: true; loads: Record<Agent, number> }[] = [
     { profiles: ["Work"], loads: { claude: 1, codex: 1, antigravity: 0, grok: 1 } },
@@ -556,36 +557,84 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
     if (disabledInGrok) write(path.join(s.homes.grok, "config.toml"), `[plugins]\ndisabled = ["${disabledInGrok}"]\n`);
     if (copiesInAntigravity) for (const name of profiles) fs.cpSync(path.join(s.plugin, "..", `pd-${name.toLowerCase()}`), path.join(s.homes.gemini, "plugins", `pd-${name.toLowerCase()}`), { recursive: true });
     const settings = settingsOf(s, owner);
-    for (const [way, same] of Object.entries(ways)) {
+    for (const [way, sameWay] of Object.entries(ways)) {
       // Packdeck follows no folder link on Windows, where looking up a share that is away can take minutes.
       if (way === "linked folder" && process.platform === "win32") continue;
-      settings(way === "no settings hook" ? [] : rows.filter(({ pack }) => !pack.includes("list.txt")).map(({ matcher, own = matcher, agy, starts, rest }) => ({
+      const swapped = way === "another agent's tool name";
+      // Two of the settings hooks start one script, so with one matcher they would be the same hook.
+      const named = ({ matcher, own = matcher, agy }: (typeof rows)[number], index: number) => way === "another matcher" ? `Other${index}` : own === matcher && (owner === "antigravity") !== swapped ? agy : own;
+      // Every tool is written alike for every agent.
+      const isSame = ({ matcher, own = matcher, pack }: (typeof rows)[number]) => !pack.includes("list.txt") && (sameWay || (swapped && own !== matcher));
+      settings(way === "no settings hook" ? [] : rows.filter(({ pack }) => !pack.includes("list.txt")).map((row, index) => ({ ...row, matcher: named(row, index) })).map(({ matcher, starts, rest }) => ({
         event: way === "another event" ? "PostToolUse" : "PreToolUse",
-        matcher: way === "another matcher" ? "Other" : owner === "antigravity" && own === matcher ? agy : own,
+        matcher,
         command: `${starts(s, way)}${rest(s)}${way === "one more argument" ? " more" : ""}`,
       })));
       const listed = s.panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, items }) => `${harness} ${items[1].hookMeta!.matcher}`).sort();
-      const wanted = AGENTS.flatMap((agent) => rows.flatMap(({ matcher, agy, pack, leftOut }) => {
-        const copies = (leftOut?.includes(agent) ? 0 : loads[agent]) + (same && !pack.includes("list.txt") && READ_BY[owner].includes(agent) ? 1 : 0);
+      const wanted = AGENTS.flatMap((agent) => rows.flatMap((row) => {
+        const { matcher, agy, leftOut } = row;
+        const copies = (leftOut?.includes(agent) ? 0 : loads[agent]) + (isSame(row) && READ_BY[owner].includes(agent) ? 1 : 0);
         checked++;
         return Array.from({ length: Math.max(0, copies - 1) }, () => `${agent} ${agent === "antigravity" ? agy : matcher}`);
       })).sort();
       const where = `${owner}'s settings, ${way}; ${JSON.stringify({ profiles, disabledInGrok, copiesInAntigravity })}`;
       assert.deepEqual(listed, wanted, where);
       const all = s.panel["packdeck.hooks.list"]({}), packs = all.filter((hook) => hook.sourceKind === "library"), mine = all.filter((hook) => hook.sourceKind === "installed");
-      for (const { matcher, own = matcher, pack, leftOut, anyProgram } of rows) {
-        // The list compares Antigravity's settings by Claude Code's tool names, so only a hook for every tool pairs there.
-        if (owner === "antigravity" && own === matcher) continue;
-        const holds = (same || (anyProgram && way === "another program")) && !pack.includes("list.txt") ? READ_BY[owner] : [];
+      let twiceInSettings = 0;
+      for (const [index, row] of rows.entries()) {
+        const { matcher, pack, leftOut, anyProgram } = row;
+        const holds = isSame(row) || (anyProgram && way === "another program") ? READ_BY[owner] : [];
         const twice = holds.filter((agent) => loads[agent] > 0 && !leftOut?.includes(agent));
         const marks = (hooks: typeof packs) => hooks.map(({ duplicateStatus: { status, harnesses } }) => [status, harnesses]);
         assert.deepEqual(marks(packs.filter((hook) => hook.matcher === matcher)), [twice.length > 0 ? ["active-duplicate", twice] : holds.length > 0 ? ["inactive-duplicate", holds] : ["unique", undefined]], `the pack's ${pack}: ${where}`);
-        if (holds.length > 0) assert.deepEqual(marks(mine.filter((hook) => hook.matcher === own)), [twice.length > 0 ? ["active-duplicate", twice] : ["unique", undefined]], `the settings' copy of ${pack}: ${where}`);
+        if (holds.length > 0) assert.deepEqual(marks(mine.filter((hook) => hook.matcher === named(row, index))), [twice.length > 0 ? ["active-duplicate", twice] : ["unique", undefined]], `the settings' copy of ${pack}: ${where}`);
+        if (twice.length > 0) twiceInSettings++;
         marked++;
       }
+      assert.equal(mine.filter(({ duplicateStatus }) => duplicateStatus.status !== "unique").length, twiceInSettings, `the settings hooks marked: ${where}`);
     }
   }
-  assert.deepEqual([checked, marked], process.platform === "win32" ? [3360, 700] : [4480, 920]);
+  assert.deepEqual([checked, marked], process.platform === "win32" ? [3840, 960] : [5040, 1260]);
+});
+
+// Intent: beside Antigravity's settings the list compares a pack's hook by Antigravity's own tool names, as packdeck dedupe
+// does with a copy installed there. Rule: a settings hook there is the pack's hook exactly when its matcher is the one
+// Packdeck writes for Antigravity. The settings are given the matchers in that copy, not ones a table here repeats.
+test("bounded check: a hook in Antigravity's settings is the pack's hook exactly when it names the tools as Packdeck writes them for Antigravity (every one or two of 10 tools, both ways to name every tool, 2 ways to name the tools, with and without a copy in Antigravity)", (t) => {
+  const { homes, plugin, panel, add, allowAll, profileOn } = open(t);
+  // Packdeck knows no Antigravity name for the last one, so it writes Antigravity no hook that names it.
+  const tools = ["Bash", "Edit", "MultiEdit", "Write", "Read", "Grep", "Glob", "WebFetch", "Task", "NotebookEdit"];
+  const matchers = ["", "*", ...tools, ...tools.flatMap((first, index) => tools.slice(index + 1).map((second) => `${first}|${second}`))];
+  add("guard", matchers.map((matcher, index) => ({ matcher, command: `echo hook${index}` })));
+  allowAll();
+  profileOn();
+  const copy = path.join(homes.gemini, "plugins", "pd-work");
+  fs.cpSync(plugin, copy, { recursive: true });
+  const written = new Map<string, string>();
+  for (const { PreToolUse } of Object.values(JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"))) as { PreToolUse: { matcher?: string; hooks: { command: string }[] }[] }[]) for (const { matcher = "", hooks } of PreToolUse) written.set(hooks[0].command.split(" ").at(-1)!, matcher);
+  const known = (matcher: string) => !matcher.includes("NotebookEdit");
+  const wordsOf = (keep: (matcher: string) => boolean) => matchers.flatMap((matcher, index) => (keep(matcher) ? [`hook${index}`] : [])).sort();
+  assert.deepEqual([...written.keys()].sort(), wordsOf(known));
+  const word = (text: string) => text.split(" ").at(-1)!;
+  let checked = 0;
+  for (const held of [true, false]) {
+    if (!held) fs.rmSync(copy, { recursive: true });
+    for (const [names, matcherOf, same] of [
+      ["as Antigravity does", (matcher: string, index: number) => written.get(`hook${index}`) ?? matcher, wordsOf(known)],
+      ["as Claude Code does", (matcher: string) => matcher, wordsOf((matcher) => matcher === "" || matcher === "*")],
+    ] as const) {
+      write(path.join(homes.gemini, "hooks.json"), declared(matchers.map((matcher, index) => ({ matcher: matcherOf(matcher, index), command: `echo hook${index}` }))));
+      const where = `the settings name the tools ${names}, ${held ? "with" : "without"} a copy in Antigravity`;
+      const all = panel["packdeck.hooks.list"]({});
+      const marks = (kind: "installed" | "library") => all.filter(({ sourceKind }) => sourceKind === kind).map(({ command, duplicateStatus: { status, harnesses } }) => `${word(command!)} ${[status, ...(harnesses ?? [])].join(" ")}`).sort();
+      const wanted = (status: string | null) => matchers.map((_, index) => `hook${index} ${status && same.includes(`hook${index}`) ? `${status} antigravity` : "unique"}`).sort();
+      assert.deepEqual(marks("library"), wanted(held ? "active-duplicate" : "inactive-duplicate"), `the pack's hooks: ${where}`);
+      assert.deepEqual(marks("installed"), wanted(held ? "active-duplicate" : null), `the settings hooks: ${where}`);
+      assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, items }) => `${harness} ${word(items[1].hookMeta!.target)}`).sort(), held ? same.map((item) => `antigravity ${item}`) : [], `packdeck dedupe: ${where}`);
+      checked += matchers.length;
+    }
+  }
+  assert.equal(checked, 2 * 2 * (2 + 10 + 45));
 });
 
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
