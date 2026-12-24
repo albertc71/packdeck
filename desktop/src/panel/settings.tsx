@@ -238,7 +238,7 @@ function CommandLineTool() {
           </div>
         ) : null}
         {status && status.platform === "win32" && status.state === "installed" && status.addedToUserPath && status.inPath ? (
-          <p className="border-t px-3.5 py-2.5 text-xs text-muted-foreground">Added to your Windows user PATH. Remove command undoes this entry.</p>
+          <p className="border-t px-3.5 py-2.5 text-xs text-muted-foreground">Added to your Windows user PATH. New terminals are sure to find it once you sign in to Windows again. Remove command undoes this entry.</p>
         ) : null}
         {error ? (
           <p className="border-t px-3.5 py-2.5 text-xs text-destructive-foreground [overflow-wrap:anywhere]" role="alert" data-testid="cli-shim-error">{error}</p>

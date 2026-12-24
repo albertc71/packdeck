@@ -137,10 +137,12 @@ export interface PrivacyHooks {
   descriptor?: (target: string, sddl: string) => string;
 }
 
-// The owner and access list of each Windows file or folder are read through PowerShell, since icacls cannot show an
-// owner. One check's files and folders go in one request, one per line, each with its kind.
+// The owner and access list of each Windows file or folder are read through PowerShell's Get-Acl, since icacls cannot
+// show an owner and a PowerShell that Windows limits (Constrained Language Mode) refuses .NET calls. One check's files
+// and folders go in one request, one path per line; one that is gone fails here with its own error.
 function windowsListing(targets: string[]): string {
-  return targets.map((target) => `${fs.lstatSync(target).isDirectory() ? "Directory" : "File"}|${target}`).join("\n");
+  for (const target of targets) fs.lstatSync(target);
+  return targets.join("\n");
 }
 
 const powershell = () => system32("WindowsPowerShell\\v1.0\\powershell");
@@ -148,7 +150,7 @@ const powershell = () => system32("WindowsPowerShell\\v1.0\\powershell");
 // A synchronous check cannot wait on the shared reader below, so it starts PowerShell for itself. The paths go
 // through the environment, never the command line, so no path can be read as PowerShell.
 function windowsDescriptorCommand(targets: string[]) {
-  const script = "$ErrorActionPreference = 'Stop'; foreach ($line in $env:PACKDECK_SECURITY_PATHS -split [char]10) { $kind, $target = $line -split '\\|', 2; (New-Object \"System.Security.AccessControl.$($kind)Security\" -ArgumentList $target, 'Owner, Access').GetSecurityDescriptorSddlForm('Owner, Access') }";
+  const script = "$ErrorActionPreference = 'Stop'; foreach ($target in $env:PACKDECK_SECURITY_PATHS -split \"`n\") { (Get-Acl -LiteralPath $target).Sddl }";
   return {
     file: powershell(),
     args: ["-NoProfile", "-NonInteractive", "-Command", script],
@@ -158,18 +160,22 @@ function windowsDescriptorCommand(targets: string[]) {
 
 // A PowerShell start can take two seconds, and Ask checks its private files several times for every press, so the
 // asynchronous checks of a process share one PowerShell, which reads each request's owners and access lists as the
-// files stand when it reads them. A request reaches it as a line on its input, its number and then its text in base64,
-// never as code, and the answer repeats the number; an unknown kind or any error fails the whole request.
+// files stand when it reads them. A request reaches it as a line of JSON on its input, never as code, and the answer
+// repeats its number; any error fails the whole request.
 export const READER_IDLE_MS = 10_000;
-const readerScript = "$ErrorActionPreference = 'Stop'; while ($null -ne ($line = [Console]::In.ReadLine())) { $number, $request = $line -split ' ', 2; $reply = try { foreach ($item in [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($request)) -split [char]10) { $kind, $target = $item -split '\\|', 2; if ($kind -cne 'File' -and $kind -cne 'Directory') { throw 'unknown kind' }; (New-Object \"System.Security.AccessControl.$($kind)Security\" -ArgumentList $target, 'Owner, Access').GetSecurityDescriptorSddlForm('Owner, Access') }; \"END $number\" } catch { \"FAILED $number\" }; [Console]::Out.Write((@($reply) -join [char]10) + [char]10); [Console]::Out.Flush() }";
+const readerScript = "$ErrorActionPreference = 'Stop'; $input | ForEach-Object { $request = $_ | ConvertFrom-Json; try { foreach ($target in $request.text -split \"`n\") { (Get-Acl -LiteralPath $target).Sddl }; \"END $($request.id)\" } catch { \"FAILED $($request.id)\" } }";
 const windowsReader = descriptorReader(() => ({
   file: powershell(),
   args: ["-NoProfile", "-NonInteractive", "-Command", readerScript],
   env: { SystemRoot: process.env.SystemRoot },
 }), { timeoutMs: CHECK_TIMEOUT_MS, idleMs: READER_IDLE_MS });
 
+// Get-Acl always names the file's primary group between its owner and its access list. The group grants nothing by
+// itself, so it is left out before the rest is judged.
 function windowsDescriptorLines(targets: string[], output: string, hooks?: PrivacyHooks): string[] {
-  const lines = output.split(/\r?\n/).filter((line) => line.startsWith("O:"));
+  const account = "(?:S-1-[0-9-]+|[A-Z]{2})";
+  const group = new RegExp(`^(O:${account})G:${account}(?=D:)`);
+  const lines = output.split(/\r?\n/).filter((line) => line.startsWith("O:")).map((line) => line.replace(group, "$1"));
   if (lines.length !== targets.length) return [];
   return hooks?.descriptor ? lines.map((sddl, index) => hooks.descriptor!(targets[index], sddl)) : lines;
 }

@@ -85,7 +85,7 @@ Access:
 - It refuses to read or save accounts in a folder or file another user may open, including through a macOS access entry, or, on Windows, in a folder or file another account owns.
 - It checks the folder and any saved account files before a sign-in starts, and checks the new account file again before writing to it. So on Windows a sign-in can still be refused at that last step in a folder that does not pass its access on to new files.
 - It does not change the access of a folder it finds.
-- On Windows it reads owners and access lists with Windows PowerShell. Each Packdeck process keeps one running for most of these checks, from its first check until 10 seconds after its last or until that process ends. Each check still reads the folder and files as they stand at that moment.
+- On Windows it reads owners and access lists with Windows PowerShell, also where an organisation limits it. Each Packdeck process keeps one running for most of these checks, from its first check until 10 seconds after its last or until that process ends. Each check still reads the folder and files as they stand at that moment.
 
 ## The Antigravity route
 
@@ -153,4 +153,4 @@ Each `claude` run is held together with what it starts, in a job object on Windo
 - When `claude` exits, Packdeck ends whatever it left running in the job or group.
 - Ctrl+C, `packdeck cancel <draft-id>` or the Send's time limit ends `claude` and everything in its job or group.
 - A run finishes only once the job or group is empty and its output has closed. If Packdeck cannot confirm both, for example because a program outside the group still holds the output open, the run fails with an error saying so, nothing is applied, and the desktop app shows that error before it quits.
-- On Windows each run starts Windows PowerShell to hold the job, which adds a second or two.
+- On Windows each run starts a launcher to hold the job: Node.js 26.1 or newer, or Windows PowerShell, which adds a second or two. [Windows PCs that limit PowerShell](agent-commands.md#windows-pcs-that-limit-powershell) says which.

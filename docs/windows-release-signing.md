@@ -11,6 +11,17 @@ The protected Windows release workflow is intended for SignPath Foundation after
 
 The workflow signs the application and allowlisted owned DLLs after its six Electron fuses and embedded ASAR integrity are checked. It signs the generated NSIS uninstaller next and the final installer last. The explicit allowlist names those three Packdeck executables; [desktop/signpath-owned-dlls.json](../desktop/signpath-owned-dlls.json) lists owned DLLs by package-relative path and is currently empty. A change adding an owned DLL must list it and add coverage before that DLL can be released. Unlisted signing targets stop the build. Electron DLLs and other third-party binaries must never be added to the allowlist.
 
+`resources/node/node.exe` is Node.js's own program, signed by the OpenJS Foundation. The workflow never signs it, and stops unless its SHA-256 is the one in [desktop/node-windows.json](../desktop/node-windows.json) in the installed app and in the ZIP.
+
 Both targets use the same application signing result, so the ZIP adds no fourth signing request. SignTool checks the signed output for a trusted publisher, SHA-256 and an RFC 3161 timestamp. The workflow rejects warnings, a tampered installer and an unsigned input. It extracts the ZIP into a disposable directory and checks its app and listed owned DLLs against the signing results, including their signatures. It also installs the candidate in a disposable directory and checks its app, listed owned DLLs and uninstaller. It writes both deliverable hashes to `SHA256SUMS` only after verification. A SignPath rejection, missing SDK, unexpected output, or failed verification stops the workflow rather than producing an unsigned substitute.
 
 The first real signed release still needs a separate networked Windows download check for both distribution forms. A valid signature does not itself guarantee a SmartScreen or Smart App Control result.
+
+## Moving the bundled Node.js
+
+A Node.js security release reaches people using the Windows app only through a new Packdeck release. To move to one:
+
+1. Download `node-v<version>-win-x64.zip` and `SHASUMS256.txt` from `https://nodejs.org/dist/v<version>/`, and check the signature on the sums as [Node.js describes](https://github.com/nodejs/node#verifying-binaries). The version must be 26.1 or newer and offer `node:ffi`.
+2. Put the version in `desktop/node-windows.json`, the ZIP's line from the sums as `archiveSha256`, and the line for `win-x64/node.exe` as `executableSha256`.
+3. Update the version in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+4. Prepare a new Windows cache with `--broad` and run the packaged app checks in [platform-checks.md](platform-checks.md).

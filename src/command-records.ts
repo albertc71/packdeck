@@ -1,7 +1,7 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { PackdeckError } from "./store.ts";
+import { jobState, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 
 // Every agent command Packdeck starts has a folder here until Packdeck confirms that the command and every program
 // it started have stopped. A folder outlives a Packdeck that was stopped or could not confirm that, so a later
@@ -143,27 +143,6 @@ function groupRunning(record: string): boolean {
   }
 }
 
-// Exits 0 when the named job is gone. While the launcher lives it holds the job, which ends with it. A Local job name
-// is looked up only in this Windows session, so a job a launcher started in another session cannot be checked.
-const jobCheck = `$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
-using System;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
-public static class PackdeckJobCheck {
-  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  static extern IntPtr OpenJobObject(int access, bool inherit, string name);
-  public static int Active(string name, string session) {
-    if (session != "" && session != Process.GetCurrentProcess().SessionId.ToString()) return 1;
-    // JOB_OBJECT_QUERY. A job is gone once no handle and no process holds it: ERROR_FILE_NOT_FOUND.
-    IntPtr job = OpenJobObject(4, false, name);
-    return job == IntPtr.Zero && Marshal.GetLastWin32Error() == 2 ? 0 : 1;
-  }
-}
-'@
-exit [PackdeckJobCheck]::Active($env:PACKDECK_JOB_NAME, $env:PACKDECK_JOB_SESSION)
-`;
-
 function jobRunning(record: string): boolean {
   let name: string;
   try {
@@ -185,11 +164,15 @@ function jobRunning(record: string): boolean {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-  const check = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobCheck, "utf16le").toString("base64")], {
-    stdio: "ignore",
-    env: { ...process.env, PACKDECK_JOB_NAME: name, PACKDECK_JOB_SESSION: session },
-    timeout: 60_000,
-  });
-  return check.status !== 0;
+  const state = jobState(name, session);
+  if (state !== "limited") return state === "unconfirmed";
+  // PowerShell cannot look for the job, but a record that shows its command never ran needs no look: its launcher said
+  // it started nothing, or the record was moved before the launcher could write "started".
+  if (session === "" && (record.endsWith("-claimed") || startedNothing(record))) return false;
+  throw new PackdeckError(`Packdeck could not check whether an agent command an earlier Packdeck started is still running, so it stopped before reading or changing settings. ${powershellLimitedNote()}`);
+}
+
+function startedNothing(record: string): boolean {
+  const result = path.join(record, "result");
+  return exists(result) && fs.readFileSync(result, "utf8") === POWERSHELL_LIMITED;
 }

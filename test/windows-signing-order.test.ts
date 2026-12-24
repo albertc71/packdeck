@@ -40,6 +40,9 @@ test('Windows signing accepts only the next allowlisted executable and skips kno
     for (const dll of ['d3dcompiler_47.dll', 'dxcompiler.dll', 'electron_wer.dll', 'ffmpeg.dll', 'vk_swiftshader.dll', 'vulkan-1.dll']) {
       assert.equal(classify(path.join(output, 'win-unpacked', dll), output, '0.2.0', next), 'skip');
     }
+    // The app carries Node.js's own signed program, which must keep that signature.
+    assert.equal(classify(path.join(output, 'win-unpacked', 'resources', 'node', 'node.exe'), output, '0.2.0', next), 'skip');
+    assert.throws(() => classify(path.join(output, 'win-unpacked', 'resources', 'node', 'other.exe'), output, '0.2.0', next), /Unlisted/);
     assert.throws(() => classify(path.join(output, 'Packdeck-0.2.0-win.zip'), output, '0.2.0', next), /Unlisted/);
     assert.throws(() => classify(path.join(output, 'win-unpacked', 'other.dll'), output, '0.2.0', next), /Unlisted/);
     assert.throws(() => classify(path.join(tmpdir(), 'elevate-staging-abcd', 'resources', 'elevate.exe'), output, '0.2.0', next), /Unlisted/);

@@ -12,6 +12,7 @@ import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
 import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
 import {
@@ -3816,198 +3817,6 @@ function emptyGroup(leader: number, deadline: number, command: string, home: str
   return !killedAt;
 }
 
-// Windows has no process groups, so the command runs in a job object. It starts suspended and joins the job
-// before it runs; every program it starts joins the job too and cannot leave it. The launcher waits until the job
-// holds no process, and at the time limit ends the whole job and waits for that. The job also ends if the launcher
-// itself is stopped. Packdeck tracks nothing by process id. The job is named, so a later Packdeck can tell whether
-// it still holds a program, and the launcher writes how the command ended to a file only once that is confirmed:
-// "exited", "stopped" at the time limit or on a cancel, or "not-started", also when the cancel marker was already
-// there at the check just before the command would be let run. A launcher that ends any other way confirms nothing.
-export const jobLauncher = `$ErrorActionPreference = 'Stop'
-# Progress records would reach the command's error output, which Packdeck reads.
-$ProgressPreference = 'SilentlyContinue'
-$line = $env:PACKDECK_JOB_LINE
-$limit = [uint32]$env:PACKDECK_JOB_LIMIT
-$name = $env:PACKDECK_JOB_NAME
-$result = $env:PACKDECK_JOB_RESULT
-$cancel = $env:PACKDECK_JOB_CANCEL
-$endWithCommand = $env:PACKDECK_JOB_END_WITH_COMMAND -eq '1'
-$record = [IO.Path]::GetDirectoryName($result)
-foreach ($key in 'PACKDECK_JOB_LINE', 'PACKDECK_JOB_LIMIT', 'PACKDECK_JOB_NAME', 'PACKDECK_JOB_RESULT', 'PACKDECK_JOB_CANCEL', 'PACKDECK_JOB_END_WITH_COMMAND') {
-  [Environment]::SetEnvironmentVariable($key, $null)
-}
-try {
-Add-Type -TypeDefinition @'
-using System;
-using System.ComponentModel;
-using System.Diagnostics;
-using System.IO;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
-public static class PackdeckJob {
-  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-  struct StartupInfo {
-    public int cb; public string reserved, desktop, title;
-    public int x, y, width, height, columns, rows, fill, flags;
-    public short show, reserved2; public IntPtr reserved3, input, output, error;
-  }
-  [StructLayout(LayoutKind.Sequential)]
-  struct ProcessInfo { public IntPtr process, thread; public int processId, threadId; }
-  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  static extern bool CreateProcess(string application, StringBuilder line, IntPtr processAttributes, IntPtr threadAttributes, bool inheritHandles, int flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInfo info);
-  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-  static extern IntPtr CreateJobObject(IntPtr attributes, string name);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  static extern bool TerminateJobObject(IntPtr job, uint code);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  static extern bool TerminateProcess(IntPtr process, uint code);
-  [DllImport("kernel32.dll", SetLastError = true)]
-  static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
-  [DllImport("kernel32.dll")] static extern uint ResumeThread(IntPtr thread);
-  [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
-  [DllImport("kernel32.dll")] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
-  [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int which);
-
-  // 0 when the job emptied by itself, 1 when it was ended at the time limit and emptied, 2 when it did not empty.
-  public static int Outcome;
-  // True from the command's start until the launcher confirms it and everything it started have stopped.
-  public static bool Running;
-  // True when a cancel came before the command ran any of its own code.
-  public static bool NeverRan;
-
-  static bool Empty(IntPtr job, IntPtr accounting) {
-    // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION (class 1) holds ActiveProcesses at byte 40.
-    if (!QueryInformationJobObject(job, 1, accounting, 48, IntPtr.Zero)) throw new Win32Exception();
-    return Marshal.ReadInt32(accounting, 40) == 0;
-  }
-
-  // cancel, when set, names a file whose appearance ends the whole job; endWithCommand ends whatever the command
-  // left running as soon as the command itself exits. Settings commands set neither.
-  public static int Run(string line, uint limit, string name, string record, string cancel, bool endWithCommand) {
-    if (string.IsNullOrEmpty(cancel)) cancel = null;
-    Stopwatch clock = Stopwatch.StartNew();
-    IntPtr job = CreateJobObject(IntPtr.Zero, name);
-    if (job == IntPtr.Zero) throw new Win32Exception();
-    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION (class 9): LimitFlags at byte 16, KILL_ON_JOB_CLOSE, so a stopped
-    // launcher takes the job with it.
-    int size = IntPtr.Size == 8 ? 144 : 112;
-    IntPtr limits = Marshal.AllocHGlobal(size);
-    for (int offset = 0; offset < size; offset += 4) Marshal.WriteInt32(limits, offset, 0);
-    Marshal.WriteInt32(limits, 16, 0x2000);
-    if (!SetInformationJobObject(job, 9, limits, size)) throw new Win32Exception();
-    StartupInfo startup = new StartupInfo();
-    startup.cb = Marshal.SizeOf(startup);
-    startup.flags = 0x100; // STARTF_USESTDHANDLES: the command writes to the pipes Packdeck reads.
-    startup.input = GetStdHandle(-10);
-    startup.output = GetStdHandle(-11);
-    startup.error = GetStdHandle(-12);
-    ProcessInfo info;
-    // CREATE_SUSPENDED, so the command cannot start a program before it is in the job.
-    if (!CreateProcess(null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, true, 0x4, IntPtr.Zero, null, ref startup, out info)) throw new Win32Exception();
-    Running = true;
-    if (!AssignProcessToJobObject(job, info.process)) {
-      int error = Marshal.GetLastWin32Error();
-      // Still suspended, so it started nothing; it has stopped once its exit is seen.
-      if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
-      throw new Win32Exception(error);
-    }
-    // "started" tells a later Packdeck the command ran. A later Packdeck moves the record of a launcher whose job
-    // it does not find, and then "started" cannot be written, so the command never runs; once the job exists, a
-    // later Packdeck refuses.
-    try {
-      // With the launcher's session, the only one where a later Packdeck can find its job.
-      File.WriteAllText(Path.Combine(record, "started"), Process.GetCurrentProcess().SessionId.ToString());
-    } catch {
-      if (TerminateProcess(info.process, 1) && WaitForSingleObject(info.process, 10000) == 0) Running = false;
-      throw;
-    }
-    // This check acts only on a cancel marker present when it runs. Packdeck's cancel is a file it never removes,
-    // so a marker written earlier, even while PowerShell was still starting, is still here, and the command stays
-    // suspended without running any of its own code; the wait below then ends the job. A marker written after
-    // this check, even before ResumeThread, does not stop the command from running; the wait below acts on it and
-    // ends the job.
-    if (cancel != null && File.Exists(cancel)) NeverRan = true;
-    else ResumeThread(info.thread);
-    IntPtr accounting = Marshal.AllocHGlobal(48);
-    uint code = 1;
-    bool exited;
-    if (cancel == null) {
-      exited = WaitForSingleObject(info.process, limit) == 0;
-    } else {
-      exited = false;
-      while (clock.ElapsedMilliseconds < limit && !File.Exists(cancel)) {
-        if (WaitForSingleObject(info.process, 50) == 0) { exited = true; break; }
-      }
-    }
-    if (exited && endWithCommand) {
-      GetExitCodeProcess(info.process, out code);
-      TerminateJobObject(job, 1);
-      for (int waited = 0; waited <= 10000; waited += 50) {
-        if (Empty(job, accounting)) {
-          Running = false;
-          return unchecked((int)code);
-        }
-        Thread.Sleep(50);
-      }
-      Outcome = 2;
-      return 1;
-    }
-    // The command's own exit does not end the wait: a program it started may still write settings.
-    if (exited) {
-      GetExitCodeProcess(info.process, out code);
-      while (clock.ElapsedMilliseconds < limit) {
-        if (Empty(job, accounting)) {
-          Running = false;
-          return unchecked((int)code);
-        }
-        Thread.Sleep(50);
-      }
-    }
-    TerminateJobObject(job, 1);
-    for (int waited = 0; waited <= 10000; waited += 50) {
-      if (Empty(job, accounting)) {
-        Running = false;
-        Outcome = 1;
-        return 1;
-      }
-      Thread.Sleep(50);
-    }
-    Outcome = 2;
-    return 1;
-  }
-}
-'@
-  $code = [PackdeckJob]::Run($line, $limit, $name, $record, $cancel, $endWithCommand)
-} catch {
-  # PowerShell would write the error as XML, since its error output is a pipe.
-  $message = $_.Exception.GetBaseException().Message
-  # Add-Type itself may have failed, before the class exists.
-  if (([Management.Automation.PSTypeName]'PackdeckJob').Type -and [PackdeckJob]::Running) {
-    [Console]::Error.WriteLine("Could not confirm that $line stopped: $message")
-    exit 1
-  }
-  [Console]::Error.WriteLine("Could not start $line" + ': ' + $message)
-  [IO.File]::WriteAllText($result, 'not-started')
-  exit 1
-}
-if ([PackdeckJob]::Running -or [PackdeckJob]::Outcome -eq 2) { exit 1 }
-if ([PackdeckJob]::Outcome -eq 1 -and [PackdeckJob]::NeverRan) {
-  [IO.File]::WriteAllText($result, 'not-started')
-  exit 1
-}
-if ([PackdeckJob]::Outcome -eq 1) {
-  [IO.File]::WriteAllText($result, 'stopped')
-  exit 1
-}
-[IO.File]::WriteAllText($result, 'exited')
-exit $code
-`;
-
 export function quoteWindowsArgument(argument: string): string {
   if (argument !== "" && !/[\s"]/.test(argument)) return argument;
   return `"${argument.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
@@ -4019,25 +3828,6 @@ function isFile(file: string): boolean {
   } catch {
     return false;
   }
-}
-
-// The environment for the job launcher: none of its own controls is inherited in any spelling, so each caller's
-// launcher waits as that caller sets it, whatever Packdeck itself was started with.
-export function launcherEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return windowsEnv(Object.fromEntries(Object.entries(env).filter(([name]) => !name.toUpperCase().startsWith("PACKDECK_JOB_"))));
-}
-
-// Windows variable names ignore case. When two names differ only in case, Node passes a child the first in
-// sorted order, so the launcher, its command and the PATH lookup below all use that one.
-function windowsEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const seen = new Set<string>();
-  const kept: NodeJS.ProcessEnv = {};
-  for (const key of Object.keys(env).sort()) {
-    if (seen.has(key.toUpperCase()) || env[key] === undefined) continue;
-    seen.add(key.toUpperCase());
-    kept[key] = env[key];
-  }
-  return kept;
 }
 
 // Finds the command on PATH as Windows starts programs, and gives the command line that starts it.
@@ -4061,7 +3851,6 @@ function windowsCommandLine(command: string, args: string[], env: NodeJS.Process
 function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit: Limit, home: string, records: string): Result {
   const childEnv = launcherEnv(env);
   const line = windowsCommandLine(command, args, childEnv);
-  const shell = path.join(process.env.SystemRoot ?? "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const record = newCommandRecord(records);
   const name = `Local\\packdeck-${randomUUID()}`;
   try {
@@ -4071,11 +3860,11 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
     throw error;
   }
   const result = path.join(record, "result");
-  const run = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(jobLauncher, "utf16le").toString("base64")], {
+  const launcher = jobLauncher(childEnv, { line, limitMs: limit.timeout, name, result });
+  const run = spawnSync(launcher.file, launcher.args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-    // The job's wait takes milliseconds up to 0xFFFFFFFE; 0xFFFFFFFF would mean no limit.
-    env: { ...childEnv, PACKDECK_JOB_LINE: line, PACKDECK_JOB_LIMIT: String(Math.min(limit.timeout, 0xfffffffe)), PACKDECK_JOB_NAME: name, PACKDECK_JOB_RESULT: result },
+    env: launcher.env,
     // The launcher keeps the time limit; this one only ends a launcher that never answers.
     timeout: limit.timeout + 60_000,
     killSignal: limit.killSignal,
@@ -4091,8 +3880,9 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
       outcome = "";
     }
   }
-  if (!["exited", "stopped", "not-started"].includes(outcome)) throw new CommandStillRunning(command, home);
+  if (!["exited", "stopped", "not-started", POWERSHELL_LIMITED].includes(outcome)) throw new CommandStillRunning(command, home);
   removeCommandRecord(record);
+  if (outcome === POWERSHELL_LIMITED) return { code: 1, stdout: "", stderr: `Packdeck did not run ${command}: ${powershellLimitedNote()}` };
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 
