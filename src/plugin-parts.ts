@@ -6,7 +6,7 @@ import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNN
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { missingPlainly, reachedThroughLink, routeLeaf } from "./paths.ts";
-import { isGone } from "./skills.ts";
+import { isGone, isLink } from "./skills.ts";
 import { DEEPEST, WIDEST, beyondLimits, readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -196,6 +196,8 @@ export function digestOf(bytes: Buffer): string {
   return digest;
 }
 
+const NOT_FOLLOWED = "is a link, which Packdeck does not follow";
+
 // Reads a pack's files as they are spelled on disk. A path counts only when each folder on its way holds an entry
 // spelled exactly as the path spells it and none is a link, so another spelling of a file on a volume that ignores
 // case never reaches it. Each file and folder is read once, however many parts name it.
@@ -299,11 +301,11 @@ export class PackReader {
     if (this.tooLarge.has(full)) return `it is larger than ${LIMITS.fileBytes / 1024 / 1024} MB`;
     const link = this.links.get(full);
     if (!link) return null;
-    if (link === full) return "it is a link, which Packdeck does not follow";
+    if (link === full) return `it ${NOT_FOLLOWED}`;
     // A linked folder may lead to one without this file. One that leads nowhere is named only inside the plugin, since
     // above it the whole plugin is gone.
     if (leadsNowhere(full) && !(leadsNowhere(link) && link.startsWith(path.resolve(root) + path.sep))) return null;
-    return `its folder ${posix(path.relative(this.filesRoot, link))} is a link, which Packdeck does not follow`;
+    return `${link === this.filesRoot ? "the pack's files folder" : `its folder ${posix(path.relative(this.filesRoot, link))}`} ${NOT_FOLLOWED}`;
   }
 
   // The manifest or config at file, of the plugin at root, as one to name when it is or may be there but gives nothing.
@@ -1265,8 +1267,10 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
   }
   const portable = readConfig("plugin.json");
   const portableSchema = portable && agentPluginMcpSchema(portable.record);
-  // Beside another manifest, plugin.json only says whether the tool servers in mcp.json count.
-  if (manifestFile === MANIFESTS[0] && reader.exact(path.join(root, AGENT_PLUGIN_MCP_FILE))) noteUnread("plugin.json", ["server"]);
+  // Beside another manifest, plugin.json only says whether the tool servers in mcp.json count, and as a link to that
+  // manifest it says so only when that one does.
+  const portableServers = reader.exact(path.join(root, AGENT_PLUGIN_MCP_FILE)) || reader.unreadConfig(root, AGENT_PLUGIN_MCP_FILE, ["server"]);
+  if (manifestFile === MANIFESTS[0] && portableServers && (agentPluginMcpSchema(record) || !leadsTo(path.join(root, "plugin.json"), path.join(root, manifestFile)))) noteUnread("plugin.json", ["server"]);
   const declaredServers = portableSchema && manifestFile === "plugin.json" ? undefined : record.mcpServers;
   const serversIn = (config: string, value: unknown) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
@@ -1335,6 +1339,7 @@ export function manifestRoots(filesRoot: string, reader = new PackReader(filesRo
     }
   };
   visit(reader.filesRoot);
+  if (isLink(reader.filesRoot)) linked.add(reader.filesRoot);
   return [...roots].sort();
 }
 
@@ -1391,6 +1396,9 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     unreadConfigs.push(...manifests, ...configs);
   };
   for (const folder of linked) if (!roots.includes(folder)) noteUnmarked(folder);
+  // A pack without skills was added for a plugin, so with all its files behind a link that plugin is lost, also where its
+  // files are too deep to be named.
+  if (pack.skills.length === 0 && unreadConfigs.length === 0 && isLink(reader.filesRoot)) unreadConfigs.push({ place: ".", is: "folder", kinds: PART_KINDS, error: `it ${NOT_FOLLOWED}` });
   const passed = new Set<string>();
   for (const skill of pack.skills) {
     const root = pluginRootOf(filesRoot, skill.directory, reader);
