@@ -274,7 +274,7 @@ function ThreadView({ id, addOnly = false }: { id: string; addOnly?: boolean }) 
   const [thread, setThread] = React.useState<Thread | null>(null)
   const [draft, setDraft] = React.useState<any>(null)
   const [asking, setAsking] = React.useState<string | null>(null)
-  const [saved, setSaved] = React.useState<{ id?: string; name?: string } | null>(null)
+  const [saved, setSaved] = React.useState<{ id?: string; name?: string; libraryOnly?: boolean } | null>(null)
   // The preview hash of the comparison on screen; Save of a copy waits for it to match the preview being saved.
   const [comparedHash, setComparedHash] = React.useState<string | null>(null)
   const waiting = React.useRef(false)
@@ -623,17 +623,16 @@ function ReviewCard({ id, kind, draft, checks: report, busy, compared = true, on
   )
 }
 
-function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: string } | null; text: string; addOnly: boolean }) {
+function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: string; libraryOnly?: boolean } | null; text: string; addOnly: boolean }) {
   const { state, set, run, profiles } = usePanel()
   const [profile, setProfile] = React.useState(profiles[0]?.name ?? "")
   const [newProfile, setNewProfile] = React.useState(saved?.id ?? "")
   const added = saved?.id ? profiles.find((p) => p.name === profile)?.members.some((m) => isWholePackMember(m) && m.packId === saved.id) : false
-  const libraryOnly = state.data?.packs.some((p) => p.id === saved?.id && p.libraryOnly)
   return (
     <Card size="sm" aria-label="Saved" className="gap-2 px-3.5 py-3 text-xs">
       <b>{text}</b>
-      {libraryOnly ? <Note>This pack is available in the library only.</Note> : null}
-      {saved?.id && !libraryOnly && profiles.length ? (
+      {saved?.libraryOnly ? <Note>This pack is available in the library only.</Note> : null}
+      {saved?.id && !saved.libraryOnly && profiles.length ? (
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); void run(() => request("packdeck.profile.add", { name: profile, pack: saved.id }), `Adding ${saved.id} to ${profile}`) }}>
           <NativeSelect size="sm" aria-label="Profile to add to" value={profile} onChange={(e) => setProfile(e.target.value)}>
             {profiles.map((p) => <NativeSelectOption key={p.name} value={p.name}>{p.name}</NativeSelectOption>)}
@@ -641,7 +640,7 @@ function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: stri
           <Button type="submit" size="sm" disabled={state.busy || !profile || added}>{added ? `In ${profile}` : "Add to profile"}</Button>
         </form>
       ) : null}
-      {saved?.id && !libraryOnly && !profiles.length ? (
+      {saved?.id && !saved.libraryOnly && !profiles.length ? (
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => {
           e.preventDefault()
           const name = newProfile.trim()
