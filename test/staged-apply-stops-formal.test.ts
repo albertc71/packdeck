@@ -216,16 +216,30 @@ for (const name of ["swaps two agents and puts two skills back", "changes a prof
 }
 
 // Undo prepares its copies in the same folders as Apply, so the same recovery has to take them away.
-test("an Undo that stops leaves everything as before the press once the disk works again, whichever write it stops at", async (t) => {
-  let stops = 0;
-  for (const failure of [FAILURES[2], FAILURES[3]]) for (let at = 1; ; at++) {
-    const end = await stopAt(t, KINDS["swaps two agents and puts two skills back"], failure, at, "Undo");
-    if (!end) break;
-    if (end.stopped) stops++;
-    assert.deepEqual(end.recovered, [], `write ${at} ${failure}`);
-  }
-  assert.ok(stops > 0, "some press was stopped");
-});
+const UNDONE: Record<string, Kind> = {
+  "swaps two agents and puts two skills back": KINDS["swaps two agents and puts two skills back"],
+  // The profile is on before the set too, so Undo makes Grok Build's earlier copy of its plugin again.
+  "adds a skill to a profile that is on": {
+    prepare(engine, root) {
+      KINDS["changes a profile and switches it on"].prepare(engine, root);
+      engine.on("Daily");
+    },
+    operations: () => [{ op: "add-member", profile: "profile:Daily", pack: "pack:matt", skill: "grill-with-docs" }],
+  },
+};
+for (const [name, kind] of Object.entries(UNDONE)) for (const failure of [FAILURES[2], FAILURES[3]]) {
+  test(`an Undo of a set that ${name} leaves everything as before the press once the disk works again, whichever write ${failure}`, async (t) => {
+    let stops = 0;
+    for (let at = 1; ; at++) {
+      const end = await stopAt(t, kind, failure, at, "Undo");
+      if (!end) break;
+      if (end.stopped) stops++;
+      assert.deepEqual(end.recovered, [], `write ${at}`);
+    }
+    t.diagnostic(`${stops} presses stopped`);
+    assert.ok(stops > 0, "some press was stopped");
+  });
+}
 
 // What a stop inside one set leaves of a copy, and what recovery makes of it, without an engine around it.
 const STOPS: Record<string, { stays: boolean; stop: (copy: string, place: string) => void }> = {
