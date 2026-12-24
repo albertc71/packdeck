@@ -44,12 +44,15 @@ export function Home() {
 }
 
 function Decks({ onImport }: { onImport: () => void }) {
-  const { state, profiles, agents, memberSkills, enabled, actions } = usePanel()
+  const { state, profiles, agents, memberSkills, enabled, skillsLoaded, actions } = usePanel()
   const contentsOf = useContents()
   const { reached } = agentReach(agents)
   const on = profiles.filter((profile) => profile.on)
-  const ready = [...new Set(on.flatMap((profile) => memberSkills(profile)).filter((skill) => enabled(skill.packId, skill.name, undefined, skill.relativePath)).map((skill) => skill.name))]
-  const loaded = useLoaded(ready)
+  const held = on.flatMap((profile) => memberSkills(profile))
+  const loaded = useLoaded([...new Set(held.map((skill) => skill.name))])
+  // A profile keeps a skill in some agents after its own switch goes off, so what the agents load decides. A library
+  // saved by an older version does not say what they load.
+  const ready = [...new Set(held.filter((skill) => skillsLoaded ? reached.some((agent) => loaded.get(skill.name)?.has(agent.id)) : enabled(skill.packId, skill.name, undefined, skill.relativePath)).map((skill) => skill.name))]
   const everywhere = reached.length > 0 && ready.every((name) => reached.every((agent) => loaded.get(name)?.has(agent.id)))
   const holds = (profile: Profile) => {
     const all = contentsOf(profile)
@@ -61,7 +64,7 @@ function Decks({ onImport }: { onImport: () => void }) {
       <div className="mb-[22px] flex flex-wrap items-start gap-3">
         <div className="min-w-0 flex-1">
           <ScreenHeading className="text-2xl">{on.length ? `${count(on.length, "profile")} on` : "Nothing is on"}</ScreenHeading>
-          <p className="mt-[5px] text-muted-foreground">{!on.length ? "Flip a profile to use its skills" : !ready.length ? "No skills in it yet" : `${count(ready.length, "skill")} ready ${!everywhere ? "in your agents" : reached.length === 1 ? `in ${reached[0].display}` : `in all ${reached.length} agents`}`}</p>
+          <p className="mt-[5px] text-muted-foreground">{!on.length ? "Flip a profile to use its skills" : !held.length ? "No skills in it yet" : !ready.length ? "No skills ready in your agents" : `${count(ready.length, "skill")} ready ${!everywhere ? "in your agents" : reached.length === 1 ? `in ${reached[0].display}` : `in all ${reached.length} agents`}`}</p>
         </div>
         <DropdownMenu>
           <DropdownMenuTrigger render={<Button variant="brand" className={MEDIUM} data-focus-key="home-new" />}><PlusIcon data-icon="inline-start" />New</DropdownMenuTrigger>

@@ -291,6 +291,12 @@ test("Undo of an installed skill's switch puts it back", async (t) => {
   await waitForDom(doc, "the message leaves", () => !doc.querySelector('[data-testid="undo-message"]'));
 });
 
+async function underHeading(doc: Document) {
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:profiles"]')!.click();
+  await waitForDom(doc, "Home", () => doc.querySelector('ul[aria-label="Profiles"]'));
+  return doc.querySelector("#content h1 + p")!.textContent;
+}
+
 // The bug behind these two: the message called a skill off while agents still had it, from a second folder or because,
 // as README.md says, a profile that is on gives its copy in the step that switches the person's own one off.
 test("switching off one of two copies of a skill says which agents still have the other", async (t) => {
@@ -329,6 +335,7 @@ for (const [root, keeps, said] of [
   await waitForDom(doc, "the agents beside the skill", marks);
   assert.equal(marks().getAttribute("aria-label"), said.replace(" keep it", "").replace(" and ", ", "));
   assert.doesNotMatch(marks().className, /opacity-35|grayscale/, "marks of agents that have the skill are not dimmed");
+  assert.equal(await underHeading(doc), "1 skill ready in your agents", "Home counts the skill the profile still gives");
 });
 
 // Intent: README.md says a switch reaches, in Antigravity, every skill in a folder with the same name. A profile's copy
@@ -354,7 +361,30 @@ for (const { folder, name, kept } of [{ folder: "plan-first", name: "plan-first"
     assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "home", ".gemini", "config", "skills.json"), "utf8")).exclude, [folder]);
     assert.equal(marks()!.includes("Antigravity"), kept, "the marks on the profile's page");
     assert.equal(message()!.includes("Antigravity"), kept, message()!);
+    assert.equal(await underHeading(doc), "1 skill ready in your agents", "Home counts the skill Claude Code still has");
   });
+
+// The bug behind this one: Home called a profile empty when its only skill was switched off.
+test("Home tells a profile whose skill no agent has apart from an empty one", async (t) => {
+  const { dir, doc, requests, refresh } = await setup(t, undefined, (dir) => {
+    const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+    fs.mkdirSync(homes.gemini, { recursive: true });
+    return { homes };
+  });
+  const pack = path.join(dir, "team-skills");
+  writeSkill(pack, "plan-first");
+  const added = requests["packdeck.add"]({ source: pack, folders: [] }) as { id: string };
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  refresh();
+  await waitForDom(doc, "Daily on", () => doc.querySelector('#app[aria-busy=false] .deck[data-on]'));
+  assert.equal(await underHeading(doc), "No skills in it yet");
+  requests["packdeck.profile.add"]({ name: "Daily", pack: added.id, skill: "plan-first" });
+  requests["packdeck.skill.switch"]({ pack: added.id, name: "plan-first", enabled: false });
+  refresh();
+  await waitForDom(doc, "the skill in Daily", () => doc.querySelector("#app[aria-busy=false] .deck")?.textContent?.includes("1 skill"));
+  assert.equal(await underHeading(doc), "No skills ready in your agents");
+});
 
 test("Undo of Use only this profile turns the others back on together", async (t) => {
   const { doc, requests, until, refresh } = await setup(t);
