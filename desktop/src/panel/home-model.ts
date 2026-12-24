@@ -81,6 +81,11 @@ const CLASH_NOUN = { skill: "", hook: "hook ", agent: "subagent ", mcp: "tool se
 const NUMBER = ["No", "One", "Two", "Three", "Four", "Five"]
 export const versionsText = (n: number) => `${NUMBER[n] ?? n} versions`
 
+// What agents do with the copies a clash is between. A profile reaches Claude Code, Codex and Grok Build, each as a plugin
+// of its own, and they keep what two plugins bring apart. A tool server is the exception: Codex and Grok Build tell servers
+// apart by name alone, and Claude Code by what they start or connect to.
+export const clashEffect = ({ kind }: Clash) => kind === "mcp" ? "Claude Code uses each different one. Codex and Grok Build use only one." : `Agents ${kind === "hook" ? "run" : "load"} every one they get.`
+
 // Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
 // Reload steps are left out while the first minute's last screen is showing them.
 export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean }): Need[] {
@@ -97,7 +102,7 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
     needs.push({
       id: `clash:${key}`, kind: "clash", clash, versions,
       title: versions === 1 ? `${(NUMBER[n] ?? `${n}`)} profiles hold ${what}` : `${versionsText(versions)} of ${what}`,
-      detail: versions === 1 ? `${list(clash.profiles)} hold the same one. Agents need it once.` : `${list(clash.profiles)} each have one. Agents use only one.`,
+      detail: versions === 1 ? `${list(clash.profiles)} hold the same one. Agents need it once.` : `${list(clash.profiles)} each have one. ${clashEffect(clash)}`,
     })
   }
   const waiting = new Map<string, PartItem[]>()

@@ -531,7 +531,7 @@ test("one skill in two profiles asks which keeps it, and names the whole pack th
 
 test("two different skills with one name are named as versions", async (t) => {
   const { doc, button } = await clashing(t, "matt", "pstack");
-  assert.deepEqual([...doc.querySelectorAll('[data-need="clash"] p')].map((node) => node.textContent), ["Two versions of tddDaily and Review each have one. Agents use only one."]);
+  assert.deepEqual([...doc.querySelectorAll('[data-need="clash"] p')].map((node) => node.textContent), ["Two versions of tddDaily and Review each have one. Agents load every one they get."]);
   button("Choose a version of tdd").click();
   await waitForDom(doc, "the choice", () => doc.querySelector('[role="dialog"] h2')?.textContent === "Which tdd should your agents use?");
   assert.ok(button("Use the one from Daily") && button("Use the one from Review"));
@@ -539,6 +539,46 @@ test("two different skills with one name are named as versions", async (t) => {
   await waitForDom(doc, "the dialog closes", () => !doc.querySelector('[role="dialog"]'));
   await openProfile(doc, "Daily");
   assert.deepEqual(badges(doc), ["Two versions"]);
+});
+
+// A clash row once said agents use only one of two hooks, which Claude Code 2.1.356, Codex 0.179.0 and Grok Build 2.0.15 both
+// run, so a person could leave a hook running twice. With two such packs, only Codex and Grok Build used one tool server.
+test("a clash says what agents do with each kind of item, on Home and in the switch preview", async (t) => {
+  const { dir, doc, requests, refresh } = await setup(t);
+  for (const [profile, name] of [["Daily", "first-kit"], ["Review", "second-kit"]]) {
+    const pack = path.join(dir, name);
+    writeSkill(path.join(pack, "skills"), "tidy");
+    const files = {
+      ".claude-plugin/plugin.json": JSON.stringify({ name, version: "1.0.0" }),
+      "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo hi" }] }] } }),
+      "agents/reviewer.md": `---\nname: reviewer\ndescription: Reviews a change, from ${name}.\n---\n\nRead the staged changes first.\n`,
+      "commands/ship.md": `---\ndescription: Ships a release, from ${name}.\n---\n\nRead the staged changes first.\n`,
+      ".mcp.json": JSON.stringify({ mcpServers: { notes: { command: "echo", args: [name] } } }),
+    };
+    for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(pack, file)), { recursive: true }); fs.writeFileSync(path.join(pack, file), text); }
+    requests["packdeck.add"]({ source: pack, folders: [] });
+    requests["packdeck.profile.create"]({ name: profile });
+    requests["packdeck.profile.add"]({ name: profile, pack: name });
+    requests["packdeck.profile.switch"]({ name: profile, enabled: true });
+  }
+  refresh();
+  await waitForDom(doc, "the clashes", () => doc.querySelector('#app[aria-busy=false] [data-need="clash"]'));
+  assert.deepEqual([...doc.querySelectorAll('[data-need="clash"] p')].map((node) => [node.firstChild!.textContent, node.querySelector("span")!.textContent]), [
+    ["Two versions of tidy", "Daily and Review each have one. Agents load every one they get."],
+    ["Two versions of hook pretooluse:Bash:echo hi", "Daily and Review each have one. Agents run every one they get."],
+    ["Two versions of subagent reviewer", "Daily and Review each have one. Agents load every one they get."],
+    ["Two versions of tool server notes", "Daily and Review each have one. Claude Code uses each different one. Codex and Grok Build use only one."],
+    ["Two versions of command ship", "Daily and Review each have one. Agents load every one they get."],
+  ]);
+  profileSwitch(doc, "Review").click();
+  await waitForDom(doc, "the preview", () => confirmButton(doc)?.disabled === false);
+  assert.equal(doc.querySelector('[role="dialog"] p.text-warning-foreground')?.textContent, [
+    "Daily also has tidy. Agents load every one they get.",
+    "Daily also has pretooluse:Bash:echo hi. Agents run every one they get.",
+    "Daily also has reviewer. Agents load every one they get.",
+    "Daily also has notes. Claude Code uses each different one. Codex and Grok Build use only one.",
+    "Daily also has ship. Agents load every one they get.",
+  ].join(" "));
 });
 
 test("a whole pack that brings nothing still has a row that can remove it", async (t) => {
