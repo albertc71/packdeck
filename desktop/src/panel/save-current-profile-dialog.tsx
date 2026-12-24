@@ -30,6 +30,7 @@ const OMISSION_LABELS: Record<CurrentStateOmittedItem["reason"], string> = {
   "unapproved-part": "Not approved",
   "unreadable-skill": "Unreadable",
   "gone-skill": "Missing",
+  "lost-pack": "Missing",
 }
 
 function defaultCaptureName(existing: string[]): string {
