@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { agentPluginHooksSchema } from "./agent-plugin-format.ts";
-import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
+import { approvedNow, APPROVALS_FILE, readApprovals, type Approval } from "./approvals.ts";
 import { codexAcceptsHooksJsonText } from "./codex-hooks.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
@@ -4409,7 +4409,7 @@ export function runDedupeCheck(
   const grokMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
   const { profiles, error: profilesError } = readProfiles(home);
   const packs = loadPacks(home);
-  const approvals = loadApprovals(home);
+  const { approvals, error: approvalsError } = readApprovals(home);
   const { switches, error: switchesError } = readSwitches(home);
   const { state, error: stateError } = readState(home);
   const inventory: Inventory = new Map();
@@ -4417,7 +4417,7 @@ export function runDedupeCheck(
   // The scan takes every agent, as the panel's hook and server checks do: they share one scan only while they ask for it
   // with the same homes, and an absent agent has no settings that could change what it finds.
   const { items: rootItems, warnings, grokCompat } = scanRootItems(registered, home, grokMode);
-  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, stateError]] as const) {
+  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, stateError], [APPROVALS_FILE, approvalsError]] as const) {
     if (error) warnings.push({ code: "unreadable-path", path: path.join(home, file), message: error });
   }
   const skillHooks: DedupeItem[] = [];

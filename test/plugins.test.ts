@@ -762,15 +762,21 @@ test("finishing an interrupted write's ledger survives a stop after its recovery
   recoverPluginWrites(third.home);
   assert.deepEqual(loadApprovals(third.home).map((item) => item.id), [], "both withdrawn yeses stay off");
   t.mock.restoreAll();
-  // Restore takes every yes back even when the merged ledger it finds is valid JSON with no list of yeses.
+  // Restore leaves a merged ledger that is valid JSON with no list of yeses as it is and says so, for no change may replace a
+  // damaged approvals.json; the withdrawal it records still takes every yes back once a working ledger is there again.
   const fourth = interrupted();
   assert.equal(releasePluginRecovery(fourth.home, fourth.ledger, ["a"]), true);
   fourth.state.blocked = false;
   fourth.state.stopAtLastSave = true;
   assert.throws(() => recoverPluginWrites(fourth.home), /stopped/);
-  fs.writeFileSync(fourth.ledger, '{"version":1,"approvals":"none"}\n');
-  assert.doesNotThrow(() => saveApprovals(fourth.home, [], "all"));
+  const merged = fs.readFileSync(fourth.ledger, "utf8"), damaged = '{"version":1,"approvals":"none"}\n';
+  assert.deepEqual(JSON.parse(merged).approvals.map((item: { id: string }) => item.id), ["b"]);
+  fs.writeFileSync(fourth.ledger, damaged);
+  assert.equal(saveApprovals(fourth.home, [], "all"), "approvals.json is not a list of approvals; fix it or put back a working copy in the Packdeck folder");
   fourth.state.stopAtLastSave = false;
+  assert.throws(() => recoverPluginWrites(fourth.home), /approvals\.json cannot be read as a list of yeses/);
+  assert.equal(fs.readFileSync(fourth.ledger, "utf8"), damaged, "the damaged ledger is left as it is");
+  fs.writeFileSync(fourth.ledger, merged);
   recoverPluginWrites(fourth.home);
   assert.deepEqual(loadApprovals(fourth.home), [], "Restore's withdrawal holds");
   assert.equal(fs.existsSync(path.join(fourth.home, ".plugin-write.json")), false);

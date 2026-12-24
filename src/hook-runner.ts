@@ -37,7 +37,7 @@ import {
 import { isSensitiveEnvVar, publicHookRecord, REDACTED_HOOK_ENV_VALUE } from "./hook-env.ts";
 import { readSessionEndTimeoutOverride, resolveTimeoutMs } from "./hook-timeouts.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
-import { detectHookPluginRoot, legacyHookRefOf, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { detectHookPluginRoot, legacyHookRefOf, loadStashedHooks, noSuchHook, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { classifyClaudeToolMatcher, HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
 import { expandV6 } from "./net-guard.ts";
@@ -1860,7 +1860,7 @@ function resolvePreviewInternal(
   }
   const hooks = scanHooks(homes, home);
   const hook = hooks.find((item) => item.id === id);
-  if (!hook) throw new PackdeckError(`no hook found with id ${id}`, "NOT_FOUND");
+  if (!hook) throw noSuchHook(home, id);
 
   const dialect: HookDialect = options.dialect !== undefined
     ? (isHookDialect(options.dialect) ? options.dialect : (() => { throw new PackdeckError(`unsupported hook dialect "${String(options.dialect)}"; expected ${HOOK_DIALECTS.join(", ")}`, "INVALID_USAGE"); })())
@@ -1999,7 +1999,7 @@ function resolvePreviewInternal(
       }
       scriptSha256 = part.hash;
       if (hook.approvalStatus !== "allowed") {
-        warnings.push("Library hook is not permanently approved; running this test will never write approvals.json.");
+        warnings.push(`${hook.approvalStatus === "unread" ? "Packdeck could not read whether this library hook is approved" : "Library hook is not permanently approved"}; running this test will never write approvals.json.`);
       }
     }
   } else if (hook.kind === "http") {

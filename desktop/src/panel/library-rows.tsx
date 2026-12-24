@@ -107,8 +107,8 @@ const Item = React.memo(function Item({ entry, tile, details, selected, open, po
   const id = React.useId()
   const testable = (entry.kind === "skills" && !entry.record.savedOnly) || entry.kind === "agents"
   const agents = entry.agents.map((agent) => ({ id: agent, display: labels[agent] ?? agent }))
-  // Faded logos say off. A hook Packdeck only reads may well be running, as may a mod it cannot tell about.
-  const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record)) && !(entry.kind === "mods" && modState(entry.record) === "unknown")
+  // Faded logos say off. A hook Packdeck only reads may well be running, and so may a mod it cannot tell about or a part whose yes could not be read.
+  const faded = !entry.on && !(entry.kind === "hooks" && hookIsReadOnly(entry.record)) && !(entry.kind === "mods" && modState(entry.record) === "unknown") && !("approvalStatus" in entry.record && entry.record.approvalStatus === "unread")
   const tick = !canPick(entry) ? null : (
     <Checkbox
       checked={selected}

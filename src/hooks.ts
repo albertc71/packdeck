@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
+import { loadApprovals, readApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import {
   activeCopies,
   applyAfterHookSwitch,
@@ -73,7 +73,7 @@ import { checkedMove, runAllOrNone, type QuarantineEntityInput, type SwitchStep 
 import { resolveLinks } from "./resolve-links.ts";
 import { scriptWordIndex } from "./script-word.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import { cliCodeOf, combineCliErrorCodes, isWholePackMember, loadEntityQuarantine, loadPacks, nothingSwitched, packageRunnersAllowed, PackdeckError, readingLibrary, readProfiles, readState, settingsRead, unreadInLibrary, unreadSetting, visible, type CliErrorCode } from "./store.ts";
+import { FIX_OR_PUT_BACK, isListOf, isObject, isRecordOf, isText, cliCodeOf, combineCliErrorCodes, isWholePackMember, loadEntityQuarantine, loadPacks, missingOr, nothingSwitched, packageRunnersAllowed, PackdeckError, parseSaved, readingLibrary, readProfiles, readSaved, readState, readText, settingsRead, unreadInLibrary, unreadSetting, visible, type CliErrorCode } from "./store.ts";
 import { extractTomlHookDeclaration, parseTomlHookLayout, parseTomlHooks, readTomlTopLevel, reinsertStashedTomlHook, removeParsedTomlHook, stashedTomlHookText, tomlStatements, type ParsedTomlHook, type RemovedTomlHook } from "./toml-edit.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
@@ -125,7 +125,7 @@ export function displayHookEvent(rawEvent: string): string {
   return DISPLAY_EVENTS[norm] ?? rawEvent;
 }
 
-const STASH_FILE = "disabled-hooks.json";
+export const STASH_FILE = "disabled-hooks.json";
 const STANDALONE_SCRIPT_EXTS = new Set([".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".ps1", ".cmd", ".bat"]);
 const EXTENSION_FILE = /\.(?:ts|[cm]?js)$/i;
 
@@ -305,7 +305,7 @@ function markHookState(state: HarnessEntityState, code: CliErrorCode): HarnessEn
   return state;
 }
 
-function missingHookError(hooks: readonly HookRecord[], id: string): PackdeckError {
+function displacedHookError(hooks: readonly HookRecord[], id: string): PackdeckError | undefined {
   const displaced = hooks.filter((item) => legacyHookRefs.get(item)?.legacyId === id);
   if (displaced.length === 1) {
     return new PackdeckError(
@@ -319,7 +319,7 @@ function missingHookError(hooks: readonly HookRecord[], id: string): PackdeckErr
       "CONFLICT",
     );
   }
-  return new PackdeckError(`no hook found with id ${id}`, "NOT_FOUND");
+  return undefined;
 }
 
 function makeStableInlineId(
@@ -541,15 +541,43 @@ function extractHookDetails(
   };
 }
 
+const isNumber = (value: unknown) => typeof value === "number";
+const isBoolean = (value: unknown) => typeof value === "boolean";
+
+// The first version saved every field checked here without missingOr, and each other one only where the hook had it.
+function isStashedHook(value: unknown): value is StashedHookEntry {
+  return isObject(value) && isObject(value.hookSnapshot)
+    && [value.id, value.harness, value.rootId, value.sourceFile, value.event, value.matcher, value.beforeFileSha256, value.afterFileSha256, value.stashedAt,
+      value.hookSnapshot.name, value.hookSnapshot.kind].every(isText)
+    && (value.format === "json" || value.format === "toml")
+    && [value.harnesses, value.grokDisabledLines, value.hookSnapshot.argv, value.hookSnapshot.groupConditions].every(missingOr(isListOf(isText)))
+    && [value.tomlBlock, value.tomlInlineItem, value.tomlGroupHeader, value.tomlSplice, value.grokHookName, value.grokDisabledLine, value.beforeFileText,
+      value.hookSnapshot.command, value.hookSnapshot.url, value.hookSnapshot.onFailure].every(missingOr(isText))
+    && [value.groupIndex, value.hookIndex, value.tomlItemIndex, value.expectedOccurrenceCount, value.hookSnapshot.timeout].every(missingOr(isNumber))
+    && [value.removedGroup, value.removedEvent, value.removedHooksContainer, value.flatEntry, value.hookSnapshot.explicitArgv, value.hookSnapshot.failClosed,
+      value.hookSnapshot.async, value.hookSnapshot.asyncRewake].every(missingOr(isBoolean))
+    && missingOr(isObject)(value.entryJson) && missingOr(isRecordOf(isText))(value.hookSnapshot.env);
+}
+
+function parseStash(text: string | null): StashedHookEntry[] {
+  const isStash = (value: unknown): value is StashedHookEntry[] => isListOf(isStashedHook)(value);
+  return parseSaved(STASH_FILE, text, isStash, "a list of switched-off hooks", FIX_OR_PUT_BACK) ?? [];
+}
+
 export function loadStashedHooks(home: string): StashedHookEntry[] {
-  const file = path.join(home, STASH_FILE);
-  if (!fs.existsSync(file)) return [];
-  try {
-    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
-    return Array.isArray(raw) ? (raw as StashedHookEntry[]) : [];
-  } catch {
-    return [];
-  }
+  return parseStash(readText(path.join(home, STASH_FILE)));
+}
+
+export function readStashedHooks(home: string): { entries: StashedHookEntry[]; error?: string } {
+  const { value: entries, ...rest } = readSaved(STASH_FILE, () => loadStashedHooks(home), [], FIX_OR_PUT_BACK);
+  return { entries, ...rest };
+}
+
+// A hook Packdeck switched off is known only from its record, so while that cannot be read, the record is the reason
+// no hook has this id.
+export function noSuchHook(home: string, id: string, hooks: readonly HookRecord[] = []): PackdeckError {
+  const { error } = readStashedHooks(home);
+  return displacedHookError(hooks, id) ?? (error === undefined ? new PackdeckError(`no hook found with id ${id}`, "NOT_FOUND") : new PackdeckError(error));
 }
 
 // Write-side read distinguishing absence (ENOENT -> []) from unreadable, symlinked, non-file, or malformed
@@ -573,16 +601,7 @@ function readStashedHooksStrict(home: string): StashedHookEntry[] {
   } catch (error) {
     throw new PackdeckError(`cannot read ${file}: ${error instanceof Error ? error.message : String(error)}`);
   }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text) as unknown;
-  } catch {
-    throw new PackdeckError(`${file} is not valid JSON; refusing to overwrite stashed hooks`);
-  }
-  if (!Array.isArray(parsed)) {
-    throw new PackdeckError(`${file} has an unexpected format; refusing to overwrite stashed hooks`);
-  }
-  return parsed as StashedHookEntry[];
+  return parseStash(text);
 }
 
 export function saveStashedHooks(home: string, entries: StashedHookEntry[]): void {
@@ -4592,9 +4611,10 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
   const declaredEntries = new Map<string, { part: ExecPart; record: HookRecord; skill?: string }>();
   const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
-  const approvals = loadApprovals(home);
+  const saved = readApprovals(home);
+  const { approvals } = saved;
   const inventory: Inventory = new Map();
-  const audited = activeCopies(home, homes, approvals, inventory, undefined, readSettings).filter((item) => !item.kept);
+  const audited = activeCopies(home, homes, saved, inventory, undefined, readSettings).filter((item) => !item.kept);
 
   const allowPackageRunners = packageRunnersAllowed(home);
   for (const pack of packs) {
@@ -4604,7 +4624,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
         const prior = approvals.find((item) => item.id === hook.id);
         const on = Boolean(prior && prior.hash === hook.hash && !hook.refused);
         const { activeIn, activeFor, oldCopies } = placesOf(audited, hook.id);
-        const withoutCopies = prior ? "changed" : "needs-yes";
+        const withoutCopies = saved.error !== undefined ? "unread" : prior ? "changed" : "needs-yes";
         const approvalStatus: HookRecord["approvalStatus"] = hook.refused
           ? "refused"
           : on
@@ -4674,7 +4694,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
             return {
               harness,
               status,
-              ...(hook.refused ? { detail: hook.refused } : status === "changed" ? { detail: "Hash changed since last approval; re-approval required" } : {}),
+              ...(hook.refused ? { detail: hook.refused } : status === "changed" ? { detail: "Hash changed since last approval; re-approval required" } : status === "unread" ? { detail: saved.error } : {}),
               canToggle: !hook.refused,
               mode: "approval",
             };
@@ -4791,7 +4811,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
     existingIds.add(entry.id);
   }
 
-  for (const entry of loadStashedHooks(home)) {
+  for (const entry of readStashedHooks(home).entries) {
     const normEvent = displayHookEvent(entry.event);
     const identity = buildHookIdentity(
       entry.event,
@@ -5376,7 +5396,7 @@ function linksIn(folder: string): string[] {
 export function hookReads(homes: Homes, home: string): { scripts: string[]; markers: string[]; programFolders: string[]; shells: string[] } {
   const found = new FoundCommands();
   scanInstalledHooks(homes, home, found);
-  const takenOut = loadStashedHooks(home).map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile, stashed: true }));
+  const takenOut = readStashedHooks(home).entries.map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile, stashed: true }));
   const scripts = new Set(found.scriptFiles);
   const markers = new Set<string>();
   const programFolders = new Set<string>();
@@ -5417,7 +5437,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], u
 function scanInstalledHooks(homes: Homes, home: string, records: FoundCommands): FoundCommands;
 function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands, unopened?: DiscoverOptions["unopened"], reject?: AntigravityRejectionReader): HookRecord[] | FoundCommands {
   const seenIds = new Map<string, number>();
-  const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
+  const reservedIds = new Set(readStashedHooks(home).entries.map((item) => item.id));
   const resolved = resolveHarnessHomes(homes);
   const { state, error: stateError } = Array.isArray(records) ? readState(home) : { state: { version: 1, files: {}, takeovers: [] } as StateFile, error: undefined };
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
@@ -5835,7 +5855,7 @@ function switchHook(
   if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch ${leftOutItem(options.homes, id) ? "the hooks in it" : `hooks for ${agentName("grok")}`}`, closedFolderCliCode(closed));
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
-  if (!hook) throw missingHookError(hooks, id);
+  if (!hook) throw noSuchHook(home, id, hooks);
 
   if (hook.enforced) {
     throw new PackdeckError(
@@ -5850,6 +5870,7 @@ function switchHook(
     if (harness !== undefined) {
       throw new PackdeckError(`${libraryHookHarness(hook.id, harness)}; nothing was changed`, "REFUSED");
     }
+    const hasStandingApproval = loadApprovals(home).some((approval) => approval.id === hook.id);
     if (enabled) {
       if (hook.refused) {
         throw new PackdeckError(`the ${hook.name} cannot be switched on: ${hook.refused}`, "REFUSED");
@@ -5870,7 +5891,6 @@ function switchHook(
       const refreshed = readBack() ?? hook;
       return { hook: refreshed, changed: true, effects: res.effects, notices: [] };
     }
-    const hasStandingApproval = loadApprovals(home).some((approval) => approval.id === hook.id);
     if (!hasStandingApproval && hook.approvalStatus !== "allowed" && hook.approvalStatus !== "changed" && hook.approvalStatus !== "still-active") {
       return { hook, changed: false, effects: [], notices: [] };
     }
@@ -6050,6 +6070,17 @@ export function toggleHooksMany(
       if (needsAsk && shared.length > 0) {
         return { hooks: hooks.map(publicHookRecord), changed: false, changedTargets: [], effects: [], notices: [], needsConfirmation: shared, leftOut };
       }
+    }
+  }
+  // Said before the first switch: an item that needs a record Packdeck cannot read would otherwise stop the batch with
+  // the items before it already switched.
+  if (readApprovals(home).error !== undefined || readStashedHooks(home).error !== undefined) {
+    const found = new Map(scanHooks(options.homes, home).map((hook) => [hook.id, hook]));
+    for (const { id, harness } of items) {
+      const hook = found.get(id);
+      if (!hook) throw noSuchHook(home, id);
+      if (hook.sourceKind === "library") loadApprovals(home);
+      else if ((harness ? hook.states.find((state) => state.harness === harness) : hook.states[0])?.mode === "stash") loadStashedHooks(home);
     }
   }
   const done: HookToggleResult[] = [];
@@ -6256,7 +6287,7 @@ export function switchNamedHooks(
 ): { hooks: HookRecord[]; changed: boolean; effects: string[]; notices: string[]; commands?: ApplyReport["commands"] } {
   const destination = publicationHome(home);
   const hooks = scanHooks(options.homes, home);
-  const approvals = loadApprovals(destination.base);
+  const { approvals, error: approvalsError } = readApprovals(destination.base);
   const { allowRoots } = options;
   const reasons: string[] = [];
   const codes: Array<CliErrorCode | undefined> = [];
@@ -6278,7 +6309,7 @@ export function switchNamedHooks(
     }
     const hook = hooks.find((item) => item.id === id);
     if (!hook) {
-      const missing = missingHookError(hooks, id);
+      const missing = noSuchHook(home, id, hooks);
       reasons.push(missing.message);
       codes.push(missing.cliCode);
       continue;
@@ -6288,7 +6319,8 @@ export function switchNamedHooks(
       if (harness) {
         reasons.push(libraryHookHarness(id, harness));
         codes.push("REFUSED");
-      } else if (enabled && hook.refused) refuse(id, hook.refused, "REFUSED");
+      } else if (approvalsError !== undefined) refuse(id, approvalsError);
+      else if (enabled && hook.refused) refuse(id, hook.refused, "REFUSED");
       else if (enabled && hook.approvalStatus !== "allowed") {
         reasons.push(libraryHookNeedsYes(hook));
         codes.push("REFUSED");
@@ -6859,7 +6891,7 @@ export function isCodexConfigTomlHook(hook: Pick<HookRecord, "storage" | "rootId
 export function readHookSource(homes: Homes, home: string, id: string, unopened?: DiscoverOptions["unopened"]): HookSourceRead {
   const hooks = scanHooks(homes, home, { unopened });
   const hook = hooks.find((item) => item.id === id);
-  if (!hook) throw missingHookError(hooks, id);
+  if (!hook) throw noSuchHook(home, id, hooks);
 
   if (hook.stashed) {
     const entry = loadStashedHooks(home).find((item) => item.id === id);

@@ -11,7 +11,7 @@ import type {
   SlashCommandRecord,
   SnapshotDrift,
 } from "../../../src/types.ts"
-import { ACTIVE_UNKNOWN, hookTitle } from "./hub-shared.ts"
+import { ACTIVE_UNKNOWN, APPROVAL_UNREAD, hookTitle } from "./hub-shared.ts"
 import type { CatalogSkill, HarnessSkillState } from "./model.ts"
 import { nameList, omissionLabel, sharedHookAgents } from "./hub-shared.ts"
 import { MOD_UNSURE, modLabel, modLine, modPluginLabel, modState, type ModRecord } from "./mods-model.ts"
@@ -30,6 +30,7 @@ export type MatrixCellState =
   | "shadowed"
   | "drifted"
   | "needs-approval"
+  | "approval-unread"
   | "refused"
   | "enforced"
   | "not-loaded"
@@ -123,9 +124,10 @@ export const MATRIX_STATE_RANK: Record<MatrixCellState, number> = {
   stashed: 8,
   "on-elsewhere": 9,
   quarantined: 10,
-  "needs-approval": 11,
-  enforced: 12,
-  refused: 13,
+  "approval-unread": 11,
+  "needs-approval": 12,
+  enforced: 13,
+  refused: 14,
 }
 
 export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable">, { short: string; label: string }> = {
@@ -139,6 +141,7 @@ export const MATRIX_STATE_META: Record<Exclude<MatrixCellState, "not-applicable"
   shadowed: { short: "Hidden", label: "Loads twice or hidden" },
   drifted: { short: "Differs", label: "Differs between agents" },
   "needs-approval": { short: "Needs yes", label: "Needs your yes" },
+  "approval-unread": { short: "Not read", label: APPROVAL_UNREAD },
   refused: { short: "Refused", label: "Refused" },
   enforced: { short: "Always on", label: "Always on" },
   "not-loaded": { short: "Not loaded", label: "Not loaded" },
@@ -190,6 +193,7 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
     input.rawStatus !== "changed" &&
     input.rawStatus !== "still-active" &&
     input.rawStatus !== "not-loaded" &&
+    input.rawStatus !== "unread" &&
     input.rawStatus !== "read-only"
 
   if (input.refused || input.rawStatus === "refused") {
@@ -219,6 +223,14 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       state: "needs-approval",
       label,
       detail: sortedDetail || fallback,
+      canToggle: false,
+    }
+  }
+  if (input.rawStatus === "unread") {
+    return {
+      state: "approval-unread",
+      label: MATRIX_STATE_META["approval-unread"].short,
+      detail: sortedDetail,
       canToggle: false,
     }
   }
@@ -460,6 +472,7 @@ const ISSUE_STATES = new Set<MatrixCellState>([
   "shadowed",
   "drifted",
   "needs-approval",
+  "approval-unread",
   "refused",
   "not-loaded",
 ])

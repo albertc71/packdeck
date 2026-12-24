@@ -94,7 +94,7 @@ const searchText = (words: Array<string | null | undefined>, harnesses: HarnessI
 function approvalControl(part: { approvalStatus?: string; refused?: string | null }): RowControl {
   if (part.refused || part.approvalStatus === "refused") return { type: "refused", ...(part.refused ? { why: part.refused } : {}) }
   if (part.approvalStatus === "allowed") return { type: "allowed" }
-  return { type: "waits", text: entityStateLabel(part.approvalStatus === "still-active" ? "still-active" : "needs-yes") }
+  return { type: "waits", text: entityStateLabel(part.approvalStatus === "still-active" || part.approvalStatus === "unread" ? part.approvalStatus : "needs-yes") }
 }
 
 const toolList = (matcher: string) => {
@@ -305,6 +305,7 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
     if (status === "moved") return Boolean(entry.record.stashed || (entry.kind === "hooks" && entry.record.quarantined))
     if (status === "enforced") return entry.kind === "hooks" && Boolean(entry.record.enforced)
     if (status === "not-loaded") return entry.kind === "hooks" && states.some((s) => s.status === "not-loaded")
+    if (approval === "unread") return false
     if (entry.record.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")
   }
   if (entry.control.type === "fixed" && entry.control.profilesUnread && (status === "on" || status === "off")) return false

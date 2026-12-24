@@ -1125,14 +1125,15 @@ function usePanelState() {
   const unopened = state.data?.unopenedFolders
   const switchesError = state.data?.switchesError
   const stateError = state.data?.stateError
+  const approvalsError = state.data?.approvalsError
   const dedupe = React.useMemo(() => {
     const found = state.data?.dedupe
     const unread = [...installed.filter((skill) => skill.unreadable).map(skillFile), ...(unopened ?? []).map((folder) => folder.path)]
-    const said = new Set([switchesError, profilesError, stateError].filter(Boolean))
+    const said = new Set([switchesError, profilesError, stateError, approvalsError].filter(Boolean))
     return found && (unread.length || said.size)
       ? { ...found, warnings: found.warnings.filter(({ path, message }) => !(path && unread.some((name) => covers(name, path))) && !said.has(message)) }
       : found
-  }, [state.data?.dedupe, installed, unopened, switchesError, profilesError, stateError])
+  }, [state.data?.dedupe, installed, unopened, switchesError, profilesError, stateError, approvalsError])
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
     return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profilesError ? null : profiles, state.data?.savedCopies)

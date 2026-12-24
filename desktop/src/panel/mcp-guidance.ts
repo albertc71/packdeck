@@ -204,6 +204,13 @@ export function resolveMcpConfigState(mcp: Pick<
         detail: "Exact bytes approved, but this server is not present in any active generated profile output.",
       }
     }
+    if (mcp.approvalStatus === "unread") {
+      return {
+        configured: false,
+        label: entityStateLabel("unread"),
+        detail: "Your approvals could not be read, so Packdeck cannot tell whether you approved this server.",
+      }
+    }
     return {
       configured: false,
       label: entityStateLabel("needs-yes"),

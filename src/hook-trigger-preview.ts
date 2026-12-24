@@ -174,7 +174,7 @@ function buildNotes(
   if (hook.refused) {
     notes.push("This hook is currently refused by Packdeck safety policy.");
   } else if (hook.sourceKind === "library" && hook.approvalStatus && hook.approvalStatus !== "allowed") {
-    notes.push("This library hook is not currently approved in Packdeck.");
+    notes.push(hook.approvalStatus === "unread" ? "Packdeck could not read whether this library hook is approved." : "This library hook is not currently approved in Packdeck.");
   }
   if (recordedEvent === "PostToolUse" && sampleEvent === "PostToolUseFailure") {
     notes.push("Claude Code docs note that PostToolUse hooks from managed settings also run after some failed calls in the main conversation.");

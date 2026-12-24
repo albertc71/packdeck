@@ -22,6 +22,8 @@ export const HARNESS_LABELS: Record<string, string> = Object.fromEntries(HARNESS
 export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
 // Said wherever the window would otherwise call a pack's part inactive: with no profiles read, that is not known.
 export const ACTIVE_UNKNOWN = "Your profiles could not be read, so Packdeck cannot tell whether it is active."
+// Said in place of an approval state: the yes may be saved, so the item is not called unapproved.
+export const APPROVAL_UNREAD = "Approval not read"
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
 // A pack can hold two skills of one name in different folders. A profile that names a folder holds the one there alone.
@@ -107,7 +109,7 @@ export function duplicateLabel(status: DuplicateStatus): string {
 // One set of words for the state of a part, shared by the Library's rows, search and each agent's line in a panel.
 const ENTITY_STATES = {
   on: "On", "off-packdeck": "Off", "off-external": "Off in the agent's settings", quarantined: "Moved aside", stashed: "Moved aside", enforced: "Always on",
-  "needs-yes": "Needs your yes", allowed: "Allowed", changed: "Changed since your yes", refused: "Refused", "still-active": "On without your yes", "not-loaded": "Not loaded",
+  "needs-yes": "Needs your yes", allowed: "Allowed", changed: "Changed since your yes", refused: "Refused", "still-active": "On without your yes", unread: APPROVAL_UNREAD, "not-loaded": "Not loaded",
   "in-profile": "On in a profile", "not-in-use": "Not in use", "profiles-unread": "Profiles not read",
   "active-duplicate": "Loads twice", "standby-duplicate": "Duplicate, on standby", "inactive-duplicate": "Another copy runs instead", "possible-duplicate": "Possible duplicate", shadowed: "Hidden by another copy", "duplicate-name": "Duplicate name", "symlink-alias": "Same folder as another", "check-incomplete": "Skill hooks unchecked", collision: "Same name as a skill",
 }
@@ -361,7 +363,7 @@ export function canApproveHook(hook: HookRecord | null | undefined, busy: boolea
   if (!hook || busy) return false
   if (hook.sourceKind !== "library") return false
   if (hook.refused || hook.approvalStatus === "refused") return false
-  if (hook.approvalStatus === "allowed") return false
+  if (hook.approvalStatus === "allowed" || hook.approvalStatus === "unread") return false
   return typeof hook.approvalHash === "string" && SHA256_RE.test(hook.approvalHash)
 }
 

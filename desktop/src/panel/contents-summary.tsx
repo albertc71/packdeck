@@ -5,7 +5,7 @@ import { BotIcon, ChevronDownIcon, ChevronRightIcon, CommandIcon, ServerIcon, Sh
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
-import { hookTitle, summarizeContents } from "./hub-shared"
+import { entityStateLabel, hookTitle, summarizeContents } from "./hub-shared"
 import { count, type AgentRecord, type HookRecord, type McpServerRecord, type PartItem, type SlashCommandRecord } from "./model"
 import { usePanel } from "./panel-state"
 
@@ -97,7 +97,7 @@ export function ContentsSummary({
                     ) : m.approvalStatus === "allowed" ? (
                       <Badge variant="success">Allowed</Badge>
                     ) : m.sourceKind === "library" ? (
-                      <Badge variant="warning">Needs your yes</Badge>
+                      <Badge variant="warning">{entityStateLabel(m.approvalStatus === "unread" ? "unread" : "needs-yes")}</Badge>
                     ) : null}
                   </Button>
                 ))}
@@ -146,7 +146,7 @@ export function ContentsSummary({
                     ) : h.approvalStatus === "allowed" ? (
                       <Badge variant="success">Allowed</Badge>
                     ) : h.sourceKind === "library" ? (
-                      <Badge variant="warning">Needs your yes</Badge>
+                      <Badge variant="warning">{entityStateLabel(h.approvalStatus === "unread" ? "unread" : "needs-yes")}</Badge>
                     ) : null}
                   </Button>
                 ))}

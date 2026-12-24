@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input"
 
 import { MEDIUM, Refusal, SMALL } from "./home-parts"
 import { useFolds } from "./item-panel"
-import { ACTIVE_UNKNOWN, duplicateLabel } from "./hub-shared"
+import { ACTIVE_UNKNOWN, APPROVAL_UNREAD, duplicateLabel } from "./hub-shared"
 import { isWholePackMember, tagBadgeClass, wordList, type DuplicateStatus, type HarnessId, type HookRecord, type McpServerRecord, type Member, type Profile } from "./model"
 import { OldCopies } from "./old-copies"
 import { PackCare } from "./pack-care"
@@ -150,6 +150,7 @@ const APPROVAL: Record<string, { tone: Tone; title: string; detail: string }> = 
   allowed: { tone: "ok", title: "Allowed", detail: "" },
   changed: { tone: "warn", title: "Changed since you said yes", detail: "It is not the file you allowed, so it stays off." },
   "still-active": { tone: "warn", title: "On without your yes", detail: "A copy your agents already have still runs it." },
+  unread: { tone: "warn", title: APPROVAL_UNREAD, detail: "Packdeck cannot tell whether you allowed it." },
   refused: { tone: "bad", title: "Refused", detail: "Packdeck never lets this run." },
 }
 const WAITING = { tone: "warn" as Tone, title: "Off until you say yes", detail: "Read what it runs, then allow it or leave it off." }
@@ -180,7 +181,7 @@ export function Approval({ kind, part, activeIn, canAllow, canTakeBack, onAllow,
       <StateBox tone={said.tone} title={said.title} detail={detail} />
       {children}
       {canAllow ? <p className="mt-2 text-[13px] text-muted-foreground">If the file changes, Packdeck asks again.</p>
-        : part.refused || said.tone !== "warn" ? null : <p className="mt-2 text-[13px] text-warning-foreground">Packdeck has no exact file to allow here, so it stays off.</p>}
+        : part.refused || part.approvalStatus === "unread" || said.tone !== "warn" ? null : <p className="mt-2 text-[13px] text-warning-foreground">Packdeck has no exact file to allow here, so it stays off.</p>}
       {part.oldCopies?.length ? <div className="mt-2"><OldCopies what={kind === "hook" ? "hook" : "tool server"} places={part.oldCopies} /></div> : null}
       {canAllow || canTakeBack ? (
         <div ref={buttons} className="mt-3 flex flex-wrap gap-2 *:flex-1">

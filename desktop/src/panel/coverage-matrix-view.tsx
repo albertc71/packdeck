@@ -59,6 +59,7 @@ const CELL_STYLES: Record<Exclude<MatrixCellState, "not-applicable">, string> = 
   shadowed: "border-warning-border bg-warning-soft text-warning-foreground",
   drifted: "border-destructive/40 bg-destructive/10 text-destructive-foreground",
   "needs-approval": "border-warning-border bg-warning-soft text-warning-foreground",
+  "approval-unread": "border-warning-border bg-warning-soft text-warning-foreground",
   refused: "border-destructive/40 bg-destructive/10 text-destructive-foreground",
   enforced: "border-brand-border bg-brand-soft text-brand-foreground",
   "not-loaded": "border-warning-border bg-warning-soft text-warning-foreground",
@@ -67,15 +68,18 @@ const CELL_STYLES: Record<Exclude<MatrixCellState, "not-applicable">, string> = 
 
 const STATUS_OPTIONS: Array<[MatrixStatusFilter, string]> = [
   ["all", "Any state"],
-  ...(["on", "off-packdeck", "off-external", "quarantined", "on-elsewhere", "check-incomplete", "shadowed", "drifted", "needs-approval", "refused", "enforced", "not-loaded", "read-only"] as const)
+  ...(["on", "off-packdeck", "off-external", "quarantined", "on-elsewhere", "check-incomplete", "shadowed", "drifted", "needs-approval", "approval-unread", "refused", "enforced", "not-loaded", "read-only"] as const)
     .map((state): [MatrixStatusFilter, string] => [state, MATRIX_STATE_META[state].label]),
 ]
 
 const KIND: Record<LibraryKind, MatrixItemKind> = { skills: "skill", hooks: "hook", agents: "agent", mcp: "mcp", commands: "command" }
 
+// The cells a press opens for review, as their item cannot be switched from here.
+const INSPECT_STATES = new Set<MatrixCellState>(["needs-approval", "approval-unread", "refused"])
+
 function CellGlyph({ state }: { state: Exclude<MatrixCellState, "not-applicable"> }) {
   if (state === "drifted" || state === "shadowed" || state === "check-incomplete" || state === "off-external" || state === "on-elsewhere" || state === "not-loaded") return <TriangleAlertIcon className="size-3 shrink-0" />
-  if (state === "needs-approval") return <ShieldAlertIcon className="size-3 shrink-0" />
+  if (state === "needs-approval" || state === "approval-unread") return <ShieldAlertIcon className="size-3 shrink-0" />
   if (state === "enforced" || state === "read-only") return <LockIcon className="size-3 shrink-0" />
   if (state === "refused") return <ShieldAlertIcon className="size-3 shrink-0" />
   return <i aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${state === "on" ? "bg-success" : "bg-muted-foreground/50"}`} />
@@ -118,12 +122,12 @@ function MatrixCellView({
     cell.detail,
     cell.sharedFolder ? SHARED_FOLDER_WARNING : "",
     cell.sharedNotice ?? "",
-    cell.canToggle && row.toggle ? `Press to turn it ${cell.nextEnabled ? "on" : "off"}` : cell.state === "needs-approval" || cell.state === "refused" ? "Press to open it" : "",
+    cell.canToggle && row.toggle ? `Press to turn it ${cell.nextEnabled ? "on" : "off"}` : INSPECT_STATES.has(cell.state) ? "Press to open it" : "",
   ].filter(Boolean).join("\n")
 
   const ariaLabel = `${row.name} for ${harnessDisplay}: ${cell.label}${cell.sharedFolder ? `. ${SHARED_FOLDER_WARNING}` : ""}${cell.sharedNotice ? `. ${cell.sharedNotice}` : ""}${cell.detail ? `. ${cell.detail}` : ""}`
   const isActionableToggle = Boolean(cell.canToggle && row.toggle && cell.nextEnabled !== undefined)
-  const isApprovalInspect = cell.state === "needs-approval" || cell.state === "refused"
+  const isApprovalInspect = INSPECT_STATES.has(cell.state)
   const pillClass = `inline-flex h-6 max-w-full items-center justify-center gap-1 rounded-md border px-1.5 text-xs font-medium whitespace-nowrap ${style}`
 
   const content = isActionableToggle ? (
