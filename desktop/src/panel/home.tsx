@@ -7,7 +7,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 
 import { FirstDone, FirstRun, StayedAsItWas, Unread } from "./first-run"
 import { agentReach } from "./home-model"
-import { AgentStack, MEDIUM, MENU, MENU_ITEM, ScreenHeading, useContents, useLoaded } from "./home-parts"
+import { afterMenu, AgentStack, MEDIUM, MENU, MENU_ITEM, ScreenHeading, useContents, useLoaded } from "./home-parts"
 import { count, type Profile } from "./model"
 import { NeedsYou } from "./needs-you"
 import { usePanel, viewOn } from "./panel-state"
@@ -68,7 +68,7 @@ function Decks({ onImport }: { onImport: () => void }) {
         </div>
         <DropdownMenu>
           <DropdownMenuTrigger render={<Button variant="brand" className={MEDIUM} data-focus-key="home-new" />}><PlusIcon data-icon="inline-start" />New</DropdownMenuTrigger>
-          <DropdownMenuContent align="end" sideOffset={6} className={MENU}>
+          <DropdownMenuContent align="end" sideOffset={6} finalFocus={afterMenu} className={MENU}>
             <DropdownMenuItem className={MENU_ITEM} data-focus-key="new-profile" onClick={actions.startCreate}><PlusIcon />New profile</DropdownMenuItem>
             <DropdownMenuItem className={MENU_ITEM} data-focus-key="home-add" onClick={actions.startAdd}><LinkIcon />Add a link or folder</DropdownMenuItem>
             {viewOn(state.data, "studio") && viewOn(state.data, "mix-with-ai") ? <DropdownMenuItem className={MENU_ITEM} data-focus-key="mix-with-ai" onClick={() => actions.studio("mix")}><ShuffleIcon />Mix a profile with AI</DropdownMenuItem> : null}
