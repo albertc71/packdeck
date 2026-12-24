@@ -10,6 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadProfiles, loadSwitches } from "../src/store.ts";
+import { agents, readJson, source, writeJson } from "./agent-commands.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { linearSpec } from "./mcp-translate-fixture.ts";
@@ -421,6 +422,28 @@ test("Restore names a tool server it could not take out of a closed folder, and 
   });
   engine.restore();
   assert.deepEqual(new Map([...agentFiles(home)].filter(([file]) => inside(file, shut))), new Map([...original].filter(([file]) => inside(file, shut))));
+});
+
+test("with Claude Code's folder closed, Restore keeps the plugin Claude Code installed on record, and uninstalls it once the folder opens", { skip }, (t) => {
+  const { home, homes, engine, skill } = agentFolders(t);
+  const claude = path.join(home, ".claude");
+  const sent: string[] = [];
+  const withCommands = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: true, runner: agents(homes, {}, sent) });
+  skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+  engine.on("Daily");
+  const plugin = "pd-daily@packdeck";
+  const marketplace = path.join(homes.packdeck, "generated", "marketplace");
+  writeJson(path.join(claude, "plugins/known_marketplaces.json"), { packdeck: { ...source(marketplace), installLocation: marketplace } });
+  writeJson(path.join(claude, "plugins/installed_plugins.json"), { version: 2, plugins: { [plugin]: [{ scope: "user", installPath: path.join(claude, "plugins/cache/packdeck/pd-daily/0.0.0"), version: "0.0.0" }] } });
+  const inClaude = () => new Map([...agentFiles(home)].filter(([file]) => inside(file, [".claude"])));
+  const before = inClaude();
+  closed([claude], () => { withCommands.restore(); });
+  assert.deepEqual([sent.filter((command) => command.startsWith("claude")), inClaude()], [[], before]);
+  withCommands.restore();
+  assert.deepEqual(sent.filter((command) => command.startsWith("claude")), [`claude uninstall ${plugin}`]);
+  assert.deepEqual(readJson(path.join(claude, "plugins/installed_plugins.json")).plugins, {});
 });
 
 // Packdeck wrote nothing in the folder, so there is no file of its own there for a person to repair.

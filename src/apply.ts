@@ -1041,6 +1041,7 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   // Their journals stay, so a Restore that reaches them later uninstalls and names their plugins too.
   for (const claude of [...declaring(), ...recordedClaudePlugins(state).keys()]) claudeHomes.delete(claude);
   for (const claude of claudeHomes) {
+    if (isLeftOut(claude)) continue;
     // Before the marketplace entry goes, since that entry is what shows the plugins came from this library's folder.
     notices.push(...uninstallClaudePlugins(home, options, claude, claudePlugins.get(claude) ?? new Set()));
     const notice = unlistClaudeMarketplace(home, options, claude);
