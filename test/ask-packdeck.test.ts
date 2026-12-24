@@ -161,6 +161,30 @@ test("an Apply that stops after the check offers the set again once all is put b
   assert.equal(unknown.conversation.messages[1].plan!.decision, "unconfirmed");
 });
 
+// Intent: the same report. A set that another program applied is not this set's, so it never closes this card.
+test("a press that finds the library changed by another program's set offers this set again", async (t) => {
+  const { engine, homes } = workspace(t);
+  const other = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false });
+  engine.createProfile("Daily");
+  const removal = { operations: [{ op: "remove", id: "profile:Daily" }] };
+  const input = { conversation: null, text: "Remove the Daily profile" };
+  const shown = await engine.changePlanRequest(input);
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can remove it.", removal) });
+  const { digest } = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  // The other set is applied after the press and just before the press gets the write lock, so it reaches History first.
+  const mkdtemp = fs.mkdtempSync;
+  const wait = t.mock.method(fs, "mkdtempSync", (...args: Parameters<typeof mkdtemp>) => {
+    if (path.basename(args[0]) === ".lock-") {
+      wait.mock.restore();
+      other.plugins.apply(removal);
+    }
+    return mkdtemp(...args);
+  });
+  await assert.rejects(engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest }), /nothing changed/);
+  assert.equal(readHistory(homes.packdeck).sets.length, 1, "only the other program's set is in History");
+  assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, undefined, "the set can still be read and decided");
+});
+
 test("a refused change set names its reason and changes nothing, and Discard records the choice", async (t) => {
   const { engine, written } = workspace(t);
   const input = { conversation: null, text: "Switch off the library" };
