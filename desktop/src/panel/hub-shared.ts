@@ -620,10 +620,17 @@ export function followsSwitch(item: Pick<CatalogSkill, "isOn" | "canToggle" | "k
   return state.status === "off-packdeck" || state.status === "quarantined" || (!item.canToggle && state.status === "read-only")
 }
 
-// Whether a closed folder inside an installed skill's own folder, or linked from there, keeps it on for this agent, or
-// for any without one: the agent is switched off only by moving the skill's folder.
+// Whether a closed folder inside an installed skill's own folder, or linked from there, or a link in it to another skill
+// keeps it on for this agent, or for any without one: the agent is switched off only by moving the skill's folder.
 export const keptInPlace = (item: Pick<InstalledSkill, "states" | "unopenedInside">, harness?: HarnessId) =>
-  Boolean(item.unopenedInside) && item.states.some((s) => s.status === "on" && !s.canToggle && (!harness || s.harness === harness))
+  item.states.some((s) => (item.unopenedInside || s.offAnyway) && s.status === "on" && !s.canToggle && (!harness || s.harness === harness))
+
+// The state that says what switching this skill off does, when a link to another skill is all that keeps it on for this
+// agent, or for every one without it. The person sees that first; an agent whose own setting switches it needs no warning.
+export const keptByLink = (item: Pick<InstalledSkill, "states">, harness?: HarnessId | "all") => {
+  const asked = item.states.filter((s) => !harness || harness === "all" || s.harness === harness)
+  return asked.some((s) => s.canToggle) ? undefined : asked.find((s) => s.offAnyway)
+}
 
 // An empty section takes no tab, except Hooks, which VISION.md keeps visible, the section already on screen, which the
 // command palette can open while it is empty, and one that could not be read, whose notice shows only inside it. A null

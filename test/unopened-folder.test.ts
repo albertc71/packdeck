@@ -17,6 +17,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+import { switchOffWays } from "./switch-off-ways.ts";
 
 function setup(t: TestContext) {
   const home = scratchFolder(t, "packdeck-unopened-");
@@ -364,31 +365,16 @@ test("whichever folders inside a skill are closed, no way of switching a skill o
   ];
   const pack = "installed:cursor";
   type Asked = typeof skills;
-  const one = (switchOff: (item: { packId: string; relativePath: string; name: string }) => { effects: string[] }) =>
-    (asked: Asked) => switchOff({ packId: pack, relativePath: asked[0].name, name: asked[0].name });
-  const alone: Record<string, (asked: Asked) => { effects: string[] }> = {
-    "the skill's switch": one(({ packId, relativePath }) => engine.toggleInstalledSkill({ packId, relativePath, enabled: false })),
-    "the switch for Cursor": one(({ packId, relativePath }) => engine.toggleInstalledSkill({ packId, relativePath, harness: "cursor", enabled: false })),
-    "skill off": one(({ packId, name }) => engine.skillSwitch(name, false, packId)),
-    "skill off --harness cursor": one(({ packId, name }) => engine.skillSwitch(name, false, packId, { harness: "cursor" })),
-    "skill off --harness all": one(({ packId, name }) => engine.toggleInstalledMany({ names: [name], pack: packId, harness: "all", enabled: false })),
-    "a switch by path": one((item) => engine.skillSwitchMany([{ ...item, enabled: false }])),
-  };
-  const together: typeof alone = {
-    "Disable for the selected skills": (asked) => engine.toggleInstalledMany({ items: asked.map(({ name }) => ({ packId: pack, relativePath: name })), enabled: false }),
-    "Disable for Cursor": (asked) => engine.toggleInstalledMany({ items: asked.map(({ name }) => ({ packId: pack, relativePath: name, harness: "cursor" })), enabled: false }),
-    "pack off": () => engine.packSwitch(pack, false),
-    "Turn off all skills": () => engine.allPacksOff(),
-  };
+  const { alone, together } = switchOffWays(engine, pack, "cursor");
 
   let tried = 0;
   const closings = Array.from({ length: 2 ** folders.length }, (_, step) => [drafts, ...folders.filter((_, index) => step & (1 << index))]);
   for (const shut of [...closings, []]) {
     closed(shut, () => {
-      const attempt = (route: string, asked: Asked, switchOff: (asked: Asked) => { effects: string[] }) => {
+      const attempt = (route: string, asked: Asked, switchOff: () => { effects: string[] }) => {
         const label = `${route}, ${asked.map(({ name }) => name).join(" and ")}, closed: ${shut.map((folder) => path.basename(folder)).join(", ") || "none"}`;
         let said: string;
-        try { said = switchOff(asked).effects.join("\n"); } catch (error) { said = (error as Error).message; }
+        try { said = switchOff().effects.join("\n"); } catch (error) { said = (error as Error).message; }
         const moved = skills.filter(({ directory }) => !fs.existsSync(directory)).map(({ name }) => name);
         const linkLeads = fs.lstatSync(linked).isSymbolicLink() && fs.existsSync(lint);
         // Put back before anything is asserted, because a closed folder can be opened again only where it was.
@@ -400,8 +386,8 @@ test("whichever folders inside a skill are closed, no way of switching a skill o
         assert.deepEqual(named.sort(), asked.flatMap(stopped).sort(), `named by ${label}: ${said}`);
         tried += 1;
       };
-      for (const [route, switchOff] of Object.entries(alone)) for (const item of skills) attempt(route, [item], switchOff);
-      for (const [route, switchOff] of Object.entries(together)) attempt(route, skills, switchOff);
+      for (const [route, switchOff] of Object.entries(alone)) for (const item of skills) attempt(route, [item], () => switchOff(item.name));
+      for (const [route, switchOff] of Object.entries(together)) attempt(route, skills, () => switchOff(skills.map(({ name }) => name)));
     });
   }
   assert.equal(tried, 33 * (6 * 3 + 4));

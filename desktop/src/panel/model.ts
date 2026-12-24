@@ -11,8 +11,8 @@ import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
-import { followsSwitch, hubTabShown, inProfile, isSkillMember, isWholePackMember, keptInPlace, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
-export { followsSwitch, hubTabShown, inProfile, isSkillMember, isWholePackMember, keptInPlace, packSwitchState, readerless, restorable, skillSwitchText }
+import { followsSwitch, hubTabShown, inProfile, isSkillMember, isWholePackMember, keptByLink, keptInPlace, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
+export { followsSwitch, hubTabShown, inProfile, isSkillMember, isWholePackMember, keptByLink, keptInPlace, packSwitchState, readerless, restorable, skillSwitchText }
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
@@ -52,6 +52,7 @@ export type HarnessSkillState = {
   detail?: string
   canToggle: boolean
   mode?: "config" | "quarantine"
+  offAnyway?: string
 }
 export type InstalledSkill = {
   key: string
