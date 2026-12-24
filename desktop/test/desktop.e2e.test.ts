@@ -1144,7 +1144,7 @@ journey("a subagent switched off in the window stays in the saved profile that h
   };
   await tab(page, "Installed");
   await page.locator('[data-focus-key="hub-tab:agents"]').click();
-  const agent = page.getByRole("switch", { name: "Toggle agent reviewer" });
+  const agent = page.getByRole("switch", { name: "Toggle subagent reviewer" });
   await agent.click();
   await idle(page);
   await shot(page, "subagent-off-in-profile");
