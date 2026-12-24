@@ -160,10 +160,10 @@ export function decideStaged(home: string, input: { id: unknown; decision: unkno
   try {
     applied = apply(found.set);
   } catch (error) {
-    if (nothingLeft()) {
-      save(home, found);
-      throw error;
-    }
+    // A choice that could not be put back stays unconfirmed on disk, so the card is told the same.
+    let back = nothingLeft();
+    if (back) try { save(home, found); } catch { back = false; }
+    if (back) throw error;
     const message = error instanceof Error ? error.message : String(error);
     return { staged: started, warning: `Packdeck could not confirm that the set was applied. Check its History. ${message}` };
   }

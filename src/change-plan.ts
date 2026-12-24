@@ -180,7 +180,7 @@ export async function readPlan(files: PrivateFiles, conversation: string, index:
 // Discard records the choice and changes nothing. Apply records that it started before the list changes, so an
 // interrupted or unrecorded outcome never puts the same set back on screen as a new choice; an Apply that stopped and
 // left nothing of the set puts the choice back, so the person can read the set again and decide.
-export async function decidePlan(files: PrivateFiles, home: string, input: { conversation: string; message: unknown; decision: unknown }, apply: (set: ChangeSet, begin: () => void) => Applied): Promise<{ conversation: Conversation; applied?: Applied; warning?: string }> {
+export async function decidePlan(files: PrivateFiles, home: string, input: { conversation: string; message: unknown; decision: unknown }, apply: (set: ChangeSet, watched: (run: () => Applied) => Applied) => Applied): Promise<{ conversation: Conversation; applied?: Applied; warning?: string }> {
   if (input.decision !== "apply" && input.decision !== "discard") throw new PackdeckError("choose Apply or Discard");
   const found = await readConversation(files, input.conversation);
   const target = planMessage(found, input.message);
@@ -191,18 +191,26 @@ export async function decidePlan(files: PrivateFiles, home: string, input: { con
     await saveConversation(files, conversation);
     return { conversation };
   }
-  // apply calls begin once it holds the write lock: until then nothing of this set has run, and another set may still finish.
-  let nothingLeft = () => true;
+  // What is left is read while apply holds the write lock: before that nothing of this set has run, and after it another
+  // program's set may be there.
+  let nothingLeft = true;
+  const watched = (run: () => Applied) => {
+    const nothingLeftNow = nothingLeftSince(home);
+    nothingLeft = false;
+    try { return run(); }
+    catch (error) {
+      nothingLeft = nothingLeftNow();
+      throw error;
+    }
+  };
   const started = withPlan(found, target.message, { ...target.plan, decision: "unconfirmed" });
   await saveConversation(files, started);
   let applied: Applied;
   try {
-    applied = apply(target.plan.set, () => { nothingLeft = nothingLeftSince(home); });
+    applied = apply(target.plan.set, watched);
   } catch (error) {
-    if (nothingLeft()) {
-      await saveConversation(files, found);
-      throw error;
-    }
+    // A choice that could not be put back stays unconfirmed in the conversation, so the card is told the same.
+    if (nothingLeft && await saveConversation(files, found).then(() => true, () => false)) throw error;
     const message = error instanceof Error ? error.message : String(error);
     return { conversation: started, warning: `Packdeck could not confirm that the set was applied. Check Plugins and its History. ${message}` };
   }
