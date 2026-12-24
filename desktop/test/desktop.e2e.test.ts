@@ -1268,7 +1268,7 @@ journey("a subagent folder the app cannot open is named on every tab while every
     await tab(page, "Installed");
     await page.locator('[data-skill-key="installed:claude:ub-mode"]').waitFor();
     await namesClosed(page, "Subagent", reviewer, "the Skills tab");
-    assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
+    assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the folder a second time as a duplicate check's warning");
     await shot(page, "closed-subagent-folder-skills");
     await opensWith(page, page.locator('[data-focus-key="skill-inspect:installed:claude:ub-mode"]'), "Raw", "name: ub-mode");
     await closeInspector(page);
@@ -1309,7 +1309,7 @@ journey("a subagent folder the app cannot open is named on every tab while every
     assert.equal(await hubTab(page, "agents").count(), 0);
     await page.locator('[data-skill-key="installed:claude:ub-mode"]').waitFor();
     await namesClosed(page, "Subagent", subagents, "the hub without a Subagents tab");
-    assert.equal(await page.getByTestId("dedupe-banner").count(), 0);
+    assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the agents folder either");
     await shot(page, "closed-subagent-folder-without-its-tab");
   } finally {
     reopen();
