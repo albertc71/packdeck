@@ -452,6 +452,42 @@ for (const how of ["settings in the hooks folder of a plugin", "settings that ar
   });
 }
 
+// Intent source: PACK-538, the open hook's screen shows the script behind its program's options, and a hook's own script
+// whatever its name. As for any script it shows, an edit appears there without Refresh.
+test("a script behind its program's options, or named like a program, is reported when edited, and an option's own file and the installed program are not", async (t) => {
+  const home = scratchFolder(t, "packdeck-options-");
+  liveIn(t, home);
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0" };
+  const codex = path.join(home, ".codex");
+  const at = (name: string) => path.join(codex, "checks", name);
+  const node = path.join(home, "tools", "node");
+  const cases: Array<{ matcher: string; hook: { command: string; args?: string[] }; shows: string }> = [
+    { matcher: "Bash", hook: { command: `node --no-warnings "${at("guard.mjs")}"` }, shows: at("guard.mjs") },
+    { matcher: "Write", hook: { command: "node --env-file checks/.env checks/beside.mjs" }, shows: at("beside.mjs") },
+    { matcher: "Edit", hook: { command: `powershell.exe -NoProfile -File "${at("guard.ps1")}"` }, shows: at("guard.ps1") },
+    { matcher: "Read", hook: { command: "node", args: ["--no-warnings", at("my guard.mjs")] }, shows: at("my guard.mjs") },
+    { matcher: "Glob", hook: { command: `"${at("python")}" -u "${at("next.mjs")}"` }, shows: at("python") },
+    { matcher: "Grep", hook: { command: `"${node}" --no-warnings "${at("strict.mjs")}"` }, shows: at("strict.mjs") },
+  ];
+  for (const file of [...cases.map(({ shows }) => shows), at("next.mjs"), at(".env"), node]) put(file, "first\n");
+  put(path.join(codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: cases.map(({ matcher, hook }) => ({ matcher, hooks: [{ type: "command", ...hook }] })) } }));
+  fs.mkdirSync(path.join(home, ".packdeck"));
+  const requests = createPanelRequests(engineFromEnv(env));
+  const shown = (matcher: string) => requests["packdeck.hooks.read"]({ id: requests["packdeck.hooks.list"]().find((hook) => hook.matcher === matcher)!.id });
+  const { watcher, reported, arrive } = watching(t, () => readsForWatchEnv(env));
+  watcher.start();
+  for (const file of [at(".env"), node]) fs.writeFileSync(file, "edited\n");
+  for (const { matcher, shows } of cases) {
+    assert.equal(shown(matcher).scriptPath, fs.realpathSync(shows), matcher);
+    fs.writeFileSync(shows, "edited\n");
+    assert.equal(shown(matcher).scriptContent, "edited\n", matcher);
+  }
+  const files = cases.map(({ shows }) => shows);
+  await arrive(files, "scripts the screen shows");
+  await delay(8 * DEBOUNCE_MS);
+  assert.deepEqual([...reported].sort(), [...files].sort());
+});
+
 test("adding and removing the plugin manifest that decides which script the open hook's screen shows is reported, an edit in it is not, and the script then shown is followed", { skip: process.platform === "win32" && "Windows looks beside the settings file whatever manifests are there" }, async (t) => {
   const home = scratchFolder(t, "packdeck-marker-");
   liveIn(t, home);
