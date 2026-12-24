@@ -123,33 +123,41 @@ function unreadableDetailIn(file: string): string | undefined {
   return first && `Packdeck could not read ${first.file} (${first.why})${others.length ? ` and ${others.length} more` : ""}`;
 }
 
+// Windows has one kind of link for a folder and another for a file.
+function leadsToFolder(link: string): boolean {
+  try {
+    return fs.statSync(link).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 // Fills an empty folder with a whole copy of another, or finishes a file's copy, with the modes and times of the original.
-// confirm runs before each of those is set, so that nothing somebody put there meanwhile is changed.
+// confirm looks again at an entry and at every folder above it before something is put into it or set on it, so that nothing
+// somebody put there meanwhile is filled or changed. Node's own recursive copy does not look, and follows a link there.
 function copyTree(from: string, to: string, confirm: () => void): void {
-  if (fs.lstatSync(from).isDirectory()) fs.cpSync(from, to, {
-    recursive: true, verbatimSymlinks: true, preserveTimestamps: true, force: false,
-    // With a filter Node does not copy folders in C++, where on some versions, such as 22.18, a folder it cannot open or
-    // create ends the whole process instead of throwing, so nothing would be undone.
-    filter: (source, copy) => {
-      const info = fs.lstatSync(source);
-      if (!info.isFile() && !info.isDirectory() && !info.isSymbolicLink()) throw new Error(`${source} is not a plain file`);
-      // On a disk that ignores case, some versions of Node, such as 22.18, merge two folders whose names differ in case only.
-      if (source !== from && fs.lstatSync(copy, { throwIfNoEntry: false })) throw new Error(`${source} and something beside it have the same name on the other disk, which may ignore case`);
-      return true;
-    },
-  });
-  // Some versions of Node, such as 22.18, keep the times of the files in a folder only. None sets the mode of a folder that
-  // was there already.
-  const finish = (source: string, copy: string): void => {
-    const info = fs.lstatSync(source);
-    if (info.isDirectory()) for (const entry of fs.readdirSync(source, { withFileTypes: true })) if (entry.isDirectory()) finish(path.join(source, entry.name), path.join(copy, entry.name));
+  const info = fs.lstatSync(from);
+  if (info.isDirectory()) for (const name of fs.readdirSync(from)) {
+    const source = path.join(from, name), copy = path.join(to, name), entry = fs.lstatSync(source);
+    if (!entry.isFile() && !entry.isDirectory() && !entry.isSymbolicLink()) throw new Error(`${source} is not a plain file`);
     confirm();
-    fs.utimesSync(copy, info.atime, info.mtime);
-    if (source !== from) return;
-    confirm();
-    fs.chmodSync(copy, info.mode);
-  };
-  finish(from, to);
+    if (fs.lstatSync(copy, { throwIfNoEntry: false })) throw new Error(`${source} and something beside it have the same name on the other disk, which may ignore case`);
+    if (entry.isSymbolicLink()) {
+      fs.symlinkSync(fs.readlinkSync(source), copy, leadsToFolder(source) ? "dir" : "file");
+      continue;
+    }
+    if (entry.isDirectory()) fs.mkdirSync(copy, { mode: 0o700 });
+    else fs.copyFileSync(source, copy, fs.constants.COPYFILE_EXCL);
+    const made = entityIdentity(copy);
+    copyTree(source, copy, () => {
+      confirm();
+      if (!made || entityIdentity(copy) !== made) throw new Error(`${copy} was moved or replaced, or could not be checked`);
+    });
+  }
+  confirm();
+  fs.lutimesSync(to, info.atime, info.mtime);
+  confirm();
+  fs.chmodSync(to, info.mode);
 }
 
 // What every entry of a folder reports about itself. Each change shows in it, and unlike a digest it is quick to take.
@@ -170,6 +178,35 @@ function linked(file: string, to: string): boolean {
     if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
     return false;
   }
+}
+
+// Puts a finished file at a free place where it can have no second name, and returns which file it is. It stays there only
+// whole and with its time: otherwise Packdeck removes it again. The time comes from the original, as the finished file's
+// did: exFAT keeps it in steps of 10 ms, and one that was rounded already can lose another step.
+function placeCopy(from: string, to: string, original: fs.Stats): string | null {
+  // Windows copies a file's time and read-only mark itself. Elsewhere they are set through the handle that made the file, so
+  // that nothing put there meanwhile is changed.
+  let handle: number | undefined, made: string | null = null;
+  if (process.platform === "win32") fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+  else handle = fs.openSync(to, "wx", 0o600);
+  try {
+    if (handle === undefined) made = entityIdentity(to);
+    else try {
+      made = identityOf(fs.fstatSync(handle, { bigint: true }));
+      fs.writeFileSync(handle, fs.readFileSync(from));
+      fs.futimesSync(handle, original.atime, original.mtime);
+      fs.fchmodSync(handle, original.mode);
+    } finally {
+      fs.closeSync(handle);
+    }
+    if (fs.lstatSync(to).mtimeMs !== fs.lstatSync(from).mtimeMs) throw new Error(`${to} did not keep its time`);
+  } catch (error) {
+    undoOrReport(error, `Packdeck could not clean up its unfinished copy. Check ${to}.`, () => {
+      confirmOwn(to, made);
+      fs.rmSync(to);
+    });
+  }
+  return made;
 }
 
 // Gives a finished folder the name of its place, in one step that never replaces a file. On Windows Node's own rename asks
@@ -204,9 +241,9 @@ interface DiskCopy {
 
 // Stands in for a rename between two disks, up to the removal of the original. The copy is made and checked under a hidden
 // name beside its place and takes the place in one step, as a folder does on one disk: all of it is there or nothing is, and
-// the step refuses anything there except, outside Windows, an empty folder made since the look just before it. Once the copy
-// is there, Packdeck removes nothing of it, since no check could tell for sure that nobody changed it: a later failure
-// names it instead.
+// the step refuses anything there except, outside Windows, an empty folder made since the look just before it. Only a file on a
+// disk without hard links is written at its place, by placeCopy. Once the copy is there, Packdeck removes nothing of it,
+// since no check could tell for sure that nobody changed it: a later failure names it instead.
 function copyToOtherDisk(home: string, from: string, to: string, { name, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
   const hidden = path.join(path.dirname(to), `.packdeck-move-${randomUUID()}`);
   let made: string | null | undefined, placed: string | null | undefined;
@@ -219,7 +256,7 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, confirm
   };
   try {
     confirm();
-    const original = stampOf(from), folder = fs.lstatSync(from).isDirectory();
+    const original = stampOf(from), info = fs.lstatSync(from), folder = info.isDirectory();
     if (folder) fs.mkdirSync(hidden, { mode: 0o700 });
     else fs.copyFileSync(from, hidden, fs.constants.COPYFILE_EXCL);
     made = entityIdentity(hidden);
@@ -236,19 +273,17 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, confirm
       made = undefined;
     } else {
       // A rename would replace a file.
-      const second = linked(hidden, to), { atime, mtime } = fs.lstatSync(hidden);
-      if (!second) fs.copyFileSync(hidden, to, fs.constants.COPYFILE_EXCL);
-      placed = entityIdentity(to);
-      if (!second) fs.utimesSync(to, atime, mtime);
+      placed = linked(hidden, to) ? entityIdentity(to) : placeCopy(hidden, to, info);
       removeHidden();
     }
     record.save();
     recorded = true;
     // The original goes next, so nothing may be missing from the copy by now, nor be new in the original, not even something
-    // that changed after its turn to be read.
+    // that changed after its turn to be read. The copy is looked at last: what it loses while Packdeck looks at the original
+    // is then nowhere else.
     const installed = stampOf(to);
     for (const place of [to, from]) if (writeDigest(place) !== whole) throw new Error(`${place} changed while Packdeck moved it`);
-    for (const [place, stamp] of [[to, installed], [from, original]] as const) if (stampOf(place) !== stamp) throw new Error(`${place} changed while Packdeck moved it`);
+    for (const [place, stamp] of [[from, original], [to, installed]] as const) if (stampOf(place) !== stamp) throw new Error(`${place} changed while Packdeck moved it`);
     confirm();
     confirmOwn(to, placed);
   } catch (error) {
@@ -981,12 +1016,15 @@ function hashFile(filePath: string): string {
   }
 }
 
+function identityOf(info: fs.BigIntStats): string | null {
+  if (info.ino === 0n || !(info.isFile() || info.isDirectory() || info.isSymbolicLink())) return null;
+  const kind = info.isSymbolicLink() ? "link" : info.isDirectory() ? "dir" : "file";
+  return `${kind}:${info.dev}:${info.ino}:${info.birthtimeNs}`;
+}
+
 function entityIdentity(file: string): string | null {
   try {
-    const info = fs.lstatSync(file, { bigint: true });
-    if (info.ino === 0n || !(info.isFile() || info.isDirectory() || info.isSymbolicLink())) return null;
-    const kind = info.isSymbolicLink() ? "link" : info.isDirectory() ? "dir" : "file";
-    return `${kind}:${info.dev}:${info.ino}:${info.birthtimeNs}`;
+    return identityOf(fs.lstatSync(file, { bigint: true }));
   } catch {
     return null;
   }

@@ -203,6 +203,15 @@ function aroundRecord(t: TestContext, home: string, before: () => void, after: (
 
 const isHidden = (file: string) => path.basename(file).startsWith(".packdeck-move-");
 
+// Runs something once the hidden copy is finished: the mode of its folder is set last.
+function afterCopy(t: TestContext, run: (hidden: string) => void): void {
+  const { chmodSync } = fs;
+  t.mock.method(fs, "chmodSync", (file: string, mode: fs.Mode) => {
+    chmodSync(file, mode);
+    if (isHidden(file)) run(file);
+  });
+}
+
 // Runs something once Packdeck has seen for the last time that the place of a finished folder is free.
 function afterLastLook(t: TestContext, to: string, run: () => void): void {
   const { lstatSync } = fs;
@@ -265,7 +274,7 @@ for (const on of [false, true]) for (const { what, copied, checked, placing, rec
     if (on) turn(false);
     const [from, to] = on ? [parked, live] : [live, parked];
     const original = stand(from), before = recorded();
-    const { cpSync, readFileSync } = fs;
+    const { readFileSync } = fs;
     let hidden = "", handled = false, saved = false, over = false;
     const standing = () => byHand.map((name) => stand(path.join(path.dirname(to), name.replace("hidden", path.basename(hidden)))));
     let put: unknown;
@@ -274,8 +283,7 @@ for (const on of [false, true]) for (const { what, copied, checked, placing, rec
       handled = true;
       try { hook({ from, to, hidden }); } finally { put = standing(); }
     };
-    t.mock.method(fs, "cpSync", (source: string, copy: string, options: fs.CopySyncOptions) => {
-      cpSync(source, copy, options);
+    afterCopy(t, (copy) => {
       hidden ||= copy;
       meanwhile(copied);
     });
@@ -324,11 +332,51 @@ for (const on of [false, true]) test(`nothing someone puts in the way of a subag
     assert.deepEqual([stand(to), stand(from), beside(to), recorded()], [found, original, [path.basename(to)], before], what);
     fs.rmSync(to, { recursive: true });
   }
-  put = () => fs.mkdirSync(to);
-  // Only Windows keeps an empty folder, so there the subagent stays where it was.
-  if (windows) assert.throws(() => turn(on), /^PackdeckError: Cannot switch planner: \S+release-notes already exists$/);
-  else turn(on);
-  assert.deepEqual([put, stand(windows ? from : to), beside(to)], [undefined, original, [path.basename(to)]]);
+  const theirs = () => [fs.lstatSync(to, { bigint: true }).ino, stand(to)];
+  let empty: unknown;
+  put = () => { fs.mkdirSync(to); empty = theirs(); };
+  // Only Windows keeps an empty folder, so there the subagent stays where it was until that folder is gone.
+  if (windows) {
+    assert.throws(() => turn(on), /^PackdeckError: Cannot switch planner: \S+release-notes already exists$/);
+    assert.deepEqual([theirs(), stand(from), beside(to), recorded()], [empty, original, [path.basename(to)], before]);
+    fs.rmdirSync(to);
+  }
+  turn(on);
+  assert.ok(empty);
+  assert.deepEqual([stand(to), beside(to), under(from), recorded()], [original, [path.basename(to)], [], on ? [] : ["planner"]]);
+});
+
+// Intent: VISION.md, "A file or folder that someone edited by hand is left as it is", also where a link in the hidden copy
+// leads to one. The link takes the place of a folder in the copy right after the named call on the named entry of the copy.
+const linkMoments = [
+  { when: "before that folder gets its next entry", inside: ".git", after: "chmodSync", entry: ".git/config" },
+  { when: "before that folder gets its time", inside: "templates", after: "chmodSync", entry: "templates/minor.md" },
+  { when: "before that folder gets its mode", inside: "templates", after: "lutimesSync", entry: "templates" },
+  { when: "once the copy is finished", inside: "templates", after: "chmodSync", entry: "" },
+] as const;
+for (const on of [false, true]) for (const { when, inside, after, entry } of linkMoments) test(`a link put in the copy of a subagent switched ${on ? "back on" : "off"} ${when} changes nothing where it leads, and a later try works`, (t) => {
+  const { homes, live, parked, recorded, turn } = setup(t);
+  if (on) turn(false);
+  const [from, to] = on ? [parked, live] : [live, parked];
+  const original = stand(from), before = recorded(), theirs = path.join(path.dirname(homes.packdeck), "Notes");
+  addByHand(theirs);
+  if (!windows) fs.chmodSync(theirs, 0o700);
+  fs.utimesSync(theirs, new Date(2025, 5, 1), new Date(2025, 5, 1));
+  const kept = stand(theirs), call = fs[after] as (...args: unknown[]) => void;
+  let linked = false;
+  t.mock.method(fs, after, (...args: unknown[]) => {
+    call(...args);
+    const [hidden, ...rest] = path.relative(path.dirname(to), String(args[0])).split(path.sep);
+    if (linked || !isHidden(hidden) || rest.join("/") !== entry) return;
+    linked = true;
+    const folder = path.join(path.dirname(to), hidden, inside);
+    moveAway(folder);
+    fs.symlinkSync(theirs, folder, "junction");
+  });
+  assert.throws(() => turn(on), entry ? /^PackdeckError: Cannot switch planner: \S+(\.git|templates) was moved or replaced, or could not be checked$/ : /^PackdeckError: Cannot switch planner: its copy does not match /);
+  assert.deepEqual([linked, stand(theirs), stand(from), beside(to), recorded()], [true, kept, original, [], before]);
+  turn(on);
+  assert.deepEqual([stand(to), under(from), recorded()], [original, [], on ? [] : ["planner"]]);
 });
 
 // Intent: "leaves no partial copy behind, and a later try works" when the program that gives the folder its place on Windows
@@ -363,12 +411,12 @@ for (const on of [false, true]) test(`a subagent stays whole when Packdeck is st
     import { onAnotherDisk } from ${file("./two-disks.ts")};
     const [homes, root, id, on] = JSON.parse(process.argv[1]);
     onAnotherDisk({ mock: { method: (object, name, step) => { object[name] = step; } } }, homes.packdeck);
-    const { cpSync } = fs;
+    const { copyFileSync } = fs;
     let files = 0;
-    fs.cpSync = (from, to, options) => cpSync(from, to, { ...options, filter: (file, at) => {
-      if (fs.lstatSync(file).isFile() && ++files === 3) process.kill(process.pid, "SIGKILL");
-      return options.filter(file, at);
-    } });
+    fs.copyFileSync = (from, to, mode) => {
+      if (++files === 3) process.kill(process.pid, "SIGKILL");
+      copyFileSync(from, to, mode);
+    };
     openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }).toggleAgent(id, on);
     console.log("not stopped");`;
   const { status, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-e", script, JSON.stringify([homes, path.dirname(homes.packdeck), id, on])], { encoding: "utf8" });
@@ -380,10 +428,10 @@ for (const on of [false, true]) test(`a subagent stays whole when Packdeck is st
 });
 
 // Intent: "leaves no partial copy behind, and a later try works" on a disk that fills. Bounded check of it on the real
-// engine: with room for one entry or one byte less than the folder takes, and with every smaller number of entries and
-// every step of the smallest file's bytes, the switch is refused before anything is at the place. With room for the folder it
-// works.
-for (const on of [false, true]) test(`however little room a disk has for a subagent switched ${on ? "back on" : "off"}, nothing of it is at the place unless all of it fits`, (t) => {
+// engine. Entries: the switch is refused, with nothing at the place, for every number from none to one less than the folder
+// takes. Bytes are sampled: it is refused for every multiple of the smallest file's size below what the files take, and for
+// one byte less than they take. With room for exactly the entries or exactly the bytes, it works.
+for (const on of [false, true]) test(`a subagent switched ${on ? "back on" : "off"} leaves nothing on a disk with room for too few entries, or for sampled numbers of too few bytes, and works with just enough`, (t) => {
   const { live, parked, recorded, turn } = setup(t);
   if (on) turn(false);
   const [from, to] = on ? [parked, live] : [live, parked];
@@ -399,16 +447,9 @@ for (const on of [false, true]) test(`however little room a disk has for a subag
     }
     if (entries.length + 1 > room.entries || [...files.values()].reduce((sum, each) => sum + each, size) > room.bytes) failWith("ENOSPC");
   };
-  const { cpSync, mkdirSync } = fs;
-  t.mock.method(fs, "cpSync", (source: string, copy: string, options: fs.CopySyncOptions) => cpSync(source, copy, {
-    ...options,
-    filter: (file, at) => {
-      if (!options.filter!(file, at)) return false;
-      const info = fs.lstatSync(file);
-      take(at, info.isFile() ? info.size : 0);
-      return true;
-    },
-  }));
+  const { copyFileSync, mkdirSync, symlinkSync } = fs;
+  t.mock.method(fs, "copyFileSync", (source: string, copy: string, mode?: number) => { take(copy, fs.lstatSync(source).size); copyFileSync(source, copy, mode); });
+  t.mock.method(fs, "symlinkSync", (target: string, link: string, type?: fs.symlink.Type) => { take(link); symlinkSync(target, link, type); });
   t.mock.method(fs, "mkdirSync", (folder: string, options?: fs.MakeDirectoryOptions) => { take(folder); return mkdirSync(folder, options); });
   const texts = Object.values(files).map((text) => text.length);
   const enough = { entries: 1 + (fs.readdirSync(from, { recursive: true })).length, bytes: texts.reduce((sum, each) => sum + each) };
@@ -431,7 +472,8 @@ for (const on of [false, true]) test(`however little room a disk has for a subag
 // Intent: VISION.md, "nothing lost" on a switch: the original is the only whole one until all of it is at the place. Bounded
 // check of it on the real engine: when any one entry is missing or another by the time the original would be removed, in the
 // copy or in the original itself, the original stays as it is, the switch is refused and the copy is named. It happens once
-// the switch is recorded, and again while Packdeck reads the last file it compares, when it has read all others.
+// the switch is recorded, and again while Packdeck reads the last file it compares, when it has read all others. What goes
+// from the copy once Packdeck has looked at all of the original for the last time is noticed too.
 const byThen: Record<string, (original: string, copy: string) => void> = {
   "gone from the copy": (_, copy) => fs.rmSync(copy, { recursive: true }),
   "another one in the copy": (_, copy) => { fs.rmSync(copy, { recursive: true }); fs.writeFileSync(copy, "Kept by hand"); },
@@ -452,10 +494,17 @@ for (const on of [false, true]) test(`a subagent switched ${on ? "back on" : "of
     if (saved && file === lastRead(from)) step("read");
     return text;
   });
+  const { lstatSync } = fs;
+  t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
+    const info = lstatSync(file, options);
+    if (saved && options?.bigint && file === lastRead(from)) step("looked at");
+    return info;
+  });
   // Nothing can be taken out of a read-only folder by hand either.
   setModes(from, 0o755);
-  for (const when of ["recorded", "read"]) for (const entry of entries) for (const [what, make] of Object.entries(byThen)) {
-    const label = `${entry} is ${what} once the ${when === "read" ? "last file is read" : "switch is recorded"}`;
+  for (const when of ["recorded", "read", "looked at"]) for (const entry of entries) for (const [what, make] of Object.entries(byThen)) {
+    if (when === "looked at" && what.endsWith("original")) continue;
+    const label = `${entry} is ${what} once the ${when === "recorded" ? "switch is recorded" : `last file is ${when}`}`;
     [moment, saved] = [when, false];
     let original: unknown, copy: unknown;
     change = () => { make(path.join(from, entry), path.join(to, entry)); original = stand(from); copy = stand(to); };
@@ -537,9 +586,9 @@ test("a subagent switched back on keeps the switched-off folder when the folder 
 
 test("a hidden copy of a subagent that cannot be removed again is named", { skip: windows ? "POSIX access bits to keep a folder from being emptied" : readsEverything }, (t) => {
   const { live, parked, turn } = setup(t);
-  const { cpSync } = fs;
-  t.mock.method(fs, "cpSync", (from: string, to: string, options: fs.CopySyncOptions) => {
-    cpSync(from, to, options);
+  const { copyFileSync } = fs;
+  t.mock.method(fs, "copyFileSync", (from: string, to: string, mode?: number) => {
+    copyFileSync(from, to, mode);
     fs.chmodSync(path.dirname(parked), 0o555);
     failWith("ENOSPC");
   });
@@ -584,19 +633,25 @@ test("a subagent moves to another disk when the mode of a folder in it cannot be
   assert.deepEqual([fs.existsSync(live), under(parked), recorded()], [false, whole, ["planner"]]);
 });
 
-// Intent: README.md, "Standalone files ... move to quarantine in ~/.packdeck/disabled with nothing lost": they share the copy.
-// Some disks have no second names for a file. Where they do, a disk that has room for the file once has enough.
-for (const hardLinks of windows ? [false] : [true, false]) test(`a subagent in a single file moves to another disk with${hardLinks ? "" : "out"} hard links and back with nothing lost, and never onto a file made there meanwhile`, (t) => {
+// A subagent kept in one file, with a time unlike that of a copy.
+function single(t: TestContext) {
   const { homes } = setup(t);
   const file = path.join(homes.claude, "agents", "reviewer.md");
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, agentMd.replace("planner", "reviewer"));
   if (!windows) fs.chmodSync(file, 0o640);
   fs.utimesSync(file, new Date(2026, 2, 1), new Date(2026, 2, 1));
-  const original = stand(file);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.claude)], registerWithCli: false });
   const { id } = engine.agents().find((agent) => agent.name === "reviewer")!;
-  const { copyFileSync, linkSync, renameSync } = fs;
+  return { homes, file, turn: (on: boolean) => engine.toggleAgent(id, on), entries: () => loadEntityQuarantine(homes.packdeck) };
+}
+
+// Intent: README.md, "Standalone files ... move to quarantine in ~/.packdeck/disabled with nothing lost": they share the copy.
+// Some disks have no second names for a file. Where they do, a disk that has room for the file once has enough.
+for (const hardLinks of windows ? [false] : [true, false]) test(`a subagent in a single file moves to another disk with${hardLinks ? "" : "out"} hard links and back with nothing lost, and never onto a file made there meanwhile`, (t) => {
+  const { homes, file, turn, entries } = single(t);
+  const original = stand(file);
+  const { copyFileSync, linkSync, openSync, renameSync } = fs;
   let late = false, recordable = true, copies = 0;
   const intoPlace = (to: string) => { if (late && path.basename(to) === "reviewer.md") fs.writeFileSync(to, "Kept by hand"); };
   t.mock.method(fs, "linkSync", (from: string, to: string) => {
@@ -609,23 +664,91 @@ for (const hardLinks of windows ? [false] : [true, false]) test(`a subagent in a
     intoPlace(to);
     copyFileSync(from, to, mode);
   });
+  t.mock.method(fs, "openSync", (at: string, flags: fs.OpenMode, mode?: fs.Mode) => {
+    if (flags === "wx") intoPlace(at);
+    return openSync(at, flags, mode);
+  });
   t.mock.method(fs, "renameSync", (from: string, to: string) => {
     if (!recordable && path.basename(to) === "entities.json") failWith("ENOSPC");
     renameSync(from, to);
   });
-  engine.toggleAgent(id, false);
-  const [{ name, quarantinePath: place }] = loadEntityQuarantine(homes.packdeck);
+  turn(false);
+  const [{ name, quarantinePath: place }] = entries();
   assert.deepEqual([fs.existsSync(file), name, stand(place), beside(place)], [false, "reviewer", original, [path.basename(place)]]);
-  engine.toggleAgent(id, true);
-  assert.deepEqual([stand(file), beside(file), loadEntityQuarantine(homes.packdeck), under(path.join(homes.packdeck, "disabled"))], [original, [path.basename(file)], [], []]);
+  turn(true);
+  assert.deepEqual([stand(file), beside(file), entries(), under(path.join(homes.packdeck, "disabled"))], [original, [path.basename(file)], [], []]);
   if (hardLinks) assert.equal(copies, 2);
 
   recordable = false;
-  assert.throws(() => engine.toggleAgent(id, false), (error: Error) => { assert.equal(error.message, `Cannot switch reviewer: ENOSPC: refused by the disk. Packdeck left its copy of reviewer at ${place}. Check it and move it away before you try again`); return true; });
+  assert.throws(() => turn(false), (error: Error) => { assert.equal(error.message, `Cannot switch reviewer: ENOSPC: refused by the disk. Packdeck left its copy of reviewer at ${place}. Check it and move it away before you try again`); return true; });
   assert.deepEqual([stand(file), stand(place), beside(place)], [original, original, [path.basename(place)]]);
   fs.rmSync(place);
 
   recordable = late = true;
-  assert.throws(() => engine.toggleAgent(id, false), /Cannot switch reviewer: EEXIST: .*reviewer\.md'$/);
-  assert.deepEqual([beside(place), fs.readFileSync(place, "utf8"), stand(file), loadEntityQuarantine(homes.packdeck)], [[path.basename(place)], "Kept by hand", original, []]);
+  assert.throws(() => turn(false), /Cannot switch reviewer: EEXIST: .*reviewer\.md'$/);
+  assert.deepEqual([beside(place), fs.readFileSync(place, "utf8"), stand(file), entries()], [[path.basename(place)], "Kept by hand", original, []]);
+});
+
+// Intent: the ruling that a subagent in a single file keeps its time, and "leaves no partial copy behind, and a later try
+// works": a file whose time cannot be set at its place is not a finished copy. Windows sets the time as it copies.
+type Slip = (at: { place: string; set: () => void }) => void;
+const slips: Record<string, { slip: Slip; theirs?: true; says: RegExp }> = {
+  "is not kept": { slip: ({ place }) => { if (windows) fs.utimesSync(place, new Date(), new Date()); }, says: /^Cannot switch reviewer: \S+reviewer\.md did not keep its time$/ },
+  ...(windows ? {} : {
+    "cannot be set": { slip: () => failWith("EIO"), says: /^Cannot switch reviewer: EIO: refused by the disk$/ },
+    "is set once someone put another file there": {
+      slip: ({ place, set }) => { moveAway(place); fs.writeFileSync(place, "Kept by hand"); fs.utimesSync(place, 1, 1); set(); }, theirs: true,
+      says: /^Cannot switch reviewer: \S+reviewer\.md did not keep its time\. Packdeck could not clean up its unfinished copy\. Check \S+reviewer\.md\.$/,
+    },
+  } satisfies Record<string, { slip: Slip; theirs?: true; says: RegExp }>),
+};
+for (const on of [false, true]) for (const [what, { slip, theirs, says }] of Object.entries(slips)) test(`a subagent in a single file switched ${on ? "back on" : "off"} on a disk without hard links stays where it was when its time ${what}, and a later try works`, (t) => {
+  const { homes, file, turn, entries } = single(t);
+  const original = stand(file);
+  t.mock.method(fs, "linkSync", () => failWith("EPERM"));
+  turn(false);
+  const [{ quarantinePath: parked }] = entries();
+  if (!on) turn(true);
+  const [from, to] = on ? [parked, file] : [file, parked], before = entries();
+  const { copyFileSync, futimesSync } = fs;
+  let over = false;
+  const slipOnce = (set: () => void) => {
+    if (over) return set();
+    over = true;
+    slip({ place: to, set });
+  };
+  if (windows) t.mock.method(fs, "copyFileSync", (source: string, copy: string, mode?: number) => { copyFileSync(source, copy, mode); if (copy === to) slipOnce(() => {}); });
+  else t.mock.method(fs, "futimesSync", (handle: number, atime: fs.TimeLike, mtime: fs.TimeLike) => slipOnce(() => futimesSync(handle, atime, mtime)));
+  assert.throws(() => turn(on), (error: Error) => { assert.match(error.message, says); return true; });
+  assert.deepEqual([over, stand(from), beside(to), entries()], [true, original, theirs ? ["reviewer.md", "reviewer.md-moved"] : [], before]);
+  if (theirs) {
+    assert.deepEqual([fs.readFileSync(to, "utf8"), fs.lstatSync(to).mtimeMs], ["Kept by hand", 1000]);
+    for (const name of beside(to)) fs.rmSync(path.join(path.dirname(to), name));
+  }
+  turn(on);
+  assert.deepEqual([stand(to), beside(to), fs.existsSync(from), entries().length], [original, ["reviewer.md"], false, on ? 0 : 1]);
+});
+
+// Intent: the same ruling, on exFAT, which has no hard links and rounds a time down to 10 ms. Node hands a time over as a
+// fraction of seconds, so 120 ms arrives as a little less, and the file is still a finished copy. On Windows Packdeck sets no time.
+if (!windows) test("a subagent in a single file moves to a disk that keeps times in steps of 10 ms and back", (t) => {
+  const { file, turn, entries } = single(t);
+  const written = Date.UTC(2026, 2, 1, 9, 30, 0, 123), step = 10_000_000n;
+  fs.utimesSync(file, new Date(written), new Date(written));
+  t.mock.method(fs, "linkSync", () => failWith("EPERM"));
+  const { futimesSync, lutimesSync } = fs;
+  const roundDown = (set: (time: number) => void, read: () => bigint) => { const time = read(); set(Number(time - time % step) / 1e9); };
+  t.mock.method(fs, "futimesSync", (handle: number, atime: fs.TimeLike, mtime: fs.TimeLike) => {
+    futimesSync(handle, atime, mtime);
+    roundDown((time) => futimesSync(handle, time, time), () => fs.fstatSync(handle, { bigint: true }).mtimeNs);
+  });
+  t.mock.method(fs, "lutimesSync", (at: string, atime: fs.TimeLike, mtime: fs.TimeLike) => {
+    lutimesSync(at, atime, mtime);
+    roundDown((time) => lutimesSync(at, time, time), () => fs.lstatSync(at, { bigint: true }).mtimeNs);
+  });
+  turn(false);
+  const [{ quarantinePath: parked }] = entries();
+  assert.deepEqual([Math.round(fs.lstatSync(parked).mtimeMs) - written, fs.existsSync(file)], [-3, false]);
+  turn(true);
+  assert.deepEqual([fs.existsSync(file), fs.existsSync(parked), entries()], [true, false, []]);
 });
