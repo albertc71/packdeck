@@ -10,8 +10,9 @@ import { HARNESSES } from "./harness-registry.ts";
 import { isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
-import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, resolveInstalledAgentFile, skillLinkName } from "./paths.ts";
+import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { profileAgentFile } from "./quarantine.ts";
 import { discoverSkills } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
@@ -2140,12 +2141,12 @@ export function buildProfileItems(
       }
     }
 
-    // Individual installed agent members resolve strictly inside their harness agents folder via routeLeaf.
+    // Read from the same file writeProfilePlugin publishes, which is in Packdeck's disabled folder while one is switched off.
     if (homes) {
       for (const member of selectedAgentMembers) {
         if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
-        const resolved = resolveInstalledAgentFile(homes, member.packId, member.relativePath);
-        if (!resolved) continue;
+        const resolved = profileAgentFile(home, homes, member.packId, member.relativePath);
+        if ("why" in resolved) continue;
         const identity = canonicalFileIdentity(resolved.file, warnings);
         if (!identity) continue;
         const fallbackName = path.basename(resolved.file).replace(/\.(?:agent\.md|md)$/i, "");

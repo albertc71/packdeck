@@ -901,12 +901,12 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (ids.length === 1) {
         const result = engine.toggleAgent(id, action === "on", harness);
         emit(result);
-        printReport({ effects: [...result.effects, ...result.notices] });
+        printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
         return;
       }
       const result = engine.toggleAgentsMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
       emit(result);
-      printReport({ effects: [...result.effects, ...result.notices] });
+      printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
       return;
     }
     if (action === "read") {
