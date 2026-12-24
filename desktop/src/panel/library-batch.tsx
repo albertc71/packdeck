@@ -72,8 +72,8 @@ function skillBatch(items: Picked<"skills">, all: LibraryEntry[], selected: Set<
     if (holding.length || settings.length) heldOff++
     for (const agent of [...holding, ...settings]) heldAgents.add(agent)
   }
-  const heldReason = heldBy.size === 2 ? "a switch saved for another skill, or Grok's own settings, keep"
-    : heldBy.has("switch") ? "a switch saved for another skill keeps" : "Grok's own settings keep"
+  const heldReason = heldBy.size === 2 ? "a switch saved for another skill, or ~/.grok/config.toml, keep"
+    : heldBy.has("switch") ? "a switch saved for another skill keeps" : "entries in ~/.grok/config.toml keep"
   const shared = only ? items.filter((item) => item.installed && !item.system && item.states.some((s) => s.harness === only && s.canToggle && switchesSharedFolder(s))).length : 0
   const skipped = libraryItems.length - switchable.length
   const named = (set: Set<HarnessId>) => agentList(enabled.agents.filter((agent) => set.has(agent)))
