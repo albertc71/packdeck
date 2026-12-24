@@ -519,7 +519,7 @@ packdeck account list
 packdeck account disconnect codex|grok
 ```
 
-`packdeck skill on|off` accepts several skill names before the flags, so you can switch them together. It also takes `--harness all` and `--path <relpath>`.
+`packdeck skill on|off` accepts several skill names before the flags, so you can switch them together. It also takes `--harness all` and `--path <relpath>`. If you give it a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing.
 
 ### Finding skills an agent does not see
 
