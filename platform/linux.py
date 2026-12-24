@@ -1,5 +1,6 @@
 """Use only an allowlist of programs. A private HOME alone still exposes system agent installs."""
 from pathlib import Path
+import math
 import os
 import re
 import subprocess
@@ -21,6 +22,32 @@ def gnu_timeout():
         if not result.returncode and match and (tuple(map(int, match.groups())) >= (9, 5) or backport):
             return str(Path(name).resolve()), backport
     raise RuntimeError('Need GNU timeout 9.5+ or an explicitly verified backport')
+
+
+MEMBERSHIP = Path('/proc/self/cgroup')
+CGROUPS = Path('/sys/fs/cgroup')
+
+
+def limit(file):
+    text = file.read_text().strip()
+    return math.inf if text == 'max' else int(text)
+
+
+def memory_limits():
+    # Node sizes its heap to the lower of these two files, and to the whole computer's memory when either is missing or
+    # zero; the kernel then kills a run held to less. Node reads only its own group, but the kernel also enforces the
+    # limits of the groups around it, so show the lowest limit above zero under both names. Mounting the group's folder
+    # instead would also show the tests its processes and usage.
+    group = re.search('^0::(.+)$', MEMBERSHIP.read_text(), re.M) if MEMBERSHIP.is_file() else None
+    if not group:
+        return []
+    folder = CGROUPS / group[1].lstrip('/')
+    groups = [path for path in (folder, *folder.parents) if path.is_relative_to(CGROUPS)]
+    files = [path / name for path in groups for name in ('memory.max', 'memory.high') if (path / name).is_file()]
+    lowest = min((file for file in files if 0 < limit(file) < math.inf), key=limit, default=None)
+    if not lowest:
+        return []
+    return ['--ro-bind', str(lowest), '/sys/fs/cgroup/memory.max', '--ro-bind', str(lowest), '/sys/fs/cgroup/memory.high']
 
 
 def command(work, node, kind, mode):
@@ -104,6 +131,7 @@ def command(work, node, kind, mode):
     (work / 'resolv.conf').write_text('nameserver 192.0.2.53\noptions attempts:1 timeout:1\n')
     for name in ('passwd', 'hosts', 'resolv.conf'):
         args.extend(['--ro-bind', str(work / name), '/etc/' + name])
+    args.extend(memory_limits())
     for key, value in {'HOME': '/trial/home', 'PATH': '/opt/node/bin:/opt/rust/bin:/usr/bin', 'LANG': 'C.UTF-8',
                        'SHELL': '/bin/sh', 'TMPDIR': '/tmp', 'USER': 'trial', 'XDG_CACHE_HOME': '/trial/cache',
                        'OUTSIDE_NET': os.readlink('/proc/self/ns/net'), 'OUTSIDE_PID': os.readlink('/proc/self/ns/pid')}.items():
