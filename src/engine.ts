@@ -2407,6 +2407,7 @@ export function openEngine(options: EngineOptions) {
 
       let inventory: ReturnType<typeof engine.installed> | undefined;
       const configOps: SkillSwitch[] = [];
+      const switched = new Set<string>();
       const quarantineOps: Array<{ skill: SkillRecord; harness?: HarnessId; enabled: boolean; readers?: HarnessId[]; anyway?: boolean }> = [];
 
       for (const target of targets) {
@@ -2436,16 +2437,22 @@ export function openEngine(options: EngineOptions) {
             inventory ??= engine.installed();
             const entry = inventory.find((item) => item.packId === skill.packId && item.relativePath === rel);
             const states = entry?.states ?? [];
+            const recordSwitched = (state: HarnessSkillState | undefined) => {
+              const isOn = state?.status === "on" || state?.status === "custom-external";
+              if (state && isOn !== target.enabled) switched.add(`${skill.packId}:${rel}`);
+            };
             if (harness) {
               const state = states.find((s) => s.harness === harness);
               if (state && !switchable(state, target.enabled, target.anyway)) {
                 if (target.enabled && entry && isAsAsked(entry, state, true)) continue;
                 throw refusal(state, state.detail ?? `${skill.name} is read-only for ${harness}`);
               }
+              if (allowedConfig.includes(harness)) recordSwitched(state);
             } else {
               for (const checked of allowedConfig) {
                 const state = states.find((s) => s.harness === checked);
                 if (state && !switchable(state, target.enabled, target.anyway)) throw refusal(state, state.detail ?? `${skill.name} is read-only for ${checked}`);
+                recordSwitched(state);
               }
             }
           }
@@ -2487,7 +2494,7 @@ export function openEngine(options: EngineOptions) {
       const crew = crewReading();
       const appliedQuarantine: Array<{ entry: QuarantineEntry; action: "quarantine" | "restore" }> = [];
       // By folder: the agents that asked for it to be moved away and still load it, and why it stayed.
-      const staysOn = new Map<string, { id: string; name: string; why: string; readers: HarnessId[] }>();
+      const staysOn = new Map<string, { name: string; why: string; readers: HarnessId[] }>();
       let leftOn: string[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
       // Settings cannot be written without this file, so a damaged one stops the switch before any folder is moved.
@@ -2509,7 +2516,7 @@ export function openEngine(options: EngineOptions) {
                 appliedQuarantine.push({ entry, action: "quarantine" });
               } catch (error) {
                 if (!(error instanceof SkillStaysOnError)) throw error;
-                staysOn.set(op.skill.directory, { id: `${op.skill.packId}:${rel}`, name: op.skill.name, why: error.message, readers: [...(op.readers ?? [])] });
+                staysOn.set(op.skill.directory, { name: op.skill.name, why: error.message, readers: [...(op.readers ?? [])] });
               }
             }
           } else {
@@ -2616,8 +2623,9 @@ export function openEngine(options: EngineOptions) {
           if (spec.reads.some((id) => touched.has(id)) && !options.homes.inactiveAgents?.includes(spec.id) && !missing.has(spec.id) && !report.effects.includes(reloadLine(spec))) report.effects.push(reloadLine(spec));
         }
         report.effects.push(...leftOn.map((line) => `${line}.`));
-        if (staysOn.size > 0) report.staysOn = [...staysOn.values()].map(({ id }) => id);
+        for (const { entry } of appliedQuarantine) switched.add(`${entry.packId}:${entry.relativePath}`);
       }
+      if (switched.size > 0) report.switched = [...switched];
       if (crew.state === "on") {
         const touched = [...configOps.flatMap((op) => [op.name, skillLinkName(op.name), ...(op.relativePath ? [path.basename(op.relativePath)] : [])]),
           ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath))];
@@ -2771,7 +2779,7 @@ export function openEngine(options: EngineOptions) {
         // One skill asked for by name stays an error. The rest is reported: All off, the app's selection and a name the
         // library also holds have library skills to switch after these.
         if (!(error instanceof SkillStaysOnError) || ("names" in input && items.length === 1)) throw error;
-        report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [], staysOn: ops.map((op) => `${op.packId}:${op.relativePath}`) };
+        report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
       }
       return { ...report, effects: [...report.effects, ...left] };
     },

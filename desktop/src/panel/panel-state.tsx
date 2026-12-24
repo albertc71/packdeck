@@ -1012,7 +1012,7 @@ function usePanelState() {
     ) => void run(async () => {
       const effects: string[] = []
       const commands: Array<{ code: number; command: string; stderr?: string; stdout?: string }> = []
-      const staysOn = new Set<string>()
+      const switched = new Set<string>()
       const collect = (res: any) => {
         const value = res?.report ?? res
         for (const e of (value?.effects ?? []) as string[]) {
@@ -1021,7 +1021,7 @@ function usePanelState() {
         for (const c of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
           commands.push(c)
         }
-        for (const id of (value?.staysOn ?? []) as string[]) staysOn.add(id)
+        for (const id of (value?.switched ?? []) as string[]) switched.add(id)
       }
       const installedItems = [...switchedItems.map(({ name: _name, ...item }) => item), ...leftOutItems]
       if (installedItems.length) {
@@ -1034,12 +1034,12 @@ function usePanelState() {
           }))
         } catch (error) {
           if (!installedItems.length) throw error
-          const names = [...new Set(switchedItems.filter((item) => !staysOn.has(`${item.packId}:${item.relativePath}`)).map((item) => item.name))]
+          const names = [...new Set(switchedItems.filter((item) => switched.has(`${item.packId}:${item.relativePath}`)).map((item) => item.name))]
           const agent = switchedItems[0]?.harness
-          const switched = names.length
+          const already = names.length
             ? `${names.join(", ")} ${names.length === 1 ? "is" : "are"} now ${nextEnabled ? "on" : "off"}${agent ? ` for ${labels[agent] ?? agent}` : ""}, but the selected library skills did not switch: `
             : ""
-          return { effects, commands, refusal: `${switched}${(error as Error)?.message || String(error)}` }
+          return { effects, commands, refusal: `${already}${(error as Error)?.message || String(error)}` }
         }
       }
       return { effects, commands }

@@ -555,8 +555,9 @@ export interface ApplyReport {
   clashes: Clash[];
   effects: string[];
   commands: Array<CommandResult & { command: string }>;
-  // Each skill, as packId:relativePath, that an agent still loads because its folder could not be moved. effects says why.
-  staysOn?: string[];
+  // The agents' own skills, as packId:relativePath, that this switch changed for at least one agent. One that already was as
+  // asked, or whose folder could not be moved, is not named.
+  switched?: string[];
 }
 
 export interface CommandResult {
