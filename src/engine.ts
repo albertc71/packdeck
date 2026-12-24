@@ -2913,8 +2913,8 @@ export function openEngine(options: EngineOptions) {
         denyPart: (partId) => engine.denyPart(partId),
       });
     },
-    agents(filters?: { harness?: HarnessId; sourceKind?: AgentRecord["sourceKind"]; agentKind?: AgentRecord["agentKind"] }): AgentRecord[] {
-      const all = scanAgents(options.homes, options.home);
+    agents(filters?: { harness?: HarnessId; sourceKind?: AgentRecord["sourceKind"]; agentKind?: AgentRecord["agentKind"] }, unopened?: DiscoverOptions["unopened"]): AgentRecord[] {
+      const all = scanAgents(options.homes, options.home, { unopened });
       if (!filters) return all;
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;

@@ -1546,7 +1546,11 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
   } catch (error) {
     warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
   }
-  const subagents = scanAgents(homes, home);
+  const subagents = scanAgents(homes, home, {
+    unopened: (folder, error) => {
+      if (!insideClosed(closed, folder)) warnings.push({ path: folder, scope: "user", message: `Could not open a subagent folder: ${withoutPath(error)}` });
+    },
+  });
 
   const workspace = options.workspaceDir ? scanWorkspaceOverrides(options.workspaceDir, readSkillCost) : null;
   if (workspace) warnings.push(...workspace.warnings);
