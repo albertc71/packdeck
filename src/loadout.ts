@@ -12,7 +12,7 @@ import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
 import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
-import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, loadSwitches, profileSkills, recordedName, rootSkills } from "./store.ts";
+import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch } from "./types.ts";
 
@@ -1539,7 +1539,8 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
   const packs = loadPacks(home);
   const packsById = new Map(packs.map((p) => [p.id, p]));
   const profiles = loadProfiles(home);
-  const switches = loadSwitches(home);
+  const { switches, error: switchesError } = readSwitches(home);
+  if (switchesError) warnings.push({ path: path.join(home, SWITCHES_FILE), scope: "library", message: switchesError });
   let approvals: Approval[] = [];
   try {
     approvals = loadApprovals(home);

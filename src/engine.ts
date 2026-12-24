@@ -96,6 +96,7 @@ import {
   loadSettings,
   loadState,
   loadSwitches,
+  readSwitches,
   loadSwitchReceipts,
   appendSwitchReceipt,
   loadTags,
@@ -593,9 +594,9 @@ export function openEngine(options: EngineOptions) {
     return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
   };
   // What a change set may name besides the built-in parts, read fresh for every check.
-  const pluginLibrary = (): Library => {
+  const pluginLibrary = (saved: ReturnType<typeof readSwitches> = { switches: loadSwitches(options.home) }): Library => {
     const quarantine = loadQuarantine(options.home);
-    const switches = loadSwitches(options.home);
+    const { switches } = saved;
     const packs = loadPacks(options.home);
     const byId = new Map(packs.map((pack) => [pack.id, pack]));
     return {
@@ -607,6 +608,7 @@ export function openEngine(options: EngineOptions) {
       approved: loadApprovals(options.home).reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
+      offKnown: saved.error === undefined,
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
       checkQuarantine: (id, only) => quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
@@ -2741,10 +2743,13 @@ export function openEngine(options: EngineOptions) {
     },
     status() {
       const settings = loadSettings(options.home);
+      const profiles = loadProfiles(options.home);
+      const { switches, error: switchesError } = readSwitches(options.home);
       return {
-        profiles: loadProfiles(options.home),
-        clashes: clashes(options.home),
-        switches: loadSwitches(options.home),
+        profiles,
+        clashes: clashes(options.home, profiles, switches),
+        switches,
+        ...(switchesError ? { switchesError } : {}),
         tags: loadTags(options.home),
         singleSkillSwitch: settings.singleSkillSwitch,
         ...(settings.packUpdates ? { packUpdates: settings.packUpdates } : {}),
@@ -3242,7 +3247,7 @@ export function openEngine(options: EngineOptions) {
     // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
     // The plugin list and its change sets. Reading and checking take no lock; apply and undo run in the locked wrappers below.
     plugins: {
-      list: () => listAll(options.home, pluginLibrary()),
+      list: () => listAll(options.home, pluginLibrary(readSwitches(options.home))),
       prepare: (set: unknown) => prepareLogos(parseChangeSet(set), options.network),
       check: (set: unknown) => {
         refreshAgents();
@@ -4099,6 +4104,9 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
   const inventory: Inventory = new Map();
   const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
   if (grants) {
+    // Every plugin is written from the saved switches, so they are read before the yes is saved: a yes saved first
+    // could stay on record after a refusal that nothing about the part caused.
+    loadSwitches(options.home);
     saveApprovals(options.home, approvals);
     try {
       if (holds) return apply(options.home, options, { approvals });
