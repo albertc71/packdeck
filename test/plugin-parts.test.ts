@@ -2738,28 +2738,34 @@ test("Undo of a Grok Build switch-off refuses a generated plugin that changed or
   }
 });
 
-// Intent: the guard just before Undo copies a generated plugin into Grok Build: a plugin that changes or vanishes after Undo
-// verified it, and before it is copied, is refused with nothing published. The damage is made at that boundary, so no earlier check can refuse it.
-test("Undo of a Grok Build switch-off refuses a generated plugin that changes or vanishes between its check and its copy", (t) => {
-  for (const damage of ["changed", "vanished"] as const) {
+// Intent: the guards around Undo's copy of a generated plugin into Grok Build: a plugin that changes or vanishes after Undo
+// verified it and before it is copied, or a copy that changes while it is made, is refused with nothing published. The damage is
+// made at that boundary, so no earlier check can refuse it.
+test("Undo of a Grok Build switch-off refuses a generated plugin that changes or vanishes between its check and its copy, and a copy that changes while it is made", (t) => {
+  for (const damage of ["changed", "vanished", "copy changed"] as const) {
     const { homes, engine } = withRunner(t, () => {});
     const folder = path.join(homes.grok, "plugins", "pd-work");
     fs.mkdirSync(homes.grok, { recursive: true });
     engine.off("Work");
     engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: true }] });
     const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Work", enabled: false }] });
-    const copy = fs.cpSync;
+    const [copy, copyFile] = [fs.cpSync, fs.copyFileSync];
     let injected = false;
     t.mock.method(fs, "cpSync", (from: fs.PathLike, to: fs.PathLike, options?: fs.CopySyncOptions) => {
-      // Undo of an unchanged plugin copies the saved folder it just compared with the generated one.
-      if (!injected && String(from).startsWith(path.join(homes.packdeck, "plugin-history")) && fs.statSync(from).isDirectory()) {
+      if (damage !== "copy changed" && !injected && String(from) === path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work")) {
         injected = true;
         if (damage === "changed") fs.writeFileSync(path.join(String(from), "edited-outside.txt"), "not approved\n");
         else fs.rmSync(from, { recursive: true, force: true });
       }
       return copy(from, to, options);
     });
-    assert.throws(() => engine.plugins.undo(set.id), damage === "changed" ? /or while it was copied/ : /ENOENT|or while it was copied/, damage);
+    t.mock.method(fs, "copyFileSync", (from: fs.PathLike, to: fs.PathLike, mode?: number) => {
+      copyFile(from, to, mode);
+      if (damage !== "copy changed" || injected || !String(to).startsWith(path.join(homes.grok, "plugins") + path.sep)) return;
+      injected = true;
+      fs.writeFileSync(path.join(path.dirname(String(to)), "edited-outside.txt"), "not approved\n");
+    });
+    assert.throws(() => engine.plugins.undo(set.id), { changed: /or while it was copied/, vanished: /ENOENT|or while it was copied/, "copy changed": /changed while it was made/ }[damage], damage);
     t.mock.restoreAll();
     assert.ok(injected, `${damage}: the change was made at the copy`);
     assert.equal(fs.existsSync(folder), false, `${damage}: nothing reached Grok Build`);
