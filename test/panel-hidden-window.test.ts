@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { markProfileConfirmed, panelWindow, profileSwitch, waitForDom } from "./panel-setup.ts";
+import { chooseMenu, markProfileConfirmed, panelWindow, profileSwitch, waitForDom } from "./panel-setup.ts";
 
 type Change = { paths: string[]; at: number };
 
@@ -64,7 +64,7 @@ async function open(t: TestContext) {
       requests["packdeck.profile.create"]({ name });
       tell({ paths: [path.join(homes.packdeck, "profiles.json")], at: Date.now() });
     },
-    // Presses Refresh, in the Library, while another Packdeck command holds the library, waits for the reason and goes Home.
+    // Presses Refresh, under View in the Library, while another Packdeck command holds the library, waits for the reason and goes Home.
     async refreshRefused() {
       const press = async (key: string) => {
         const button = () => doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]:enabled`);
@@ -73,7 +73,8 @@ async function open(t: TestContext) {
       };
       panel.refuseScan = true;
       await press("nav:skills");
-      await press("refresh");
+      await waitForDom(doc, "the Library's View button", () => doc.querySelector("#library-view:enabled"));
+      await chooseMenu(doc, "View", "Refresh");
       await waitForDom(doc, "the refusal is shown", () => doc.body.textContent?.includes("Another Packdeck command is running."));
       await press("nav:profiles");
     },
