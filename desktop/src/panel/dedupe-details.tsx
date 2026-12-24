@@ -4,6 +4,7 @@ import { GitCompareIcon } from "@/components/icons"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
+import { agentName } from "../../../src/harness-registry"
 import { SMALL } from "./home-parts"
 import { usePanel } from "./panel-state"
 
@@ -14,7 +15,7 @@ export function DedupeDetails() {
   return (
     <div data-testid="dedupe-details" className="flex flex-col gap-1.5 text-xs">
       <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <span>Grok dedupe mode:</span>
+        <span>{agentName("grok")} dedupe mode:</span>
         <Badge variant="outline" className="font-mono text-xs">
           {dedupe.grokMode === "disable-compat" ? "disable-compat" : "smart-omission"}
         </Badge>
@@ -36,14 +37,14 @@ export function DedupeDetails() {
 
       {leaked.map((item) => (
         <div key={`leak:${item.slug}`} className="flex flex-wrap items-start gap-1.5 rounded-md border bg-background/80 px-2.5 py-1.5">
-          <Badge variant="destructive" className="text-xs">Grok leak</Badge>
+          <Badge variant="destructive" className="text-xs">{agentName("grok")} leak</Badge>
           <Badge variant="secondary" className="gap-1 text-xs">
             <HarnessIcon harness="grok" className="size-3" />
-            Grok
+            {agentName("grok")}
           </Badge>
           <b className="font-mono font-semibold">{item.slug}</b>
           <span className="min-w-0 flex-1 text-muted-foreground">
-            Claude plugin slug is reachable by Grok without explicit Grok config override. Click Deduplicate to sync Grok’s plugin list.
+            {`Claude plugin slug is reachable by ${agentName("grok")} without an explicit override in ~/.grok/config.toml. Click Deduplicate to sync its plugin list.`}
           </span>
         </div>
       ))}

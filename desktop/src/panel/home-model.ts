@@ -144,8 +144,8 @@ export function agentReach(agents: AgentIdentity[]): { reached: AgentIdentity[];
 
 export type CoverageRow = { name: string; have: Set<string> }
 
-// The skills already on in some agent, one row a name, with the agents that have it. An installed record lists Grok for
-// every skill in Claude Code's and Cursor's folders, even when Grok's own settings stop it reading them; only the
+// The skills already on in some agent, one row a name, with the agents that have it. An installed record lists the
+// Grok Build terminal for every skill in ~/.claude and ~/.cursor, even when its own settings stop it reading them; only the
 // engine's account of what each agent loads knows that.
 export function installedCoverage(installed: InstalledSkill[], loaded: Snapshot["skillsLoaded"]): CoverageRow[] {
   const grokLoads = loaded?.grok && new Set(loaded.grok)

@@ -3,10 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
 import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, waitForDom, type Answer } from "./panel-setup.ts";
+
+const DESKTOP = agentName("cursor");
 
 // The approved plan for a calmer app gives the intent of every test here: its new Home, its two-press first minute, and
 // its list of where each feature goes.
@@ -49,13 +52,13 @@ const dots = (doc: Document) => Object.fromEntries([...doc.querySelectorAll('tab
 test("two presses share installed skills with every agent a profile reaches, and nothing is written before Turn on", async (t) => {
   const { doc, button, requests, agents, dir } = await withSkills(t);
   assert.match(doc.querySelector("#content h1")!.textContent!, /3 skills/);
-  // Claude Code, Codex, Antigravity and Grok Build, which reads Claude Code's folder beside its own.
+  // Claude Code, Codex, Antigravity and the Grok Build terminal, which reads Claude Code's folder beside its own.
   assert.deepEqual(dots(doc), {
     "api-review": ["does not have it", "has it", "does not have it", "does not have it"],
     "commit-message": ["has it", "does not have it", "does not have it", "has it"],
     "release-notes": ["has it", "does not have it", "does not have it", "has it"],
   });
-  assert.match(doc.querySelector("#content")!.textContent!, /Profiles do not reach (Pi and Cursor|Cursor and Pi)\. They keep what they have\./);
+  assert.match(doc.querySelector("#content")!.textContent!, new RegExp(`Profiles do not reach (Pi and ${DESKTOP}|${DESKTOP} and Pi)\\. They keep what they have\\.`));
 
   const before = tree(agents), library = tree(path.join(dir, "packdeck"));
   button("Save my current setup").click();
@@ -152,8 +155,8 @@ test("a refused second write is named beside the reload steps of the first, and 
   assert.match(doc.querySelector("#messages .notice")!.textContent!, /Current setup is on, but subagent reviewer did not join it: the profiles file is locked/);
 });
 
-// Grok Build reads the skill folders of Claude Code and Cursor unless its own settings say not to.
-test("the grid leaves Grok Build out of a folder its settings stop it reading", async (t) => {
+// The Grok Build terminal reads ~/.claude/skills and ~/.cursor/skills unless its own settings say not to.
+test("the grid leaves the Grok Build terminal out of a folder its settings stop it reading", async (t) => {
   const { doc } = await setup(t, undefined, (dir) => {
     const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
     for (const home of [homes.claude, homes.grok, homes.cursor!]) fs.mkdirSync(home, { recursive: true });
@@ -279,7 +282,7 @@ test("Undo of an installed skill's switch puts it back", async (t) => {
   const { doc, requests, sixSeconds, card } = await skillCard(t, "installed:claude:commit-message");
   const status = () => requests["packdeck.snapshot"]().installed.find((item) => item.name === "commit-message")!.states.map((state) => state.status);
   const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
-  // Claude Code and Grok Build both read Claude Code's folder.
+  // Claude Code and the Grok Build terminal both read Claude Code's folder.
   assert.deepEqual(status(), ["on", "on"]);
   card().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
   await waitForDom(doc, "Undo", () => message() === "commit-message is offUndo");
@@ -310,11 +313,11 @@ test("switching off one of two copies of a skill says which agents still have th
   assert.equal(doc.querySelector('[data-testid="undo-message"]')!.textContent, "commit-message is off here, but Codex still has itUndo");
 });
 
-// Grok Build's own setting goes by the skill's name and Antigravity's by its folder's name, so each holds off the
+// The Grok Build terminal's own setting goes by the skill's name and Antigravity's by its folder's name, so each holds off the
 // profile's copy too, and only for the agent whose setting the switch changed.
 for (const [root, keeps, said] of [
   ["claude", ["claude", "codex", "antigravity"], "Claude Code, Codex and Antigravity keep it"],
-  ["gemini", ["claude", "codex", "grok"], "Claude Code, Codex and Grok Build keep it"],
+  ["gemini", ["claude", "codex", "grok"], `Claude Code, Codex and ${agentName("grok")} keep it`],
 ] as const) test(`switching off your own copy in the ${root} folder names the profile that still gives the skill and the agents that keep it`, async (t) => {
   const { doc, requests, refresh, card } = await skillCard(t, `installed:${root}:commit-message`, root);
   requests["packdeck.profile.create"]({ name: "Daily" });
