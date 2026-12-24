@@ -622,7 +622,6 @@ export function canonicalFileIdentity(
   filePath: string,
   warnings: DedupeWarning[],
   harness?: HarnessId,
-  refuse?: (bytes: Buffer) => string | undefined,
 ): CanonicalIdentity | null {
   let isSymlink = false;
   let symlinkTarget: string | undefined;
@@ -642,7 +641,6 @@ export function canonicalFileIdentity(
       return null;
     }
     const bytes = fs.readFileSync(realPath);
-    if (refuse?.(bytes)) return null;
     const hash = createHash("sha256");
     hashText(hash, "packdeck-file-v1");
     hashField(hash, bytes);
@@ -2198,8 +2196,7 @@ export function buildProfileItems(
         if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
         const resolved = profileOwnFile("agent", home, homes, member.packId, member.relativePath);
         if (!("file" in resolved)) continue;
-        // One the plugin leaves out, not being what Packdeck moved, must not stand in for another that says the same.
-        const identity = canonicalFileIdentity(resolved.file, warnings, undefined, resolved.notMoved);
+        const identity = canonicalFileIdentity(resolved.file, warnings);
         if (!identity) continue;
         const fallbackName = path.basename(resolved.file).replace(/\.(?:agent\.md|md)$/i, "");
         const agentName = member.memberName ?? readAgentName(resolved.file, fallbackName);

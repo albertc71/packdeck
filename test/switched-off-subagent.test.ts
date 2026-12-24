@@ -8,9 +8,7 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes, resolveHarnessHomes } from "../src/paths.ts";
-import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { installStandIns } from "./agent-env.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 installStandIns("node", "sh");
@@ -252,24 +250,19 @@ test("a subagent's switch stands beside a saved profile that cannot be written, 
   assert.equal(fs.existsSync(own.reviewer), true);
 });
 
-// VISION.md: Packdeck names what it cannot match to its record. Restore takes a left-out subagent's published copy away too,
-// so it says so as a switch does.
-test("a switched-off subagent whose file or folder was edited is left out as switched off, by a switch and by Restore", (t) => {
-  const { homes, engine, own, ids, moved, published, switchSkill } = setup(t);
-  engine.toggleAgentsMany([{ id: ids.reviewer, enabled: false }, { id: ids.planner, enabled: false }]);
-  const planner = path.join(homes.packdeck, "disabled", "agents", "agents", "agents", "planner");
-  const line = (state: string) => (([["Daily", "reviewer", `file at ${moved}`], ["Daily", "planner", `folder at ${planner}`], ["Review", "reviewer", `file at ${moved}`]]) as const).map(([profile, name, place]) =>
-    `${profile}: left out the subagent ${name}; it ${state} switched off, and its ${place} does not match Packdeck's record of what it moved`);
-  const leftOut = (said: string[]) => said.filter((item) => item.includes("left out"));
-  for (const file of [moved, path.join(planner, "agent.md")]) fs.appendFileSync(file, "One more step\n");
-  assert.deepEqual(leftOut(switchSkill(false)), line("is"));
-  assert.deepEqual([published("pd-daily"), published("pd-review")], [[], []]);
-  assert.deepEqual(leftOut(engine.restore()), line("was"));
-  assert.deepEqual([fs.existsSync(own.reviewer), fs.existsSync(own.planner)], [false, false]);
-  assert.deepEqual([moved, path.join(planner, "agent.md")].map((file) => fs.readFileSync(file, "utf8")), ["reviewer", "planner"].map((name) => `${body(name)}One more step\n`));
+// Packdeck holds a switched-off command to its record of what it moved, but keeps a subagent available without that check, so
+// a change beside its agent.md does not take it from the profile.
+test("a switched-off subagent kept as a folder stays in its saved profile when another file in the folder changes", (t) => {
+  const { homes, engine, own, ids, published, switchSkill } = setup(t);
+  fs.writeFileSync(path.join(path.dirname(own.planner), "notes.md"), "One step\n");
+  engine.toggleAgent(ids.planner, false);
+  fs.writeFileSync(path.join(homes.packdeck, "disabled", "agents", "agents", "agents", "planner", "notes.md"), "Another step\n");
+  assert.deepEqual(switchSkill(false).filter((item) => item.includes("left out")), []);
+  assert.deepEqual(published("pd-daily"), [PLANNER, REVIEWER]);
 });
 
-// The same for one whose old place is taken: Packdeck takes no folder and follows no link there.
+// VISION.md: "Failures are named, never guessed". Packdeck takes no folder and follows no link at a subagent's old place.
+// Restore takes the left-out subagent's published copy away too, so it says so as a switch does.
 test("a switched-off subagent whose old place holds a folder or a link is left out as switched off, by a switch and by Restore", (t) => {
   const { root, homes, engine, own, ids, moved, published, switchSkill } = setup(t);
   engine.toggleAgentsMany([{ id: ids.reviewer, enabled: false }, { id: ids.planner, enabled: false }]);
@@ -286,72 +279,6 @@ test("a switched-off subagent whose old place holds a folder or a link is left o
   assert.deepEqual(leftOut(engine.restore()), lines);
   assert.deepEqual([moved, path.join(homes.packdeck, "disabled", "agents", "agents", "agents", "planner", "agent.md")].map((file) => fs.readFileSync(file, "utf8")), [body("reviewer"), body("planner")]);
   assert.deepEqual([fs.readdirSync(own.reviewer), fs.lstatSync(path.dirname(own.planner)).isSymbolicLink(), fs.readFileSync(path.join(elsewhere, "agent.md"), "utf8")], [[], true, "---\nname: planner\n---\n\nHow to do something else\n"]);
-});
-
-// Every switch writes every profile, so one subagent's folder must not hold the others up, nor a part of it that can be read
-// pass for the whole: a switch records a folder without what it could not open in it.
-type Unchecked = { what: string; why: string; before?: (folder: string) => () => void; after?: (folder: string) => () => void; skip?: string | false };
-const DENIED = process.platform === "win32" ? "EPERM" : "EACCES";
-const over = `over the limit of ${SOURCE_LIMITS.files} files and folders and 100 MB for one folder`;
-const tooLarge = (folder: string) => {
-  const file = path.join(folder, "data.bin");
-  fs.writeFileSync(file, "");
-  // As large as all of the folder may be, so it is agent.md that takes it over. The file takes no room on most disks.
-  fs.truncateSync(file, SOURCE_LIMITS.bytes);
-  return () => fs.rmSync(file);
-};
-const tooMany = (folder: string) => {
-  const cases = path.join(folder, "cases");
-  fs.mkdirSync(cases);
-  for (let index = 0; index < SOURCE_LIMITS.files; index += 1) fs.writeFileSync(path.join(cases, `${index}`), "");
-  return () => fs.rmSync(cases, { recursive: true });
-};
-const unchecked: Unchecked[] = [
-  { what: "holds more bytes than a pack may, agent.md included", why: `data.bin: ${over}`, before: tooLarge },
-  { what: "holds more files than a pack may", why: `${path.join("cases", path.sep)}: ${over}`, before: tooMany },
-  { what: "holds a file that cannot be read", why: `${path.join("notes", "steps.md")}: ${DENIED}`, after: (folder) => denyRead(path.join(folder, "notes", "steps.md")), skip: readsEverything },
-  { what: "holds a folder that was closed before the switch", why: `${path.join("notes", path.sep)}: ${DENIED}`, before: (folder) => denyRead(path.join(folder, "notes")), skip: readsEverything },
-];
-for (const { what, why, before, after, skip } of unchecked) {
-  test(`a switched-off subagent whose folder ${what} is left out as switched off, and every profile is written`, { skip }, (t) => {
-    const { homes, engine, own, ids, published, switchSkill } = setup(t);
-    const home = path.dirname(own.planner);
-    const folder = path.join(homes.packdeck, "disabled", "agents", "agents", "agents", "planner");
-    const leftOut = (said: string[]) => said.filter((item) => item.includes("left out"));
-    const line = (state: string) => [`Daily: left out the subagent planner; it ${state} switched off, and Packdeck could not check its folder at ${folder} against its record of what it moved (${path.join(folder, why)})`];
-    const anew = "reviewer.md: How to do it anew";
-    fs.mkdirSync(path.join(home, "notes"));
-    fs.writeFileSync(path.join(home, "notes", "steps.md"), "One step\n");
-    let undo = before?.(home);
-    const off = engine.toggleAgent(ids.planner, false).effects;
-    assert.deepEqual([fs.existsSync(own.planner), leftOut(off), published("pd-daily")], [false, before ? line("is") : [], before ? [REVIEWER] : [PLANNER, REVIEWER]]);
-    undo ??= after!(folder);
-    fs.writeFileSync(own.reviewer, "---\nname: reviewer\n---\n\nHow to do it anew\n");
-    assert.deepEqual(leftOut(switchSkill(false)), line("is"));
-    assert.deepEqual([published("pd-daily"), published("pd-review")], [[anew], [anew]]);
-    if (before) {
-      assert.deepEqual(leftOut(engine.restore()), line("was"));
-      assert.deepEqual([fs.readFileSync(own.planner, "utf8"), fs.existsSync(folder)], [body("planner"), false]);
-    }
-    undo();
-    assert.deepEqual(leftOut(switchSkill(true)), []);
-    assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER, anew], [anew]]);
-  });
-}
-
-// A profile gives an agent one of two subagents that say the same. One that is left out must not count as that one.
-test("a switched-off subagent edited to say what another one in the profile says does not keep that one from Claude Code", (t) => {
-  const { homes, engine, ids, moved, forClaude, switchSkill } = setup(t);
-  const checker = path.join(homes.codex, "agents", "checker.md");
-  fs.mkdirSync(path.dirname(checker), { recursive: true });
-  fs.writeFileSync(checker, "---\nname: checker\ndescription: Used for checker\n---\n\nHow to do checker\n");
-  engine.scan();
-  engine.addToProfile("Daily", "", undefined, undefined, { kind: "agent", memberId: "codex:agent:agents/checker.md" });
-  engine.toggleAgent(ids.reviewer, false);
-  assert.deepEqual(forClaude("pd-daily"), ["checker.md", "planner.md", "reviewer.md"]);
-  fs.copyFileSync(checker, moved);
-  switchSkill(false);
-  assert.deepEqual(forClaude("pd-daily"), ["checker.md", "planner.md"]);
 });
 
 // An earlier version published the profiles without a switched-off subagent. Restore adds no file to a published plugin
