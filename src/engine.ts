@@ -39,7 +39,7 @@ import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./ha
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, SkillStaysOnError, switchRoutes } from "./quarantine.ts";
-import { readHookSource, readStashedHooks, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
+import { loadStashedHooks, readHookSource, readStashedHooks, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
@@ -4389,7 +4389,11 @@ function resolveProfileMemberInput(
     if (!found && !item.memberId && !item.memberName && item.packId) {
       found = hooks.find((hook) => hook.id === item.packId);
     }
-    if (!found) throw new PackdeckError(`no hook found: ${query}`);
+    if (!found) {
+      // As for noSuchHook, a hook Packdeck switched off is missing from the list while its record cannot be read.
+      loadStashedHooks(options.home);
+      throw new PackdeckError(`no hook found: ${query}`);
+    }
     const checked = profileHookMember(found);
     if (!checked.ok) throw new PackdeckError(checked.error);
     return checked.member;

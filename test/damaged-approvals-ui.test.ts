@@ -70,6 +70,8 @@ for (const [name, notice, what] of [["approvals.json", "approvals-error", "a lis
       for (const words of told) assert.deepEqual([words.includes("Approval not read"), /needs approval|approval required|re-approve/i.test(words)], [ledger, false], words);
       assert.deepEqual([listed, choices], [ledger, ledger ? [true, true, true, true] : [true, false, true, false]]);
       await open("loadout", "code-review");
+      const placed = [...doc.querySelectorAll('[data-testid="loadout-entry:mcp:tickets"]')].map((row) => [row.getAttribute("data-resolution"), row.textContent!.includes("Approval not read")]);
+      assert.deepEqual(placed, [ledger ? ["approval-unread", true] : ["active", false]]);
       await open("plugins", "team");
       await open("settings", "Restore");
       await open("studio", "Your drafts and replies will appear here.");

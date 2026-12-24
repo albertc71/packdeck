@@ -772,7 +772,7 @@ test("finishing an interrupted write's ledger survives a stop after its recovery
   const merged = fs.readFileSync(fourth.ledger, "utf8"), damaged = '{"version":1,"approvals":"none"}\n';
   assert.deepEqual(JSON.parse(merged).approvals.map((item: { id: string }) => item.id), ["b"]);
   fs.writeFileSync(fourth.ledger, damaged);
-  assert.equal(saveApprovals(fourth.home, [], "all"), "approvals.json is not a list of approvals; fix it or put back a working copy in the Packdeck folder");
+  assert.deepEqual(saveApprovals(fourth.home, [], "all"), { error: "approvals.json is not a list of approvals; fix it or put back a working copy in the Packdeck folder", recorded: true });
   fourth.state.stopAtLastSave = false;
   assert.throws(() => recoverPluginWrites(fourth.home), /approvals\.json cannot be read as a list of yeses/);
   assert.equal(fs.readFileSync(fourth.ledger, "utf8"), damaged, "the damaged ledger is left as it is");
@@ -809,6 +809,45 @@ test("Parts deny and Restore keep a yes taken back from returning when an interr
     assert.deepEqual(loadApprovals(home).map((item) => item.id), entry === "deny" ? ["b"] : []);
   }
 });
+
+// Intent: VISION.md, "Failures are named, never guessed": Restore says of the yeses only what comes true. docs/plugin-parts.md: while
+// approvals.json is damaged and a write still waits to be finished, every yes is taken back once the file reads again.
+for (const [stop, halfway] of [["halfway", true], ["with only its cleanup left", false]] as const) {
+  test(`Restore over a damaged approvals.json says every yes goes once it reads again, and it does, when a write had stopped ${stop}`, (t) => {
+    const { home, engine } = scratch(t);
+    const ledger = path.join(home, "approvals.json"), pending = path.join(home, ".plugin-write.json");
+    const yes = (id: string) => ({ id, packId: "matt", kind: "server" as const, config: "c", key: id, hash: "h", at: "2026-01-01T00:00:00Z" });
+    saveApprovals(home, [yes("a")]);
+    let blocked = false;
+    const rename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      const putBack = String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-");
+      const cleaned = String(to) === pending && JSON.parse(fs.readFileSync(String(from), "utf8")).steps.length === 0;
+      if (blocked && (halfway ? putBack : cleaned)) throw new Error("stopped");
+      return rename(from, to);
+    });
+    const write = () => withPluginWrites(home, () => {
+      const staged = path.join(home, "next.json");
+      fs.writeFileSync(staged, JSON.stringify({ version: 1, approvals: [yes("a"), yes("b")] }, null, 2) + "\n");
+      replacePluginPath(ledger, staged, { expected: writeDigest(ledger) });
+      blocked = true;
+      if (halfway) throw new Error("a later step failed");
+    });
+    if (halfway) assert.throws(write, /stopped/);
+    else write();
+    assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).phase, halfway ? "writing" : "committed");
+    const saved = fs.readFileSync(ledger, "utf8");
+    fs.writeFileSync(ledger, "null\n");
+    const said = engine.restore().filter((line) => /\byes\b/.test(line));
+    assert.deepEqual(said, ["Packdeck took back no yes for hooks and tool servers yet: approvals.json is not a list of approvals; fix it or put back a working copy in the Packdeck folder. Once the file reads again, Packdeck finishes a write that was interrupted and takes back every yes"]);
+    assert.equal(fs.readFileSync(ledger, "utf8"), "null\n");
+    blocked = false;
+    fs.writeFileSync(ledger, saved);
+    assert.deepEqual(loadApprovals(home).map((item) => item.id), ["a", "b"]);
+    engine.createProfile("Daily");
+    assert.deepEqual([loadApprovals(home), fs.existsSync(pending)], [[], false]);
+  });
+}
 
 test("rollback preserves agent settings an external edit changed before the guarded write", (t) => {
   const edited = '# Owned by Codex, edited while Packdeck was preparing its change\nmodel = "gpt-5"\n';
@@ -1694,7 +1733,7 @@ for (const [name, ids, left] of [["Parts deny", ["a"], ["b"]], ["Restore", "all"
       replacePluginPath(target, staged, { expected: writeDigest(target) });
       throw new Error("a later step failed");
     }), /recovery|could not put back/);
-    assert.equal(releasePluginRecovery(home, ledger, ids as string[] | "all"), false);
+    assert.equal(releasePluginRecovery(home, ledger, ids as string[] | "all"), true);
     mock.mock.restore();
     // The ledger is as the stop left it: the old yes is still there.
     assert.equal(JSON.parse(fs.readFileSync(ledger, "utf8")).approvals.length, 2);

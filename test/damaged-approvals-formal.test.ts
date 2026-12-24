@@ -3,7 +3,8 @@
 // be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
 // Rule 1 (bounded check): whatever the two files hold, the window gets the rest of the library with an error naming each
 //   file that is not what Packdeck saves there, and none for a file that is. A hook or tool server whose yes cannot be read
-//   is said to be unread, never unapproved. Drawing it writes nothing.
+//   is said to be unread, never unapproved, and what the written plugins hold of it still shows as loaded. Drawing it
+//   writes nothing.
 // Rule 2 (bounded check): no change replaces a damaged file. Each change that needs it stops naming it with every file as
 //   it was, a change that does not need it goes through, and Restore does the rest and says what it left.
 // Bound: a file with every field Packdeck saves, with each value swapped for every other kind of JSON value and each field
@@ -15,7 +16,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { text as readAll } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
+import { resolveMcpConfigScope } from "../desktop/src/panel/mcp-guidance.ts";
 import type { Approval } from "../src/approvals.ts";
+import { formatLoadoutText } from "../src/loadout.ts";
+import { claudeJsonPath } from "../src/mcp.ts";
 import type { StashedHookEntry } from "../src/types.ts";
 import { ADVICE, damageCases, hookedLibrary, whole } from "./hooked-library.ts";
 
@@ -87,7 +91,7 @@ for (const { name, field, damaged, readable } of both) {
   const ledger = name === APPROVALS;
 
   test(`bounded check: whatever ${name} holds, the window gets the rest of the library, and a damaged one is named`, (t) => {
-    const { engine, requests, at, files, tickets, lint } = library(t);
+    const { engine, requests, pack, at, files, tickets, lint } = library(t);
     const file = at(name), other = ledger ? "stashedHooksError" : "approvalsError";
     // rest is the library itself: everything besides the two errors, what tells a yes, the hooks and the duplicate check.
     const read = () => {
@@ -100,8 +104,17 @@ for (const { name, field, damaged, readable } of both) {
         said: dedupe.warnings.filter((warning) => warning.path === file).map((warning) => warning.message),
       };
     };
-    const saved = read();
+    // The loadout of the pack's hooks and tool servers: what became of them, how many the agents' counts say need a yes or
+    // have one that was not read, and what the packdeck command prints of that.
+    const gated = (report: ReturnType<typeof engine.loadout>) => {
+      const entries = report.agents.flatMap((agent) => agent.entries).filter((entry) => entry.packId === pack.id && (entry.kind === "hook" || entry.kind === "mcp"));
+      const count = (total: "needsApproval" | "approvalUnread") => report.agents.reduce((sum, agent) => sum + agent.totals[total], 0);
+      const tags = formatLoadoutText(report).match(/\[(?:NEEDS-APPROVAL|APPROVAL-UNREAD)\]/g) ?? [];
+      return { resolutions: [...new Set(entries.map((entry) => entry.resolution))].sort(), all: entries.length, needs: count("needsApproval"), unread: count("approvalUnread"), tags: [...new Set(tags)] };
+    };
+    const saved = read(), loads = gated(engine.loadout());
     assert.deepEqual([saved.approvalsError, saved.stashedHooksError, saved.states, saved.said], [undefined, undefined, ["allowed", "needs-yes"], []]);
+    assert.deepEqual([loads.resolutions, loads.needs > 0, loads.unread, loads.tags], [["active", "needs-approval"], true, 0, ["[NEEDS-APPROVAL]"]]);
     assert.ok(saved.hooks.includes(lint) && saved.servers.includes(tickets) && saved.rest.installed.length === 2 && saved.rest.packs.length > 1);
 
     for (const [what, text] of readable) {
@@ -124,7 +137,9 @@ for (const { name, field, damaged, readable } of both) {
       assert.deepEqual(shown.hooks, ledger ? saved.hooks : saved.hooks.filter((id) => id !== lint), what);
       assert.deepEqual(shown.states, ledger ? ["unread"] : saved.states, what);
       assert.deepEqual(shown.said, ledger ? [error] : [], what);
-      assert.deepEqual(engine.loadout().warnings.filter((warning) => warning.path === file), [{ path: file, scope: "library", message: error }], what);
+      const loadout = engine.loadout();
+      assert.deepEqual(loadout.warnings.filter((warning) => warning.path === file), [{ path: file, scope: "library", message: error }], what);
+      assert.deepEqual(gated(loadout), ledger ? { resolutions: ["approval-unread"], all: loads.all, needs: 0, unread: loads.all, tags: ["[APPROVAL-UNREAD]"] } : loads, what);
       assert.deepEqual(requests["packdeck.tray.state"]().profiles.map((profile) => profile.on), [true, false], what);
       assert.ok(requests["packdeck.plugins.list"]().some((item) => item.id === "pack:team"), what);
       assert.deepEqual(files(), before, `${what}: drawing the window writes nothing`);
@@ -171,6 +186,8 @@ for (const { name, field, damaged, readable } of both) {
       "the switched-off hook's page": () => engine.readHook(lint),
       "several hooks at once, one of them the agent's": () => engine.toggleHooksMany([{ id: allowed.id, enabled: false }, { id: remind, enabled: false }]),
       "several hooks at once, one of them switched off": () => engine.toggleHooksMany([{ id: allowed.id, enabled: false }, { id: lint, enabled: true }]),
+      "the switched-off hook's saved guardrails": () => engine.hookGuardrails(lint),
+      "the switched-off hook added to a profile": () => engine.addToProfile("Review", "installed:claude", undefined, undefined, { kind: "hook", memberId: lint }),
     };
     const working = files();
     for (const [what, text, error] of damaged) {
@@ -290,6 +307,50 @@ for (const { name, field, damaged, readable } of both) {
     for (const command of goes) assert.deepEqual(await run(...command), { code: 0, json: "object", said: [error] }, command.join(" "));
   });
 }
+
+// VISION.md: "Failures are named, never guessed". What the agents load is told by the plugins Packdeck wrote, which hold no
+// hook or tool server without a yes.
+test("bounded check: what the agents load from a pack, and load twice, shows as it is while approvals.json is damaged", (t) => {
+  const { engine, homes, at, tickets, settingsRunStop } = library(t);
+  settingsRunStop();
+  fs.writeFileSync(claudeJsonPath(homes), JSON.stringify({ mcpServers: { tickets: { command: "tickets" } } }));
+  const file = at(APPROVALS), agents = ["claude", "grok"];
+  const hooks = () => engine.hooks().filter((hook) => hook.event === "Stop").map(({ sourceKind, duplicateStatus: { status, harnesses } }) => [sourceKind, status, harnesses]);
+  const pair = (own: string, pack: string) => [["installed", own], ["library", pack]].map(([from, status]) => [from, status, status === "unique" ? undefined : agents]);
+  const server = () => {
+    const { activeInProfiles, profilesUnread, duplicateStatus } = engine.mcpServers().find((item) => item.id === tickets)!;
+    return { activeInProfiles, profilesUnread, twice: duplicateStatus.status === "active-duplicate", scope: resolveMcpConfigScope(engine.readMcpServer(tickets).mcp).detail };
+  };
+  const loaded = server();
+  assert.deepEqual([loaded.activeInProfiles, loaded.profilesUnread, loaded.twice, loaded.scope.includes("plugin output for: Daily")], [["Daily"], undefined, true, true]);
+  assert.deepEqual(hooks(), pair("active-duplicate", "active-duplicate"));
+  const whileDamaged = (check: (what: string) => void) => {
+    const saved = fs.readFileSync(file, "utf8");
+    for (const [what, text] of both[0].damaged.filter(whole)) {
+      fs.writeFileSync(file, text);
+      check(what);
+    }
+    fs.writeFileSync(file, saved);
+  };
+  whileDamaged((what) => {
+    assert.deepEqual(hooks(), pair("active-duplicate", "active-duplicate"), what);
+    assert.deepEqual(server(), loaded, what);
+  });
+
+  const profiles = fs.readFileSync(at("profiles.json"), "utf8");
+  fs.writeFileSync(at("profiles.json"), "{}\n");
+  whileDamaged((what) => {
+    assert.deepEqual(hooks(), pair("possible-duplicate", "possible-duplicate"), `${what}, profiles.json too`);
+    const { activeInProfiles, profilesUnread, twice, scope } = server();
+    assert.deepEqual([activeInProfiles, profilesUnread, twice, /Your profiles could not be read/.test(scope)], [undefined, true, false, true], `${what}, profiles.json too`);
+  });
+  fs.writeFileSync(at("profiles.json"), profiles);
+
+  // A hook the plugin lacks may have no yes, so while that cannot be read none is called left out as a duplicate.
+  engine.dedupe({ fix: true });
+  assert.deepEqual(hooks(), pair("unique", "inactive-duplicate"));
+  whileDamaged((what) => assert.deepEqual(hooks(), pair("unique", "unique"), `${what}, the plugin without the hook`));
+});
 
 // The agents' folders would move first, and only then the library's half needs the yeses.
 test("bounded check: a switch of an agent's own skills and the library's together moves no folder while approvals.json is damaged", (t) => {

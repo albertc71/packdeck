@@ -280,8 +280,8 @@ function readLedger(file: string): Ledger | null {
 // An explicit withdrawal of yeses outside the interrupted write that left recovery pending, recorded before the ledger
 // is changed so that a stop in between cannot let recovery mistake the withdrawal for the write's own change. Recovery
 // then leaves the ledger without these yeses, even when its bytes match what the interrupted write left, so a yes taken
-// back never returns without a new one; the write's other yeses are still put back. Returns whether a pending yes was
-// withdrawn: "all" withdraws every yes, a list only those ids.
+// back never returns without a new one; the write's other yeses are still put back. "all" withdraws every yes, a list only
+// those ids. Returns whether a withdrawal was recorded, which the next recovery that can read the ledger takes out of it.
 export function releasePluginRecovery(home: string, file: string, ids: string[] | "all"): boolean {
   if (current) return false;
   home = fs.realpathSync.native(home);
@@ -299,7 +299,7 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   for (const step of pending.steps ?? []) {
     if (path.resolve(step.file) !== target) continue;
     // Once the write's ledger is merged its recovery copy may be gone, so the yeses on record now are what can be withdrawn.
-    // "all" names no yes, so it is recorded without reading any ledger, which may be the very thing Restore is replacing.
+    // "all" names no yes, so it is recorded without reading any ledger, which may be the very file Restore cannot read.
     const listed = (place: string) => { const read = readLedger(place)?.approvals; return Array.isArray(read) ? read.map((approval) => approval?.id) : []; };
     const held = new Set(ids === "all" ? [] : [...(step.merged === undefined ? [] : listed(step.file)), ...listed(step.backup)]);
     const wanted = ids === "all" ? "all" : ids.filter((id) => held.has(id));
@@ -314,17 +314,15 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   const live = ids === "all" ? [] : ids.filter((id) => { const read = readLedger(file)?.approvals; return Array.isArray(read) && read.some((approval) => approval?.id === id); });
   const revoked = ids === "all" ? "all" : live;
   const revokes = revoked === "all" || revoked.length > 0;
-  if (pending.phase === "writing" && revokes) {
+  // A committed write is only cleaned up, which reads no ledger, so what its step was marked with is recorded here too.
+  if (revokes && (pending.phase === "writing" || marked)) {
     const before = pending.revoked?.file === file ? pending.revoked.ids : [];
     pending.revoked = { file, ids: revoked === "all" || before === "all" ? "all" : [...new Set([...before, ...revoked])] };
-    pending.refresh = true;
-    save(home, pending);
-  } else if (marked) {
-    // Each changed step is saved, whether or not an earlier denial already owed the rebuild.
-    pending.refresh = true;
-    save(home, pending);
-  }
-  return marked;
+  } else if (!marked) return false;
+  // Each changed step is saved, whether or not an earlier denial already owed the rebuild.
+  pending.refresh = true;
+  save(home, pending);
+  return true;
 }
 
 // The one reader of a yes record here: the list of yeses every other reader accepts, or an error naming what it was. A looser

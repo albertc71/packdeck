@@ -1869,7 +1869,11 @@ function guardrailTarget(homes: Homes, home: string, id: string, fixtures: HookG
   const prior = new Set((savedUnder.length || !alone ? savedUnder : fixtures.filter((fixture) => stem(fixture.hookId) === stem(id)))
     .map((fixture) => fixture.hookKey));
   const matches = hooks.filter((hook) => prior.has(guardrailHookKey(hook)));
-  if (matches.length !== 1) throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.");
+  if (matches.length !== 1) {
+    // As for noSuchHook, a hook Packdeck switched off is missing from the list while its record cannot be read.
+    loadStashedHooks(home);
+    throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.");
+  }
   return { id: matches[0].id, key: guardrailHookKey(matches[0]) };
 }
 

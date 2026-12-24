@@ -1567,7 +1567,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
 // unread lists the agents whose plugins cannot be told, while profiles.json cannot be read.
 type LoadedHooks = { loaded: ReadonlyMap<string, HarnessId[]>; unread: HarnessId[] };
 
-// The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
+// The agents that load a plugin holding each of these pack hooks. A yes alone loads nothing: a profile leaves out a hook
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
 // same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
 function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): LoadedHooks {
@@ -1619,10 +1619,10 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
   return { loaded, unread: [] };
 }
 
-// Returns each hook as its pack declares it and the agents that load each approved one.
+// Returns each hook as its pack declares it and the agents that load each one a yes may let run.
 function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): LoadedHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
-  const approved = new Map<string, { part: ExecPart; skill?: string }>();
+  const mayRun = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
   const saved = readApprovals(home);
   const { approvals } = saved;
@@ -1658,10 +1658,11 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): Lo
         const normEvent = displayHookEvent(hook.event ?? "Hook");
         const matcher = entry?.matcher ?? hook.matcher ?? "";
         const argv = hook.launch ?? (command ? splitShellWords(command) : []);
-        if (on) {
+        // While the yeses cannot be read, only the written plugins tell which hooks run.
+        if (on || (saved.error !== undefined && !hook.refused)) {
           const declaredIn = path.resolve(parts.root, hook.config);
           const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
-          approved.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
+          mayRun.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
         }
         const harnesses: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
@@ -1713,7 +1714,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): Lo
       }
     }
   }
-  return { parts: declared, ...loadedPackHooks(home, homes, approved) };
+  return { parts: declared, ...loadedPackHooks(home, homes, mayRun) };
 }
 
 function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): void {
@@ -1817,13 +1818,15 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
 }
 
 function annotateHookDuplicates(records: HookRecord[], { parts, loaded, unread }: ReturnType<typeof scanLibraryHooks>): void {
+  // A yes alone runs nothing, and one that cannot be read may stand, so for these states a pack's hook counts only where a
+  // written plugin holds it.
+  const needsPlugin = (status: EntityStateStatus) => status === "allowed" || status === "unread";
   const isActiveStatus = (status: EntityStateStatus) =>
-    status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
+    status === "on" || needsPlugin(status) || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
-  // A yes alone runs nothing, so a pack hook's "allowed" state counts only where a written plugin holds the hook.
   const runsIn = (hook: HookRecord) =>
-    hook.states.filter((s) => (s.status === "allowed" ? loaded.get(hook.id)?.includes(s.harness) : isActiveStatus(s.status))).map((s) => s.harness);
-  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) => s.status === "allowed" && unread.includes(s.harness)).map((s) => s.harness);
+    hook.states.filter((s) => (needsPlugin(s.status) ? loaded.get(hook.id)?.includes(s.harness) : isActiveStatus(s.status))).map((s) => s.harness);
+  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) => needsPlugin(s.status) && unread.includes(s.harness)).map((s) => s.harness);
   const active = records.filter(isActive);
   // Only hooks that share an event and a matcher can be the same, so no other hook's script is read again.
   const placeOf = (hook: HookRecord) => (isHookFile(hook) ? "" : JSON.stringify([normalizeHookEvent(hook.rawEvent ?? hook.event), comparableMatcher(hook.matcher)]));

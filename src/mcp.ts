@@ -823,7 +823,9 @@ function libraryServerRecord(
   const isApproved = approvedNow(approvals, part);
   const withoutCopies = part.refused ? "refused" : approvalsError !== undefined ? "unread" : isApproved ? "allowed" : agreed ? "changed" : "needs-yes";
   const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> = activeIn.length > 0 ? "still-active" : withoutCopies;
-  const emitted = isApproved && !part.refused ? generatedProfilesForServer(generatedIndex, profiles, part) : { activeProfiles: [], compatibleHarnesses: [] };
+  // While the yeses cannot be read, only the written plugins tell whether the server runs.
+  const mayRun = isApproved || (approvalsError !== undefined && !part.refused);
+  const emitted = mayRun ? generatedProfilesForServer(generatedIndex, profiles, part) : { activeProfiles: [], compatibleHarnesses: [] };
   const activeInProfiles = emitted.activeProfiles;
   const effectiveActive = activeIn.length > 0 || activeInProfiles.length > 0;
   // Select address vs command fields by the full declaration URL_FIELDS set (url, serverUrl, httpUrl).
@@ -884,7 +886,7 @@ function libraryServerRecord(
     ...(oldCopies.length > 0 ? { oldCopies } : {}),
     ...(activeInProfiles.length > 0 ? { activeInProfiles } : {}),
     effectiveActive,
-    ...(isApproved && !part.refused && profilesError !== undefined ? { profilesUnread: true as const } : {}),
+    ...(mayRun && profilesError !== undefined ? { profilesUnread: true as const } : {}),
     ...(part.inText ? { declaredIn: part.config } : {}),
     loadedBy: part.ignored ? [] : part.inText ? PACKDECK_WRITES_IN_TEXT : PACKDECK_WRITES.server,
     sourceFile: part.config,

@@ -321,6 +321,15 @@ test("library servers that reach Grok Build only through its generated plugin co
     ],
   }]);
 
+  // VISION.md, "Failures are named, never guessed": the written plugins tell what loads while the yeses cannot be read.
+  const ledger = path.join(homes.packdeck, "approvals.json"), yeses = fs.readFileSync(ledger, "utf8");
+  for (const text of [yeses, "null\n"]) {
+    fs.writeFileSync(ledger, text);
+    const names = new Map(computeBlindSpots(homes, homes.packdeck).competingServers.map(({ display, servers }) => [display, servers.map((server) => server.name)]));
+    assert.deepEqual([names.get("Claude Code"), names.get(agentName("grok"))], [["browserbase", "playwright"], ["browserbase", "devtools", "playwright"]], text);
+  }
+  fs.writeFileSync(ledger, yeses);
+
   engine.off("Browse");
   assert.equal(fs.existsSync(path.join(homes.grok, "plugins", "pd-browse")), false);
   assert.deepEqual(grokCompeting(), []);

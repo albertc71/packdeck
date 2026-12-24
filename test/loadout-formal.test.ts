@@ -43,7 +43,7 @@ function makeEntry(rand: () => number, idx: number, idPrefix = "e"): RawLoadoutE
   const eligible = rand() > 0.25;
   const descBytes = Math.floor(rand() * 400);
   const fileBytes = descBytes + Math.floor(rand() * 800);
-  const ineligibleChoices = ["disabled", "needs-approval", "refused"] as const;
+  const ineligibleChoices = ["disabled", "needs-approval", "approval-unread", "refused"] as const;
   return {
     id: `${idPrefix}-${idx}`,
     identityKey: `${kind}:${name}`,

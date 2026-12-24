@@ -49,12 +49,13 @@ export function readApprovals(home: string): ApprovalsRead {
 
 // withdraw names the yeses this write takes back: by default those the ledger holds now and the new one lacks, and "all"
 // for Restore. It is recorded with any pending plugin recovery before the ledger changes. Restore goes on without a ledger
-// it cannot read, which stays as it is with its yeses, and returns why.
-export function saveApprovals(home: string, approvals: Approval[], withdraw?: "all"): string | undefined {
+// it cannot read, which stays as it is with its yeses, and returns why; recorded says that an interrupted write holds the
+// withdrawal, and takes the yeses out once the ledger reads again.
+export function saveApprovals(home: string, approvals: Approval[], withdraw?: "all"): { error: string; recorded: boolean } | undefined {
   const { approvals: before, error } = withdraw === "all" ? readApprovals(home) : { approvals: loadApprovals(home) };
   const gone = withdraw ?? before.filter((old) => !approvals.some((item) => item.id === old.id)).map((old) => old.id);
-  if (gone === "all" || gone.length > 0) releasePluginRecovery(home, file(home), gone);
-  if (error !== undefined) return error;
+  const recorded = (gone === "all" || gone.length > 0) && releasePluginRecovery(home, file(home), gone);
+  if (error !== undefined) return { error, recorded };
   atomicWrite(file(home), JSON.stringify({ version: 1, approvals }, null, 2) + "\n");
 }
 

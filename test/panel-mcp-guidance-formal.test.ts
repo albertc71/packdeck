@@ -72,14 +72,14 @@ function makeRecord(overrides: Partial<McpServerRecord>): McpServerRecord {
 
 // Rule (bounded check):
 // For every scanned installed source prefix (13) x enabled/stashed/readOnly (8) x agent (10) x transport (4)
-// and every library approvalStatus (5) x refused (2) x effectiveActive (2) x declaredIn (2) x agent (10) x transport (4),
+// and every library approvalStatus (6) x refused (2) x effectiveActive (2) x declaredIn (2) x agent (10) x transport (4),
 // guidance restricts /mcp and CLI list notes strictly to Claude Code and Codex, derives scope without claiming
-// unestablished sources are documented user/project scopes, never marks off/stashed/unapproved/changed/refused/
-// still-active/inactive entries as configured or ready, never claims read-only off entries will not be loaded by
+// unestablished sources are documented user/project scopes, never marks off/stashed/unapproved/unread/changed/
+// refused/still-active/inactive entries as configured or ready, never claims read-only off entries will not be loaded by
 // the agent, always emits all 4 help topics, and never exposes secret values from record fields.
 test("bounded check: MCP connection guidance invariants hold across all installed and library state combinations", () => {
   const bools = [false, true] as const;
-  const approvalStatuses = ["needs-yes", "allowed", "changed", "refused", "still-active"] as const;
+  const approvalStatuses = ["needs-yes", "allowed", "unread", "changed", "refused", "still-active"] as const;
   let installedCases = 0;
   let libraryCases = 0;
 
@@ -176,7 +176,7 @@ test("bounded check: MCP connection guidance invariants hold across all installe
   }
 
   assert.equal(installedCases, 4160);
-  assert.equal(libraryCases, 1600);
+  assert.equal(libraryCases, 1920);
 });
 
 test("distinct transport guidance for every agent and deterministic same-name source ordering", () => {

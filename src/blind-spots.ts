@@ -285,13 +285,14 @@ function findCompeting(agents: AgentLoadout[], records: McpServerRecord[]): Comp
     };
     // A project server replaces a user server of the same name, so the user one is not loaded beside it.
     const names = new Set<string>();
-    // Library servers the loadout placed for this agent, active or not; the inventory adds only the ones it left out.
+    // Library servers the loadout placed for this agent, active or not; the inventory adds only the ones it left out, and
+    // those whose yes the loadout could not read, which the written plugins tell.
     const placed = new Set<string>();
     const counted = new Set<string>();
     for (const entry of agent.entries) {
       if (entry.kind !== "mcp") continue;
       const record = entry.scope === "profile" ? library.find((item) => entry.id.endsWith(`:mcp:${agent.harness}:${item.id}`)) : undefined;
-      if (record) placed.add(record.id);
+      if (record && entry.resolution !== "approval-unread") placed.add(record.id);
       if (!entry.activeOnSession) continue;
       if (entry.scope === "workspace") {
         const name = entry.name.toLowerCase();
