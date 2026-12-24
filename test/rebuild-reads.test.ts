@@ -152,9 +152,11 @@ function rich(t: TestContext, { moved, signature, settings }: Layout) {
 
 const READERS = ["accessSync", "existsSync", "lstatSync", "openSync", "opendirSync", "readFileSync", "readdirSync", "readlinkSync", "realpathSync", "statSync"] as const;
 
-// Runs something with every path the program asks the file system about noted, and apart those it lists the items of.
-function traced(run: () => void): { seen: Set<string>; listed: Set<string> } {
+// Runs something with every path the program asks the file system about noted, and apart those it lists the items of and
+// those whose content it reads.
+function traced(run: () => void): { seen: Set<string>; listed: Set<string>; opened: Set<string> } {
   const seen = new Set<string>();
+  const opened = new Set<string>();
   const listed = new Set<string>();
   const calls = fs as unknown as Record<string, (...args: unknown[]) => unknown>;
   const real = READERS.map((name) => [name, calls[name]] as const);
@@ -162,6 +164,7 @@ function traced(run: () => void): { seen: Set<string>; listed: Set<string> } {
     calls[name] = Object.assign(function (this: unknown, target: unknown, ...rest: unknown[]) {
       if (typeof target === "string") seen.add(path.resolve(target));
       if (typeof target === "string" && (name === "readdirSync" || name === "opendirSync")) listed.add(path.resolve(target));
+      if (typeof target === "string" && (name === "readFileSync" || name === "openSync")) opened.add(path.resolve(target));
       return call.call(this, target, ...rest);
     }, call);
   }
@@ -172,7 +175,7 @@ function traced(run: () => void): { seen: Set<string>; listed: Set<string> } {
     for (const [name, call] of real) calls[name] = call;
     syncBuiltinESMExports();
   }
-  return { seen, listed };
+  return { seen, listed, opened };
 }
 
 const inside = (file: string, folder: string) => file === folder || file.startsWith(folder + path.sep);
@@ -209,7 +212,9 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
     const off = requests["packdeck.hooks.list"]().find((hook) => hook.command?.includes("guard-PACKDECK_CODEX_HOME"));
     assert.equal(Boolean(off), options.settings);
     if (off) requests["packdeck.hooks.toggle"]({ id: off.id, enabled: false });
-    const list = readsForWatchEnv(env);
+    let list!: RebuildReads;
+    const setup = traced(() => { list = readsForWatchEnv(env); });
+    assert.deepEqual(list.scripts.filter((script) => setup.opened.has(script)), [], "finding the scripts reads none of them; the refresh does");
 
     const { seen, listed } = traced(() => { for (const name of REFRESH) requests[name]({} as never); });
     const whole = [...list.files, ...list.scripts, ...list.folders, ...list.unfollowed.filter((entry) => !entry.itself).map((entry) => entry.path), list.claudeJson];
@@ -238,9 +243,16 @@ test("a refresh reads nothing outside the list, and each file and folder on the 
 
 const DEBOUNCE_MS = 20;
 
-function watching(t: TestContext, reads: () => RebuildReads) {
+// refreshes: as in the app, each report makes the panel read again, after which the watcher looks at its list anew.
+function watching(t: TestContext, reads: () => RebuildReads, { refreshes = false, maxWatchers }: { refreshes?: boolean; maxWatchers?: number } = {}) {
   const reported = new Set<string>();
-  const watcher = createLiveWatcher({ reads, debounceMs: DEBOUNCE_MS, onChange: (event) => { for (const file of event.paths) reported.add(file); } });
+  const watcher = createLiveWatcher({
+    reads, debounceMs: DEBOUNCE_MS, ...(maxWatchers === undefined ? {} : { maxWatchers }),
+    onChange: (event) => {
+      for (const file of event.paths) reported.add(file);
+      if (refreshes) watcher.refresh();
+    },
+  });
   t.after(() => watcher.dispose());
   const arrive = async (files: string[], label: string) => {
     for (let i = 0; i < 100 && files.some((file) => !reported.has(file)); i++) await delay(20);
@@ -296,6 +308,113 @@ for (const [layout, options] of Object.entries(LAYOUTS)) {
     await inBatches((file) => ways.replaced(targets.get(file)!), "replaced where its link leads");
   });
 }
+
+// Rule: wherever the path of a hook's script, or of what a listed link leads to, begins to be missing, making each part of
+// it is reported, and so is the file made and edited in it. Every number of missing folders from 1 to 3 is tried for each
+// way the path can be named, with the folders made one at a time and all at once.
+const MISSING: Record<string, (home: string, file: string) => { report: string; command: string }> = {
+  "a script": (_home, file) => ({ report: file, command: `node "${file}"` }),
+  "what a linked script leads to": (home, file) => {
+    const link = path.join(home, "own", "guard.mjs");
+    fs.mkdirSync(path.dirname(link));
+    fs.symlinkSync(file, link);
+    return { report: link, command: `node "${link}"` };
+  },
+  "a script in a linked folder": (home, file) => {
+    const link = path.join(home, "own-checks");
+    fs.symlinkSync(path.dirname(file), link, "junction");
+    return { report: path.join(link, path.basename(file)), command: `node "${path.join(link, path.basename(file))}"` };
+  },
+  "what linked settings lead to": (home, file) => {
+    const link = path.join(home, ".claude", "settings.local.json");
+    fs.symlinkSync(file, link);
+    return { report: link, command: "echo done" };
+  },
+};
+for (const [what, name] of Object.entries(MISSING)) {
+  test(`bounded check: ${what} is reported once made under 1 to 3 folders that were not there when watching began`, async (t) => {
+    for (const depth of [1, 2, 3]) {
+      for (const atOnce of [false, true]) {
+        const home = scratchFolder(t, "packdeck-missing-");
+        liveIn(t, home);
+        const folders = ["checks", "strict", "rules"].slice(0, depth).map((_, i, all) => path.join(home, "work", ...all.slice(0, i + 1)));
+        fs.mkdirSync(path.join(home, "work"));
+        fs.mkdirSync(path.join(home, ".claude"));
+        const file = path.join(folders.at(-1)!, "guard.mjs");
+        const { report, command } = name(home, file);
+        put(path.join(home, ".claude", "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command }] }] } }));
+        const { watcher, reported, arrive } = watching(t, () => readsForWatchEnv({ HOME: home, USERPROFILE: home }), { refreshes: true });
+        watcher.start();
+        const label = `${depth} missing, ${atOnce ? "all at once" : "one at a time"}`;
+        // The reports of one step end before the next begins, so none is taken for the next one's.
+        const settle = async () => { await delay(8 * DEBOUNCE_MS); reported.clear(); };
+        if (atOnce) {
+          put(file, "made");
+          await arrive([report], `${label}, made`);
+        } else {
+          for (const folder of folders) {
+            fs.mkdirSync(folder);
+            await arrive([report], `${label}, ${path.basename(folder)} made`);
+            await settle();
+          }
+          fs.writeFileSync(file, "made");
+          await arrive([report], `${label}, made`);
+        }
+        await settle();
+        fs.writeFileSync(file, "edited in place");
+        await arrive([report], `${label}, edited`);
+        watcher.dispose();
+      }
+    }
+  });
+}
+
+// The open hook's screen finds a relative script beside the plugin that seems to hold the settings, and on Windows beside
+// the real settings file, where the hook list looks only beside the settings' own name.
+for (const how of ["settings in the hooks folder of a plugin", "settings that are a link"]) {
+  test(`the script the open hook's screen shows is reported when edited: ${how}`, async (t) => {
+    const home = scratchFolder(t, "packdeck-shown-");
+    liveIn(t, home);
+    const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0" };
+    const codex = path.join(home, ".codex");
+    const hooks = JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node checks/guard.mjs" }] }] } });
+    fs.mkdirSync(path.join(home, ".packdeck"), { recursive: true });
+    for (const folder of [codex, path.join(codex, "hooks"), path.join(codex, "dotfiles")]) put(path.join(folder, "checks", "guard.mjs"), `// ${path.basename(folder)}\n`);
+    if (how.endsWith("link")) {
+      put(path.join(codex, "dotfiles", "hooks.json"), hooks);
+      fs.symlinkSync(path.join(codex, "dotfiles", "hooks.json"), path.join(codex, "hooks.json"));
+    } else {
+      put(path.join(codex, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard" }));
+      put(path.join(codex, "hooks", "stop.json"), hooks);
+    }
+    const requests = createPanelRequests(engineFromEnv(env));
+    // An edited script gives its hook a new id, so the screen finds the hook again too.
+    const shown = () => requests["packdeck.hooks.read"]({ id: requests["packdeck.hooks.list"]().find(({ command }) => command === "node checks/guard.mjs")!.id });
+    const script = shown().scriptPath!;
+    const { watcher, arrive } = watching(t, () => readsForWatchEnv(env));
+    watcher.start();
+    fs.writeFileSync(script, "// edited\n");
+    assert.equal(shown().scriptContent, "// edited\n");
+    await arrive([script], how);
+  });
+}
+
+test("when too few folders can be watched, what linked settings lead to is followed before any hook's script", async (t) => {
+  const home = scratchFolder(t, "packdeck-few-");
+  const settings = path.join(home, ".claude", "settings.json");
+  const target = path.join(home, "dotfiles", "settings.json");
+  put(target, "{}");
+  fs.mkdirSync(path.dirname(settings));
+  fs.symlinkSync(target, settings);
+  const scripts = ["lint", "format"].map((name) => path.join(home, name, "guard.mjs"));
+  for (const script of scripts) put(script, "process.exit(0);\n");
+  const { watcher, reported, arrive } = watching(t, () => ({ files: [settings], scripts, folders: [], unfollowed: [], claudeJson: path.join(home, ".claude.json") }), { maxWatchers: 2 });
+  watcher.start();
+  assert.equal(watcher.isLimited(), true);
+  for (const file of [...scripts, target]) fs.writeFileSync(file, "changed");
+  await arrive([settings], "two folders");
+  assert.deepEqual([...reported], [settings]);
+});
 
 test("what agents write that no rebuild reads is reported as nothing, and an item put in a followed folder is", async (t) => {
   const { home, list } = rich(t, LAYOUTS[Object.keys(LAYOUTS)[0]]);

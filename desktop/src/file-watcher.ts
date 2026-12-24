@@ -99,8 +99,8 @@ type Followed = { dir: string; dirs: Set<string>; names: Map<string, Listed>; ev
 
 const MAX_LINKS = 8;
 
-// Orders folders by priority: those that hold listed files, ~/.packdeck first, get handles before the rest, and those
-// that hold only a hook's script come last.
+// Orders folders by priority: those that hold listed files, ~/.packdeck first, get handles before the rest, and what only
+// a hook's script needs comes last, after the targets of every other link.
 function followedFolders(reads: RebuildReads, look: { lstat: (target: string) => StatLike; realpath: (target: string) => string; linksIn: (dir: string) => string[] }): Map<string, Followed & { stat: StatLike }> {
   const found = new Map<string, Followed & { stat: StatLike }>();
   const follow = (dir: string) => {
@@ -121,11 +121,24 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
   };
   const list = (dir: string, name: string, report: string, folder = false) => {
     const names = follow(dir)?.names;
-    if (!names) return;
+    if (!names) return false;
     const listed = names.get(diskName(name)) ?? { name, reports: new Set<string>(), folder };
     listed.reports.add(report);
     listed.folder &&= folder;
     names.set(diskName(name), listed);
+    return true;
+  };
+  // Lists a file whose folder may not be there yet: then the first missing part of its path counts, and once that is made
+  // the next refresh lists the part after it. Nobody can make a folder in the root of a Mac's disk, and a watch there
+  // would hear of every change on the computer.
+  const listAhead = (dir: string, name: string, report: string, step = 0) => {
+    if (list(dir, name, report)) return;
+    for (let at = dir, up = path.dirname(at); up !== at && !(process.platform === "darwin" && up === "/"); at = up, up = path.dirname(at)) {
+      if (!list(up, path.basename(at), report, true)) continue;
+      // A link to a folder that is not there yet.
+      if (isLink(at)) followLink(at, report, step);
+      return;
+    }
   };
   const isLink = (target: string) => {
     try { return look.lstat(target).isSymbolicLink(); } catch { return false; }
@@ -133,10 +146,22 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
   const leadsToFolder = (link: string) => {
     try { return look.lstat(look.realpath(link)).isDirectory(); } catch { return false; }
   };
-  const links = [...reads.files, ...reads.scripts];
-  const parents = new Set(links.map((file) => path.dirname(file)));
+  const followLink = (link: string, report: string, from = 0) => {
+    let at = link;
+    for (let step = from; step < MAX_LINKS && isLink(at); step++) {
+      // The contents of a linked folder, such as a skill kept elsewhere, need Refresh like those of a plain one.
+      if (step === 0 && leadsToFolder(at)) break;
+      try {
+        at = path.resolve(look.realpath(path.dirname(at)), fs.readlinkSync(at));
+      } catch {
+        break;
+      }
+      listAhead(path.dirname(at), path.basename(at), report, step + 1);
+    }
+  };
 
   for (const file of reads.files) list(path.dirname(file), path.basename(file), file);
+  const links = [...reads.files];
   for (const dir of reads.folders) {
     const folder = follow(dir);
     if (!folder) continue;
@@ -145,22 +170,13 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
       for (const name of look.linksIn(folder.dir)) if (!shouldIgnoreChange(name)) links.push(path.join(dir, name));
     } catch { /* An unreadable folder has no links to follow. */ }
   }
-  for (const file of reads.scripts) list(path.dirname(file), path.basename(file), file);
+  for (const link of links) followLink(link, link);
+  for (const file of reads.scripts) listAhead(path.dirname(file), path.basename(file), file);
+  for (const file of reads.scripts) followLink(file, file);
+  // These parents are followed already, so this takes no handle.
+  const parents = new Set([...reads.files, ...reads.scripts].map((file) => path.dirname(file)));
   for (const dir of new Set([...reads.folders, ...parents])) {
     if (parents.has(path.dirname(dir))) list(path.dirname(dir), path.basename(dir), dir, true);
-  }
-  for (const link of links) {
-    let at = link;
-    for (let step = 0; step < MAX_LINKS && isLink(at); step++) {
-      // The contents of a linked folder, such as a skill kept elsewhere, need Refresh like those of a plain one.
-      if (step === 0 && leadsToFolder(at)) break;
-      try {
-        at = path.resolve(look.realpath(path.dirname(at)), fs.readlinkSync(at));
-      } catch {
-        break;
-      }
-      list(path.dirname(at), path.basename(at), link);
-    }
   }
   return found;
 }

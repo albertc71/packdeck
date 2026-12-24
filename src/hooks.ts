@@ -910,7 +910,7 @@ function scanStandardJsonHookFile(
     relativeBase: string;
     seenIds: Map<string, number>;
     reservedIds?: ReadonlySet<string>;
-    records: HookRecord[];
+    records: HookRecord[] | FoundCommands;
   },
 ): void {
   const text = safeReadText(filePath);
@@ -949,6 +949,10 @@ function scanStandardJsonHookFile(
       for (const { rec, hookIndex, flatEntry } of innerList) {
         const details = extractHookDetails(rec);
         if (!details) continue;
+        if (!Array.isArray(opts.records)) {
+          opts.records.inSettings.push({ ...details, sourceFile: filePath });
+          continue;
+        }
         // Apply Claude Code's field sets only to Claude Code configs; `once` is ignored in settings files.
         const unsupportedConditions = opts.rootId === "claude"
           ? [...collectGroupHookConditions(group, flatEntry), ...collectHandlerHookConditions(rec, flatEntry, false)]
@@ -1060,7 +1064,7 @@ function scanAntigravityHooksJson(
   state: StateFile,
   seenIds: Map<string, number>,
   reservedIds: ReadonlySet<string>,
-  records: HookRecord[],
+  records: HookRecord[] | FoundCommands,
 ): void {
   const text = safeReadText(filePath);
   if (!text) return;
@@ -1106,6 +1110,10 @@ function scanAntigravityHooksJson(
         for (const { rec, hookIndex, flatEntry } of innerList) {
           const details = extractHookDetails(rec);
           if (!details) continue;
+          if (!Array.isArray(records)) {
+            records.inSettings.push({ ...details, sourceFile: filePath });
+            continue;
+          }
           const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir);
           const id = makeStableInlineId(
             "antigravity",
@@ -1174,7 +1182,7 @@ function scanTomlHookFile(
     allowManagedOnly?: boolean;
     seenIds: Map<string, number>;
     reservedIds?: ReadonlySet<string>;
-    records: HookRecord[];
+    records: HookRecord[] | FoundCommands;
   },
 ): void {
   const text = safeReadText(filePath);
@@ -1194,6 +1202,10 @@ function scanTomlHookFile(
     const fullCommand = item.command && item.args && item.args.length > 0
       ? [item.command, ...item.args].join(" ")
       : item.command;
+    if (!Array.isArray(opts.records)) {
+      opts.records.inSettings.push({ kind, command: fullCommand, ...(item.command && item.args ? { argv: [item.command, ...item.args], explicitArgv: true } : {}), sourceFile: filePath });
+      continue;
+    }
     const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir);
     const normEvent = displayHookEvent(item.event);
     const grokHookName = opts.grokSource
@@ -1289,7 +1301,7 @@ function scanStandaloneHookDirectory(
     allowManagedOnly?: boolean;
     seenIds: Map<string, number>;
     reservedIds?: ReadonlySet<string>;
-    records: HookRecord[];
+    records: HookRecord[] | FoundCommands;
   },
 ): void {
   let entries: fs.Dirent[];
@@ -1336,6 +1348,10 @@ function scanStandaloneHookDirectory(
     }
     if (!STANDALONE_SCRIPT_EXTS.has(ext)) continue;
     if (stat.size > MAX_SCAN_FILE_BYTES) continue;
+    if (!Array.isArray(opts.records)) {
+      opts.records.scriptFiles.push(full);
+      continue;
+    }
     let bytes: Buffer;
     try {
       bytes = fs.readFileSync(full);
@@ -1854,16 +1870,26 @@ export function scanHooks(homes: Homes, home: string): HookRecord[] {
   return records;
 }
 
+// The commands found in the agents' settings, taken where a scan would otherwise read and hash each script to build its
+// record. The live watcher asks around every refresh, and needs only where the scripts are.
+type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "sourceFile">;
+class FoundCommands {
+  readonly inSettings: FoundCommand[] = [];
+  readonly scriptFiles: string[] = [];
+}
+
 // What a refresh looks up for the hooks in the agents' settings and those Packdeck took out of them, to tell equal hooks
-// apart. scripts: each file one would start, whether or not it is there. programFolders: where a program named by its
-// full path is, whose links are resolved.
+// apart, and what the open hook's screen reads again. scripts: each file one would start, whether or not it is there.
+// programFolders: where a program named by its full path is, whose links are resolved.
 export function hookReads(homes: Homes, home: string): { scripts: string[]; programFolders: string[] } {
-  const records = scanInstalledHooks(homes, home);
-  appendQuarantinedAndStashedHooks(home, records);
-  const scripts = new Set<string>();
+  const found = new FoundCommands();
+  scanInstalledHooks(homes, home, found);
+  const takenOut = loadStashedHooks(home).map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile }));
+  const scripts = new Set(found.scriptFiles);
   const programFolders = new Set<string>();
-  for (const hook of records) {
-    if (hook.kind !== "command" || hook.command === undefined || hook.quarantined) continue;
+  for (const hook of [...found.inSettings, ...takenOut]) {
+    if (hook.kind !== "command" || hook.command === undefined) continue;
+    const bases = [path.dirname(hook.sourceFile), shownScriptBase(hook, safeRealPath(hook.sourceFile) ?? hook.sourceFile)];
     // The hook list and the lookup of overlaps each split the same command in their own way.
     const ways = [
       splitShellWords(hook.command.trim()),
@@ -1871,20 +1897,23 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; prog
       ...(hook.explicitArgv && hook.argv ? [hook.argv] : []),
     ];
     for (const words of ways) {
-      const script = localScriptPlace(words, path.dirname(hook.sourceFile));
-      if (script) scripts.add(script.file);
+      for (const base of bases) {
+        const script = localScriptPlace(words, base);
+        if (script) scripts.add(script.file);
+      }
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
     }
   }
   return { scripts: [...scripts], programFolders: [...programFolders] };
 }
 
-function scanInstalledHooks(homes: Homes, home: string): HookRecord[] {
-  const records: HookRecord[] = [];
+function scanInstalledHooks(homes: Homes, home: string): HookRecord[];
+function scanInstalledHooks(homes: Homes, home: string, records: FoundCommands): FoundCommands;
+function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands = []): HookRecord[] | FoundCommands {
   const seenIds = new Map<string, number>();
   const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
   const resolved = resolveHarnessHomes(homes);
-  const state = loadState(home);
+  const state: StateFile = Array.isArray(records) ? loadState(home) : { version: 1, files: {}, takeovers: [] };
   const grokDisabledFile = path.join(homes.grok, "disabled-hooks");
   const homeScope = homes.userHome ?? "";
   const grokDisabled = readGrokDisabledHookNames(homes.grok, homeScope);
@@ -2033,7 +2062,7 @@ function scanInstalledHooks(homes: Homes, home: string): HookRecord[] {
     records,
   });
 
-  scanPiExtensions(resolved.pi, state, records);
+  if (Array.isArray(records)) scanPiExtensions(resolved.pi, state, records);
 
   scanStandardJsonHookFile(path.join(resolved.copilot, "hooks.json"), {
     rootId: "copilot",
@@ -2098,7 +2127,7 @@ function scanInstalledHooks(homes: Homes, home: string): HookRecord[] {
       records,
     });
   }
-  scanOpenCodePlugins(resolved.opencode, records);
+  if (Array.isArray(records)) scanOpenCodePlugins(resolved.opencode, records);
 
   const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && !allowManagedOnly
     ? ["cursor", "grok"]
@@ -2126,7 +2155,7 @@ function scanInstalledHooks(homes: Homes, home: string): HookRecord[] {
     records,
   });
 
-  const sharedHarnesses = sharedFolderAgents(homes);
+  const sharedHarnesses = Array.isArray(records) ? sharedFolderAgents(homes) : [];
   scanStandardJsonHookFile(path.join(resolved.agents, "hooks.json"), {
     rootId: "agents",
     packId: "installed:agents",
@@ -2365,7 +2394,7 @@ const HOOK_PLUGIN_ROOT_VARS = [
   "$PLUGIN_ROOT",
 ] as const;
 
-export function detectHookPluginRoot(hook: HookRecord): string | null {
+export function detectHookPluginRoot(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "command">): string | null {
   if (hook.pluginRoot) return hook.pluginRoot;
   if (!hook.sourceFile) return null;
   const dir = path.dirname(hook.sourceFile);
@@ -2403,6 +2432,12 @@ function readScript(file: string, allowRoots: string[], startsItself = false): {
   } catch {
     return null;
   }
+}
+
+// Where the open hook's screen looks for a script named without a full path. realSource is the settings file with its
+// links resolved.
+function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "command">, realSource: string): string {
+  return process.platform === "win32" ? path.dirname(realSource) : (detectHookPluginRoot(hook) ?? path.dirname(hook.sourceFile));
 }
 
 export function readHookSource(homes: Homes, home: string, id: string): HookSourceRead {
@@ -2466,10 +2501,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
     const tokens = splitShellWords(expanded, { posixBlanks: process.platform !== "win32" });
     const candidate = tokens.length >= 2 && isInterpreterName(tokens[0]) ? tokens[1] : tokens[0];
     if (candidate && !candidate.startsWith("-")) {
-      const baseDir = process.platform === "win32"
-        ? path.dirname(resolved)
-        : (detectHookPluginRoot(hook) ?? path.dirname(hook.sourceFile));
-      const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(baseDir, candidate);
+      const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(shownScriptBase(hook, resolved), candidate);
       script = readScript(fullScript, allowRoots);
     }
   }
