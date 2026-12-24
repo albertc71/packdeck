@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { comparableHookIdentity, verifyGrokInspect } from "../src/dedupe.ts";
+import { comparableHookIdentity, needsShellExecution, verifyGrokInspect } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
@@ -478,8 +478,10 @@ test("a pack hook with a backslash a shell keeps is listed, marked and cleared b
 });
 
 // The same intent. Rule: a settings line with double quotes is the same hook as a plugin's line only when sh gives both
-// programs the same words, and always when sh keeps every backslash as written. sh itself is asked, not the reader under test.
-test("bounded check: a double-quoted argument is compared as the words sh gives, and is read whenever sh keeps each backslash (every argument of up to 3 of 7 characters)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, () => {
+// programs the same words, and always when sh keeps every backslash as written and the quotes hold no dollar sign, backtick,
+// double quote or line break. Packdeck leaves a line with one of those unread, even where sh keeps it. sh itself is asked,
+// not the reader under test.
+test("bounded check: a double-quoted argument is compared as the words sh gives, and is read whenever sh keeps each backslash and it holds no dollar sign, backtick, double quote or line break (every argument of up to 3 of 7 characters)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, () => {
   const characters = ["\\", ".", " ", "$", "`", '"', "\n"];
   const args = [""];
   for (let from = 0, length = 1; length <= 3; length++) for (const to = args.length; from < to; from++) args.push(...characters.map((character) => args[from] + character));
@@ -503,6 +505,12 @@ test("bounded check: a double-quoted argument is compared as the words sh gives,
   // sh keeps a backslash before a dot or a space, so of the arguments made of these three, those with no two backslashes in
   // a row and none at the end: 0, 2 and 8 of them with 1, 2 and 3 characters.
   assert.deepEqual([lines.length, kept], [7 + 7 ** 2 + 7 ** 3, 2 + 8]);
+});
+
+// The same intent changes only what hooks are compared by. Test Hook starts such a line as an agent does, through a shell,
+// which makes one backslash of the two in the second line. Packdeck's own reader would hand its program both.
+test("Test Hook still leaves a line with a backslash inside double quotes to the shell on macOS and Linux", () => {
+  for (const command of [String.raw`grep "\.ts"`, String.raw`echo "a\\b"`]) assert.equal(needsShellExecution(command, "linux"), true, command);
 });
 
 // Intent: saved hook ids do not change. Saved tags and command line references hold them, so each is typed here as an
