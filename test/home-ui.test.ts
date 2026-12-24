@@ -430,7 +430,7 @@ test("a library skill switched off names the agent whose own installed plugin st
   assert.equal(doc.querySelector(".inspector-switch-notes")!.textContent, "Kept on for Claude: Claude's own plugin handbook@acme gives plan-first, and Packdeck switches an installed plugin only as a whole.");
   const status = () => doc.querySelector(".inspector-override-status")!.textContent;
   assert.equal(status(), "Packdeck switched it off, but Claude still has plan-first");
-  requests["packdeck.skill.switch"]({ pack: added.id, name: "plan-first", enabled: true, harness: "grok" });
+  requests["packdeck.skill.switchMany"]({ items: [{ packId: added.id, name: "plan-first", enabled: true, harness: "grok" }] });
   refresh();
   await waitForDom(doc, "Grok Build with the skill again", () => doc.querySelector("#app[aria-busy=false]") && status() !== "Packdeck switched it off, but Claude still has plan-first");
   assert.equal(status(), "Off for Codex, Antigravity, but Claude still has plan-first. Profiles decide for other agents.");

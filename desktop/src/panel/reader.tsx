@@ -485,7 +485,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                         : offFor.length && enabled.agents.every((id) => offFor.includes(id) || kept.includes(id)) ? `Packdeck switched it off${stillHas}`
                         : offFor.length ? `Off for ${offFor.map((id) => labels[id]).join(", ")}${stillHas}. Profiles decide for other agents.`
                         : override?.enabled ? "Packdeck switched it on"
-                        : override && kept.length ? `Packdeck switched it off${stillHas}`
+                        : kept.length ? `Packdeck switched it off${stillHas}`
                         : "No Packdeck switch: profiles decide"}
                     </div>
                     {kept.length || grokSettings || elsewhere.length ? (
