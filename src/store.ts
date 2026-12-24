@@ -217,14 +217,13 @@ export function profilesVersion(home: string): string | null {
   return readText(path.join(home, "profiles.json"));
 }
 
-export function saveProfiles(home: string, profiles: Profile[], confirm?: () => void): void {
-  let before: Profile[] = [];
-  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n", () => {
-    confirm?.();
-    // Read only where a whole folder is held, and after confirm, which words its own refusal of a file it cannot read.
-    if (profiles.some((profile) => wholeFolders(profile).length > 0)) before = loadProfiles(home);
-  });
-  beginHolds(home, before, profiles);
+export function writeProfiles(home: string, profiles: Profile[], confirm?: () => void): void {
+  atomicWrite(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n", confirm);
+}
+
+export function saveProfiles(home: string, profiles: Profile[], confirm?: () => void, carried?: { from: string; to: string }): void {
+  writeProfiles(home, profiles, confirm);
+  settleHeldNames(home, profiles, carried);
 }
 
 // The skill names a profile has seen in an installed folder it holds whole. A scan drops a gone skill from the folder's
@@ -235,7 +234,7 @@ export interface HeldNames {
   names: string[];
 }
 
-export function loadHeldNames(home: string): HeldNames[] {
+function readHeldNames(home: string): HeldNames[] {
   return readJson<HeldNames[]>(path.join(home, "held-names.json")) ?? [];
 }
 
@@ -271,45 +270,40 @@ function rememberNames(names: string[], skills: SkillRecord[], profile: Profile,
   return [...next].sort();
 }
 
-// A hold that begins starts from what the folder has then, so no name comes back from an earlier hold.
-function beginHolds(home: string, before: Profile[], after: Profile[]): void {
-  const begun = after.flatMap((profile) => {
-    const earlier = before.find((item) => item.name === profile.name);
-    const had = new Set(earlier ? wholeFolders(earlier) : []);
-    return wholeFolders(profile).filter((packId) => !had.has(packId)).map((packId) => ({ profile, packId }));
-  });
-  if (begun.length === 0) return;
-  const packs = loadPacks(home);
-  const held = loadHeldNames(home).filter((entry) => !begun.some((hold) => hold.profile.name === entry.profile && hold.packId === entry.packId));
-  saveHeldNames(home, [...held, ...begun.map(({ profile, packId }) =>
-    ({ profile: profile.name, packId, names: rememberNames([], recordedSkills(home, packId), profile, packs) }))]);
+// One entry for each folder a profile holds whole: the one saved for it, or else what the folder's record lists, as for
+// a profile saved before names were kept.
+function namesFor(home: string, profiles: Profile[], saved: HeldNames[]): HeldNames[] {
+  let packs: PackRecord[] | undefined;
+  return profiles.flatMap((profile) => wholeFolders(profile).map((packId) =>
+    saved.find((entry) => entry.profile === profile.name && entry.packId === packId)
+    ?? { profile: profile.name, packId, names: rememberNames([], recordedSkills(home, packId), profile, (packs ??= loadPacks(home))) }));
+}
+
+export function loadHeldNames(home: string): HeldNames[] {
+  return namesFor(home, loadProfiles(home), readHeldNames(home));
+}
+
+// Follows profiles just written: a hold that ended drops its names, so none come back with a later one, and a hold that
+// began saves what its folder has now. carried gives a renamed or duplicated profile the names of the one it came from.
+export function settleHeldNames(home: string, profiles: Profile[], carried?: { from: string; to: string }): void {
+  const saved = readHeldNames(home);
+  const source = carried
+    ? [...saved.filter((entry) => entry.profile !== carried.to), ...saved.filter((entry) => entry.profile === carried.from).map((entry) => ({ ...entry, profile: carried.to }))]
+    : saved;
+  const next = namesFor(home, profiles, source);
+  if (JSON.stringify(next) !== JSON.stringify(saved)) saveHeldNames(home, next);
 }
 
 // Called before a scan replaces a folder's record with what it found.
 function followHeldNames(home: string, packId: string, found: SkillRecord[]): void {
-  const holders = loadProfiles(home).filter((profile) => wholeFolders(profile).includes(packId));
-  if (holders.length === 0) return;
-  const held = loadHeldNames(home);
+  const profiles = loadProfiles(home);
+  if (!profiles.some((profile) => wholeFolders(profile).includes(packId))) return;
+  const saved = readHeldNames(home);
   const packs = loadPacks(home);
-  let changed = false;
-  for (const profile of holders) {
-    let entry = held.find((item) => item.profile === profile.name && item.packId === packId);
-    // A hold made before names were kept starts from the last scan's record too.
-    const names = rememberNames(entry?.names ?? [], entry ? found : [...recordedSkills(home, packId), ...found], profile, packs);
-    if (entry && JSON.stringify(entry.names) === JSON.stringify(names)) continue;
-    if (!entry) held.push((entry = { profile: profile.name, packId, names }));
-    entry.names = names;
-    changed = true;
-  }
-  if (changed) saveHeldNames(home, held);
-}
-
-// A renamed or duplicated profile keeps the names the one it came from had.
-export function carryHeldNames(home: string, from: string, to: string): void {
-  const held = loadHeldNames(home);
-  const carried = held.filter((entry) => entry.profile === from).map((entry) => ({ ...entry, profile: to }));
-  if (carried.length === 0) return;
-  saveHeldNames(home, [...held.filter((entry) => entry.profile !== to || !carried.some((item) => item.packId === entry.packId)), ...carried]);
+  const next = namesFor(home, profiles, saved).map((entry) => (entry.packId === packId
+    ? { ...entry, names: rememberNames(entry.names, found, profiles.find((profile) => profile.name === entry.profile)!, packs) }
+    : entry));
+  if (JSON.stringify(next) !== JSON.stringify(saved)) saveHeldNames(home, next);
 }
 
 // The names a profile holds from its whole folders that no skill it holds from an installed folder has now.
@@ -326,16 +320,22 @@ export function goneHeldNames(profile: Profile, packs: PackRecord[], held: HeldN
   });
 }
 
+// Two spellings that link alike take one name, so they are one name to keep and to let go.
+export function keepsName(home: string, profileName: string, packId: string, name: string): boolean {
+  const link = skillLinkName(name);
+  return loadHeldNames(home).some((entry) => entry.profile === profileName && entry.packId === packId && entry.names.some((item) => skillLinkName(item) === link));
+}
+
 // Lets a gone name of a whole folder go and returns that folder, or null where the profile keeps no such name. A skill
 // the folder still has cannot be let go: the profile holds it with the folder.
 export function releaseHeldName(home: string, profile: Profile, packId: string, name: string): string | null {
+  if (!keepsName(home, profile.name, packId, name)) return null;
   const held = loadHeldNames(home);
-  const gone = goneHeldNames(profile, loadPacks(home), held);
-  const named = held.find((entry) => entry.profile === profile.name && entry.packId === packId)?.names.includes(name);
-  const kept = gone.find((item) => item.name === name);
-  if (!named || !kept) return null;
-  saveHeldNames(home, held.map((entry) => (entry.profile === profile.name ? { ...entry, names: entry.names.filter((item) => item !== name) } : entry)));
-  return kept.folder;
+  const packs = loadPacks(home);
+  const link = skillLinkName(name);
+  if (!goneHeldNames(profile, packs, held).some((item) => skillLinkName(item.name) === link)) return null;
+  saveHeldNames(home, held.map((entry) => (entry.profile === profile.name ? { ...entry, names: entry.names.filter((item) => skillLinkName(item) !== link) } : entry)));
+  return packs.find((pack) => pack.id === packId)?.source ?? packId;
 }
 
 export const SWITCHES_FILE = "switches.json";
