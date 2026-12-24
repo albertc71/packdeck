@@ -5,7 +5,7 @@ import { CheckIcon, LinkIcon, PlusIcon, ShuffleIcon, UploadIcon } from "@/compon
 import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 
-import { FirstDone, FirstRun, StayedAsItWas } from "./first-run"
+import { FirstDone, FirstRun, StayedAsItWas, Unread } from "./first-run"
 import { agentReach } from "./home-model"
 import { AgentStack, MEDIUM, MENU, MENU_ITEM, ScreenHeading, useContents, useLoaded } from "./home-parts"
 import { count, type Profile } from "./model"
@@ -34,6 +34,7 @@ export function Home() {
     <div className="min-w-0 flex-1 overflow-auto text-sm">
       {open ? <ProfilePage key={open.name} profile={open} onExport={() => setSync({ mode: "export", first: open.name })} />
         : done ? <FirstDone done={done} />
+        : !state.data ? <Unread />
         : profiles.length ? <Decks onImport={() => setSync({ mode: "import" })} />
         : <FirstRun onImport={() => setSync({ mode: "import" })} />}
       {sync ? <ProfileSyncDialog mode={sync.mode} first={sync.first} onClose={() => setSync(null)} /> : null}

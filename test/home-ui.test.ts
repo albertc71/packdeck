@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
-import { chooseMenu, confirmButton, confirmProfileImpact, openProfile, profileSwitch, reloadSteps, setup, waitForDom, type Answer } from "./panel-setup.ts";
+import { chooseMenu, confirmButton, confirmProfileImpact, openProfile, panelWindow, profileSwitch, reloadSteps, setup, waitForDom, type Answer } from "./panel-setup.ts";
 
 // The approved plan for a calmer app gives the intent of every test here: its new Home, its two-press first minute, and
 // its list of where each feature goes.
@@ -520,4 +522,42 @@ test("a whole pack that brings nothing still has a row that can remove it", asyn
   await chooseMenu(doc, "More for bare-kit", "Remove bare-kit from Daily");
   await waitForDom(doc, "the pack leaves", () => doc.querySelector("#app[aria-busy=false]") && !doc.querySelector('[aria-label="In Daily"]'));
   assert.deepEqual(requests["packdeck.snapshot"]().profiles[0].members, []);
+});
+
+// Intent: the last library shows at launch, locked while the files are checked, and a failed check takes it away. The
+// person can still look around meanwhile, and Home says nothing about a library it could not read.
+test("while the files are checked New profile and Restore can be closed, and a failed check is not called an empty library", async (t) => {
+  let endCheck!: () => void;
+  const checked = new Promise<void>((resolve) => { endCheck = resolve; });
+  t.after(() => endCheck());
+  const { dir, dom, mount } = panelWindow(t);
+  const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
+  const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }));
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  const text = JSON.stringify(requests["packdeck.snapshot"]());
+  (dom.window as any).packdeckLastLibrary = async () => text;
+  let failing = true;
+  mount(async (name, input) => {
+    if (name === "packdeck.snapshot") { await checked; if (failing) throw new Error("The scan failed"); }
+    return structuredClone(requests[name](input));
+  });
+  const doc = dom.window.document;
+  const press = (key: string) => doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();
+  const inDialog = (name: string) => [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((node) => node.textContent === name);
+  await waitForDom(doc, "the last library", () => doc.querySelector('[data-focus-key="new-profile-tile"]'));
+  for (const [opener, act] of [["new-profile-tile", "Create"], ["restore-settings", "Restore"]]) {
+    press(opener);
+    await waitForDom(doc, `${act} in its dialog`, () => inDialog(act));
+    assert.equal(inDialog(act)!.disabled, true, `${act} waits for the check`);
+    inDialog("Cancel")!.click();
+    await waitForDom(doc, `${act}'s dialog closes`, () => !doc.querySelector('[role="dialog"]'));
+  }
+
+  endCheck();
+  await waitForDom(doc, "the failed check", () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector("#messages")?.textContent?.includes("The scan failed"));
+  assert.equal(doc.querySelector("#content h1")?.textContent, "Packdeck could not read your library");
+  assert.deepEqual([...doc.querySelectorAll("#content button")].map((node) => node.textContent), ["Try again"]);
+  failing = false;
+  press("read-again");
+  await waitForDom(doc, "the library read again", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
 });
