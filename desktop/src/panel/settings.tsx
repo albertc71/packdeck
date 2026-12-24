@@ -334,7 +334,7 @@ export function Settings() {
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
             <Setting title="Show details" detail="Show tags and sources on every row in the Library, and a count on every type.">
-              <PanelSwitch checked={state.showDetails} label="Show details" onChange={() => actions.setShowDetails(!state.showDetails)} />
+              <PanelSwitch checked={state.showDetails} label="Show details" disabled={state.unchecked} onChange={() => actions.setShowDetails(!state.showDetails)} />
             </Setting>
             <Setting title="Talk panel" detail="Where Ask Packdeck opens when you press Ctrl+J: docked beside every view, or as a thread in Create.">
               <NativeSelect aria-label="Talk panel" size="sm" value={askPanel} disabled={busy} onChange={(e) => { const place = e.target.value; void run(() => request("packdeck.setting.askPanel", { place }), "Saving setting") }}>
