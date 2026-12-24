@@ -1065,16 +1065,16 @@ function usePanelState() {
     },
     allPacksOff: () => set({ confirmOff: "skills" }),
     allProfilesOff: () => set({ confirmOff: "profiles" }),
-    toggleInstalled: (pack: string, path: string, nextEnabled: boolean, harness?: HarnessId | "all") => {
+    toggleInstalled: (pack: string, path: string, nextEnabled: boolean, harness?: HarnessId | "all", anyway = false) => {
       const match = installed.find((item) => item.packId === pack && item.relativePath === path)
-      if (match && !nextEnabled && askBeforeOff(match, harness)) return
+      if (match && !nextEnabled && !anyway && askBeforeOff(match, harness)) return
       const what = match?.name ?? path
       const forAgent = harness && harness !== "all" ? ` for ${labels[harness] ?? harness}` : ""
-      const switchable = match?.states.filter((item) => item.canToggle) ?? []
+      const switchable = match?.states.filter((item) => item.canToggle || (anyway && item.offAnyway)) ?? []
       const uniform = !harness && switchable.length > 0 && switchable.every((item) => (item.status === "on" || item.status === "custom-external") !== nextEnabled)
       const givers = profiles.filter((p) => p.on && memberSkills(p).some((skill) => skill.name === what && enabled(skill.packId, skill.name, undefined, skill.relativePath))).map((p) => p.name)
       void run(
-        () => request("packdeck.installed.toggle", { pack, path, enabled: nextEnabled, ...(harness ? { harness } : {}) }),
+        () => request("packdeck.installed.toggle", { pack, path, enabled: nextEnabled, ...(harness ? { harness } : {}), ...(anyway ? { anyway } : {}) }),
         `Switching ${what} ${nextEnabled ? "on" : "off"}${forAgent}`,
         uniform ? { text: `${what} is ${nextEnabled ? "on" : "off"}`, back: { skill: { pack, name: what, relativePath: path, installed: true }, enabled: !nextEnabled } } : undefined,
         (data) => skillSwitchedText(what, nextEnabled, givers, agents, data),
