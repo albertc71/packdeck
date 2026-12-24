@@ -12,7 +12,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
 import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded } from "./home-parts"
 import { count, isSkillMember, isWholePackMember, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile } from "./model"
-import { useDescription, usePanel } from "./panel-state"
+import { acting, useDescription, usePanel } from "./panel-state"
 import { PanelSwitch, switchLabel } from "./parts"
 
 type RowMenu = Array<{ label: string; run: () => void; focusKey?: string }>
@@ -315,14 +315,14 @@ function ActionSheet({ profile: p, action, onClose }: { profile: Profile; action
     }, `${action === "delete" ? "Deleting" : action === "rename" ? "Renaming" : "Duplicating"} ${p.name}`)
   }
   return (
-    <Sheet title={action === "delete" ? `Delete ${p.name}?` : action === "rename" ? `Rename ${p.name}` : `Duplicate ${p.name}`} busy={state.busy} onClose={onClose}
+    <Sheet title={action === "delete" ? `Delete ${p.name}?` : action === "rename" ? `Rename ${p.name}` : `Duplicate ${p.name}`} busy={acting(state)} onClose={onClose}
       description={action === "delete" ? `Its packs remain in the library.${bound ? ` ${count(bound, "folder binding")} will be removed.` : ""}` : undefined}>
       <form onSubmit={submit}>
         {action !== "delete" ? <Input autoFocus className="mt-3.5 h-[38px] rounded-[9px] px-3" aria-label={action === "rename" ? "New profile name" : "Name of copy"} value={name} onChange={(event) => setName(event.target.value)} /> : null}
         {blocked ? <p className="mt-3 text-[13px] text-muted-foreground">Turn this profile off first; this action does not change agent settings.</p> : null}
         {state.error ? <Refusal>{state.error}</Refusal> : null}
         <SheetEnd>
-          <Button type="button" variant="outline" className={MEDIUM} disabled={state.busy} onClick={onClose}>Cancel</Button>
+          <Button type="button" variant="outline" className={MEDIUM} disabled={acting(state)} onClick={onClose}>Cancel</Button>
           <Button type="submit" variant={action === "delete" ? "destructive" : "brand"} className={MEDIUM} disabled={state.busy || blocked || (action !== "delete" && !name.trim())}>{action === "delete" ? "Confirm delete" : action === "rename" ? "Save name" : "Create copy"}</Button>
         </SheetEnd>
       </form>

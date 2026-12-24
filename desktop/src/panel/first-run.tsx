@@ -62,6 +62,20 @@ function Coverage({ rows, agents, picked, onPick, gets }: { rows: CoverageRow[];
 const unreachedNote = (agents: AgentIdentity[]) => agents.length
   ? `Profiles do not reach ${nameList(agents.map((agent) => agent.display))}. ${agents.length === 1 ? "It keeps what it has" : "They keep what they have"}.` : ""
 
+// A library that could not be read is not an empty one, so nothing here says what the person has.
+export function Unread() {
+  const { state, actions } = usePanel()
+  return (
+    <div className={page} data-testid="library-unread">
+      <div className={column}>
+        <ScreenHeading className="text-[28px]">Packdeck could not read your library</ScreenHeading>
+        <p className={sub}>Your skills and profiles show here once it can.</p>
+        <div className={acts}><Button variant="brand" className={BIG} data-focus-key="read-again" disabled={state.busy} onClick={actions.refresh}>Try again</Button></div>
+      </div>
+    </div>
+  )
+}
+
 export function FirstRun({ onImport }: { onImport: () => void }) {
   const { state, installed, skillsLoaded, packs, hooks, subagents, mcpServers, commands, agents, actions } = usePanel()
   const [step, setStep] = React.useState<"found" | "check">("found")

@@ -33,6 +33,8 @@ function mcpPreviewFromRecord(mcp: McpSourceRead["mcp"]): McpSourceRead {
 // What Create's composer starts: a build, a review of a link or folder, or a mix of profiles.
 export type Compose = "build-skill" | "build-plugin" | "review" | "mix" | "organize" | "ask" | "plan"
 
+// The check at launch locks every write as a running action does, but it is no dialog's own work, so it holds none open.
+export const acting = (state: State) => state.busy && !state.unchecked
 // Whether a part of the app is switched on in Plugins (or in Settings for the default-off Loadout view).
 export const viewOn = (data: { pluginsOff?: string[]; loadoutView?: "on" | "off" } | null | undefined, name: string) =>
   name === "loadout" ? data?.loadoutView === "on" : !data?.pluginsOff?.includes(`view:${name}`)

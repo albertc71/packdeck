@@ -16,7 +16,7 @@ import { Home } from "./home"
 import { CreateProfileDialog, RestoreDialog } from "./home-dialogs"
 import { request } from "./model"
 import { Notices } from "./notices"
-import { PanelProvider, usePanel, shownView, viewOn, type State as PanelState } from "./panel-state"
+import { acting, PanelProvider, usePanel, shownView, viewOn, type State as PanelState } from "./panel-state"
 import { Plugins } from "./plugins"
 import { ProfileImpact } from "./profile-impact"
 import { Live } from "./live-reply"
@@ -263,7 +263,7 @@ function Panel() {
         {/* Nested inside Reader's Dialog while the Inspector is open so Base UI transfers focus and Escape cleanly. */}
         {state.terminalTarget && !state.reader ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
         <CommandPalette />
-        {state.addOpen ? <Dialog open onOpenChange={(open) => { if (!open && !state.busy) set({ addOpen: false, addThread: "" }) }}>
+        {state.addOpen ? <Dialog open onOpenChange={(open) => { if (!open && !acting(state)) set({ addOpen: false, addThread: "" }) }}>
           <DialogContent className="flex max-h-[90vh] max-w-[760px] flex-col overflow-auto">
             <DialogHeader><DialogTitle>Add pack</DialogTitle><DialogDescription>Review a link or folder before saving it to your library.</DialogDescription></DialogHeader>
             {state.error ? <Alert variant="destructive"><AlertDescription>{state.error}</AlertDescription></Alert> : null}

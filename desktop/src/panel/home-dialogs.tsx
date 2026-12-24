@@ -6,7 +6,7 @@ import { Input } from "@/components/ui/input"
 
 import { Fold, MEDIUM, Refusal, Sheet, SheetEnd } from "./home-parts"
 import { request } from "./model"
-import { usePanel } from "./panel-state"
+import { acting, usePanel } from "./panel-state"
 
 export function CreateProfileDialog() {
   const { state, set, run, actions } = usePanel()
@@ -18,13 +18,13 @@ export function CreateProfileDialog() {
     set({ name: "", create: false, view: "profiles", profileOpen: name, selected: name, target: name })
   }, state.name.trim() ? `Creating profile ${state.name.trim()}` : "Creating profile")
   return (
-    <Sheet title="New profile" description="A profile is a set of skills you turn on and off together." busy={state.busy} onClose={actions.cancelCreate}>
+    <Sheet title="New profile" description="A profile is a set of skills you turn on and off together." busy={acting(state)} onClose={actions.cancelCreate}>
       <form aria-label="Create profile" onSubmit={(event) => { event.preventDefault(); create() }}>
         <Input id="input-name" className="mt-3.5 h-[38px] rounded-[9px] px-3" aria-label="Profile name" placeholder="Name, such as Writing" autoFocus aria-invalid={missingName}
           value={state.name} onChange={(event) => set({ name: event.target.value, ...(missingName ? { error: "" } : {}) })} />
         {state.error ? <Refusal>{state.error}</Refusal> : null}
         <SheetEnd>
-          <Button type="button" variant="outline" className={MEDIUM} disabled={state.busy} onClick={actions.cancelCreate}>Cancel</Button>
+          <Button type="button" variant="outline" className={MEDIUM} disabled={acting(state)} onClick={actions.cancelCreate}>Cancel</Button>
           <Button type="submit" variant="brand" className={MEDIUM} disabled={state.busy}>Create</Button>
         </SheetEnd>
       </form>
@@ -46,7 +46,7 @@ export function RestoreDialog() {
     return result
   }, "Restoring settings", { text: "Agent settings are back to before Packdeck" })
   return (
-    <Sheet title="Restore agent settings?" description="Puts back every setting Packdeck changed in your agents. Your skills stay on this computer." busy={state.busy} onClose={close}>
+    <Sheet title="Restore agent settings?" description="Puts back every setting Packdeck changed in your agents. Your skills stay on this computer." busy={acting(state)} onClose={close}>
       <Fold title="What will be put back">
         <p>Packdeck turns off profiles, returns quarantined folders and puts back the settings it changed. Skill switches that changed agent settings are released.</p>
         <p>It also returns quarantined commands, restores installed MCP server entries, removes hooks and tool servers from generated plugins and clears their approvals.</p>
@@ -54,7 +54,7 @@ export function RestoreDialog() {
       </Fold>
       {refused ? <Refusal>{refused}</Refusal> : null}
       <SheetEnd>
-        <Button variant="outline" className={MEDIUM} disabled={state.busy} onClick={close}>Cancel</Button>
+        <Button variant="outline" className={MEDIUM} disabled={acting(state)} onClick={close}>Cancel</Button>
         <Button variant="brand" className={MEDIUM} data-focus-key="confirm-restore" disabled={state.busy} onClick={restore}>Restore</Button>
       </SheetEnd>
     </Sheet>
