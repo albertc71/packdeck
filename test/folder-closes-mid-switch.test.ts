@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { loadProfiles } from "../src/store.ts";
+import { loadProfiles, loadState } from "../src/store.ts";
 import { agentFiles, agentFolders, filesOf, inside, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 
@@ -35,7 +35,8 @@ function prepared(t: TestContext, claudePlugins?: Record<string, boolean>) {
   }
   addReviews(engine);
   engine.on("Daily");
-  return { home, engine, team, bugs, original, profiles: () => loadProfiles(homes.packdeck), beforeWrites: (hook: typeof onWrite) => { onWrite = hook; } };
+  const onRecord = () => Object.keys(loadState(homes.packdeck).grokPlugins ?? {});
+  return { home, engine, team, bugs, original, onRecord, profiles: () => loadProfiles(homes.packdeck), beforeWrites: (hook: typeof onWrite) => { onWrite = hook; } };
 }
 type World = ReturnType<typeof prepared>;
 
@@ -135,6 +136,7 @@ for (const [name, run] of Object.entries(switches)) {
     const clean = prepared(t);
     const changes: Change[] = [];
     assert.equal(watching(t, clean, () => run(clean), (change) => changes.push(change)).refused, false);
+    assert.deepEqual(clean.onRecord().filter((copy) => !fs.existsSync(copy)), [], "a copy set aside goes off the record with its folder");
     const switched = { files: filesOf(clean.home), profiles: clean.profiles() };
     for (const { folder, how, again, copies } of cases[name]) {
       let refusals = 0;
@@ -203,8 +205,42 @@ test("a refused change to a profile that holds a skill from the folder that clos
   assert.deepEqual(filesOf(home), before.files);
 });
 
+// The skill's folder is moved away before any settings are written, and meanwhile the profile's plugin gives the skill to
+// Claude Code too. Once the folder is back, Claude Code would load it twice.
+test("a refused switch of an installed skill takes the skill out of the profile's plugin for Claude Code again though another agent's folder closed", { skip }, (t) => {
+  let onWrite = (_file: string) => {};
+  const { home, engine, snapshot } = agentFolders(t, { beforeWrite: (file) => onWrite(file) });
+  snapshot();
+  engine.createProfile("Style");
+  engine.addToProfile("Style", "installed:claude", "code-review");
+  engine.addToProfile("Style", "installed:codex", "deploy-checks");
+  engine.on("Style");
+  const plugin = path.join(home, ".packdeck/generated/marketplace/plugins/pd-style");
+  const forClaude = () => ["skills", "claude-skills"].map((folder) => path.join(plugin, folder)).filter((folder) => fs.existsSync(folder)).flatMap((folder) => fs.readdirSync(folder));
+  assert.deepEqual(forClaude(), ["deploy-checks"]);
+  let reopen: (() => void) | undefined;
+  onWrite = (file) => {
+    if (reopen) return;
+    reopen = denyRead(path.join(home, ".codex"));
+    throw new Error(`${file} changed while Packdeck was writing it`);
+  };
+  let said = "";
+  try {
+    engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false });
+  } catch (error) {
+    said = (error as Error).message;
+  } finally {
+    reopen?.();
+  }
+  assert.match(said, /changed while Packdeck was writing it/);
+  assert.equal(said.split("Style: left out the skill deploy-checks from installed:codex").length, 2, `named once: ${said}`);
+  assert.ok(fs.existsSync(path.join(home, ".claude/skills/code-review/SKILL.md")));
+  assert.deepEqual(forClaude(), []);
+});
+
 // Daily is on and holds a pack whose hook has no yes yet, and a skill from Cursor's folder. Weekly is on with a library skill
-// Claude Code has too, which Grok Build reads from there, so Weekly's copy for Grok Build goes without it.
+// Claude Code has too and a subagent of Claude Code's. Grok Build reads both from there, so Weekly's copy for Grok Build goes
+// without them.
 function withHook(t: TestContext, options: Parameters<typeof agentFolders>[1]) {
   const world = agentFolders(t, options);
   const { home, engine, write, skill, snapshot } = world;
@@ -215,16 +251,17 @@ function withHook(t: TestContext, options: Parameters<typeof agentFolders>[1]) {
   fs.chmodSync(path.join(home, "team/hooks/changed-files.sh"), 0o755);
   for (const folder of ["bugs/skills/triage", ".claude/skills/triage"]) skill(folder, "Sorts new bugs by area");
   const [team, bugs] = ["team", "bugs"].map((folder) => engine.add(path.join(home, folder)).id);
-  snapshot();
+  const reviewer = snapshot().subagents.find(({ name }) => name === "reviewer")!;
   engine.createProfile("Daily");
   engine.addToProfile("Daily", team);
   engine.addToProfile("Daily", "installed:cursor", "refactor");
   engine.createProfile("Weekly");
   engine.addToProfile("Weekly", bugs, "triage");
+  engine.addToProfile("Weekly", reviewer.packId, undefined, undefined, { kind: "agent", memberId: reviewer.id });
   addReviews(engine);
   engine.on("Daily");
   engine.on("Weekly");
-  assert.deepEqual([...filesOf(home).keys()].filter((file) => /^\.grok\/plugins\/pd-weekly\/.*triage/.test(file)), []);
+  assert.deepEqual([...filesOf(home).keys()].filter((file) => /^\.grok\/plugins\/pd-weekly\/.*(triage|reviewer)/.test(file)), []);
   const [part] = engine.parts() as Array<{ id: string; hash: string }>;
   return { ...world, allow: () => engine.allowPart(part.id, part.hash) };
 }
@@ -245,7 +282,11 @@ test("a yes for a hook that is refused because an agent's folder closed leaves t
       onWrite = () => {};
       reopen?.();
     }
-    assert.deepEqual(filesOf(home), before, folder);
+    // Grok Build reads Cursor's folder itself, so Daily gives that skill to the other agents only, in a folder for each.
+    // Written again while Grok's folder is closed, Daily holds the same files with that skill in the one folder all share.
+    const compared = (files: typeof before) => folder !== ".grok" ? files : new Map([...files].map(([file, text]) =>
+      inside(file, [".packdeck/generated/marketplace/plugins/pd-daily"]) ? [file.replace(/\/\w+-skills\//, "/skills/"), file.endsWith("plugin.json") ? "" : text] : [file, text]));
+    assert.deepEqual(compared(filesOf(home)), compared(before), folder);
   }
 });
 
