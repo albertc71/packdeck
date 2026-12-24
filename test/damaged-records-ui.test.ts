@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { hookedLibrary } from "./hooked-library.ts";
 import { panelWindow, waitForDom } from "./panel-setup.ts";
 
@@ -95,11 +95,31 @@ for (const [name, notice, what] of [["profiles.json", "profiles-error", "a list 
   });
 }
 
-// VISION.md: "A switch that fails part way is undone, or its error names each copy that still holds the change." The
-// window asks for the agents' own skills first and the library's second, and a Cursor skill only needs its folder moved.
-test("Disable or Enable that a damaged state.json stops half way names the skills already switched, not one that stays on, and keeps their reload step", async (t) => {
+// The Skills screen with these cards picked, over the engine's real answers.
+async function pickSkills(t: TestContext, requests: ReturnType<typeof hookedLibrary>["requests"], ...picked: string[]) {
   const { dom, mount } = panelWindow(t);
   const doc = dom.window.document;
+  const card = (key: string) => doc.querySelector(`.skill-card[data-skill-key="${key}"]`);
+  mount(async (request, input) => requests[request](input));
+  await waitForDom(doc, "the window", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="nav:skills"]'));
+  doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
+  await waitForDom(doc, "the skills", () => picked.every(card));
+  for (const key of picked) card(key)!.querySelector<HTMLElement>('[role="checkbox"]')!.click();
+  await waitForDom(doc, "the batch bar", () => doc.querySelector(".batch-toolbar"));
+  return {
+    doc,
+    on: (key: string) => card(key)?.querySelector('[role="switch"]')?.getAttribute("aria-checked") === "true",
+    press: async (action: string) => {
+      [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((node) => node.textContent?.trim() === action)!.click();
+      await waitForDom(doc, `${action} ends`, () => doc.querySelector("#app[aria-busy=false]"));
+      return doc.querySelector("#messages .error")?.textContent ?? "";
+    },
+  };
+}
+
+// VISION.md: "A switch that fails part way is undone, or its error names each copy that still holds the change." The
+// window asks for the agents' own skills first and the library's second, and a Cursor skill only needs its folder moved.
+test("Disable or Enable that a damaged state.json stops half way names the skills that press switched, not one that stays on or was already off, and keeps their reload step", async (t) => {
   const { engine, requests, homes, at } = hookedLibrary(t);
   fs.rmSync(homes.grok, { recursive: true });
   const cursorSkills = path.join(homes.cursor, "skills");
@@ -110,22 +130,10 @@ test("Disable or Enable that a damaged state.json stops half way names the skill
   engine.scan();
   const file = at("state.json"), saved = fs.readFileSync(file, "utf8");
   const own = "installed:cursor:incident-report", other = "installed:cursor:api-changelog", library = "team:skills/test-first";
-  const card = (key: string) => doc.querySelector(`.skill-card[data-skill-key="${key}"]`);
-  const on = (key: string) => card(key)?.querySelector('[role="switch"]')?.getAttribute("aria-checked") === "true";
-  const press = async (action: string) => {
-    [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((node) => node.textContent?.trim() === action)!.click();
-    await waitForDom(doc, `${action} ends`, () => doc.querySelector("#app[aria-busy=false]"));
-    return doc.querySelector("#messages .error")?.textContent ?? "";
-  };
-  const reload = () => [...doc.querySelectorAll("#messages .chip")].map((node) => node.textContent);
 
   fs.writeFileSync(file, "{}\n");
-  mount(async (request, input) => requests[request](input));
-  await waitForDom(doc, "the window", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="nav:skills"]'));
-  doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
-  await waitForDom(doc, "the skills", () => card(own) && card(other) && card(library));
-  for (const key of [other, own, library]) card(key)!.querySelector<HTMLElement>('[role="checkbox"]')!.click();
-  await waitForDom(doc, "the batch bar", () => doc.querySelector(".batch-toolbar"));
+  const { doc, on, press } = await pickSkills(t, requests, other, own, library);
+  const reload = () => [...doc.querySelectorAll("#messages .chip")].map((node) => node.textContent);
   const refused = "state.json is not a record of changed agent settings; fix it or put back a working copy in the Packdeck folder";
   for (const [action, now, there] of [["Disable", "off", []], ["Enable", "on", ["api-changelog", "incident-report"]]] as const) {
     assert.equal(await press(action), `api-changelog, incident-report are now ${now}, but the selected library skills did not switch: ${refused}`);
@@ -143,7 +151,33 @@ test("Disable or Enable that a damaged state.json stops half way names the skill
     assert.deepEqual([on(other), on(own)], [false, true]);
   }
   fs.rmdirSync(taken);
+  for (const named of ["incident-report is now off, but the selected library skills did not switch: ", ""]) {
+    assert.equal(await press("Disable"), named + refused);
+    assert.deepEqual([on(other), on(own)], [false, false]);
+  }
   fs.writeFileSync(file, saved);
   assert.equal(await press("Disable"), "");
   assert.deepEqual([on(other), on(own), on(library)], [false, false, false]);
+});
+
+// The same sentence of VISION.md, for a folder two agents read: Claude Code switches its skills in its own settings, and
+// Kimi Code only stops loading one whose folder is moved away. Claude Code has release-notes off from the start.
+test("Disable that stops half way names the skill Claude Code stops loading though Kimi Code still does, not one Claude Code had off already", async (t) => {
+  const { engine, requests, homes, pack, at } = hookedLibrary(t);
+  fs.rmSync(homes.grok, { recursive: true });
+  fs.mkdirSync(path.join(homes.userHome!, ".kimi"));
+  const names = ["code-review", "release-notes"];
+  for (const name of names) fs.mkdirSync(at("disabled", "claude", name), { recursive: true });
+  engine.scan();
+  const { doc, press } = await pickSkills(t, requests, ...names.map((name) => `installed:claude:${name}`), "team:skills/test-first");
+  const states = () => names.map((name) => Object.fromEntries(engine.installed().find((item) => item.name === name)!.states.map((state) => [state.harness, state.status])));
+  assert.deepEqual(states(), [{ claude: "on", kimi: "on" }, { claude: "off-packdeck", kimi: "on" }]);
+  // The packdeck command takes the pack out while the window still lists its skill.
+  engine.removeFromProfile("Daily", pack.id);
+  engine.removeFromProfile("Review", pack.id, "test-first");
+  engine.skillSwitch("sql-review", true, pack.id);
+  engine.removePack(pack.id);
+  assert.equal(await press("Disable"), "code-review is now off, but the selected library skills did not switch: no skill test-first in team");
+  for (const name of names) assert.ok(doc.querySelector("#messages")!.textContent!.includes(`${name} stays on for Kimi Code CLI: `), name);
+  assert.deepEqual(states(), [{ claude: "off-packdeck", kimi: "on" }, { claude: "off-packdeck", kimi: "on" }]);
 });
