@@ -11,7 +11,7 @@ $otherExe = Join-Path $system 'where.exe'
 $goodDll = Join-Path $system 'version.dll'
 $otherDll = Join-Path $system 'winmm.dll'
 try {
-  New-Item -ItemType Directory -Path (Join-Path $package 'resources'), (Join-Path $appSigning 'signed/dlls') -Force | Out-Null
+  New-Item -ItemType Directory -Path (Join-Path $package 'resources/node'), (Join-Path $appSigning 'signed/dlls') -Force | Out-Null
   Copy-Item $goodExe (Join-Path $appSigning 'signed.exe')
   Copy-Item $goodDll (Join-Path $appSigning 'signed/dlls/owned-0000.dll')
   $calls = [System.Collections.Generic.List[string]]::new()
@@ -21,18 +21,21 @@ try {
     $calls.Add($name)
     if ($name -eq $rejectSignature) { throw 'Fixture verifier rejected a signature' }
   }
-  function Check-Archive([string] $Exe, [string] $Dll, [string] $RejectSignature) {
+  function Check-Archive([string] $Exe, [string] $Dll, [string] $RejectSignature, [string] $Node = 'match') {
     $inZipExe = Join-Path $package 'Packdeck.exe'
     $inZipDll = Join-Path $package 'resources/version.dll'
     # Keep the archive nonempty even when neither binary is present.
     Copy-Item $otherExe (Join-Path $package 'other.exe') -Force
-    foreach ($file in @($inZipExe, $inZipDll, $zip)) {
+    $inZipNode = Join-Path $package 'resources/node/node.exe'
+    foreach ($file in @($inZipExe, $inZipDll, $inZipNode, $zip)) {
       if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }
     }
     if ($Exe -eq 'match') { Copy-Item $goodExe $inZipExe }
     if ($Exe -eq 'changed') { Copy-Item $otherExe $inZipExe }
     if ($Dll -eq 'match') { Copy-Item $goodDll $inZipDll }
     if ($Dll -in @('changed', 'unlisted')) { Copy-Item $otherDll $inZipDll }
+    if ($Node -eq 'match') { Copy-Item $goodExe $inZipNode }
+    if ($Node -eq 'changed') { Copy-Item $otherExe $inZipNode }
     $dlls = @()
     if ($Dll -notin @('unlisted', 'none')) { $dlls += @{ name = 'owned-0000.dll'; relative = 'resources/version.dll' } }
     @{ dlls = $dlls } | ConvertTo-Json -Depth 3 | Set-Content (Join-Path $appSigning 'request.json')
@@ -47,9 +50,9 @@ try {
     }
     $calls.Clear()
     $problem = $null
-    try { Confirm-SignedPortableZip $zip $root $verify } catch { $problem = $_ }
-    $wantSuccess = $Exe -eq 'match' -and $Dll -in @('match', 'unlisted', 'none') -and -not $RejectSignature
-    if (($null -eq $problem) -ne $wantSuccess) { throw "Wrong verdict for exe=$Exe dll=$Dll verifier=$RejectSignature : $problem" }
+    try { Confirm-SignedPortableZip $zip $root $verify (Get-ReleaseDigest $goodExe) } catch { $problem = $_ }
+    $wantSuccess = $Exe -eq 'match' -and $Dll -in @('match', 'unlisted', 'none') -and -not $RejectSignature -and $Node -eq 'match'
+    if (($null -eq $problem) -ne $wantSuccess) { throw "Wrong verdict for exe=$Exe dll=$Dll verifier=$RejectSignature node=$Node : $problem" }
     if ($RejectSignature -and $problem.Exception.Message -cne 'Fixture verifier rejected a signature') { throw $problem }
     $expectedCalls = @()
     if ($Exe -eq 'match') {
@@ -64,7 +67,9 @@ try {
   }
   Check-Archive 'match' 'match' 'Packdeck.exe'
   Check-Archive 'match' 'match' 'version.dll'
-  '15 byte-matching cases and 2 signature rejections passed'
+  Check-Archive 'match' 'match' '' 'changed'
+  Check-Archive 'match' 'match' '' 'missing'
+  '15 byte-matching cases, 2 signature rejections and 2 Node.js rejections passed'
 } finally {
   if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }

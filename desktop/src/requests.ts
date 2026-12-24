@@ -150,6 +150,18 @@ export function createRequests(options: {
       }
       return answer;
     },
+    // For work the main process does itself, such as the packdeck command's PATH entry: a quit waits for it as for a
+    // request, since stopping halfway could leave the command in place without its PATH entry or Packdeck's record of it.
+    async finish<T>(work: () => Promise<T>): Promise<T> {
+      if (quitting) throw new Error("Packdeck is closing.");
+      const id = nextId++;
+      pending.set(id, () => {});
+      try {
+        return await work();
+      } finally {
+        settle(id, { ok: true, value: null });
+      }
+    },
     // Its panel has closed; the next panel's first list starts watching again.
     stopWatching(): void {
       watch(false);

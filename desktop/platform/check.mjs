@@ -104,6 +104,7 @@ async function isolate() {
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(home, 'gitconfig'), GIT_TERMINAL_PROMPT: '0',
     npm_config_offline: 'true', npm_config_update_notifier: 'false', npm_config_cache: path.join(cache, 'npm'), npm_config_audit: 'false', npm_config_fund: 'false',
     electron_config_cache: path.join(cache, 'electron'), ELECTRON_BUILDER_CACHE: path.join(cache, 'builder'), CSC_IDENTITY_AUTO_DISCOVERY: 'false',
+    ...(win ? { PACKDECK_NODE_ARCHIVE: path.join(cache, 'node-windows', 'node.zip') } : {}),
   });
   for (const agent of ['CLAUDE', 'CODEX', 'GEMINI', 'GROK', 'PI']) {
     const folder = path.join(home, agent.toLowerCase());
