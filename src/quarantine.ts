@@ -2,12 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { activeLinkTargets } from "./harness-state.ts";
-import { insideRoot, skillRootMeta } from "./paths.ts";
+import { insideRoot, installedAgentPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
-import type { EntityQuarantineEntry, HarnessId, QuarantineEntry, SkillRecord } from "./types.ts";
+import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
 
 // Directory times and link counts change when a sibling is switched. Keep identity, not contents, for
 // this switch only: a fresh scan of a replacement at the same spelling must not authorize moving it.
@@ -358,6 +358,39 @@ export interface QuarantineEntityInput {
   metadata?: EntityQuarantineEntry["metadata"];
 }
 
+// Where a switch moves a hook, subagent or command file to; null for a relative path that names nothing.
+function movedPlace(home: string, entityKind: EntityQuarantineEntry["entityKind"], rootId: string, relativePath: string): string | null {
+  const bucket = entityKind === "hook" ? "hooks" : entityKind === "command" ? "commands" : "agents";
+  const safeRel = relativePath.replace(/^[\\/]+/, "").split(/[\\/]+/).filter((part) => part && part !== "." && part !== "..").join(path.sep);
+  return safeRel ? path.join(home, "disabled", bucket, rootId, safeRel) : null;
+}
+
+export const AGENT_PATH_REFUSED = "its path is outside allowed agent folders, linked, or not a plain markdown file";
+
+// The file a saved profile reads one of the person's own subagents from: the one in its agent's folder or, while the
+// subagent is switched off, the one Packdeck moved away. why says what to tell the person when there is neither.
+export function profileAgentFile(home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[]): { file: string } | { why: string } {
+  const place = installedAgentPlace(homes, packId, relativePath, allowRoots);
+  if (!place) return { why: AGENT_PATH_REFUSED };
+  if (routeLeaf(place.file, place.root)?.isFile()) return { file: place.file };
+  // A link, a folder or something Packdeck cannot look at is there instead, so the switch is not why the file is missing.
+  if (!missingPlainly(place.file, place.root)) return { why: AGENT_PATH_REFUSED };
+  let entry: EntityQuarantineEntry | undefined;
+  try {
+    // A subagent kept as a folder is recorded by that folder, and the profile names the agent.md in it.
+    entry = loadEntityQuarantine(home).find((item) => item.entityKind === "agent" && item.originalPath === (item.isDirectory ? path.dirname(place.file) : place.file));
+  } catch (error) {
+    // Thrown on, this would stop every switch of a profile, and Restore before it puts anything back.
+    return { why: `it is not in its folder, and Packdeck could not read its record of switched-off files (${error instanceof Error ? error.message : String(error)})` };
+  }
+  if (!entry) return { why: AGENT_PATH_REFUSED };
+  // Worked out again and not taken from the record, which an edit could point at another file and which may spell home in
+  // another way than Restore does.
+  const file = movedPlace(home, "agent", packId.slice("installed:".length), path.relative(place.root, place.file));
+  if (file && routeLeaf(file, path.join(home, "disabled"))?.isFile()) return { file };
+  return { why: `it is switched off, and Packdeck has no plain copy of its file at ${file}` };
+}
+
 export function quarantineEntity(
   home: string,
   input: QuarantineEntityInput,
@@ -394,10 +427,8 @@ export function quarantineEntity(
     }
   };
 
-  const bucket = input.entityKind === "hook" ? "hooks" : input.entityKind === "command" ? "commands" : "agents";
-  const safeRel = input.relativePath.replace(/^[\\/]+/, "").split(/[\\/]+/).filter((part) => part && part !== "." && part !== "..").join(path.sep);
-  if (!safeRel) throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`);
-  const quarantinePath = path.join(home, "disabled", bucket, input.rootId, safeRel);
+  const quarantinePath = movedPlace(home, input.entityKind, input.rootId, input.relativePath);
+  if (!quarantinePath) throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`);
   checkWriteRoute(target);
   checkWriteRoute(quarantinePath);
   if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {

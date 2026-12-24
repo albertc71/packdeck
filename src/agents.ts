@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { editGrokSubagentToggle, type ApplyOptions } from "./apply.ts";
+import { applyAfterMove, editGrokSubagentToggle, type ApplyOptions } from "./apply.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
@@ -19,6 +19,7 @@ import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   AgentKind,
   AgentRecord,
+  ApplyReport,
   EntityStateStatus,
   HarnessEntityState,
   HarnessId,
@@ -641,6 +642,8 @@ export interface AgentToggleResult {
   changed: boolean;
   effects: string[];
   notices: string[];
+  // The agents' own commands that writing the saved profiles ran.
+  commands: ApplyReport["commands"];
 }
 
 export function toggleAgent(
@@ -650,6 +653,25 @@ export function toggleAgent(
   enabled: boolean,
   harness?: HarnessId,
 ): AgentToggleResult {
+  const { moved, ...result } = switchAgent(home, options, id, enabled, harness);
+  const { effects, commands } = withProfiles(home, options, result.effects, moved ? [result.agent] : []);
+  return { ...result, effects, commands };
+}
+
+// Publishes the saved profiles again after the files of these subagents moved, and adds what that says to the effects.
+function withProfiles(home: string, options: ApplyOptions, effects: string[], moved: AgentRecord[]): { effects: string[]; commands: ApplyReport["commands"]; unwritten: string | null } {
+  if (moved.length === 0) return { effects, commands: [], unwritten: null };
+  const { report, unwritten } = applyAfterMove(home, options, moved.filter((agent) => agent.quarantined));
+  return { effects: [...new Set([...effects, ...(report?.effects ?? []), ...(unwritten ? [unwritten] : [])])], commands: report?.commands ?? [], unwritten };
+}
+
+function switchAgent(
+  home: string,
+  options: ApplyOptions,
+  id: string,
+  enabled: boolean,
+  harness?: HarnessId,
+): Omit<AgentToggleResult, "commands"> & { moved: boolean } {
   const agents = scanAgents(options.homes, home);
   const agent = agents.find((item) => item.id === id);
   if (!agent) throw new PackdeckError(`no agent found with id ${id}`);
@@ -674,6 +696,7 @@ export function toggleAgent(
 
   const allowRoots = options.allowRoots;
   let changed = false;
+  let moved = false;
   let effects: string[] = [];
   const notices: string[] = [];
 
@@ -685,15 +708,15 @@ export function toggleAgent(
     if (enabled) {
       const qEntry = loadEntityQuarantine(home).find((item) => item.entityKind === "agent" && item.id === agent.id);
       if (!qEntry) {
-        if (!agent.quarantined) return { agent, changed: false, effects: [], notices: [] };
+        if (!agent.quarantined) return { agent, changed: false, effects: [], notices: [], moved };
         throw new PackdeckError(`quarantined agent record missing for ${agent.id}`);
       }
       restoreQuarantinedEntity(home, qEntry, allowRoots);
-      changed = true;
+      changed = moved = true;
       effects = [...new Set(agent.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
     } else {
       if (agent.quarantined) {
-        return { agent, changed: false, effects: [], notices: [] };
+        return { agent, changed: false, effects: [], notices: [], moved };
       }
       const targetPath = agent.quarantineTarget ?? agent.sourceFile;
       quarantineEntity(
@@ -717,7 +740,7 @@ export function toggleAgent(
         },
         allowRoots,
       );
-      changed = true;
+      changed = moved = true;
       effects = [...new Set(agent.harnesses.map(harnessReloadLine).filter((line): line is string => line !== null))];
     }
   } else {
@@ -725,28 +748,36 @@ export function toggleAgent(
   }
 
   const refreshed = scanAgents(options.homes, home).find((item) => item.id === id) ?? agent;
-  return { agent: refreshed, changed, effects, notices };
+  return { agent: refreshed, changed, effects, notices, moved };
 }
 
 export function toggleAgentsMany(
   home: string,
   options: ApplyOptions,
   items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>,
-): { agents: AgentRecord[]; changed: boolean; effects: string[]; notices: string[] } {
-  let changed = false;
-  const effects: string[] = [];
-  const notices: string[] = [];
-  for (const item of items) {
-    const res = toggleAgent(home, options, item.id, item.enabled, item.harness);
-    if (res.changed) changed = true;
-    effects.push(...res.effects);
-    notices.push(...res.notices);
+): { agents: AgentRecord[]; changed: boolean; effects: string[]; notices: string[]; commands: ApplyReport["commands"] } {
+  const done: ReturnType<typeof switchAgent>[] = [];
+  const settle = () => {
+    const effects = [...new Set(done.flatMap((item) => item.effects))];
+    // Each subagent as this batch left it, since one may be named twice.
+    const last = new Map(done.filter((item) => item.moved).map((item) => [item.agent.id, item.agent]));
+    return withProfiles(home, options, effects, [...last.values()]);
+  };
+  try {
+    for (const item of items) done.push(switchAgent(home, options, item.id, item.enabled, item.harness));
+  } catch (error) {
+    // The subagents switched before this one stay switched, so the profiles must match them.
+    const { unwritten } = settle();
+    if (unwritten && error instanceof Error) error.message += `; ${unwritten}`;
+    throw error;
   }
+  const { effects, commands } = settle();
   return {
     agents: scanAgents(options.homes, home),
-    changed,
-    effects: [...new Set(effects)],
-    notices: [...new Set(notices)],
+    changed: done.some((item) => item.changed),
+    effects,
+    notices: [...new Set(done.flatMap((item) => item.notices))],
+    commands,
   };
 }
 
