@@ -185,7 +185,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     const running = (id: string) => console.error(`draft ${id} is running`);
     const given = options(rest, "stage import");
     if (!given.has("--source")) {
-      if (given.has("--destination")) throw new PackdeckError("--destination goes with --source");
       emit(await engine.stageImport(link, running, given.get("--entry")));
       return;
     }
@@ -208,8 +207,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "stage" && rest[0] === "build") {
-    const agents = (flag(rest, "--for") ?? "").split(",").map((agent) => agent.trim()).filter(Boolean);
-    emit(engine.stageBuild(required(flag(rest, "--text"), "build needs --text"), agents, flag(rest, "--kind") ?? "skill", { agent: true }));
+    const given = options(rest, "stage build");
+    const agents = (given.get("--for") ?? "").split(",").map((agent) => agent.trim()).filter(Boolean);
+    emit(engine.stageBuild(required(given.get("--text"), "build needs --text"), agents, given.get("--kind") ?? "skill", { agent: true }));
     return;
   }
   if (command === "stage" && rest[0] === "mix") {
@@ -1479,7 +1479,6 @@ const FORMS = new Map(Object.entries({
   "setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting pack-updates": "<on|off>",
   "setting grok-dedupe": "<smart-omission|disable-compat>",
   "launch-cmd": "[name] --list-harnesses --skill= --agent= --pack= --path= --harness= --cwd= --prompt= --command= --terminal= --launch --preview-hash=",
-  "launch-cmd --list-harnesses": "",
   "stage import": "<link> --entry= --source= --destination=",
   "stage folder": "<folder>",
   "stage mix": "--name= --profile=",
@@ -1577,17 +1576,36 @@ const ONE_OF: Record<string, string[][]> = {
   "profile import": [["--file", "<file>"]],
   "launch-cmd": [["--skill", "--agent", "[name]"], ["--agent", "--path"]],
   "read": [["--pack", "[pack:skill]"]],
+  "stage import": [["--source", "--entry"]],
+  "hooks test": [["--event", "--preset"]],
+};
+
+// The first of each two is read only beside the second.
+const GOES_WITH: Record<string, [string, string][]> = {
+  "profile import": [["--digest", "--apply"], ["--use", "--apply"]],
+  "hooks test": [["--preview-hash", "--run"]],
+  "launch-cmd": [["--preview-hash", "--launch"]],
+  "mcp translate": [["--hash", "--apply"]],
+  "stage import": [["--destination", "--source"]],
+  "send": [["--destination", "--route"]],
 };
 
 function refuseUnusedPair(said: string, given: string[], loose: string[], kind: string | undefined): void {
+  if (given.includes("--list-harnesses")) {
+    const other = [...given, ...loose].find((word) => word !== "--list-harnesses");
+    if (other !== undefined) throw new PackdeckError(`launch-cmd --list-harnesses does not take ${other}; its only flag is --json`);
+  }
   for (const group of ONE_OF[said] ?? []) {
     const [first, second] = group.flatMap((name) => name.startsWith("--") ? given.filter((word) => word === name) : loose);
     if (second !== undefined) throw new PackdeckError(`${said} does not take ${second} with ${first}`);
   }
+  const alone = GOES_WITH[said]?.find(([word, other]) => given.includes(word) && !given.includes(other));
+  if (alone) throw new PackdeckError(`${alone[0]} goes with ${alone[1]}`);
   if (said === "read" && loose[0]?.includes(":") && given.includes("--skill")) throw new PackdeckError(`read does not take ${loose[0]} with --skill`);
   if (said !== "profile add" && said !== "profile remove") return;
   if (given.includes("--member") && (kind === undefined || kind === "skill")) throw new PackdeckError("--member goes with --kind hook, agent, mcp or command; name a skill with --skill");
   const named = ["--skill", "--hook", "--agent", "--mcp", "--command"].find((name) => given.includes(name));
+  if (!named && kind === "skill") throw new PackdeckError("--kind skill goes with --skill");
   if (named && kind !== undefined && `--${kind}` !== named) throw new PackdeckError(`${said} does not take --kind ${kind} with ${named}`);
 }
 
@@ -1661,7 +1679,7 @@ function requestOptions(given: Map<string, string | undefined>): { text?: string
 
 // Each option with its value. --text is free words, so what follows it stays text even when it is the name of another
 // option.
-function options(argv: string[], command: "stage import" | "request" | "send"): Map<string, string | undefined> {
+function options(argv: string[], command: "stage import" | "stage build" | "request" | "send"): Map<string, string | undefined> {
   const { valued } = FORMS.get(command)!;
   const given = new Map<string, string | undefined>();
   for (let index = 0; index < argv.length; index += 1) {
@@ -1781,14 +1799,13 @@ function parseHookTestArgs(argv: string[]): {
     throw new PackdeckError("Choose only one of --verify, --list-cases, --save-case and --remove-case");
   }
   if (saving !== (expect !== undefined)) throw new PackdeckError("--save-case and --expect allow|deny go together");
-  if ((listing || saving) && (run || previewOnly || previewHash !== undefined)) throw new PackdeckError("Listing, saving and removing guardrails cannot run or preview a hook");
+  if ((listing || saving) && (run || previewOnly)) throw new PackdeckError("Listing, saving and removing guardrails cannot run or preview a hook");
   if ((listing || saving || verify) && (cwd !== undefined || timeoutSec !== undefined || allowHttp || envOptIn.length || Object.keys(extraEnv).length)) {
     throw new PackdeckError("Saved guardrails use a scratch folder, the hook's timeout, and no environment overrides or HTTP opt-in");
   }
   if ((listing || verify) && [dialect, event, preset, stdinJson, stdinFile].some((value) => value !== undefined)) {
     throw new PackdeckError("Listing, removing and verifying guardrails do not take test input options");
   }
-  if (verify && !run && previewHash !== undefined) throw new PackdeckError("Pass --preview-hash with --verify --run");
   if (stdinJson !== undefined && stdinFile !== undefined) {
     throw new PackdeckError("hooks test cannot combine --stdin with --stdin-file");
   }
@@ -1969,13 +1986,6 @@ function parseLaunchCmdArgs(argv: string[]): ParsedLaunchCmdArgs {
     } else {
       positionals.push(arg);
     }
-  }
-
-  if (skill && agent) {
-    throw new PackdeckError("launch-cmd cannot combine --skill with --agent");
-  }
-  if (listHarnesses && (skill || agent || positionals.length > 0 || launch)) {
-    throw new PackdeckError("launch-cmd --list-harnesses cannot be combined with a target or --launch");
   }
 
   return {
@@ -2165,7 +2175,6 @@ function parseProfileImportArgs(argv: string[]): {
     }
   }
   if (previewFlag && applyFlag) throw new PackdeckError("profile import takes either --preview or --apply, not both");
-  if (!applyFlag && Object.keys(picks).length > 0) throw new PackdeckError("--use goes with --apply");
   return {
     file: required(file, "profile import needs a JSON file path (or - for stdin)"),
     apply: applyFlag,
