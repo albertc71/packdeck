@@ -10,6 +10,7 @@ import { saveAllowed, type SaveKind } from "../desktop/src/panel/save-rule.ts";
 import { sendMenu, sendRoutes } from "../desktop/src/panel/send-rule.ts";
 import { sendableAgents } from "../src/ai-runner.ts";
 import { engineFromEnv } from "../src/engine.ts";
+import { packDir } from "../src/paths.ts";
 import { listPrompts } from "../src/prompts.ts";
 
 // Rule: Save is offered only when a checks report exists, holds no blocker and, for an import or a mix, covers exactly
@@ -37,6 +38,75 @@ test("Save is offered only on a blocker-free report that covers the ticked choic
   assert.equal(cases, 3 * 3 * 13 * 12);
 });
 
+function scratchEnv(dir: string): NodeJS.ProcessEnv {
+  return { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_GEMINI_SKILLS: path.join(dir, "gemini-skills"), PACKDECK_CURSOR_SKILLS: path.join(dir, "cursor"), PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, "cursor-system"), PACKDECK_PI_SKILLS: path.join(dir, "pi"), PACKDECK_REGISTER_CLI: "0" };
+}
+
+// Intent: the reported fault that a pack holding a hook and no skill could never be saved from Add pack, and the
+// README's rule that a draft is validated before it is confirmed.
+// Rule: Save is offered, and confirm saves, exactly when no blocker stands in a file Save would keep and the pack
+// either holds no skill or had its ticked skills checked; and a draft that waits for that check always has a skill to
+// tick, which is what the review draws Check choices beside.
+// Bound: every set of the four plugin parts with none, one or two skills, all ticked, with a hidden character in no
+// file, in any one part's or skill's text, or in a text no part names and Save leaves behind, confirmed as staged and,
+// when there are skills, again after the check.
+test("Save is offered and saves for a pack with no skill as staged, and for one with skills only once they are checked, on every set of parts", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-save-rule-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  const engine = engineFromEnv(scratchEnv(dir)), library = path.join(dir, "library");
+  // The checks look for hidden characters only in text an agent reads, so the hook and the tool server each name one.
+  // ~ marks where a text holds the character, when it is the one that does.
+  const parts: Record<string, string>[] = [
+    { "hooks/hooks.json": JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: 'cat "${CLAUDE_PLUGIN_ROOT}/reminders/release.md"' }] }] } }), "reminders/release.md": "Tag the ~release first.\n" },
+    { ".mcp.json": JSON.stringify({ mcpServers: { docs: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/server.mjs", "${CLAUDE_PLUGIN_ROOT}/guides/docs.md"] } } }), "server.mjs": "process.stdin.resume();\n", "guides/docs.md": "Search the ~changelog.\n" },
+    { "agents/reviewer.md": "---\nname: reviewer\ndescription: Reviews a change before it is merged.\n---\n\nList each ~defect.\n" },
+    { "commands/release-notes.md": "---\ndescription: Drafts release notes.\n---\n\nList what ~changed since the last tag.\n" },
+  ];
+  const skills = ["release-notes", "changelog"].map((name) => ({ [`skills/${name}/SKILL.md`]: skillText(name, "Group the ~log by type.\n") }));
+  const leftBehind = "docs/history.md";
+  let cases = 0;
+  for (let mask = 0; mask < 1 << parts.length; mask++) {
+    for (let held = 0; held <= skills.length; held++) {
+      const kept: Record<string, string> = Object.assign({}, ...parts.filter((_, i) => mask & (1 << i)), ...skills.slice(0, held));
+      const marked = Object.keys(kept).filter((file) => kept[file]!.includes("~"));
+      for (const hidden of [null, leftBehind, ...marked]) {
+        const where = JSON.stringify({ files: Object.keys(kept), hidden });
+        const id = `pack-${cases}`, folder = path.join(dir, id);
+        const manifest = JSON.stringify({ name: id, description: "Release helpers.", version: "0.1.0" });
+        for (const [file, text] of Object.entries({ ".claude-plugin/plugin.json": manifest, [leftBehind]: "How the ~project began.\n", ...kept })) {
+          fs.mkdirSync(path.dirname(path.join(folder, file)), { recursive: true });
+          fs.writeFileSync(path.join(folder, file), text.replace("~", file === hidden ? "\u200b" : ""));
+        }
+        const blocked = hidden !== null && hidden !== leftBehind;
+        const draft = engine.stageFolder(folder);
+        const ticked = draft.choices.map((choice) => choice.code);
+        assert.equal(ticked.length, held, where);
+        assert.ok(draft.selection !== null || held > 0, `a draft that waits for the check has a skill to tick: ${where}`);
+        const saves = (when: string, checks: typeof draft.checks, selection: string[] | null, expected: boolean) => {
+          assert.equal(saveAllowed("import", checks, selection, ticked), expected, `${when}, the review offers Save: ${where}`);
+          let saved = true;
+          try { engine.confirmDraft(draft.id); } catch (error) {
+            assert.match(String((error as Error).message), /^(validate the draft first$|fix or drop the blockers first: hidden-character)/, where);
+            saved = false;
+          }
+          assert.equal(saved, expected, `${when}, confirm saves: ${where}`);
+          assert.equal(fs.existsSync(packDir(library, id)), expected, `${when}, the library holds it: ${where}`);
+        };
+        saves("as staged", draft.checks, draft.selection, held === 0 && !blocked);
+        if (held > 0) {
+          const checked = engine.validateDraft(draft.id, { selection: ticked }) as typeof draft;
+          saves("after the check", checked.checks, checked.selection, !blocked);
+        }
+        fs.rmSync(packDir(library, id), { recursive: true, force: true });
+        cases++;
+      }
+    }
+  }
+  // 16 sets of parts with each of 0 to 2 skills: with no hidden character, with one left behind, and with one in each
+  // text Save keeps, which over all the sets is 96 texts of parts and 48 of skills.
+  assert.equal(cases, 48 + 48 + 96 + 48);
+});
+
 function skillText(name: string, body: string) {
   return `---\nname: ${name}\ndescription: Writes release notes. Use when preparing a release.\n---\n\n# ${name}\n\n${body}`;
 }
@@ -48,8 +118,7 @@ function skillText(name: string, body: string) {
 test("a revise reply writes a file only inside a skill folder the request showed, on every path of a plugin", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-revise-rule-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
-  const env = { ...process.env, PACKDECK_HOME: path.join(dir, "library"), PACKDECK_CLAUDE_HOME: path.join(dir, "claude"), PACKDECK_CODEX_HOME: path.join(dir, "codex"), PACKDECK_GEMINI_HOME: path.join(dir, "gemini"), PACKDECK_GROK_HOME: path.join(dir, "grok"), PACKDECK_AGENTS_SKILLS: path.join(dir, "agents"), PACKDECK_GEMINI_SKILLS: path.join(dir, "gemini-skills"), PACKDECK_CURSOR_SKILLS: path.join(dir, "cursor"), PACKDECK_CURSOR_SYSTEM_SKILLS: path.join(dir, "cursor-system"), PACKDECK_PI_SKILLS: path.join(dir, "pi"), PACKDECK_REGISTER_CLI: "0" };
-  const engine = engineFromEnv(env);
+  const engine = engineFromEnv(scratchEnv(dir));
   const plugin = { name: "release-tools", description: "Release helpers.", files: [
     { path: ".claude-plugin/plugin.json", text: JSON.stringify({ name: "release-tools", description: "Release helpers.", version: "0.1.0" }) },
     { path: "commands/notes.md", text: "Write release notes for the current branch.\n" },
