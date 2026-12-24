@@ -563,15 +563,16 @@ test("two different skills with one name are named as versions", async (t) => {
   assert.deepEqual(badges(doc), ["Two versions"]);
 });
 
-// A clash row once said agents use only one of two hooks, which Claude Code 2.1.356, Codex 0.179.0 and Grok Build 2.0.15 both
-// run, so a person could leave a hook running twice. With two such packs, only Codex and Grok Build used one tool server.
+// A clash row once said agents use only one of two hooks, which Claude Code 2.1.356, Codex 0.179.0 and the Grok Build
+// terminal 2.0.15 all run, so a person could leave a hook running twice. With two such packs, only Codex and the Grok Build
+// terminal used one tool server.
 test("a clash says what agents do with each kind of item, on Home and in the switch preview", async (t) => {
   const { doc } = await clashing(t, "first-kit", "second-kit", ["first-kit", "second-kit"]);
   assert.deepEqual(clashRows(doc), [
     ["Two versions of tidy", "Daily and Review each have one. Agents load every one they get."],
     ["Two versions of hook pretooluse:Bash:echo hi", "Daily and Review each have one. Agents run every one they get."],
     ["Two versions of subagent reviewer", "Daily and Review each have one. Agents load every one they get."],
-    ["Two versions of tool server notes", "Daily and Review each have one. Claude Code uses each different one. Codex and Grok Build use only one."],
+    ["Two versions of tool server notes", "Daily and Review each have one. Claude Code uses each different one. Codex and Grok Build terminal use only one."],
     ["Two versions of command ship", "Daily and Review each have one. Agents load every one they get."],
   ]);
   profileSwitch(doc, "Review").click();
@@ -580,7 +581,7 @@ test("a clash says what agents do with each kind of item, on Home and in the swi
     "Daily also has tidy. Agents load every one they get.",
     "Daily also has pretooluse:Bash:echo hi. Agents run every one they get.",
     "Daily also has reviewer. Agents load every one they get.",
-    "Daily also has notes. Claude Code uses each different one. Codex and Grok Build use only one.",
+    "Daily also has notes. Claude Code uses each different one. Codex and Grok Build terminal use only one.",
     "Daily also has ship. Agents load every one they get.",
   ].join(" "));
 });

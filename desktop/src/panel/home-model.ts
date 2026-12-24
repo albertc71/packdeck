@@ -2,7 +2,8 @@
 // which agent has which skill, and how a clash is settled.
 import type { AgentIdentity } from "@/components/harness-icons"
 
-// Named with its extension so Node can load this file for the bounded checks.
+// Both are named with their extension so Node can load this file for the bounded checks.
+import { agentName } from "../../../src/harness-registry.ts"
 import { count, dedupeIssueCounts, harnessCapabilities, isSkillMember, isWholePackMember } from "./hub-shared.ts"
 import type { AgentRecord, Clash, SlashCommandRecord, HookRecord, InstalledSkill, McpServerRecord, Pack, PartItem, Profile, ProfileMemberKind, Reload, Skill, Snapshot } from "./model"
 import type { ChangeOperation } from "./panel-state"
@@ -81,10 +82,10 @@ const CLASH_NOUN = { skill: "", hook: "hook ", agent: "subagent ", mcp: "tool se
 const NUMBER = ["No", "One", "Two", "Three", "Four", "Five"]
 export const versionsText = (n: number) => `${NUMBER[n] ?? n} versions`
 
-// What agents do with the copies a clash is between. A profile reaches Claude Code, Codex and Grok Build, each as a plugin
-// of its own, and they keep what two plugins bring apart. A tool server is the exception: Codex and Grok Build tell servers
-// apart by name alone, and Claude Code by what they start or connect to.
-export const clashEffect = ({ kind }: Clash) => kind === "mcp" ? "Claude Code uses each different one. Codex and Grok Build use only one." : `Agents ${kind === "hook" ? "run" : "load"} every one they get.`
+// What agents do with the copies a clash is between. A profile reaches Claude Code, Codex and the Grok Build terminal,
+// each as a plugin of its own, and they keep what two plugins bring apart. A tool server is the exception: Codex and the Grok
+// Build terminal tell servers apart by name alone, and Claude Code by what they start or connect to.
+export const clashEffect = ({ kind }: Clash) => kind === "mcp" ? `${agentName("claude")} uses each different one. ${agentName("codex")} and ${agentName("grok")} use only one.` : `Agents ${kind === "hook" ? "run" : "load"} every one they get.`
 
 // Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
 // Reload steps are left out while the first minute's last screen is showing them.
