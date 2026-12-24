@@ -14,10 +14,10 @@ import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, withoutGoneSkills, type SlotCheck } from "./store.ts";
+import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
-import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, StateFile } from "./types.ts";
+import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, SkillRoot, StateFile } from "./types.ts";
 
 // One list of everything Packdeck is made of, kept in plugins.json. Built-in parts register from the tables below
 // every time the list is read, so a part this version adds appears with its default and a part the file names that this
@@ -446,6 +446,7 @@ function inspectChangeSet(
   readers = new Map<Operation, Homes>(),
   settingsHomes = new Map<Operation, Homes>(),
   checkedTargets?: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> },
+  sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>(),
 ): Checked {
   const world = virtualWorld(loaded, library);
   // Removal must not free an ID for a different Restore destination within this set.
@@ -462,6 +463,7 @@ function inspectChangeSet(
   const restoredPaths = new Set<string>();
   const quarantined = new Set(library.quarantined);
   const returned = new Set<string>();
+  const added: { n: number; step: Step; agent: AgentStep; roots: SkillRoot[] }[] = [];
   const affectedProfiles = new Set<string>();
   const affectedPacks = new Set<string>();
   const withdrawals: Array<{ pack: string; parts: string[] }> = [];
@@ -540,7 +542,6 @@ function inspectChangeSet(
               throw new PackdeckError(`${pack} conflicts with a library pack`);
             }
           }
-          const skills = skillPreview(roots.flatMap((root) => rootSkills(root, library.held, { knownName: recordedName(library.homes.packdeck, root) })));
           const record = manifestPlugin(op.manifest);
           resolved.set(record.manifest!, registration);
           agentIds.add(id);
@@ -553,9 +554,10 @@ function inspectChangeSet(
             ...(spec.hooks ?? []).map((path) => ({ kind: "Hooks", path })),
             ...(spec.agents ?? []).map((path) => ({ kind: "Agents", path })),
           ];
-          steps.push({ op, text: `Add ${record.name} · ${skills.length} skill${skills.length === 1 ? "" : "s"}${logo ? "" : " · letter tile"}`, agent: {
-            record: structuredClone(record), logo, writeLogo: !!logo, roots: spec.reads, folders, skills, identities: stamps,
-          } });
+          const agent: AgentStep = { record: structuredClone(record), logo, writeLogo: !!logo, roots: spec.reads, folders, identities: stamps };
+          const step: Step = { op, text: `Add ${record.name}`, agent };
+          steps.push(step);
+          added.push({ n, step, agent, roots });
           return;
         }
         if (!known || known.removed) throw new PackdeckError(`no plugin ${id}`);
@@ -686,6 +688,7 @@ function inspectChangeSet(
           return refuse(n, error instanceof Error ? error.message : String(error));
         }
         quarantined.delete(pack);
+        for (const entry of library.held) if (entry.packId === pack) returned.add(entry.id);
       }
       affectedPacks.add(pack);
       world.packs.delete(pack);
@@ -727,6 +730,21 @@ function inspectChangeSet(
     known.settings = { text: op.value, version: String(nextVersion(known.settings, id.slice("prompt:".length))) };
     return step(`Keep your copy of ${id} as version ${known.settings.version}`);
   });
+  // An added Agent's skills are listed as the whole set leaves them: any step, before or after it, can put a moved one back.
+  const back = library.held.filter((entry) => returned.has(entry.id));
+  const away = library.held.filter((entry) => !returned.has(entry.id));
+  for (const { n, step, agent, roots } of added) {
+    try {
+      const skills = roots.flatMap((root) => rootSkills(root, away, { knownName: recordedName(library.homes.packdeck, root) }, back));
+      agent.skills = skillPreview(skills);
+      // Putting a skill back can change which name of a linked folder a scan meets first, so then the listed name of the
+      // folder may differ. What each skill is called and the folder it is really in may not.
+      const read = (list: SkillRecord[]) => JSON.stringify(list.map((skill) => [skill.name, skillRealFolder(skill), ...(back.length ? [] : [skill.directory])]).sort());
+      const reviewed = read(skills);
+      sameSkills.set(agent, (now) => read(now) === reviewed);
+      step.text += ` · ${skills.length} skill${skills.length === 1 ? "" : "s"}${agent.logo ? "" : " · letter tile"}`;
+    } catch (error) { refuse(n, error instanceof Error ? error.message : String(error)); }
+  }
   const packsWithApprovals = withdrawals.map(({ pack }) => pack).join(", ");
   const restoredPacks = withdrawals.length === 1 ? "the pack" : "the packs";
   const undoNote = touchesSettings ? `Undo restores ${restoredPacks} and the profile changes, not the approval. It rebuilds affected generated plugins if needed.`
@@ -851,7 +869,8 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const readers = new Map<Operation, Homes>();
   const settingsHomes = new Map<Operation, Homes>();
   const checkedTargets = { files: new Map<string, "codex" | "antigravity" | undefined>(), grokCopies: new Set<string>() };
-  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets);
+  const sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>();
+  const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets, sameSkills);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
   if (expected !== undefined && expected !== checked.digest) throw new PackdeckError("what this set would do differs from what was shown, so nothing changed; review it again");
   const id = newId();
@@ -978,8 +997,8 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         const manifest = byId.get(agent.record.id)?.manifest;
         if (!manifest) continue;
         const actual = resolved.get(manifest);
-        const skills = skillPreview(actual?.roots.flatMap((root) => scanned.get(root.id) ?? rootSkills(root, library.held, { knownName: recordedName(home, root) })) ?? []);
-        if (!actual || JSON.stringify(actual.stamps) !== JSON.stringify(agent.identities) || JSON.stringify(skills) !== JSON.stringify(agent.skills)) {
+        const now = (actual?.roots ?? []).flatMap((root) => scanned.get(root.id) ?? rootSkills(root, loadQuarantine(home), { knownName: recordedName(home, root) }));
+        if (!actual || JSON.stringify(actual.stamps) !== JSON.stringify(agent.identities) || !sameSkills.get(agent)!(now)) {
           throw new PackdeckError(`${agent.record.name} folders or skills changed during Apply; review this set again`);
         }
       }
