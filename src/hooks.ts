@@ -371,16 +371,16 @@ function packHookFingerprint(hook: ExecPart, matcher: string, kind: HookKind, ro
 const isHookFile = (hook: HookRecord) => hook.storage === "standalone-file" || hook.storage === "extension";
 
 // What the list compares hooks by, as packdeck dedupe does. A hook's sha256 is not it: that tells one program under two
-// spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it. The matcher is
-// left out, since agents can name one tool differently: annotateHookDuplicates compares it for each agent.
-function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeReader | null): CanonicalIdentity {
+// spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it. For hooks grouped
+// by each agent's tool names the matcher is already accounted for. Codex's installed hooks are not in those groups.
+function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeReader | null, matcher = ""): CanonicalIdentity {
   if (isHookFile(hook)) return { realPath: null, sha256: hook.sha256, isSymlink: false };
   // The pack's own words, since the installed command names a folder only a written plugin has.
   const rooted = (text: string) => text.replaceAll(ROOT_WORD, () => hook.pluginRoot!);
   const target = part ? rooted(part.command) : hook.command ?? hook.url ?? "";
   const argv = hook.kind !== "command" ? null : part ? (part.launch ?? splitShellWords(part.command)).map(rooted) : hook.explicitArgv ? hook.argv! : null;
   return writtenHookIdentity(
-    { event: hook.rawEvent ?? hook.event, matcher: "", hookType: hook.kind, target, argv },
+    { event: hook.rawEvent ?? hook.event, matcher, hookType: hook.kind, target, argv },
     part ? null : path.dirname(hook.sourceFile),
     { anyLauncher: true, within: part && hook.pluginRoot, home },
   );
@@ -1550,19 +1550,18 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
 
 interface LoadedPackHooks {
   loaded: Map<string, HarnessId[]>;
-  // Hooks in the copies Codex runs that no approved pack hook accounts for.
-  codexLeft: { slug: string; identity: CanonicalIdentity }[];
+  // Every hook in the copies Codex runs, also one whose pack has since changed or gone.
+  codexHeld: { slug: string; identity: CanonicalIdentity }[];
 }
 
 // The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
-// same words give the same text, so each text found is counted once, in the order the profile wrote its parts. The copy
-// Codex runs stays behind when an install fails, so it can also hold a hook whose pack has since changed or gone.
+// same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
 function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): LoadedPackHooks {
   const loaded = new Map<string, HarnessId[]>();
-  const codexLeft: LoadedPackHooks["codexLeft"] = [];
+  const codexHeld: LoadedPackHooks["codexHeld"] = [];
   const profiles = loadProfiles(home);
-  if (hooks.size === 0 && !profiles.some((profile) => profile.on)) return { loaded, codexLeft };
+  if (hooks.size === 0 && !profiles.some((profile) => profile.on)) return { loaded, codexHeld };
   const json = (file: string): Record<string, unknown> => {
     const value = parseJsonOrJsonc(safeReadText(file) ?? "")?.value;
     return isRecord(value) ? value : {};
@@ -1603,11 +1602,9 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
       };
       if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), harness]);
     }
-    if (!installedInCodex) continue;
-    const left = Object.fromEntries([...eventsIn(config)].map(([event, groups]) => [event, groups.map((text) => JSON.parse(text))]));
-    codexLeft.push(...pluginHookIdentities(left, path.join(folder, config), folder).map((identity) => ({ slug, identity })));
+    if (installedInCodex) codexHeld.push(...pluginHookIdentities(json(path.join(folder, config)), path.join(folder, config), folder).map((identity) => ({ slug, identity })));
   }
-  return { loaded, codexLeft };
+  return { loaded, codexHeld };
 }
 
 // Returns each hook as its pack declares it and what the agents load of them.
@@ -1807,7 +1804,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexLeft }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexHeld }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -1821,7 +1818,7 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexLef
   type Reading = keyof HookHome | "antigravity";
   const readingOf = (harness: HarnessId): Reading => (harness === "claude" || harness === "antigravity" ? harness : "everywhere");
   const readingsOf = (hook: HookRecord) => [...new Set(hook.states.map((s) => readingOf(s.harness)))];
-  // Only hooks that share an event and a matcher can be the same, so no other hook's script is read again.
+  // Only hooks that share an event and a matcher can be the same, so group the rows before reading their scripts again.
   const placeOf = (hook: HookRecord, reading: Reading) => {
     if (isHookFile(hook)) return JSON.stringify([reading]);
     const matcher = reading === "antigravity" && parts.has(hook.id) ? antigravityMatcher(hook.matcher) : hook.matcher;
@@ -1882,9 +1879,10 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexLef
     const hookIds = [...new Set([...same.values()].flat().map((other) => other.id))];
     const loadedFrom = (harness: HarnessId): string[] => {
       const from = same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)).map((other) => other.rootId);
-      // A pack hook's own row already counts the copies that hold it.
-      if (harness !== "codex" || from.length > 0 || hook.sourceKind === "library") return from;
-      const held = codexLeft.find(({ identity }) => sameContent(read(hook, "everywhere"), identity));
+      // A pack hook's own row counts the copies that hold it, so only a hook of the person's own is compared with them.
+      if (harness !== "codex" || from.length > 0 || hook.sourceKind === "library" || codexHeld.length === 0) return from;
+      const own = comparedBy(hook, undefined, hookHome.everywhere, hook.matcher);
+      const held = codexHeld.find(({ identity }) => sameContent(own, identity));
       return held ? [`Codex's copy of ${held.slug}`] : [];
     };
     const alsoIn = (mine: HarnessId[]) => {

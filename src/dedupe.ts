@@ -1530,9 +1530,9 @@ function extractHooksFromObject(
 }
 
 // What the hooks in a plugin's hooks file are compared by in the Hooks list.
-export function pluginHookIdentities(events: Record<string, unknown>, file: string, pluginRoot: string): CanonicalIdentity[] {
+export function pluginHookIdentities(declared: Record<string, unknown>, file: string, pluginRoot: string): CanonicalIdentity[] {
   const items: DedupeItem[] = [];
-  extractHooksFromObject({ hooks: events }, "", file, items, path.dirname(file), undefined, pluginRoot, true, true);
+  extractHooksFromObject(declared, "", file, items, path.dirname(file), undefined, pluginRoot, true, true);
   return items.map(({ identity }) => identity);
 }
 
