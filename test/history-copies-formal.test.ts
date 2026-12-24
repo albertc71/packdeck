@@ -9,7 +9,7 @@ import { scratchFolder } from "./scratch-folder.ts";
 
 // Formal verification (bounded checks) of two rules for the copies History keeps for Undo in plugin-history/:
 // 1. After every set, failed set and Undo, each set History names has its copy, and no other copy is left except one that
-//    Undo of the newest set would bring back into History.
+//    Undo of the newest set would bring back into History. A failed set also leaves the packs and History as they were.
 // 2. A copy the system refuses to delete stops no other copy being deleted, and goes once the refusal ends.
 // Every pack here holds a read-only folder. Source: "Undo's saved copies of a pack that holds a read-only folder are
 // deleted once History drops their set, and pruning of other copies goes on."
@@ -71,10 +71,12 @@ test("only copies Undo can still use are left after every order of sets, failed 
     const namedBefore = new Map<string, string[]>();
     const named = () => engine.plugins.history().sets.map(({ id }) => id);
     for (const [at, step] of order.entries()) {
+      const note = `History keeps ${keep}: ${order.slice(0, at + 1).join(", ")}`;
       const before = named();
       // Undo has nothing to take back here; the steps up to it are checked within the other orders.
       if (step === "undo" && before.length === 0) break;
-      const pack = engine.list().packs[0]!.id;
+      const packs = engine.list().packs.map(({ id }) => id);
+      const pack = packs[0]!;
       const remove = () => engine.plugins.apply({ operations: [{ op: "remove", id: `pack:${pack}` }] });
       if (step === "undo") engine.plugins.undo();
       else if (step === "set") {
@@ -84,14 +86,18 @@ test("only copies Undo can still use are left after every order of sets, failed 
       } else {
         const rename = fs.renameSync;
         const refused = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-          if (path.basename(String(to)) === "plugin-history.json") throw new Error("could not write History");
+          if (path.basename(String(to)) === "plugin-history.json") {
+            close();
+            throw new Error("could not write History");
+          }
           rename(from, to);
         });
         assert.throws(remove, /could not write History/);
         refused.mock.restore();
+        assert.deepEqual(engine.list().packs.map(({ id }) => id), packs, `${note}: the packs`);
+        assert.deepEqual(named(), before, `${note}: the sets History names`);
       }
       close();
-      const note = `History keeps ${keep}: ${order.slice(0, at + 1).join(", ")}`;
       const now = named();
       for (const id of now) assert.equal(example(id), `example ${removed.get(id)!.slice("pack-".length)}\n`, `${note}: the copy of ${id}`);
       const usable = new Set([...now, ...(now[0] === undefined ? [] : namedBefore.get(now[0])!)]);
