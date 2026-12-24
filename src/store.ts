@@ -5,7 +5,7 @@ import { isLeftOut } from "./closed-folders.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
-import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readHead, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
+import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readHead, readSkillText, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -1594,11 +1594,10 @@ export function goneSkills(profile: Profile, packs: PackRecord[]): string[] {
     lines.push(`${profile.name} holds ${what} from ${packId}, but Packdeck could not ${why}. The profile keeps ${them}, but goes without ${them} until Packdeck can read ${them} there again`);
   const present = presentSkills(profile, packs, (what, pack, them, folder) => say(what, pack.id, them, `find or open ${them} in ${folder}`));
   for (const skill of profileSkills(present.profile, present.packs)) {
-    const file = skillTextFile(skill);
     try {
-      fs.closeSync(fs.openSync(file, "r"));
+      readSkillText(skill);
     } catch (error) {
-      say(`the skill ${skill.name}`, skill.packId, "it", `read ${file} (${(error as NodeJS.ErrnoException).code})`);
+      say(`the skill ${skill.name}`, skill.packId, "it", `read ${skillTextFile(skill)} (${(error as NodeJS.ErrnoException).code ?? (error as Error).message})`);
     }
   }
   return lines;
@@ -1679,7 +1678,7 @@ function copiesOf(pack: PackRecord, skillName: string, within?: (packId: string)
 function unreadableCopy(skill: SkillRecord, boundary?: string): boolean {
   if (skill.unreadable || boundary !== undefined) return Boolean(skill.unreadable);
   try {
-    fs.closeSync(fs.openSync(skillTextFile(skill), "r"));
+    readSkillText(skill);
     return false;
   } catch (error) {
     return !isDeletedSkill(skill, error);

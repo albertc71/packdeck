@@ -2,7 +2,7 @@
 // folder without it, and no message said so. Such a skill must load, or be named as left out. VISION.md: "When a file
 // cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -19,6 +19,18 @@ import { scratchFolder } from "./scratch-folder.ts";
 // README.md, Profiles: each skill or profile switch and All off names the links it leaves out of a skill's folder.
 const linksLeftOut = (name: string, links: string[]) =>
   `Daily: left out ${links.join(", ")} of the skill ${name} from installed:claude; ${links.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`;
+
+// Makes a pipe and returns how to put it in a file's place, or undefined on Windows, which has no such files. A process
+// hands text to whoever opens the pipe: with no writer, code that opens it would never return, nor would the test. It
+// waits before it opens the pipe again, since a reader gets to the end only while no writer has it open.
+function servePipe(t: TestContext, root: string, text: string): ((file: string) => void) | undefined {
+  if (process.platform === "win32") return undefined;
+  const pipe = path.join(root, "pipe");
+  execFileSync("mkfifo", [pipe]);
+  const writer = spawn("sh", ["-c", 'trap "" PIPE; while :; do printf %s "$1" > "$2"; sleep 0.1; done', "sh", text, pipe], { stdio: "ignore" });
+  t.after(() => writer.kill("SIGKILL"));
+  return (file) => fs.linkSync(pipe, file);
+}
 
 // Installs a skill in Claude Code's folder for every combination of the nine ways to reach a SKILL.md, a plain or linked
 // skill folder, with or without another file, with or without a hook, to be made unreadable or not. With extras [false],
@@ -261,11 +273,96 @@ test("wherever a switch or Restore puts a skill's folder, each saved profile pub
   }
 });
 
+// Intent: a report that a profile switch never ended, and stalled the engine, once the file that a switched-off skill's
+// SKILL.md leads to had been replaced by a pipe: the switch must end and name the skill as left out. README.md, Profiles:
+// each skill or profile switch, All off and Restore name a skill whose SKILL.md cannot be read, and the first switch once
+// it can be read puts it back.
+//
+// Bounded check of one rule on the real engine: while a folder or a pipe is in the place of the file that holds a skill's
+// text, each switch, All off and Restore ends, names the skill once for every saved profile that holds it and publishes
+// nothing of it, and the first switch once the file is back publishes its text. It covers the nine ways to reach a SKILL.md
+// with a plain or linked skill folder, for a skill switched on and one switched off.
+test("while a folder or a pipe is in the place of the file that holds a skill's text, each switch, All off and Restore names the skill left out, and the first switch once the file is back publishes it", (t) => {
+  const { root, homes, installed, put, text, skills } = linkedSkills(t, [false]);
+  const held = skills.filter(({ readable }) => readable);
+  put(path.join(installed, "code-review", "SKILL.md"), text("code-review", 0));
+  // Kimi Code reads Claude Code's folder and has no skill switch of its own, so switching a skill off moves its folder.
+  fs.mkdirSync(homes.kimi!, { recursive: true });
+  const putPipe = servePipe(t, root, text("pipe", 1));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.scan();
+  for (const profile of ["Daily", "Weekly", "Empty"]) engine.createProfile(profile);
+  for (const profile of ["Daily", "Weekly"]) engine.addManyToProfile(profile, held.map(({ name }) => ({ packId: "installed:claude", skillName: name })));
+  const snapshot = createPanelRequests(engine)["packdeck.snapshot"];
+  const switchThem = (enabled: boolean) => engine.toggleInstalledMany({ items: held.map(({ name }) => ({ packId: "installed:claude", relativePath: name })), enabled }).effects;
+  const codeReview = (enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled }).effects;
+  // A file inside a plain skill folder moves with it.
+  const now = ({ name, target }: { name: string; target: string }) => fs.existsSync(path.dirname(target)) ? target : path.join(homes.packdeck, "disabled", "claude", name, path.basename(target));
+  const published = (profile: string) => {
+    const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", `pd-${profile.toLowerCase()}`);
+    return Object.fromEntries(held.flatMap(({ name }) => {
+      const file = ["skills", "codex-skills"].map((folder) => path.join(plugin, folder, name, "SKILL.md")).find((file) => fs.existsSync(file));
+      return file ? [[name, fs.readFileSync(file, "utf8")]] : [];
+    }));
+  };
+  const all = (draft: number) => Object.fromEntries(held.map(({ name }) => [name, text(name, draft)]));
+
+  let draft = 0;
+  for (const kind of ["folder", ...(putPipe ? ["pipe"] : [])]) for (const state of ["on", "off"]) {
+    engine.on("Daily");
+    if (state === "off") switchThem(false);
+    assert.deepEqual([published("Daily"), published("Weekly")], [all(draft), all(draft)], `${state}, before the ${kind}`);
+    for (const skill of held) {
+      const file = now(skill);
+      fs.rmSync(file);
+      if (kind === "folder") fs.mkdirSync(file);
+      else putPipe!(file);
+    }
+    const actions: [string, () => string[]][] = [
+      ["turn the profile off", () => engine.off("Daily").effects],
+      ["turn another profile on", () => engine.on("Empty").effects],
+      ["switch another skill off", () => codeReview(false)],
+      ["turn the profile on", () => engine.on("Daily").effects],
+      ["switch another skill on", () => codeReview(true)],
+      ["All off", () => engine.allProfilesOff().effects],
+      ...(state === "off" ? [["switch them on", () => switchThem(true)] as [string, () => string[]]] : []),
+      ["restore", () => engine.restore()],
+    ];
+    for (const [what, act] of actions) {
+      // SKILL.md, the file that holds the text, or the link between them.
+      const shown = new Map(held.map((skill) => [skill.name, [now(skill), path.join(root, "dotfiles", `${skill.name}-current.md`), ...[installed, path.join(homes.packdeck, "disabled", "claude"), path.join(root, "shared")].map((folder) => path.join(folder, skill.name, "SKILL.md"))]]));
+      const said = act();
+      assert.deepEqual([published("Daily"), published("Weekly")], [{}, {}], `${state}, ${kind}, ${what}`);
+      for (const { name } of held) for (const profile of ["Daily", "Weekly"]) {
+        const label = `${name} in ${profile}, ${state}, ${kind}, ${what}`;
+        const lines = said.filter((line) => line.startsWith(`${profile}: left out the skill ${name} from installed:claude; `));
+        assert.equal(lines.length, 1, label);
+        // Once a scan has passed over a skill that is switched on, it is named with the folder it was in.
+        assert.ok(lines[0].includes(`could not find or open it in ${installed}. `) || shown.get(name)!.some((file) => lines[0].includes(`could not read ${file} (not a regular file). `)), `${label}: ${lines[0]}`);
+      }
+      // The window loads, and adding to the profile that stays off names the same skills.
+      assert.deepEqual(snapshot().profiles.map(({ name }) => name).sort(), ["Daily", "Empty", "Weekly"], what);
+      const added = engine.addManyToProfile("Weekly", [{ packId: "installed:claude", skillName: "code-review" }]).report?.effects ?? [];
+      assert.deepEqual(held.filter(({ name }) => added.filter((line) => line.startsWith(`Weekly holds the skill ${name} from installed:claude, but Packdeck could not `)).length !== 1), [], what);
+    }
+    draft++;
+    for (const skill of held) {
+      const file = now(skill);
+      fs.rmSync(file, { recursive: true });
+      fs.writeFileSync(file, text(skill.name, draft));
+    }
+    engine.scan();
+    engine.on("Empty");
+    assert.deepEqual([published("Daily"), published("Weekly")], [all(draft), all(draft)], `${state}, once the ${kind} is gone`);
+  }
+});
+
 // Intent: the same report's goal, that every saved profile holding the skill still publishes it or names it left out. A
 // profile can hold a skill by its name alone; with two copies of one text under that name, moving one of them must not
 // make the copies differ. README.md, Profiles: a profile loads without a skill whose SKILL.md Packdeck cannot read.
 //
-// Bounded check of that rule for two such copies: one or both moved, and each copy's linked file there, gone or closed.
+// Bounded check of that rule for two such copies: one or both moved, and each copy's linked file there, gone, closed, or
+// with a folder or a pipe in its place.
 test("a profile that holds a skill by name publishes a copy whose linked file can be read, wherever its folder is, or names the skill left out when none can", (t) => {
   const root = scratchFolder(t, "packdeck-linked-copies-");
   if (!canLinkFiles(t, root)) return t.skip("this account cannot make file links");
@@ -286,6 +383,7 @@ test("a profile that holds a skill by name publishes a copy whose linked file ca
   engine.createProfile("Daily");
   engine.addToProfile("Daily", "installed:claude", "release-notes");
   const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  const putPipe = servePipe(t, root, text);
   const take: Record<string, (file: string) => () => void> = {
     there: () => () => {},
     gone: (file) => {
@@ -293,6 +391,16 @@ test("a profile that holds a skill by name publishes a copy whose linked file ca
       return () => fs.renameSync(`${file}.gone`, file);
     },
     ...(readsEverything ? {} : { closed: denyRead }),
+    folder: (file) => {
+      fs.renameSync(file, `${file}.gone`);
+      fs.mkdirSync(file);
+      return () => { fs.rmdirSync(file); fs.renameSync(`${file}.gone`, file); };
+    },
+    ...(putPipe ? { pipe: (file: string) => {
+      fs.renameSync(file, `${file}.gone`);
+      putPipe(file);
+      return () => fs.renameSync(`${file}.gone`, file);
+    } } : {}),
   };
   for (const { folder, directory } of copies) {
     engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: folder, enabled: false });
@@ -366,6 +474,16 @@ test("two copies of one text still answer to one name, and a confirmed profile s
   assert.equal(engine.switchPreviewed({ name: "Daily", enabled: true, exclusive: false }).switched, true);
   engine.skillSwitch("release-notes", false);
   assert.deepEqual(engine.installed().map(({ rootId, states }) => [rootId, states.some(({ status }) => status === "on")]).sort(), [["claude", false], ["codex", false]]);
+
+  // Intent: a report that a switch never ended once a pipe had taken the linked file's place. The tray leaves a switch that
+  // would go without the skill to the preview, and copies whose text cannot be read are not taken for the same skill.
+  const putPipe = servePipe(t, root, text);
+  if (!putPipe) return;
+  fs.rmSync(source);
+  putPipe(source);
+  engine.markProfilePreviewed("Daily", engine.profileScope("Daily"));
+  assert.deepEqual(engine.switchPreviewed({ name: "Daily", enabled: false, exclusive: false }), { switched: false });
+  assert.throws(() => engine.skillSwitch("release-notes", true), { message: "release-notes names more than one skill; pass --pack" });
 });
 
 // Intent: a report that the tray switched a confirmed profile without its preview after the file its skill's SKILL.md links
@@ -385,7 +503,8 @@ test("a confirmed profile switches from the tray only while the text its skill's
   fs.mkdirSync(homes.kimi!, { recursive: true });
   const dotfiles = path.join(root, "dotfiles");
   // Packdeck keeps a switched-off skill in its list whatever its link leads to.
-  const strays = links ? ["folder", ...(process.platform === "win32" ? [] : ["pipe"])].map((kind) => ({ kind, name: `stray-${kind}`, file: path.join(dotfiles, `stray-${kind}`) })) : [];
+  const putPipe = servePipe(t, root, text("pipe", 1));
+  const strays = links ? ["folder", ...(putPipe ? ["pipe"] : [])].map((kind) => ({ kind, name: `stray-${kind}`, file: path.join(dotfiles, `stray-${kind}`) })) : [];
   for (const { name, file } of strays) {
     put(file, text(name, 0));
     fs.mkdirSync(path.join(installed, name));
@@ -397,7 +516,7 @@ test("a confirmed profile switches from the tray only while the text its skill's
   for (const { kind, file } of strays) {
     fs.rmSync(file);
     if (kind === "folder") fs.mkdirSync(file);
-    else execFileSync("mkfifo", [file]);
+    else putPipe!(file);
   }
   for (const { target, readable } of skills) if (!readable && target.startsWith(dotfiles + path.sep)) denyRead(target);
   const held = skills.filter(({ readable }) => readable);

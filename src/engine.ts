@@ -66,7 +66,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { couldNotRead, gateFrontMatter, lostWith, packParts, shownEntries, unlistedFolder, unreadMayHold, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, readSkillText, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -3647,7 +3647,7 @@ export function openEngine(options: EngineOptions) {
   // Whether a skill the profile uses declares hooks or tool servers in its own front matter, or hides that in a form
   // Packdeck does not read. Commands and subagents are left out: no agent runs what theirs declare.
   const declaresParts = (profile: Profile): boolean => profileSkills(profile, loadPacks(options.home)).some((skill) => {
-    const gated = gateFrontMatter(fs.readFileSync(skillTextFile(skill)));
+    const gated = gateFrontMatter(readSkillText(skill));
     return !gated || gated.removed.length > 0;
   });
   const switchesWithoutPreview = (name: string, exclusive: boolean): boolean => {
@@ -4434,8 +4434,12 @@ function refreshWithdrawnApprovals(
 }
 
 function fileHash(skill: SkillRecord): string {
-  const file = skillTextFile(skill);
-  return !skill.unreadable && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
+  if (skill.unreadable) return skill.directory;
+  try {
+    return readSkillText(skill).toString("utf8");
+  } catch {
+    return skill.directory;
+  }
 }
 
 function validateProfileName(profiles: readonly Profile[], rawName: string, ignore?: Profile): string {
