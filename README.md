@@ -544,7 +544,7 @@ When you give several names, or one name with `--harness all`, the command also 
 
 If such a switch is for every agent and only some of them can switch a skill, the command switches it for those and says why it was left on for the rest.
 
-If you give any command a flag it does not know, an extra word it would not use, or a flag without its value, it stops, names it and changes nothing. So `packdeck skill off tidy --agent codex`, `packdeck on work drafts` and `packdeck restore --dry-run` are refused. Only `packdeck use` and `packdeck hooks test` take `--dry-run`. A flag that takes one value can be given once.
+If you give any command a flag it does not know, an extra word it would not use, or a flag without its value, it stops, names it and changes nothing. So `packdeck skill off tidy --agent codex`, `packdeck on work drafts` and `packdeck restore --dry-run` are refused. Only `packdeck use` and `packdeck hooks test` take `--dry-run`. A flag that takes one value can be given once, and one that does nothing without another, such as `--preview-hash` without `--launch`, is refused too.
 
 ### Finding skills an agent does not see
 

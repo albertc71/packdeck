@@ -1,7 +1,8 @@
 // Intent: a report that packdeck commands passed over a flag they did not know, or a word they would not use, exited 0
 // and did something else than was asked: remove --dry-run removed the pack, a mistyped --skill took the whole pack out of a
-// profile, and on with two profiles turned on the first. Any command given such a flag or word must stop, name it and
-// change nothing, and the flags README.md gives a command must still be read.
+// profile, and on with two profiles turned on the first. Any command given such a flag or word, or a flag it knows but
+// would not use on that line, must stop, name it and change nothing, and the flags README.md gives a command must still
+// be read.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,7 +12,8 @@ import { commandHome } from "./command-home.ts";
 const MANY = Infinity;
 const LIST = "--harness= --source=";
 const MEMBER = "--pack= --skill= --hook= --agent= --mcp= --command=";
-// What README.md gives each command: how many words it reads, then its flags, with = after one that takes a value.
+// What README.md gives each command, and --preset, another name for --event: how many words it reads, then its flags, with
+// = after one that takes a value.
 const FORMS: Record<string, [number, string?]> = {
   add: [1, "--skills="], update: [1], remove: [1], list: [0], scan: [0], status: [0], fingerprint: [0], routes: [0], harnesses: [0], restore: [0],
   "native-plugins": [0], instructions: [0], on: [1], off: [1], "pack on": [1], "pack off": [1],
@@ -28,8 +30,7 @@ const FORMS: Record<string, [number, string?]> = {
   "plugins check": [1], "plugins apply": [1], "plugins stage": [1], "plugins history": [0], "plugins undo": [0],
   parts: [1], "parts allow": [1], "parts deny": [1],
   "setting single-skill-switch": [1], "setting withdraw-before-removal": [1], "setting package-runners": [1], "setting grok-dedupe": [1], "setting pack-updates": [1],
-  "launch-cmd": [1, "--skill= --agent= --pack= --path= --harness= --cwd= --prompt= --command= --terminal= --launch --preview-hash="],
-  "launch-cmd --list-harnesses": [0],
+  "launch-cmd": [1, "--list-harnesses --skill= --agent= --pack= --path= --harness= --cwd= --prompt= --command= --terminal= --launch --preview-hash="],
   "stage import": [1, "--entry= --source= --destination="], "stage folder": [1], "stage mix": [0, "--name= --profile="], "stage build": [0, "--text= --for= --kind="],
   inspect: [1], check: [1, "--review= --reply="], prompts: [1], confirm: [1], cancel: [1], validate: [1, "--draft= --folder="],
   request: [1, "--text= --fix --review= --route="], send: [1, "--agent= --route= --request= --destination= --text= --fix --review= --model="],
@@ -137,7 +138,44 @@ test("a line that names two things where the command reads one stops before it s
     assert.deepEqual({ status, stdout }, { status: 1, stdout: "" }, line);
     assert.deepEqual(files(), before, line);
   }
-  // A pack beside the start of a skill's key, and text that looks like a flag, are both read.
+  // A pack beside the start of a skill's key, and text that is the name of a flag, are both read.
   assert.match(await run("read", "team-pack", "--skill", "beta"), /SKILL\.md/);
-  assert.equal(JSON.parse(await run("launch-cmd", "--skill", "alpha", "--prompt", "--dry-run", "--harness", "claude", "--json")).prompt, "--dry-run");
+  assert.equal(JSON.parse(await run("launch-cmd", "--skill", "alpha", "--prompt", "--list-harnesses", "--harness", "claude", "--json")).prompt, "--list-harnesses");
+  for (const text of ["--for", "--kind"]) {
+    const { request, agents } = JSON.parse(await run("stage", "build", "--text", text, "--for", "claude", "--json"));
+    assert.deepEqual({ request, agents }, { request: text, agents: ["claude"] });
+  }
+});
+
+// Each flag here is one the command knows, so only the rest of the line shows that it would be passed over.
+test("a flag that is read only beside another, or never beside one that is given, stops the line before Packdeck makes a folder", async (t) => {
+  const { packdeck, files } = commandHome(t, "packdeck-command-alone-");
+  const before = files();
+  const withList = ["reviewer", ...FORMS["launch-cmd"][1]!.split(" ")].filter((other) => other !== "--list-harnesses").flatMap((other): Array<[string, string]> => {
+    const words = other.endsWith("=") ? `${other.slice(0, -1)} codex` : other;
+    const message = `launch-cmd --list-harnesses does not take ${words.split(" ")[0]}; its only flag is --json`;
+    return [[`launch-cmd --list-harnesses ${words}`, message], [`launch-cmd ${words} --list-harnesses`, message]];
+  });
+  const lines: Array<[string, string]> = [
+    ...withList,
+    ["launch-cmd reviewer --preview-hash 0a11b801", "--preview-hash goes with --launch"],
+    ["launch-cmd reviewer --prompt --launch --preview-hash 0a11b801", "--preview-hash goes with --launch"],
+    ["hooks test stop-hook --preview-hash 0a11b801", "--preview-hash goes with --run"],
+    ["hooks test stop-hook --verify --preview-hash 0a11b801", "--preview-hash goes with --run"],
+    ["hooks test stop-hook --stdin --run --preview-hash 0a11b801", "--preview-hash goes with --run"],
+    ["hooks test stop-hook --event Stop --preset PreToolUse", "hooks test does not take --preset with --event"],
+    ["profile import team.json --digest 0a11b801", "--digest goes with --apply"],
+    ["profile import team.json --preview --use writing=acme/writing", "--use goes with --apply"],
+    ["mcp translate linear.json --hash 0a11b801", "--hash goes with --apply"],
+    ["stage import acme/writing --destination 0a11b801", "--destination goes with --source"],
+    ["stage import acme/writing --source code:by-host --entry notes", "stage import does not take --entry with --source"],
+    ["send 907d8c75 --agent codex --destination 0a11b801", "--destination goes with --route"],
+    ["profile add work --pack team-pack --kind skill", "--kind skill goes with --skill"],
+    ["profile remove work --pack team-pack --kind skill", "--kind skill goes with --skill"],
+  ];
+  for (const [line, message] of lines) {
+    const { status, stdout, stderr } = await packdeck(...line.split(" "));
+    assert.deepEqual({ status, stdout, stderr }, { status: 1, stdout: "", stderr: message }, line);
+    assert.deepEqual(files(), before, line);
+  }
 });
