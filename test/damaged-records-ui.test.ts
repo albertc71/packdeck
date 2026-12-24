@@ -118,7 +118,7 @@ async function pickSkills(t: TestContext, requests: ReturnType<typeof hookedLibr
 }
 
 // VISION.md: "A switch that fails part way is undone, or its error names each copy that still holds the change." The
-// window asks for the agents' own skills first and the library's second, and a Cursor skill only needs its folder moved.
+// window asks for the agents' own skills first and the library's second, and a Grok Build desktop skill only needs its folder moved.
 test("Disable or Enable that a damaged state.json stops half way names the skills that press switched, not one that stays on or was already off, and keeps their reload step", async (t) => {
   const { engine, requests, homes, at } = hookedLibrary(t);
   fs.rmSync(homes.grok, { recursive: true });
@@ -139,7 +139,7 @@ test("Disable or Enable that a damaged state.json stops half way names the skill
     assert.equal(await press(action), `api-changelog, incident-report are now ${now}, but the selected library skills did not switch: ${refused}`);
     assert.deepEqual(fs.readdirSync(cursorSkills), there);
     assert.deepEqual([on(other), on(own), on(library)], [now === "on", now === "on", true], "each card shows what its skill is now");
-    assert.deepEqual(reload(), ["Cursor new session"]);
+    assert.deepEqual(reload(), ["Grok Build desktop new session"]);
     doc.querySelector<HTMLElement>('[aria-label="Dismiss reload notice"]')!.click();
     await waitForDom(doc, "no reload step", () => !reload().length);
   }
