@@ -2926,8 +2926,8 @@ export function openEngine(options: EngineOptions) {
     fingerprint() {
       return fingerprint(registry().homes.skillRoots);
     },
-    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }): HookRecord[] {
-      const all = scanHooks(options.homes, options.home);
+    hooks(filters?: { harness?: HarnessId; sourceKind?: HookRecord["sourceKind"]; event?: string }, unopened?: DiscoverOptions["unopened"]): HookRecord[] {
+      const all = scanHooks(options.homes, options.home, { unopened });
       if (!filters) return all;
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
@@ -3046,8 +3046,8 @@ export function openEngine(options: EngineOptions) {
         denyPart: (partId) => engine.denyPart(partId),
       });
     },
-    commands(filters?: { harness?: HarnessId; sourceKind?: SlashCommandRecord["sourceKind"] }): SlashCommandRecord[] {
-      const all = scanCommands(options.homes, options.home);
+    commands(filters?: { harness?: HarnessId; sourceKind?: SlashCommandRecord["sourceKind"] }, unopened?: DiscoverOptions["unopened"]): SlashCommandRecord[] {
+      const all = scanCommands(options.homes, options.home, { unopened });
       if (!filters) return all;
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;

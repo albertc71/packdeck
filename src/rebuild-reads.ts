@@ -82,6 +82,7 @@ export function rebuildReads(
     { path: path.join(homes.packdeck, "threads"), why: "only Packdeck writes a conversation, and its screen reads it when it opens" },
     { path: path.join(homes.packdeck, "agents"), why: "plugins.json names each agent logo by its digest" },
     { path: path.join(homes.packdeck, "disabled"), why: "entities.json and manifest.json, both followed, name everything moved here" },
+    { path: path.join(at.claude, "hooks"), why: "asked only whether it can be opened, and the scripts in it that a hook starts are followed one by one" },
     ...checked.map((folder) => ({ path: folder, why: "only checked to be a plain folder, and nothing in it is shown" })),
     ...[...new Set(homeFolders)].map((home) => ({ path: home, why: "an agent whose folder is missing is found at the next refresh; following it would take in the person's whole home folder", itself: true as const })),
     ...[...new Set([...homeFolders, ...homes.skillRoots.filter((root) => !root.custom).map((root) => path.dirname(root.path))])].map((home) => ({ path: path.join(home, "skills"), why: "looked up by name only to learn whether the folder it is in can be opened", itself: true as const })),
