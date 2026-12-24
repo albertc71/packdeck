@@ -824,6 +824,11 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
   const grokConfig = grokConfigFile(options);
   let grokText: string | undefined;
   for (const { id, enabled, harness } of new Map(items.map((item) => [item.id, item])).values()) {
+    const closed = leftOutItem(options.homes, id);
+    if (closed) {
+      reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${couldNotOpen(closed)}`);
+      continue;
+    }
     const agent = agents.find((item) => item.id === id);
     if (!agent) {
       reasons.push(`no agent found with id ${id}`);

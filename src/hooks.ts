@@ -5743,6 +5743,11 @@ export function switchNamedHooks(
     reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
   };
   for (const id of new Set(ids)) {
+    const closed = leftOutItem(options.homes, id);
+    if (closed) {
+      refuse(id, couldNotOpen(closed));
+      continue;
+    }
     const hook = hooks.find((item) => item.id === id);
     if (!hook) {
       reasons.push(`no hook found with id ${id}`);

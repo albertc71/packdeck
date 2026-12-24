@@ -809,7 +809,7 @@ test("the check of a set that edits a profile and switches another names the clo
 
 // Nothing is left to go on with when all that is asked for is in the closed folder. The Grok Build terminal also
 // loads the hooks and subagents in ~/.cursor, but its own folder decides which.
-test("a hook, tool server or subagent kept in a closed folder is refused with the folder's name, and does not stop the others asked for with it", { skip }, (t) => {
+test("a hook, tool server or subagent kept in a closed folder is refused with the folder's name, and does not stop the others selected with it", { skip }, (t) => {
   const { home, engine, snapshot } = agentFolders(t);
   snapshot();
   const [lint, format] = ["npm run lint", "npm run format"].map((command) => hookId(engine, command));
@@ -857,6 +857,34 @@ test("packdeck mcp off switches a tool server beside a closed folder and names t
     assert.ok((JSON.parse(stdout) as { effects: string[] }).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.edit}`), stdout);
   });
   assert.match(fs.readFileSync(path.join(home, ".codex/config.toml"), "utf8"), /\[mcp_servers\.docs\][^[]*enabled = false/);
+});
+
+// Intent: the maintainer's ruling for a command that names several skills, one of them kept off by a closed folder. It
+// switches nothing and is run again without that one, so a script never reads success for a switch that was not made.
+// Hooks and subagents follow the same ruling.
+test("packdeck hooks off and agents off with several ids switch none while one of them is in a closed folder, and the others once it is left out", { skip }, (t) => {
+  const { home, engine, snapshot } = agentFolders(t);
+  snapshot();
+  const [lint, format] = ["npm run lint", "npm run format"].map((command) => hookId(engine, command));
+  const run = (...line: string[]) => {
+    const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...line], { env: fileOnlyEnv(home), encoding: "utf8" });
+    return { status, stdout, stderr: stderr.trim() };
+  };
+  const at = path.join(home, ".claude");
+  const before = filesOf(home);
+  closed([at], () => {
+    for (const [line, id, other] of [["hooks", lint, format], ["agents", REVIEWER, PLANNER]]) {
+      const why = `${id} cannot be switched: Packdeck could not open ${at} (EACCES); nothing was switched`;
+      assert.deepEqual(run(line, "off", other, id), { status: 1, stdout: "", stderr: why }, line);
+    }
+  });
+  assert.deepEqual(filesOf(home), before);
+  closed([at], () => {
+    for (const [line, other] of [["hooks", format], ["agents", PLANNER]]) assert.equal(run(line, "off", other).status, 0, line);
+  });
+  const files = filesOf(home);
+  const changed = [...new Set([...before.keys(), ...files.keys()])].filter((file) => before.get(file) !== files.get(file)).sort();
+  assert.deepEqual(changed, [".cursor/agents/planner.md", ".cursor/hooks.json"]);
 });
 
 // Packdeck never writes Grok's own settings. With ~/.grok closed it cannot tell whether a file's second name on disk is

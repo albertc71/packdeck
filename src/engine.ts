@@ -4170,7 +4170,7 @@ export function openEngine(options: EngineOptions) {
       return result;
     }),
     switchNamedHooks: (...args: Parameters<typeof engine.switchNamedHooks>) => locked(() => {
-      const result = besideLost(() => engine.switchNamedHooks(...args));
+      const result = switching(() => engine.switchNamedHooks(...args));
       recordHookSwitchReceipt(options.home, `Switch ${args[0].length} hooks`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
