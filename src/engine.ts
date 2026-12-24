@@ -42,7 +42,7 @@ import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pr
 import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
-import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
+import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import { createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
 import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations } from "./mcp-translate.ts";
@@ -127,7 +127,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
+import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -3235,6 +3235,10 @@ export function openEngine(options: EngineOptions) {
     },
     toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>) {
       return toggleAgentsMany(options.home, options, items);
+    },
+    skillsKeptByPlugins(): KeptByPlugin[] {
+      const packs = loadPacks(options.home);
+      return skillsKeptByPlugins(options.homes, packs, loadSwitches(options.home), discoverTakeovers(options.homes, packs), loadState(options.home));
     },
     nativePlugins(): NativePluginReport {
       return scanNativePlugins(options.homes, options.home);

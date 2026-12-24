@@ -5,7 +5,7 @@ import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { assertCommandsStopped } from "./command-records.ts";
 import { libraryCommandId } from "./commands.ts";
-import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
+import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts";
 import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
@@ -20,6 +20,7 @@ import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, is
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
+import { skillsKeptByPlugins } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, captureSettingsAccess, verifySettingsAclExternal, verifySettingsFastStat, type SettingsAccess } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -75,6 +76,7 @@ export interface ApplyOptions {
 export function clashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
   const packs = loadPacks(home);
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
+  const given = givenHarnesses(packs, switches);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
   const names = new Map<string, string[]>();
@@ -96,7 +98,7 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
     const gone = kept.members.flatMap((member) =>
       isSkillMember(member) && member.skillName && !avail.members.includes(member) ? [{ packId: member.packId, name: member.skillName }] : []);
     for (const skill of [...profileSkills(avail, packs), ...gone]) {
-      if (isSavedCopy(packsById.get(skill.packId), skill.name) && savedCopyHarnesses(switches, skill.packId, skill.name).length === 0) continue;
+      if (given(skill).length === 0) continue;
       const holders = names.get(skill.name) ?? [];
       if (!holders.includes(profile.name)) holders.push(profile.name);
       names.set(skill.name, holders);
@@ -402,7 +404,18 @@ export function apply(
       (spec.id !== "grok" || Object.keys(state.grokPlugins ?? {}).some((folder) => path.basename(folder) === slug)));
     return given.length > 0 ? [`${profile.name}: still gives ${given.map((spec) => spec.display).join(" and ")} the subagent ${name}; switch the profile off or take the subagent out of it to stop that`] : [];
   }));
-  const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices, ...still], commands: [] };
+  // A switch of a few skills names only those; any other write names every skill an agent still has this way.
+  const asked = pending?.selectedSwitches && new Set(pending.selectedSwitches.filter((item) => !item.enabled).map((item) => item.name));
+  const keptSkills = new Map<string, { agent: string; pluginId: string; names: Set<string> }>();
+  for (const { harness, pluginId, name } of skillsKeptByPlugins(options.homes, packs, switches, state.takeovers, state)) {
+    if (asked && !asked.has(name)) continue;
+    const agent = HARNESSES.find((spec) => spec.id === harness)!.display;
+    const entry = keptSkills.get(`${harness}/${pluginId}`) ?? { agent, pluginId, names: new Set<string>() };
+    keptSkills.set(`${harness}/${pluginId}`, { ...entry, names: entry.names.add(name) });
+  }
+  const kept = [...keptSkills.values()].map(({ agent, pluginId, names }) =>
+    `${agent} still has ${new Intl.ListFormat("en").format([...names].sort())} from its own plugin ${pluginId}: Packdeck switches an installed plugin only as a whole`);
+  const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices, ...still, ...kept], commands: [] };
   const audit = (final = false) => report.effects.push(...(final
     ? stillActive(home, withPresentAgents(rawOptions.homes), loadApprovals(home), undefined, loadProfiles(home))
     : reads.check(() => stillActive(home, options.homes, approvals, inventory, profiles))));
@@ -1547,6 +1560,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     notices.push(line);
     if (inRestore) unread?.notices.push(line);
   };
+  // Read from every pack, also one that cannot be opened now, since a switch saved for its skill can reach another pack's.
+  const given = givenHarnesses(packs, switches);
   ({ profile, packs } = writable(profile, packs, (what, pack, them, folder) =>
     leaveOut(what, pack.id, `Packdeck could not find or open ${them} in ${folder}. The first switch after Packdeck finds ${them} there again adds ${them} back`)));
   const name = pluginSlug(profile.name);
@@ -1808,13 +1823,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     for (const { roots } of whole) for (const parts of roots) for (const text of parts.skills) skillTexts.set(path.resolve(parts.root, text.file), { text, root: parts.root });
     // A profile can list one pack twice; each skill folder is written once, since every file in the plugin is created afresh.
     const listed = new Set<string>();
-    const packsById = new Map(packs.map((pack) => [pack.id, pack]));
     const skills = profileSkills(profile, packs).flatMap<{ skill: SkillRecord; harnesses: readonly (typeof COPY_HARNESSES)[number][]; text: Buffer }>((skill) => {
       const key = path.resolve(skill.directory);
       if (listed.has(key)) return [];
       listed.add(key);
-      const baseHarnesses = isSavedCopy(packsById.get(skill.packId), skill.name)
-        ? savedCopyHarnesses(switches, skill.packId, skill.name) : COPY_HARNESSES;
+      const baseHarnesses = given(skill);
       const omitted = dedupe?.omitSkills.get(key);
       const harnesses = omitted?.size ? baseHarnesses.filter((harness) => !omitted.has(harness)) : baseHarnesses;
       if (harnesses.length === 0) return [];
@@ -4724,7 +4737,7 @@ function writeAgentSettings(
   switched?: (settings: string, id: string) => void,
 ): { codexPlace: string; claudePlace: string } {
   const routed = routeSwitches(home, switches, packs, options.homes);
-  grok?.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for ${GROK_NAME}: another skill with that name is in a folder ${GROK_NAME} reads, and ${GROK_NAME}'s switch is by name`));
+  grok?.notices.push(...routed.grok.held.map((name) => `${GROK_NAME} still has a skill named ${name}: another one is in a folder ${GROK_NAME} reads, and ${GROK_NAME}'s switch is by name, so Packdeck left that one on`));
   const selectedCodex = selectedSwitches && new Set(routeSwitches(home, selectedSwitches, packs, options.homes).codex.map(({ skillMd }) => skillMd));
 
   let codexPlace = "";

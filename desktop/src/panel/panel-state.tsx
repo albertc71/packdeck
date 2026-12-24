@@ -811,7 +811,7 @@ function usePanelState() {
   const memberSkills = (p: Profile) => p.members.flatMap((m) => (!m.kind || m.kind === "skill") ? (packFor(m.packId)?.skills ?? []).filter((s) => !m.skillName || m.skillName === s.name) : [])
   const enabled = React.useMemo(() => indexSkillSwitches(state.data, packMap),
     // The parts it reads: a snapshot that leaves them alone keeps the index, and with it every list built from it.
-    [state.data?.pluginsOff, state.data?.agents, state.data?.packs, state.data?.installed, state.data?.switches, state.data?.grokSkillsOff, packMap])
+    [state.data?.pluginsOff, state.data?.agents, state.data?.packs, state.data?.installed, state.data?.switches, state.data?.grokSkillsOff, state.data?.keptByPlugin, packMap])
   const tags = React.useMemo(() => state.data?.tags ?? {}, [state.data?.tags])
   const crew = state.data?.crew
   const hooks = React.useMemo(() => state.data?.hooks ?? [], [state.data?.hooks])

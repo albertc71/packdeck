@@ -135,7 +135,7 @@ test("other skills, profiles and All off still switch beside a SKILL.md that can
 
   engine.skillSwitch("sql-tuning", false, pack.id);
   const held = engine.skillSwitch("release-notes", false, pack.id);
-  assert.ok(held.effects.some((line) => line.startsWith(`Packdeck did not switch release-notes off for ${agentName("grok")}: another skill with that name`)), held.effects.join("\n"));
+  assert.ok(held.effects.some((line) => line.startsWith(`${agentName("grok")} still has a skill named release-notes: another one is in a folder ${agentName("grok")} reads`)), held.effects.join("\n"));
   engine.on("Daily");
   engine.off("Daily");
 
@@ -271,7 +271,8 @@ test("whichever of six SKILL.md files cannot be read, every readable skill keeps
 
 // One file or folder a saved profile publishes: the place in the plugin of its copy, or of the one file the folder holds,
 // whichever agents' skill folder that is in, and the words a message uses when the profile is written without it.
-type Held = { profile: "Daily" | "Release"; file: string; copy: string; what: string };
+// team names the library skill a file belongs to, which leaves the profile while its switch is off.
+type Held = { profile: "Daily" | "Release"; file: string; copy: string; what: string; team?: string };
 
 // Tries every combination of the files and folders in deny, each held by a profile, being unreadable. From each combination
 // of the two profiles being on, it takes each action and holds it to one rule: the action goes through, every profile's
@@ -291,11 +292,12 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
   const profiles = [...new Set(held.map((item) => item.profile))];
   const settings = path.join(homes.claude, "settings.json");
   const installed = fs.readdirSync(skills).sort();
-  // The skills Claude Code's settings switch off, and those whose folder is moved away.
+  const team = [...new Set(held.flatMap((item) => item.team ?? []))];
+  // The skills Claude Code's settings switch off, the team's included, and those whose folder is moved away.
   type State = { on: string[]; off: string[]; away: string[] };
   const state = (): State => ({
     on: engine.status().profiles.filter((profile) => profile.on).map((profile) => profile.name).sort(),
-    off: Object.entries(fs.existsSync(settings) ? JSON.parse(fs.readFileSync(settings, "utf8")).skillOverrides ?? {} : {}).filter(([name, value]) => installed.includes(name) && value === "off").map(([name]) => name).sort(),
+    off: Object.entries(fs.existsSync(settings) ? JSON.parse(fs.readFileSync(settings, "utf8")).skillOverrides ?? {} : {}).filter(([name, value]) => [...installed, ...team].includes(name) && value === "off").map(([name]) => name).sort(),
     away: installed.filter((name) => !fs.existsSync(path.join(skills, name))),
   });
   const place = (file: string, now: State) => {
@@ -327,7 +329,7 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
   const switchable = () => installed.filter((name) => !unreadable.includes(path.join(skills, name, "SKILL.md")));
   const actions: Record<string, { run: (was: State) => string[]; next: (was: State) => State }> = {
     // First, while every skill is still on: with nothing left to switch off, no profile is written.
-    "turn all skills off": { run: () => engine.allPacksOff().effects, next: (was) => ({ ...was, off: switchable(), away: moves ? movable(switchable()) : [] }) },
+    "turn all skills off": { run: () => engine.allPacksOff().effects, next: (was) => ({ ...was, off: [...switchable(), ...team].sort(), away: moves ? movable(switchable()) : [] }) },
     ...(moves ? { [`switch ${switched} back for Kimi Code alone`]: flipSkill("kimi") } : {}),
     [`switch ${switched}`]: flipSkill(),
     ...(moves ? { [`switch ${switched} off for Kimi Code alone`]: flipSkill("kimi") } : {}),
@@ -349,24 +351,29 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
       } catch (error) {
         throw new Error(`${label}: ${(error as Error).message}`);
       }
+      const was = now;
       now = actions[what].next(now);
       assert.deepEqual(state(), now, label);
       const count = (start: string) => said.filter((line) => line.startsWith(start)).length;
       // Restore looks for no duplicates, and a switch looks for none among slash commands.
-      const warned = what === "restore" ? [] : unreadable.filter((file) => !held.some((item) => item.file === file && item.what.startsWith("the command ")));
+      const isOff = (item: Held, at: State) => item.team !== undefined && at.off.includes(item.team);
+      // All off writes the person's own skills before it takes a team's skill out, and Restore cleans what is published
+      // before it drops the switches, so either names a team skill's file by the switch from before.
+      const named = (item: Held) => !isOff(item, was);
+      const warned = what === "restore" ? [] : unreadable.filter((file) => !held.some((item) => item.file === file && (!named(item) || item.what.startsWith("the command "))));
       for (const file of deny) {
         assert.equal(count(`Dedupe warning: ${place(file, now)} could not be read (`) + count(`Dedupe warning: ${place(file, now)} could not be listed (`), warned.includes(file) ? 1 : 0, `${file}, ${label}:\n${said.join("\n")}`);
       }
       assert.equal(count("Dedupe warning: "), warned.length, `${label}:\n${said.join("\n")}`);
       for (const profile of profiles) {
         const items = held.filter((item) => item.profile === profile);
-        const readable = items.filter((item) => !unreadable.includes(item.file)).map((item) => item.copy).sort();
+        const readable = items.filter((item) => !isOff(item, now) && !unreadable.includes(item.file)).map((item) => item.copy).sort();
         const copies = published(profile);
         // Restore adds nothing to a published plugin, so a copy for an agent that lacked one waits for the next switch.
         if (what === "restore") assert.deepEqual(copies.filter((copy) => !readable.includes(copy)), [], `${profile}, ${label}`);
         else assert.deepEqual(copies, readable, `${profile}, ${label}`);
         for (const item of items) {
-          assert.equal(count(`${profile}: left out ${item.what}; Packdeck could not read ${place(item.file, now)} (`), unreadable.includes(item.file) ? 1 : 0, `${item.copy} in ${profile}, ${label}:\n${said.join("\n")}`);
+          assert.equal(count(`${profile}: left out ${item.what}; Packdeck could not read ${place(item.file, now)} (`), named(item) && unreadable.includes(item.file) ? 1 : 0, `${item.copy} in ${profile}, ${label}:\n${said.join("\n")}`);
         }
       }
     };
@@ -454,8 +461,8 @@ for (const { where, kimi } of waysToSwitch) test(`${where}whichever of a skill's
   engine.addToProfile("Release", pack.id);
   const tuning = pack.skills[0].directory;
   held.push(
-    { profile: "Release", file: path.join(tuning, "SKILL.md"), copy: "sql-tuning/SKILL.md", what: `the skill sql-tuning from ${pack.id}` },
-    { profile: "Release", file: path.join(tuning, "queries", "slowest.md"), copy: "sql-tuning/queries/slowest.md", what: `a file of the skill sql-tuning from ${pack.id}` },
+    { profile: "Release", file: path.join(tuning, "SKILL.md"), copy: "sql-tuning/SKILL.md", what: `the skill sql-tuning from ${pack.id}`, team: "sql-tuning" },
+    { profile: "Release", file: path.join(tuning, "queries", "slowest.md"), copy: "sql-tuning/queries/slowest.md", what: `a file of the skill sql-tuning from ${pack.id}`, team: "sql-tuning" },
   );
   // Each SKILL.md stays readable: the test above covers those that are not. Where folders move, the skill switched alone is
   // the one that holds the template.
@@ -501,9 +508,9 @@ for (const { where, kimi } of waysToSwitch) test(`${where}whichever folders of t
   engine.addToProfile("Release", pack.id);
   const command = { profile: "Release", file: deploy, what: `the command deploy.md from ${pack.id}` } as const;
   held.push(
-    { profile: "Release", file: path.join(tuning, "SKILL.md"), copy: "sql-tuning/SKILL.md", what: `the skill sql-tuning from ${pack.id}` },
-    { profile: "Release", file: path.join(tuning, "queries", "slowest.md"), copy: "sql-tuning/queries/slowest.md", what: `a file of the skill sql-tuning from ${pack.id}` },
-    { profile: "Release", file: locks, copy: "sql-tuning/queries/locks/waiting.md", what: `a folder of the skill sql-tuning from ${pack.id}` },
+    { profile: "Release", file: path.join(tuning, "SKILL.md"), copy: "sql-tuning/SKILL.md", what: `the skill sql-tuning from ${pack.id}`, team: "sql-tuning" },
+    { profile: "Release", file: path.join(tuning, "queries", "slowest.md"), copy: "sql-tuning/queries/slowest.md", what: `a file of the skill sql-tuning from ${pack.id}`, team: "sql-tuning" },
+    { profile: "Release", file: locks, copy: "sql-tuning/queries/locks/waiting.md", what: `a folder of the skill sql-tuning from ${pack.id}`, team: "sql-tuning" },
     { ...command, copy: "commands/deploy.md" },
     { ...command, copy: "deploy/SKILL.md" },
   );

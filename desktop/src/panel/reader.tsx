@@ -26,6 +26,7 @@ import {
   inProfile,
   installedOn,
   installedPackInfo,
+  keptWhy,
   lockReasons,
   NO_READER_NOTE,
   packName,
@@ -482,14 +483,14 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                         : (enabled.agents.length ? offFor.length === enabled.agents.length : !enabled(r.pack, r.skill, undefined, r.relativePath)) ? "Packdeck switched it off"
                         : offFor.length ? `Off for ${offFor.map((id) => labels[id]).join(", ")}. Profiles decide for other agents.`
                         : override?.enabled ? "Packdeck switched it on"
-                        : override && kept.length ? "Packdeck's switch is not applied: profiles decide"
+                        : override && kept.length ? `Packdeck switched it off, but ${agentList(kept)} still ${kept.length === 1 ? "has" : "have"} ${r.skill}`
                         : "No Packdeck switch: profiles decide"}
                     </div>
                     {kept.length || grokSettings || elsewhere.length ? (
                       <div className="inspector-switch-notes mt-1 text-foreground">
                         {[
                           ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where)} switches ${where.name} off: switching ${r.skill} on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
-                          ...(kept.length ? [`Kept on for ${agentList(kept)}: another skill named ${r.skill} is in a folder ${agentList(kept)} reads, so Packdeck did not switch it off there.`] : []),
+                          ...(kept.length ? [`Kept on for ${agentList(kept)}: ${kept.map((agent) => keptWhy(r.skill, agentList([agent]), enabled.keptPlugin(r.pack, r.skill, agent))).join("; ")}.`] : []),
                           ...(grokSettings === "off-external" ? [`${agentName("grok")} stays off: its own settings switch ${r.skill} off, and switching it on here leaves them as they are.`] : []),
                           ...(grokSettings === "off-packdeck" ? [`Off for ${agentName("grok")} by an entry Packdeck wrote in its settings, which switching ${r.skill} on here takes out.`] : []),
                         ].join(" ")}
