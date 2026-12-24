@@ -167,7 +167,7 @@ test("switching a whole folder of skills off, however often, and on again brings
 });
 
 test("a skill whose SKILL.md is a link that cannot be followed still keeps the folder it lies in from being moved", {
-  skip: readsEverything || (process.platform === "win32" && "Windows makes no link to a file without extra rights"),
+  skip: readsEverything || (process.platform === "win32" && "Links to files need a right that Windows accounts lack by default."),
 }, (t) => {
   const home = scratchFolder(t, "packdeck-nested-");
   const homes = defaultHomes(home);
