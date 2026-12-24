@@ -2329,7 +2329,7 @@ export function openEngine(options: EngineOptions) {
       const crew = crewReading();
       const appliedQuarantine: Array<{ entry: QuarantineEntry; action: "quarantine" | "restore" }> = [];
       // By folder: the agents that asked for it to be moved away and still load it, and why it stayed.
-      const staysOn = new Map<string, { name: string; why: string; readers: HarnessId[] }>();
+      const staysOn = new Map<string, { id: string; name: string; why: string; readers: HarnessId[] }>();
       let leftOn: string[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
       // Settings cannot be written without this file, so a damaged one stops the switch before any folder is moved.
@@ -2351,7 +2351,7 @@ export function openEngine(options: EngineOptions) {
                 appliedQuarantine.push({ entry, action: "quarantine" });
               } catch (error) {
                 if (!(error instanceof SkillStaysOnError)) throw error;
-                staysOn.set(op.skill.directory, { name: op.skill.name, why: error.message, readers: [...(op.readers ?? [])] });
+                staysOn.set(op.skill.directory, { id: `${op.skill.packId}:${rel}`, name: op.skill.name, why: error.message, readers: [...(op.readers ?? [])] });
               }
             }
           } else {
@@ -2458,6 +2458,7 @@ export function openEngine(options: EngineOptions) {
           if (spec.reads.some((id) => touched.has(id)) && !options.homes.inactiveAgents?.includes(spec.id) && !missing.has(spec.id) && !report.effects.includes(reloadLine(spec))) report.effects.push(reloadLine(spec));
         }
         report.effects.push(...leftOn.map((line) => `${line}.`));
+        if (staysOn.size > 0) report.staysOn = [...staysOn.values()].map(({ id }) => id);
       }
       if (crew.state === "on") {
         const touched = [...configOps.flatMap((op) => [op.name, skillLinkName(op.name), ...(op.relativePath ? [path.basename(op.relativePath)] : [])]),
@@ -2610,7 +2611,7 @@ export function openEngine(options: EngineOptions) {
         // One skill asked for by name stays an error. The rest is reported: All off, the app's selection and a name the
         // library also holds have library skills to switch after these.
         if (!(error instanceof SkillStaysOnError) || ("names" in input && items.length === 1)) throw error;
-        report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
+        report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [], staysOn: ops.map((op) => `${op.packId}:${op.relativePath}`) };
       }
       return { ...report, effects: [...report.effects, ...leftOut(asked, input.enabled)] };
     },
