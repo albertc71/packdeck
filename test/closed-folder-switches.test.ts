@@ -312,26 +312,30 @@ test("a skill with an identical copy in a closed folder is switched by name at o
 // The app and the command line still offer a skill Packdeck moved out of a folder, so it can be asked for beside others
 // once that folder is closed.
 test("a skill moved out of a closed folder does not stop the others asked for with it, and is refused by name alone", { skip }, (t) => {
-  const { home, engine, snapshot } = agentFolders(t);
-  snapshot();
-  const asked: Record<string, (enabled: boolean) => { effects: string[] }> = {
-    "selected in the app": (enabled) => engine.toggleInstalledMany({ items: [{ packId: "installed:agents", relativePath: "house-style" }, { packId: "installed:cursor", relativePath: "refactor" }], enabled }),
-    "several names": (enabled) => engine.toggleInstalledMany({ names: ["house-style", "refactor"], enabled }),
-  };
-  const at = path.join(home, ".agents");
-  const isOn = (skill: string) => fs.existsSync(path.join(home, skill, "SKILL.md"));
-  for (const [name, ask] of Object.entries(asked)) {
-    engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", enabled: false });
-    closed([at], () => {
-      for (const enabled of [false, true]) {
-        assert.ok(ask(enabled).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.switch}`), name);
-        assert.equal(isOn(".cursor/skills/refactor"), enabled, name);
-        assert.throws(() => engine.toggleInstalledMany({ names: ["house-style"], harness: "all", enabled }), { message: `Packdeck could not open ${at} (EACCES), so it cannot switch the skills in it` });
-      }
-    });
-    assert.equal(isOn(".agents/skills/house-style"), false, name);
-    ask(true);
-    assert.equal(isOn(".agents/skills/house-style"), true, name);
+  // With ~/.copilot closed, no agent found here reads issue-triage. Other agents still read ~/.agents.
+  for (const [pack, moved, folder] of [["installed:agents", "house-style", ".agents"], ["installed:copilot", "issue-triage", ".copilot"]]) {
+    const { home, engine, snapshot } = agentFolders(t);
+    snapshot();
+    const asked: Record<string, (enabled: boolean) => { effects: string[] }> = {
+      "selected in the app": (enabled) => engine.toggleInstalledMany({ items: [{ packId: pack, relativePath: moved }, { packId: "installed:cursor", relativePath: "refactor" }], enabled }),
+      "several names": (enabled) => engine.toggleInstalledMany({ names: [moved, "refactor"], enabled }),
+    };
+    const at = path.join(home, folder);
+    const isOn = (skill: string) => fs.existsSync(path.join(home, skill, "SKILL.md"));
+    for (const [how, ask] of Object.entries(asked)) {
+      const said = `${moved}, ${how}`;
+      engine.toggleInstalledSkill({ packId: pack, relativePath: moved, enabled: false });
+      closed([at], () => {
+        for (const enabled of [false, true]) {
+          assert.ok(ask(enabled).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.switch}`), said);
+          assert.equal(isOn(".cursor/skills/refactor"), enabled, said);
+          assert.throws(() => engine.toggleInstalledMany({ names: [moved], harness: "all", enabled }), { message: `Packdeck could not open ${at} (EACCES), so it cannot switch the skills in it` });
+        }
+      });
+      assert.equal(isOn(`${folder}/skills/${moved}`), false, said);
+      ask(true);
+      assert.equal(isOn(`${folder}/skills/${moved}`), true, said);
+    }
   }
 });
 

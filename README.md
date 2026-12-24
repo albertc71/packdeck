@@ -544,7 +544,7 @@ packdeck account list
 packdeck account disconnect codex|grok
 ```
 
-`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself and without `--harness all`. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. When a name matches no skill it can switch, or `--harness` names an agent it cannot switch skills for, it stops, says which one and changes nothing: the other names are not switched either.
+`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself and without `--harness all`. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. When a name matches no skill it can switch, or `--harness` names an agent it cannot switch skills for, it stops, says which one, names any agent folder it could not open, since the skill may be inside, and changes nothing: the other names are not switched either.
 
 When you give several names, or one name with `--harness all`, the command also stops, gives the reason and changes nothing if one of them would not be switched as you asked:
 
