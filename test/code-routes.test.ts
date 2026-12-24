@@ -391,8 +391,9 @@ test("the CLI shows a route's choice from the real worker and sends only to that
   const literal = ["--text", "--agent", "--route", id];
   const previewed = JSON.parse(cli("request", draft.id, ...literal, "--json")) as { sha256: string; route: { destination: string } };
   assert.throws(() => cli("send", draft.id, ...literal, "--request", previewed.sha256, "--destination", "0".repeat(64)), /differs from the one shown/);
-  for (const route of [["--route", id], [`--route=${id}`]]) {
-    assert.throws(() => cli("send", draft.id, "--model", ...route, "--agent", "claude", "--request", request.sha256, "--text", instruction), /--model needs a value/);
+  const standIns: Array<[string[], RegExp]> = [[["--route", id], /--model needs a value/], [[`--route=${id}`], /--route takes its value as the next argument/]];
+  for (const [route, message] of standIns) {
+    assert.throws(() => cli("send", draft.id, "--model", ...route, "--agent", "claude", "--request", request.sha256, "--text", instruction), message);
   }
   assert.throws(() => cli(...sendArgs), /needs --destination/);
   assert.throws(() => cli(...sendArgs, "--destination", "0".repeat(64)), /differs from the one shown/);
