@@ -15,6 +15,8 @@ import { scratchFolder } from "./scratch-folder.ts";
 
 installStandIns("node", "sh");
 
+const body = (name: string) => `---\nname: ${name}\ndescription: Used for ${name}\n---\n\nHow to do ${name}\n`;
+
 // Two subagents, one a single file and one a folder with an agent.md, both in the profile Daily, the first in Review too.
 function setup(t: TestContext) {
   const root = scratchFolder(t, "packdeck-switched-off-subagent-");
@@ -22,7 +24,7 @@ function setup(t: TestContext) {
   for (const home of [homes.claude, homes.codex]) fs.mkdirSync(home, { recursive: true });
   const write = (file: string, name: string) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, `---\nname: ${name}\ndescription: Used for ${name}\n---\n\nHow to do ${name}\n`);
+    fs.writeFileSync(file, body(name));
     return file;
   };
   const own = { reviewer: write(path.join(homes.claude, "agents", "reviewer.md"), "reviewer"), planner: write(path.join(homes.agents!, "agents", "planner", "agent.md"), "planner") };
@@ -264,11 +266,12 @@ test("a switched-off subagent whose file or folder was edited is left out as swi
   assert.deepEqual([published("pd-daily"), published("pd-review")], [[], []]);
   assert.deepEqual(leftOut(engine.restore()), line("was"));
   assert.deepEqual([fs.existsSync(own.reviewer), fs.existsSync(own.planner)], [false, false]);
+  assert.deepEqual([moved, path.join(planner, "agent.md")].map((file) => fs.readFileSync(file, "utf8")), ["reviewer", "planner"].map((name) => `${body(name)}One more step\n`));
 });
 
 // The same for one whose old place is taken: Packdeck takes no folder and follows no link there.
 test("a switched-off subagent whose old place holds a folder or a link is left out as switched off, by a switch and by Restore", (t) => {
-  const { root, engine, own, ids, moved, published, switchSkill } = setup(t);
+  const { root, homes, engine, own, ids, moved, published, switchSkill } = setup(t);
   engine.toggleAgentsMany([{ id: ids.reviewer, enabled: false }, { id: ids.planner, enabled: false }]);
   fs.mkdirSync(own.reviewer);
   const elsewhere = path.join(root, "elsewhere");
@@ -281,7 +284,8 @@ test("a switched-off subagent whose old place holds a folder or a link is left o
   assert.deepEqual(leftOut(switchSkill(false)), lines);
   assert.deepEqual([published("pd-daily"), published("pd-review")], [[], []]);
   assert.deepEqual(leftOut(engine.restore()), lines);
-  assert.equal(fs.existsSync(moved), true);
+  assert.deepEqual([moved, path.join(homes.packdeck, "disabled", "agents", "agents", "agents", "planner", "agent.md")].map((file) => fs.readFileSync(file, "utf8")), [body("reviewer"), body("planner")]);
+  assert.deepEqual([fs.readdirSync(own.reviewer), fs.lstatSync(path.dirname(own.planner)).isSymbolicLink(), fs.readFileSync(path.join(elsewhere, "agent.md"), "utf8")], [[], true, "---\nname: planner\n---\n\nHow to do something else\n"]);
 });
 
 // Every switch writes every profile, so one subagent's folder must not hold the others up, nor a part of it that can be read
@@ -292,8 +296,8 @@ const over = `over the limit of ${SOURCE_LIMITS.files} files and folders and 100
 const tooLarge = (folder: string) => {
   const file = path.join(folder, "data.bin");
   fs.writeFileSync(file, "");
-  // The file takes no room on most disks.
-  fs.truncateSync(file, SOURCE_LIMITS.bytes + 1);
+  // As large as all of the folder may be, so it is agent.md that takes it over. The file takes no room on most disks.
+  fs.truncateSync(file, SOURCE_LIMITS.bytes);
   return () => fs.rmSync(file);
 };
 const tooMany = (folder: string) => {
@@ -303,7 +307,7 @@ const tooMany = (folder: string) => {
   return () => fs.rmSync(cases, { recursive: true });
 };
 const unchecked: Unchecked[] = [
-  { what: "holds a file larger than a pack may be", why: `data.bin: ${over}`, before: tooLarge },
+  { what: "holds more bytes than a pack may, agent.md included", why: `data.bin: ${over}`, before: tooLarge },
   { what: "holds more files than a pack may", why: `${path.join("cases", path.sep)}: ${over}`, before: tooMany },
   { what: "holds a file that cannot be read", why: `${path.join("notes", "steps.md")}: ${DENIED}`, after: (folder) => denyRead(path.join(folder, "notes", "steps.md")), skip: readsEverything },
   { what: "holds a folder that was closed before the switch", why: `${path.join("notes", path.sep)}: ${DENIED}`, before: (folder) => denyRead(path.join(folder, "notes")), skip: readsEverything },
@@ -325,7 +329,10 @@ for (const { what, why, before, after, skip } of unchecked) {
     fs.writeFileSync(own.reviewer, "---\nname: reviewer\n---\n\nHow to do it anew\n");
     assert.deepEqual(leftOut(switchSkill(false)), line("is"));
     assert.deepEqual([published("pd-daily"), published("pd-review")], [[anew], [anew]]);
-    if (before) assert.deepEqual(leftOut(engine.restore()), line("was"));
+    if (before) {
+      assert.deepEqual(leftOut(engine.restore()), line("was"));
+      assert.deepEqual([fs.readFileSync(own.planner, "utf8"), fs.existsSync(folder)], [body("planner"), false]);
+    }
     undo();
     assert.deepEqual(leftOut(switchSkill(true)), []);
     assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER, anew], [anew]]);

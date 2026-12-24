@@ -386,13 +386,17 @@ function hashWholeSkill(directory: string, known: { file: string; bytes: Buffer 
     const lines = files.sort().map((name) => {
       const hash = createHash("sha256");
       at = path.join(directory, name);
-      if (name === known.file) hash.update(known.bytes);
-      else {
+      if (name === known.file) {
+        spend("bytes", known.bytes.length);
+        hash.update(known.bytes);
+      } else {
         const seen = routeLeaf(at, directory);
         if (!seen) throw new PackdeckError("changed while being read");
-        spend("bytes", Number(seen.size));
+        let rest = Number(seen.size);
+        spend("bytes", rest);
+        // Only as much as was counted: readPlain refuses a file that grew, but not before the read is over.
         readPlain(at, directory, seen, (fd) => {
-          for (let count; (count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0;) hash.update(chunk.subarray(0, count));
+          for (let count; (count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, rest), null)) > 0; rest -= count) hash.update(chunk.subarray(0, count));
         });
       }
       return `${hash.digest("hex")}  ${name}`;
