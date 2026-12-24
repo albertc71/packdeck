@@ -68,7 +68,7 @@ Some organisations limit PowerShell to a mode (Constrained Language Mode) in whi
 
 On an older Node.js with limited PowerShell, Packdeck can still write settings files that inherit all their access rules or give full access to you alone, but it refuses to change files with other custom rules.
 
-Packdeck's private-file checks for saved accounts use only PowerShell commands that the limit allows, with every supported Node.js. So do the two steps that a switch leaves to PowerShell when it moves a folder or a single file to or from `~/.packdeck` on another disk: one looks up what kind of disk a folder goes to, and the other gives the finished copy its place. The desktop app reads your user PATH through PowerShell or, where that is limited, through the `node.exe` that comes with the app, and never writes it to a file.
+Packdeck's private-file checks for saved accounts use only PowerShell commands that the limit allows, with every supported Node.js. So do the three steps that a switch leaves to PowerShell when it moves a folder or a single file to or from `~/.packdeck` on another disk: the first finds out whether Windows keeps something with a file that a copy would lose, the second looks up what kinds of disk a folder moves between, and the last gives the finished copy its place. The desktop app reads your user PATH through PowerShell or, where that is limited, through the `node.exe` that comes with the app, and never writes it to a file.
 
 ## When a Codex plugin counts as Packdeck's
 

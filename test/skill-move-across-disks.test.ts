@@ -15,8 +15,8 @@ import { scratchFolder } from "./scratch-folder.ts";
 import { changeTimes, ignoresCase, onAnotherDisk, withChangeTime } from "./two-disks.ts";
 
 // macOS joins its reports about one name, so Packdeck moves no folder between disks there. The refusal is tested for a
-// subagent.
-const folderTest = process.platform === "darwin" ? test.skip : test;
+// subagent, and tests of a folder that moves are only there where one does.
+const folderTest = (process.platform === "darwin" ? () => {} : test) as typeof test;
 
 function setup(t: TestContext, ...agents: ("claude" | "codex" | "kimi" | "opencode" | "cursor")[]) {
   const root = scratchFolder(t, "packdeck-disks-");
@@ -386,4 +386,18 @@ if (process.platform === "linux") test("All off names each skill it leaves on be
   mock.restore();
   engine.allPacksOff();
   assert.deepEqual([fs.readdirSync(skills), names.map((name) => under(path.join(disabled, "cursor", name)))], [[], [whole, whole]]);
+});
+
+// Intent: the ruling that switching stays possible, "Keep switching with a verified move": a skill's folder is put back by an
+// ordinary copy, so one that a disk does not report every change of can be switched off, and comes back whole.
+if (process.platform === "linux") test("a skill on a disk that does not report every change is switched off and comes back whole", (t) => {
+  const { homes, engine, disabled, skill, skillRoot } = setup(t, "cursor"), skills = skillRoot("cursor"), folder = path.join(skills, "changelog"), parked = path.join(disabled, "cursor", "changelog");
+  skill(folder, "changelog");
+  engine.scan();
+  const { statfsSync } = fs;
+  t.mock.method(fs, "statfsSync", (at: string) => Object.assign(statfsSync(at), at.startsWith(skills) ? { type: 0x65735546 } : {}));
+  engine.allPacksOff();
+  assert.deepEqual([fs.existsSync(folder), under(parked)], [false, whole]);
+  engine.restore();
+  assert.deepEqual([under(folder), fs.existsSync(parked), loadQuarantine(homes.packdeck)], [whole, false, []]);
 });
