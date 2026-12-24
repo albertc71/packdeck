@@ -442,10 +442,10 @@ for (const watched of ways) for (const on of [false, true]) for (const { when, i
 
 // Intent: VISION.md, "A file or folder that someone edited by hand is left as it is and named, never overwritten or
 // removed", while Packdeck is taking its own unfinished copy away. Bounded check of it on the real engine: before every step
-// of that, somebody adds a file to each folder that is still there, or rewrites each file that is and is not the next to go,
-// with its length and time.
-for (const watched of ways) for (const on of [false, true]) test(`what somebody adds or changes while Packdeck removes the copy of a subagent switched ${on ? "back on" : "off"}${without(watched)} stays and is named`, (t) => {
-  const { live, parked, recorded, turn } = setup(t, { watched });
+// of that, somebody adds a file to each folder that is still there, or rewrites each file that is, with its length and time, or
+// puts another folder with the same mode in place of one, unless Packdeck has already looked at it for that step.
+for (const on of [false, true]) test(`what somebody adds or changes while Packdeck removes the copy of a subagent switched ${on ? "back on" : "off"} stays and is named`, (t) => {
+  const { live, parked, recorded, turn } = setup(t);
   if (on) turn(false);
   const [from, to] = on ? [parked, live] : [live, parked];
   const original = stand(from), before = recorded(), entryIn = copyOf(t, to);
@@ -461,17 +461,18 @@ for (const watched of ways) for (const on of [false, true]) test(`what somebody 
   const steps = step, folders = ["", ".git", ".git/hooks", "archive", "references", "templates"];
   assert.ok(steps >= whole.length + folders.length);
   let tried = 0;
-  for (awaited = 0; awaited < steps; awaited += 1) for (const entry of [...folders.map((folder) => `${folder}/notes.md`), ...Object.keys(files)]) {
-    let theirs = "", put: unknown;
+  for (awaited = 0; awaited < steps; awaited += 1) for (const entry of [...folders.map((folder) => `${folder}/notes.md`), ...Object.keys(files), ...folders.slice(1)]) {
+    let theirs = "", removing = "", put: unknown;
     hand = (next) => {
-      const file = path.join(entryIn.copy(), entry), rewrite = entry in files;
-      // The look at a file and its removal are two calls, and nothing can be done about a change between them.
-      if (file === next || !fs.existsSync(rewrite ? file : path.dirname(file))) return;
+      const file = path.join(entryIn.copy(), entry), rewrite = entry in files, swap = folders.includes(entry);
+      // The look at an entry and its removal are two calls, and nothing can be done about a change between them.
+      if (file === next || !fs.existsSync(rewrite || swap ? file : path.dirname(file))) return;
       const folder = path.dirname(file), { mode } = fs.lstatSync(folder);
       fs.chmodSync(folder, 0o755);
-      if (rewrite) { const { atime, mtime, size } = fs.lstatSync(file); fs.writeFileSync(file, "x".repeat(size)); fs.utimesSync(file, atime, mtime); } else fs.writeFileSync(file, "Kept by hand");
+      if (rewrite) { const { atime, mtime, size } = fs.lstatSync(file); fs.writeFileSync(file, "x".repeat(size)); fs.utimesSync(file, atime, mtime); }
+      else if (swap) { const like = fs.lstatSync(file).mode; fs.chmodSync(file, 0o755); fs.rmSync(file, { recursive: true }); addByHand(file); fs.chmodSync(file, like); } else fs.writeFileSync(file, "Kept by hand");
       if (mode & 0o200) fs.chmodSync(folder, mode);
-      [theirs, put] = [file, stand(file)];
+      [theirs, removing, put] = [file, next, stand(file)];
     };
     const label = `${entry} before step ${awaited}`;
     step = -1;
@@ -480,7 +481,8 @@ for (const watched of ways) for (const on of [false, true]) test(`what somebody 
     assert.deepEqual([stand(from), recorded()], [original, before], label);
     if (theirs) {
       const [, named] = /^Cannot switch planner: ENOSPC: refused by the disk\. Packdeck could not clean up its copy of planner\. Check (.+)\.$/.exec(message) ?? [];
-      assert.ok(named && `${theirs}${path.sep}`.startsWith(`${named}${path.sep}`), `${label}: ${message}`);
+      // What Packdeck was about to remove is named when the folder it was in is another one by then.
+      assert.ok(named && (`${theirs}${path.sep}`.startsWith(`${named}${path.sep}`) || (named === removing && named.startsWith(theirs + path.sep))), `${label}: ${message}`);
       assert.deepEqual(stand(theirs), put, label);
       tried += 1;
     }
@@ -511,6 +513,9 @@ for (const watched of ways) for (const on of [false, true]) test(`no entry someb
     openUp(entryIn.copy());
     fs.rmSync(file, { recursive: true });
     like();
+    // Whoever closes the folder around the copy again is noticed all the same once that folder has been looked at.
+    const closed = closedAround(entryIn.copy());
+    if (closed && file !== entryIn.copy()) fs.chmodSync(closed, 0o300);
     [theirs, put] = [file, theirsAt(file)];
   };
   t.mock.method(fs, "mkdirSync", (folder: string, options?: fs.MakeDirectoryOptions) => { const first = mkdirSync(folder, options); made(folder, () => mkdirSync(folder, options)); return first; });

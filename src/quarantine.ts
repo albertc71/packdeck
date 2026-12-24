@@ -323,20 +323,22 @@ function removeMade(copy: string, own: Own, at: (file: string) => void = () => {
     if (confirmMade(file, own).isDirectory()) for (const name of fs.readdirSync(file)) confirmAll(path.join(file, name));
   };
   confirmAll(copy);
-  const entries = [...own.keys()].filter((file) => fs.lstatSync(file, { throwIfNoEntry: false }));
-  for (const file of entries) {
-    at(file);
-    const info = confirmMade(file, own), folder = info.isDirectory();
+  // What is gone by now needs nothing more, and the folder it was in shows whether something else is there instead.
+  const each = (files: string[], step: (file: string, info: fs.BigIntStats) => void) => {
+    for (const file of files) {
+      at(file);
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) step(file, confirmMade(file, own));
+    }
+  };
+  each([...own.keys()], (file, info) => {
+    const folder = info.isDirectory();
     // Windows can refuse to remove a read-only file, and elsewhere a read-only folder gives up nothing.
     const needed = info.isSymbolicLink() ? 0n : process.platform === "win32" ? 0o200n : folder ? 0o700n : 0n;
-    if ((info.mode & needed) !== needed) fs.chmodSync(file, Number(info.mode | needed));
-    if (folder || (info.mode & needed) !== needed) note(own, file, undefined, folder);
-  }
-  for (const file of entries.reverse()) {
-    at(file);
-    if (confirmMade(file, own).isDirectory()) fs.rmdirSync(file);
-    else fs.unlinkSync(file);
-  }
+    const shut = (info.mode & needed) !== needed;
+    if (shut) fs.chmodSync(file, Number(info.mode | needed));
+    if (folder || shut) note(own, file, undefined, folder);
+  });
+  each([...own.keys()].reverse(), (file, info) => info.isDirectory() ? fs.rmdirSync(file) : fs.unlinkSync(file));
 }
 
 // Fills an empty folder with a whole copy of another, or finishes a file's copy, with the modes and times of the original.
