@@ -2,12 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { activeLinkTargets } from "./harness-state.ts";
-import { insideRoot, skillRootMeta } from "./paths.ts";
+import { insideRoot, installedAgentPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
-import { listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
+import { isGone, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
-import type { EntityQuarantineEntry, HarnessId, QuarantineEntry, SkillRecord } from "./types.ts";
+import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
 
 // Directory times and link counts change when a sibling is switched. Keep identity, not contents, for
 // this switch only: a fresh scan of a replacement at the same spelling must not authorize moving it.
@@ -49,6 +49,38 @@ function undoOrReport(cause: unknown, remaining: string, undo: () => void): neve
     throw new AggregateError([cause, failure], `${cause instanceof Error ? cause.message : String(cause)}. ${remaining}`, { cause });
   }
   throw cause;
+}
+
+// Thrown while the skill's folder is untouched and unrecorded, so a switch of several leaves this skill on and goes on.
+export class SkillStaysOnError extends PackdeckError {
+  readonly reasons: string[];
+  constructor(...reasons: string[]) {
+    super(reasons.join(". "));
+    this.reasons = reasons;
+  }
+}
+
+const block = Buffer.allocUnsafe(1 << 20);
+
+// What in a folder cannot be read, and why. It looks at everything a copy takes, .git included, which the skill scan
+// passes over. A link is copied as a link, so nothing behind it is read.
+function unreadableEntries(file: string): { file: string; why: string }[] {
+  try {
+    const info = fs.lstatSync(file);
+    if (info.isSymbolicLink()) return [];
+    if (info.isDirectory()) return fs.readdirSync(file).flatMap((name) => unreadableEntries(path.join(file, name)));
+    // Opening a pipe waits for its other end.
+    if (!info.isFile()) return [{ file, why: "not a plain file" }];
+    const handle = fs.openSync(file, "r");
+    try {
+      while (fs.readSync(handle, block, 0, block.length, null) > 0);
+    } finally {
+      fs.closeSync(handle);
+    }
+    return [];
+  } catch (error) {
+    return isGone(error) ? [] : [{ file, why: (error as NodeJS.ErrnoException).code ?? String(error) }];
+  }
 }
 
 export function quarantineSkill(
@@ -100,9 +132,12 @@ export function quarantineSkill(
   const quarantinePath = path.join(home, "disabled", rootId, rel);
   checkWriteRoute(skill.directory);
   checkWriteRoute(quarantinePath);
-  if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
-    throw new PackdeckError(`Quarantine destination already exists for ${skill.name}: ${quarantinePath}`);
-  }
+  const checkFree = () => {
+    if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
+      throw new SkillStaysOnError(`${quarantinePath} already exists, so Packdeck could not move the skill's folder there`);
+    }
+  };
+  checkFree();
   const raw = isSymlink ? fs.readlinkSync(skill.directory) : undefined;
   const symlinkTarget = raw && !path.isAbsolute(raw) ? path.resolve(path.dirname(skill.directory), raw) : raw;
   const sha256 = hashSkill(skill.directory);
@@ -139,14 +174,30 @@ export function quarantineSkill(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "EXDEV") throw error;
-    // Cross-device fallback: copy first, verify digest, record manifest, and only then remove source.
+    // Cross-device fallback: read everything, copy, verify digest, record manifest, and only then remove source.
+    // The reading comes first to tell a file that cannot be read, which leaves only this skill on, from a copy that
+    // cannot be written, which stops the switch.
+    const [unreadable, ...others] = unreadableEntries(skill.directory);
+    if (unreadable) {
+      pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
+      const more = others.length ? ` and ${others.length} more` : "";
+      throw new SkillStaysOnError(`Packdeck could not read ${unreadable.file} (${unreadable.why})${more}, so it could not copy the skill's folder to ${path.join(home, "disabled")}, which is on another disk`);
+    }
     checkWriteRoute(quarantinePath);
+    checkFree();
     confirm();
-    fs.cpSync(skill.directory, quarantinePath, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
-    const copy = switchRoutes(quarantinePath);
-    const confirmCopy = () => copy.confirm(quarantinePath, skill.name, "folder");
+    let copy: ReturnType<typeof switchRoutes> | undefined;
+    const confirmCopy = () => copy?.confirm(quarantinePath, skill.name, "folder");
     let recorded = false;
     try {
+      try {
+        // The filter keeps Node from copying folders in C++, where on some versions, such as 22.18, a folder it cannot
+        // create ends the whole process instead of throwing, so nothing would be undone.
+        fs.cpSync(skill.directory, quarantinePath, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true, filter: () => true });
+      } finally {
+        // A copy that stopped part way, as on a full disk, is removed below like one that does not match.
+        if (fs.existsSync(quarantinePath)) copy = switchRoutes(quarantinePath);
+      }
       if (!sha256 || hashSkill(quarantinePath) !== sha256) {
         throw new PackdeckError(`Quarantine copy verification failed for ${skill.name}; original folder left intact`);
       }
@@ -159,6 +210,7 @@ export function quarantineSkill(
         if (recorded) saveQuarantine(home, manifest);
         confirmCopy();
         removeTree(quarantinePath, true, confirmCopy);
+        pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
       });
     }
     let firstFailure: unknown;
@@ -358,6 +410,39 @@ export interface QuarantineEntityInput {
   metadata?: EntityQuarantineEntry["metadata"];
 }
 
+// Where a switch moves a hook, subagent or command file to; null for a relative path that names nothing.
+function movedPlace(home: string, entityKind: EntityQuarantineEntry["entityKind"], rootId: string, relativePath: string): string | null {
+  const bucket = entityKind === "hook" ? "hooks" : entityKind === "command" ? "commands" : "agents";
+  const safeRel = relativePath.replace(/^[\\/]+/, "").split(/[\\/]+/).filter((part) => part && part !== "." && part !== "..").join(path.sep);
+  return safeRel ? path.join(home, "disabled", bucket, rootId, safeRel) : null;
+}
+
+export const AGENT_PATH_REFUSED = "its path is outside allowed agent folders, linked, or not a plain markdown file";
+
+// The file a saved profile reads one of the person's own subagents from: the one in its agent's folder or, while the
+// subagent is switched off, the one Packdeck moved away. why says what to tell the person when there is neither.
+export function profileAgentFile(home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[]): { file: string } | { why: string } {
+  const place = installedAgentPlace(homes, packId, relativePath, allowRoots);
+  if (!place) return { why: AGENT_PATH_REFUSED };
+  if (routeLeaf(place.file, place.root)?.isFile()) return { file: place.file };
+  // A link, a folder or something Packdeck cannot look at is there instead, so the switch is not why the file is missing.
+  if (!missingPlainly(place.file, place.root)) return { why: AGENT_PATH_REFUSED };
+  let entry: EntityQuarantineEntry | undefined;
+  try {
+    // A subagent kept as a folder is recorded by that folder, and the profile names the agent.md in it.
+    entry = loadEntityQuarantine(home).find((item) => item.entityKind === "agent" && item.originalPath === (item.isDirectory ? path.dirname(place.file) : place.file));
+  } catch (error) {
+    // Thrown on, this would stop every switch of a profile, and Restore before it puts anything back.
+    return { why: `it is not in its folder, and Packdeck could not read its record of switched-off files (${error instanceof Error ? error.message : String(error)})` };
+  }
+  if (!entry) return { why: AGENT_PATH_REFUSED };
+  // Worked out again and not taken from the record, which an edit could point at another file and which may spell home in
+  // another way than Restore does.
+  const file = movedPlace(home, "agent", packId.slice("installed:".length), path.relative(place.root, place.file));
+  if (file && routeLeaf(file, path.join(home, "disabled"))?.isFile()) return { file };
+  return { why: `it is switched off, and Packdeck has no plain copy of its file at ${file}` };
+}
+
 export function quarantineEntity(
   home: string,
   input: QuarantineEntityInput,
@@ -394,10 +479,8 @@ export function quarantineEntity(
     }
   };
 
-  const bucket = input.entityKind === "hook" ? "hooks" : input.entityKind === "command" ? "commands" : "agents";
-  const safeRel = input.relativePath.replace(/^[\\/]+/, "").split(/[\\/]+/).filter((part) => part && part !== "." && part !== "..").join(path.sep);
-  if (!safeRel) throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`);
-  const quarantinePath = path.join(home, "disabled", bucket, input.rootId, safeRel);
+  const quarantinePath = movedPlace(home, input.entityKind, input.rootId, input.relativePath);
+  if (!quarantinePath) throw new PackdeckError(`Cannot quarantine ${input.name}: invalid relative path`);
   checkWriteRoute(target);
   checkWriteRoute(quarantinePath);
   if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
