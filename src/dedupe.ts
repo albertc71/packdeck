@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
+import { SCRIPT } from "./checks.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
@@ -27,6 +28,8 @@ export interface CanonicalIdentity {
   sha256: string;
   // Beside the identity of the script a hook starts, the identity of the words that start it.
   asWritten?: string;
+  // The name of the program one of the person's own hooks starts, where the file may be one of many alike.
+  program?: string;
   isSymlink: boolean;
   symlinkTarget?: string;
 }
@@ -326,9 +329,11 @@ function filesSignature(files: ReadonlyArray<{ rel: string; real: string }>): st
 }
 
 // A file a hook starts directly may be a copy of a pack's script, which its bytes tell, or an installed program, which
-// its path tells: one file can be many programs, and Packdeck writes a program by the path it found.
+// its path tells: one file can be many programs, and Packdeck writes a program by the path it found. Between two of the
+// person's own hooks the name alone tells two programs apart, since a second folder may hold a copy of one script.
 export function sameContent(left: CanonicalIdentity, right: CanonicalIdentity): boolean {
-  return left.sha256 === right.sha256 || (left.asWritten ?? left.sha256) === (right.asWritten ?? right.sha256);
+  const twoPrograms = left.program !== undefined && right.program !== undefined && left.program !== right.program;
+  return !twoPrograms && (left.sha256 === right.sha256 || (left.asWritten ?? left.sha256) === (right.asWritten ?? right.sha256));
 }
 
 function sameContentIn(harness: HarnessId, left: DedupeItem, right: DedupeItem): boolean {
@@ -1485,13 +1490,23 @@ function extractHooksFromObject(
   }
 }
 
+type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; program?: string };
+
+// The name of a file started directly, unless its ending says it is a script, which is the same script under any name.
+// pyenv and rbenv write one shim under every program's name, and pyenv-win a .bat file, which Windows starts as a program.
+function programName(file: string): string | undefined {
+  const name = path.basename(file);
+  if (SCRIPT.test(name) && !/\.(?:bat|cmd)$/i.test(name)) return undefined;
+  return process.platform === "win32" ? name.toLowerCase() : name;
+}
+
 // baseDir is null for words that start only an installed program or a full path, where a bare name is never a file.
 // within is the folder of the plugin that holds the hook, whose hooks start its own scripts or installed programs.
 export function resolveLocalScriptBytesFromTokens(
   tokens: readonly string[],
   baseDir: string | null,
   within?: string,
-): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
+): LocalScript | null {
   if (tokens.length === 0) return null;
   const hasInterpreter = tokens.length >= 2 && isInterpreterName(tokens[0]);
   const scriptIndex = hasInterpreter ? 1 : 0;
@@ -1506,7 +1521,7 @@ export function resolveLocalScriptBytesFromTokens(
     const bytes = fs.readFileSync(resolved);
     const argv = tokens.slice(scriptIndex + 1);
     const launcher = hasInterpreter ? normalizeLauncher([tokens[0]]) : [];
-    return { bytes, args: argv.join(" "), argv, launcher };
+    return { bytes, args: argv.join(" "), argv, launcher, program: hasInterpreter || within !== undefined ? undefined : programName(resolved) };
   } catch {
     return null;
   }
@@ -1518,7 +1533,7 @@ export function resolveLocalScriptBytes(
   command: string,
   baseDir: string | null,
   options?: { posixBlanks?: boolean; within?: string },
-): { bytes: Buffer; args: string; argv: string[]; launcher: string[] } | null {
+): LocalScript | null {
   // In POSIX mode, avoid .trim() so leading or trailing non-blank spaces such as U+00A0 stay part of their argument.
   const input = options?.posixBlanks ? command : command.trim();
   return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
@@ -1551,7 +1566,7 @@ export function writtenHookIdentity(
     : hook.argv
       ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
       : resolveLocalScriptBytes(target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within });
-  return comparableHookIdentity(
+  const identity = comparableHookIdentity(
     hook.event,
     hook.matcher,
     hook.hookType,
@@ -1563,6 +1578,7 @@ export function writtenHookIdentity(
     hook.argv,
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
+  return script?.program === undefined ? identity : { ...identity, program: script.program };
 }
 
 function scanAgentDirectory(

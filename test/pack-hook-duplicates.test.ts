@@ -84,17 +84,18 @@ function open(t: TestContext, name = "First $& Last", windows?: (home: string) =
   };
 }
 
-test("bounded check: a pack's hook is a duplicate exactly when Claude Code's settings run the same script with the same arguments on the same event and matcher (294 pairs)", (t) => {
-  const node = { file: "check.mjs", text: "process.exit(0);\n" }, shell = { file: "check.sh", text: "#!/usr/bin/env sh\nexit 0\n" };
+test("bounded check: a pack's hook is a duplicate exactly when Claude Code's settings run the same script with the same arguments on the same event and matcher, whatever name the copy has (448 pairs)", (t) => {
+  const node = { file: "check.mjs", text: "process.exit(0);\n" }, shell = { file: "check.sh", text: "#!/usr/bin/env sh\nexit 0\n" }, bare = { ...shell, file: "check" };
   // The words a pack starts its script with, and the two ways a person's settings may start their copy of it.
-  const starts = [{ ...node, pack: "node ", own: ["node ", "/usr/bin/node "] }, { ...shell, pack: "sh ", own: ["sh ", ""] }, { ...shell, pack: "", own: ["", "sh "] }];
+  const starts = [{ ...node, pack: "node ", own: ["node ", "/usr/bin/node "] }, { ...shell, pack: "sh ", own: ["sh ", ""] }, { ...shell, pack: "", own: ["", "sh "] }, { ...bare, pack: "", own: ["", "sh "] }];
   const spellings = [(file: string) => `"${ROOT}/${file}"`, (file: string) => `"${ROOT}"/${file}`, (file: string) => `${ROOT}/${file}`];
   const folders = ["", "scripts/", "my scripts/"];
   const hooks = starts.flatMap((start) => folders.flatMap((folder) =>
     spellings.slice(0, folder.includes(" ") ? 1 : undefined).map((spell) => ({ ...start, command: `${start.pack}${spell(`${folder}${start.file}`)} --branch "release 1"` }))));
-  const pairs: Record<string, { duplicate: boolean; event?: string; matcher?: string; words?: string; other?: true }> = {
+  const pairs: Record<string, { duplicate: boolean; event?: string; matcher?: string; words?: string; copy?: string }> = {
     "the same hook": { duplicate: true },
-    "a script with other bytes": { duplicate: false, other: true },
+    "a copy under another name": { duplicate: true, copy: "copied-" },
+    "a script with other bytes": { duplicate: false, copy: "other-" },
     "no arguments": { duplicate: false, words: "" },
     "one argument more": { duplicate: false, words: ' --branch "release 1" --force' },
     "another argument": { duplicate: false, words: ' --branch "release 2"' },
@@ -102,13 +103,13 @@ test("bounded check: a pack's hook is a duplicate exactly when Claude Code's set
     "another matcher": { duplicate: false, matcher: "Other" },
   };
   const { homes, add, allowAll, list } = open(t);
-  add("guard", hooks.map(({ command }, index) => ({ matcher: `Tool${index}`, command })), Object.fromEntries([node, shell].flatMap(({ file, text }) => folders.map((folder) => [`${folder}${file}`, text]))));
-  for (const { file, text } of [node, shell]) {
-    write(path.join(homes.claude, "hooks", file), text);
+  add("guard", hooks.map(({ command }, index) => ({ matcher: `Tool${index}`, command })), Object.fromEntries([node, shell, bare].flatMap(({ file, text }) => folders.map((folder) => [`${folder}${file}`, text]))));
+  for (const { file, text } of [node, shell, bare]) {
+    for (const copy of ["", "copied-"]) write(path.join(homes.claude, "hooks", `${copy}${file}`), text);
     write(path.join(homes.claude, "hooks", `other-${file}`), `${text}\n`);
   }
-  const settings = ({ event, matcher = "", words = ' --branch "release 1"', other }: (typeof pairs)[string], way: number) => write(path.join(homes.claude, "settings.json"), declared(hooks.map(({ file, own }, index) =>
-    ({ event, matcher: `${matcher}Tool${index}`, command: `${own[way]}"${path.join(homes.claude, "hooks", `${other ? "other-" : ""}${file}`)}"${words}` }))));
+  const settings = ({ event, matcher = "", words = ' --branch "release 1"', copy = "" }: (typeof pairs)[string], way: number) => write(path.join(homes.claude, "settings.json"), declared(hooks.map(({ file, own }, index) =>
+    ({ event, matcher: `${matcher}Tool${index}`, command: `${own[way]}"${path.join(homes.claude, "hooks", `${copy}${file}`)}"${words}` }))));
   settings(pairs["the same hook"], 0);
   assert.deepEqual(new Set(list("library").map((hook) => `${hook.approvalStatus} ${hook.duplicateStatus.status}`)), new Set(["needs-yes unique"]));
   allowAll();
@@ -124,7 +125,7 @@ test("bounded check: a pack's hook is a duplicate exactly when Claude Code's set
     }
     assert.deepEqual(new Set(mine.map((hook) => hook.duplicateStatus.status)), new Set(["unique"]), `the settings hooks, ${name}`);
   }
-  assert.equal(checked, 294);
+  assert.equal(checked, 448);
 });
 
 test("bounded check: a pack's hook reads as running twice only for the agents given a plugin that holds it (4 agents' settings, 5 moments)", (t) => {
@@ -442,6 +443,70 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
   assert.deepEqual([list("installed").map((hook) => hook.duplicateStatus.status), reported()], [["unique", "unique"], []]);
 });
 
+// Intent: two of a person's own hooks that start two different installed programs by full path are not called duplicates, in
+// the Hooks list or packdeck dedupe, even when both files are byte for byte the same, while two copies of one script still
+// are. Rule: on one event and matcher, with the same arguments, they are one hook exactly when they start one program or
+// copies of one script. The shims are what pyenv and pyenv-win write, one text under every program's name.
+test("bounded check: two hooks of a person's own are one hook exactly when they start one program or copies of one script (55 pairs of files, 5 pairs of settings, 4 spellings, 3 changes, 2 arguments)", (t) => {
+  const shim = '#!/usr/bin/env bash\nset -e\n[ -n "$PYENV_DEBUG" ] && set -x\n\nprogram="${0##*/}"\n\nexport PYENV_ROOT="/opt/pyenv"\nexec "/opt/pyenv/libexec/pyenv" exec "$program" "$@"\n';
+  const batch = "@echo off\r\nchcp 1250 > NUL\r\ncall pyenv exec %~n0 %*\r\n", script = "#!/bin/sh\nexit 0\n";
+  const files: { at: string; text: string; is: string }[] = [
+    { at: "pyenv/shims/black", text: shim, is: "black" }, { at: "pyenv/shims/isort", text: shim, is: "isort" },
+    { at: "pyenv/shims/black.bat", text: batch, is: "black on Windows" }, { at: "pyenv/shims/isort.bat", text: batch, is: "isort on Windows" },
+    { at: "my hooks/guard", text: script, is: "guard" }, { at: "team hooks/guard", text: script, is: "guard" },
+    { at: "my hooks/guard.sh", text: script, is: "guard" }, { at: "team hooks/guard.sh", text: script, is: "guard" }, { at: "my hooks/guard copy.sh", text: script, is: "guard" },
+    { at: "my hooks/other.sh", text: `${script}\n`, is: "other" },
+  ];
+  const pairs = files.flatMap((left, index) => files.slice(index).map((right) => ({ left, right, same: left.is === right.is }))).map((pair, index) => ({ ...pair, matcher: `Tool${index}` }));
+  type Entry = { event?: string; matcher: string; command: string; args?: string[] };
+  const { home, homes, panel } = open(t, "First Last");
+  for (const { at, text } of files) write(path.join(home, at), text);
+  fs.symlinkSync(home, path.join(home, "linked"), "junction");
+  const full = (at: string) => `"${path.join(home, at)}"`;
+  type Spell = (at: string, argument: string) => Pick<Entry, "command" | "args">;
+  const spellings: Record<string, Spell> = {
+    "full path": (at, argument) => ({ command: `${full(at)} ${argument}` }), "linked folder": (at, argument) => ({ command: `${full(`linked/${at}`)} ${argument}` }),
+    ...(process.platform === "win32" ? { capitals: ((at, argument) => ({ command: `${full(at).toUpperCase()} ${argument}` })) satisfies Spell }
+      : { "~": ((at, argument) => ({ command: `~/"${at}" ${argument}` })) satisfies Spell }),
+    "args list": (at, argument) => ({ command: path.join(home, at), args: [argument] }),
+  };
+  const changes: Record<string, (entry: Entry) => Entry> = {
+    "one more argument": (entry) => ({ ...entry, command: `${entry.command} --fast` }), "another matcher": (entry) => ({ ...entry, matcher: `Other${entry.matcher}` }), "another event": (entry) => ({ ...entry, event: "PostToolUse" }),
+  };
+  // Only a shell fills in $FILE, so Packdeck has no words to compare a command that holds it by. No shell reads an args list.
+  type Right = [name: string, argument: string, entry: (at: string, matcher: string) => Entry, alike: boolean];
+  const rights = ["--quiet", '"$FILE"'].flatMap((argument): Right[] => [
+    ...Object.entries(spellings).filter(([name]) => name !== "args list" || argument === "--quiet").map(([name, spell]): Right => [name, argument, (at, matcher) => ({ matcher, ...spell(at, argument) }), true]),
+    ...Object.entries(changes).map(([name, change]): Right => [name, argument, (at, matcher) => change({ matcher, ...spellings["full path"](at, argument) }), false]),
+  ]);
+  const own = { claude: path.join(homes.claude, "settings.json"), codex: path.join(homes.codex, "hooks.json"), antigravity: path.join(homes.gemini, "hooks.json"), grok: path.join(homes.grok, "config.toml") };
+  // Where the two hooks are, and the agents that read both.
+  const places: { left: Agent; right: Agent; runs: Agent[] }[] = [
+    { left: "claude", right: "claude", runs: ["claude", "grok"] }, { left: "codex", right: "codex", runs: ["codex"] }, { left: "antigravity", right: "antigravity", runs: ["antigravity"] },
+    { left: "grok", right: "grok", runs: ["grok"] }, { left: "claude", right: "grok", runs: ["grok"] },
+  ];
+  const settings = (agent: Agent, entries: Entry[]) => write(own[agent], agent === "grok"
+    ? entries.map(({ event = "PreToolUse", matcher, command, args }) => `[[hooks.${event}]]\nmatcher = "${matcher}"\ncommand = ${JSON.stringify(command)}\n${args ? `args = ${JSON.stringify(args)}\n` : ""}`).join("\n")
+    : JSON.stringify({ hooks: Object.fromEntries(["PreToolUse", "PostToolUse"].map((on) => [on, entries.filter(({ event = "PreToolUse" }) => event === on).map(({ matcher, command, args }) => ({ matcher, hooks: [{ type: "command", command, args }] }))])) }));
+  for (const { left, right, runs } of places) {
+    for (const [name, argument, entry, alike] of rights) {
+      const lefts = pairs.map(({ left: { at }, matcher }): Entry => ({ matcher, ...spellings["full path"](at, argument) })), others = pairs.map(({ right: { at }, matcher }) => entry(at, matcher));
+      if (left === right) settings(left, [...lefts, ...others]);
+      else {
+        settings(left, lefts);
+        settings(right, others);
+      }
+      const where = `${left}'s and ${right}'s settings, both with ${argument}, the second hook with ${name}`, same = pairs.filter((pair) => alike && pair.same).map(({ matcher }) => matcher);
+      const listed = panel["packdeck.hooks.list"]({});
+      assert.equal(listed.length, 2 * pairs.length, where);
+      assert.deepEqual(listed.filter(({ duplicateStatus }) => duplicateStatus.status !== "unique").map(({ matcher, duplicateStatus: { status, harnesses } }) => `${matcher} ${status} ${harnesses}`).sort(),
+        same.flatMap((matcher) => Array(2).fill(`${matcher} active-duplicate ${runs}`)).sort(), `the Hooks list: ${where}`);
+      assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.map(({ harness, name }) => `${harness} ${name.split(":")[1]}`).sort(), runs.flatMap((agent) => same.map((matcher) => `${agent} ${matcher}`)).sort(), `packdeck dedupe: ${where}`);
+    }
+    for (const agent of new Set([left, right])) fs.rmSync(own[agent]);
+  }
+});
+
 // Intent: saved hook ids do not change. Saved tags and command line references hold them, so each is typed here as an
 // earlier version gave it.
 test("a settings hook keeps its id for each spelling of its program, its words and every tool", (t) => {
@@ -663,7 +728,7 @@ test("a skill and a subagent in two switched-on profiles are listed for the agen
   assert.deepEqual(listed(), ["antigravity agent", "antigravity skill", ...given]);
 });
 
-test("packdeck dedupe --verify-grok pairs a plugin's hooks with a settings hook that names the installed program and with a hook file of the person's own that runs the same script", (t) => {
+test("packdeck dedupe --verify-grok pairs a plugin's hooks with a settings hook that names the installed program and with a hook file of the person's own that runs the same script, but no two of the person's own hooks that start different programs", (t) => {
   const { root, home, bin, homes, add, allowAll, profileOn } = open(t);
   const script = "exit 0\n", own = path.join(home, "my hooks", "check.sh"), mine = path.join(homes.grok, "hooks", "mine.json");
   add("guard", [{ matcher: "Bash", command: "echo hi" }, { matcher: "Grep", command: `sh "${ROOT}/check.sh"` }], { "check.sh": script });
@@ -680,6 +745,8 @@ test("packdeck dedupe --verify-grok pairs a plugin's hooks with a settings hook 
         { event: "pre_tool_use", matcher: "Bash", hookType: "command", target: `${program} hi`, source: { type: "user", path: homes.claude } },
         { event: "(plugin)", matcher: null, hookType: "file", target: path.join(plugin, "hooks", "hooks.json"), source: { type: "plugin", plugin_name: "pd-work" } },
         { event: "(file)", matcher: null, hookType: "file", target: mine, source: { type: "user", path: homes.grok } },
+        // Two installed programs with the same bytes.
+        ...["echo", "true"].map((name) => ({ event: "pre_tool_use", matcher: "Edit", hookType: "command", target: `"${installed(bin, name)}" hi`, source: { type: "user", path: homes.claude } })),
       ],
       plugins: [{ name: "pd-work", enabled: true, path: plugin }],
     }));
