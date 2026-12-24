@@ -3,15 +3,20 @@
 // the profile's .codex-plugin/plugin.json as one that points an agent elsewhere until some other switch wrote the plugin
 // again. The same report asks that a Codex manifest which names no hooks file stays named where Codex would fall back to
 // Claude Code's.
+// A later report: after Codex could not install the profile again, its old copy still ran the hook beside the person's own,
+// while packdeck hooks, the app's Hooks page and packdeck dedupe --check judged by the plugin Packdeck wrote and said it ran
+// once. All three must judge by the copy Codex runs.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { CommandRunner } from "../src/types.ts";
 import { installStandIns } from "./agent-env.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 installStandIns("node", "sh");
@@ -66,8 +71,22 @@ function setup(t: TestContext) {
   ];
   // What packdeck parts says of the copies beyond the parts of the pack itself, by what it is.
   const named = () => Object.fromEntries(engine.parts().flatMap((item) => (item.kind === "unknown" && "activeIn" in item && item.activeIn ? [[item.id, [...item.activeIn].sort()]] : [])));
-  return { homes, engine, settings, ids, plugin, cache, codex, given, named };
+  // What packdeck hooks and the Hooks page say of the person's own Codex hook, unless it is off, and of the pack's, then the
+  // duplicates packdeck dedupe --check lists for Codex, a skill by its name.
+  const reported = () => {
+    const hooks = engine.hooks();
+    const { activeDuplicates } = engine.dedupe();
+    return {
+      own: hooks.find((hook) => hook.sourceFile === settings.codex && !hook.stashed)?.duplicateStatus.status ?? "off",
+      pack: hooks.find((hook) => hook.id === part.id)!.duplicateStatus.status,
+      dedupe: activeDuplicates.filter(({ harness }) => harness === "codex").map(({ kind, name }) => (kind === "hook" ? kind : name)),
+    };
+  };
+  return { homes, engine, settings, ids, plugin, cache, codex, given, named, reported };
 }
+
+const TWICE = { own: "active-duplicate", pack: "active-duplicate", dedupe: ["hook"] };
+const ONCE = { own: "unique", pack: "inactive-duplicate", dedupe: [] };
 
 const STRAY = "a plugin manifest that points an agent elsewhere than Packdeck writes";
 // Each way the person's own two copies can be on.
@@ -175,6 +194,115 @@ test("when Codex cannot install the profile again, switching your own hook on re
   codex.fails = false;
   engine.on("Work");
   assert.deepEqual([given(codex.copy), named()], [[], {}]);
+});
+
+// Bounded check of one rule on the real engine: the hooks list and the duplicate check say that Codex runs the hook twice
+// exactly when the person's own copy is on, the profile is on, and the copy Codex holds has the hook, or Packdeck's own
+// plugin does where Codex holds no copy. Every combination of the two switches, that plugin and Codex's copy is tried.
+test("Codex is said to run a hook twice exactly when your own copy, the profile and the copy Codex holds all give it one", (t) => {
+  const { homes, engine, settings, ids, plugin, codex, given, reported } = setup(t);
+  engine.on("Work");
+  engine.toggleHook(ids.claude, false);
+  const own = fs.readFileSync(settings.codex);
+  const kept = { without: path.join(homes.codex, "..", "without"), with: path.join(homes.codex, "..", "with") };
+  fs.cpSync(plugin, kept.without, { recursive: true });
+  engine.toggleHook(ids.codex, false);
+  fs.cpSync(plugin, kept.with, { recursive: true });
+  const off = fs.readFileSync(settings.codex);
+  assert.deepEqual([given(kept.without), given(kept.with)], [["claude"], ["claude", "codex"]]);
+
+  let states = 0;
+  for (const profile of [true, false]) {
+    if (profile) engine.on("Work");
+    else engine.off("Work");
+    for (const offered of ["without", "with"] as const) for (const copy of ["without", "with", "none"] as const) for (const on of [true, false]) {
+      for (const [folder, held] of [[plugin, offered], [path.dirname(codex.copy), "none"], [codex.copy, copy]] as const) {
+        fs.rmSync(folder, { recursive: true, force: true });
+        if (held !== "none") fs.cpSync(kept[held], folder, { recursive: true });
+      }
+      fs.writeFileSync(settings.codex, on ? own : off);
+      const runs = copy === "none" ? offered : copy;
+      assert.deepEqual(reported(), !on ? { own: "off", pack: "unique", dedupe: [] } : profile && runs === "with" ? TWICE : ONCE, JSON.stringify({ profile, offered, copy, on }));
+      states += 1;
+    }
+  }
+  assert.equal(states, 24);
+});
+
+test("a hook Codex's old copy runs twice stays reported until Codex installs the profile again", (t) => {
+  const { engine, ids, codex, reported } = setup(t);
+  engine.on("Work");
+  engine.toggleHook(ids.codex, false);
+  codex.fails = true;
+  engine.toggleHook(ids.codex, true);
+  assert.deepEqual(reported(), TWICE);
+  const { activeDuplicates, zeroActiveDuplicates } = engine.dedupe();
+  assert.equal(zeroActiveDuplicates, false);
+  assert.match(activeDuplicates[0].detail!, /^The copy of pd-work installed in Codex still carries hook .* while Codex also loads it from codex; run packdeck dedupe --fix to install the plugin again$/);
+
+  engine.dedupe({ fix: true });
+  assert.deepEqual(reported(), TWICE, "while the install still fails");
+  codex.fails = false;
+  engine.dedupe({ fix: true });
+  assert.deepEqual(reported(), ONCE, "once Codex has the new copy");
+});
+
+// The later report left the same case for a skill unchecked.
+test("a skill in the old copy Codex still runs is listed as a duplicate once you have the same skill yourself", (t) => {
+  const { homes, engine, plugin, codex, reported } = setup(t);
+  engine.on("Work");
+  codex.fails = true;
+  const [skill] = fs.readdirSync(path.join(plugin, "skills")).sort();
+  fs.cpSync(path.join(plugin, "skills", skill), path.join(homes.codex, "skills", skill), { recursive: true });
+  engine.on("Work");
+  assert.equal(fs.existsSync(path.join(plugin, "skills", skill)), false, "Packdeck's plugin leaves the skill out");
+  assert.deepEqual(reported().dedupe, [skill]);
+});
+
+// Codex 0.179 picks these copies: its own list of the hooks it loads gave each answer below.
+test("of several copies Codex keeps, the one it runs decides", (t) => {
+  const { engine, ids, plugin, cache, reported } = setup(t);
+  engine.on("Work");
+  const without = path.join(cache, "..", "without"), withHook = path.join(cache, "..", "with");
+  fs.cpSync(plugin, without, { recursive: true });
+  engine.toggleHook(ids.codex, false);
+  fs.cpSync(plugin, withHook, { recursive: true });
+  engine.toggleHook(ids.codex, true);
+  const cases: [copies: Record<string, string>, runs: "with" | "without"][] = [
+    [{ "0.0.0-h0a": without, "0.0.0-h9f": withHook }, "with"],
+    [{ "0.0.0-h0a": withHook, "0.0.0-h9f": without }, "without"],
+    [{ "0.0.0-h9f": without, "0.0.0-ha0": withHook }, "with"],
+    [{ local: withHook, zz: without }, "with"],
+    [{ "0.0.0-h0a": without, "not a version": withHook }, "without"],
+  ];
+  for (const [copies, runs] of cases) {
+    fs.rmSync(cache, { recursive: true, force: true });
+    for (const [name, from] of Object.entries(copies)) fs.cpSync(from, path.join(cache, name), { recursive: true });
+    fs.symlinkSync(runs === "with" ? without : withHook, path.join(cache, "zzz-link"), process.platform === "win32" ? "junction" : "dir");
+    fs.writeFileSync(path.join(cache, "zzz-file"), "");
+    assert.deepEqual(reported(), runs === "with" ? TWICE : ONCE, Object.keys(copies).join(", "));
+  }
+});
+
+// VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so." The app's
+// window asks for the duplicate check each time it opens.
+test("a folder Packdeck cannot open in Codex's cache is named, and neither the hooks list nor the duplicate check stops at it", { skip: readsEverything }, (t) => {
+  const { homes, engine, cache, codex } = setup(t);
+  engine.on("Work");
+  const unread = (closed: string) => {
+    const open = denyRead(closed);
+    try {
+      const { hooks, dedupe } = createPanelRequests(engine)["packdeck.snapshot"]();
+      assert.ok(hooks.length > 0);
+      return dedupe.warnings.filter(({ code }) => code === "unreadable-path").map((warning) => warning.path);
+    } finally {
+      open();
+    }
+  };
+  assert.deepEqual(unread(cache), [cache]);
+  // Windows lets a path pass through a folder it may not list.
+  if (process.platform !== "win32") assert.deepEqual(unread(codex.copy), [codex.copy]);
+  assert.deepEqual(unread(homes.codex).filter((folder) => folder.startsWith(cache)), [], "with all of Codex's folder closed, its cache is not named beside it");
 });
 
 // VISION.md: a switch that fails part way is undone, or its error names each copy that still holds the change.
