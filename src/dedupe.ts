@@ -365,6 +365,12 @@ function unquoteShellWord(word: string): string {
   return word.replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? "");
 }
 
+// A generated plugin holds an apostrophe inside a quoted word as '\'', which the readers here take for shell syntax, so a
+// hook is compared with it respelled as '"'"'. No other \' is, since on Windows that \ can end a folder's name.
+function plainApostrophes(command: string): string {
+  return command.replace(/\\[^]|"(?:[^"\\]|\\[^])*"|'[^']*'(?:\\''[^']*')*/g, (part) => (part.startsWith("'") ? part.replaceAll("'\\''", `'"'"'`) : part));
+}
+
 const SHELL_KEYWORDS = new Set([
   "if",
   "then",
@@ -1571,7 +1577,7 @@ export function writtenHookIdentity(
   baseDir: string | null,
   options?: { within?: string; anyLauncher?: boolean; home?: HomeReader | null },
 ): CanonicalIdentity {
-  const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
+  const target = hook.hookType === "command" ? homeWrittenOut(plainApostrophes(hook.target), options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
   const script = hook.hookType !== "command"
     ? null
     : hook.argv
@@ -2162,7 +2168,7 @@ export function buildProfileItems(
             hook.event ?? "",
             entry?.matcher ?? "",
             hookType,
-            target,
+            plainApostrophes(target),
             null,
             scriptBytes,
             scriptArgs,

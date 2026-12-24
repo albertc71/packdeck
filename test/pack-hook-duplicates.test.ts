@@ -251,7 +251,7 @@ test("bounded check: a settings hook that names its script through the home fold
 // hook that runs twice is better than one that never runs. Rule: it is left out exactly when the hook's shell is known to
 // start the script: Git Bash when it is installed and nothing names another home folder, or PowerShell when the hook asks
 // for it. Grok Build reads the same settings in a shell of its own.
-test("bounded check: on Windows a pack's hook is left out for Claude Code alone, and only where the shell its settings hook gets starts that script (16 setups, 4 shell settings, 12 commands)", (t) => {
+test("bounded check: on Windows a pack's hook is left out for Claude Code alone, and only where the shell its settings hook gets starts that script (17 setups, 4 shell settings, 12 commands)", (t) => {
   const at = ".claude/hooks/check.mjs", back = at.replaceAll("/", "\\"), script = 'console.log(["ran", ...process.argv.slice(2)].join(" "));\n';
   // Whether Git Bash starts the script, then whether Windows PowerShell does, in a home whose name holds a space.
   const commands: [command: string, bash: boolean, powershell: boolean, words?: string][] = [
@@ -270,7 +270,7 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
     return { HOMEDRIVE: drive || "/", HOMEPATH: home.slice(drive.length || 1), UserProfile: home };
   };
   // The variables beside the account's own, and the shells Packdeck can then tell will read the home folder.
-  const setups: { name: string; env?: Record<string, string>; settings?: Record<string, string>; local?: Record<string, string>; bash?: false; powershell?: false }[] = [
+  const setups: { name: string; env?: Record<string, string>; settings?: Record<string, string>; local?: Record<string, string>; fromHere?: true; bash?: false; powershell?: false }[] = [
     { name: "Git for Windows on PATH", env: { Path: [path.join(root, "bin"), full].join(path.delimiter) } },
     { name: "Packdeck started from Git Bash", env: { PATH: [path.join(root, "Git", "mingw64", "bin"), full].join(path.delimiter), HOME: "" } },
     { name: "Git Bash named in the environment", env: { CLAUDE_CODE_GIT_BASH_PATH: bash } },
@@ -286,6 +286,7 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
     { name: "another HOME", env: { PATH: full, HOME: root }, bash: false, powershell: false },
     { name: "another HOMEPATH", env: { PATH: full, HOMEPATH: own(root).HOMEPATH }, bash: false, powershell: false },
     { name: "another HOME in the local settings", env: { PATH: full }, local: { HOME: root }, bash: false, powershell: false },
+    { name: "a HOME that names the folder only from here", env: { PATH: full }, fromHere: true, bash: false, powershell: false },
     { name: "no home folder named", env: { PATH: full, HOMEPATH: "", USERPROFILE: "" }, bash: false, powershell: false },
   ];
   const shells = [undefined, "bash", "powershell", "zsh"];
@@ -298,6 +299,7 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
     const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t, "First Last", (home) => {
       const env: Record<string, string> = own(home);
       for (const [name, value] of Object.entries(setup.env ?? {})) env[name === "USERPROFILE" ? "UserProfile" : name] = value;
+      if (setup.fromHere) env.HOME = process.platform === "win32" ? home.slice("C:".length) : path.relative(process.cwd(), home);
       return env;
     });
     // Off Windows these are files whose names hold backslashes.
@@ -337,7 +339,7 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
   }
   // Git Bash starts the script from 6 of the 12 commands and is known in 4 setups, for 2 of the shell settings.
   // PowerShell starts it from 4 and is known in 12 setups.
-  assert.deepEqual([setups.length * entries.length, left], [16 * 4 * 12, 4 * 2 * 6 + 12 * 4]);
+  assert.deepEqual([setups.length * entries.length, left], [17 * 4 * 12, 4 * 2 * 6 + 12 * 4]);
 });
 
 // Intent: saved tags and CLI references name a settings hook by its id, so reading the home folder in its command must not
@@ -419,7 +421,8 @@ test("of two packs with the same hook in one profile, only the one the plugin le
 });
 
 test("the Hooks list and the report tell hooks apart by the arguments and the script each one gets, also where both command lines are written alike", (t) => {
-  const { home, homes, bin, add, allowAll, profileOn, list, reported } = open(t);
+  // Packdeck writes a word holding an apostrophe in quotes of its own.
+  const { home, homes, bin, add, allowAll, profileOn, list, reported } = open(t, "First $& O'Last");
   t.after(scopeHomeFolder(home));
   const pairs: { pack: string; own: { command: string; args?: string[] }; same: boolean }[] = [
     { pack: "echo 'a  b'", own: { command: "echo 'a b'" }, same: false },
@@ -432,6 +435,8 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     { pack: "echo ~/notes", own: { command: "echo '~/notes'" }, same: false },
     { pack: "echo '~/notes'", own: { command: "echo ~/notes" }, same: false },
     { pack: "echo '~/notes'", own: { command: 'echo "~/notes"' }, same: true },
+    { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s'" }, same: true },
+    { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s not'" }, same: false },
     // Two installed programs with the same bytes, as the programs of a multi-call package are.
     { pack: `"${installed(bin, "echo")}" hi`, own: { command: `"${installed(bin, "true")}" hi` }, same: false },
   ];
@@ -671,20 +676,22 @@ test("a skill and a subagent in two switched-on profiles are listed for the agen
 });
 
 test("packdeck dedupe --verify-grok pairs a plugin's hooks with a settings hook that names the installed program and with a hook file of the person's own that runs the same script", (t) => {
-  const { root, home, bin, homes, add, allowAll, profileOn } = open(t);
-  const script = "exit 0\n", own = path.join(home, "my hooks", "check.sh"), mine = path.join(homes.grok, "hooks", "mine.json");
-  add("guard", [{ matcher: "Bash", command: "echo hi" }, { matcher: "Grep", command: `sh "${ROOT}/check.sh"` }], { "check.sh": script });
+  const { root, home, bin, homes, add, allowAll, profileOn } = open(t, "First $& O'Last");
+  t.after(scopeHomeFolder(home));
+  const script = "exit 0\n", mine = path.join(homes.grok, "hooks", "mine.json");
+  add("guard", [{ matcher: "Bash", command: "echo ~/notes" }, { matcher: "Grep", command: `sh "${ROOT}/check.sh" ~/notes` }], { "check.sh": script });
   allowAll();
   profileOn();
-  write(own, script);
+  write(path.join(home, "my hooks", "check.sh"), script);
   fs.symlinkSync(bin, path.join(home, "linked"), "junction");
   const plugin = path.join(homes.grok, "plugins", "pd-work"), said = path.join(root, "inspect.json"), grok = path.join(root, process.platform === "win32" ? "grok.cmd" : "grok.sh");
   write(grok, process.platform === "win32" ? `@echo off\r\ntype "${said}"\r\n` : `#!/bin/sh\nwhile IFS= read -r line || [ -n "$line" ]; do printf '%s\\n' "$line"; done < '${said}'\n`);
-  for (const [program, folder] of [["echo", home], ...(process.platform === "win32" ? [] : [["~/linked/echo", "$HOME"]])]) {
-    write(mine, declared([{ matcher: "Grep", command: `sh "${folder}/my hooks/check.sh"` }]));
+  const full = (file: string) => `'${home.replaceAll("\\", "/").replaceAll("'", "'\\''")}/${file}'`, short = (file: string) => `"$HOME/${file}"`;
+  for (const [program, own] of [["echo", full], ...(process.platform === "win32" ? [] : [["~/linked/echo", short]])] as [string, typeof full][]) {
+    write(mine, declared([{ matcher: "Grep", command: `sh ${own("my hooks/check.sh")} ${own("notes")}` }]));
     write(said, JSON.stringify({
       hooks: [
-        { event: "pre_tool_use", matcher: "Bash", hookType: "command", target: `${program} hi`, source: { type: "user", path: homes.claude } },
+        { event: "pre_tool_use", matcher: "Bash", hookType: "command", target: `${program} ${own("notes")}`, source: { type: "user", path: homes.claude } },
         { event: "(plugin)", matcher: null, hookType: "file", target: path.join(plugin, "hooks", "hooks.json"), source: { type: "plugin", plugin_name: "pd-work" } },
         { event: "(file)", matcher: null, hookType: "file", target: mine, source: { type: "user", path: homes.grok } },
       ],

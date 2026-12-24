@@ -73,10 +73,12 @@ function claudeEnv(homes: Homes): Record<string, string> | null {
 }
 
 // Git Bash takes home from the first of these that is set, and PowerShell from the last two, so home is known only when
-// all that are set name one folder.
+// all that are set name one folder, whatever folder and drive a program starts in: \Users\lee is on the current drive.
 function windowsHome(env: Record<string, string>): string | null {
-  const named = [env.HOME, env.HOMEDRIVE && env.HOMEPATH && env.HOMEDRIVE + env.HOMEPATH, env.USERPROFILE].filter(Boolean).map((folder) => path.resolve(folder));
-  return new Set(named.map((folder) => folder.toLowerCase())).size === 1 ? named[0] : null;
+  const named = [env.HOME, env.HOMEDRIVE && env.HOMEPATH && env.HOMEDRIVE + env.HOMEPATH, env.USERPROFILE].filter(Boolean);
+  if (!named.every((folder) => path.isAbsolute(folder) && (process.platform !== "win32" || path.parse(folder).root.length > 1))) return null;
+  const folders = named.map((folder) => path.resolve(folder));
+  return new Set(folders.map((folder) => folder.toLowerCase())).size === 1 ? folders[0] : null;
 }
 
 // Claude Code uses the bash its variable names, else looks for the one beside the git on PATH; its documentation does not
