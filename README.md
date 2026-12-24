@@ -544,6 +544,8 @@ When you give several names, or one name with `--harness all`, the command also 
 
 If such a switch is for every agent and only some of them can switch a skill, the command switches it for those and says why it was left on for the rest.
 
+`on`, `off`, `pack on|off`, `profile add`, `restore`, and the list, read and switch forms of `hooks`, `agents`, `mcp` and `commands` also stop at a flag they do not know or one without its value, name it and change nothing. None of them has a dry run, so `packdeck restore --dry-run` is refused.
+
 ### Finding skills an agent does not see
 
 `packdeck blind-spots` lists:

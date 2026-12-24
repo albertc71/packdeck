@@ -37,8 +37,9 @@ async function main(): Promise<void> {
   const [command, ...rest] = args;
   // Antigravity asks the person for permissions during a Send, so only a person at a terminal may start one.
   if (command === "send" && options(rest, "send").get("--agent") === "antigravity" && !interactive()) throw new PackdeckError("an Antigravity Send asks you about its permissions; run it yourself in a terminal, not from a script or an agent");
-  // Both are refused before the engine opens, so nothing is made on disk for them.
+  // These are refused before the engine opens, so nothing is made on disk for them.
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Packdeck does not sign in to Antigravity; run agy in a terminal and sign in there");
+  refuseUnknownFlags(command, rest);
   if (command === "skill") parseSkillArgs(rest);
   if (command === "plugins" && (["inspect", "deny"].includes(rest[0]) || (["on", "off"].includes(rest[0]) && rest[1]?.startsWith("code:")))) {
     if (rest.length !== 2) throw new PackdeckError("Expected exactly one code:name");
@@ -825,10 +826,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "on" || action === "off") {
       const id = required(rest[1], `mcp ${action} needs an MCP server id`);
-      // Library MCP approvals require interactive terminal confirmation via `packdeck parts allow` (or the desktop inspector).
-      if (flag(rest, "--hash") !== undefined) {
-        throw new PackdeckError("mcp on/off does not accept --hash; approve library MCP servers interactively with `packdeck parts allow <id>` or in the desktop inspector");
-      }
       const existing = engine.mcpServers().find((item) => item.id === id);
       if (existing?.sourceKind === "library") {
         throw new PackdeckError(`cannot toggle library MCP server ${id} via mcp ${action}; use \`packdeck parts ${action === "on" ? "allow" : "deny"} ${id}\` instead`);
@@ -1452,24 +1449,63 @@ function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: 
   return { ...(profile !== undefined ? { profile } : {}), ...(dir !== undefined ? { dir } : {}), stack, dryRun };
 }
 
-// Every word is checked before any is read as a value: an option passed over here, such as --agent codex for --harness
-// codex, would switch the skill for every agent instead of the one meant.
+// The flags these commands take, each with its value after it. A command alone stands for its list too, and on stands for
+// off. hooks test and mcp translate check their own words.
+const SWITCH_FLAGS = new Map<string, string[]>([
+  ["on", []],
+  ["off", []],
+  ["restore", []],
+  ["pack", []],
+  ["pack on", []],
+  ["skill on", ["--pack", "--harness", "--path"]],
+  ["hooks", ["--harness", "--source", "--event"]],
+  ["hooks on", ["--harness"]],
+  ["hooks read", []],
+  ["agents", ["--harness", "--source", "--kind"]],
+  ["agents on", ["--harness"]],
+  ["agents read", []],
+  ["mcp", ["--harness", "--source", "--transport"]],
+  ["mcp on", ["--harness"]],
+  ["mcp read", []],
+  ["commands", ["--harness", "--source"]],
+  ["commands on", []],
+  ["commands read", []],
+  ["profile add", ["--pack", "--skill", "--hook", "--agent", "--mcp", "--command", "--kind", "--member"]],
+]);
+
+// Every word is checked before any is read as a value. An option passed over here would widen what the command does:
+// --agent codex for --harness codex switches an item for every agent, and restore --dry-run restores.
+function refuseUnknownFlags(command: string, words: string[]): void {
+  const action = ["on", "off", "restore"].includes(command) || words[0]?.startsWith("-") ? undefined : words[0];
+  const said = action === undefined ? command : `${command} ${action}`;
+  const valued = SWITCH_FLAGS.get(action === "off" ? `${command} on` : action === "list" ? command : said);
+  if (!valued) return;
+  // --anyway takes no value and is never one. Only skill off takes it.
+  const alone = command === "skill" ? ["--anyway"] : [];
+  const unknown = words.find((word) => word.startsWith("-") && !valued.includes(word) && !alone.includes(word));
+  if (unknown) {
+    // Library MCP approvals require interactive terminal confirmation via `packdeck parts allow` (or the desktop inspector).
+    if (unknown === "--hash" && (said === "mcp on" || said === "mcp off")) {
+      throw new PackdeckError("mcp on/off does not accept --hash; approve library MCP servers interactively with `packdeck parts allow <id>` or in the desktop inspector");
+    }
+    const attached = valued.find((name) => unknown.startsWith(`${name}=`));
+    if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
+    const takes = said === "skill off" ? [...valued, ...alone] : valued;
+    const last = takes.at(-1);
+    const known = takes.length > 1 ? `use ${takes.slice(0, -1).join(", ")} or ${last}` : last ? `use ${last}` : "its only flag is --json";
+    throw new PackdeckError(`${said} does not take ${unknown}; ${known}`);
+  }
+  if (said === "skill on" && words.includes("--anyway")) throw new PackdeckError("--anyway goes with skill off");
+  for (const [index, word] of words.entries()) {
+    const value = words[index + 1];
+    if (valued.includes(word) && (!value?.trim() || valued.includes(value) || alone.includes(value))) throw new PackdeckError(`${word} needs a value`);
+  }
+}
+
 function parseSkillArgs(argv: string[]): { enabled: boolean; names: string[]; pack?: string; harness?: HarnessId | "all"; relPath?: string; anyway: boolean } {
   const [which, ...words] = argv;
   if (which !== "on" && which !== "off") throw new PackdeckError("skill needs on or off");
-  const valued = ["--pack", "--harness", "--path"];
-  const anyway = words.includes("--anyway");
-  const unknown = words.find((word) => word.startsWith("-") && word !== "--anyway" && !valued.includes(word));
-  if (unknown) {
-    const attached = valued.find((name) => unknown.startsWith(`${name}=`));
-    throw new PackdeckError(attached ? `${attached} takes its value as the next argument, after a space` : `skill ${which} does not take ${unknown}; use --pack, --harness${which === "off" ? ", --path or --anyway" : " or --path"}`);
-  }
-  if (anyway && which === "on") throw new PackdeckError("--anyway goes with skill off");
-  for (const [index, word] of words.entries()) {
-    const value = words[index + 1];
-    if (valued.includes(word) && (!value?.trim() || value === "--anyway" || valued.includes(value))) throw new PackdeckError(`${word} needs a value`);
-  }
-  return { enabled: which === "on", names: positionalArgs(words.filter((word) => word !== "--anyway")), pack: flag(words, "--pack"), harness: flag(words, "--harness") as HarnessId | "all" | undefined, relPath: flag(words, "--path"), anyway };
+  return { enabled: which === "on", names: positionalArgs(words.filter((word) => word !== "--anyway")), pack: flag(words, "--pack"), harness: flag(words, "--harness") as HarnessId | "all" | undefined, relPath: flag(words, "--path"), anyway: words.includes("--anyway") };
 }
 
 function parseTriggerArgs(argv: string[]): { request: string; agent?: string; expect?: string } {
