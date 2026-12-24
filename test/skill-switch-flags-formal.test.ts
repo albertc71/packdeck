@@ -1,6 +1,9 @@
 // Intent: a report that packdeck skill off tidy --agent codex exited 0 and switched tidy off for every agent, because the
 // command passed over a flag it did not know. Such a flag must stop packdeck skill on or off, be named and change
 // nothing, and the flags README.md lists must still switch what they name.
+// Intent: a second report that packdeck skill off tidy codex, where no skill is called codex, did the same, and that
+// tidy notes --harness codx switched nothing and exited 0. A name or an agent that matches nothing must be named, and the
+// command must not report success.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -25,11 +28,12 @@ function setup(t: TestContext) {
   t.after(() => use(outside));
   use({ ...fileOnlyEnv(home), PACKDECK_HOME: path.join(home, ".packdeck"), PACKDECK_GROK_SYSTEM_DIR: "" });
   for (const agent of [".claude", ".codex", ".grok"]) fs.mkdirSync(path.join(home, agent));
-  for (const folder of [".agents/skills/tidy", ".agents/skills/review", ".agents/skills/drafts/tidy", ".codex/skills/review"]) {
+  const skill = (folder: string) => {
     const name = path.basename(folder);
     fs.mkdirSync(path.join(home, folder), { recursive: true });
     fs.writeFileSync(path.join(home, folder, "SKILL.md"), `---\nname: ${name}\ndescription: Used for ${name}.\n---\n\nRead the project's instructions first.\n`);
-  }
+  };
+  for (const folder of [".agents/skills/tidy", ".agents/skills/review", ".agents/skills/drafts/tidy", ".codex/skills/review"]) skill(folder);
   let out: string[] = [];
   let err: string[] = [];
   t.mock.method(console, "log", (line: string) => { out.push(line); });
@@ -49,7 +53,7 @@ function setup(t: TestContext) {
       .map((match) => path.relative(home, path.dirname(match[1])).replaceAll("\\", "/")).sort(),
     grok: [...(/^disabled = \[(.*)\]$/m.exec(read(".grok/config.toml"))?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((match) => match[1]).sort(),
   });
-  return { home, packdeck, files, off };
+  return { home, packdeck, files, off, skill };
 }
 
 // Each word packdeck skill does not know, with how the refusal names it. The refusal also lists the flags the command
@@ -124,4 +128,108 @@ test("packdeck skill switches the skills, agents, pack and folder its own flags 
     assert.equal((await packdeck(...everything)).status, 0);
     assert.deepEqual(off(), { codex: [], grok: [] }, `on again after ${line}`);
   }
+});
+
+// Every copy of a skill in the home the next check runs in, and the agents there that read its folder.
+const COPIES = [
+  { name: "tidy", pack: "installed:agents", at: "tidy", folder: ".agents/skills/tidy", readers: ["codex", "grok"] },
+  { name: "tidy", pack: "installed:agents", at: "drafts/tidy", folder: ".agents/skills/drafts/tidy", readers: ["codex", "grok"] },
+  { name: "review", pack: "installed:agents", at: "review", folder: ".agents/skills/review", readers: ["codex", "grok"] },
+  { name: "review", pack: "installed:codex", at: "review", folder: ".codex/skills/review", readers: ["codex"] },
+  { name: "deploy", pack: "installed:codex", at: "deploy", folder: ".codex/skills/deploy", readers: ["codex"] },
+  // In the library: switched only when it is the one name given, and not with --harness all.
+  { name: "libby", pack: "team-pack", at: undefined, folder: undefined, readers: ["claude", "codex", "grok"] },
+];
+// Agents a switch cannot be for, with how the refusal names each: mistyped, without a folder, switched off in Plugins.
+const NO_SWITCH: Record<string, RegExp> = {
+  codx: / is called codx; agents here: claude, codex, grok$/,
+  pi: /^Packdeck found no Pi folder on this computer/,
+  kimi: /^agent:kimi is switched off in Plugins$/,
+};
+
+// Bounded check of one rule: packdeck skill on or off exits 0 only when every name it is given picks out a skill it can
+// switch, in the pack and folder and for the agent it names, and then it switches each. Otherwise it names each one that
+// does not, or the agent, and nothing on disk changes. Every line of one or two names is run, in every order.
+test("packdeck skill on or off names every name or agent that matches nothing and then changes nothing", async (t) => {
+  const { home, packdeck, files, off, skill } = setup(t);
+  skill(".codex/skills/deploy");
+  skill("team-pack/skills/libby");
+  for (const words of [["scan"], ["add", path.join(home, "team-pack")], ["plugins", "off", "agent:kimi"]]) {
+    const result = await packdeck(...words);
+    assert.equal(result.status, 0, `${words.join(" ")}: ${result.stderr}`);
+  }
+  const names = ["tidy", "review", "deploy", "libby", "codex"];
+  const lines = names.flatMap((first) => [[first], ...names.map((second) => [first, second])]);
+  const scopes: Array<{ harness?: string; pack?: string; at?: string }> = [
+    ...[undefined, "all", "codex", "grok"].flatMap((harness) => [{ harness }, { harness, pack: "installed:codex" }, { harness, at: "drafts/tidy" }]),
+    ...Object.keys(NO_SWITCH).map((harness) => ({ harness })),
+  ];
+  let run = 0;
+  // Off, then on with the same words, so each line starts with every skill on: Grok Build switches by name, so a copy left
+  // off by an earlier line would keep the name off for the others.
+  for (const line of lines) for (const { harness, pack, at } of scopes) for (const which of ["off", "on"]) {
+    const words = ["skill", which, ...line, ...(harness ? ["--harness", harness] : []), ...(pack ? ["--pack", pack] : []), ...(at ? ["--path", at] : [])];
+    const said = `packdeck ${words.join(" ")}`;
+    const agent = harness === "all" ? undefined : harness;
+    const alone = line.length === 1 && harness !== "all";
+    const copies = COPIES.filter((copy) => line.includes(copy.name) && (copy.folder || alone)
+      && (!agent || copy.readers.includes(agent)) && (!pack || copy.pack === pack) && (!at || copy.at === at));
+    const passed = [...new Set(line)].filter((name) => !copies.some((copy) => copy.name === name));
+    const before = files();
+    const result = await packdeck(...words);
+    run += 1;
+    if (agent && agent in NO_SWITCH) assert.match(result.stderr, NO_SWITCH[agent], said);
+    else if (passed.length) {
+      const named = result.stderr.split(/[ ;]+/);
+      assert.deepEqual([...new Set(line)].filter((name) => named.includes(name)), passed, `${said}: ${result.stderr}`);
+    } else {
+      assert.equal(result.status, 0, `${said}: ${result.stderr}`);
+      const now = off();
+      for (const { name, folder, readers } of copies) {
+        if (folder && agent !== "grok") assert.equal(now.codex.includes(folder), which === "off", `${said}: ${folder} for Codex`);
+        if (agent !== "codex" && readers.includes("grok")) assert.equal(now.grok.includes(name), which === "off", `${said}: ${name} for Grok Build`);
+      }
+      continue;
+    }
+    assert.equal(result.status, 1, said);
+    assert.equal(result.stdout, "", said);
+    assert.deepEqual(files(), before, said);
+  }
+  assert.equal(run, (5 + 25) * (4 * 3 + 3) * 2);
+});
+
+test("packdeck skill names a flag typed with a long dash, an agent beside one name, and a name left empty", async (t) => {
+  const { packdeck, files } = setup(t);
+  assert.equal((await packdeck("scan")).status, 0);
+  const before = files();
+  for (const [words, said] of [
+    [["tidy", "—harness", "codex"], "no skill —harness; no skill codex; nothing was switched"],
+    [["tidy", "--harness", "Codex"], "no agent Packdeck can switch for is called Codex; agents here: claude, codex, grok"],
+    [["tidy", ""], "skill needs a name"],
+  ] as Array<[string[], string]>) {
+    const result = await packdeck("skill", "off", ...words);
+    assert.equal(result.stderr, said);
+    assert.equal(result.status, 1, said);
+  }
+  assert.deepEqual(files(), before);
+});
+
+test("packdeck skill off names a skill no agent found here reads, though on still puts back its folder where Packdeck moved it", async (t) => {
+  const { home, packdeck, files, skill } = setup(t);
+  skill(".agents/skills/notes");
+  skill(".claude/skills/kept");
+  fs.mkdirSync(path.join(home, ".copilot"));
+  assert.equal((await packdeck("scan")).status, 0);
+  const notes = path.join(home, ".agents/skills/notes");
+  assert.equal((await packdeck("skill", "off", "notes", "--harness", "copilot")).status, 0);
+  assert.equal(fs.existsSync(notes), false, "Copilot has no setting for a skill, so its folder is moved");
+  for (const agent of [".codex", ".grok", ".copilot"]) fs.rmSync(path.join(home, agent), { recursive: true });
+  const on = await packdeck("skill", "on", "notes", "kept");
+  assert.equal(on.status, 0, on.stderr);
+  assert.equal(fs.existsSync(notes), true);
+  const before = files();
+  const refused = await packdeck("skill", "off", "notes", "kept");
+  assert.equal(refused.stderr, "no agent Packdeck found on this computer reads notes; nothing was switched");
+  assert.equal(refused.status, 1);
+  assert.deepEqual(files(), before);
 });

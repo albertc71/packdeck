@@ -895,6 +895,19 @@ export function openEngine(options: EngineOptions) {
     const display = HARNESSES.find((spec) => spec.id === harness)?.display ?? harness;
     return new PackdeckError(`Packdeck found no ${display} folder on this computer, so it does not switch skills for ${display}`);
   };
+  const switchedOffInPlugins = (harness: HarnessId) => new PackdeckError(`agent:${harness} is switched off in Plugins`);
+  // Said before any skill is looked for: a mistyped agent reads no skill, so the refusal would blame the skill's name.
+  const assertSwitchesFor = (harness: HarnessId) => {
+    if (options.homes.inactiveAgents?.includes(harness)) throw switchedOffInPlugins(harness);
+    const missing = absentAgents(options.homes);
+    const known = registry().specs.map((spec) => spec.id);
+    // Skills in a folder the person added are listed for "custom", which the registry leaves out as it is no agent.
+    if (harness !== "custom" && !known.includes(harness)) {
+      const usable = known.filter((id) => !missing.has(id) && !options.homes.inactiveAgents?.includes(id));
+      throw new PackdeckError(`no agent Packdeck can switch for is called ${harness}; agents here: ${usable.join(", ") || "none"}`);
+    }
+    if (missing.has(harness)) throw notFound(harness);
+  };
   const noReader = (name: string) => new PackdeckError(`no agent Packdeck found on this computer reads ${name}, so there is nothing to switch`);
   // Why a skill's own folder stays in place, when a closed folder inside it is what stops one of these agents' switch.
   // The same goes for a link in it that leads to another skill.
@@ -916,6 +929,31 @@ export function openEngine(options: EngineOptions) {
     return detail ? [`${detail}.`] : [];
   }))];
   const agentNames = new Intl.ListFormat("en-GB");
+  const noSkill = (name: string, pack?: string, at?: string) => `no skill ${name}${pack ? ` in ${pack}` : ""}${at ? ` at ${at}` : ""}`;
+  // A name that picks out no skill stops the whole switch before anything changes: whoever reads the exit status takes
+  // every name as switched, and a word left over, such as the codex in tidy codex, can mean the switch was meant for one
+  // agent and not for all.
+  const namedItems = (inventory: InstalledSkillView[], input: { names: string[]; pack?: string; path?: string; harness?: HarnessId | "all"; enabled: boolean }) => {
+    const agent = input.harness === "all" ? undefined : input.harness;
+    if (agent) assertSwitchesFor(agent);
+    const items = inventory.filter((item) =>
+      input.names.includes(item.name) && (!input.pack || item.packId === input.pack) && (!input.path || item.relativePath === input.path));
+    // A folder Packdeck moved can be put back even when no agent found here reads it.
+    const reached = (item: InstalledSkillView) => agent
+      ? item.states.some((state) => state.harness === agent)
+      : item.states.length > 0 || (item.quarantined && input.enabled);
+    const passed = [...new Set(input.names)].filter((name) => !items.some((item) => item.name === name && reached(item)));
+    if (passed.length) {
+      const library = loadPacks(options.home).filter((pack) => !pack.id.startsWith("installed:") && (!input.pack || pack.id === input.pack)).flatMap((pack) => pack.skills);
+      const reasons = passed.map((name) => {
+        if (items.some((item) => item.name === name)) return agent ? `${name} is not loaded by ${agent}` : `no agent Packdeck found on this computer reads ${name}`;
+        if (library.some((skill) => skill.name === name)) return `${name} is a library skill, switched only by itself and without --harness all`;
+        return noSkill(name, input.pack, input.path);
+      });
+      throw new PackdeckError(`${reasons.join("; ")}; nothing was switched`);
+    }
+    return items.map(({ packId, relativePath }) => ({ packId, relativePath, harness: input.harness }));
+  };
   // The selection and the move share the first lookup. Later inventory checks can veto a switch,
   // but cannot substitute a new folder for the one the switch selected.
   const switchLookup = () => {
@@ -2200,16 +2238,18 @@ export function openEngine(options: EngineOptions) {
       };
     },
     skillSwitch(name: string, enabled: boolean, packId?: string, opts?: { harness?: HarnessId; path?: string; anyway?: boolean }): ApplyReport {
+      if (opts?.harness) assertSwitchesFor(opts.harness);
       const packs = loadPacks(options.home);
-      const skills = packs.flatMap((pack) => pack.skills)
+      const named = packs.flatMap((pack) => pack.skills)
         .filter((skill) => {
           if (skill.name !== name) return false;
           if (packId && skill.packId !== packId) return false;
           if (opts?.path && skill.relativePath !== opts.path) return false;
-          if (opts?.harness && !skillRootMeta(skill).harnesses.includes(opts.harness)) return false;
           return true;
         });
-      if (skills.length === 0) throw new PackdeckError(packId ? `no skill ${name} in ${packId}` : `no skill ${name}`);
+      if (named.length === 0) throw new PackdeckError(noSkill(name, packId, opts?.path));
+      const skills = opts?.harness ? named.filter((skill) => skillRootMeta(skill).harnesses.includes(opts.harness!)) : named;
+      if (skills.length === 0) throw new PackdeckError(`${name} is not loaded by ${opts!.harness}`);
       const lookup = skills.some((skill) => skill.packId.startsWith("installed:")) ? switchLookup() : undefined;
       if (!packId && new Set(skills.map((skill) => skill.directory)).size > 1 && new Set(skills.map((skill) => fileHash(skill))).size > 1) {
         throw new PackdeckError(`${name} names more than one skill; pass --pack`);
@@ -2273,7 +2313,7 @@ export function openEngine(options: EngineOptions) {
           // written only for found ones when its settings are applied.
           const found = installed ? harnesses.filter((id) => !missing.has(id)) : harnesses;
           const allowedConfig = configHarnesses.filter((id) => !options.homes.inactiveAgents?.includes(id) && (!installed || !missing.has(id)));
-          if (harness && options.homes.inactiveAgents?.includes(harness)) throw new PackdeckError(`agent:${harness} is switched off in Plugins`);
+          if (harness && options.homes.inactiveAgents?.includes(harness)) throw switchedOffInPlugins(harness);
           if (harness && missing.has(harness)) throw notFound(harness);
           if (!installed && !allowedConfig.length) throw new PackdeckError("no Agent is switched on for library skills");
           if (harness && !harnesses.includes(harness)) {
@@ -2570,12 +2610,7 @@ export function openEngine(options: EngineOptions) {
     ): ApplyReport {
       const inventory = lookup.inventory();
       // Resolve command-line names here too: a separate inventory request would lose the first folder identities.
-      const items = "items" in input ? input.items : inventory.filter((item) =>
-        input.names.includes(item.name) && (!input.pack || item.packId === input.pack) && (!input.path || item.relativePath === input.path),
-      ).map(({ packId, relativePath }) => ({ packId, relativePath, harness: input.harness }));
-      if ("names" in input && !items.length) {
-        throw new PackdeckError(input.pack ? `no matching skill in ${input.pack}` : `no matching skill ${input.names.join(", ")}`);
-      }
+      const items = "items" in input ? input.items : namedItems(inventory, input);
       const missing = absentAgents(options.homes);
       for (const req of items) if (req.harness && req.harness !== "all" && missing.has(req.harness)) throw notFound(req.harness);
       const ops: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }> = [];
