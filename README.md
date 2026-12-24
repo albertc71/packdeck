@@ -534,15 +534,15 @@ packdeck account list
 packdeck account disconnect codex|grok
 ```
 
-`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. If you give either command a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing. It does the same when a name matches no skill it can switch, or when `--harness` names an agent it cannot switch skills for: it says which one, and the other names are not switched either.
+`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself and without `--harness all`. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. If you give either command a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing. It does the same when a name matches no skill it can switch, or when `--harness` names an agent it cannot switch skills for: it says which one, and the other names are not switched either.
 
-When you give several names, the command also stops, gives the reason and changes nothing if one of them would not be switched as you asked:
+When you give several names, or one name with `--harness all`, the command also stops, gives the reason and changes nothing if one of them would not be switched as you asked:
 
 - An agent's own system skill, such as one that comes with Codex, is switched off only by itself or with `--harness`.
 - A skill that is locked for the agent you name, or for every agent that reads it, stays as it is. The other names switch once you leave it out.
-- A skill that is also in your library is switched by itself, which switches both copies. To switch only the installed copy, add `--pack` with the pack the message names.
+- A skill that is also in your library is switched by itself and without `--harness all`, which switches both copies. To switch only the installed copy, add `--pack` with the pack the message names.
 
-If you name no agent and only some agents can switch a skill, the command switches it for those and says why it was left on for the rest.
+If such a switch is for every agent and only some of them can switch a skill, the command switches it for those and says why it was left on for the rest.
 
 ### Finding skills an agent does not see
 
