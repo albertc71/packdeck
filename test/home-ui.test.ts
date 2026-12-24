@@ -310,8 +310,8 @@ async function underHeading(doc: Document) {
 test("switching off one of two copies of a skill says which agents still have the other", async (t) => {
   const { dir, doc, requests, refresh, card } = await skillCard(t, "installed:claude:commit-message");
   writeSkill(path.join(dir, "home", ".codex", "skills"), "commit-message");
-  refresh();
-  await waitForDom(doc, "both copies", () => doc.querySelector('#app[aria-busy=false] .skill-card[data-skill-key="installed:codex:commit-message"]'));
+  await refresh();
+  await waitForDom(doc, "both copies", () => doc.querySelector('#app[aria-busy=false] [data-skill-key="installed:codex:commit-message"]'));
   card().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
   await waitForDom(doc, "Undo", () => doc.querySelector('#app[aria-busy=false] [data-testid="undo-message"]'));
   assert.deepEqual(requests["packdeck.snapshot"]().skillsLoaded.codex, ["commit-message"]);
@@ -328,7 +328,7 @@ for (const [root, keeps, said] of [
   requests["packdeck.profile.create"]({ name: "Daily" });
   requests["packdeck.profile.add"]({ name: "Daily", pack: `installed:${root}`, skill: "commit-message" });
   requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
-  refresh();
+  await refresh();
   await waitForDom(doc, "the card", () => card()?.querySelector('button[role="switch"]:not([disabled])'));
   card().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
   const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
@@ -358,7 +358,7 @@ for (const { folder, name } of [{ folder: "plan-first", name: "plan-first" }, { 
     requests["packdeck.profile.create"]({ name: "Daily" });
     requests["packdeck.profile.add"]({ name: "Daily", pack: added.id, skill: name });
     requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
-    refresh();
+    await refresh();
     await openProfile(doc, "Daily");
     const marks = () => doc.querySelector('#app[aria-busy=false] [aria-label="In Daily"] li [role="img"]')?.getAttribute("aria-label");
     const everyAgent = `Claude Code, Codex, Antigravity, ${agentName("grok")}`;
@@ -455,12 +455,12 @@ test("Home tells a profile whose skill no agent has apart from an empty one", as
   const added = requests["packdeck.add"]({ source: pack, folders: [] }) as { id: string };
   requests["packdeck.profile.create"]({ name: "Daily" });
   requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
-  refresh();
+  await refresh();
   await waitForDom(doc, "Daily on", () => doc.querySelector('#app[aria-busy=false] .deck[data-on]'));
   assert.equal(await underHeading(doc), "No skills in it yet");
   requests["packdeck.profile.add"]({ name: "Daily", pack: added.id, skill: "plan-first" });
   requests["packdeck.skill.switch"]({ pack: added.id, name: "plan-first", enabled: false });
-  refresh();
+  await refresh();
   await waitForDom(doc, "the skill in Daily", () => doc.querySelector("#app[aria-busy=false] .deck")?.textContent?.includes("1 skill"));
   assert.equal(await underHeading(doc), "No skills ready in your agents");
 });
