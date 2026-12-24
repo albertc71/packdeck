@@ -258,14 +258,14 @@ test("Sidebar and Settings render offline SVG icons for Copilot, Kimi, OpenCode,
 test("Skills | Hooks | Agents top-level switcher shares Grid/List, tags, batch toolbar and Ctrl+K, and Home offers Deduplicate", async (t) => {
   const { doc, dom, packdeckHome, nav, type, idle } = await setupHub(t);
 
-  // Home names the shadowed shared-review (Grok's own copy against .agents) once, in Needs you
+  // The Grok Build desktop app loads both copies of shared-review, the terminal's and the one in .agents: Home says so once, in Needs you
   const duplicates = await waitForDom(doc, "the duplicates row", () => doc.querySelector('[data-need="duplicates"]')).then(() => doc.querySelector('[data-need="duplicates"]')!);
-  assert.match(duplicates.textContent!, /hidden by another/);
+  assert.match(duplicates.textContent!, /^1 thing may load twice/);
 
   // Expand details and click Deduplicate
   doc.querySelector<HTMLButtonElement>('[data-focus-key="dedupe-details-toggle"]')!.click();
   await waitForDom(doc, "dedupe details open", () => doc.querySelector('[data-testid="dedupe-details"]'));
-  assert.match(doc.querySelector('[data-testid="dedupe-details"]')!.textContent!, /shared-review/);
+  assert.ok(doc.querySelector('[data-testid="dedupe-details"]')!.textContent!.includes(`Duplicate load${agentName("cursor")}skillshared-review`));
   doc.querySelector<HTMLButtonElement>('[data-focus-key="dedupe-fix"]')!.click();
   await idle();
   assert.match(doc.querySelector("#messages")!.textContent!, /Deduplication/);
