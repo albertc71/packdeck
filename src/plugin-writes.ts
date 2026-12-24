@@ -166,6 +166,12 @@ function save(home: string, pending: Pending): void {
   }
 }
 
+// The names this write has parked folders under. One taken out of an agent's skill folder is parked beside its old place,
+// where a scan would take it for a skill the agent still loads. Uuid names match however the folder is reached.
+export function parkedNames(): ReadonlySet<string> {
+  return new Set(current?.pending.steps.filter((step) => !step.retain).map((step) => path.basename(step.backup)));
+}
+
 function backupOf(home: string, file: string): string {
   const inside = path.relative(home, file);
   const base = !inside.startsWith(`..${path.sep}`) && !path.isAbsolute(inside) ? home : path.dirname(file);

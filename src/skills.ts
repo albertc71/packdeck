@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES, type FrontMatter } from "./front-matter.ts";
+import { parkedNames } from "./plugin-writes.ts";
 import type { HarnessId, QuarantineEntry, SkillRecord, UnopenedFolder } from "./types.ts";
 
 const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
@@ -340,6 +341,7 @@ function walk(
 ): string[] {
   const files: string[] = [];
   const visited = new Map<string, MetFolder>();
+  const parked = parkedNames();
   const visit = (directory: string, outer?: MetFolder["outer"][number], knownReal?: string) => {
     let real: string;
     try {
@@ -369,7 +371,7 @@ function walk(
     folders?.set(path.dirname(`${prefix}_`), met);
     for (const entry of entries) {
       check?.();
-      if (SKIP.has(entry.name)) continue;
+      if (SKIP.has(entry.name) || parked.has(entry.name)) continue;
       const full = prefix + entry.name;
       if (entry.isDirectory()) visit(full, { folder: met, byLink: false }, path.join(real, entry.name));
       else if (entry.isFile()) files.push(full);
