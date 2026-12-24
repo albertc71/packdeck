@@ -13,7 +13,7 @@ import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, m
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
-import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type PartKind, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
@@ -21,7 +21,7 @@ import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirector
 import { AGENT_PATH_REFUSED, profileAgentFile } from "./quarantine.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
-import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 
 const active = (homes: Homes, spec: HarnessSpec) => !homes.inactiveAgents?.includes(spec.id);
 
@@ -1492,6 +1492,9 @@ type GrokPluginOverrides = {
 // Antigravity no profile's plugin, so neither is ever listed.
 type SubagentReaders = Map<string, string[]>;
 
+const PART_WORDS: Record<PartKind, string> = { command: "command", agent: "subagent", hook: "hook", server: "tool server" };
+const wordList = new Intl.ListFormat("en-GB");
+
 // One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
 // .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
 // .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
@@ -1500,8 +1503,9 @@ type SubagentReaders = Map<string, string[]>;
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
-// it is gone, and of each skill, file or folder of a skill, subagent or command left out because it could not be read, and
-// the place in the plugin of each such file or folder of a skill it still holds.
+// it is gone, of each skill, file or folder of a skill, subagent or command left out because it could not be read and of
+// each pack manifest or config that could not be, and the place in the plugin of each such file or folder of a skill it
+// still holds.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
@@ -1849,6 +1853,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     let claudeOmittedAnyAgent = false;
     const antigravityKeptAgents: string[] = [];
     let antigravityOmittedAnyAgent = false;
+    // The picked commands and subagents found in their packs, readable or not.
+    const met = new Set<ProfileMember>();
+    const picks = (members: ProfileMember[], matches: (member: ProfileMember) => boolean): boolean => {
+      const picked = members.filter(matches);
+      for (const member of picked) met.add(member);
+      return picked.length > 0;
+    };
     for (const { pack, filesRoot, isWhole, roots } of partSources) {
       for (const parts of roots) {
         const rootRel = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
@@ -1861,14 +1872,16 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           taken[kind].set(key.toLowerCase(), pack.id);
           return true;
         };
-        const commandSelected = (part: { name: string; file: string }) => isWhole || selectedCommandMembers.some(
+        const commandSelected = (part: { name: string; file: string }) => isWhole || picks(
+          selectedCommandMembers,
           (member) =>
             member.packId === pack.id &&
             (member.memberId
               ? member.memberId === libraryCommandId(pack.id, rootRel, part.file)
               : member.memberName?.toLowerCase() === part.name.replace(/\.md$/i, "").toLowerCase()),
         );
-        const agentSelected = (part: { name: string }, agentName: string) => isWhole || selectedAgentMembers.some(
+        const agentSelected = (part: { name: string }, agentName: string) => isWhole || picks(
+          selectedAgentMembers,
           (member) =>
             member.packId === pack.id &&
             (member.memberId === `library:${pack.id}:agent:${part.name}` ||
@@ -1935,6 +1948,23 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
             grokExtraFiles.set(`agents/${part.name}`, rendered);
           }
         }
+      }
+      if (isWhole) {
+        for (const { place, is, kinds, error } of roots.unreadConfigs) {
+          const lost = wordList.format(kinds.map((kind) => `${PART_WORDS[kind]}s`));
+          const source = is === "config" ? `declared in ${place}` : is === "manifest" ? `that need ${place}` : "of any plugin in a closed folder";
+          leaveOutUnread(`any ${lost} ${source}`, pack.id, new Map([[path.join(filesRoot, place), error]]));
+        }
+        continue;
+      }
+      const ids = new Set(roots.flatMap((parts) => [...parts.hooks, ...parts.servers].map((part) => part.id)));
+      for (const member of profile.members) {
+        const kind = member.kind === "mcp" ? "server" : member.kind;
+        if (member.packId !== pack.id || !kind || kind === "skill" || met.has(member) || (member.memberId && ids.has(member.memberId))) continue;
+        const failed = new Map(roots.unreadConfigs.filter((found) => found.kinds.includes(kind)).map((found) => [path.join(filesRoot, found.place), found.error]));
+        // A hook's name already says that it is one.
+        const what = kind === "hook" && member.memberName ? member.memberName : `${PART_WORDS[kind]} ${member.memberName ?? member.memberId}`;
+        if (failed.size > 0) leaveOutUnread(`the ${what}`, pack.id, failed);
       }
     }
     for (const member of selectedAgentMembers) {
@@ -2758,6 +2788,25 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
     });
 }
 
+// Writes the saved profiles again after a switch of a person's own hook. An agent that loads a hook from its own settings
+// gets no second copy of it from a profile, so that switch changes what the profiles' plugins hold. The switch stands on
+// its own: profiles that cannot be written do not undo it, and a line in effects says so. With no profile on, only the
+// plugins are written, since apply() would put Packdeck's marketplace into the settings of someone who never switched a
+// profile on.
+export function applyAfterHookSwitch(home: string, options: ApplyOptions): Pick<ApplyReport, "effects" | "commands"> {
+  try {
+    const profiles = loadProfiles(home);
+    const approvals = loadApprovals(home);
+    // Only a yes puts a pack's hook in a plugin, so without one no plugin changes.
+    if (profiles.length === 0 || approvals.length === 0) return { effects: [], commands: [] };
+    if (profiles.some((profile) => profile.on)) return apply(home, options);
+    const inventory: Inventory = new Map();
+    return { effects: [...writeProfilePlugins(home, approvals, inventory, undefined, undefined, options.homes), ...stillActive(home, options.homes, approvals, inventory)], commands: [] };
+  } catch (error) {
+    return { effects: [`The switch went through, but Packdeck could not write the saved profiles again: ${errorMessage(error)}`], commands: [] };
+  }
+}
+
 // Takes away each generated plugin whose profile was deleted or renamed. Nothing writes such a plugin again, and Claude
 // Code runs the hooks it holds once a person turns it on there, whatever yeses stand. Called when a yes is taken back and
 // by Restore, never by a switch. Returns a line for each plugin removed or left. A failure is named and does not stop the
@@ -3023,8 +3072,10 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // Each copy of a generated plugin an agent may load that holds a hook or tool server beyond what Packdeck writes for
 // its profile now - one without a current yes for the part as the pack holds it today, which also covers a part whose
 // files changed since, or one in another place or more times than Packdeck writes it - or whose list of parts cannot be
-// read: Packdeck's own folder, Codex's and Claude Code's cached versions and Antigravity's installed copy. Copies are looked for under
-// every name Packdeck has used, not only the plugins written now, and a place that cannot be read is named.
+// read. A hook with a yes that Packdeck leaves out now, because an agent runs the person's own copy, counts only in a copy
+// an agent runs. The copies are Packdeck's own folder, Codex's and Claude Code's cached versions and Antigravity's
+// installed copy. They are looked for under every name Packdeck has used, not only the plugins written now, and a place
+// that cannot be read is named.
 // Each copy holding a hook or tool server without a current yes, and each that cannot be checked, marked unverified.
 // written holds the profiles a switch has just written when they are not saved yet.
 // reader, on a row for a part, is the agent that loads the folder holding it.
@@ -3167,19 +3218,13 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   }
   for (const slug of [...slugs].sort()) {
     const profile = profiles.find((item) => pluginSlug(item.name) === slug);
-    // When what Packdeck writes cannot be worked out, a copy may hold nothing at all, so everything in it is named.
-    const files = new Map<string, Buffer>();
-    const grokOverrides = new Map<string, GrokPluginOverrides>();
-    const skillFolders = new Set<string>();
-    try {
-      if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, skillFolders, home, undefined, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, homes);
-    } catch (error) {
-      files.clear();
-      found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true });
-    }
-    const expected = readPayload(filesSource(files));
-    const expectedGrok = (() => {
-      if (files.size === 0) return expected;
+    const payloads = (dedupe?: ProfilePluginDedupe) => {
+      const files = new Map<string, Buffer>();
+      const grokOverrides = new Map<string, GrokPluginOverrides>();
+      const skillFolders = new Set<string>();
+      if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, files, undefined, skillFolders, home, undefined, switches, undefined, dedupe, grokOverrides, homes);
+      const plugin = readPayload(filesSource(files));
+      if (files.size === 0) return { plugin, grok: plugin };
       const grokFiles = new Map<string, Buffer>();
       const overrides = grokOverrides.get(slug);
       const scopedGrok = [...skillFolders].some((dir) => dir.startsWith("grok-skills/"));
@@ -3197,12 +3242,24 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
         }
       }
       for (const [file, bytes] of overrides?.extraFiles ?? []) grokFiles.set(file, bytes);
-      return readPayload(filesSource(grokFiles));
-    })();
+      return { plugin, grok: readPayload(filesSource(grokFiles)) };
+    };
+    // When what Packdeck writes cannot be worked out, a copy may hold nothing at all, so everything in it is named.
+    const nothing = readPayload(filesSource(new Map()));
+    let expected = { plugin: nothing, grok: nothing };
+    let whole = expected;
+    try {
+      const dedupe = dedupePlan.bySlug.get(slug);
+      const now = payloads(dedupe);
+      whole = dedupe?.omitHooks.size ? payloads({ ...dedupe, omitHooks: new Map() }) : now;
+      expected = now;
+    } catch (error) {
+      found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true });
+    }
     // Claude Code keeps the copy its first install made while the plugin stays on, so that copy's manifest falls behind on
     // any change of skills. Only the hooks, tool servers and part files the copy
     // holds are compared, those its manifest leads to included.
-    const expectedClaude = { ...expected, routes: undefined };
+    const expectedClaude = { ...expected.plugin, routes: undefined };
     const folders: { folder: string; reader: HarnessId; moved: boolean; grok?: boolean; claude?: boolean }[] = [];
     // Claude Code 2.1.354 ran a hook, and 2.1.356 started a tool server, straight from Packdeck's own folder; Codex and
     // Grok Build load copies of their own.
@@ -3232,7 +3289,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       const source = folderSource(folder);
       const copy = readPayload(source);
       const unreadable = new Set(copy.unreadable.map((item) => `${item.what}\0${item.file}`));
-      for (const { what, file } of unexpectedPayload(copy, isGrok ? expectedGrok : claude ? expectedClaude : expected, moved, isGrok ? "grok" : "plugin")) found.push({ id: what, where: path.join(folder, file), copy: folder, ...agent, ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
+      for (const { what, file } of unexpectedPayload(copy, isGrok ? expected.grok : claude ? expectedClaude : expected.plugin, moved, { layouts: isGrok ? "grok" : "plugin", whole: isGrok ? whole.grok : whole.plugin, idle: claude === true || profile?.on !== true })) found.push({ id: what, where: path.join(folder, file), copy: folder, ...agent, ...(unreadable.has(`${what}\0${file}`) ? { unverified: true as const } : {}) });
       const record = source.read(PARTS_RECORD);
       if (record === null) continue;
       let parts: unknown;

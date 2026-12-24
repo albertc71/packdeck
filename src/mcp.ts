@@ -26,9 +26,9 @@ import type {
 
 export const HIDDEN_VALUE = "(value hidden)";
 const STASH_FILE = "disabled-mcp.json";
-const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
 // .claude.json keeps every project's history beside its servers, so a read-only audit allows far more.
-const RAW_MCP_FILE_BYTES = 64 * 1024 * 1024;
+export const RAW_MCP_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_STASH_FILE_BYTES = 8 * 1024 * 1024;
 
 const SENSITIVE_ARG_FLAG_RE = /^--?(?:api[-_]?key|apikey|token|access[-_]?token|auth[-_]?token|bearer|secret|client[-_]?secret|password|passwd|passphrase|auth|authorization|credential|private[-_]?key|session[-_]?key|cookie)$/i;

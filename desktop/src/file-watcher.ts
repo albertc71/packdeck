@@ -1,23 +1,22 @@
-// Bounded, symlink-safe, debounced filesystem watcher for ~/.packdeck and detected harness roots.
+// Bounded, debounced watcher for what a rebuild reads (src/rebuild-reads.ts), and for nothing else.
 // Keeps open OS watcher handles within MAX_WATCHERS, except one more on macOS for as long as waitForMacStream takes, and
 // disposes every handle and timer cleanly.
 import fs from "node:fs";
 import path from "node:path";
-import { homesFromEnv, resolveHarnessHomes, withCustomSkillRoots } from "../../src/paths.ts";
+import { agentRegistry } from "../../src/agent-plugins.ts";
+import { CREW_ID } from "../../src/crew-reader-contract.ts";
+import { whileShowing } from "../../src/closed-folders.ts";
+import { hookReads, oncePerFile } from "../../src/hooks.ts";
+import { homesFromEnv, withCustomSkillRoots } from "../../src/paths.ts";
+import { loadPlugins, type Plugin } from "../../src/plugins.ts";
+import { claudeServersDigest, rebuildReads, type RebuildReads } from "../../src/rebuild-reads.ts";
 import { loadSettings } from "../../src/store.ts";
-import type { Homes } from "../../src/types.ts";
+import { MAX_PENDING_PATHS, type FsChangeEvent } from "./requests.ts";
 
-export const MAX_WATCHERS = 48;
+// Every folder on the list for all agents at once is about 65; the rest is room for own folders and links.
+export const MAX_WATCHERS = 96;
 export const DEFAULT_DEBOUNCE_MS = 250;
-export const MAX_PENDING_PATHS = 64;
 const CLAUDE_JSON_POLL_MS = 2000;
-
-export type FsChangeEvent = {
-  paths: string[];
-  at: number;
-  limited?: boolean;
-  warning?: string;
-};
 
 export type WatchHandle = {
   close(): void;
@@ -47,7 +46,7 @@ export type StatLike = {
 };
 
 export type LiveWatcherOptions = {
-  homes: () => Homes;
+  reads: () => RebuildReads;
   onChange: (event: FsChangeEvent) => void;
   onWarning?: (warning: string) => void;
   maxWatchers?: number;
@@ -72,45 +71,6 @@ const IGNORED_NAMES = new Set([
   "lock",
 ]);
 
-const PACKDECK_IGNORED_NAMES = new Set([
-  "threads",
-  "conversations",
-  "command-records",
-  ".trash",
-  ".staging",
-  ".git",
-  "node_modules",
-  ".write-lock",
-  ".plugin-write.json",
-]);
-
-const LIBRARY_IGNORED_NAMES = new Set([
-  ".git",
-  "node_modules",
-  ".staging",
-  ".trash",
-]);
-
-const HARNESS_IGNORED_NAMES = new Set([
-  ".git",
-  "node_modules",
-  "cache",
-  "logs",
-  "debug",
-  "telemetry",
-  "shell-snapshots",
-  "todos",
-  "statsig",
-  "projects",
-  "sessions",
-  "file-history",
-  "paste-cache",
-  "plans",
-  "history.jsonl",
-  "backups",
-]);
-
-const PACKDECK_TRANSACTION_RE = /^\.(?:lock|retired-lock|import|publish|builtin|update|packdeck-directory)-/;
 const LIBRARY_TEMP_RE = /^\.(?:case|packdeck-directory)-/;
 
 function isTempOrLockName(name: string): boolean {
@@ -122,65 +82,131 @@ function isTempOrLockName(name: string): boolean {
   return false;
 }
 
-// Filters direct child names reported by non-recursive fs.watch handles.
-export function shouldIgnoreChange(
-  filename: string | null | undefined,
-  kind: WatchCandidate["kind"],
-): boolean {
-  if (!filename) return false;
-  if (isTempOrLockName(filename)) return true;
-  if (kind === "packdeck") {
-    return PACKDECK_IGNORED_NAMES.has(filename) || PACKDECK_TRANSACTION_RE.test(filename);
-  }
-  if (kind === "library") {
-    return LIBRARY_IGNORED_NAMES.has(filename) || LIBRARY_TEMP_RE.test(filename);
-  }
-  if (kind === "harness") {
-    return HARNESS_IGNORED_NAMES.has(filename) || filename.startsWith(".packdeck-directory-");
-  }
-  return filename === ".git" || filename === "node_modules" || filename.startsWith(".packdeck-directory-");
+// In a folder whose every item counts, the names that are only a write in progress or a tool's own bookkeeping.
+export function shouldIgnoreChange(filename: string): boolean {
+  return isTempOrLockName(filename) || LIBRARY_TEMP_RE.test(filename);
 }
 
-export type WatchCandidate = {
-  dir: string;
-  kind: "packdeck" | "library" | "harness" | "skills";
-};
+// Events carry the disk's spelling of a name, which can differ from the one in settings by letter case or accent encoding.
+const diskName = (name: string) => name.normalize().toLowerCase();
 
-// Orders targets by priority so ~/.packdeck and active skill roots always get handles before optional entity subfolders.
-export function collectWatchCandidates(homes: Homes): WatchCandidate[] {
-  const resolved = resolveHarnessHomes(homes);
-  const candidates: WatchCandidate[] = [
-    { dir: homes.packdeck, kind: "packdeck" },
-    { dir: path.join(homes.packdeck, "library"), kind: "library" },
-  ];
-  for (const root of homes.skillRoots) {
-    if (!root.system) candidates.push({ dir: root.path, kind: "skills" });
-  }
-  const harnessHomes = [
-    resolved.claude,
-    resolved.codex,
-    resolved.gemini,
-    resolved.geminiCli,
-    resolved.grok,
-    resolved.pi,
-    resolved.copilot,
-    resolved.kimi,
-    resolved.kimiCode,
-    resolved.opencode,
-    resolved.cursor,
-    resolved.agents,
-  ];
-  for (const dir of harnessHomes) {
-    candidates.push({ dir, kind: "harness" });
-  }
-  for (const dir of harnessHomes) {
-    for (const sub of ["hooks", "agents", "commands", "prompts"]) {
-      candidates.push({ dir: path.join(dir, sub), kind: "skills" });
+// One listed name in a folder: its spelling on the list, and the listed paths a change to it is reported as. A link on
+// the list gives its target's folder such a name too. counts says which changes to it do.
+type Listed = { name: string; reports: Set<string>; counts: Counts };
+// itself: a folder or link only when it appears, goes or is replaced, because Windows also names a folder for every change
+// inside it. there: a file only when it appears or goes. One name listed in several ways counts by the first of these.
+const COUNTS = ["any", "itself", "there"] as const;
+type Counts = (typeof COUNTS)[number];
+// What counts in one real folder. every holds each path it is followed by when all its items count.
+type Followed = { dir: string; dirs: Set<string>; names: Map<string, Listed>; every: Set<string> };
+
+const MAX_LINKS = 8;
+
+// Orders folders by priority: those that hold listed files, ~/.packdeck first, get handles before the rest, and what only
+// a hook's script needs comes last, after the targets of every other link.
+function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) => StatLike; realpath: (target: string) => string; linksIn: (dir: string) => string[] }): Map<string, Followed & { stat: StatLike }> {
+  // Many scripts share the folders above them, so the disk is asked once about each path, there or not.
+  const look = { lstat: oncePerFile(disk.lstat), realpath: oncePerFile(disk.realpath), readlink: oncePerFile((link) => fs.readlinkSync(link)), linksIn: disk.linksIn };
+  const found = new Map<string, Followed & { stat: StatLike }>();
+  const follow = (dir: string) => {
+    try {
+      const own = look.lstat(dir);
+      const real = look.realpath(dir);
+      // A link is never handed to the system's watch; the folder it leads to is.
+      const linked = own.isSymbolicLink();
+      const stat = linked ? look.lstat(real) : own;
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+      const folder = found.get(real) ?? { dir: linked ? real : dir, dirs: new Set<string>(), names: new Map<string, Listed>(), every: new Set<string>(), stat };
+      found.set(real, folder);
+      folder.dirs.add(dir);
+      return folder;
+    } catch {
+      return null;
     }
+  };
+  const list = (dir: string, name: string, report: string, counts: Counts = "any") => {
+    const names = follow(dir)?.names;
+    if (!names) return false;
+    const listed = names.get(diskName(name)) ?? { name, reports: new Set<string>(), counts };
+    listed.reports.add(report);
+    listed.counts = COUNTS.find((one) => one === listed.counts || one === counts)!;
+    names.set(diskName(name), listed);
+    return true;
+  };
+  // Each folder on the way to dir, itself first, with the one it is in. Nobody can make a folder in the root of a Mac's
+  // disk, and a watch there would hear of every change on the computer.
+  const wayTo = (dir: string) => {
+    const way: Array<{ at: string; up: string }> = [];
+    for (let at = dir, up = path.dirname(at); up !== at && !(process.platform === "darwin" && up === "/"); at = up, up = path.dirname(at)) way.push({ at, up });
+    return way;
+  };
+  // Lists each link on the way to a folder, and on the way to what those lead to: one that is pointed elsewhere changes
+  // what is found there, and nothing in the folder it led to says so.
+  const listLinksOnWay = (dir: string, report: string, seen = new Set<string>()) => {
+    for (const { at, up } of wayTo(dir)) {
+      if (seen.has(at)) continue;
+      seen.add(at);
+      if (!isLink(at)) continue;
+      list(up, path.basename(at), report, "itself");
+      try { listLinksOnWay(path.resolve(look.realpath(up), look.readlink(at)), report, seen); } catch { /* It went away; the next refresh looks again. */ }
+    }
+  };
+  // Lists a file whose folder may not be there yet: then the first missing part of its path counts, and once that is made
+  // the next refresh lists the part after it.
+  const listAhead = (dir: string, name: string, report: string, counts: Counts = "any", step = 0) => {
+    const listed = list(dir, name, report, counts);
+    listLinksOnWay(dir, report);
+    if (listed) return;
+    for (const { at, up } of wayTo(dir)) {
+      if (!list(up, path.basename(at), report, "itself")) continue;
+      // A link to a folder that is not there yet.
+      if (isLink(at)) followLink(at, report, counts, step);
+      return;
+    }
+  };
+  const isLink = (target: string) => {
+    try { return look.lstat(target).isSymbolicLink(); } catch { return false; }
+  };
+  const leadsToFolder = (link: string) => {
+    try { return look.lstat(look.realpath(link)).isDirectory(); } catch { return false; }
+  };
+  const followLink = (link: string, report: string, counts: Counts = "any", from = 0) => {
+    let at = link;
+    for (let step = from; step < MAX_LINKS && isLink(at); step++) {
+      // The contents of a linked folder, such as a skill kept elsewhere, need Refresh like those of a plain one.
+      if (step === 0 && leadsToFolder(at)) break;
+      try {
+        at = path.resolve(look.realpath(path.dirname(at)), look.readlink(at));
+      } catch {
+        break;
+      }
+      listAhead(path.dirname(at), path.basename(at), report, counts, step + 1);
+    }
+  };
+
+  for (const file of reads.files) list(path.dirname(file), path.basename(file), file);
+  const links = [...reads.files];
+  for (const dir of reads.folders) {
+    const folder = follow(dir);
+    if (!folder) continue;
+    folder.every.add(dir);
+    try {
+      for (const name of look.linksIn(folder.dir)) if (!shouldIgnoreChange(name)) links.push(path.join(dir, name));
+    } catch { /* An unreadable folder has no links to follow. */ }
   }
-  candidates.push({ dir: path.join(resolved.grok, "personas"), kind: "skills" });
-  candidates.push({ dir: path.join(resolved.opencode, "agent"), kind: "skills" });
-  return candidates;
+  for (const link of links) followLink(link, link);
+  for (const file of reads.scripts) listAhead(path.dirname(file), path.basename(file), file);
+  for (const file of reads.scripts) followLink(file, file);
+  for (const file of reads.markers) {
+    listAhead(path.dirname(file), path.basename(file), file, "there");
+    followLink(file, file, "there");
+  }
+  // These parents are followed already, so this takes no handle.
+  const parents = new Set([...reads.files, ...reads.scripts, ...reads.markers].map((file) => path.dirname(file)));
+  for (const dir of new Set([...reads.folders, ...parents])) {
+    if (parents.has(path.dirname(dir))) list(path.dirname(dir), path.basename(dir), dir, "itself");
+  }
+  return found;
 }
 
 function defaultWatchDir(
@@ -205,9 +231,6 @@ function waitForMacStream(dir: string): boolean {
   }
 }
 
-// Events carry the disk's spelling of a name, which can differ from the one in settings by letter case or accent encoding.
-const diskName = (name: string) => name.normalize().toLowerCase();
-
 const defaultFileWatch: FileWatchApi = {
   watchFile(file, listener) {
     const handler = (curr: fs.Stats, prev: fs.Stats) => {
@@ -220,14 +243,25 @@ const defaultFileWatch: FileWatchApi = {
   },
 };
 
-export function homesForWatchEnv(env: NodeJS.ProcessEnv): Homes {
-  const base = homesFromEnv(env);
+// The list for the homes the engine reads: the environment's, the person's own skill folders and those of added agents.
+export function readsForWatchEnv(env: NodeJS.ProcessEnv): RebuildReads {
+  let homes = homesFromEnv(env);
   try {
-    const settings = loadSettings(base.packdeck);
-    return withCustomSkillRoots(base, settings.customSkillRoots ?? []);
-  } catch {
-    return base;
-  }
+    homes = withCustomSkillRoots(homes, loadSettings(homes.packdeck).customSkillRoots ?? []);
+  } catch { /* The engine answers with the reason; the files that would fix it are still followed. */ }
+  let plugins: Plugin[] = [];
+  let checked: string[] = [];
+  try {
+    plugins = loadPlugins(homes.packdeck).plugins;
+    const registry = agentRegistry(homes, plugins);
+    homes = registry.homes;
+    checked = registry.specs.flatMap((spec) => spec.manifest ? [...spec.hooks ?? [], ...spec.agents ?? []] : []);
+  } catch { /* The engine reads on without a broken plugin list too. */ }
+  let hooks: Partial<ReturnType<typeof hookReads>> = {};
+  try {
+    hooks = whileShowing(() => hookReads(homes, homes.packdeck));
+  } catch { /* The engine answers with the reason, and the file that would fix it is on the list by its own name. */ }
+  return rebuildReads(homes, { crew: plugins.some(({ id, enabled }) => id === CREW_ID && enabled), checked, ...hooks, searchPath: (env.PATH ?? "").split(path.delimiter).filter((folder) => path.isAbsolute(folder)) });
 }
 
 export function createLiveWatcher(options: LiveWatcherOptions) {
@@ -238,6 +272,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   const fileWatch = options.fileWatch ?? defaultFileWatch;
   const lstat = options.lstat ?? ((target: string) => fs.lstatSync(target, { bigint: true }));
   const realpath = options.realpath ?? ((target: string) => fs.realpathSync(target));
+  const linksIn = (dir: string) => fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isSymbolicLink()).map((entry) => entry.name);
   const now = options.now ?? (() => Date.now());
 
   const identityOf = (stat: StatLike): string | null => {
@@ -246,14 +281,15 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     return `${stat.dev}:${stat.ino}`;
   };
 
-  // seen holds each direct child's signature when last looked at, and the folder's own under "".
-  type Folder = WatchCandidate & { seen: Map<string, string> };
+  // seen holds the signature of each name when last looked at, and the folder's own under "".
+  type Folder = Followed & { seen: Map<string, string> };
   const active = new Map<string, Folder & { handle: WatchHandle; identity: string | null }>();
   // The identity of each folder whose watch failed after it had opened, by real path.
   const failed = new Map<string, string | null>();
   const pending = new Set<string>();
   let unwatchClaudeJson: (() => void) | null = null;
   let watchedClaudeJson: string | null = null;
+  let claudeServers: string | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
   let started = false;
@@ -302,6 +338,12 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     timer.unref?.();
   };
 
+  // Where every item of a folder counts, so does every change to one that is also listed by its name.
+  const countsOf = (folder: Folder, name: string): Counts => {
+    const counts = folder.names.get(diskName(name))?.counts ?? "any";
+    return counts === "there" && folder.every.size > 0 ? "any" : counts;
+  };
+
   // A folder counts by identity and mode alone: its times move with what is inside it, which fs.watch does not report.
   const signatureOf = (target: string): string => {
     try {
@@ -314,28 +356,60 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   };
 
   const changedSinceSeen = (folder: Folder, name: string): boolean => {
-    const signature = signatureOf(path.join(folder.dir, name));
+    const target = path.join(folder.dir, name);
+    const signature = countsOf(folder, name) === "there" ? (fs.existsSync(target) ? "there" : "") : signatureOf(target);
     if (signature === (folder.seen.get(name) ?? "")) return false;
     if (signature) folder.seen.set(name, signature);
     else folder.seen.delete(name);
     return true;
   };
 
+  // The list's own spelling of a name it holds, and the disk's for any other.
+  const listedName = (folder: Folder, name: string) => folder.names.get(diskName(name))?.name ?? name;
+
+  // The paths a change to this name is reported as; none when a rebuild does not read it.
+  const reportsOf = (folder: Folder, name: string): string[] => [
+    ...folder.names.get(diskName(name))?.reports ?? [],
+    ...(shouldIgnoreChange(name) ? [] : [...folder.every].map((dir) => path.join(dir, name))),
+  ];
+
   const scan = (folder: Folder): string[] => {
     let names: string[] = [];
     try {
-      names = fs.readdirSync(folder.dir);
+      if (folder.every.size > 0) names = fs.readdirSync(folder.dir).map((name) => listedName(folder, name));
     } catch {
       // The folder went away, so everything seen in it now reads as removed.
     }
-    return [...new Set(["", ...names, ...folder.seen.keys()])]
-      .filter((name) => !shouldIgnoreChange(name, folder.kind) && changedSinceSeen(folder, name));
+    return [...new Set(["", ...names, ...[...folder.names.values()].map(({ name }) => name), ...folder.seen.keys()])]
+      .filter((name) => (name === "" || reportsOf(folder, name).length > 0) && changedSinceSeen(folder, name));
+  };
+
+  const reportName = (folder: Folder, name: string) => {
+    for (const changed of name === "" ? folder.dirs : reportsOf(folder, name)) schedule(changed);
   };
 
   const reportDifferences = () => {
     for (const folder of active.values()) {
-      for (const name of scan(folder)) schedule(path.join(folder.dir, name));
+      for (const name of scan(folder)) reportName(folder, name);
     }
+  };
+
+  const onEvent = (real: string, filename: string | null) => {
+    const folder = active.get(real);
+    if (disposed || !folder) return;
+    // A folder's own event carries no name, or the folder's.
+    if (!filename || diskName(filename) === diskName(path.basename(folder.dir))) {
+      // On macOS, under heavy activity, that one event can stand for changes anywhere below the folder, so other
+      // watched folders are compared too.
+      if (waitForStream) reportDifferences();
+      else reportName(folder, "");
+      return;
+    }
+    const name = listedName(folder, filename);
+    if (reportsOf(folder, name).length === 0) return;
+    // FSEvents also delivers changes from shortly before watching began.
+    if ((waitForStream || countsOf(folder, name) !== "any") && !changedSinceSeen(folder, name)) return;
+    reportName(folder, name);
   };
 
   // A rebuilt stream drops what the old one had queued for every folder, not only the one that was re-armed.
@@ -358,56 +432,31 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     }
   };
 
-  const syncClaudeJson = (homes: Homes) => {
-    const resolved = resolveHarnessHomes(homes);
-    const target = path.join(resolved.userHome, ".claude.json");
-    let exists = false;
-    try {
-      const stat = lstat(target);
-      exists = stat.isFile() && !stat.isSymbolicLink();
-    } catch {
-      exists = false;
-    }
-    if (!exists) {
-      if (unwatchClaudeJson) {
-        unwatchClaudeJson();
-        unwatchClaudeJson = null;
-        watchedClaudeJson = null;
-      }
-      return;
-    }
-    if (watchedClaudeJson === target && unwatchClaudeJson) return;
-    if (unwatchClaudeJson) unwatchClaudeJson();
+  const syncClaudeJson = (target: string) => {
+    if (watchedClaudeJson === target) return;
+    unwatchClaudeJson?.();
     watchedClaudeJson = target;
-    unwatchClaudeJson = fileWatch.watchFile(target, () => schedule(target));
+    claudeServers = claudeServersDigest(target);
+    unwatchClaudeJson = fileWatch.watchFile(target, () => {
+      const servers = claudeServersDigest(target);
+      if (servers !== null && servers === claudeServers) return;
+      claudeServers = servers;
+      schedule(target);
+    });
   };
 
   const reconcile = (starting = false) => {
     if (disposed || !started) return;
-    const homes = options.homes();
-    const desired = new Map<string, WatchCandidate & { identity: string | null }>();
+    const reads = options.reads();
+    const desired = new Map<string, Followed & { identity: string | null }>();
     let droppedForCap = false;
 
-    for (const candidate of collectWatchCandidates(homes)) {
-      let stat: StatLike;
-      try {
-        stat = lstat(candidate.dir);
-      } catch {
-        continue;
-      }
-      if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
-      let real: string;
-      try {
-        real = realpath(candidate.dir);
-      } catch {
-        continue;
-      }
-      if (desired.has(real)) continue;
+    for (const [real, { stat, ...folder }] of followedFolders(reads, { lstat, realpath, linksIn })) {
       if (desired.size >= maxWatchers) {
         droppedForCap = true;
-        continue;
+        break;
       }
-      desired.set(real, { ...candidate, identity: identityOf(stat) });
+      desired.set(real, { ...folder, identity: identityOf(stat) });
     }
 
     for (const existing of [...active.keys()]) {
@@ -416,7 +465,18 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
       if (!next || (current?.identity && next.identity && current.identity !== next.identity)) {
         closeEntry(existing);
         // Closing drops the queued event that says this folder was removed or replaced.
-        if (waitForStream && current) schedule(current.dir);
+        if (waitForStream && current) reportName(current, "");
+      } else if (current) {
+        // Something new to follow in a folder that is already open, such as the target of a link made since.
+        const gained = [...next.names.values()].filter(({ name, reports }) => [...reports].some((file) => !reportsOf(current, name).includes(file)));
+        const gainedAll = [...next.every].filter((dir) => !current.every.has(dir));
+        Object.assign(current, { dirs: next.dirs, names: next.names, every: next.every });
+        for (const { name, reports } of gained) {
+          if (waitForStream || countsOf(current, name) !== "any") changedSinceSeen(current, name);
+          for (const file of reports) schedule(file);
+        }
+        if (gainedAll.length > 0) scan(current);
+        for (const dir of gainedAll) schedule(dir);
       }
     }
 
@@ -426,7 +486,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     }
 
     if (fatalLimitHit) {
-      syncClaudeJson(homes);
+      syncClaudeJson(reads.claudeJson);
       return;
     }
 
@@ -436,32 +496,13 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
         limited = true;
         break;
       }
-      const folder: Folder = { dir: candidate.dir, kind: candidate.kind, seen: new Map() };
+      const folder: Folder = { dir: candidate.dir, dirs: candidate.dirs, names: candidate.names, every: candidate.every, seen: new Map() };
       if (waitForStream) scan(folder);
+      else for (const { name } of folder.names.values()) if (countsOf(folder, name) !== "any") changedSinceSeen(folder, name);
       try {
         const handle = watchDir(
           candidate.dir,
-          (_eventType, rawName) => {
-            if (disposed) return;
-            const filename = rawName === null || rawName === undefined
-              ? null
-              : typeof rawName === "string"
-                ? rawName
-                : rawName.toString("utf8");
-            if (shouldIgnoreChange(filename, candidate.kind)) return;
-            if (waitForStream) {
-              // macOS names a folder's own event after the folder. Under heavy activity that one event can stand for
-              // changes anywhere below it, so other watched folders are compared too.
-              if (!filename || diskName(filename) === diskName(path.basename(candidate.dir))) {
-                reportDifferences();
-                return;
-              }
-              // FSEvents also delivers changes from shortly before watching began.
-              if (!changedSinceSeen(folder, filename)) return;
-            }
-            const changed = filename ? path.join(candidate.dir, filename) : candidate.dir;
-            schedule(changed);
-          },
+          (_eventType, rawName) => onEvent(real, rawName === null || rawName === undefined ? null : String(rawName)),
           (error) => {
             closeEntry(real);
             failed.set(real, candidate.identity);
@@ -479,7 +520,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
         // The panel read its list before this refresh, so nothing else reports what the folder gained in between.
         // Each report makes the panel ask again, which refreshes again, so a folder whose watch fails after every
         // opening, as on a network share that sends no changes, would otherwise keep the panel reloading.
-        if (!starting && failed.get(real) !== candidate.identity) schedule(candidate.dir);
+        if (!starting && failed.get(real) !== candidate.identity) reportName(folder, "");
       } catch (error) {
         const code = (error as NodeJS.ErrnoException)?.code;
         if (code === "EMFILE" || code === "ENOSPC") {
@@ -491,7 +532,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
       }
     }
 
-    syncClaudeJson(homes);
+    syncClaudeJson(reads.claudeJson);
   };
 
   return {

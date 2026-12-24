@@ -5,13 +5,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { packFilesRoot } from "./paths.ts";
 import { writeDigest } from "./plugin-writes.ts";
+import { isLink, skillTextFile } from "./skills.ts";
 import { loadPacks, loadProfiles, PackdeckError, packStorage } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
+import type { SkillRecord } from "./types.ts";
 
 export const PROFILE_PREVIEWS_FILE = "profile-previews.json";
 
 // Everything a switch of this profile can put in front of an agent. A pack Packdeck copied counts whole, so a hook or
-// tool server added anywhere in it changes the scope; an installed skill counts by its own folder.
+// tool server added anywhere in it changes the scope; an installed skill counts by its own folder and, when its SKILL.md
+// is a link, by the text that link leads to.
 export function profileScope(home: string, name: string): string {
   const profile = loadProfiles(home).find((item) => item.name === name);
   if (!profile) throw new PackdeckError(`no profile ${name}`);
@@ -23,9 +26,26 @@ export function profileScope(home: string, name: string): string {
     const skills = pack.skills.map((skill) => [skill.name, skill.relativePath ?? null]);
     if (packStorage(home, pack) === "copy") return [id, skills, writeDigest(packFilesRoot(home, id))];
     // An installed skill can be a link to its folder; the digest of a link is only where it points.
-    return [id, skills, pack.skills.map((skill) => writeDigest(fs.realpathSync.native(skill.directory)))];
+    return [id, skills, pack.skills.flatMap((skill) => [writeDigest(fs.realpathSync.native(skill.directory)), ...linkedText(skill)])];
   });
   return createHash("sha256").update(JSON.stringify([members, contents])).digest("hex");
+}
+
+// Nothing for a plain SKILL.md, which its folder's digest covers, so a confirmation saved before linked texts were counted
+// still holds where the agent's folder has no such link. A linked file that cannot be read counts by its error: the scope
+// covers every skill in the agent's folder, so failing here would bring up the preview at each press of every profile that
+// holds one of them. The link of a switched-off skill can come to lead to a folder, whose contents no agent gets, or to a
+// pipe, where a read would wait for a writer.
+function linkedText(skill: SkillRecord): string[] {
+  if (!isLink(path.join(skill.directory, "SKILL.md"))) return [];
+  try {
+    const file = skillTextFile(skill);
+    return [fs.statSync(file).isFile() ? `f:${createHash("sha256").update(fs.readFileSync(file)).digest("hex")}` : "not a file"];
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (!code) throw error;
+    return [code];
+  }
 }
 
 function load(home: string): Record<string, string> {

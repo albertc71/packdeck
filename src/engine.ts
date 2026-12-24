@@ -134,7 +134,7 @@ import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptio
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
-import { onWithdrawnRecovery, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
+import { onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { ANTIGRAVITY_SENDS, findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
@@ -607,7 +607,14 @@ export function openEngine(options: EngineOptions) {
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
       checkQuarantine: (id, only) => quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
-      packStamp: (id) => digest(packDir(options.home, id)),
+      // Removing a pack first copies each of its files for Undo, so there one that cannot be read refuses the set.
+      packStamp: (id, removed) => {
+        const folder = packDir(options.home, id);
+        if (removed) return digest(folder);
+        // The places a profile's writer opens by name, so below a folder that refuses its listing the stamp still covers them.
+        const skills = byId.get(id)?.skills ?? [];
+        return readDigest(folder, [path.join(folder, "pack.json"), packFilesRoot(options.home, id), ...skills.map((skill) => path.join(skill.directory, "SKILL.md"))]);
+      },
     };
   };
   const pluginTargets = (operations: Operation[], touchesSettings: boolean, checkedTargets: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> }): Target[] => {
@@ -2913,8 +2920,8 @@ export function openEngine(options: EngineOptions) {
         denyPart: (partId) => engine.denyPart(partId),
       });
     },
-    agents(filters?: { harness?: HarnessId; sourceKind?: AgentRecord["sourceKind"]; agentKind?: AgentRecord["agentKind"] }): AgentRecord[] {
-      const all = scanAgents(options.homes, options.home);
+    agents(filters?: { harness?: HarnessId; sourceKind?: AgentRecord["sourceKind"]; agentKind?: AgentRecord["agentKind"] }, unopened?: DiscoverOptions["unopened"]): AgentRecord[] {
+      const all = scanAgents(options.homes, options.home, { unopened });
       if (!filters) return all;
       return all.filter((item) => {
         if (filters.harness && !item.harnesses.includes(filters.harness)) return false;
@@ -3371,7 +3378,7 @@ export function openEngine(options: EngineOptions) {
     profileScope: (name: string) => profileScope(options.home, name),
     markProfilePreviewed: (name: string, scope: string) => locked(() => markPreviewed(options.home, name, scope)),
     // The tray's switch while no window is open. The check and the switch share one lock, so no change made with
-    // Packdeck can land between them; whatever cannot be read needs the preview, which names the trouble.
+    // Packdeck can land between them; whatever cannot be read needs the preview.
     switchPreviewed: ({ name, enabled, exclusive }: { name: string; enabled: boolean; exclusive: boolean }): { switched: false } | { switched: true; report: ApplyReport } => locked(() => {
       if (!switchesWithoutPreview(name, exclusive)) return { switched: false };
       return { switched: true, report: exclusive ? use(name, { exclusive }).report : enabled ? switchOn(name) : switchOff(name) };

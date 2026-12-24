@@ -1,0 +1,318 @@
+// Intent: when a library pack's plugin.json, hooks/hooks.json or .mcp.json cannot be read, each switch and Restore must
+// name that file and say which profile is written without the pack's hooks, tool servers or commands. A guard hook the
+// person allowed must not stop running unnoticed. VISION.md: "Failures are named, never guessed."
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { loadApprovals, saveApprovals } from "../src/approvals.ts";
+import { openEngine } from "../src/engine.ts";
+import { defaultHomes, packDir, packFilesRoot } from "../src/paths.ts";
+import { denyList, denyRead, readsEverything } from "./deny-read.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+const SQL = "---\nname: sql-tuning\ndescription: Finds slow queries\n---\n\nRead the query plan first.\n";
+const DEPLOY = "---\ndescription: Deploys the branch to staging\n---\n\nDeploy the branch.\n";
+const GUARD = JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "node ${CLAUDE_PLUGIN_ROOT}/scripts/guard.js" }] }] } });
+const NOTES = { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/notes.js"] } };
+const SCRIPTS = { "scripts/guard.js": "process.exit(0);\n", "scripts/notes.js": "process.stdin.resume();\n" };
+const EVERY_KIND = "commands, subagents, hooks and tool servers";
+
+// A library holding one pack of these files, an installed skill to switch, and the profile Daily holding the whole pack,
+// switched on with every hook and tool server of the pack allowed.
+function library(t: TestContext, files: Record<string, string>) {
+  const root = scratchFolder(t, "packdeck-pack-settings-");
+  const homes = defaultHomes(root);
+  const put = (folder: string, texts: Record<string, string>) => {
+    for (const [name, text] of Object.entries(texts)) {
+      fs.mkdirSync(path.dirname(path.join(folder, name)), { recursive: true });
+      fs.writeFileSync(path.join(folder, name), text);
+    }
+  };
+  fs.mkdirSync(homes.codex, { recursive: true });
+  put(path.join(homes.claude, "skills"), { "code-review/SKILL.md": "---\nname: code-review\ndescription: Reviews a pull request for regressions\n---\n\nList each problem.\n" });
+  put(path.join(root, "team-pack"), files);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.scan();
+  const pack = engine.add(path.join(root, "team-pack"));
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack.id);
+  engine.on("Daily");
+  for (const part of engine.parts()) if ("hash" in part) engine.allowPart(part.id, part.hash);
+  let enabled = true;
+  return {
+    homes, engine, pack,
+    at: (name: string) => path.join(packFilesRoot(homes.packdeck, pack.id), name),
+    switchSkill: () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: (enabled = !enabled) }).effects,
+    // Which kinds of the pack's parts the profile's published plugin holds.
+    published: (profile: string) => {
+      const file = (name: string) => {
+        const place = path.join(homes.packdeck, "generated", "marketplace", "plugins", `pd-${profile.toLowerCase()}`, name);
+        return fs.existsSync(place) ? fs.readFileSync(place, "utf8") : "";
+      };
+      return [
+        ...(file("commands/deploy.md") ? ["command"] : []),
+        ...(file("agents/tester.md") ? ["subagent"] : []),
+        ...(file("hooks/hooks.json").includes("guard.js") ? ["hook"] : []),
+        ...(file(".mcp.json").includes("notes.js") ? ["tool server"] : []),
+      ];
+    },
+  };
+}
+
+// The messages about what a profile was written without, each with the system's reason for a file taken out.
+const leftOut = (said: string[]) => said.filter((line) => /^\w+: .*\bleft out\b/.test(line)).map((line) => line.replaceAll(/ \((?:EACCES|EPERM)\)/g, "")).sort();
+const message = (profile: string, what: string, ...files: string[]) =>
+  `${profile}: left out ${what} from team-pack; Packdeck could not read ${files.join(", ")}. The next skill or profile switch tries ${files.length === 1 ? "it" : "them"} again`;
+
+// Bounded check of one rule on the real engine: whichever of a pack's plugin.json, hooks/hooks.json and .mcp.json cannot
+// be read, every switch, All off and Restore goes through and names each such file once for each profile holding the pack,
+// or once for each part a profile picked from it that the file may hold, publishes the parts that need none of them, and
+// says nothing for a profile holding only a skill. All 8 combinations of the files are tried with each of the 4 on and off
+// states of two profiles and each of 7 actions.
+test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json cannot be read, every switch goes through and names each file once for each profile written without what it holds", { skip: readsEverything }, (t) => {
+  const { homes, engine, pack, at, switchSkill, published } = library(t, {
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }),
+    "skills/sql-tuning/SKILL.md": SQL,
+    "commands/deploy.md": DEPLOY,
+    "agents/tester.md": "---\nname: tester\ndescription: Runs the tests a change needs\n---\n\nRun the tests.\n",
+    "hooks/hooks.json": GUARD,
+    ".mcp.json": JSON.stringify({ mcpServers: NOTES }),
+    ...SCRIPTS,
+  });
+  const [manifest, hooks, servers] = [".claude-plugin/plugin.json", "hooks/hooks.json", ".mcp.json"].map(at);
+  engine.createProfile("Picked");
+  for (const [kind, memberName] of [["command", "deploy"], ["agent", "tester"], ["hook", "hook on PreToolUse matching Bash"], ["mcp", "notes"]] as const) {
+    engine.addToProfile("Picked", pack.id, undefined, undefined, { kind, memberName });
+  }
+  engine.createProfile("Reader");
+  engine.addToProfile("Reader", pack.id, "sql-tuning");
+  for (const profile of ["Picked", "Reader"]) engine.on(profile);
+  const allowed = loadApprovals(homes.packdeck);
+  assert.equal(allowed.length, 2);
+  const every = ["command", "subagent", "hook", "tool server"];
+  assert.deepEqual([published("Daily"), published("Picked"), published("Reader")], [every, every, []]);
+
+  const isOn = (name: string) => engine.status().profiles.find((profile) => profile.name === name)!.on;
+  const flip = (name: string) => (isOn(name) ? engine.off(name) : engine.on(name)).effects;
+  const actions: Record<string, () => string[]> = {
+    // First, while the installed skill is still on: with nothing left to switch off, no profile is written.
+    "turn all skills off": () => engine.allPacksOff().effects,
+    "switch a skill": () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: true }).effects,
+    "switch Daily": () => flip("Daily"),
+    "switch Picked": () => flip("Picked"),
+    // As the app does for a profile whose preview has not been confirmed yet.
+    "confirm the preview of switching Daily": () => {
+      const set = { operations: [{ op: "switch", id: "profile:Daily", enabled: !isOn("Daily") }] };
+      return engine.plugins.apply(set, engine.plugins.check(set).digest).effects;
+    },
+    "turn all profiles off": () => engine.allProfilesOff().effects,
+    restore: () => engine.restore(),
+  };
+  let tried = 0;
+  for (let denied = 0; denied < 8; denied += 1) {
+    const closed = [manifest, hooks, servers].filter((_, index) => denied & (1 << index));
+    const lost = (own?: string) => closed.filter((file) => file === manifest || file === own);
+    const says = [
+      ...(closed.includes(manifest) ? [message("Daily", `any ${EVERY_KIND} that need .claude-plugin/plugin.json`, manifest)] : []),
+      ...(closed.includes(hooks) ? [message("Daily", "any hooks declared in hooks/hooks.json", hooks)] : []),
+      ...(closed.includes(servers) ? [message("Daily", "any tool servers declared in .mcp.json", servers)] : []),
+      ...([["command deploy"], ["subagent tester"], ["hook on PreToolUse matching Bash", hooks], ["tool server notes", servers]] as const)
+        .filter(([, own]) => lost(own).length > 0).map(([part, own]) => message("Picked", `the ${part}`, ...lost(own))),
+    ].sort();
+    const readable = every.filter((part) => lost(part === "hook" ? hooks : part === "tool server" ? servers : undefined).length === 0);
+    const step = (what: string, from: string) => {
+      const label = `${what} from ${from}, unreadable: ${closed.join(", ") || "none"}`;
+      assert.deepEqual(leftOut(actions[what]()), says, label);
+      // Restore takes every yes back, so no hook or tool server stays.
+      const holds = what === "restore" ? readable.filter((part) => part === "command" || part === "subagent") : readable;
+      assert.deepEqual([published("Daily"), published("Picked"), published("Reader")], [holds, holds, []], label);
+      if (what === "restore") saveApprovals(homes.packdeck, allowed);
+    };
+    const reopen = closed.map((file) => denyRead(file));
+    // Restore goes first, while the parts are still published.
+    step("restore", "the start");
+    for (const on of [[], ["Daily"], ["Picked"], ["Daily", "Picked"]]) {
+      for (const what of Object.keys(actions)) {
+        for (const profile of ["Daily", "Picked"]) if (isOn(profile) !== on.includes(profile)) step(`switch ${profile}`, "between two cases");
+        step(what, `${on.join(" and ") || "no profile"} on`);
+        tried += 1;
+      }
+    }
+    for (const allow of reopen) allow();
+    assert.deepEqual(leftOut(switchSkill()), [], `once ${closed.join(", ")} can be read`);
+    assert.deepEqual([published("Daily"), published("Picked")], [every, every], `once ${closed.join(", ")} can be read`);
+  }
+  assert.equal(tried, 8 * 4 * 7);
+});
+
+// The same ask, in the other places a pack can keep what it sets up.
+test("a closed folder, a file the manifest names and a pack without skills are named by Restore and by a switch, and a file that takes nothing away is not", { skip: readsEverything }, (t) => {
+  const named = JSON.stringify({ name: "team-pack", hooks: "./config/guards.json", mcpServers: "./config/servers.json" });
+  const portable = JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json", name: "team-pack" });
+  const portableServers = JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json", mcpServers: { notes: { type: "stdio", command: "node", args: ["${PLUGIN_ROOT}/scripts/notes.js"] } } });
+  const skill = { "skills/sql-tuning/SKILL.md": SQL };
+  // notOnWindows: denying a folder's listing there still lets each file in it be opened, so nothing is left out.
+  const shapes: { shape: string; files: Record<string, string>; close: string[]; says: [what: string, file: string][]; notOnWindows?: true }[] = [
+    { shape: "closed folders of the manifest and the hooks", files: { ...skill, ...SCRIPTS, ".claude-plugin/plugin.json": named, "hooks/hooks.json": GUARD }, close: [".claude-plugin", "hooks"], notOnWindows: true,
+      says: [[`any ${EVERY_KIND} that need .claude-plugin/plugin.json`, ".claude-plugin/plugin.json"], ["any hooks declared in hooks/hooks.json", "hooks/hooks.json"]] },
+    { shape: "a plugin in a closed folder of the pack", files: { "plugins/db/.claude-plugin/plugin.json": named, "plugins/db/skills/sql-tuning/SKILL.md": SQL, "plugins/db/commands/deploy.md": DEPLOY }, close: ["plugins/db"], notOnWindows: true,
+      says: [["the skill sql-tuning", "plugins/db/skills/sql-tuning/SKILL.md"], [`any ${EVERY_KIND} of any plugin in a closed folder`, "plugins/db"]] },
+    { shape: "a skill's own closed folder", files: { ...skill, "plugin.json": JSON.stringify({ name: "team-pack" }) }, close: ["skills/sql-tuning"], notOnWindows: true,
+      says: [["the skill sql-tuning", "skills/sql-tuning/SKILL.md"], [`any ${EVERY_KIND} of any plugin in a closed folder`, "skills/sql-tuning"]] },
+    { shape: "configs the manifest names", files: { ...skill, ...SCRIPTS, ".claude-plugin/plugin.json": named, "config/guards.json": GUARD, "config/servers.json": JSON.stringify(NOTES) }, close: ["config/guards.json", "config/servers.json"],
+      says: [["any hooks declared in config/guards.json", "config/guards.json"], ["any tool servers declared in config/servers.json", "config/servers.json"]] },
+    { shape: "one file for hooks and tool servers", files: { ...skill, ...SCRIPTS, "plugin.json": JSON.stringify({ name: "team-pack", hooks: "./setup.json", mcpServers: "./setup.json" }), "setup.json": JSON.stringify({ ...JSON.parse(GUARD), mcpServers: NOTES }) }, close: ["setup.json"],
+      says: [["any hooks and tool servers declared in setup.json", "setup.json"]] },
+    { shape: "a pack without skills", files: { ...SCRIPTS, ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack", mcpServers: NOTES }), "commands/deploy.md": DEPLOY, "hooks/hooks.json": GUARD }, close: [".claude-plugin/plugin.json", "hooks/hooks.json"],
+      says: [[`any ${EVERY_KIND} that need .claude-plugin/plugin.json`, ".claude-plugin/plugin.json"], ["any hooks declared in hooks/hooks.json", "hooks/hooks.json"]] },
+    { shape: "the portable format's tool servers", files: { ...skill, ...SCRIPTS, "plugin.json": portable, "mcp.json": portableServers }, close: ["mcp.json"], says: [["any tool servers declared in mcp.json", "mcp.json"]] },
+    { shape: "the portable format's manifest beside another", files: { ...skill, ...SCRIPTS, ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }), "plugin.json": portable, "mcp.json": portableServers }, close: ["plugin.json"],
+      says: [["any tool servers that need plugin.json", "plugin.json"]] },
+    { shape: "manifests that come after the one Packdeck reads", files: { ...skill, ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }), "plugin.json": JSON.stringify({ name: "team-pack" }), ".codex-plugin/plugin.json": JSON.stringify({ name: "team-pack" }) }, close: ["plugin.json", ".codex-plugin/plugin.json"], says: [] },
+  ];
+  for (const { shape, files, close, says } of shapes.filter((item) => process.platform !== "win32" || !item.notOnWindows)) {
+    const { engine, at, switchSkill } = library(t, files);
+    const reopen = close.map((file) => denyRead(at(file)));
+    const expected = says.map(([what, file]) => message("Daily", what, at(file))).sort();
+    try {
+      assert.deepEqual(leftOut(engine.restore()), expected, `${shape}, Restore`);
+      assert.deepEqual(leftOut(switchSkill()), expected, `${shape}, a switch`);
+    } finally {
+      for (const allow of reopen) allow();
+    }
+    assert.deepEqual(leftOut(switchSkill()), [], `${shape}, once everything can be read`);
+  }
+});
+
+// Intent: a line says what a profile is written without, so a part it still holds is not named.
+test("a command and a hook picked from one of a pack's two plugins are named while that plugin's manifest cannot be read, and not while only the other's cannot", { skip: readsEverything }, (t) => {
+  const plugin = (folder: string, skill: string, command: string, matcher: string) => Object.fromEntries(Object.entries({
+    ...SCRIPTS,
+    ".claude-plugin/plugin.json": JSON.stringify({ name: folder }),
+    [`skills/${skill}/SKILL.md`]: SQL.replace("sql-tuning", skill),
+    [`commands/${command}.md`]: DEPLOY,
+    "hooks/hooks.json": GUARD.replace("Bash", matcher),
+  }).map(([name, text]) => [`plugins/${folder}/${name}`, text]));
+  const { engine, pack, at, switchSkill } = library(t, { ...plugin("db", "sql-tuning", "deploy", "Bash"), ...plugin("web", "page-speed", "publish", "Write") });
+  engine.createProfile("Picked");
+  for (const [kind, memberName] of [["command", "deploy"], ["hook", "hook on PreToolUse matching Bash"]] as const) engine.addToProfile("Picked", pack.id, undefined, undefined, { kind, memberName });
+  engine.off("Daily");
+  const named = () => leftOut(switchSkill()).filter((line) => line.startsWith("Picked: "));
+  const [db, web] = ["db", "web"].map((folder) => at(`plugins/${folder}/.claude-plugin/plugin.json`));
+  const reopen = denyRead(web);
+  assert.deepEqual(named(), []);
+  reopen();
+  denyRead(db);
+  assert.deepEqual(named(), [message("Picked", "the command deploy", db), message("Picked", "the hook on PreToolUse matching Bash", db)]);
+});
+
+// Intent: a guard hook picked on its own from a pack that is one skill, with its plugin.json and hooks beside SKILL.md, must
+// not stop unnoticed either: that profile holds no skill whose own line would tell of the closed folder.
+test("a hook picked from a pack that is one skill is named by Restore and by a switch while the pack's folder cannot be opened", { skip: readsEverything || process.platform === "win32" }, (t) => {
+  const { engine, pack, at, switchSkill, published } = library(t, { ...SCRIPTS, "SKILL.md": SQL, "plugin.json": JSON.stringify({ name: "team-pack" }), "hooks/hooks.json": GUARD });
+  engine.createProfile("Picked");
+  engine.addToProfile("Picked", pack.id, undefined, undefined, { kind: "hook", memberName: "hook on PreToolUse matching Bash" });
+  engine.on("Picked");
+  engine.off("Daily");
+  assert.deepEqual(published("Picked"), ["hook"]);
+  const named = (said: string[]) => leftOut(said).filter((line) => line.startsWith("Picked: "));
+  const says = [message("Picked", "the hook on PreToolUse matching Bash", at("."))];
+  const reopen = denyRead(at("."));
+  try {
+    assert.deepEqual(named(engine.restore()), says, "Restore");
+    assert.deepEqual(named(switchSkill()), says, "a switch");
+    assert.deepEqual(published("Picked"), []);
+  } finally {
+    reopen();
+  }
+});
+
+// Intent: the same ask for a switch of one of the person's own subagents, which writes every saved profile too, and README.md,
+// "Hooks and subagents": a saved profile that holds a subagent keeps it while the subagent is switched off.
+test("switching a person's own subagent off or on, and Restore, name a pack's unreadable settings files and keep that subagent in the profile", { skip: readsEverything }, (t) => {
+  const { homes, engine, at, published } = library(t, { ...SCRIPTS, "skills/sql-tuning/SKILL.md": SQL, ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }), "commands/deploy.md": DEPLOY, "hooks/hooks.json": GUARD });
+  const own = path.join(homes.claude, "agents", "reviewer.md");
+  fs.mkdirSync(path.dirname(own), { recursive: true });
+  fs.writeFileSync(own, "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nList each problem.\n");
+  engine.scan();
+  const id = "claude:agent:agents/reviewer.md";
+  engine.addToProfile("Daily", "", undefined, undefined, { kind: "agent", memberId: id });
+  const inProfile = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "agents", "reviewer.md");
+  const holds = () => ({ ownFile: fs.existsSync(own), reviewer: fs.existsSync(inProfile), pack: published("Daily") });
+  const [manifest, hooks] = [".claude-plugin/plugin.json", "hooks/hooks.json"].map(at);
+  const says = [message("Daily", `any ${EVERY_KIND} that need .claude-plugin/plugin.json`, manifest), message("Daily", "any hooks declared in hooks/hooks.json", hooks)].sort();
+  const reopen = [manifest, hooks].map((file) => denyRead(file));
+  for (const enabled of [false, true]) {
+    assert.deepEqual(leftOut(engine.toggleAgent(id, enabled).effects), says, `switched ${enabled ? "on" : "off"}`);
+    assert.deepEqual(holds(), { ownFile: enabled, reviewer: true, pack: [] }, `switched ${enabled ? "on" : "off"}`);
+  }
+  for (const allow of reopen) allow();
+  assert.deepEqual(leftOut(engine.toggleAgent(id, false).effects), []);
+  assert.deepEqual(holds(), { ownFile: false, reviewer: true, pack: ["command", "hook"] });
+  for (const file of [manifest, hooks]) denyRead(file);
+  assert.deepEqual(leftOut(engine.restore()), says, "Restore");
+  assert.deepEqual(holds(), { ownFile: true, reviewer: true, pack: [] }, "Restore");
+});
+
+// Intent: confirming a preview must never apply what it did not show, so one shown while a file could not be read ends once
+// the file can be, and the other way round.
+test("a profile's preview shown before a pack's hooks.json closed or opened again applies nothing, and a new one goes through", { skip: readsEverything }, (t) => {
+  const { engine, at } = library(t, { ...SCRIPTS, "skills/sql-tuning/SKILL.md": SQL, "plugin.json": JSON.stringify({ name: "team-pack" }), "hooks/hooks.json": GUARD });
+  const isOn = () => engine.status().profiles[0].on;
+  const off = { operations: [{ op: "switch", id: "profile:Daily", enabled: false }] };
+  const shownOpen = engine.plugins.check(off).digest;
+  const reopen = denyRead(at("hooks/hooks.json"));
+  assert.throws(() => engine.plugins.apply(off, shownOpen), /differs from what was shown/);
+  const shownClosed = engine.plugins.check(off).digest;
+  reopen();
+  assert.throws(() => engine.plugins.apply(off, shownClosed), /differs from what was shown/);
+  assert.equal(isOn(), true);
+  engine.plugins.apply(off, engine.plugins.check(off).digest);
+  assert.equal(isOn(), false);
+});
+
+// Intent: docs/plugins.md, "The desktop app applies only the checked version. Review it again if a referenced ... pack ...
+// changes." A folder that refuses its listing still lets files in it be opened by name, so an edit there can be published.
+// Bounded check on the real engine: each folder of a pack refuses its listing in turn, and each file of the pack is edited
+// after the preview. Confirm is refused or publishes nothing of the edit, for a pack with a skill and one without.
+test("bounded check: a profile's preview shown while a folder of a pack refuses its listing never publishes a file edited since", { skip: readsEverything }, (t) => {
+  const EDIT = "Edited after the preview";
+  const command = { "plugin.json": JSON.stringify({ name: "team-pack" }), "commands/deploy.md": DEPLOY, "agents/tester.md": "---\nname: tester\ndescription: Runs the tests\n---\n\nRun them.\n" };
+  let cases = 0;
+  for (const files of [{ ...command, "skills/sql-tuning/SKILL.md": SQL, "skills/sql-tuning/queries.md": "Slowest first.\n", "hooks/hooks.json": GUARD, ...SCRIPTS }, command] as Record<string, string>[]) {
+    const { homes, engine, pack } = library(t, files);
+    const base = packDir(homes.packdeck, pack.id);
+    const all = fs.readdirSync(base, { recursive: true, withFileTypes: true }).map((entry) => ({ place: path.join(entry.parentPath, entry.name), folder: entry.isDirectory() }));
+    const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+    const published = () => fs.readdirSync(plugin, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => fs.readFileSync(path.join(entry.parentPath, entry.name), "utf8")).join("\n");
+    assert.match(published(), /Deploy the branch\./);
+    for (const folder of [base, ...all.filter((entry) => entry.folder).map((entry) => entry.place)]) {
+      for (const { place } of all.filter((entry) => !entry.folder)) {
+        const label = `${path.relative(base, folder) || "the pack's folder"} closed, ${path.relative(base, place)} edited`;
+        const text = fs.readFileSync(place, "utf8");
+        const reopen = denyList(folder);
+        try {
+          const set = { operations: [{ op: "switch", id: "profile:Daily", enabled: !engine.status().profiles[0].on }] };
+          const shown = engine.plugins.check(set).digest;
+          fs.writeFileSync(place, place.endsWith(".json") ? JSON.stringify({ ...JSON.parse(text), description: EDIT }) : `${text}\n${EDIT}\n`);
+          let refused = false;
+          try {
+            engine.plugins.apply(set, shown);
+          } catch (error) {
+            assert.match(String(error), /differs from what was shown/, label);
+            refused = true;
+          }
+          assert.ok(refused || !published().includes(EDIT), `${label}: published without a new preview`);
+          // Packdeck opens these two by name wherever their folder can be entered, so the preview always covers them.
+          if (["SKILL.md", "pack.json"].includes(path.basename(place))) assert.ok(refused, `${label}: applied`);
+          cases++;
+        } finally {
+          fs.writeFileSync(place, text);
+          reopen();
+        }
+      }
+    }
+  }
+  t.diagnostic(`${cases} cases`);
+});
