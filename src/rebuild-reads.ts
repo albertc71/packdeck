@@ -11,7 +11,8 @@ import type { Homes } from "./types.ts";
 export interface RebuildReads {
   // Followed one by one, whether they exist yet or not.
   files: string[];
-  // The scripts that hooks in the agents' settings start, followed like files wherever they are.
+  // The scripts that hooks in the agents' settings start, and the plugin manifests that decide where the open hook's
+  // screen finds one, followed like files wherever they are.
   scripts: string[];
   // Followed by what is directly in them. What lies deeper, such as a skill's own files, needs Refresh.
   folders: string[];

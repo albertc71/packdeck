@@ -1879,7 +1879,8 @@ class FoundCommands {
 }
 
 // What a refresh looks up for the hooks in the agents' settings and those Packdeck took out of them, to tell equal hooks
-// apart, and what the open hook's screen reads again. scripts: each file one would start, whether or not it is there.
+// apart, and what the open hook's screen reads again. scripts: each file one would start, whether or not it is there, and
+// the plugin manifests that decide where that screen looks for one named without a full path.
 // programFolders: where a program named by its full path is, whose links are resolved.
 export function hookReads(homes: Homes, home: string): { scripts: string[]; programFolders: string[] } {
   const found = new FoundCommands();
@@ -1887,9 +1888,11 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; prog
   const takenOut = loadStashedHooks(home).map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile }));
   const scripts = new Set(found.scriptFiles);
   const programFolders = new Set<string>();
+  // One settings file can hold many hooks, and what is around it is looked up once for all of them.
+  const around = oncePerFile(manifestsAround);
+  const realOf = oncePerFile((file) => safeRealPath(file) ?? file);
   for (const hook of [...found.inSettings, ...takenOut]) {
     if (hook.kind !== "command" || hook.command === undefined) continue;
-    const bases = [path.dirname(hook.sourceFile), shownScriptBase(hook, safeRealPath(hook.sourceFile) ?? hook.sourceFile)];
     // The hook list and the lookup of overlaps each split the same command in their own way.
     const ways = [
       splitShellWords(hook.command.trim()),
@@ -1897,9 +1900,14 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; prog
       ...(hook.explicitArgv && hook.argv ? [hook.argv] : []),
     ];
     for (const words of ways) {
-      for (const base of bases) {
-        const script = localScriptPlace(words, base);
-        if (script) scripts.add(script.file);
+      const script = localScriptPlace(words, path.dirname(hook.sourceFile));
+      if (script) {
+        scripts.add(script.file);
+        const named = words[script.scriptIndex];
+        if (!path.isAbsolute(named)) {
+          scripts.add(path.resolve(shownScriptBase(hook, realOf, around), named));
+          if (process.platform !== "win32") for (const manifest of around(hook.sourceFile).lookedFor) scripts.add(manifest);
+        }
       }
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
     }
@@ -2394,20 +2402,35 @@ const HOOK_PLUGIN_ROOT_VARS = [
   "$PLUGIN_ROOT",
 ] as const;
 
-export function detectHookPluginRoot(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "command">): string | null {
-  if (hook.pluginRoot) return hook.pluginRoot;
-  if (!hook.sourceFile) return null;
-  const dir = path.dirname(hook.sourceFile);
+function oncePerFile<T>(look: (file: string) => T): (file: string) => T {
+  const known = new Map<string, T>();
+  return (file) => {
+    if (!known.has(file)) known.set(file, look(file));
+    return known.get(file)!;
+  };
+}
+
+// Whether a settings file seems to be in a plugin. usual: the folder a plugin would have there. lookedFor: each manifest
+// looked for, up to the first one found; adding or removing any of them can change the answer.
+function manifestsAround(sourceFile: string): { usual: string; root: string | null; lookedFor: string[] } {
+  const dir = path.dirname(sourceFile);
   const candidates = path.basename(dir).toLowerCase() === "hooks" ? [path.dirname(dir), dir] : [dir];
+  const lookedFor: string[] = [];
   for (const candidate of candidates) {
     for (const manifest of MANIFESTS) {
-      if (fs.existsSync(path.join(candidate, manifest))) return candidate;
+      lookedFor.push(path.join(candidate, manifest));
+      if (fs.existsSync(lookedFor.at(-1)!)) return { usual: candidates[0], root: candidate, lookedFor };
     }
   }
-  if (hook.command && HOOK_PLUGIN_ROOT_VARS.some((token) => hook.command!.includes(token))) {
-    return candidates[0];
-  }
-  return null;
+  return { usual: candidates[0], root: null, lookedFor };
+}
+
+export function detectHookPluginRoot(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "command">, around = manifestsAround): string | null {
+  if (hook.pluginRoot) return hook.pluginRoot;
+  if (!hook.sourceFile) return null;
+  const { usual, root } = around(hook.sourceFile);
+  if (root) return root;
+  return hook.command && HOOK_PLUGIN_ROOT_VARS.some((token) => hook.command!.includes(token)) ? usual : null;
 }
 
 // The file of its own pack that a library hook runs: its program, or the file that program is given first. It is read
@@ -2434,10 +2457,10 @@ function readScript(file: string, allowRoots: string[], startsItself = false): {
   }
 }
 
-// Where the open hook's screen looks for a script named without a full path. realSource is the settings file with its
+// Where the open hook's screen looks for a script named without a full path. realOf gives the settings file with its
 // links resolved.
-function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "command">, realSource: string): string {
-  return process.platform === "win32" ? path.dirname(realSource) : (detectHookPluginRoot(hook) ?? path.dirname(hook.sourceFile));
+function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "command">, realOf: (file: string) => string, around = manifestsAround): string {
+  return process.platform === "win32" ? path.dirname(realOf(hook.sourceFile)) : (detectHookPluginRoot(hook, around) ?? path.dirname(hook.sourceFile));
 }
 
 export function readHookSource(homes: Homes, home: string, id: string): HookSourceRead {
@@ -2501,7 +2524,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
     const tokens = splitShellWords(expanded, { posixBlanks: process.platform !== "win32" });
     const candidate = tokens.length >= 2 && isInterpreterName(tokens[0]) ? tokens[1] : tokens[0];
     if (candidate && !candidate.startsWith("-")) {
-      const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(shownScriptBase(hook, resolved), candidate);
+      const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(shownScriptBase(hook, () => resolved), candidate);
       script = readScript(fullScript, allowRoots);
     }
   }

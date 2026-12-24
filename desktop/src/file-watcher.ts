@@ -128,12 +128,31 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
     names.set(diskName(name), listed);
     return true;
   };
+  // Each folder on the way to dir, itself first, with the one it is in. Nobody can make a folder in the root of a Mac's
+  // disk, and a watch there would hear of every change on the computer.
+  const wayTo = (dir: string) => {
+    const way: Array<{ at: string; up: string }> = [];
+    for (let at = dir, up = path.dirname(at); up !== at && !(process.platform === "darwin" && up === "/"); at = up, up = path.dirname(at)) way.push({ at, up });
+    return way;
+  };
+  // Lists each link on the way to a folder, and on the way to what those lead to: one that is pointed elsewhere changes
+  // what is found there, and nothing in the folder it led to says so.
+  const listLinksOnWay = (dir: string, report: string, seen = new Set<string>()) => {
+    for (const { at, up } of wayTo(dir)) {
+      if (seen.has(at)) continue;
+      seen.add(at);
+      if (!isLink(at)) continue;
+      list(up, path.basename(at), report, true);
+      try { listLinksOnWay(path.resolve(look.realpath(up), fs.readlinkSync(at)), report, seen); } catch { /* It went away; the next refresh looks again. */ }
+    }
+  };
   // Lists a file whose folder may not be there yet: then the first missing part of its path counts, and once that is made
-  // the next refresh lists the part after it. Nobody can make a folder in the root of a Mac's disk, and a watch there
-  // would hear of every change on the computer.
+  // the next refresh lists the part after it.
   const listAhead = (dir: string, name: string, report: string, step = 0) => {
-    if (list(dir, name, report)) return;
-    for (let at = dir, up = path.dirname(at); up !== at && !(process.platform === "darwin" && up === "/"); at = up, up = path.dirname(at)) {
+    const listed = list(dir, name, report);
+    listLinksOnWay(dir, report);
+    if (listed) return;
+    for (const { at, up } of wayTo(dir)) {
       if (!list(up, path.basename(at), report, true)) continue;
       // A link to a folder that is not there yet.
       if (isLink(at)) followLink(at, report, step);
