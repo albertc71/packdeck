@@ -1146,11 +1146,6 @@ async function opensWith(page: Page, item: Locator, view: string, text: string):
   assert.ok(await inspector.getByText(text).count(), `opens with its text: ${await inspector.innerText()}`);
 }
 
-async function closeInspector(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Close inspector" }).click();
-  await page.locator(".inspector-drawer").waitFor({ state: "detached" });
-}
-
 // Intent: a report that a folder without permission inside an agent's agents folder, such as ~/.claude/agents/reviewer, left
 // the app showing only the error. The app must show everything else and name that folder. A review then found that every
 // hook was listed but opened on the error alone, so what is listed must also open.
