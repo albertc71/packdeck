@@ -58,7 +58,7 @@ export function settingsReloads(homes: Homes, files: string[]): string[] {
 const writes = Symbol("agent settings writes");
 // confirm is the check the write passed just before it, run again before the write is undone, so rollback writes a
 // file only where the write itself would have.
-type SettingsWrite = { file: string; before: string | null; after: string | null; confirm?: () => void };
+type SettingsWrite = { file: string; before: string | null; after: string | null; confirm?: () => void; mode?: number };
 
 export interface ApplyOptions {
   [writes]?: SettingsWrite[];
@@ -1012,19 +1012,13 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
             return slug !== undefined && !foreign.has(slug) ? [slug] : [];
           })
         : [];
-      commitWrite(journal.path, journal.path, next, writeOptions, read, () => {
+      const confirmRestore = () => {
         confirmAntigravity(path.dirname(journal.path), state, undone);
         confirmGrokRestore(options, state, grokSlugs);
-      });
-      if (journal.created && (jsonFileEmpty(next) || ([path.join(options.homes.codex, "config.toml"), grokConfigFile(options), path.join(options.homes.grok, "disabled-hooks")].some((file) => sameFile(journal.path, file)) && !next.trim()))) {
-        // Removed only while it is still at its place and holds what was just written, so an edit made since is kept as
-        // a write's is.
-        samePlace(journal.path, journal.path, writeOptions);
-        const now = fs.existsSync(journal.path) ? fs.readFileSync(journal.path, "utf8") : null;
-        if (now !== next) throw new PackdeckError(`${path.basename(journal.path)} changed while Packdeck was reading it; ${path.basename(journal.path)} was not removed`);
-        fs.rmSync(journal.path, { force: true });
-        writeOptions[writes]?.push({ file: journal.path, before: next, after: null, confirm: () => confirmAntigravity(path.dirname(journal.path), state, undone) });
-      }
+      };
+      const removeCreated = journal.created && (jsonFileEmpty(next) || ([path.join(options.homes.codex, "config.toml"), grokConfigFile(options), path.join(options.homes.grok, "disabled-hooks")].some((file) => sameFile(journal.path, file)) && !next.trim()));
+      if (removeCreated) commitRemove(journal.path, journal.path, writeOptions, read, confirmRestore);
+      else commitWrite(journal.path, journal.path, next, writeOptions, read, confirmRestore);
       if (retry || left.length > 0) moved[key] = { ...journal, entries: left };
     }
     changedFiles.push(...writeOptions[writes]!.map(({ file }) => file));
@@ -1395,12 +1389,25 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
         continue;
       }
       try {
-        samePlace(write.file, write.file, options);
-        write.confirm?.();
-        const current = fs.existsSync(write.file) ? fs.readFileSync(write.file, "utf8") : null;
-        if (current !== write.after) throw new PackdeckError(`${path.basename(write.file)} changed before rollback`);
-        if (write.before === null) fs.rmSync(write.file);
-        else fs.writeFileSync(write.file, write.before);
+        const checkRollback = () => {
+          samePlace(write.file, write.file, options);
+          write.confirm?.();
+          const current = fs.existsSync(write.file) ? fs.readFileSync(write.file, "utf8") : null;
+          if (current !== write.after) throw new PackdeckError(`${path.basename(write.file)} changed before rollback`);
+        };
+        if (write.before === null) {
+          checkRollback();
+          const prior = fs.lstatSync(write.file, { throwIfNoEntry: false });
+          if (prior) {
+            if (!prior.isFile()) throw new PackdeckError(`${write.file} is not a plain settings file`);
+            if (prior.nlink > 1) throw new PackdeckError(`${write.file} has another hard link, so Packdeck cannot remove it without affecting the link`);
+            fs.accessSync(write.file, fs.constants.W_OK);
+            fs.rmSync(write.file);
+          }
+        } else {
+          checkRollback();
+          atomicWrite(write.file, write.before, checkRollback, undefined, write.after === null ? write.mode : undefined);
+        }
       } catch (rollbackError) {
         failures.push(rollbackError);
       }
@@ -1437,8 +1444,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
     const present = writable(profile, packs);
     return { name: pluginSlug(profile.name), description: describe(present.profile, present.packs) };
   });
-  const write = pluginWriteActive() ? atomicWrite : fs.writeFileSync;
-  write(
+  atomicWrite(
     path.join(directory, ".claude-plugin", "marketplace.json"),
     JSON.stringify(
       {
@@ -1450,7 +1456,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
       2,
     ) + "\n",
   );
-  write(
+  atomicWrite(
     path.join(directory, ".agents", "plugins", "marketplace.json"),
     JSON.stringify(
       {
@@ -4901,6 +4907,7 @@ function editOwned(
   mutate: (text: string, place: string) => string,
   confirm?: (place: string) => void,
   agent?: HarnessId,
+  removeIf?: (next: string, place: string) => boolean,
 ): string {
   // mutate and confirm are given the place read here, so the journal it records to and the Antigravity copies it
   // checks belong to the file written, not to the home's spelling.
@@ -4919,6 +4926,11 @@ function editOwned(
   const existed = fs.existsSync(place);
   const first = existed ? fs.readFileSync(place, "utf8") : "";
   const next = settingsEdit(file, () => mutate(first, place));
+  if (existed && removeIf?.(next, place)) {
+    commitRemove(file, place, options, first, confirm && (() => confirm(place)), checkPresent);
+    saveState(home, state);
+    return place;
+  }
   // Restore removes a file Packdeck created once nothing but Packdeck's entries was in it, so a file that was not
   // there before is marked created rather than backed up.
   if (existed) backupFirst(home, state, place, first, options);
@@ -4968,14 +4980,39 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
     const backup = path.join(home, "backups", `${path.basename(file)}.${createHash("sha256").update(file).digest("hex")}`);
     if (!insideRoot(backup, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${backup}`);
     ensurePluginDirectory(path.dirname(backup));
-    if (!fs.existsSync(backup)) {
-      if (pluginWriteActive()) atomicWrite(backup, original);
-      else fs.writeFileSync(backup, original);
-    }
+    if (!fs.existsSync(backup)) atomicWrite(backup, original);
     journal.backup = backup;
     if (!journal.created && (!original.trim() || jsonFileEmpty(original))) journal.emptyOriginal = original;
   }
   state.files[file] = journal;
+}
+
+// Removes a settings file Packdeck created without writing an intermediate empty file first.
+function commitRemove(
+  file: string,
+  place: string,
+  options: ApplyOptions,
+  read: string,
+  confirm?: () => void,
+  checkPresent?: () => void,
+): void {
+  options.beforeWrite?.(file);
+  samePlace(file, place, options);
+  checkPresent?.();
+  confirm?.();
+  samePlace(file, place, options);
+  checkPresent?.();
+  const prior = fs.lstatSync(place, { throwIfNoEntry: false });
+  if (!prior) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
+  if (!prior.isFile()) throw new PackdeckError(`${place} is not a plain settings file`);
+  if (prior.nlink > 1) throw new PackdeckError(`${place} has another hard link, so Packdeck cannot remove it without affecting the link`);
+  fs.accessSync(place, fs.constants.W_OK);
+  const now = fs.readFileSync(place, "utf8");
+  if (now !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
+  const mode = process.platform !== "win32" ? prior.mode & 0o777 : undefined;
+  if (pluginWriteActive()) replacePluginPath(place);
+  else fs.rmSync(place, { force: true });
+  options[writes]?.push({ file: place, before: read, after: null, confirm, mode });
 }
 
 // Every settings write goes through here, to place, the settings place read was taken from. confirm checks again what
@@ -5007,8 +5044,7 @@ function commitWrite(
   checkRead();
   if (read !== text) {
     if (allowCreateDir) ensurePluginDirectory(path.dirname(place));
-    if (pluginWriteActive()) atomicWrite(place, text, checkRead);
-    else fs.writeFileSync(place, text);
+    atomicWrite(place, text, checkRead);
     options[writes]?.push({ file: place, before: read, after: text, confirm });
   }
 }
@@ -6278,11 +6314,10 @@ export function editGrokDisabledHook(
   return settingsTransaction(home, options, (writeOptions) => {
     const state = loadState(home);
     let changed = false;
-    let writtenText = "";
+    let removed = false;
     const place = editOwned(home, state, file, writeOptions, (text, resolved) => {
       const present = text.split(/\r?\n/).some((line) => line.trim() === grokHookName);
       if (present === disable) {
-        writtenText = text;
         return text;
       }
       changed = true;
@@ -6296,28 +6331,22 @@ export function editGrokDisabledHook(
         } else {
           remember(state, resolved, pointer, before, "present");
         }
-        writtenText = editPlainLineList(text, [grokHookName], []);
-        return writtenText;
+        return editPlainLineList(text, [grokHookName], []);
       }
       if (existing && existing.before === "absent") {
         book.entries = book.entries.filter((entry) => entry !== existing);
       } else {
         remember(state, resolved, pointer, before, "absent");
       }
-      writtenText = editPlainLineList(text, [], [grokHookName]);
-      return writtenText;
+      return editPlainLineList(text, [], [grokHookName]);
+    }, undefined, undefined, (next, resolved) => {
+      const book = state.files[bookKey(resolved)];
+      removed = changed && !disable && Boolean(book?.created) && book!.entries.length === 0 && !next.trim();
+      return removed;
     });
-    const key = bookKey(place);
-    const book = state.files[key];
-    if (changed && !disable && book?.created && book.entries.length === 0 && !writtenText.trim()) {
-      samePlace(file, place, writeOptions);
-      const now = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
-      if (now === writtenText) {
-        fs.rmSync(place, { force: true });
-        writeOptions[writes]?.push({ file: place, before: writtenText, after: null });
-        delete state.files[key];
-        saveState(home, state);
-      }
+    if (removed) {
+      delete state.files[bookKey(place)];
+      saveState(home, state);
     }
     return { changed, effects: changed ? [GROK_EFFECT] : [] };
   });
