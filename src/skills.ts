@@ -237,6 +237,14 @@ export function skillTextFile(skill: Pick<SkillRecord, "directory" | "textFile">
   return skill.textFile ?? path.join(skill.directory, "SKILL.md");
 }
 
+// Reads a skill's text only from a regular file. The file can change after a scan, and no scan follows a switched-off
+// skill's link again, so the link can come to lead to a pipe, where a read waits until something writes to it.
+export function readSkillText(skill: Pick<SkillRecord, "directory" | "textFile">): Buffer {
+  const file = skillTextFile(skill);
+  if (!fs.statSync(file).isFile()) throw new Error("not a regular file");
+  return fs.readFileSync(file);
+}
+
 // A look that fails, as it does below a plain file in a folder's place, answers "closed" instead of stopping its caller.
 function lookAt(place: string, read: typeof fs.statSync | typeof fs.lstatSync): fs.Stats | "missing" | "closed" {
   try {
