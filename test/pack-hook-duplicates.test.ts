@@ -10,6 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
+import { antigravityMatcher } from "../src/plugin-parts.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -183,6 +184,9 @@ test("bounded check: a settings hook that names its script through the home fold
     { command: "sh", args: [`~/${at}`, ends.trim()] }, { command: "sh", args: [`$HOME/${at}`, ends.trim()] },
   ];
   const commands = [...words.flatMap((word): Entry[] => [{ command: `sh ${word}${ends}` }, { command: `${word}${ends}` }]), ...others];
+  // Tools Antigravity has names for, since a pack's hook for any other tool is the same as none in its settings.
+  const tools = ["Bash", "Read", "Grep", "Glob", "WebFetch", "Task"];
+  const matcherOf = (index: number) => tools.filter((_, bit) => (index + 1) & (1 << bit)).join("|");
   let checked = 0, same = 0;
   for (const name of ["plain", "First $& O'Last"]) {
     const { home, homes, panel, plugin, add, allowAll, profileOn } = open(t, name);
@@ -192,7 +196,7 @@ test("bounded check: a settings hook that names its script through the home fold
       const [program, words] = args ? [`/bin/${command}`, args] : ["/bin/sh", ["-c", command]];
       return spawnSync(program, words, { cwd: homes.claude, env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8" }).stdout === `ran${ends}\n`;
     };
-    const entries = commands.map((entry, index) => ({ ...entry, matcher: `Tool${index}`, starts: starts(entry) }));
+    const entries = commands.map((entry, index) => ({ ...entry, matcher: matcherOf(index), starts: starts(entry) }));
     const matchers = (started: boolean) => entries.filter((entry) => entry.starts === started).map(({ matcher }) => matcher).sort();
     const sorted = (hooks: { matcher: string }[]) => hooks.map(({ matcher }) => matcher).sort();
     add("guard", entries.map(({ matcher, command }) => ({ matcher, command: `${command.startsWith("sh") ? "sh " : ""}"${ROOT}/check.sh"${ends}` })), { "check.sh": `#!/bin/sh\necho "ran $*"\n` });
@@ -206,10 +210,11 @@ test("bounded check: a settings hook that names its script through the home fold
       { file: path.join(homes.grok, "config.toml"), runs: ["grok"] }, { file: path.join(homes.grok, "hooks", "own.json"), runs: ["grok"] },
     ];
     for (const { file, runs } of places) {
+      const named = (matcher: string) => (runs.includes("antigravity") ? antigravityMatcher(matcher)! : matcher);
       const where = `${path.relative(home, file)} in a home named ${name}`, was = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
       const settings = () => write(file, file.endsWith(".toml")
         ? `${was ?? ""}\n${entries.map(({ matcher, command, args }) => `[[hooks.pre_tool_use]]\nmatcher = "${matcher}"\ncommand = ${JSON.stringify(command)}\n${args ? `args = ${JSON.stringify(args)}\n` : ""}`).join("\n")}`
-        : JSON.stringify({ ...JSON.parse(was ?? "{}"), hooks: { PreToolUse: entries.map(({ matcher, command, args }) => ({ matcher, hooks: [{ type: "command", command, args }] })) } }));
+        : JSON.stringify({ ...JSON.parse(was ?? "{}"), hooks: { PreToolUse: entries.map(({ matcher, command, args }) => ({ matcher: named(matcher), hooks: [{ type: "command", command, args }] })) } }));
       // Packdeck delivers no plugin to Antigravity, so the pack's copy never runs beside the settings there.
       const delivered = runs.filter((agent) => agent !== "antigravity"), twice = delivered.length > 0;
       // The matchers of the hooks marked for exactly these agents, then of those not marked at all.
@@ -223,7 +228,7 @@ test("bounded check: a settings hook that names its script through the home fold
       settings();
       const beside = marks();
       assert.deepEqual(beside("library", twice ? "active-duplicate" : "inactive-duplicate"), [matchers(true), matchers(false)], `the pack's hooks: ${where}`);
-      assert.deepEqual(beside("installed", "active-duplicate"), twice ? [matchers(true), matchers(false)] : [[], sorted(entries)], `the settings hooks: ${where}`);
+      assert.deepEqual(beside("installed", "active-duplicate"), twice ? [matchers(true), matchers(false)] : [[], entries.map(({ matcher }) => named(matcher)).sort()], `the settings hooks: ${where}`);
       const overlaps = panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook");
       for (const agent of runs) {
         const reported = overlaps.filter(({ harness }) => harness === agent).map((overlap) => ({ matcher: overlap.name.split(":")[1] }));
