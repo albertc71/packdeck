@@ -1,6 +1,6 @@
-// Intent: Goal (PACK-822) and crewmate 175's report: in the desktop panel, after switching off a skill inside a skill's
-// folder, the outer skill can be switched off too (both on All Skills and via the folder's own switch in By agent / pack),
-// and switching each on again puts both folders back where they were.
+// Intent: in the desktop panel, after switching off a skill inside a skill's folder, the outer skill can be switched
+// off too (both on All Skills and via the folder's own switch in By agent / pack), and switching each on again in
+// either order puts both folders back where they were with their original permissions.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,7 +24,11 @@ function tree(root: string, at = ""): string[] {
     .flatMap((entry) => {
       const rel = at ? `${at}/${entry.name}` : entry.name;
       const full = path.join(root, rel);
-      return entry.isDirectory() ? [`${rel}/`, ...tree(root, rel)] : [`${rel}: ${fs.readFileSync(full, "utf8")}`];
+      if (entry.isDirectory()) {
+        const mode = process.platform === "win32" ? "" : ` (${(fs.lstatSync(full).mode & 0o777).toString(8)})`;
+        return [`${rel}/${mode}`, ...tree(root, rel)];
+      }
+      return [`${rel}: ${fs.readFileSync(full, "utf8")}`];
     });
 }
 
@@ -36,6 +40,7 @@ test("All Skills switches inner off, outer off, then both on in either order wit
     skillsDir = at("cursor", "skills");
     skill(path.join(skillsDir, "suite"), "Runs every check", { "notes.md": "Suite notes\n" });
     skill(path.join(skillsDir, "suite", "lint"), "Runs the linter", { "rules.md": "Lint rules\n" });
+    if (process.platform !== "win32") fs.chmodSync(path.join(skillsDir, "suite"), 0o700);
     beforeTree = tree(skillsDir);
     fs.mkdirSync(at("cursor"), { recursive: true });
     return {
@@ -61,7 +66,6 @@ test("All Skills switches inner off, outer off, then both on in either order wit
   assert.equal(sw("suite").disabled, true, "suite starts locked");
   assert.equal(sw("suite").getAttribute("aria-checked"), "true");
 
-  // Off: lint then suite
   sw("suite/lint").click();
   await until("lint switched off and suite unlocked", () => idle() && sw("suite/lint").getAttribute("aria-checked") === "false" && !sw("suite").disabled);
 
@@ -71,7 +75,6 @@ test("All Skills switches inner off, outer off, then both on in either order wit
   assert.equal(sw("suite").getAttribute("aria-checked"), "false", "suite switched off");
   assert.deepEqual(tree(skillsDir), []);
 
-  // Restore order 1: lint first, then suite
   sw("suite/lint").click();
   await until("lint switched on", () => idle() && sw("suite/lint").getAttribute("aria-checked") === "true");
   assert.equal(sw("suite").getAttribute("aria-checked"), "false");
@@ -81,6 +84,22 @@ test("All Skills switches inner off, outer off, then both on in either order wit
   assert.doesNotMatch(doc.querySelector("#messages")?.textContent ?? "", /already exists/);
   assert.equal(sw("suite").getAttribute("aria-checked"), "true", "suite restored");
   assert.equal(sw("suite").disabled, true, "suite locked again");
+  assert.deepEqual(tree(skillsDir), beforeTree);
+
+  sw("suite/lint").click();
+  await until("lint off again", () => idle() && sw("suite/lint").getAttribute("aria-checked") === "false" && !sw("suite").disabled);
+  sw("suite").click();
+  await until("suite off again", () => idle() && sw("suite").getAttribute("aria-checked") === "false");
+  assert.deepEqual(tree(skillsDir), []);
+
+  sw("suite").click();
+  await until("suite on first", () => idle() && sw("suite").getAttribute("aria-checked") === "true");
+  assert.equal(sw("suite").disabled, false, "suite stays unlocked while lint is off");
+  assert.equal(sw("suite/lint").getAttribute("aria-checked"), "false");
+
+  sw("suite/lint").click();
+  await until("lint on second", () => idle() && sw("suite/lint").getAttribute("aria-checked") === "true" && sw("suite").disabled);
+  assert.doesNotMatch(doc.querySelector("#messages")?.textContent ?? "", /already exists/);
   assert.deepEqual(tree(skillsDir), beforeTree);
 });
 
@@ -122,11 +141,9 @@ test("folder switch on Shared agents switches lint off, then suite off, then res
   await tick();
   await until("pack detail loads", () => packSwitch() && detailHead().includes("2/2 on"));
 
-  // 1st press: lint off, suite off for Codex & Grok, suite unlocked for Kimi (1/2 on)
   packSwitch().click();
   await until("after 1st press", () => idle() && detailHead().includes("1/2 on"));
 
-  // 2nd press: suite off for Kimi too (Off)
   packSwitch().click();
   await until("2nd press finishes", () => idle());
   assert.doesNotMatch(doc.querySelector("#messages")?.textContent ?? "", /already exists/);
@@ -134,7 +151,6 @@ test("folder switch on Shared agents switches lint off, then suite off, then res
   assert.ok([...doc.querySelectorAll(".detail-head span")].some((el) => el.textContent === "Off"), `expected Off badge in ${detailHead()}`);
   assert.deepEqual(tree(skillsDir), []);
 
-  // 3rd press: restores both folders and clears Codex & Grok configs (2/2 on)
   packSwitch().click();
   await until("after 3rd press", () => idle() && packSwitch().getAttribute("aria-checked") === "true" && detailHead().includes("2/2 on"));
   assert.deepEqual(tree(skillsDir), beforeTree);

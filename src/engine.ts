@@ -32,7 +32,7 @@ import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, whileShowing } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
-import { antigravityExcludes, buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
+import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
 import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./harnesses.ts";
@@ -624,9 +624,8 @@ export function openEngine(options: EngineOptions) {
         const held = orderQuarantineRestores(quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))));
         return held.map((entry) => {
           const checked = checkQuarantineRestore(entry, options.allowRoots, true, quarantine);
-          const same = (a: string, b: string) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
           const nestedIn = held
-            .filter((other) => other.id !== entry.id && !other.isSymlink && isStrictDescendant(entry.originalPath, other.originalPath) && (other.heldInside ?? []).some((rel) => same(path.resolve(other.originalPath, ...rel.split("/")), path.resolve(entry.originalPath))))
+            .filter((other) => other.id !== entry.id && !other.isSymlink && isStrictDescendant(entry.originalPath, other.originalPath) && (other.heldInside ?? []).some((rel) => normalizePath(path.resolve(other.originalPath, ...rel.split("/"))) === normalizePath(entry.originalPath)))
             .map((other) => path.resolve(other.originalPath));
           return nestedIn.length ? { ...checked, nestedIn } : checked;
         });
@@ -2519,11 +2518,11 @@ export function openEngine(options: EngineOptions) {
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
       let rescanned = false;
       // Restore outer skills before skills inside them so each folder moves back whole, and rollback re-quarantines inner first.
-      const orderedQuarantineOps = [...quarantineOps];
-      if (orderedQuarantineOps.some((op) => op.enabled)) {
-        const restoreDepth = (op: typeof quarantineOps[number]) => (op.skill.relativePath ?? path.basename(op.skill.directory)).split(/[\\/]/).filter(Boolean).length;
-        orderedQuarantineOps.sort((a, b) => (a.enabled === b.enabled && a.enabled ? restoreDepth(a) - restoreDepth(b) : 0));
-      }
+      const orderedRestores = orderQuarantineRestores(
+        quarantineOps.filter((op) => op.enabled).map((op) => ({ op, originalPath: op.skill.directory })),
+      ).map(({ op }) => op);
+      let restoreIndex = 0;
+      const orderedQuarantineOps = quarantineOps.map((op) => (op.enabled ? orderedRestores[restoreIndex++] : op));
       try {
         for (const op of orderedQuarantineOps) {
           const rel = op.skill.relativePath ?? path.basename(op.skill.directory);
@@ -2547,7 +2546,8 @@ export function openEngine(options: EngineOptions) {
             const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
             if (existing) {
               const mergeUndo = restoreQuarantinedSkill(options.home, existing, options.allowRoots);
-              routes.observe(existing.originalPath);
+              if (mergeUndo) routes.replaced(existing.originalPath);
+              else routes.observe(existing.originalPath);
               appliedQuarantine.push({ entry: existing, action: "restore", ...(mergeUndo ? { mergeUndo } : {}) });
             }
           }

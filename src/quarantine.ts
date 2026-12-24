@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeLinkTargets, liesInside } from "./harness-state.ts";
+import { activeLinkTargets, liesInside, normalizePath } from "./harness-state.ts";
 import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, NESTED_QUARANTINE_DIR, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeLink, removeTree } from "./remove-tree.ts";
@@ -26,6 +26,14 @@ export function switchRoutes(initial?: string) {
   function observe(directory: string) {
     for (let file = path.resolve(directory); !seen.has(file); file = path.dirname(file)) seen.set(file, identity(file));
   }
+  function replaced(directory: string) {
+    const leaf = path.resolve(directory);
+    seen.set(leaf, identity(leaf));
+    const prefix = leaf.endsWith(path.sep) ? leaf : leaf + path.sep;
+    for (const file of seen.keys()) {
+      if (file.startsWith(prefix)) seen.set(file, identity(file));
+    }
+  }
   if (initial) observe(initial);
   function confirm(directory: string, name: string, expected: "link" | "folder" | "parents") {
     const leaf = path.resolve(directory);
@@ -39,7 +47,7 @@ export function switchRoutes(initial?: string) {
       if (file === path.dirname(file)) return;
     }
   }
-  return { observe, confirm };
+  return { observe, replaced, confirm };
 }
 
 function undoOrReport(cause: unknown, remaining: string, undo: () => void): never {
@@ -83,19 +91,10 @@ function unreadableEntries(file: string): { file: string; why: string }[] {
   }
 }
 
-function normForCompare(target: string): string {
-  const resolved = path.resolve(target);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
 export function isStrictDescendant(child: string, parent: string): boolean {
-  const c = normForCompare(child);
-  const p = normForCompare(parent);
+  const c = normalizePath(child);
+  const p = normalizePath(parent);
   return c !== p && c.startsWith(p.endsWith(path.sep) ? p : p + path.sep);
-}
-
-function sameResolved(a: string, b: string): boolean {
-  return normForCompare(a) === normForCompare(b);
 }
 
 function nestedSlotName(rel: string): string {
@@ -125,44 +124,19 @@ export function orderQuarantineRestores<T extends { originalPath: string }>(entr
   return [...entries].sort((a, b) => pathDepth(a.originalPath) - pathDepth(b.originalPath));
 }
 
-// True only when dir is a plain directory whose entire visible tree leads exclusively to recorded
-// non-symlink manifest entries strictly below it, never an unrecorded leftover or stray file.
-function occupiedOnlyByManifest(dir: string, manifest: readonly QuarantineEntry[]): boolean {
-  const info = fs.lstatSync(dir, { throwIfNoEntry: false });
-  if (!info || info.isSymbolicLink() || !info.isDirectory()) return false;
-  const heldPaths = manifest
-    .filter((entry) => !entry.isSymlink && isStrictDescendant(entry.quarantinePath, dir))
-    .map((entry) => normForCompare(entry.quarantinePath));
-  if (heldPaths.length === 0) return false;
-  const heldSet = new Set(heldPaths);
-  const walkCheck = (current: string): boolean => {
-    const entries = fs.readdirSync(current, { withFileTypes: true });
-    if (entries.length === 0) return false;
-    for (const dirent of entries) {
-      if (dirent.isSymbolicLink() || !dirent.isDirectory()) return false;
-      const child = path.join(current, dirent.name);
-      const norm = normForCompare(child);
-      if (heldSet.has(norm)) continue;
-      const prefix = norm.endsWith(path.sep) ? norm : norm + path.sep;
-      if (!heldPaths.some((hp) => hp.startsWith(prefix))) return false;
-      if (!walkCheck(child)) return false;
-    }
-    return true;
-  };
-  return walkCheck(dir);
-}
-
 function chooseQuarantinePath(home: string, rootId: string, rel: string, manifest: readonly QuarantineEntry[]): string {
   const { primary, nested } = skillQuarantinePaths(home, rootId, rel);
-  const dirEntries = manifest.filter((entry) => !entry.isSymlink);
-  if (dirEntries.some((entry) => isStrictDescendant(primary, entry.quarantinePath) || sameResolved(primary, entry.quarantinePath))) {
-    return nested;
-  }
-  const primaryExists = fs.existsSync(primary) || isLink(primary);
-  if (primaryExists ? occupiedOnlyByManifest(primary, manifest) : dirEntries.some((entry) => isStrictDescendant(entry.quarantinePath, primary))) {
-    return nested;
-  }
-  return primary;
+  const primaryNorm = normalizePath(primary);
+  // Use the disjoint .nested slot whenever a recorded non-link entry overlaps the primary path,
+  // leaving any unrelated entry already inside the primary folder untouched.
+  const overlapsRecorded = manifest.some(
+    (entry) =>
+      !entry.isSymlink &&
+      (normalizePath(entry.quarantinePath) === primaryNorm ||
+        isStrictDescendant(primary, entry.quarantinePath) ||
+        isStrictDescendant(entry.quarantinePath, primary)),
+  );
+  return overlapsRecorded ? nested : primary;
 }
 
 // Removes empty shell directories created when an inner skill was restored while an outer skill stayed quarantined.
@@ -211,7 +185,7 @@ export function quarantineSkill(
   if (!skill.isSymlink) {
     const held = unopenedInsideDetail(skill);
     if (held) throw new PackdeckError(held);
-    const norm = process.platform === "win32" ? path.resolve(skill.directory).toLowerCase() : path.resolve(skill.directory);
+    const norm = normalizePath(skill.directory);
     const linkedBy = targets.get(norm);
     if (linkedBy?.length) {
       throw new PackdeckError(`Cannot quarantine ${skill.name} because ${linkedBy[0]} links to it`);
@@ -337,13 +311,6 @@ export function quarantineSkill(
   return entry;
 }
 
-interface MergeMove {
-  from: string;
-  to: string;
-  isDir: boolean;
-  isLink: boolean;
-}
-
 function validHeldRelative(rel: string): string | null {
   if (typeof rel !== "string" || !rel || rel.includes("\0") || rel.includes("\\") || path.isAbsolute(rel)) return null;
   const parts = rel.split("/");
@@ -355,7 +322,7 @@ function relKey(rel: string): string {
   return process.platform === "win32" ? rel.toLowerCase() : rel;
 }
 
-// Inner skills recorded on entry that are no longer quarantined (i.e. already switched back on).
+// Inner skills recorded on entry that are no longer quarantined (already switched back on).
 function restoredHeldPaths(entry: QuarantineEntry, manifest: readonly QuarantineEntry[]): string[] {
   if (!entry.heldInside?.length) return [];
   const stillHeld = new Set(
@@ -373,8 +340,8 @@ function restoredHeldPaths(entry: QuarantineEntry, manifest: readonly Quarantine
 }
 
 export interface MergeRestoreUndo {
-  moves: MergeMove[];
-  mergedDirs: string[];
+  present: string[];
+  createdDirs: string[];
 }
 
 export function undoMergedRestore(
@@ -389,28 +356,55 @@ export function undoMergedRestore(
   if (fs.existsSync(entry.quarantinePath) || isLink(entry.quarantinePath)) {
     throw new PackdeckError(`Cannot undo restore of ${entry.name}: ${entry.quarantinePath} already exists`);
   }
-  fs.mkdirSync(entry.quarantinePath, { recursive: true });
-  for (const dir of undo.mergedDirs) fs.mkdirSync(dir, { recursive: true });
-  for (const move of [...undo.moves].reverse()) {
-    fs.mkdirSync(path.dirname(move.from), { recursive: true });
+  const aside = path.join(path.dirname(entry.originalPath), `.packdeck-undo-${randomUUID()}`);
+  checkWriteRoute(aside);
+  fs.mkdirSync(aside);
+  const moved: string[] = [];
+  let movedOuter = false;
+  try {
+    for (const rel of undo.present) {
+      const parts = rel.split("/");
+      const dst = path.join(aside, ...parts);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.renameSync(path.join(entry.originalPath, ...parts), dst);
+      moved.push(rel);
+    }
+    for (const dir of [...undo.createdDirs].reverse()) fs.rmdirSync(dir);
+    fs.mkdirSync(path.dirname(entry.quarantinePath), { recursive: true });
     try {
-      fs.renameSync(move.to, move.from);
+      fs.renameSync(entry.originalPath, entry.quarantinePath);
+      movedOuter = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
-      const expected = writeDigest(move.to);
-      copyMergeMove({ ...move, from: move.to, to: move.from }, move.from);
-      if (writeDigest(move.from) !== expected) {
-        removeMergeTarget(move.from, move.isDir);
+      fs.cpSync(entry.originalPath, entry.quarantinePath, { recursive: true, verbatimSymlinks: true });
+      if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) {
+        removeTree(entry.quarantinePath, true);
         throw new PackdeckError(`Undo restore copy verification failed for ${entry.name}`);
       }
-      removeMergeTarget(move.to, move.isDir);
+      removeTree(entry.originalPath, true);
+      movedOuter = true;
     }
+    fs.renameSync(aside, entry.originalPath);
+  } catch (error) {
+    if (!movedOuter) {
+      undoOrReport(error, `Packdeck could not put ${entry.originalPath} back as it was. Check ${aside}.`, () => {
+        for (const dir of undo.createdDirs) if (!fs.existsSync(dir)) fs.mkdirSync(dir);
+        for (const rel of [...moved].reverse()) {
+          const parts = rel.split("/");
+          fs.renameSync(path.join(aside, ...parts), path.join(entry.originalPath, ...parts));
+        }
+        removeEmptyTree(aside);
+      });
+    }
+    throw error;
   }
   const manifest = loadQuarantine(home);
   if (!manifest.some((item) => item.id === entry.id)) saveQuarantine(home, [...manifest, entry]);
 }
 
-function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineEntry[]): MergeRestoreUndo {
+// Verifies that an occupied originalPath holds only Packdeck's own already-restored inner skills
+// inside plain ancestor directories and does not collide with anything in the quarantined outer folder.
+function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineEntry[]): string[] {
   if (entry.isSymlink) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
   }
@@ -429,7 +423,7 @@ function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineE
     for (let i = 1; i < parts.length; i++) restoredAncestors.add(relKey(parts.slice(0, i).join("/")));
   }
 
-  let matched = 0;
+  const present: string[] = [];
   const checkExisting = (dir: string, relDir: string): void => {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     if (entries.length === 0) {
@@ -440,7 +434,7 @@ function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineE
       const key = relKey(childRel);
       const childFull = path.join(dir, dirent.name);
       if (restoredKeys.has(key)) {
-        matched += 1;
+        present.push(childRel);
         continue;
       }
       if (restoredAncestors.has(key) && !dirent.isSymbolicLink() && dirent.isDirectory()) {
@@ -451,53 +445,24 @@ function planMergeRestore(entry: QuarantineEntry, manifest: readonly QuarantineE
     }
   };
   checkExisting(entry.originalPath, "");
-  if (matched === 0) {
+  if (present.length === 0) {
     throw new PackdeckError(`Cannot restore ${entry.name}: ${entry.originalPath} already exists`);
   }
 
-  const moves: MergeMove[] = [];
-  const mergedDirs: string[] = [];
-  const collectMoves = (qDir: string, destDir: string, relDir: string): void => {
-    for (const dirent of fs.readdirSync(qDir, { withFileTypes: true })) {
-      const childRel = relDir ? `${relDir}/${dirent.name}` : dirent.name;
-      const from = path.join(qDir, dirent.name);
-      const to = path.join(destDir, dirent.name);
-      const existing = fs.lstatSync(to, { throwIfNoEntry: false });
-      if (!existing) {
-        moves.push({
-          from,
-          to,
-          isDir: !dirent.isSymbolicLink() && dirent.isDirectory(),
-          isLink: dirent.isSymbolicLink(),
-        });
-        continue;
+  for (const rel of present) {
+    const parts = rel.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const prefix = parts.slice(0, i);
+      const existing = fs.lstatSync(path.join(entry.quarantinePath, ...prefix), { throwIfNoEntry: false });
+      if (existing && (existing.isSymbolicLink() || !existing.isDirectory())) {
+        throw new PackdeckError(`Cannot restore ${entry.name}: ${path.join(entry.originalPath, ...prefix)} already exists`);
       }
-      const key = relKey(childRel);
-      if (!dirent.isSymbolicLink() && dirent.isDirectory() && !existing.isSymbolicLink() && existing.isDirectory() && restoredAncestors.has(key) && !restoredKeys.has(key)) {
-        mergedDirs.push(from);
-        collectMoves(from, to, childRel);
-        continue;
-      }
-      throw new PackdeckError(`Cannot restore ${entry.name}: ${to} already exists`);
     }
-  };
-  collectMoves(entry.quarantinePath, entry.originalPath, "");
-  return { moves, mergedDirs };
-}
-
-function copyMergeMove(move: MergeMove, destination = move.to): void {
-  if (move.isLink) {
-    fs.cpSync(move.from, destination, { verbatimSymlinks: true, force: false, errorOnExist: true });
-  } else if (move.isDir) {
-    fs.cpSync(move.from, destination, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true, filter: () => true });
-  } else {
-    fs.copyFileSync(move.from, destination, fs.constants.COPYFILE_EXCL);
+    if (fs.lstatSync(path.join(entry.quarantinePath, ...parts), { throwIfNoEntry: false })) {
+      throw new PackdeckError(`Cannot restore ${entry.name}: ${path.join(entry.originalPath, ...parts)} already exists`);
+    }
   }
-}
-
-function removeMergeTarget(target: string, isDir: boolean): void {
-  if (isDir) removeTree(target, true);
-  else fs.rmSync(target, { force: true });
+  return present;
 }
 
 function removeEmptyTree(dir: string): void {
@@ -514,7 +479,7 @@ export function checkQuarantineRestore(
   allowRoots: string[],
   checkedSet = true,
   manifest: readonly QuarantineEntry[] = [],
-): { destination: string; stamp: string; copy: string; merge: boolean } {
+): { destination: string; stamp: string; copy: string; merge: boolean; present: string[]; existingDigest?: string } {
   if (!insideRoot(entry.originalPath, allowRoots)) {
     throw new PackdeckError(`refusing to restore outside allowed roots: ${entry.originalPath}`);
   }
@@ -533,69 +498,61 @@ export function checkQuarantineRestore(
     }
   }
   const exists = fs.existsSync(entry.originalPath) || isLink(entry.originalPath);
+  let present: string[] = [];
   let existingDigest: string | undefined;
   if (exists) {
-    planMergeRestore(entry, manifest);
+    present = planMergeRestore(entry, manifest);
     if (checkedSet) existingDigest = writeDigest(entry.originalPath);
   }
   const destination = path.resolve(entry.originalPath);
   const stampParts: unknown[] = [entry.id, destination, entry.quarantinePath, entry.isSymlink, entry.symlinkTarget, entry.sha256, copy];
   if (exists) stampParts.push(existingDigest ?? "merge");
   const stamp = JSON.stringify(stampParts);
-  return { destination, stamp, copy, merge: exists };
+  return { destination, stamp, copy, merge: exists, present, ...(existingDigest !== undefined ? { existingDigest } : {}) };
 }
 
 export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, allowRoots: string[], reviewed?: string): MergeRestoreUndo | undefined {
   const journaled = pluginWriteActive();
   const manifest = loadQuarantine(home);
-  const { stamp, copy, merge } = checkQuarantineRestore(entry, allowRoots, journaled, manifest);
+  const { stamp, copy, merge, present, existingDigest } = checkQuarantineRestore(entry, allowRoots, journaled, manifest);
   if (reviewed !== undefined && reviewed !== stamp) throw new PackdeckError(`the checked quarantine restore for ${entry.name} changed; review the set again`);
   ensurePluginDirectory(path.dirname(entry.originalPath));
   const remaining = manifest.filter((item) => item.id !== entry.id);
 
   if (pluginWriteActive()) {
-    if (merge) {
+    const stagedHolds = entry.isSymlink
+      ? [heldLink(entry.symlinkTarget!)]
+      : merge
+        ? [...new Set([...heldIn(entry.quarantinePath), ...heldIn(entry.originalPath)])]
+        : heldIn(entry.quarantinePath);
+    const staged = preparePluginCopy(path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`), stagedHolds);
+    try {
+      if (entry.isSymlink) fs.symlinkSync(entry.symlinkTarget!, staged, process.platform === "win32" ? "junction" : "dir");
+      else {
+        checkWriteRoute(entry.quarantinePath);
+        fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true });
+        if (writeDigest(staged) !== copy) {
+          throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`);
+        }
+        for (const rel of present) {
+          const parts = rel.split("/");
+          const src = path.join(entry.originalPath, ...parts);
+          const dst = path.join(staged, ...parts);
+          const expectedInner = writeDigest(src);
+          fs.mkdirSync(path.dirname(dst), { recursive: true });
+          fs.cpSync(src, dst, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
+          if (writeDigest(dst) !== expectedInner) {
+            throw new PackdeckError(`the restored skill inside ${entry.name} changed before restore`);
+          }
+        }
+      }
       if (checkQuarantineRestore(entry, allowRoots, true, manifest).stamp !== stamp) {
         throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`);
       }
-      const plan = planMergeRestore(entry, manifest);
-      for (const move of plan.moves) {
-        checkWriteRoute(move.from);
-        checkWriteRoute(move.to);
-        const expectedMove = writeDigest(move.from);
-        const staged = path.join(path.dirname(move.to), `.packdeck-restore-${randomUUID()}`);
-        try {
-          copyMergeMove(move, staged);
-          if (writeDigest(staged) !== expectedMove) {
-            throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`);
-          }
-          replacePluginPath(move.to, staged, { expected: "-" });
-        } finally {
-          removeTree(staged, true);
-        }
-      }
-      replacePluginPath(entry.quarantinePath, undefined, { expected: copy });
-      saveQuarantine(home, remaining);
-      return plan;
-    } else {
-      const staged = preparePluginCopy(
-        path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`),
-        entry.isSymlink ? [heldLink(entry.symlinkTarget!)] : heldIn(entry.quarantinePath),
-      );
-      try {
-        if (entry.isSymlink) fs.symlinkSync(entry.symlinkTarget!, staged, process.platform === "win32" ? "junction" : "dir");
-        else {
-          checkWriteRoute(entry.quarantinePath);
-          fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true });
-        }
-        if (checkQuarantineRestore(entry, allowRoots, true, manifest).stamp !== stamp || (!entry.isSymlink && writeDigest(staged) !== copy)) {
-          throw new PackdeckError(`the quarantined copy for ${entry.name} changed before restore`);
-        }
-        replacePluginPath(entry.originalPath, staged, { expected: "-" });
-        if (!entry.isSymlink) replacePluginPath(entry.quarantinePath, undefined, { expected: copy });
-      } finally {
-        removeTree(staged, true);
-      }
+      replacePluginPath(entry.originalPath, staged, { expected: merge ? existingDigest : "-" });
+      if (!entry.isSymlink) replacePluginPath(entry.quarantinePath, undefined, { expected: copy });
+    } finally {
+      removeTree(staged, true);
     }
     saveQuarantine(home, remaining);
     return undefined;
@@ -612,61 +569,60 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
     if (entry.sha256 && hashSkill(entry.quarantinePath) !== entry.sha256) {
       throw new PackdeckError(`Cannot restore ${entry.name}: quarantined folder no longer matches the recorded skill`);
     }
-    const plan = planMergeRestore(entry, manifest);
-    const moves = plan.moves;
-    const moved: MergeMove[] = [];
+    // Set the temporary outer shell aside, put the original outer folder back whole (preserving its
+    // permissions), then move each already-restored inner skill into it before pruning the shell.
+    const aside = path.join(path.dirname(entry.originalPath), `.packdeck-merge-${randomUUID()}`);
+    checkWriteRoute(aside);
+    fs.renameSync(entry.originalPath, aside);
     let crossDevice = false;
-    for (const move of moves) {
-      checkWriteRoute(move.to);
-      try {
-        fs.renameSync(move.from, move.to);
-        moved.push(move);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EXDEV") {
-          for (const done of [...moved].reverse()) fs.renameSync(done.to, done.from);
-          crossDevice = true;
-          break;
-        }
-        undoOrReport(error, `Some files of ${entry.name} could not be moved back to ${entry.quarantinePath}.`, () => {
-          for (const done of [...moved].reverse()) fs.renameSync(done.to, done.from);
-        });
-      }
-    }
-    if (!crossDevice) {
-      try {
-        saveQuarantine(home, remaining);
-      } catch (error) {
-        undoOrReport(error, `${entry.name} was moved back into ${entry.originalPath} without updating its switch record.`, () => {
-          for (const done of [...moved].reverse()) fs.renameSync(done.to, done.from);
-        });
-      }
-      removeEmptyTree(entry.quarantinePath);
-      pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
-      return plan;
-    }
-    const copied: MergeMove[] = [];
-    let recorded = false;
+    let outerInPlace = false;
+    const movedInner: string[] = [];
+    const createdDirs: string[] = [];
     try {
-      for (const move of moves) {
-        checkWriteRoute(move.to);
-        const expectedDigest = writeDigest(move.from);
-        copyMergeMove(move);
-        copied.push(move);
-        if (writeDigest(move.to) !== expectedDigest) {
+      try {
+        fs.renameSync(entry.quarantinePath, entry.originalPath);
+        outerInPlace = true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+        crossDevice = true;
+        fs.cpSync(entry.quarantinePath, entry.originalPath, { recursive: true, verbatimSymlinks: true });
+        if (entry.sha256 && hashSkill(entry.originalPath) !== entry.sha256) {
           throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
         }
       }
+      for (const rel of present) {
+        const parts = rel.split("/");
+        let walk = entry.originalPath;
+        for (const part of parts.slice(0, -1)) {
+          walk = path.join(walk, part);
+          if (!fs.existsSync(walk)) {
+            fs.mkdirSync(walk);
+            createdDirs.push(walk);
+          }
+        }
+        fs.renameSync(path.join(aside, ...parts), path.join(entry.originalPath, ...parts));
+        movedInner.push(rel);
+      }
       saveQuarantine(home, remaining);
-      recorded = true;
     } catch (error) {
-      undoOrReport(error, `Packdeck could not clean up the restored files of ${entry.name} in ${entry.originalPath}.`, () => {
-        if (recorded) saveQuarantine(home, manifest);
-        for (const done of [...copied].reverse()) removeMergeTarget(done.to, done.isDir);
+      undoOrReport(error, `Packdeck could not put ${entry.originalPath} back as it was. Check ${aside}.`, () => {
+        for (const rel of [...movedInner].reverse()) {
+          const parts = rel.split("/");
+          fs.renameSync(path.join(entry.originalPath, ...parts), path.join(aside, ...parts));
+        }
+        for (const dir of [...createdDirs].reverse()) fs.rmdirSync(dir);
+        if (crossDevice) {
+          if (fs.existsSync(entry.originalPath)) removeTree(entry.originalPath, true);
+        } else if (outerInPlace) {
+          fs.renameSync(entry.originalPath, entry.quarantinePath);
+        }
+        fs.renameSync(aside, entry.originalPath);
       });
     }
-    removeTree(entry.quarantinePath, true);
+    if (crossDevice) removeTree(entry.quarantinePath, true);
+    removeEmptyTree(aside);
     pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
-    return plan;
+    return { present, createdDirs };
   }
 
   try {
