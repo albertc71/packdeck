@@ -5,7 +5,8 @@ type Report = { effects: string[] };
 
 // Every way Packdeck has to switch off skills in one agent's skills folder. Each is given by its path in that folder and
 // named like its own folder. alone switches one skill, and with anyway says that the person saw what that does to a skill
-// that links to another; together switches the given ones or, for a pack and for all, every one.
+// that links to another; together switches the given ones or, for a pack and for all, every one. packdeck skill off with
+// several names is not among them: it stops when one of them cannot be switched (skill-switch-flags-formal.test.ts).
 export function switchOffWays(engine: ReturnType<typeof openEngine>, packId: string, harness: "cursor") {
   const item = (at: string) => ({ packId, relativePath: at });
   const name = (at: string) => path.posix.basename(at);
