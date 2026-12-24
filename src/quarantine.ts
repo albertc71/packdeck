@@ -425,17 +425,21 @@ export const PATH_REFUSED = {
 // without a link: the one in its agent's folder or, while it is switched off, the one Packdeck moved away. That one comes
 // with movedSha256, the digest Restore holds what was moved to, empty when the record has none so that no file matches it.
 // A profile holds a command to it and publishes a subagent without it: the digest of one kept as a folder covers files no
-// profile publishes, and a change to one of those must not take the subagent from its profiles. unread is the one in its
-// agent's folder that Packdeck could not look at, such as in a folder that cannot be entered, with the error, and off how
-// the notice about it starts when the file is switched off or Packdeck cannot tell. why says what to tell the person when
-// there is none of these, and maybeOff that the file is switched off or that Packdeck cannot tell.
+// profile publishes, and a change to one of those must not take the subagent from its profiles. unread is whichever of the
+// two Packdeck could not look at, such as in a folder that cannot be entered, with the error, and off how the notice about
+// it starts when the file is switched off or Packdeck cannot tell. why says what to tell the person when there is none of
+// these, and maybeOff that the file is switched off or that Packdeck cannot tell.
 export function profileOwnFile(kind: "agent" | "command", home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[]): { file: string; root: string; movedSha256?: string } | { why: string; maybeOff?: true } | { unread: Map<string, unknown>; off: string } {
   const place = (kind === "agent" ? installedAgentPlace : installedCommandPlace)(homes, packId, relativePath, allowRoots);
   const refused = { why: PATH_REFUSED[kind] };
   if (!place) return refused;
-  let blocked: unknown = null;
-  if (routeLeaf(place.file, place.root, undefined, (error) => { if (!isGone(error)) blocked = error; })?.isFile()) return place;
-  const unread = blocked ? new Map([[place.file, blocked]]) : null;
+  const look = (file: string, root: string) => {
+    let blocked: unknown = null;
+    const plain = routeLeaf(file, root, undefined, (error) => { if (!isGone(error)) blocked = error; })?.isFile() === true;
+    return { plain, unread: blocked ? new Map([[file, blocked]]) : null };
+  };
+  const { plain, unread } = look(place.file, place.root);
+  if (plain) return place;
   const missing = missingPlainly(place.file, place.root);
   let entry: EntityQuarantineEntry | undefined;
   try {
@@ -454,7 +458,9 @@ export function profileOwnFile(kind: "agent" | "command", home: string, homes: H
   // another way than Restore does.
   const file = movedPlace(home, kind, packId.slice("installed:".length), path.relative(place.root, place.file));
   const root = path.join(home, "disabled");
-  if (!file || !routeLeaf(file, root)?.isFile()) return { why: `it is switched off, and Packdeck has no plain copy of its file at ${file}`, maybeOff: true };
+  const moved = file ? look(file, root) : null;
+  if (moved?.unread) return { unread: moved.unread, off: "it is switched off, and " };
+  if (!file || !moved?.plain) return { why: `it is switched off, and Packdeck has no plain copy of its file at ${file}`, maybeOff: true };
   return { file, root, movedSha256: entry.sha256 ?? "" };
 }
 
