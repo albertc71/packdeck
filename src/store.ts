@@ -1492,6 +1492,9 @@ export function inventoryOf(root: Homes["skillRoots"][number], skills: SkillReco
 export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "unopened">): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const skills = rootSkills(root, quarantine, { ...scan, knownName: recordedName(home, root) });
+  // Nothing in a folder a switch leaves out can be seen, so the record keeps the skills there for the first switch after it
+  // opens again.
+  if (isLeftOut(root.path)) return skills;
   const retire = skills.length === 0 && !referenced.has(packId);
   // A retired built-in slot can still hold the user's source, without any metadata to remove.
   if (retire && missingPlainly(path.join(packDir(home, packId), "pack.json"), libraryRoot(home))) return [];
@@ -1533,9 +1536,10 @@ export function availableMembers(profile: Profile, packs: PackRecord[], skipMiss
   return { ...profile, members };
 }
 
-// The last scan lists no installed skill whose folder was deleted or closed, or whose SKILL.md leads nowhere. Every switch
-// writes every profile, so a profile naming one goes on without it, and onGone lets the writer say so. A library pack's
-// missing skill and an unavailable Agent folder stay in the profile, so turning it on is still refused.
+// The last scan lists no installed skill whose folder was deleted, or closed without a switch leaving it out, or whose
+// SKILL.md leads nowhere. Every switch writes every profile, so a profile naming one goes on without it, and onGone lets the
+// writer say so. A library pack's missing skill and an unavailable Agent folder stay in the profile, so turning it on is
+// still refused.
 export function withoutGoneSkills(profile: Profile, packs: PackRecord[], onGone?: (name: string, pack: PackRecord, folder: string) => void): Profile {
   const members = profile.members.filter((member) => {
     if (!isSkillMember(member) || member.skillName === undefined) return true;
