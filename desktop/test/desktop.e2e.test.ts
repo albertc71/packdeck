@@ -1528,6 +1528,93 @@ journey("the first minute shares installed skills by keyboard alone, and the fir
   assert.equal(await profilesOn(page), "1 profile on");
 });
 
+// Intent: a finding while the app was made to show everything else beside a folder of subagents it cannot open: one such
+// folder, such as ~/.claude/agents/reviewer, still made every switch, All off and Restore refuse. They must go on outside
+// it, name it and keep Packdeck's record of what it wrote there.
+journey("beside a closed folder of subagents, a skill switch, a profile switch, All off and Restore go on and name it, and Restore puts a subagent back once its folder opens", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 5 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const subagents = path.join(env.PACKDECK_CLAUDE_HOME!, "agents");
+  const planner = path.join(subagents, "planner.md");
+  for (const [file, name, description] of [[path.join(subagents, "reviewer", "agent.md"), "reviewer", "Reviews a pull request before it is merged"], [planner, "planner", "Plans a change before it is written"], [path.join(env.PACKDECK_CODEX_SKILLS!, "deploy-checks", "SKILL.md"), "deploy-checks", "Runs the checks a deploy needs"]]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, `---\nname: ${name}\ndescription: ${description}\n---\n\nRead the project's instructions first.\n`);
+  }
+  const settings = [path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), path.join(env.PACKDECK_CODEX_HOME!, "config.toml")];
+  const read = () => settings.map((file) => fs.readFileSync(file, "utf8"));
+  const original = read();
+  const engine = engineFromEnv(env);
+  const { id: pack } = engine.add(path.join(root, "matt")) as { id: string };
+  for (const [profile, skill] of [["Daily", "tdd"], ["Review", "grill-with-docs"]]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, pack, skill);
+  }
+  engine.on("Daily");
+
+  const { page } = await launch(root, env);
+  const goesOn = async (folder: string, did: string, what: string, picture: string) => {
+    await settled(page);
+    await shot(page, `closed-subagent-folder-${picture}`);
+    const said = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, `${what}: ${said}`);
+    assert.equal(said.split(`Packdeck could not open ${folder} (EACCES), so it ${did} nothing there`).length, 2, `${what} names the folder once: ${said}`);
+    await click(page, "Dismiss notice");
+  };
+  await tab(page, "Installed");
+  await hubTab(page, "agents").click();
+  await page.getByRole("switch", { name: "Toggle agent planner" }).click();
+  await idle(page);
+  assert.equal(fs.existsSync(planner), false, "Packdeck moved the subagent out of the folder");
+  await hubTab(page, "skills").click();
+
+  // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
+  const reviewer = path.join(subagents, "reviewer");
+  let reopen = denyRead(reviewer);
+  try {
+    const skill = page.locator("[data-skill-key]").getByRole("switch", { name: /^Toggle deploy-checks/ });
+    await skill.click();
+    await goesOn(reviewer, "changed", "a skill switch", "skill");
+    assert.equal(await skill.getAttribute("aria-checked"), "false");
+    assert.match(read()[1], /deploy-checks[\s\S]*enabled = false/);
+
+    await tab(page, "Profiles");
+    await profileSwitch(page, "Review").click();
+    await page.getByRole("dialog").getByText(`Packdeck could not open ${reviewer}`).waitFor();
+    await settled(page);
+    await shot(page, "closed-subagent-folder-preview");
+    await confirmImpactIfOpen(page);
+    await goesOn(reviewer, "changed", "a profile switch", "profile");
+    assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "true");
+    for (const text of read()) assert.match(text, /pd-review@packdeck/);
+
+    await page.getByRole("button", { name: "Profile actions" }).click();
+    await page.getByRole("menuitem", { name: "Turn off all profiles" }).click();
+    await page.getByRole("dialog").getByRole("button", { name: "Turn off profiles" }).click();
+    await goesOn(reviewer, "changed", "All off", "all-off");
+    assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "false");
+    await profileSwitch(page, "Daily").click();
+    await confirmImpactIfOpen(page);
+    await goesOn(reviewer, "changed", "a profile switch after All off", "profile-again");
+
+    reopen();
+    reopen = denyRead(subagents);
+    await tab(page, "Settings");
+    await click(page, "Restore settings");
+    await click(page, "Confirm restore");
+    await goesOn(subagents, "restored", "Restore", "restore");
+    assert.deepEqual(read(), original);
+  } finally {
+    reopen();
+  }
+  assert.equal(fs.existsSync(planner), false);
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  await idle(page);
+  assert.ok(fs.existsSync(planner), "Restore still knows what Packdeck moved out of the folder");
+});
+
 // The reader shows a Markdown file rendered or as its raw text, and Copy puts that exact text on the clipboard. The
 // clipboard is the system's, so its check runs only on Linux with an X display of the test's own named in
 // PACKDECK_TEST_DISPLAY (such as a scratch Xvfb). The platform guard keeps a display variable left over on Windows or
