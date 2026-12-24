@@ -4519,9 +4519,9 @@ if (payload.includes("rm -rf")) {
   await grokDedupeSelect.selectOption("smart-omission");
   await idle(page);
 
-  // 2. Home names the shadowed copy and offers Deduplicate, then the Library's Hooks tab
+  // 2. Home names the skill the Grok Build desktop app loads twice and offers Deduplicate, then the Library's Hooks tab
   await tab(page, "Home");
-  assert.match(await page.locator('[data-need="duplicates"]').innerText(), /hidden by another/);
+  assert.match(await page.locator('[data-need="duplicates"]').innerText(), /^1 thing may load twice/);
   await page.locator('[data-focus-key="dedupe-details-toggle"]').click();
   assert.match(await page.locator('[data-testid="dedupe-details"]').innerText(), /shared-review/);
   await page.locator('[data-focus-key="dedupe-fix"]').click();
