@@ -73,12 +73,15 @@ export function rebuildReads(
     path.join(at.opencode, "plugins"),
     // An agent's own plugin put here shows under third-party plugins with no setting naming it.
     ...[at.gemini, at.grok].map((home) => path.join(home, "plugins")),
+    // Codex keeps its copies of the profiles' plugins here. Installing one again changes nothing in Codex's settings, but
+    // works in a folder it makes here and then removes.
+    path.join(at.codex, "plugins", "cache", "packdeck"),
     ...[at.claude, at.cursor].map((home) => path.join(home, "rules")),
     ...(crew ? [path.join(at.userHome, ".agents", "skills"), path.join(at.userHome, ".claude", "skills")] : []),
   ];
   const unfollowed = [
     { path: path.join(homes.packdeck, "generated"), why: "Packdeck writes these copies of its profiles together with files that are followed" },
-    ...[at.claude, at.codex].map((home) => ({ path: path.join(home, "plugins", "cache"), why: "a plugin put here or taken away is also named in the agent's followed settings" })),
+    ...[at.claude, at.codex].map((home) => ({ path: path.join(home, "plugins", "cache"), why: "a plugin put here or taken away is also named in the agent's followed settings, and Codex's copies of the profiles are followed" })),
     { path: path.join(homes.packdeck, "threads"), why: "only Packdeck writes a conversation, and its screen reads it when it opens" },
     { path: path.join(homes.packdeck, "agents"), why: "plugins.json names each agent logo by its digest" },
     { path: path.join(homes.packdeck, "disabled"), why: "entities.json and manifest.json, both followed, name everything moved here" },

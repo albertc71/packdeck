@@ -637,6 +637,32 @@ test("what agents write that no rebuild reads is reported as nothing, and an ite
   await arrive(items, "added");
 });
 
+// Intent source: PACK-609's rule above, for the copies of the profiles' plugins that the hook, skill and duplicate lists
+// read. The steps are those of codex plugin add, run by hand with Codex 0.179: it writes its settings again with the same
+// words, and only its own folder changes.
+test("Codex installing a profile's plugin again refreshes the app, though its settings keep the same words", async (t) => {
+  const { home, list } = rich(t, LAYOUTS[Object.keys(LAYOUTS)[0]]);
+  const settings = path.join(home, ".codex", "config.toml");
+  const copies = path.join(home, ".codex", "plugins", "cache", "packdeck");
+  const copy = (version: string) => path.join(copies, "pd-work", version);
+  put(path.join(copy("0.0.0-h8e83d8d85bca"), ".codex-plugin", "plugin.json"), "{}");
+  const lastRead = createLastRead(() => list);
+  lastRead.during(() => undefined);
+  const { watcher, reported, arrive } = watching(t, () => list);
+  watcher.start();
+  const work = path.join(copies, ".plugin-install-4yzXxj");
+  put(path.join(work, "pd-work", ".codex-plugin", "plugin.json"), "{\"name\":\"pd-work\"}");
+  fs.renameSync(path.join(work, "pd-work"), copy("0.0.0-hc7f71f39f94f"));
+  fs.rmSync(copy("0.0.0-h8e83d8d85bca"), { recursive: true });
+  fs.rmSync(work, { recursive: true });
+  put(`${settings}.tmp`, fs.readFileSync(settings, "utf8"));
+  fs.renameSync(`${settings}.tmp`, settings);
+  await arrive([settings], "installed again");
+  await delay(4 * DEBOUNCE_MS);
+  assert.equal(lastRead.stillHolds([settings]), true, "the settings say nothing new");
+  assert.equal(lastRead.stillHolds([...reported]), false, "the app refreshes");
+});
+
 // macOS and Windows find a file whatever the letter case of its name, and macOS can spell an accent as two characters.
 test("an event that spells a listed name in another letter case or accent form is reported under the list's own path", async (t) => {
   const home = scratchFolder(t, "packdeck-names-");
