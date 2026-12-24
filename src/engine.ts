@@ -1082,6 +1082,7 @@ export function openEngine(options: EngineOptions) {
     }
     const skillHarnesses = skillRootMeta({
       packId: pack.id,
+      ...(skill.relativePath ? { relativePath: skill.relativePath } : {}),
       ...(skill.harnesses?.length ? { harnesses: skill.harnesses } : {}),
     }).harnesses;
     const activeProfiles = loadProfiles(options.home).filter((p) => p.on);
@@ -2216,7 +2217,7 @@ export function openEngine(options: EngineOptions) {
           if (enabled && !item.states.length && item.quarantined) return true;
           return item.states.some((s) =>
             s.canToggle && (enabled
-              ? s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined"
+              ? s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined" || s.status === "on-elsewhere"
               : s.status === "on" || s.status === "custom-external"),
           );
         });
@@ -2598,9 +2599,11 @@ export function openEngine(options: EngineOptions) {
           const relevant = filters.harness && filters.harness !== "all"
             ? item.states.filter((s) => s.harness === filters.harness)
             : item.states;
-          if (filters.status === "on") return relevant.some((s) => s.status === "on");
-          // A moved folder is off for every agent, including when no agent Packdeck found reads it.
-          if (filters.status === "off") return (!filters.harness || filters.harness === "all") && item.quarantined || relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined");
+          const oneAgent = Boolean(filters.harness && filters.harness !== "all");
+          if (filters.status === "on") return relevant.some((s) => s.status === "on" || (oneAgent && s.status === "on-elsewhere"));
+          // A moved folder is itself off, including when no agent Packdeck found reads it. One agent may still load the
+          // skill from another folder, so it is asked for its own state.
+          if (filters.status === "off") return !oneAgent && item.quarantined || relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined");
           if (filters.status === "external-off") return relevant.some((s) => s.status === "off-external");
           return true;
         });

@@ -15,6 +15,7 @@ import {
   evaluateClaudeHookTrigger,
   type HookTriggerInput,
 } from "../src/hook-trigger-preview.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { loadStashedHooks, scanHooks, toggleHook } from "../src/hooks.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { addPack } from "../src/store.ts";
@@ -270,7 +271,7 @@ test("PostToolUse Edit|Write fixture, documented fields, dialect isolation, and 
   assert.equal(okWrite.matcherKind, "list");
   assert.deepEqual(okWrite.matcherTokens, ["Edit", "Write"]);
   assert.match(okWrite.disclaimer, /does not prove/i);
-  assert.ok(okWrite.notes.some((n) => /Grok Build/.test(n)), "notes shared Claude/Grok settings file");
+  assert.ok(okWrite.notes.some((n) => n.includes(agentName("grok"))), "notes shared Claude/Grok settings file");
 
   // Failed Write -> no-match (event mismatch) + managed settings note
   const failedWrite = evaluateClaudeHookTrigger(editWrite, "PostToolUseFailure", "Write");

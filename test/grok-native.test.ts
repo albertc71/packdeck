@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
+import { agentName } from "../src/harness-registry.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { harnessReports, HARNESSES, readersOfRoot } from "../src/harnesses.ts";
@@ -82,7 +83,7 @@ test("a plugins folder that is a link leading outside Packdeck's folders is refu
   fs.symlinkSync(outside, path.join(homes.grok, "plugins"), process.platform === "win32" ? "junction" : "dir");
   const report = engine.on(profile);
   assert.deepEqual(fs.readdirSync(outside), []);
-  assert.match(report.effects.join("\n"), /outside Grok Build's own folder/);
+  assert.match(report.effects.join("\n"), new RegExp(`outside ${agentName("grok")}'s own folder`));
   assert.equal(read(), "[cli]\ninstaller = 'internal'\n");
 });
 
@@ -134,7 +135,7 @@ test("Pi's skills are switched off with a -folder entry in its settings.json, le
 });
 
 test("the registry lists every harness that reads ~/.agents/skills, in the order Packdeck reports them", () => {
-  assert.deepEqual(readersOfRoot("agents"), ["codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode"]);
+  assert.deepEqual(readersOfRoot("agents"), ["codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode", "cursor"]);
   assert.deepEqual(HARNESSES.filter((spec) => spec.infinitary).map((spec) => spec.id), ["claude", "codex", "antigravity", "grok", "pi", "copilot", "kimi", "opencode"]);
 });
 

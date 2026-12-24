@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { agentName } from "../src/harness-registry.ts";
 import { discoverSkills, linkedInsideDetail } from "../src/skills.ts";
 import { saveProfiles } from "../src/store.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
@@ -116,7 +117,7 @@ test("every switch of a skill that links to another warns before it moves the fo
       await until(`${surface} warns`, dialog);
       const text = dialog()!.textContent!;
       assert.ok(text.includes(`${reason}.`), text);
-      assert.match(text, /links that lead through it may not work.*every agent that reads the folder: Grok, Kimi\./, surface);
+      assert.match(text, new RegExp(`links that lead through it may not work.*every agent that reads the folder: ${agentName("grok")}, Kimi\\.`), surface);
       button(press).click();
       await until("the warning closes", () => !dialog() && idle());
       assert.equal(fs.existsSync(suite), press === "Cancel", `${press} from ${surface}`);

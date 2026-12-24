@@ -44,6 +44,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
     "off-external",
     "quarantined",
     "stashed",
+    "on-elsewhere",
     "enforced",
     "needs-yes",
     "allowed",
@@ -120,6 +121,13 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
   assert.equal(cases, rawStatuses.length * 2 * 2 * 2 * 2 * 2 * dupStatuses.length);
 });
 
+// The ask: a skill never shows as off for an agent while another folder it reads still holds that skill.
+test("a moved copy of a skill the agent still loads from another folder reads Still on, and its switch puts the copy back", () => {
+  const detail = "Still loads the copy in ~/.codex/skills; this one is moved away";
+  assert.deepEqual(classifyMatrixCell({ harness: "cursor", rawStatus: "on-elsewhere", canToggle: true, detail }),
+    { state: "on-elsewhere", label: "Still on", detail, canToggle: true, nextEnabled: true, sharedFolder: false });
+});
+
 // Rule: merging multiple states for one (item, harness) cell yields the same winner, label, detail, and flags in every order.
 test("property test: resolveMatrixCell is strictly invariant to input state permutations (200 seeded cases)", () => {
   const pool: MatrixCellInput[] = [
@@ -128,6 +136,7 @@ test("property test: resolveMatrixCell is strictly invariant to input state perm
     { harness: "claude", rawStatus: "off-external", canToggle: true, detail: "external setting" },
     { harness: "claude", rawStatus: "quarantined", canToggle: true, quarantined: true, detail: "Moves shared folder (shared folder)" },
     { harness: "claude", rawStatus: "stashed", canToggle: true, stashed: true, detail: "stashed" },
+    { harness: "claude", rawStatus: "on-elsewhere", canToggle: true, detail: "Still loads the copy in ~/.codex/skills; this one is moved away" },
     { harness: "claude", rawStatus: "needs-yes", canToggle: false, detail: "needs exact-byte approval" },
     { harness: "claude", rawStatus: "refused", canToggle: false, refused: "uses env wrapper" },
     { harness: "claude", rawStatus: "enforced", canToggle: false, enforced: true, detail: "policy" },

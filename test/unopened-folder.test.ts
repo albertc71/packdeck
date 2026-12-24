@@ -483,7 +483,10 @@ test("whichever folders inside a skill are closed, no way of switching a skill o
         let said: string;
         try { said = switchOff().effects.join("\n"); } catch (error) { said = (error as Error).message; }
         const moved = skills.filter(({ directory }) => !fs.existsSync(directory)).map(({ name }) => name);
-        const linkLeads = fs.lstatSync(linked).isSymbolicLink() && fs.existsSync(lint);
+        // The Grok Build desktop app reads Claude Code's folder too, so turning everything off may move the link itself.
+        const linkMoved = !fs.lstatSync(linked, { throwIfNoEntry: false });
+        const linkLeads = linkMoved ? route === "Turn off all skills" : fs.existsSync(lint);
+        if (linkMoved) engine.toggleInstalledMany({ names: ["suite:lint"], pack: "installed:claude", enabled: true });
         // Put back before anything is asserted, because a closed folder can be opened again only where it was.
         if (moved.length) engine.toggleInstalledMany({ names: moved, pack, enabled: true });
         const stopped = (item: Asked[number]) => item.holds.filter(([folder]) => shut.includes(folder)).map(([, name]) => name);
@@ -519,16 +522,16 @@ test("a shared skill holding a closed folder is switched off for the agent with 
     const { effects } = engine.toggleInstalledSkill({ ...target, enabled: false });
     assert.equal(effects.filter((line) => line.includes(`${hosts} (`) && line.startsWith("Packdeck could not open")).length, 1, effects.join("\n"));
     assert.ok(fs.existsSync(deploy), "the shared folder stays");
-    assert.deepEqual(states(), { codex: "off-packdeck", kimi: "on, locked" });
+    assert.deepEqual(states(), { codex: "off-packdeck", kimi: "on, locked", cursor: "on, locked" });
     assert.deepEqual(engine.toggleInstalledSkill({ ...target, enabled: true }).effects.filter((line) => line.startsWith("Packdeck could not open")), [], "switching on moves nothing, so nothing stopped it");
-    assert.deepEqual(states(), { codex: "on", kimi: "on, locked" });
+    assert.deepEqual(states(), { codex: "on", kimi: "on, locked", cursor: "on, locked" });
     assert.deepEqual(engine.toggleInstalledMany({ items: [{ ...target, harness: "codex" }], enabled: false }).effects.filter((line) => line.startsWith("Packdeck could not open")), [], "Codex alone is switched, and no folder was asked to move");
   });
   engine.toggleInstalledSkill({ ...target, harness: "kimi", enabled: false });
   assert.equal(fs.existsSync(deploy), false, "once the folder opens, the skill is moved as before");
 });
 
-test("a skill Grok's own settings keep off still names the closed folder that keeps it on for Cursor", { skip: readsEverything }, (t) => {
+test("a skill Grok's own settings keep off still names the closed folder that keeps it on for the Grok Build desktop app", { skip: readsEverything }, (t) => {
   const { homes, engine, root, skill } = setup(t);
   fs.mkdirSync(homes.grok, { recursive: true });
   fs.writeFileSync(path.join(homes.grok, "config.toml"), '[skills]\nignore = ["suite"]\n');

@@ -7,7 +7,7 @@ import { credentialIn } from "./draft-requests.ts";
 import { agentRegistry, manifestPlugin, storedAgent } from "./agent-plugins.ts";
 import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-logo.ts";
 import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
-import { HARNESSES, reloadLine } from "./harness-registry.ts";
+import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
 import { forgetInstalls } from "./agent-installs.ts";
@@ -1219,7 +1219,7 @@ function grokNotOwned(host: Host, item: Saved): string | null {
   if (item.after === "-") return null;
   const { custody, recorded } = host.grokCustody(item.path);
   if (recorded && custody && recorded.identity === custody.identity && recorded.hash === custody.hash) return null;
-  return `${item.path} is no longer the Grok Build plugin folder Packdeck published, so Undo leaves it alone`;
+  return `${item.path} is no longer the ${agentName("grok")} plugin folder Packdeck published, so Undo leaves it alone`;
 }
 
 // A restored Grok folder is a new copy, so its ownership record takes the folder's identity as it stands; a folder that

@@ -3,6 +3,7 @@
 // every state combination directly.
 
 import type { AgentIdentity } from "@/components/harness-icons"
+import { agentName } from "../../../src/harness-registry.ts"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
@@ -434,10 +435,10 @@ export function buildHookTestRequest(gate: HookTestGateState, runId: string) {
 
 export const DIALECT_LABELS: Record<HookDialect, string> = {
   claude: "Claude Code",
-  grok: "Grok Build",
+  grok: agentName("grok"),
   antigravity: "Antigravity",
   codex: "Codex",
-  cursor: "Cursor",
+  cursor: agentName("cursor"),
   copilot: "GitHub Copilot CLI",
 }
 

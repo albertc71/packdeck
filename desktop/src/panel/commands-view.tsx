@@ -11,6 +11,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { commandCanDirectToggle, commandIsOn, commandReadOnlyLabel, commandStateBadgeTexts, commandStatusLabel, commandTagKey } from "./hub-shared"
+import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type SlashCommandRecord } from "./model"
 import { usePanel, type CommandSourceFilter, type CommandStatusFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
@@ -84,6 +85,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
       cmd.skillCollision ? "collision collides" : "",
       cmd.duplicateStatus.status !== "unique" ? "duplicate" : "",
       ...cmd.harnesses,
+      ...oldAgentNames(cmd.harnesses),
       ...cmd.harnesses.map((h) => labels[h] ?? h),
       ...cmdTags,
     ].join(" ").toLowerCase()
@@ -238,7 +240,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
               <EmptyDescription>
                 {active
                   ? "Adjust your search or filters to see slash commands and prompts."
-                  : "Packdeck scans Claude Code, Grok Build, Cursor, and OpenCode commands, Pi prompt templates, and library packs."}
+                  : `Packdeck scans Claude Code, ${agentName("grok")}, ${agentName("cursor")}, and OpenCode commands, Pi prompt templates, and library packs.`}
               </EmptyDescription>
             </EmptyHeader>
             {active ? <ClearFilters onClear={clear} /> : null}
