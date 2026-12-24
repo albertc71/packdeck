@@ -12,7 +12,10 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { Homes } from "../src/types.ts";
 import { agents, edit, readJson, source, writeJson } from "./agent-commands.ts";
+import { installStandIns } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+
+installStandIns("echo");
 
 const ID = "pd-work@packdeck";
 

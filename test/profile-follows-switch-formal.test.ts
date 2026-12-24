@@ -7,7 +7,10 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { installStandIns } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+
+installStandIns("echo");
 
 // Who reads each skill folder, as README.md lists it. Agents under settings have a switch there for one skill; the one
 // under folder has none, so Packdeck moves the skill's folder away for every reader.
