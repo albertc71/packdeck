@@ -1,7 +1,8 @@
 // Intent: a finding while the app was made to show the other agents beside an agent's own folder it cannot open: every
 // skill and profile switch, All off and Restore still refused for all of them. They must go on for the other agents, name
 // the folder left out and keep Packdeck's record of what it wrote there. VISION.md: "When a file cannot be read or matched
-// to Packdeck's record, Packdeck leaves it alone and says so."
+// to Packdeck's record, Packdeck leaves it alone and says so." A later finding: a closed folder of subagents inside an
+// agent's own, such as ~/.claude/agents/reviewer, made all of them and packdeck dedupe --fix refuse in the same way.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,12 +13,15 @@ import { homesFromEnv } from "../src/paths.ts";
 import { loadProfiles, loadSwitches } from "../src/store.ts";
 import { agents, readJson, source, writeJson } from "./agent-commands.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { denyEntry, denyRead, readsEverything } from "./deny-read.ts";
 import { linearSpec } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const skip = readsEverything || passesThrough;
 const folders = [".claude", ".agents", ".codex", ".grok", ".gemini", ".gemini/config", ".cursor", ".pi", ".pi/agent", ".copilot", ".kimi", ".kimi-code", ".config", ".config/agents", ".config/opencode"];
+// Where Packdeck looks for a person's own subagents to compare with those of a profile. Each holds one kept as a folder.
+const subagentFolders = [".grok/agents", ".grok/personas", ".claude/agents", ".codex/agents", ".gemini/config/agents", ".cursor/agents", ".copilot/agents", ".kimi/agents", ".kimi-code/agents", ".config/opencode/agents", ".config/opencode/agent", ".pi/agent/agents"];
+const subagent = "release-checks";
 // The folders not inside another one.
 const outer = folders.filter((folder) => !folders.some((other) => folder.startsWith(`${other}/`)));
 const inside = (folder: string, shut: string[]) => shut.some((other) => folder === other || folder.startsWith(`${other}/`));
@@ -45,7 +49,8 @@ const agentFiles = (home: string, shut?: string[]) => new Map([...filesOf(home, 
 // takes out of an agent's folder and puts back on Restore. A third pack was switched off. The linked folders are kept in one folder of settings, as many
 // people keep theirs, with a link to each.
 function prepared(t: TestContext, linked: string[] = []) {
-  const { home, homes, engine, skill, snapshot } = agentFolders(t);
+  const { home, homes, engine, write, skill, snapshot } = agentFolders(t);
+  for (const folder of subagentFolders) write(`${folder}/${subagent}/agent.md`, `---\nname: ${subagent}\ndescription: Runs the checks a release needs, from ${folder}\n---\n\nReport each check that fails.\n`);
   for (const folder of linked) {
     fs.mkdirSync(path.dirname(path.join(home, "dotfiles", folder)), { recursive: true });
     fs.renameSync(path.join(home, folder), path.join(home, "dotfiles", folder));
@@ -85,6 +90,9 @@ type World = ReturnType<typeof prepared>;
 const LEFT = {
   switch: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.",
   Restore: "so it restored nothing there and kept its record of what it wrote there; hooks and tool servers there may still run. Once you can open that folder, run Restore again.",
+  fix: "so it changed nothing there and kept its record of what it wrote there. Once you can open that folder, run packdeck dedupe --fix again.",
+  // Of a folder of subagents, which holds no hook or tool server of its own.
+  subagents: "so it restored nothing there and kept its record of what it wrote there. Once you can open that folder, run Restore again.",
 };
 
 // What a person selects in the app beside a skill Packdeck moved out of its folder earlier, as it did with issue-triage.
@@ -94,7 +102,7 @@ const selection = (engine: World["engine"], enabled: boolean, without: string[] 
 
 // Each switch the app and the command line offer. One of an installed skill needs the folders it names, and a selection
 // can be asked for without the skills in some folders. "moves" is each skill it moves, by the folder that holds it.
-const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, string>; again?: true; run: (engine: World["engine"], writing: string, without?: string[]) => string[] }> = [
+const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, string>; again?: true; left?: string; run: (engine: World["engine"], writing: string, without?: string[]) => string[] }> = [
   { name: "a profile on", run: (engine) => engine.on("Release").effects },
   { name: "a profile off", run: (engine) => engine.off("Daily").effects },
   { name: "a previewed switch", run: (engine) => {
@@ -110,27 +118,24 @@ const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, s
   { name: "selected skills on", again: true, run: (engine, _, without) => selection(engine, true, without) },
   { name: "selected skills off", again: true, moves: selected, run: (engine, _, without) => selection(engine, false, without) },
   { name: "All off", run: (engine) => engine.allProfilesOff().effects },
+  { name: "the duplicate fix", left: LEFT.fix, run: (engine) => {
+    const { applied, warnings } = engine.dedupe({ fix: true });
+    return [...applied!.effects, ...warnings.map(({ message }) => message)];
+  } },
 ];
 
-// Bounded check of one rule on the real engine: whichever agents' own folders cannot be opened, each switch, All off and
-// Restore changes the other agents' files exactly as with every folder open, says nothing more than it says then but for
-// one line on each closed folder, and changes nothing inside those; once they open, a later switch leaves every file as if
-// they had never been closed, and Restore puts each back as it was before Packdeck. Two switches have to be asked for
-// again. A library skill switched on stays recorded as off for the agents whose folders were closed, since their settings
-// still hold that, and selected skills kept in a closed folder stay as they were. Each of the fifteen folders is closed alone, all of them together but for each of the four agents a profile is turned on in, and two that are links into one
-// closed folder.
-test("whichever agents' own folders cannot be opened, every switch and Restore goes on for the other agents, names those folders and keeps the record of what is in them", { skip }, (t) => {
-  const cases: Array<{ shut: string[]; linked?: string[] }> = [
-    ...folders.map((folder) => ({ shut: [folder] })),
-    ...[".claude", ".codex", ".grok", ".gemini"].map((open) => ({ shut: outer.filter((folder) => folder !== open) })),
-    { shut: [".codex", ".grok"], linked: [".codex", ".grok"] },
-  ];
-  assert.equal(cases.length, 20);
+// Bounded check of one rule on the real engine: whichever of these folders cannot be opened, each switch, All off, the
+// duplicate fix and Restore changes every file outside them exactly as with every folder open, says nothing more than it
+// says then but for one line on each closed folder, and changes nothing inside those; once they open, a later switch
+// leaves every file as if they had never been closed, and Restore puts each back as it was before Packdeck. Two switches
+// have to be asked for again. A library skill switched on stays recorded as off for the agents whose own folders were
+// closed, since their settings still hold that, and selected skills kept in a closed folder stay as they were.
+type Closed = { shut: string[]; linked?: string[]; hidden?: string[]; deny?: typeof denyRead };
+function goesOnBeside(t: TestContext, cases: Closed[]): void {
   // The same steps with every folder open, for each choice of switches and selected skills a case leaves out.
   const everyFolderOpen = new Map<string, Array<{ said: string[]; files: Map<string, string> }>>();
-  for (const { shut, linked } of cases) {
-    const label = `closed: ${shut.join(", ")}${linked ? " through links" : ""}`;
-    const hidden = linked ? ["dotfiles"] : shut;
+  for (const { shut, linked, hidden = linked ? ["dotfiles"] : shut, deny } of cases) {
+    const label = `closed: ${shut.join(", ")}${linked ? ` through links to ${hidden.join(", ")}` : ""}`;
     const run = switches.filter(({ needs }) => !needs?.some((folder) => inside(folder, shut)));
     const key = [...run.map(({ name }) => name), ...Object.keys(selected).filter((folder) => inside(folder, shut)), ...linked ?? []].join();
     const again = run.filter((item) => item.again);
@@ -146,18 +151,18 @@ test("whichever agents' own folders cannot be opened, every switch and Restore g
     const { home, engine, original, writing, recordedOff } = prepared(t, linked);
     const at = hidden.map((folder) => path.join(home, folder));
     const kept = () => new Map([...filesOf(home)].filter(([name]) => inside(name, hidden)));
-    const lines = (what: string) => shut.map((folder) => `Packdeck could not open ~/${folder} (EACCES), ${what}`);
+    const lines = (what: string, ofSubagents = what) => shut.map((folder) => `Packdeck could not open ~/${folder} (EACCES), ${folders.includes(folder) ? what : ofSubagents}`);
     const before = kept();
     closed(at, () => {
-      for (const [index, { name, moves, run: step }] of run.entries()) {
+      for (const [index, { name, moves, left = LEFT.switch, run: step }] of run.entries()) {
         const more = step(engine, writing).map((line) => line.replaceAll(home, "~")).filter((line) => !expected[index].said.includes(line));
         const moved = Object.entries(moves ?? {}).filter(([folder]) => !inside(folder, shut)).map(([, skill]) => skill);
         const [from, them, it] = moved.length > 1 ? ["their folders", "them", "the skill"] : ["its folder", "it", "it"];
-        const links = moved.length ? shut.map((folder) => `Packdeck moved ${moved.join(", ")} out of ${from} and could not check ~/${folder} for a link to ${them}; such a link leads nowhere until you switch ${it} back on`) : [];
-        assert.deepEqual(more.sort(), [...links, ...lines(LEFT.switch)].sort(), `${name} says, ${label}`);
+        const links = moved.length ? shut.filter((folder) => folders.includes(folder)).map((folder) => `Packdeck moved ${moved.join(", ")} out of ${from} and could not check ~/${folder} for a link to ${them}; such a link leads nowhere until you switch ${it} back on`) : [];
+        assert.deepEqual(more.sort(), [...links, ...lines(left)].sort(), `${name} says, ${label}`);
         assert.deepEqual(filesOf(home, hidden), new Map([...expected[index].files].filter(([file]) => !inside(file, hidden))), `${name}, ${label}`);
       }
-    });
+    }, deny);
     assert.deepEqual(kept(), before, `inside the closed folders after the switches, ${label}`);
 
     const left = Object.entries({ claude: ".claude", codex: ".codex", antigravity: ".gemini/config", grok: ".grok" }).filter(([, folder]) => inside(folder, shut));
@@ -170,14 +175,47 @@ test("whichever agents' own folders cannot be opened, every switch and Restore g
     const on = kept();
     closed(at, () => {
       const more = engine.restore().map((line) => line.replaceAll(home, "~")).filter((line) => !restored.said.includes(line));
-      assert.deepEqual(more.filter((line) => line.endsWith("run Restore again.")).sort(), lines(LEFT.Restore).sort(), `Restore names, ${label}`);
+      assert.deepEqual(more.filter((line) => line.endsWith("run Restore again.")).sort(), lines(LEFT.Restore, LEFT.subagents).sort(), `Restore names, ${label}`);
       assert.deepEqual(more.filter((line) => !shut.some((folder) => line.includes(folder) && /EACCES|cannot be read/.test(line))), [], `Restore gives the reason for what it did not put back, ${label}`);
       assert.deepEqual(agentFiles(home, hidden), new Map([...original].filter(([file]) => !inside(file, hidden))), `Restore, ${label}`);
-    });
+    }, deny);
     assert.deepEqual(kept(), on, `inside the closed folders after Restore, ${label}`);
     engine.restore();
     assert.deepEqual(agentFiles(home), original, `Restore, opened again: ${label}`);
   }
+}
+
+// Each of the fifteen agents' own folders is closed alone, all of them together but for each of the four agents a profile
+// is turned on in, and two that are links into one closed folder.
+test("whichever agents' own folders cannot be opened, every switch and Restore goes on for the other agents, names those folders and keeps the record of what is in them", { skip }, (t) => {
+  const cases: Closed[] = [
+    ...folders.map((folder) => ({ shut: [folder] })),
+    ...[".claude", ".codex", ".grok", ".gemini"].map((open) => ({ shut: outer.filter((folder) => folder !== open) })),
+    { shut: [".codex", ".grok"], linked: [".codex", ".grok"] },
+  ];
+  assert.equal(cases.length, 20);
+  goesOnBeside(t, cases);
+});
+
+// All twelve folders of subagents are closed together, then a folder inside each, then either kind in turn. For each of
+// the four agents a profile is turned on in, one folder inside is closed alone. The rest are a folder that still lists its
+// names, a link to a closed folder, a link into one, and one beside an agent's own closed folder, which alone is named for
+// everything in it.
+test("whichever folders of subagents cannot be opened, every switch and Restore goes on outside them, names those folders and keeps the record of what is in them", { skip }, (t) => {
+  const within = subagentFolders.map((folder) => `${folder}/${subagent}`);
+  const link = `.claude/agents/${subagent}`;
+  const cases: Closed[] = [
+    { shut: subagentFolders },
+    { shut: within },
+    { shut: subagentFolders.map((folder, index) => (index % 2 ? folder : within[index])) },
+    ...[".claude", ".codex", ".grok", ".gemini/config"].map((agent) => ({ shut: [`${agent}/agents/${subagent}`] })),
+    { shut: [".claude/agents"], deny: denyEntry },
+    { shut: [link], linked: [link], hidden: [`dotfiles/${link}`] },
+    { shut: [link], linked: [link] },
+    { shut: [".codex", link] },
+  ];
+  assert.equal(cases.length, 11);
+  goesOnBeside(t, cases);
 });
 
 // Ask switches a skill off for Codex, and profiles through a change set the person applies. A press beside a closed folder
@@ -519,6 +557,65 @@ test("beside a folder that was already closed, a switch refuses and is undone wh
     assert.deepEqual(filesOf(home), before, folder);
     assert.deepEqual(snapshot().profiles.map((profile) => [profile.name, profile.on]), [["Daily", true], ["Release", false]]);
   }
+});
+
+// The folders are looked at once before a switch and once by its comparison, which reads the list between the two.
+test("a switch refuses and changes nothing when a folder of subagents closes after it began", { skip }, (t) => {
+  const { home, engine } = prepared(t);
+  const folder = path.join(home, ".claude/agents", subagent);
+  const before = filesOf(home);
+  const list = fs.readdirSync;
+  let listed = 0;
+  let reopen: (() => void) | undefined;
+  const lists = t.mock.method(fs, "readdirSync", ((at: string, options: never) => {
+    if (at === path.dirname(folder) && ++listed === 2) reopen = denyRead(folder);
+    return list(at, options);
+  }) as never);
+  try {
+    assert.throws(() => engine.on("Release"), (error: Error) => error.message.includes(folder));
+  } finally {
+    lists.mock.restore();
+    reopen?.();
+  }
+  assert.deepEqual(filesOf(home), before);
+});
+
+// The line on a closed folder says to run the duplicate fix again once it opens. Until then nothing says the agent loads
+// the person's own copy, which it could not open either.
+test("a profile gives an agent its own copy of a subagent while the folder of the person's same one is closed, and leaves it out again once that opens", { skip }, (t) => {
+  const { home, engine, write, snapshot } = agentFolders(t);
+  const text = `---\nname: ${subagent}\ndescription: Runs the checks a release needs\n---\n\nReport each check that fails.\n`;
+  write(`.claude/agents/${subagent}/agent.md`, text);
+  write(`team/agents/${subagent}.md`, text);
+  write("team/.claude-plugin/plugin.json", `${JSON.stringify({ name: "team", version: "1.0.0", description: "The team's subagents" }, null, 2)}\n`);
+  snapshot();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", engine.add(path.join(home, "team")).id);
+  engine.on("Daily");
+  const open = filesOf(home);
+  // Claude Code loads every subagent in the plugin's folder when the plugin lists none itself.
+  const plugin = path.join(home, ".packdeck/generated/marketplace/plugins/pd-daily");
+  const given = () => (readJson(path.join(plugin, ".claude-plugin/plugin.json")) as { agents?: string[] }).agents ?? fs.readdirSync(path.join(plugin, "agents"));
+  assert.deepEqual(given(), []);
+  closed([path.join(home, ".claude/agents", subagent)], () => { engine.dedupe({ fix: true }); });
+  assert.deepEqual(given(), [`${subagent}.md`]);
+  engine.dedupe({ fix: true });
+  assert.deepEqual(filesOf(home), open);
+});
+
+// Packdeck compares none of these with a profile's subagents, so no switch leaves one out.
+test("a switch names no closed folder of subagents for what it never looks in", { skip }, (t) => {
+  const { home, engine, write, snapshot } = agentFolders(t);
+  write(".claude/agents/.git/HEAD", "ref: refs/heads/main\n");
+  write("notes/planner.md", "---\nname: planner\ndescription: Plans a change before it is written\n---\n\nList the files it touches.\n");
+  fs.symlinkSync(path.join(home, "notes/planner.md"), path.join(home, ".claude/agents/planner.md"));
+  fs.symlinkSync("again", path.join(home, ".claude/agents/again"));
+  snapshot();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:cursor", "refactor");
+  closed([path.join(home, ".claude/agents/.git"), path.join(home, "notes")], () => {
+    assert.deepEqual(engine.on("Daily").effects.filter((line) => line.startsWith("Packdeck could not open")), []);
+  });
 });
 
 // Packdeck never writes Grok's own settings. With ~/.grok closed it cannot tell whether a file's second name on disk is
