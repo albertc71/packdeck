@@ -272,7 +272,7 @@ type SwitchedOffAgent = { id: string; name: string };
 export function apply(
   home: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[] },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; settled?: () => void },
 ): ApplyReport {
   assertCommandsStopped(home);
   const assertCheckedAgents = () => {
@@ -376,6 +376,8 @@ export function apply(
     if (retained.length > 0) throw new PackdeckError(`${errorMessage(error)}. ${retained.join(". ")}`);
     throw error;
   }
+  // From here on nothing takes the settings back, so a caller that moved folders for them must leave those moved too.
+  pending?.settled?.();
   for (const settle of grok.settle) {
     try {
       const left = settle();
@@ -5019,7 +5021,20 @@ function commitWrite(
   if (read !== text) {
     if (allowCreateDir) ensurePluginDirectory(path.dirname(place));
     if (pluginWriteActive()) atomicWrite(place, text, checkRead);
-    else fs.writeFileSync(place, text);
+    else {
+      try {
+        fs.writeFileSync(place, text);
+      } catch (error) {
+        // A write that stops part way, as on a full disk, leaves the file cut short, and no undo knows of it yet.
+        try {
+          if (read === null) fs.rmSync(place, { force: true });
+          else if (fs.readFileSync(place, "utf8") !== read) fs.writeFileSync(place, read);
+        } catch (undoError) {
+          throw new AggregateError([error, undoError], `${errorMessage(error)}. ${place} may be cut short, since Packdeck could not put it back: ${errorMessage(undoError)}`, { cause: error });
+        }
+        throw error;
+      }
+    }
     options[writes]?.push({ file: place, before: read, after: text, confirm });
   }
 }

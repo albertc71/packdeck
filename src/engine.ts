@@ -7,6 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
@@ -846,17 +847,22 @@ export function openEngine(options: EngineOptions) {
     if (!active.length) throw new PackdeckError("no Agent is switched on for library skills");
     return { active, paused: readers.filter((id) => !active.includes(id)) };
   };
+  // The library's half of a switch: the saved switches it leaves in place, and the ones it sets.
+  type LibraryChange = { remaining: SkillSwitch[]; selected: SkillSwitch[] };
   // A blanket exclusion belongs to paused readers too. Split it before replacing only active switches.
-  const switchLibrary = (packs: PackRecord[], replace: (item: SkillSwitch) => boolean, changes: SkillSwitch[]) => {
+  const libraryChange = (replace: (item: SkillSwitch) => boolean, changes: SkillSwitch[]): LibraryChange => {
     const { active, paused } = libraryReaders();
     const remaining = loadSwitches(options.home).flatMap((item) => {
       if (!replace(item)) return [item];
       if (item.harness) return paused.includes(item.harness) ? [item] : [];
       return paused.map((harness) => ({ ...item, harness }));
     });
-    const targeted = paused.length ? changes.flatMap((change) => active.map((harness) => ({ ...change, harness }))) : changes;
+    return { remaining, selected: paused.length ? changes.flatMap((change) => active.map((harness) => ({ ...change, harness }))) : changes };
+  };
+  const switchLibrary = (packs: PackRecord[], replace: (item: SkillSwitch) => boolean, changes: SkillSwitch[]) => {
+    const { remaining, selected } = libraryChange(replace, changes);
     const crew = crewReading();
-    const result = applySwitches(packs, remaining, targeted);
+    const result = applySwitches(packs, remaining, selected);
     if (crew.state === "on") result.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), changes.map((change) => skillLinkName(change.name))));
     return result;
   };
@@ -870,11 +876,11 @@ export function openEngine(options: EngineOptions) {
   };
   // apply() filters out absent agents, so a skill switch writes only found agents' settings and names only their reload
   // steps. A library switch is still kept for every reader, so an agent installed later gets it with its first profile switch.
-  const applySwitches = (packs: PackRecord[], remaining: SkillSwitch[], selected: SkillSwitch[]) => {
+  const applySwitches = (packs: PackRecord[], remaining: SkillSwitch[], selected: SkillSwitch[], settled?: () => void) => {
     const switches = [...remaining, ...selected];
     const isCopy = copySwitch(packs);
     return apply(options.home, options, {
-      switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)),
+      switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)), settled,
     });
   };
   // The request a Send would carry for these options, rendered again.
@@ -978,7 +984,7 @@ export function openEngine(options: EngineOptions) {
     const detail = item.unreadable ? unreadableDetail(item) : enabled ? undefined : heldBy(item, states);
     return detail ? [`${detail}.`] : [];
   }))];
-  const agentNames = new Intl.ListFormat("en-GB");
+  const nameList = new Intl.ListFormat("en-GB");
   const noSkill = (name: string, pack?: string, at?: string) => `no skill ${name}${pack ? ` in ${pack}` : ""}${at ? ` at ${at}` : ""}`;
   type NamedSwitch = { names: string[]; pack?: string; path?: string; harness?: HarnessId | "all"; enabled: boolean };
   const oneAgent = (input: NamedSwitch) => input.harness === "all" ? undefined : input.harness;
@@ -1026,7 +1032,7 @@ export function openEngine(options: EngineOptions) {
       const unsaid = left.filter(({ state }) => !said.includes(`${state.detail}.`));
       for (const detail of new Set(unsaid.map(({ state }) => state.detail))) {
         const agents = new Set(unsaid.filter(({ state }) => state.detail === detail).map(({ state }) => registry().specs.find((spec) => spec.id === state.harness)?.display ?? state.harness));
-        lines.push(`${name} was not switched for ${agentNames.format(agents)}: ${detail}.`);
+        lines.push(`${name} was not switched for ${nameList.format(agents)}: ${detail}.`);
       }
       return [];
     });
@@ -1036,6 +1042,18 @@ export function openEngine(options: EngineOptions) {
     if (reasons.length && warnings.length === reasons.length) throw new LinkedSkillKept(`${refused}. ${warnings.join(" ")}`);
     if (reasons.length) throw new PackdeckError(refused);
     return lines;
+  };
+  // Which agents load each of these skills and what Packdeck's own records say of it, as the files are now. The folder
+  // itself is looked for: when an undo fails, the record of a move can say the opposite of where the folder is.
+  const standing = (skills: SkillRecord[], missing: ReadonlySet<HarnessId>) => {
+    const { switches } = readSwitches(options.home);
+    return buildInstalledInventory(options.homes, options.home, skills, missing).map(({ packId, name, rootId, relativePath, quarantined, states }) => {
+      const installed = packId.startsWith("installed:");
+      const root = installed && options.homes.skillRoots.find(({ id }) => id === rootId);
+      const readers = root && !fs.existsSync(path.join(root.path, relativePath)) ? [] : states.filter(({ status }) => ["on", "custom-external", "quarantined"].includes(status));
+      const saved = installed ? [] : switches.filter((item) => item.packId === packId && item.name === name);
+      return { name, quarantined, saved: saved.map(({ harness, enabled }) => ({ harness, enabled })), readers: readers.map(({ harness }) => harness) };
+    });
   };
   // The selection and the move share the first lookup. Later inventory checks can veto a switch,
   // but cannot substitute a new folder for the one the switch selected.
@@ -2317,31 +2335,18 @@ export function openEngine(options: EngineOptions) {
       const libraryOff = libraryPacks.flatMap((p) =>
         p.skills.filter((s) => !s.system).map((s) => ({ name: s.name, packId: p.id, enabled: false })),
       );
-      // The library half cannot be written without this file, and by then the installed half has moved its folders.
-      if (libraryOff.length > 0) loadState(options.home);
+      const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
+      const library = libraryOff.length > 0 ? libraryChange((item) => libraryPackIds.has(item.packId), libraryOff) : undefined;
       const lookup = switchLookup();
       const inventory = lookup.inventory();
       const installedItems = inventory
         .filter((item) => !item.system && item.states.some((s) => s.canToggle && (s.status === "on" || s.status === "custom-external")))
         .map((item) => ({ packId: item.packId, relativePath: item.relativePath, harness: "all" as const }));
       const left = leftOut(inventory.filter((item) => item.states.length && !item.system).map((item) => ({ item })), false);
-      const switched = installedItems.length > 0
-        ? engine.toggleInstalledMany({ items: installedItems, enabled: false }, lookup)
-        : null;
-      const installedReport = left.length > 0
-        ? { clashes: clashes(options.home), commands: [], ...switched, effects: [...new Set([...(switched?.effects ?? []), ...left])] }
-        : switched;
-      const libraryPackIds = new Set(libraryPacks.map((p) => p.id));
-      if (libraryOff.length === 0) {
-        return installedReport ?? { clashes: clashes(options.home), effects: [], commands: [] };
-      }
-      const libraryReport = switchLibrary(packs, (item) => libraryPackIds.has(item.packId), libraryOff);
-      if (!installedReport) return libraryReport;
-      return {
-        clashes: libraryReport.clashes,
-        effects: [...new Set([...installedReport.effects, ...libraryReport.effects])],
-        commands: [...installedReport.commands, ...libraryReport.commands],
-      };
+      const report = installedItems.length > 0 || library
+        ? engine.toggleInstalledMany({ items: installedItems, enabled: false }, lookup, library)
+        : { clashes: clashes(options.home), effects: [], commands: [] };
+      return { ...report, effects: [...new Set([...report.effects, ...left])] };
     },
     skillSwitch(name: string, enabled: boolean, packId?: string, opts?: { harness?: HarnessId; path?: string; anyway?: boolean }): ApplyReport {
       if (opts?.harness) assertSwitchesFor(opts.harness);
@@ -2375,30 +2380,20 @@ export function openEngine(options: EngineOptions) {
       }
       const installedTargets = skills.filter((skill) => skill.packId.startsWith("installed:"));
       const libraryTargets = skills.filter((skill) => !skill.packId.startsWith("installed:"));
-      if (libraryTargets.length) {
-        libraryReaders();
-        // As in allPacksOff: the installed half moves folders before the library half needs this file.
-        loadState(options.home);
-      }
+      const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
+      const ours = (item: SkillSwitch) => item.name === name && libraryPackIds.has(item.packId);
+      const changes = [...libraryPackIds].map((id) => ({ name, packId: id, enabled }));
+      if (installedTargets.length === 0) return switchLibrary(packs, ours, changes);
+      const library = changes.length > 0 ? libraryChange(ours, changes) : undefined;
       const items = installedTargets.map((skill) => ({
         packId: skill.packId,
         relativePath: skill.relativePath ?? path.basename(skill.directory),
         harness: "all" as const,
       }));
-      if (libraryTargets.length === 0 && items.length === 1) return engine.toggleInstalledSkill({ ...items[0], enabled, anyway: opts?.anyway }, lookup);
-      const installedReport = items.length > 0 ? engine.toggleInstalledMany({ items, enabled, anyway: opts?.anyway }, lookup) : null;
-      if (libraryTargets.length === 0 && installedReport) return installedReport;
-      const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
-      const report = switchLibrary(packs, (item) => item.name === name && libraryPackIds.has(item.packId),
-        [...libraryPackIds].map((id) => ({ name, packId: id, enabled })));
-      if (!installedReport) return report;
-      return {
-        clashes: report.clashes,
-        effects: [...new Set([...installedReport.effects, ...report.effects])],
-        commands: [...installedReport.commands, ...report.commands],
-      };
+      if (!library && items.length === 1) return engine.toggleInstalledSkill({ ...items[0], enabled, anyway: opts?.anyway }, lookup);
+      return engine.toggleInstalledMany({ items, enabled, anyway: opts?.anyway }, lookup, library);
     },
-    skillSwitchMany(targets: Array<{ packId: string; relativePath?: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }>, lookup = switchLookup()): ApplyReport {
+    skillSwitchMany(targets: Array<{ packId: string; relativePath?: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }>, lookup = switchLookup(), library?: LibraryChange): ApplyReport {
       const { skills: allSkills, routes } = lookup;
       const packs = loadPacks(options.home);
       const allPackSkills = packs.flatMap((pack) => pack.skills);
@@ -2409,6 +2404,8 @@ export function openEngine(options: EngineOptions) {
       const configOps: SkillSwitch[] = [];
       const switched = new Set<string>();
       const quarantineOps: Array<{ skill: SkillRecord; harness?: HarnessId; enabled: boolean; readers?: HarnessId[]; anyway?: boolean }> = [];
+      const chosen = new Set(library?.selected.map(({ packId, name }) => `${packId}:${name}`));
+      const asked = new Set(allPackSkills.filter((skill) => chosen.has(`${skill.packId}:${skill.name}`)));
 
       for (const target of targets) {
         const matches = allPackSkills.filter(
@@ -2416,6 +2413,7 @@ export function openEngine(options: EngineOptions) {
         );
         if (matches.length === 0) throw new PackdeckError(`no skill ${target.name} in ${target.packId}`);
         for (const skill of matches) {
+          asked.add(skill);
           const harness = target.harness;
           const rel = skill.relativePath ?? path.basename(skill.directory);
           const { harnesses, configHarnesses } = skillRootMeta(skill);
@@ -2498,8 +2496,10 @@ export function openEngine(options: EngineOptions) {
       let leftOn: string[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
       // Settings cannot be written without this file, so a damaged one stops the switch before any folder is moved.
-      if (configOps.length > 0) loadState(options.home);
+      if (configOps.length > 0 || library) loadState(options.home);
+      const before = standing([...asked], missing);
       let rescanned = false;
+      let settled = false;
       try {
         for (const op of quarantineOps) {
           const rel = op.skill.relativePath ?? path.basename(op.skill.directory);
@@ -2530,8 +2530,8 @@ export function openEngine(options: EngineOptions) {
         }
 
         leftOn = [...staysOn.values()].map(({ name, why, readers }) =>
-          `${name} stays on for ${agentNames.format(new Set(readers.map((id) => registry().specs.find((spec) => spec.id === id)?.display ?? id)))}: ${why}`);
-        if (leftOn.length > 0 && configOps.length === 0 && appliedQuarantine.length === 0) throw new SkillStaysOnError(...leftOn);
+          `${name} stays on for ${nameList.format(new Set(readers.map((id) => registry().specs.find((spec) => spec.id === id)?.display ?? id)))}: ${why}`);
+        if (leftOn.length > 0 && configOps.length === 0 && !library && appliedQuarantine.length === 0) throw new SkillStaysOnError(...leftOn);
 
         // Before any profile is written, which reads each skill from the place this record names.
         if (quarantineOps.length > 0) {
@@ -2539,8 +2539,8 @@ export function openEngine(options: EngineOptions) {
           scanInstalled(options.homes, options.home);
         }
 
-        if (configOps.length > 0) {
-          const existingSwitches = loadSwitches(options.home);
+        if (configOps.length > 0 || library) {
+          const existingSwitches = library?.remaining ?? loadSwitches(options.home);
           const isCopy = copySwitch(packs);
           const matchesOp = (item: SkillSwitch, op: SkillSwitch) => {
             if (item.packId !== op.packId || item.name !== op.name) return false;
@@ -2565,7 +2565,7 @@ export function openEngine(options: EngineOptions) {
               }
             }
           }
-          report = applySwitches(packs, remaining, configOps);
+          report = applySwitches(packs, remaining, [...configOps, ...(library?.selected ?? [])], () => { settled = true; });
         } else if (appliedQuarantine.length > 0) {
           const after = applyAfterMove(options.home, options);
           report = after.report ?? report;
@@ -2573,7 +2573,7 @@ export function openEngine(options: EngineOptions) {
         }
       } catch (error) {
         const rollbackErrors: unknown[] = [];
-        for (const done of [...appliedQuarantine].reverse()) {
+        if (!settled) for (const done of [...appliedQuarantine].reverse()) {
           try {
             if (done.action === "quarantine") {
               const { originalPath, name, isSymlink, symlinkTarget, quarantinePath } = done.entry;
@@ -2601,20 +2601,32 @@ export function openEngine(options: EngineOptions) {
           }
         }
         const failures = [error, ...rollbackErrors];
-        if (rescanned) {
+        if (rescanned && !settled) {
           try {
-            // apply() wrote the profiles back while the folders were still moved.
+            // apply() wrote the profiles back while the folders were still moved. Like apply(), only for the agents found.
             scanInstalled(options.homes, options.home);
-            writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, options.homes);
+            writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, withPresentAgents(options.homes));
           } catch (rebuildError) {
             failures.push(rebuildError);
           }
         }
-        if (failures.length > 1) {
-          const details = failures.map((e) => (e instanceof Error ? e.message : String(e))).join("; ");
-          throw new AggregateError(failures, rollbackErrors.length > 0 ? `Toggle failed and quarantine rollback had errors: ${details}` : details, { cause: error });
+        // Read back from the files: a skill can stay switched in a folder or in an agent's settings, whichever undo failed.
+        let now: typeof before | undefined;
+        try {
+          now = standing([...asked], missing);
+        } catch (readError) {
+          failures.push(readError);
         }
-        throw error;
+        const kept = before.map((was, index) => ({ was, is: now?.[index] })).filter(({ was, is }) => !isDeepStrictEqual(was, is));
+        const held = nameList.format(new Set(kept.map(({ was }) => was.name)));
+        if (failures.length === 1 && !settled && !held) throw error;
+        const reloads = registry().specs.filter((spec) => !options.homes.inactiveAgents?.includes(spec.id) &&
+          kept.some(({ was, is }) => is && is.readers.includes(spec.id) !== was.readers.includes(spec.id))).map(reloadLine);
+        const details = `${rollbackErrors.length > 0 ? "Toggle failed and quarantine rollback had errors: " : ""}${failures.map((e) => (e instanceof Error ? e.message : String(e))).join("; ")}`;
+        const lines = settled
+          ? [`The switch went through${held && ` for ${held}`}, but Packdeck could not finish after it: ${details}`, ...leftOn]
+          : [details, ...(held ? [`Packdeck could not ${now ? "switch" : "check whether it switched"} ${held} back`] : [])];
+        throw new AggregateError(failures, [...lines, ...reloads].map((line) => line.replace(/\.$/, "")).join(". "), { cause: error });
       }
 
       if (quarantineOps.length > 0) {
@@ -2628,7 +2640,7 @@ export function openEngine(options: EngineOptions) {
       if (switched.size > 0) report.switched = [...switched];
       if (crew.state === "on") {
         const touched = [...configOps.flatMap((op) => [op.name, skillLinkName(op.name), ...(op.relativePath ? [path.basename(op.relativePath)] : [])]),
-          ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath))];
+          ...appliedQuarantine.map((op) => path.basename(op.entry.originalPath)), ...(library?.selected ?? []).map((item) => skillLinkName(item.name))];
         report.effects.push(...crewSwitchEffects(crew.skills, readCrewSkills(crewHome), touched));
       }
       return report;
@@ -2738,6 +2750,7 @@ export function openEngine(options: EngineOptions) {
       | { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean; anyway?: boolean }
       | { names: string[]; pack?: string; path?: string; harness?: HarnessId | "all"; enabled: boolean; anyway?: boolean },
       lookup = switchLookup(),
+      library?: LibraryChange,
     ): ApplyReport {
       const inventory = lookup.inventory();
       // Resolve command-line names here too: a separate inventory request would lose the first folder identities.
@@ -2770,14 +2783,14 @@ export function openEngine(options: EngineOptions) {
           if (single && !single.states.length) throw noReader(single.name);
           if (single && !(input.enabled && single.states.every((s) => isAsAsked(single, s, true)))) throw readOnly(single, input.enabled);
         }
-        return { clashes: clashes(options.home), effects: left, commands: [] };
+        if (!library) return { clashes: clashes(options.home), effects: left, commands: [] };
       }
       let report: ApplyReport;
       try {
-        report = engine.skillSwitchMany(ops, lookup);
+        report = engine.skillSwitchMany(ops, lookup, library);
       } catch (error) {
-        // One skill asked for by name stays an error. The rest is reported: All off, the app's selection and a name the
-        // library also holds have library skills to switch after these.
+        // One skill asked for by name stays an error. The rest is reported: the app's selection has library skills to
+        // switch after these.
         if (!(error instanceof SkillStaysOnError) || ("names" in input && items.length === 1)) throw error;
         report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
       }
