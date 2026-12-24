@@ -3,7 +3,14 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { text } from "node:stream/consumers";
 import test from "node:test";
-import { runElectronProof, watchElectron } from "../desktop/test/electron-cleanup.ts";
+import { offDesktopBus, requireTestDisplay, runElectronProof, watchElectron } from "../desktop/test/electron-cleanup.ts";
+
+// Node stands in for Electron here and opens no window. On Linux the helper starts only what is on a test's own display,
+// so these tests name one, and they drop a session bus the outer run opted into.
+const ownDisplay = "/tmp/own-display/X7";
+Object.assign(process.env, { DISPLAY: ownDisplay, PACKDECK_TEST_DISPLAY: ownDisplay, XDG_SESSION_TYPE: "x11" });
+delete process.env.WAYLAND_DISPLAY;
+delete process.env.PACKDECK_TEST_SESSION_BUS;
 
 // The desktop proof incident hid a signal behind passing UI checks and also occurred after a locator timeout.
 test("proofs disconnect and quit main first, retaining both UI and exit failures", { skip: process.platform === "win32" }, async (t) => {
@@ -43,6 +50,86 @@ test("proofs disconnect and quit main first, retaining both UI and exit failures
       sweep.mock.restore();
       assert.deepEqual(events, ["disconnect", "main SIGTERM", ...(onTerm ? ["exit", "group SIGTERM"] : ["group SIGKILL", "exit"])]);
     }
+  }
+});
+
+// Intent: a proof's app puts no tray icon or notification on the desktop of whoever runs it, and a proof can still give it
+// a bus of its own.
+test("a proof's app gets a session bus only when its driver opts in", { skip: process.platform !== "linux" && "test isolation is checked only on Linux", timeout: 120_000 }, async (t) => {
+  const started = process.env.DBUS_SESSION_BUS_ADDRESS;
+  const restore = (address: string | undefined) => {
+    if (address === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    else process.env.DBUS_SESSION_BUS_ADDRESS = address;
+  };
+  t.after(() => restore(started));
+  const script = "process.on('SIGTERM', () => process.exit(0)); process.send(process.env.DBUS_SESSION_BUS_ADDRESS ?? 'unset'); setTimeout(() => process.exit(99), 10000)";
+  const desktopBus = "unix:path=/run/user/1000/bus";
+  const standIn = "unix:path=/tmp/stand-in-bus";
+  for (const driver of [undefined, "", desktopBus, "disabled:"]) {
+    restore(driver);
+    const passed: Array<[string, NodeJS.ProcessEnv | undefined, string]> = [
+      ["no environment", undefined, "disabled:"],
+      ["a copy of its own", { ...process.env }, "disabled:"],
+      ["no address", { ...process.env, DBUS_SESSION_BUS_ADDRESS: undefined }, "disabled:"],
+      ["an empty address", { ...process.env, DBUS_SESSION_BUS_ADDRESS: "" }, "disabled:"],
+      ["the desktop's bus spelled another way", { ...process.env, DBUS_SESSION_BUS_ADDRESS: `${desktopBus},guid=0123456789abcdef0123456789abcdef` }, "disabled:"],
+      ["a bus of its own", { ...process.env, PACKDECK_TEST_SESSION_BUS: standIn }, standIn],
+    ];
+    for (const [name, env, expected] of passed) {
+      let got: unknown;
+      await runElectronProof(process.execPath, ["-e", script], { env, stdio: ["ignore", "ignore", "inherit", "ipc"] }, async (child) => {
+        [got] = await once(child, "message");
+      });
+      assert.equal(got, expected, `started with ${JSON.stringify(driver)}, passed ${name}`);
+    }
+  }
+});
+
+// Intent: an app on the desktop's display or compositor can show there, so a proof starts one only on the test's own.
+test("a proof starts its app only on a display of the test's own", { skip: process.platform !== "linux" && "test isolation is checked only on Linux", timeout: 120_000 }, async (t) => {
+  const started = process.env.PACKDECK_TEST_DISPLAY;
+  const restore = (display: string | undefined) => {
+    if (display === undefined) delete process.env.PACKDECK_TEST_DISPLAY;
+    else process.env.PACKDECK_TEST_DISPLAY = display;
+  };
+  t.after(() => restore(started));
+  const script = "process.on('SIGTERM', () => process.exit(0)); process.send('ready'); setTimeout(() => process.exit(99), 10000)";
+  const passed: Array<[string, NodeJS.ProcessEnv]> = [
+    ["a desktop's X display", { DISPLAY: ":0" }],
+    ["another X display", { DISPLAY: ":1" }],
+    ["a forwarded X display", { DISPLAY: "localhost:10.0" }],
+    ["no display", { DISPLAY: undefined }],
+    ["a Wayland session without X", { DISPLAY: undefined, WAYLAND_DISPLAY: "wayland-1", XDG_SESSION_TYPE: "wayland" }],
+    ["the test's X display beside a Wayland compositor", { DISPLAY: ownDisplay, WAYLAND_DISPLAY: "wayland-1" }],
+    ["the test's X display in a Wayland session", { DISPLAY: ownDisplay, XDG_SESSION_TYPE: "wayland" }],
+    ["the test's X display", { DISPLAY: ownDisplay }],
+  ];
+  for (const own of [undefined, "", ownDisplay]) {
+    restore(own);
+    for (const [name, display] of passed) {
+      let opened = false;
+      const proof = runElectronProof(process.execPath, ["-e", script], { env: { ...process.env, ...display }, stdio: ["ignore", "ignore", "inherit", "ipc"] }, async (child) => {
+        await once(child, "message");
+        opened = true;
+      });
+      const allowed = own === ownDisplay && name === "the test's X display";
+      const context = `${name} with the test's own ${JSON.stringify(own)}`;
+      if (allowed) await proof;
+      else await assert.rejects(proof, /is not a test display/, context);
+      assert.equal(opened, allowed, context);
+    }
+  }
+});
+
+// Intent: only Linux has these routes to the desktop, so a Windows or macOS launch keeps the environment it had.
+test("outside Linux an app keeps the environment its test passes", (t) => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  t.after(() => { Object.defineProperty(process, "platform", platform); });
+  const env = { DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/kept-bus", DISPLAY: ":0" };
+  for (const name of ["darwin", "win32"]) {
+    Object.defineProperty(process, "platform", { ...platform, value: name });
+    assert.deepEqual(offDesktopBus(env), { DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/kept-bus", DISPLAY: ":0" }, name);
+    assert.doesNotThrow(() => requireTestDisplay(env), name);
   }
 });
 

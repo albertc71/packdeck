@@ -25,6 +25,18 @@ function unavailable(): string | false {
   return false;
 }
 
+// Intent: what a test run starts on the private display puts no tray icon or notification on the desktop's bar. An unset
+// address would not do, as D-Bus clients then connect to $XDG_RUNTIME_DIR/bus.
+test("the Xvfb launcher's command never gets the session bus the launcher was given", { skip: unavailable(), timeout: 120_000 }, () => {
+  for (const given of [undefined, "", "unix:path=/run/user/1000/bus", "disabled:"]) {
+    const { status, stdout, stderr } = spawnSync("unshare", [...sandbox, "sh", launcher, "sh", "-c", 'printf %s "${DBUS_SESSION_BUS_ADDRESS-unset}"'], {
+      encoding: "utf8", env: { ...process.env, TMPDIR: undefined, DBUS_SESSION_BUS_ADDRESS: given },
+    });
+    assert.equal(status, 0, stderr);
+    assert.equal(stdout, "disabled:", `given ${JSON.stringify(given)}`);
+  }
+});
+
 // Intent: a desktop test run must never take a display number a live X server uses, never create, replace or remove a
 // socket name or lock file of another display, and never fail because those names exist. A client of another display,
 // such as Steam on a desktop's :1, keeps reaching that display's own server and never the test display, which would
