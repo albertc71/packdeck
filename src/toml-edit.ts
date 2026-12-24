@@ -783,6 +783,8 @@ export interface ParsedTomlHook {
   env?: Record<string, string>;
   headers?: Record<string, string>;
   name?: string;
+  // Every key of the hook's own table, of its group's and of the tables under it, known to Packdeck or not.
+  fields: string[];
   groupIndex: number;
   hookIndex: number;
   // Exact character span of the removable block in source text (the [[hooks]] or [[hooks.<Event>]] / [[hooks.<Event>.hooks]] block).
@@ -1201,6 +1203,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
     enforced: boolean;
     groupIndex: number;
     hookIndex: number;
+    fields: string[];
     blockStart: number;
     blockEnd: number;
   } | null = null;
@@ -1243,6 +1246,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         ...(env ? { env } : {}),
         ...(headers ? { headers } : {}),
         ...(name ? { name } : {}),
+        fields: Object.keys(fields),
         groupIndex: kimiIndex,
         hookIndex: 0,
         blockStart: block.start,
@@ -1266,6 +1270,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         enforced: blockEnforced,
         groupIndex,
         hookIndex: 0,
+        fields: Object.keys(fields),
         blockStart: block.start,
         blockEnd: block.end,
       };
@@ -1296,6 +1301,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
             ...(enforced !== undefined ? { enforced } : {}),
             ...(env ? { env } : {}),
             ...(headers ? { headers } : {}),
+            fields: [...currentEventBlock.fields, ...Object.keys(rec)],
             groupIndex,
             hookIndex: currentEventBlock.hookIndex++,
             blockStart: block.start,
@@ -1327,6 +1333,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
           ...(enforced !== undefined ? { enforced } : {}),
           ...(env ? { env } : {}),
           ...(headers ? { headers } : {}),
+          fields: Object.keys(fields),
           groupIndex,
           hookIndex: currentEventBlock.hookIndex++,
           blockStart: block.start,
@@ -1367,6 +1374,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         ...(enforced !== undefined ? { enforced } : {}),
         ...(env ? { env } : {}),
         ...(headers ? { headers } : {}),
+        fields: [...(parentMatch?.fields ?? []), ...Object.keys(fields)],
         groupIndex,
         hookIndex,
         blockStart: block.start,
@@ -1375,6 +1383,8 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       });
       continue;
     }
+
+    if (!isArray && segs[0] === "hooks" && segs.length > 1) results.at(-1)?.fields.push(segs[segs.length - 1]);
 
     // Subtable headers/http_headers immediately following a TOML hook block:
     // [hooks.headers], [hooks.<Event>.headers], or [hooks.<Event>.hooks.headers].

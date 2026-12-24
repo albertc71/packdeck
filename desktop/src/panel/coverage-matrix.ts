@@ -274,12 +274,12 @@ export function classifyMatrixCell(input: MatrixCellInput): MatrixCell {
       duplicateKind: dupKind,
     }
   }
-  if (dupKind === "active-duplicate" || dupKind === "inactive-duplicate" || dupKind === "shadowed") {
+  if (dupKind === "active-duplicate" || dupKind === "standby-duplicate" || dupKind === "inactive-duplicate" || dupKind === "shadowed") {
     const label = dupKind === "shadowed" ? MATRIX_STATE_META.shadowed.short : "Duplicate"
     return {
       state: "shadowed",
       label,
-      detail: sortedDetail || (dupKind === "active-duplicate" ? "Duplicate active load in this agent" : dupKind === "inactive-duplicate" ? "Duplicate this agent does not load" : "Shadowed by a higher-precedence root"),
+      detail: sortedDetail || (dupKind === "active-duplicate" ? "Duplicate active load in this agent" : dupKind === "standby-duplicate" ? "Duplicate that runs only where this agent cannot find its program" : dupKind === "inactive-duplicate" ? "Duplicate this agent does not load" : "Shadowed by a higher-precedence root"),
       canToggle: input.canToggle,
       nextEnabled: false,
       sharedFolder,

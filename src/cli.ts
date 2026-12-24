@@ -1001,10 +1001,12 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       console.log(`Shadowed overrides: ${report.shadowed.length}`);
       console.log(`Symlink aliases: ${report.symlinkAliases.length}`);
       console.log(`Profile omissions: ${report.omissions.length}`);
+      console.log(`Hooks standing by: ${report.standbys.length}`);
       console.log(`Warnings: ${report.warnings.length}`);
       for (const dup of report.activeDuplicates) console.log(`  duplicate [${dup.harness}/${dup.kind}]: ${dup.detail}`);
       for (const ov of report.shadowed) console.log(`  shadowed  [${ov.harness}/${ov.kind}]: ${ov.detail}`);
       for (const om of report.omissions) console.log(`  omitted   [${om.harness}/${om.kind}]: ${om.profileName} -> ${om.name} (${om.reason})`);
+      for (const hook of report.standbys) console.log(`  stands by [${hook.harness}/hook]: ${hook.profileName} -> ${hook.name} (${hook.reason})`);
       for (const fb of report.grokFallbacks.filter((item) => item.leaked)) console.log(`  fallback  [grok]: ${fb.slug} can leak from Claude enabledPlugins`);
       for (const warn of report.warnings) console.log(`  warning   [${warn.code}]: ${warn.message}`);
       if (report.grokInspect) {

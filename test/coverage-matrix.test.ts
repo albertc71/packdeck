@@ -54,7 +54,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
     "read-only",
     "custom-external",
   ] as const;
-  const dupStatuses: DuplicateStatus["status"][] = ["unique", "active-duplicate", "shadowed", "symlink-alias"];
+  const dupStatuses: DuplicateStatus["status"][] = ["unique", "active-duplicate", "standby-duplicate", "shadowed", "symlink-alias"];
   let cases = 0;
 
   for (const rawStatus of rawStatuses) {
@@ -85,6 +85,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
                   drifted ||
                   rawStatus !== "on" && rawStatus !== "allowed" && rawStatus !== "custom-external" ||
                   dupStatus === "active-duplicate" ||
+                  dupStatus === "standby-duplicate" ||
                   dupStatus === "shadowed";
                 if (mustNotBePlainOn) {
                   assert.notEqual(

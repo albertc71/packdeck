@@ -1731,8 +1731,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           }
           for (const file of part.entryPoints) partFiles.get(`parts/${part.alias}/${file}`)!.executable = true;
           written.push({ id: part.id, hash: part.hash });
-          const forAgent = (target: Target, into: (entry: { entry: Record<string, unknown>; matcher?: string }) => void) => {
-            const result = targetEntry(part, target);
+          const forAgent = (target: Target, into: (entry: { entry: Record<string, unknown>; matcher?: string }) => void, asks = false) => {
+            const result = targetEntry(part, target, asks);
             if ("reason" in result) {
               if (!part.inText || target === "claude") notices.push(`${target === "claude" ? "Claude Code" : target === "codex" ? "Codex" : "Antigravity"}: left out the ${part.label} from ${pack.id}; ${result.reason}`);
             } else into(result);
@@ -1753,15 +1753,12 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           const omittedHooks = dedupe?.omitHooks.get(part.id);
           const wantClaudeHook = !omittedHooks?.has("claude");
           const wantGrokHook = !omittedHooks?.has("grok");
-          if (wantClaudeHook || wantGrokHook) {
-            forAgent("claude", (result) => {
-              const grouped = group(result);
-              if (wantClaudeHook) addGroup(hooks, part.event!, grouped);
-              if (wantGrokHook) addGroup(grokHooks, part.event!, grouped);
-            });
-          }
-          if (wantClaudeHook !== wantGrokHook) grokHookDiffers = true;
-          if (!omittedHooks?.has("codex")) forAgent("codex", (result) => addGroup(codexHooks, part.event!, group(result)));
+          const asking = dedupe?.askHooks.get(part.id);
+          const claudeAsks = asking?.has("claude") ?? false, grokAsks = asking?.has("grok") ?? false;
+          if (wantClaudeHook) forAgent("claude", (result) => addGroup(hooks, part.event!, group(result)), claudeAsks);
+          if (wantGrokHook) forAgent("claude", (result) => addGroup(grokHooks, part.event!, group(result)), grokAsks);
+          if (wantClaudeHook !== wantGrokHook || claudeAsks !== grokAsks) grokHookDiffers = true;
+          if (!omittedHooks?.has("codex")) forAgent("codex", (result) => addGroup(codexHooks, part.event!, group(result)), asking?.has("codex"));
           if (!omittedHooks?.has("antigravity")) forAgent("antigravity", (result) => {
             const grouped = part.event === "PreToolUse" || part.event === "PostToolUse";
             antigravityHooks.set(part.id, { [part.event!]: grouped ? [group(result)] : [result.entry] });

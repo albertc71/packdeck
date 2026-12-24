@@ -62,6 +62,9 @@ function DuplicateBadge({ hook }: { hook: HookRecord }) {
   if (hook.duplicateStatus.status === "active-duplicate") {
     return <Badge variant="destructive" title={hook.duplicateStatus.detail}>Duplicate load</Badge>
   }
+  if (hook.duplicateStatus.status === "standby-duplicate") {
+    return <Badge variant="secondary" title={hook.duplicateStatus.detail}>Duplicate, on standby</Badge>
+  }
   if (hook.duplicateStatus.status === "inactive-duplicate") {
     return <Badge variant="warning" title={hook.duplicateStatus.detail}>Duplicate, not loaded</Badge>
   }

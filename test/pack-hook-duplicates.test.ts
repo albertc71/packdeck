@@ -740,3 +740,157 @@ test("packdeck dedupe --verify-grok pairs a plugin's hooks with a settings hook 
     assert.deepEqual(verifyGrokInspect(homes, { grokBin: grok }).duplicateHooks.map(({ matcher, sources }) => [matcher, sources]), [["Bash", [`user:${homes.claude}`, "plugin:pd-work"]], ["Grep", ["plugin:pd-work", `file:${mine}`]]], program);
   }
 });
+
+// Intent of the three tests below, the user's answer to how this should work: a hook that the settings and a pack both start
+// directly runs exactly once in every case, so the pack's copy runs only where the agent's shell cannot find the program its
+// first line names, and no copy that differs in any way is ever kept from running.
+const DIRECT = { skip: process.platform === "win32" && "needs macOS or Linux, where the system reads a script's first line" };
+const pluginOf = ({ homes, plugin }: Pick<ReturnType<typeof open>, "homes" | "plugin">, agent: "claude" | "codex" | "grok") => {
+  const folder = agent === "grok" ? path.join(homes.grok, "plugins", "pd-work") : plugin;
+  const groups = JSON.parse(fs.readFileSync(path.join(folder, "hooks", agent === "codex" ? "codex-hooks.json" : "hooks.json"), "utf8")).hooks as Record<string, { matcher: string; hooks: { command: string }[] }[]>;
+  return { folder, command: (matcher: string) => groups.PreToolUse.find((group) => group.matcher === matcher)!.hooks[0].command };
+};
+
+test("bounded check: a hook that an agent's settings and a pack both start directly runs exactly once, whichever program the agent's shell finds for its first line, or none (3 agents, 9 searches, 3 spellings, 2 sets of arguments)", DIRECT, (t) => {
+  const opened = open(t);
+  const { root, homes, add, allowAll, profileOn } = opened;
+  const own = path.join(homes.userHome!, "check"), runs = path.join(root, "runs.txt");
+  // Each program notes the path it was started by, the script it was given and that script's arguments.
+  for (const folder of ["bin", "other"]) write(path.join(root, folder, "checker"), `#!/bin/sh\nprintf '%s|' "$0" "$@" >> "$RUNS"\necho >> "$RUNS"\n`);
+  write(path.join(root, "locked", "checker"), "#!/bin/sh\n");
+  fs.chmodSync(path.join(root, "locked", "checker"), 0o644);
+  fs.mkdirSync(path.join(root, "folder", "checker"), { recursive: true });
+  const text = "#!/usr/bin/env checker\n";
+  write(own, text);
+  const starts = [`"${own}"`, "~/check", '"$HOME/check"'].flatMap((word) => ["", ' --branch "release 1"'].map((words) => ({ word, words })));
+  add("guard", starts.map(({ words }, index) => ({ matcher: `Tool${index}`, command: `"${ROOT}/check"${words}` })), { check: text });
+  allowAll();
+  for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.codex, "hooks.json")]) write(file, declared(starts.map(({ word, words }, index) => ({ matcher: `Tool${index}`, command: `${word}${words}` }))));
+  profileOn();
+  const searches: Record<string, { folders: string[]; shellFunction?: true; copy: "settings" | "pack"; program: string }> = {
+    "the program Packdeck found": { folders: ["bin"], copy: "settings", program: "bin" },
+    "another program of that name": { folders: ["other"], copy: "settings", program: "other" },
+    "no program": { folders: [], copy: "pack", program: "bin" },
+    "a file that cannot run": { folders: ["locked"], copy: "pack", program: "bin" },
+    "a file that cannot run before a program": { folders: ["locked", "other"], copy: "settings", program: "other" },
+    "a folder": { folders: ["folder"], copy: "pack", program: "bin" },
+    "a folder before a program": { folders: ["folder", "other"], copy: "settings", program: "other" },
+    "a shell function alone": { folders: [], shellFunction: true, copy: "pack", program: "bin" },
+    "a shell function and a program": { folders: ["other"], shellFunction: true, copy: "settings", program: "other" },
+  };
+  let checked = 0;
+  for (const agent of ["claude", "codex", "grok"] as const) {
+    const { folder, command } = pluginOf(opened, agent);
+    for (const [name, { folders, shellFunction, copy, program }] of Object.entries(searches)) for (const [index, { word, words }] of starts.entries()) {
+      fs.writeFileSync(runs, "");
+      const env = { PATH: ["empty", ...folders].map((item) => path.join(root, item)).join(path.delimiter), HOME: homes.userHome, RUNS: runs, CLAUDE_PLUGIN_ROOT: folder, PLUGIN_ROOT: folder, ...(shellFunction ? { "BASH_FUNC_checker%%": "() { :; }" } : {}) };
+      // In a folder that holds one named checker, which a shell that answers with the bare name would point at.
+      for (const line of [`${word}${words}`, command(`Tool${index}`)]) spawnSync("/bin/sh", ["-c", line], { cwd: path.join(root, "folder"), env });
+      const ran = fs.readFileSync(runs, "utf8").split("\n").filter(Boolean).map((line) => line.split("|").slice(0, -1));
+      const started = ran.map(([by, script, ...given]) => [path.basename(path.dirname(by)), script === own ? "settings" : script.startsWith(folder + path.sep) ? "pack" : script, given]);
+      assert.deepEqual(started, [[program, copy, words ? ["--branch", "release 1"] : []]], `${agent}, ${name}: ${word}${words}`);
+      checked++;
+    }
+  }
+  assert.equal(checked, 3 * 9 * 6);
+});
+
+test("a pack's hook asks for its program first only beside a settings hook that starts the same script and leaves nothing open", DIRECT, (t) => {
+  const opened = open(t);
+  const { bin, homes, panel, add, allowAll, profileOn } = opened;
+  writeExecutableStandIn(bin, "checker");
+  const text = "#!/usr/bin/env checker\nexit\n", own = path.join(homes.claude, "own");
+  type Case = { text?: string; ownText?: string; mode?: number; event?: string; matcher?: string; command?: (file: string) => string; fields?: object; asks?: true };
+  const cases: Record<string, Case> = {
+    "the same hook": { asks: true },
+    "the same hook with a time limit and a status message": { fields: { timeout: 5, statusMessage: "Checking" }, asks: true },
+    "another program's first line": { ownText: "#!/usr/bin/env other\nexit\n" },
+    "an option in the first line": { ownText: "#!/usr/bin/env -S checker -e\nexit\n" },
+    "other bytes": { ownText: `${text}\n` },
+    "another argument": { command: (file) => `"${file}" --loose` },
+    "no arguments": { command: (file) => `"${file}"` },
+    "another event": { event: "PostToolUse" },
+    "another matcher": { matcher: "Other" },
+    "the program named before the script": { command: (file) => `checker "${file}" --strict` },
+    "a script that may not be executed": { mode: 0o644 },
+    "a path from the agent's own folder": { command: (file) => `./own/${path.basename(file)} --strict` },
+    "a condition": { fields: { if: "Bash(git *)" } },
+    "a hook that runs once": { fields: { once: true } },
+    "a shell of its own": { fields: { shell: "powershell" } },
+    "an environment of its own": { fields: { env: { PATH: "/nowhere" } } },
+    "a first line that ends in a carriage return, which the system reads as part of the name": { text: "#!/usr/bin/env checker\r\nexit\n" },
+    "a first line longer than every system reads": { text: `#!/usr/bin/env ${" ".repeat(120)}checker\nexit\n` },
+  };
+  const list = Object.values(cases);
+  add("guard", list.map((_, index) => ({ matcher: `Tool${index}`, command: `"${ROOT}/check${index}" --strict` })), Object.fromEntries(list.map((item, index) => [`check${index}`, item.text ?? text])));
+  allowAll();
+  const events: Record<string, unknown[]> = {};
+  for (const [index, item] of list.entries()) {
+    const file = path.join(own, `check${index}`);
+    write(file, item.ownText ?? item.text ?? text);
+    fs.chmodSync(file, item.mode ?? 0o755);
+    (events[item.event ?? "PreToolUse"] ??= []).push({ matcher: item.matcher ?? `Tool${index}`, hooks: [{ type: "command", command: item.command?.(file) ?? `"${file}" --strict`, ...item.fields }] });
+  }
+  write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: events }));
+  // Packdeck started in the agent's own folder, where a relative path in its settings also leads to the script.
+  const started = process.cwd();
+  process.chdir(homes.claude);
+  try {
+    profileOn();
+  } finally {
+    process.chdir(started);
+  }
+  const asking = (agent: "claude" | "codex" | "grok") => {
+    const { command } = pluginOf(opened, agent);
+    return Object.keys(cases).filter((_, index) => command(`Tool${index}`).includes("command -v checker"));
+  };
+  const same = Object.keys(cases).filter((name) => cases[name].asks);
+  assert.deepEqual([asking("claude"), asking("grok"), asking("codex")], [same, same, []], "Claude Code's settings, which Grok Build reads too");
+
+  // Grok Build's own config, where an environment can also stand in a table of its own.
+  fs.rmSync(path.join(homes.claude, "settings.json"));
+  const inToml = (extra: string) => `[[hooks.PreToolUse]]\nmatcher = "Tool0"\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(`"${path.join(own, "check0")}" --strict`)}\n${extra}`;
+  for (const [extra, asks] of [["", ["the same hook"]], ['env = { PATH = "/nowhere" }\n', []], ['[hooks.PreToolUse.hooks.env]\nPATH = "/nowhere"\n', []]] as const) {
+    write(path.join(homes.grok, "config.toml"), inToml(extra));
+    panel["packdeck.dedupe"]({ fix: true });
+    assert.deepEqual([asking("claude"), asking("grok"), asking("codex")], [[], asks, []], `Grok Build's config ${extra}`);
+  }
+});
+
+test("a hook the settings start directly is listed as running twice until --fix has the pack's copy stand by, and the copy runs by itself again once the settings drop it", DIRECT, (t) => {
+  const opened = open(t);
+  const { home, homes, bin, panel, add, allowAll, profileOn, list, reported } = opened;
+  writeExecutableStandIn(bin, "checker");
+  const text = "#!/usr/bin/env checker\n", own = path.join(homes.userHome!, "check"), settings = path.join(homes.claude, "settings.json");
+  write(own, text);
+  add("guard", [{ matcher: "Bash", command: `"${ROOT}/check"` }], { check: text });
+  allowAll();
+  profileOn();
+  const written = () => (["claude", "codex", "grok"] as const).map((agent) => pluginOf(opened, agent).command("Bash"));
+  const marks = () => [...list("library"), ...list("installed")].map(({ approvalStatus, duplicateStatus: { status, harnesses } }) => [approvalStatus, status, harnesses]);
+  // What packdeck parts names in an agent's copy that no yes covers.
+  const uncovered = () => panel["packdeck.parts"]({}).filter(({ status }) => status === "still-active").map(({ id }) => id);
+  const alone = written(), both = ["claude", "grok"], without = fs.readFileSync(settings, "utf8");
+  settingsOf({ homes }, "claude")([{ matcher: "Bash", command: "~/check" }]);
+  const start = fs.readFileSync(settings, "utf8");
+  assert.deepEqual([marks(), reported(), uncovered()], [[["allowed", "active-duplicate", both], [undefined, "active-duplicate", both]], both, []]);
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.deepEqual([marks(), reported()], [[["allowed", "standby-duplicate", both], [undefined, "unique", undefined]], []]);
+  assert.deepEqual([written()[1], fs.readFileSync(settings, "utf8")], [alone[1], start], "Codex's form and the settings stay as they were");
+  const run = (command: string) => spawnSync(process.execPath, [path.resolve("src/bin.js"), command], { cwd: home, env: { ...fileOnlyEnv(home), PATH: process.env.PATH }, encoding: "utf8" });
+  const said = run("dedupe");
+  assert.deepEqual([said.status, /^Hooks standing by: 2$/m.test(said.stdout), [...said.stdout.matchAll(/^ {2}stands by \[(\w+)\/hook\]: Work -> /gm)].map(([, agent]) => agent)], [0, true, both], said.stdout + said.stderr);
+  assert.match(run("hooks").stdout, / standby-duplicate$/m);
+
+  // A second profile with the same pack gives each agent two copies, of which neither runs beside the settings' own.
+  panel["packdeck.profile.create"]({ name: "Second" });
+  panel["packdeck.profile.add"]({ name: "Second", pack: "guard" });
+  panel["packdeck.profile.switch"]({ name: "Second", enabled: true });
+  assert.deepEqual(reported(), ["codex"]);
+  panel["packdeck.profile.switch"]({ name: "Second", enabled: false });
+
+  write(settings, without);
+  assert.deepEqual([marks(), uncovered()], [[["allowed", "unique", undefined]], []], "a copy that still asks first is the hook that was approved");
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.deepEqual([written(), marks()], [alone, [["allowed", "unique", undefined]]]);
+});

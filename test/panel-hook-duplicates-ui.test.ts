@@ -1,7 +1,7 @@
 // Intent: the Hooks list and the Inspector mark a pack's hook that an agent's own settings already run, where they used to
 // call it unique, and offer Deduplicate only where it changes something. That holds too where the settings name the
-// script through the home folder, which gives the pair two fingerprints, and where Antigravity's settings give a tool
-// Antigravity's own name.
+// script through the home folder, which gives the pair two fingerprints, where Antigravity's settings give a tool
+// Antigravity's own name, and where both start the script directly, which Deduplicate used to leave running twice.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +12,7 @@ import { setup, waitForDom } from "./panel-setup.ts";
 installStandIns("sh", "echo");
 const echo = process.env.PATH!.split(path.delimiter).map((folder) => path.join(folder, process.platform === "win32" ? "echo.exe" : "echo")).find((file) => fs.existsSync(file));
 
-test("pack hooks show Duplicate, not loaded until their plugin runs them beside the same settings hooks, however those name the program or every tool, then Duplicate load, with Deduplicate only where it leaves one out", async (t) => {
+test("pack hooks show Duplicate, not loaded until their plugin runs them beside the same settings hooks, however those name the program or every tool, then Duplicate load, with Deduplicate only where it clears that, and Duplicate, on standby once it has the pack's hook stand by", async (t) => {
   const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
     homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
   }));
@@ -39,7 +39,7 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
-  const known = ["Duplicate load", "Duplicate, not loaded"];
+  const known = ["Duplicate load", "Duplicate, not loaded", "Duplicate, on standby"];
   const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((badge) => badge.textContent!.trim()).filter((text) => known.includes(text));
   const shows = async (id: string, label: string, offersDeduplicate: boolean) => {
     const card = `.hook-card[data-hook-id="${id}"]`;
@@ -63,11 +63,16 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "gemini", "plugins", "pd-work"), { recursive: true });
   addSettings();
   button("Refresh").click();
-  // The plugin starts the pack's script through sh, so Deduplicate keeps it beside settings that start it directly: Claude
-  // Code's for Bash, for Grep and for every tool, which the pack writes as *, and Codex's for Write, which the switch left
-  // out for Claude Code alone. It never changes Antigravity's copy.
-  const offers: Record<string, boolean> = { "*": false, Bash: false, Edit: true, Glob: true, Grep: false, Read: false, Write: false };
+  // The settings start the pack's script directly in Claude Code for Bash, for Grep and for every tool, which the pack writes
+  // as *, and in Codex for Write, which the switch left out for Claude Code alone. On Windows the agent's shell picks the
+  // program for them, so Deduplicate keeps both there. It never changes Antigravity's copy.
+  const direct = process.platform !== "win32";
+  const offers: Record<string, boolean> = { "*": direct, Bash: direct, Edit: true, Glob: true, Grep: direct, Read: false, Write: direct };
   const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
   assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${kind === "installed" && matcher === "Read" ? agyRead : matcher}`)).sort());
   for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher === agyRead ? "Read" : matcher || "*"]);
+  requests["packdeck.dedupe"]({ fix: true });
+  button("Refresh").click();
+  const after = (matcher: string) => matcher === "Read" || !offers[matcher] ? "Duplicate load" : ["Edit", "Glob"].includes(matcher) ? "Duplicate, not loaded" : "Duplicate, on standby";
+  for (const { id, matcher } of packHooks) await shows(id, after(matcher || "*"), false);
 });
