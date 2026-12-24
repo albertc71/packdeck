@@ -132,6 +132,35 @@ test("Ask Packdeck keeps the answer and its change set, and only Apply on the sh
   await assert.rejects(engine.changePlanUndo({ conversation: kept.id, message: 1 }), /only an applied change set can be undone/);
 });
 
+// Intent (a stopped Apply leaves a staged set you cannot review again): this card applies sets as the staged set's card does.
+test("an Apply that stops after the check offers the set again once all is put back, and never once the set took effect", async (t) => {
+  const { engine, homes, written } = workspace(t);
+  const input = { conversation: null, text: "Stop sending through Grok Build" };
+  const shown = await engine.changePlanRequest(input);
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can switch it off.", SWITCH_GROK_OFF) });
+  const { digest } = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  const before = written();
+  const rename = fs.renameSync;
+  // The first press cannot write the plugin list. The second saves that the set took effect, and then the disk reports a failure.
+  let first = true;
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    if (first && path.basename(to) === "plugins.json") {
+      first = false;
+      throw new Error("the disk went away");
+    }
+    rename(from, to);
+    if (path.basename(to) === ".plugin-write.json" && fs.readFileSync(to, "utf8").includes('"phase":"committed"')) throw new Error("the disk went away");
+  });
+  const press = () => engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest });
+  await assert.rejects(press(), /the disk went away/);
+  assert.deepEqual(written(), before);
+  assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, undefined, "the set can still be read and decided");
+  const unknown = await press();
+  t.mock.restoreAll();
+  assert.equal(readHistory(homes.packdeck).sets.length, 1);
+  assert.equal(unknown.conversation.messages[1].plan!.decision, "unconfirmed");
+});
+
 test("a refused change set names its reason and changes nothing, and Discard records the choice", async (t) => {
   const { engine, written } = workspace(t);
   const input = { conversation: null, text: "Switch off the library" };

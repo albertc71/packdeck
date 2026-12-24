@@ -155,10 +155,7 @@ test("Plugins Apply refuses and rolls back if a missing agent folder appears dur
       }
     });
     if (staged) {
-      const outcome = engine.stagedSets.decide({ id: staged.id, decision: "apply", digest: checked.digest, person: true });
-      assert.equal(outcome.applied, undefined);
-      assert.equal(outcome.staged?.decision, "unconfirmed");
-      assert.match(outcome.warning ?? "", /installed agent folders changed during Apply/);
+      assert.throws(() => engine.stagedSets.decide({ id: staged.id, decision: "apply", digest: checked.digest, person: true }), /installed agent folders changed during Apply/);
     } else {
       assert.throws(() => engine.plugins.apply(set, checked.digest), /installed agent folders changed during Apply/);
     }
@@ -172,6 +169,15 @@ test("Plugins Apply refuses and rolls back if a missing agent folder appears dur
     if (mode === "switch" || mode === "staged") {
       assert.equal(fs.readFileSync(settings, "utf8"), original);
       assert.equal(engine.status().profiles.find(({ name }) => name === "Daily")?.on, false);
+    }
+    // Intent (a stopped Apply leaves a staged set you cannot review again): everything was put back, so the card offers the set
+    // again with a fresh check, and Apply on that check goes through.
+    if (staged) {
+      assert.deepEqual(engine.stagedSets.list().map(({ id, decision }) => ({ id, decision })), [{ id: staged.id, decision: undefined }]);
+      const again = engine.stagedSets.check({ id: staged.id });
+      assert.notEqual(again.digest, checked.digest, "the new check covers the Codex folder that appeared");
+      assert.equal(engine.stagedSets.decide({ id: staged.id, decision: "apply", digest: again.digest, person: true }).staged?.decision, "applied");
+      assert.equal(engine.status().profiles.find(({ name }) => name === "Daily")?.on, true);
     }
   }
 });
