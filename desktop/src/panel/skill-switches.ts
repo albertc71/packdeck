@@ -180,8 +180,11 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
   // decide it, unless a switch the engine writes holds the name off.
   const settingsDecide = (pack: string, name: string) => !pack.startsWith("installed:") && grokReads.has(name) && !offBy.grok.has(name)
   const held = (pack: string, name: string) => settingsDecide(pack, name) && heldGrok.has(name)
-  const pluginKept = new Map((data?.keptByPlugin ?? []).map((item) => [JSON.stringify([item.packId, item.name, item.harness]), item.pluginId]))
-  const keptPlugin = (pack: string, name: string, agent: HarnessId) => pluginKept.get(JSON.stringify([pack, name, agent]))
+  // Claude Code goes by skill name, so a plugin of its own that gives the skill keeps every library copy of that name on.
+  const keptKey = (pack: string, name: string, agent: HarnessId) => JSON.stringify(agent === "claude" ? [agent, name] : [agent, pack, name])
+  const pluginKept = new Map((data?.keptByPlugin ?? []).map((item) => [keptKey(item.packId, item.name, item.harness), item.pluginId]))
+  const keptPlugin = (pack: string, name: string, agent: HarnessId) =>
+    pack.startsWith("installed:") || copiesOff.has(identity(pack, name)) ? undefined : pluginKept.get(keptKey(pack, name, agent))
   const kept = (pack: string, name: string): HarnessId[] =>
     LIBRARY_AGENTS.filter((agent) => keptPlugin(pack, name, agent) !== undefined || (agent === "grok" && held(pack, name) && !grokSettings.has(name)))
   const grokSettingsOff = (pack: string, name: string) =>

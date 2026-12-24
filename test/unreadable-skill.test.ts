@@ -135,7 +135,7 @@ test("other skills, profiles and All off still switch beside a SKILL.md that can
 
   engine.skillSwitch("sql-tuning", false, pack.id);
   const held = engine.skillSwitch("release-notes", false, pack.id);
-  assert.ok(held.effects.some((line) => line.startsWith(`${agentName("grok")} still has a skill named release-notes: another one is in a folder ${agentName("grok")} reads`)), held.effects.join("\n"));
+  assert.ok(held.effects.some((line) => line.startsWith(`${agentName("grok")} still has a skill named release-notes: another skill with that name is in a folder ${agentName("grok")} reads`)), held.effects.join("\n"));
   engine.on("Daily");
   engine.off("Daily");
 

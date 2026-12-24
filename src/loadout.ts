@@ -3,10 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { scanAgents } from "./agents.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
+import { givenHarnesses } from "./copy-switches.ts";
 import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
-import { buildInstalledInventory } from "./harness-state.ts";
+import { buildInstalledInventory, profileCopiesHeldOff } from "./harness-state.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
@@ -15,7 +16,7 @@ import { packFilesRoot, reachedThroughLink } from "./paths.ts";
 import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
-import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch } from "./types.ts";
+import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
 
 export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
 export type LoadoutScope = "workspace" | "installed" | "profile" | "policy";
@@ -1220,7 +1221,8 @@ function buildProfileEntriesForHarness(
   profiles: readonly Profile[],
   packsById: Map<string, PackRecord>,
   partsByPack: Map<string, PluginParts[]>,
-  switches: readonly SkillSwitch[],
+  given: ReturnType<typeof givenHarnesses>,
+  heldOff: ReturnType<typeof profileCopiesHeldOff>,
   approvals: Approval[],
   reloadText: string,
   readSkillCost: ReturnType<typeof makeSkillCostReader>,
@@ -1230,15 +1232,6 @@ function buildProfileEntriesForHarness(
   if (!harnessSupportsProfiles(harness)) return { entries: [], claimedPartIds };
   const out: RawLoadoutEntry[] = [];
   const packs = [...packsById.values()];
-  const disabledBySwitch = (packId: string, name: string, rel?: string) =>
-    switches.some(
-      (sw) =>
-        sw.packId === packId &&
-        sw.name === name &&
-        !sw.enabled &&
-        (!sw.harness || sw.harness === harness) &&
-        (!sw.relativePath || !rel || sw.relativePath === rel),
-    );
 
   for (const profile of profiles) {
     if (!profile.on) continue;
@@ -1270,10 +1263,12 @@ function buildProfileEntriesForHarness(
       listedSkillDirs.add(dirKey);
       const rel = skill.relativePath ?? path.basename(skill.directory);
       const costs = readSkillCost(skillTextFile(skill), skill.name, "library");
-      // A profile is written without a skill whose SKILL.md cannot be read, so that skill keeps no command's name either.
-      if (!costs.unreadable) profileSkillNames.add(costs.name.toLowerCase());
-      const switchedOff = disabledBySwitch(skill.packId, skill.name, skill.relativePath);
-      const heldBack = switchedOff ? "Switched off in Packdeck" : costs.unreadable ? "SKILL.md could not be read" : null;
+      const switchedOff = !(given(skill) as readonly HarnessId[]).includes(harness);
+      // The plugin is written without a skill that is switched off or whose SKILL.md cannot be read, so that skill keeps no
+      // command's name either.
+      if (!switchedOff && !costs.unreadable) profileSkillNames.add(costs.name.toLowerCase());
+      const heldBack = switchedOff ? "Switched off in Packdeck" : costs.unreadable ? "SKILL.md could not be read"
+        : heldOff(harness, skill.name) ? "Switched off in the agent's own settings" : null;
       out.push({
         id: `profile:${profile.name}:skill:${skill.packId}:${rel}`,
         identityKey: `skill:${costs.name.toLowerCase()}`,
@@ -1547,6 +1542,8 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
   const profiles = loadProfiles(home);
   const { switches, error: switchesError } = readSwitches(home);
   if (switchesError) warnings.push({ path: path.join(home, SWITCHES_FILE), scope: "library", message: switchesError });
+  const given = givenHarnesses(packs, switches);
+  const heldOff = profileCopiesHeldOff(homes);
   let approvals: Approval[] = [];
   try {
     approvals = loadApprovals(home);
@@ -1757,7 +1754,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       return list;
     };
 
-    const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, switches, approvals, reloadDetail, readSkillCost, warnings);
+    const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, warnings);
     // A closed folder holds the settings that decide what its agent loads, also from ~/.agents, a project or a profile that
     // is on, so nothing is listed for that agent.
     const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
@@ -1767,7 +1764,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
     const profileImpacts: LoadoutProfileImpact[] = !report.folderClosed && harnessSupportsProfiles(harness)
       ? profiles.map((profile) => {
           const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
-          const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, switches, approvals, reloadDetail, readSkillCost, []);
+          const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, []);
           const projected = resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
           const projectedTotals = summarizeLoadoutEntries(projected);
           return computeProfileImpact(profile.name, profile.on, entries, totals, projected, projectedTotals);

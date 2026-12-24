@@ -5,8 +5,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { clashes } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
-import { defaultHomes } from "../src/paths.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes, packDir } from "../src/paths.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const AGENTS = ["claude", "codex", "antigravity", "grok"] as const;
@@ -36,8 +38,7 @@ function setup(t: TestContext) {
 
 // Bounded check of one rule on the real engine: after every switch of a library skill, a profile that is on gives an agent
 // a library skill exactly when no library switch that is off reaches that skill for that agent. Two skills that share a name,
-// and two that share only a folder's name, go through every pair of states a person can leave them in: off for no agent, for
-// one, for all but one, or for all.
+// and two that share only a folder's name, go through every pair of states: each off for any set of the four agents.
 for (const [shares, folder, name] of [["its name", "planning", "plan-first"], ["its folder's name", "plan-first", "roadmap"]] as const) {
   test(`a profile that is on follows every switch of a library skill and of another pack's that shares ${shares}`, (t) => {
     const { engine, addPack, given } = setup(t);
@@ -61,24 +62,23 @@ for (const [shares, folder, name] of [["its name", "planning", "plan-first"], ["
       }
       assert.deepEqual(given("pd-daily", "code-review"), [...AGENTS], `a skill no switch names after ${label}`);
     };
-    // Each state is reached the way a person reaches it, and left by switching the skill on for every agent.
-    const ways: ((at: number) => void)[] = [
-      () => {},
-      (at) => flip(at, false),
-      ...AGENTS.map((agent) => (at: number) => flip(at, false, agent)),
-      ...AGENTS.map((agent) => (at: number) => { flip(at, false); flip(at, true, agent); }),
-    ];
-    let states = 0;
-    for (const first of ways) {
-      first(0);
-      for (const second of ways) {
-        second(1);
-        states += 1;
-        flip(1, true);
+    // One walk meets every set of agents a skill can be off for, one agent's switch at a time, and leaves by the switch for
+    // every agent: off, on again for one of them, then on.
+    let walks = 0;
+    const walk = (at: number, visit: () => void) => {
+      visit();
+      for (let step = 1; step < 2 ** AGENTS.length; step += 1) {
+        const agent = AGENTS[Math.log2(step & -step)];
+        flip(at, off[at].has(agent), agent);
+        visit();
       }
-      flip(0, true);
-    }
-    assert.equal(states, 100);
+      flip(at, false);
+      flip(at, true, AGENTS[walks++ % AGENTS.length]);
+      flip(at, true);
+    };
+    const pairs = new Set<string>();
+    walk(0, () => walk(1, () => pairs.add(off.map((agents) => AGENTS.filter((agent) => agents.has(agent)).join("+")).join(" / "))));
+    assert.equal(pairs.size, 256);
   });
 }
 
@@ -113,6 +113,71 @@ test("a library skill switched off stays out of a profile turned on or made late
   assert.deepEqual(engine.skillSwitch("plan-first", true, alpha).clashes.map(({ name, profiles }) => ({ name, profiles })), [{ name: "plan-first", profiles: ["Daily", "Weekly"] }]);
 });
 
+// Intent: a clash is a skill that two profiles give to an agent. A skill whose library folder was lost is no exception: it
+// clashes only while some agent would get it back.
+test("a library skill that is gone clashes only for an agent it is not switched off for", (t) => {
+  const { scratch, homes, engine, addPack } = setup(t);
+  const pack = addPack("alpha", { "planning": "plan-first" });
+  for (const profile of ["Daily", "Weekly"]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, pack, "plan-first");
+    engine.on(profile);
+  }
+  engine.skillSwitch("plan-first", false, pack);
+  assert.deepEqual(clashes(homes.packdeck), []);
+  const library = packDir(homes.packdeck, pack), lost = path.join(scratch, "lost");
+  fs.renameSync(library, lost);
+  assert.deepEqual(clashes(homes.packdeck), []);
+  fs.renameSync(lost, library);
+  for (const harness of ["codex", "antigravity"] as const) {
+    engine.skillSwitch("plan-first", true, pack, { harness });
+    fs.renameSync(library, lost);
+    assert.deepEqual(clashes(homes.packdeck), [{ name: "plan-first", profiles: ["Daily", "Weekly"] }], harness);
+    fs.renameSync(lost, library);
+    engine.skillSwitch("plan-first", false, pack, { harness });
+  }
+});
+
+// Intent: README.md says Claude Code and Grok Build go by skill name and Antigravity by folder name, and that profiles follow
+// the same rules, so a library switch also takes out a profile's copy of a skill the person installed under that name.
+test("a library skill switched off takes a profile's copy of an installed skill of its name with it", (t) => {
+  const { homes, engine, addPack, given } = setup(t);
+  const own = path.join(homes.claude, "skills", "plan-first", "SKILL.md");
+  fs.mkdirSync(path.dirname(own), { recursive: true });
+  fs.writeFileSync(own, "---\nname: plan-first\ndescription: A plan of my own\n---\n\nThree lines at most.\n");
+  engine.scan();
+  const pack = addPack("alpha", { "plan-first": "plan-first" });
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:claude", "plan-first");
+  engine.on("Daily");
+  assert.deepEqual(given("pd-daily", "plan-first"), ["codex", "antigravity"], "Claude Code and Grok Build read the person's own folder");
+  engine.skillSwitch("plan-first", false, pack);
+  assert.deepEqual(given("pd-daily", "plan-first"), ["codex"], "Codex goes by each copy");
+});
+
+// Intent: the window says plainly which agents keep a skill, as the person asked. A command that Packdeck writes as a skill
+// for Codex or Antigravity is not the library skill of its name.
+test("a command offered as a skill does not count as the switched-off library skill of its name", (t) => {
+  const { scratch, homes, engine, addPack } = setup(t);
+  for (const [folder, file, text] of [["commands", "plan-first.md", "---\ndescription: Start a plan\n---\n\nAsk for the goal first.\n"], [".claude-plugin", "plugin.json", JSON.stringify({ name: "alpha", version: "1.0.0" })]]) {
+    fs.mkdirSync(path.join(scratch, "alpha", folder), { recursive: true });
+    fs.writeFileSync(path.join(scratch, "alpha", folder, file), text);
+  }
+  const pack = addPack("alpha", { "skills/plan-first": "plan-first" });
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack);
+  engine.on("Daily");
+  const loaded = () => { const { skillsLoaded } = createPanelRequests(engine)["packdeck.snapshot"](); return AGENTS.filter((agent) => skillsLoaded[agent]?.includes("plan-first")); };
+  assert.deepEqual(loaded(), [...AGENTS]);
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  for (const [harness, other] of [["codex", "antigravity"], ["antigravity", "codex"]] as const) {
+    engine.skillSwitch("plan-first", false, pack, { harness });
+    assert.match(fs.readFileSync(path.join(plugin, `${harness}-skills`, "plan-first", "SKILL.md"), "utf8"), /Ask for the goal first/, `${harness} gets the command`);
+    assert.deepEqual(loaded(), AGENTS.filter((agent) => agent !== harness), `off for ${harness}, still on for ${other}`);
+    engine.skillSwitch("plan-first", true, pack, { harness });
+  }
+});
+
 // Intent: README.md says a copy saved in Create stays off until you enable it, and only for the harness you enable it for.
 test("a copy saved in Create follows only its own switch", (t) => {
   const { engine, addPack, given } = setup(t);
@@ -141,20 +206,27 @@ test("a library skill switched off leaves Grok Build with only the other skill o
   fs.mkdirSync(path.dirname(own), { recursive: true });
   fs.writeFileSync(own, "---\nname: plan-first\ndescription: A plan of my own\n---\n\nThree lines at most.\n");
   engine.scan();
-  const pack = addPack("alpha", { "plan-first": "plan-first" });
+  const pack = addPack("alpha", { "plan-first": "plan-first", "code-review": "code-review" });
   engine.createProfile("Daily");
   engine.addToProfile("Daily", pack);
   engine.on("Daily");
   const { effects } = engine.skillSwitch("plan-first", false, pack);
   assert.deepEqual(given("pd-daily", "plan-first"), []);
   assert.ok(!fs.readFileSync(path.join(homes.grok, "config.toml"), "utf8").includes('"plan-first"'), "Grok Build's own list is by name, so it would take the other skill too");
-  assert.deepEqual(effects.filter((line) => line.startsWith("Grok Build still has")), ["Grok Build still has a skill named plan-first: another one is in a folder Grok Build reads, and Grok Build's switch is by name, so Packdeck left that one on"]);
+  const still = (lines: string[]) => lines.filter((line) => line.startsWith("Grok Build still has"));
+  assert.deepEqual(still(effects), ["Grok Build still has a skill named plan-first: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name, so Packdeck left that one on"]);
+  assert.deepEqual(still(engine.skillSwitch("code-review", false, pack).effects), [], "a switch names its own skill");
+  // Grok Build has neither once its own settings switch the name off, whoever wrote the entry.
+  const config = path.join(homes.grok, "config.toml"), settings = fs.readFileSync(config, "utf8");
+  assert.match(settings, /^disabled = \["code-review"\]$/m);
+  fs.writeFileSync(config, settings.replace('disabled = ["code-review"]', 'disabled = ["code-review", "plan-first"]'));
+  assert.deepEqual(still(engine.skillSwitch("plan-first", false, pack).effects), []);
 });
 
 // Intent: where an agent keeps the skill, the switch says which agent and why. README.md says Packdeck switches an installed
 // plugin only as a whole, so a pack that is also installed in Claude Code or Codex as its own plugin still gives it there.
 test("a library skill switched off is named for each agent whose own installed plugin still gives it", (t) => {
-  const { scratch, homes, engine, given } = setup(t);
+  const { scratch, homes, engine, addPack, given } = setup(t);
   const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
   const skill = (name: string) => `---\nname: ${name}\ndescription: Used for ${name}\n---\n\nFollow the team's handbook.\n`;
   const source = path.join(scratch, "handbook");
@@ -174,6 +246,14 @@ test("a library skill switched off is named for each agent whose own installed p
   const still = (effects: string[]) => effects.filter((line) => line.includes("still has"));
   const why = "from its own plugin handbook@acme: Packdeck switches an installed plugin only as a whole";
 
+  // A switch names only the agents it reaches, and one of another skill of that name says nothing of this one.
+  for (const [harness, agent] of [["codex", "Codex"], ["claude", "Claude Code"]] as const) {
+    assert.deepEqual(still(engine.skillSwitch("plan-first", false, pack, { harness }).effects), [`${agent} still has plan-first ${why}`]);
+  }
+  assert.deepEqual(still(engine.skillSwitch("plan-first", false, addPack("beta", { "plan-first": "plan-first" }), { harness: "codex" }).effects), []);
+  write(path.join(homes.codex, "skills", "plan-first", "SKILL.md"), skill("plan-first"));
+  engine.scan();
+  assert.deepEqual(still(engine.skillSwitch("plan-first", false, "installed:codex").effects), []);
   assert.deepEqual(still(engine.skillSwitch("plan-first", false, pack).effects), [`Claude Code still has plan-first ${why}`, `Codex still has plan-first ${why}`]);
   assert.deepEqual(given("pd-daily", "plan-first"), [], "the profile's own plugin leaves it out for every agent");
   assert.deepEqual(still(engine.skillSwitch("code-review", false, pack).effects), [`Claude Code still has code-review ${why}`], "a switch names its own skill, and only agents whose plugin has it");
