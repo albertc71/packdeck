@@ -4405,6 +4405,9 @@ export function openEngine(options: EngineOptions) {
             }
           }
         }
+        if (entityResult.unread) {
+          notices.push(`Packdeck could not put back switched-off hook, subagent or command files: ${entityResult.unread}. Then run Restore again; until then what it moved and could not put back stays in ${path.join(options.home, "disabled")}.`);
+        }
         if (entityResult.failed.length > 0) {
           for (const item of entityResult.failed) {
             const line = `Packdeck could not restore quarantined ${item.entry.entityKind} ${item.entry.name} (${item.error})`;

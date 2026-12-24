@@ -280,9 +280,11 @@ function alreadySaved(home: string, pack: PackRecord): boolean {
 export const PROFILES_FILE = "profiles.json";
 export const STATE_FILE = "state.json";
 export const SWITCHES_FILE = "switches.json";
+const SWITCHED_OFF_FILES = "disabled/entities.json";
 
-// Removing the switches only switches skills back on. The profiles, the record Restore puts settings back from, and
-// the names gone from folders profiles hold whole are kept nowhere else, so the advice is to fix or replace those files.
+// Removing the switches only switches skills back on. The profiles, the record Restore puts settings back from, the one
+// that says where each switched-off file goes, and the names gone from folders profiles hold whole are kept nowhere else,
+// so the advice is to fix or replace those files.
 const FIX_OR_REMOVE = "fix or remove it in the Packdeck folder";
 const FIX_OR_PUT_BACK = "fix it or put back a working copy in the Packdeck folder";
 
@@ -327,6 +329,13 @@ function isStateFile(value: unknown): value is StateFile {
     && missingOr(isListOf((copy) => isObject(copy) && [copy.kind, copy.name, copy.root, copy.path, copy.realPath, copy.sha256].every(isText)
       && isListOf(isText)(copy.loadedBy)))(value.installedCopies)
     && missingOr((homes) => isObject(homes) && [homes.codex, homes.gemini, homes.grok, homes.claude].every(missingOr(isListOf(isText))))(value.agentHomes);
+}
+
+// Only the fields Restore uses, so an entry wrong elsewhere still goes back.
+function isRestorable(value: EntityQuarantineEntry): boolean {
+  return [value.entityKind, value.id, value.name, value.originalPath, value.quarantinePath, value.sha256].every(isText)
+    && [value.isDirectory, value.isSymlink].every((flag) => typeof flag === "boolean")
+    && (value.isSymlink ? isText : missingOr(isText))(value.symlinkTarget) && missingOr(isListOf(isText))(value.harnesses);
 }
 
 // For readers that have always taken a file holding null as nothing saved: saving over it loses nothing.
@@ -919,8 +928,20 @@ export function saveQuarantine(home: string, entries: QuarantineEntry[]): void {
   atomicWrite(path.join(dir, "manifest.json"), JSON.stringify(entries, null, 2) + "\n");
 }
 
+// An entry with a wrong field passes, so that one does not stop every switch and list; Restore looks into each.
 export function loadEntityQuarantine(home: string): EntityQuarantineEntry[] {
-  return readJson<EntityQuarantineEntry[]>(path.join(home, "disabled", "entities.json")) ?? [];
+  const isEntries = (value: unknown): value is EntityQuarantineEntry[] => isListOf(isObject)(value);
+  return parseSaved(SWITCHED_OFF_FILES, readText(path.join(home, SWITCHED_OFF_FILES)), orNull(isEntries), "a list of switched-off files", FIX_OR_PUT_BACK) ?? [];
+}
+
+// For Restore: the entries it can put back, and what is wrong with the record when it does not hold them all.
+export function restorableEntities(home: string): { entries: EntityQuarantineEntry[]; error?: string } {
+  const { value, error } = readSaved(SWITCHED_OFF_FILES, () => loadEntityQuarantine(home), [], FIX_OR_PUT_BACK);
+  const wrong = value.flatMap((entry, at) => isRestorable(entry) ? [] : [isText(entry.name) && entry.name ? entry.name : `number ${at + 1}`]);
+  if (error || wrong.length === 0) return { entries: value, ...(error ? { error } : {}) };
+  // Not to put back a whole copy: the files of the other entries go back now, and it would still list them.
+  const [what, fix] = wrong.length === 1 ? ["an entry", "it"] : [`${wrong.length} entries`, "them"];
+  return { entries: value.filter(isRestorable), error: `${SWITCHED_OFF_FILES} has ${what} Packdeck cannot use (${wrong.join(", ")}); fix ${fix} in the Packdeck folder` };
 }
 
 export function saveEntityQuarantine(home: string, entries: EntityQuarantineEntry[]): void {

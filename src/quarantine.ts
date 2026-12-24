@@ -8,7 +8,7 @@ import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteAc
 import { removeLink, removeTree } from "./remove-tree.ts";
 import { spellOut } from "./resolve-links.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
-import { cliCodeOf, loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine, type CliErrorCode } from "./store.ts";
+import { cliCodeOf, loadEntityQuarantine, loadQuarantine, PackdeckError, restorableEntities, saveEntityQuarantine, saveQuarantine, type CliErrorCode } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord, SkillRoot } from "./types.ts";
 import { exclusiveOwner, quarantineOwnerAgent, type RestoreRun } from "./restore-plan.ts";
 
@@ -1109,13 +1109,13 @@ export function restoreAllQuarantinedEntities(
   allowRoots: string[],
   run: RestoreRun | undefined,
   readers: (entry: EntityQuarantineEntry) => Set<HarnessId>,
-): { restored: EntityQuarantineEntry[]; failed: Array<{ entry: EntityQuarantineEntry; error: string }> } {
+): { restored: EntityQuarantineEntry[]; failed: Array<{ entry: EntityQuarantineEntry; error: string }>; unread?: string } {
   const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
-  const entries = [...loadEntityQuarantine(home)].reverse()
-    .filter((entry) => scopedAgent === null || exclusiveOwner(entry, readers(entry)) === scopedAgent);
+  const { entries: usable, error: unread } = restorableEntities(home);
+  const entries = usable.filter((entry) => scopedAgent === null || exclusiveOwner(entry, readers(entry)) === scopedAgent);
   const restored: EntityQuarantineEntry[] = [];
   const failed: Array<{ entry: EntityQuarantineEntry; error: string }> = [];
-  for (const entry of entries) {
+  for (const entry of entries.reverse()) {
     const name = `${entry.entityKind} ${entry.name}`;
     try {
       if (run?.dry && restored.some((earlier) => path.resolve(earlier.originalPath) === path.resolve(entry.originalPath))) {
@@ -1130,7 +1130,7 @@ export function restoreAllQuarantinedEntities(
       run?.note("kept", name, entry.originalPath, (error as Error).message);
     }
   }
-  return { restored, failed };
+  return { restored, failed, ...(unread ? { unread } : {}) };
 }
 
 function pruneEmptyDirs(dir: string, stopAt: string): void {
