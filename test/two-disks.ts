@@ -25,8 +25,21 @@ export function ignoresCase(t: TestContext, folder: string): void {
   });
 }
 
-// Has Packdeck take a disk for one without modes, as exFAT is: the file it finds that out with can be read.
-export function withoutModes(t: TestContext): void {
-  const { openSync } = fs;
-  t.mock.method(fs, "openSync", (file: string, flags: string, mode?: number) => openSync(file, flags, path.basename(file).startsWith(".packdeck-move-") && mode === 0o300 ? 0o600 : mode));
+// What a disk that keeps no time of the last change of a file gives for it: Linux the time of the last writing, which anybody
+// can set, and Windows the start of its calendar.
+export const changeTimes: { disk: string; changed: (info: fs.BigIntStats) => bigint }[] = [
+  { disk: " on a disk that gives the modification time for the change time", changed: (info) => info.mtimeNs },
+  { disk: " on a disk that gives no change time", changed: () => -11_644_473_600_000_000_000n },
+];
+export function withChangeTime(t: TestContext, folder: string, changed: (info: fs.BigIntStats) => bigint): void {
+  const { fstatSync, lstatSync, openSync } = fs, there = new Set<number>();
+  const inside = (file: string) => file.startsWith(folder + path.sep);
+  const given = <Info extends fs.Stats | fs.BigIntStats | undefined>(info: Info) => typeof info?.mtimeMs === "bigint" ? Object.assign(info, { ctimeNs: changed(info as fs.BigIntStats) }) : info;
+  t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => {
+    const handle = openSync(file, flags ?? "r", mode);
+    there[inside(file) ? "add" : "delete"](handle);
+    return handle;
+  });
+  t.mock.method(fs, "fstatSync", (handle: number, options?: fs.StatSyncOptions) => there.has(handle) ? given(fstatSync(handle, options) as fs.Stats | fs.BigIntStats) : fstatSync(handle, options));
+  t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => inside(file) ? given(lstatSync(file, options)) : lstatSync(file, options));
 }
