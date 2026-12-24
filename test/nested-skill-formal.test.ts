@@ -78,24 +78,23 @@ function* cases(t: TestContext) {
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [homes.userHome!], registerWithCli: false });
     engine.scan();
     const files = () => ({ claude: tree(claude), cursor: tree(cursor), team: fs.existsSync(team) ? tree(team) : [] });
-    yield { engine, cursor, suite, links, files, at, other, moved: path.join(homes.packdeck, "disabled", "cursor", "suite"), label: `suite's folder has ${what} in it; a-first ${first}, z-last ${last}` };
+    yield { engine, cursor, suite, links, files, other, moved: path.join(homes.packdeck, "disabled", "cursor", "suite"), label: `suite's folder has ${what} in it; a-first ${first}, z-last ${last}` };
   }
 }
 
 test("whatever links lead to what a skill's folder has in it, no way of switching it off by itself or with others moves a folder that holds or links to another skill, and one that does neither is still moved", (t) => {
   let tried = 0;
-  for (const { engine, cursor, suite, links, files, at, other, label: setup } of cases(t)) {
+  for (const { engine, cursor, suite, links, files, other, label: setup } of cases(t)) {
     const stays = other !== "none", before = files();
     const attempt = (way: string, asked: string[], everything: boolean, switchOff: () => { effects: string[] }) => {
       const label = `${way}, ${setup}`;
       let refused = "", said: string[] = [];
       try { said = switchOff().effects; } catch (error) { refused = (error as Error).message; }
       assert.equal(fs.existsSync(path.join(suite, "SKILL.md")), stays, `suite's folder ${stays ? "stays" : "is moved"} by ${label}: ${refused}`);
-      // A switch of every skill stops at one reached through a linked folder, as README.md says of a parent that is a link.
       if (asked.length === 1) assert.match(refused, { held: /contains nested skills/i, linked: /^suite links to another skill \(/, none: /^$/ }[other], label);
-      else assert.match(refused, everything && stays && at === "tools" ? /^$|a parent changed/ : /^$/, label);
-      if (asked.length > 1 && !refused) assert.equal(said.some((line) => line.startsWith("suite links to another skill (")), other === "linked", `says why suite stays on, ${label}`);
-      assert.equal(fs.existsSync(path.join(cursor, "release-notes")), asked.length === 1 || refused !== "", `release-notes by ${label}`);
+      else assert.equal(refused, "", label);
+      if (asked.length > 1) assert.equal(said.some((line) => line.startsWith("suite links to another skill (")), other === "linked", `says why suite stays on, ${label}`);
+      assert.equal(fs.existsSync(path.join(cursor, "release-notes")), asked.length === 1, `release-notes by ${label}`);
       // A switch of every skill also takes the links away, because each is a skill of its own.
       if (stays && !everything) for (const leading of links) assert.ok(fs.existsSync(leading), `${leading} still leads there after ${label}`);
       if (!refused && everything) engine.restore();
@@ -141,9 +140,8 @@ test("a skill switched off anyway has its own folder moved whole and put back wh
 // that hid suite/lint from the scan, the second switches suite/lint off, and the link that comes back hides it again.
 test("switching a whole folder of skills off, however often, and on again brings every skill back for every agent, also one that a link hides from the scan", (t) => {
   let tried = 0;
-  // Not tried are the layouts such a switch refuses: a skill reached through a linked folder, and suite once the skill in
-  // its folder has been moved by itself.
-  for (const layout of contents.filter(({ at }) => at !== "tools")) for (const beside of ["a-first", "z-last"]) for (const offs of layout.other === "held" && beside === "z-last" ? [1] : [1, 2, 3]) {
+  // Not tried is the layout such a switch refuses: suite once the skill in its folder has been moved by itself.
+  for (const layout of contents) for (const beside of ["a-first", "z-last"]) for (const offs of layout.other === "held" && beside === "z-last" ? [1] : [1, 2, 3]) {
     const home = scratchFolder(t, "packdeck-nested-");
     const homes = defaultHomes(home);
     for (const folder of [homes.packdeck, homes.codex, homes.grok, homes.kimi!, homes.pi!]) fs.mkdirSync(folder, { recursive: true });
@@ -163,7 +161,7 @@ test("switching a whole folder of skills off, however often, and on again brings
     }
     tried += 1;
   }
-  assert.equal(tried, 6 * 2 * 3 - 2);
+  assert.equal(tried, 8 * 2 * 3 - 2 * 2);
 });
 
 test("a skill whose SKILL.md is a link that cannot be followed still keeps the folder it lies in from being moved", {

@@ -5,7 +5,7 @@ import { activeLinkTargets, liesInside } from "./harness-state.ts";
 import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
-import { isGone, linkedInsideDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
+import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
 
@@ -109,6 +109,8 @@ export function quarantineSkill(
   if (!insideRoot(skill.directory, allowRoots)) {
     throw new PackdeckError(`refusing to quarantine outside allowed roots: ${skill.directory}`);
   }
+  const linkedParent = linkedParentDetail(skill);
+  if (linkedParent) throw new PackdeckError(linkedParent);
   const isSymlink = Boolean(skill.isSymlink);
   const confirm = () => routes.confirm(skill.directory, skill.name, isSymlink ? "link" : "folder");
   confirm();
