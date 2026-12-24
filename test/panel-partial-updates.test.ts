@@ -26,10 +26,10 @@ test("the panel asks from the version it holds, shows a switch from the changes 
     asked.push({ since: input?.since, answer });
     return answer;
   });
-  const { doc, nav, until, button, requests } = panel;
+  const { doc, nav, refresh, until, requests } = panel;
   assert.equal(asked[0].since, null);
   assert.ok(!("changes" in asked[0].answer), "the first answer is the whole library");
-  nav("skills");
+  await nav("skills");
   const master = () => doc.querySelector<HTMLButtonElement>('[data-skill-key="matt:skills/tdd"] button[role="switch"]')!;
   await until("the tdd row is drawn", master);
   const press = async (on: boolean) => {
@@ -56,7 +56,7 @@ test("the panel asks from the version it holds, shows a switch from the changes 
   // A file change outside Packdeck, which Refresh picks up.
   fs.writeFileSync(path.join(panel.dir, "matt", "skills", "tdd", "SKILL.md"), "---\nname: tdd\ndescription: Red, green, refactor\n---\n\nTest first.\n");
   const before = asked.length;
-  button("Refresh").click();
+  await refresh();
   await until("Refresh finishes", () => asked.length > before && doc.querySelector("#app[aria-busy=false]"));
   assert.deepEqual(asked[before].since, whole.answer.stamp);
   const held = createSnapshotHolder<any>();

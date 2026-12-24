@@ -9,7 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv, pluginSlug } from "../src/paths.ts";
-import { openProfile, panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
+import { chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
 
 function writeFile(filePath: string, content: string) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -208,13 +208,16 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   const waiting = [...doc.querySelectorAll('ul[aria-label="In Work"] li')].find((row) => row.textContent?.includes("safe-echo"));
   assert.match(waiting?.textContent ?? "", /Needs your yes/);
 
-  // Navigate to MCP tab & open safe-echo inspector
+  // Navigate to the tool servers & open safe-echo's panel
   doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
   await waitForDom(doc, "MCP tab", () => Boolean(doc.querySelector('[data-focus-key="hub-tab:mcp"]')));
   doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:mcp"]')!.click();
   await waitForDom(doc, "safe-echo row", () => Boolean(doc.querySelector(`[data-mcp-id="${safeEcho.id}"]`)));
-  doc.querySelector<HTMLElement>(`[data-mcp-id="${safeEcho.id}"]`)!.click();
+  await openItem(doc, doc.querySelector(`[data-mcp-id="${safeEcho.id}"]`));
   await waitForDom(doc, "MCP approval panel", () => Boolean(doc.querySelector('[data-testid="mcp-approval-panel"]')));
+  await openPart(doc, "files");
+  await openPart(doc, "says");
+  await waitForDom(doc, "its settings", () => doc.querySelector('[data-testid="mcp-config"]')?.textContent);
 
   // Secret redacted in inspector DOM
   assert.equal(doc.body.textContent?.includes(env.secretVal), false, "secret value must never appear in UI");
@@ -222,7 +225,7 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
 
   // Approve -> calls packdeck.part.allow, writes approvals.json, and emits safe-echo into generated plugin
   doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-approve"]')!.click();
-  await waitForDom(doc, "approve settles", () => called.includes("packdeck.part.allow") && !doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-deny"]')?.disabled);
+  await waitForDom(doc, "approve settles", () => called.includes("packdeck.part.allow") && doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-deny"]')?.disabled === false);
   assert.equal(loadApprovals(env.packdeck).some((a) => a.id === safeEcho.id && a.hash === safeEcho.approvalHash), true);
   const mcpOut = JSON.parse(fs.readFileSync(path.join(workPluginDir, ".mcp.json"), "utf8"));
   assert.ok(mcpOut.mcpServers["safe-echo"], "approved MCP must be emitted into generated plugin");
@@ -230,19 +233,16 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
 
   // Deny -> calls packdeck.part.deny and removes approval from approvals.json
   doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-deny"]')!.click();
-  await waitForDom(doc, "deny settles", () => called.includes("packdeck.part.deny") && !doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-approve"]')?.disabled);
+  await waitForDom(doc, "deny settles", () => called.includes("packdeck.part.deny") && doc.querySelector<HTMLButtonElement>('[data-focus-key="mcp-approve"]')?.disabled === false);
   assert.equal(loadApprovals(env.packdeck).length, 0);
 
-  // Close inspector and check Commands tab collision badge + quarantine one command for status search
-  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
-  await tick();
+  // Close the panel and check the command that shares a skill's name + quarantine one command for status search
+  await closePanel(doc);
   doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:commands"]')!.click();
   await waitForDom(doc, "command review row", () => Boolean(doc.querySelector('[data-command-id="claude:command:review.md"]')));
-  assert.ok(doc.body.textContent?.includes("Collides with skill"));
+  assert.match(doc.querySelector('[data-command-id="claude:command:review.md"]')!.textContent ?? "", /Same name as a skill/);
   engine.toggleCommand("grok:command:deploy.md", false);
-  // Trigger a refresh via clicking Refresh so snapshot picks up quarantined command
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="refresh"]')!.click();
-  await tick();
+  await chooseMenu(doc, "View", "Refresh");
 
   // Check Ctrl+K search by status ("needs approval") finds MCP server and opens its inspector via keyboard Enter
   doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
@@ -257,9 +257,8 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   paletteInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
   await waitForDom(doc, "MCP inspector from Ctrl+K Enter", () => Boolean(doc.querySelector('[data-testid="mcp-approval-panel"]')));
 
-  // Close inspector and check Ctrl+K search by status ("quarantined") opens Command inspector via keyboard Enter
-  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
-  await tick();
+  // Close the panel and check Ctrl+K search by status ("quarantined") opens the command's panel via keyboard Enter
+  await closePanel(doc);
   doc.querySelector<HTMLElement>('[data-focus-key="open-palette"]')!.click();
   await waitForDom(doc, "palette search for command", () => Boolean(doc.querySelector('input[aria-label="Command palette search"]')));
   const cmdPaletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
@@ -269,7 +268,7 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
     [...doc.querySelectorAll<HTMLButtonElement>('[role="option"] button')].some((b) => b.textContent?.includes("/deploy")),
   );
   cmdPaletteInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-  await waitForDom(doc, "Command inspector from Ctrl+K Enter", () => Boolean(doc.querySelector('[data-testid="command-overview"]')));
+  await waitForDom(doc, "the command's panel from Ctrl+K Enter", () => itemPanel(doc)?.querySelector("h2")?.textContent === "/deploy" && doc.querySelector('[data-testid="command-state"]'));
 
   // Verify agy was never executed
   assert.equal(fs.existsSync(env.agyLog), false);
@@ -303,15 +302,16 @@ test("batch toggle report surfaces per-item errors in the desktop UI notice", as
   doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
   await waitForDom(doc, "MCP tab", () => Boolean(doc.querySelector('[data-focus-key="hub-tab:mcp"]')));
   doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:mcp"]')!.click();
-  await waitForDom(doc, "claude-json-srv checkbox", () => Boolean(doc.querySelector('[aria-label="Select MCP server claude-json-srv"]')));
-  doc.querySelector<HTMLElement>('[aria-label="Select MCP server claude-json-srv"]')!.click();
-  await waitForDom(doc, "batch disable button", () => [...doc.querySelectorAll("button")].some((b) => b.textContent?.trim().startsWith("Disable (")));
-  [...doc.querySelectorAll("button")].find((b) => b.textContent?.trim().startsWith("Disable ("))!.click();
+  await waitForDom(doc, "claude-json-srv checkbox", () => Boolean(doc.querySelector('[aria-label="Select claude-json-srv"]')));
+  doc.querySelector<HTMLElement>('[aria-label="Select claude-json-srv"]')!.click();
+  const off = () => [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((b) => b.textContent?.trim() === "Turn off");
+  await waitForDom(doc, "batch turn off button", off);
+  off()!.click();
   await waitForDom(doc, "batch error notice", () => Boolean(doc.body.textContent?.includes("duplicate keys; left read-only")));
   assert.ok(doc.body.textContent?.includes("opencode:mcp:opencode-srv"));
 });
 
-test("commands view labels unverified installed backups Unverified and inspector shows route and publication warnings", async (t) => {
+test("a command whose backup is unverified says so in the Library, and its panel shows route and publication warnings", async (t) => {
   const { dir, dom, mount } = panelWindow(t);
   const env = seedFullEnv(dir);
   const engine = openEngine({
@@ -354,40 +354,29 @@ test("commands view labels unverified installed backups Unverified and inspector
   doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
   await waitForDom(doc, "Commands tab", () => Boolean(doc.querySelector('[data-focus-key="hub-tab:commands"]')));
   doc.querySelector<HTMLElement>('[data-focus-key="hub-tab:commands"]')!.click();
-  await waitForDom(doc, "review command row", () => Boolean(doc.querySelector('[data-command-row="claude:command:review.md"]')));
+  const row = (id: string) => doc.querySelector(`[data-command-id="${id}"]`);
+  await waitForDom(doc, "review command row", () => row("claude:command:review.md"));
 
-  // Verify grid view label
-  const gridRowText = doc.querySelector('[data-command-row="claude:command:review.md"]')!.textContent ?? "";
-  assert.match(gridRowText, /Unverified/);
-  assert.doesNotMatch(gridRowText, /\bPack\b/);
+  // The row says it is unverified, as a list and as tiles
+  for (const layout of ["List", "Tiles"]) {
+    await chooseMenu(doc, "View", layout);
+    assert.match(row("claude:command:review.md")!.textContent ?? "", /Unverified/, layout);
+    assert.doesNotMatch(row("claude:command:review.md")!.textContent ?? "", /\bPack\b/, layout);
+  }
 
-  // Verify list view label too
-  doc.querySelector<HTMLElement>('[data-focus-key="skills-layout:list"]')!.click();
-  await waitForDom(doc, "table row in list view", () => Boolean(doc.querySelector('tr[data-command-row="claude:command:review.md"]')));
-  const listRowText = doc.querySelector('tr[data-command-row="claude:command:review.md"]')!.textContent ?? "";
-  assert.match(listRowText, /Unverified/);
-  assert.doesNotMatch(listRowText, /\bPack\b/);
-
-  // Verify installed command inspector shows route and publication warnings
-  doc.querySelector<HTMLElement>('tr[data-command-row="claude:command:review.md"]')!.click();
-  await waitForDom(doc, "command overview", () => Boolean(doc.querySelector('[data-testid="command-overview"]')));
-  const overviewText = doc.querySelector('[data-testid="command-overview"]')!.textContent ?? "";
-  assert.match(overviewText, /Cannot verify restore route/i);
-  assert.match(overviewText, /Publication status unverified/i);
+  // An installed command's panel shows route and publication warnings
+  const installed = (await openItem(doc, row("claude:command:review.md"))).textContent ?? "";
+  assert.match(installed, /Cannot verify restore route/i);
+  assert.match(installed, /Publication status unverified/i);
 
   // Plugin parts: the inspector still names both native targets when it cannot verify the active copy.
-  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
-  await tick();
-  doc.querySelector<HTMLElement>(`tr[data-command-row="${shipCmd.id}"]`)!.click();
-  await waitForDom(doc, "library command overview", () => Boolean(doc.querySelector('[data-testid="command-overview"]')));
-  const libOverview = doc.querySelector('[data-testid="command-overview"]')!;
-  assert.match(libOverview.textContent ?? "", /Publication status unverified/i);
-  const libAlerts = [...libOverview.querySelectorAll('[role="alert"]')].map((el) => el.textContent ?? "");
-  assert.equal(libAlerts.filter((t) => /Publication status unverified/i.test(t)).length, 1);
-  const agents = [...libOverview.querySelectorAll("section")].find((section) => section.firstElementChild?.textContent === "Agents");
-  const targetLine = [...(agents?.children ?? [])].find((row) => row.textContent?.startsWith("Loaded by: "));
-  assert.equal(targetLine?.textContent, `Loaded by: ${agentName("claude")}, ${agentName("grok")}`);
-  assert.doesNotMatch(agents?.textContent ?? "", /Codex|Antigravity/);
+  await closePanel(doc);
+  const library = await openItem(doc, row(shipCmd.id));
+  await openPart(doc, "agents");
+  assert.equal(library.textContent!.match(/Publication status unverified/gi)?.length, 1);
+  const agents = library.querySelector('[data-part="agents"]')!;
+  assert.match(agents.textContent ?? "", new RegExp(`Loaded by ${agentName("claude")}, ${agentName("grok")}`));
+  assert.deepEqual([...agents.querySelectorAll<HTMLElement>("[data-agent-line]")].map((line) => line.dataset.agentLine), ["claude", "grok"]);
 });
 
 // Source: Check in agent keeps agent, scope, and config state separate from Connection not checked, shows /mcp steps
@@ -449,10 +438,10 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
 
   const doc = dom.window.document;
   const openMcp = async (id: string) => {
-    const closeBtn = doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]');
-    if (closeBtn) { closeBtn.click(); await tick(); }
+    if (itemPanel(doc)) await closePanel(doc);
     await waitForDom(doc, `MCP row ${id}`, () => Boolean(doc.querySelector(`[data-mcp-id="${id}"]`)));
-    doc.querySelector<HTMLElement>(`[data-mcp-id="${id}"]`)!.click();
+    await openItem(doc, doc.querySelector(`[data-mcp-id="${id}"]`));
+    await openPart(doc, "connect");
     await waitForDom(doc, `Check in agent for ${id}`, () => Boolean(doc.querySelector('[data-testid="mcp-check-in-agent"]')));
   };
 
@@ -541,14 +530,14 @@ test("the MCP tab stays with no servers while its record cannot be read, and its
     record = path.join(dir, "packdeck", "disabled-mcp.json");
     return { homes: { userHome: dir, packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [] } };
   });
-  nav("skills");
+  await nav("skills");
   const mcpTab = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:mcp"]');
   assert.equal(mcpTab() === null, true, "with a readable record and no servers there is no tab");
   writeFile(record, "{corrupt");
-  refresh();
+  await refresh();
   await waitForDom(doc, "the MCP tab", mcpTab);
   assert.equal(doc.querySelector('[data-focus-key="hub-tab:commands"]') === null, true);
   mcpTab()!.click();
-  await waitForDom(doc, "the notice", () => /MCP ownership record unreadable: .*corrupt/i.test(doc.querySelector('.skills-hub [role="alert"]')?.textContent ?? ""));
+  await waitForDom(doc, "the notice", () => /cannot read its record of the tool servers it switched off: .*corrupt/i.test(doc.querySelector('.skills-hub [role="alert"]')?.textContent ?? ""));
   assert.equal(fs.readFileSync(record, "utf8"), "{corrupt", "the unreadable record is left alone");
 });

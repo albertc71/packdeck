@@ -12,7 +12,7 @@ import { EFFECTS, GROK_EFFECT } from '../src/apply.ts';
 import { CHECK_TIMEOUT_MS as STORAGE_CHECK_TIMEOUT_MS, openAccounts } from '../src/accounts.ts';
 import { skillsConfigValue } from '../src/toml-edit.ts';
 import { codexAccess, json, providerStandIn, token } from './provider-stand-in.ts';
-import { chooseFilter, confirmProfileImpact, fixtures, markProfileConfirmed, panel, panelWindow, root, setup, tick, type Answer, waitForResults, openAgentSwitches, profileSwitch, openProfile, profileTitle, chooseMenu, reloadSteps, nameProfile } from './panel-setup.ts';
+import { chooseFilter, chooseMenu, closePanel, confirmProfileImpact, fixtures, itemPanel, markProfileConfirmed, nameProfile, openAgentSwitches, openItem, openPart, openProfile, panel, panelWindow, profileSwitch, profileTitle, reloadSteps, root, setup, showDetails, skillRow, tick, type Answer, waitForResults } from './panel-setup.ts';
 
 const GROK = agentName('grok');
 
@@ -28,10 +28,10 @@ test('first profile is a single keyboard-cancellable form and Add skills offers 
   name.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   await until('Escape closes the form', () => !doc.querySelector('#input-name'));
   await until('focus returns to the button that opened it', () => doc.activeElement === button('Create a profile'));
-  nav('library');
-  await chooseFilter(doc, 'Filter packs', 'installed');
-  type(doc.querySelector<HTMLInputElement>('#input-search')!, 'missing');
-  nav('profiles');
+  await nav('library');
+  await chooseFilter(doc, 'Filter by status', 'off');
+  type(doc.querySelector<HTMLInputElement>('#skills-search')!, 'missing');
+  await nav('profiles');
   button('Create a profile').click();
   const fresh = doc.querySelector<HTMLInputElement>('#input-name')!;
   assert.equal(fresh.value, '');
@@ -43,25 +43,27 @@ test('first profile is a single keyboard-cancellable form and Add skills offers 
   await until('pack skills appear', () => [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'tdd'));
   button('tdd').click();
   await until('the picked skill joins the profile', () => doc.querySelector('[data-focus-key="profile-reader:Daily:matt:tdd"]'));
-  // With another profile open, Browse the library adds to that one, and View profile opens the chosen add target.
+  // With another profile open, Browse the library picks for that one, and the bar opens it again.
   requests['packdeck.profile.create']({ name: 'Review' });
-  refresh(); await tick();
-  nav('profiles');
+  await refresh(); await tick();
+  await nav('profiles');
   await until('Review is on Home', () => doc.querySelector('[data-focus-key="profile:Review"]'));
   doc.querySelector<HTMLButtonElement>('[data-focus-key="profile:Review"]')!.click();
   button('Add skills').click();
   await until('inline picker opens for Review', () => [...doc.querySelectorAll('button')].some(b => b.textContent?.trim() === 'Browse the library'));
   button('Browse the library').click();
-  assert.equal(doc.querySelector<HTMLSelectElement>('[aria-label="Profile to add to"]')?.value, 'Review');
-  await chooseFilter(doc, 'Profile to add to', 'Daily');
-  button('View profile').click();
-  assert.equal(doc.querySelector('[data-testid="profile-page"] h1')?.textContent, 'Daily');
+  await waitForResults(doc);
+  skillRow(doc, 'matt:skills/tdd')!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  button('Add to Review').click(); await tick();
+  assert.deepEqual(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Review').members.map((m: { packId: string; skillName: string }) => [m.packId, m.skillName]), [['matt', 'tdd']]);
+  button('Open Review').click();
+  assert.equal(doc.querySelector('[data-testid="profile-page"] h1')?.textContent, 'Review');
 });
 
 test('clear filters resets search and every skill filter, and the palette can open a filtered-out pack', async t => {
-  const { doc, nav, button, type } = await setup(t);
-  nav('skills');
-  const total = doc.querySelectorAll('.skill-card').length;
+  const { doc, nav, button, type, until } = await setup(t);
+  await nav('skills');
+  const total = doc.querySelectorAll('[data-skill-key]').length;
   const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
   const find = new doc.defaultView!.KeyboardEvent('keydown', { key: 'f', ctrlKey: true, bubbles: true, cancelable: true });
   doc.body.dispatchEvent(find);
@@ -70,39 +72,39 @@ test('clear filters resets search and every skill filter, and the palette can op
   await waitForResults(doc);
   await chooseFilter(doc, 'Filter by agent', 'claude');
   await chooseFilter(doc, 'Filter by status', 'off');
-  await chooseFilter(doc, 'Filter by source', 'github');
+  await chooseFilter(doc, 'Filter by source', 'local');
   await chooseFilter(doc, 'Filter by tag', '__untagged__');
-  assert.equal(doc.querySelectorAll('.skill-card').length, 0);
+  assert.equal(doc.querySelectorAll('[data-skill-key]').length, 0);
   button('Clear filters').click();
   await waitForResults(doc);
   assert.equal(search.value, '');
   assert.ok(total > 0);
-  assert.equal(doc.querySelectorAll('.skill-card').length, total);
-  for (const select of doc.querySelectorAll<HTMLSelectElement>('.filters select')) assert.equal(select.value, 'all');
-  nav('library');
-  await chooseFilter(doc, 'Filter packs', 'installed');
-  type(doc.querySelector<HTMLInputElement>('#input-search')!, 'missing');
+  assert.equal(doc.querySelectorAll('[data-skill-key]').length, total);
+  assert.ok(!doc.querySelector('[role="group"][aria-label="Filters"]'), 'no filter is left');
+  await chooseFilter(doc, 'Filter by status', 'off');
+  type(search, 'missing');
   button('Search or ask').click();
   type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'pstack');
   await waitForResults(doc);
   const pack = [...doc.querySelectorAll<HTMLButtonElement>('.command-palette [role=option] button')].find(node => node.textContent?.startsWith('pstack'));
   assert.ok(pack);
   pack.click();
-  assert.equal(doc.querySelector('.detail h2')?.textContent, 'pstack');
+  await until('the pack takes the keyboard', () => doc.activeElement?.getAttribute('data-pack-heading') === 'pstack');
+  assert.ok(skillRow(doc, 'pstack:skills/tdd'), 'its skills are listed again');
 });
 
 // The approved new Home shows each clash once, in Needs you, and the sidebar counts the same rows on every screen.
 test('each clash is one row in Needs you, and the sidebar counts the rows', async t => {
   const { requests, doc, nav, tick, refresh } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
-  refresh(); await tick();
-  nav('profiles');
+  await refresh(); await tick();
+  await nav('profiles');
   const rows = [...doc.querySelectorAll('[data-need="clash"]')].map(row => row.querySelector('p')!.textContent);
   assert.deepEqual(rows, ['blast-radius', 'tdd'].map(skill => `Two profiles hold ${skill}Daily and Review hold the same one. Agents need it once.`));
   assert.ok(!doc.querySelector('#messages .warn'), 'no notice repeats a clash');
   const waiting = String(doc.querySelectorAll('[data-need]').length);
   for (const view of ['profiles', 'skills', 'studio', 'settings']) {
-    nav(view);
+    await nav(view);
     assert.equal(doc.querySelector('[data-testid="needs-count"]')?.textContent?.trim().split(' ')[0], waiting, `the count on ${view}`);
   }
   assert.equal(doc.querySelectorAll('#nav button').length, 4);
@@ -113,17 +115,17 @@ test('each clash is one row in Needs you, and the sidebar counts the rows', asyn
 test('a clash can still be settled after a refused request, and Decide later writes nothing', async t => {
   const { requests, doc, button, nav, tick, until, refresh } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
-  refresh(); await tick();
-  nav('profiles');
+  await refresh(); await tick();
+  await nav('profiles');
   button('New profile').click(); await nameProfile(doc, '');
   await until('the refusal shows', () => doc.querySelector('[role="dialog"] [role="alert"]'));
   assert.match(doc.querySelector('[role="dialog"]')!.textContent!, /Enter a profile name/);
   assert.ok(!doc.querySelector('#messages .error'), 'the dialog keeps its own refusal');
   button('Cancel').click();
   await until('the form closes', () => !doc.querySelector('#input-name'));
-  nav('library'); refresh(); await tick();
+  await nav('library'); await refresh(); await tick();
   assert.ok(!doc.querySelector('#messages .error'), 'no error notice');
-  nav('profiles');
+  await nav('profiles');
   const choose = button('Choose which profile keeps tdd');
   assert.equal(choose.disabled, false);
   const before = JSON.stringify(requests['packdeck.snapshot']().profiles);
@@ -136,36 +138,34 @@ test('a clash can still be settled after a refused request, and Decide later wri
 });
 
 test('reader preserves non-Markdown file text in raw mode', async t => {
-  const { doc, button, nav, row, tick } = await setup(t);
-  nav('library'); row('matt').click(); button('tdd').click(); await tick();
-  button('Files').click();
-  button('settings.json').click(); await tick();
+  const { doc, button, nav, until } = await setup(t);
+  await nav('library'); await openItem(doc, skillRow(doc, 'matt:skills/tdd')); await openPart(doc, 'files');
+  button('settings.json').click();
   const expected = fs.readFileSync(path.join(fixtures, 'settings', 'claude-settings.json'), 'utf8');
-  assert.equal(doc.querySelector('.document pre')?.textContent, expected);
+  await until('the file shows as it is written', () => doc.querySelector('[data-testid="raw-text"]')?.textContent === expected);
 });
 
 test('sidebar retains keyboard focus and does not reannounce unchanged clashes during search', async t => {
   const { requests, doc, button, nav, tick, type, refresh } = await setup(t);
   for (const name of ['Daily', 'Review']) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack: 'pstack' }); requests['packdeck.profile.switch']({ name, enabled: true }); }
-  refresh(); await tick(); nav('library');
-  const filter = await chooseFilter(doc, 'Filter packs', 'installed');
-  assert.ok(doc.activeElement === filter, 'the pack filter keeps focus');
+  await refresh(); await tick(); await nav('library');
+  const filter = await chooseFilter(doc, 'Filter by status', 'on');
+  assert.ok(doc.activeElement === filter, 'the filter keeps focus');
   const count = doc.querySelector('[data-testid="needs-count"]'); assert.ok(count, 'the clashes are counted in the sidebar');
   const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); type(search, 'tdd');
-  assert.equal(doc.activeElement?.getAttribute('aria-label'), 'Search packs and skills');
+  assert.equal(doc.activeElement?.getAttribute('aria-label'), 'Search skills');
   // Comparing DOM nodes by identity keeps a failure short: assert.equal would print both jsdom trees and run out of memory.
   assert.ok(doc.querySelector('[data-testid="needs-count"]') === count, 'the count keeps its element');
   assert.equal(doc.querySelector('[aria-live="polite"]')!.textContent, '', 'no live region says the clashes again');
   assert.ok(doc.querySelector('nav[aria-label="Packdeck sections"]'));
 });
 
-test('search and profile selection retain focus while a request is pending', async t => {
-  const { requests, doc, button, nav, tick, holdSnapshot, type, refresh } = await setup(t);
-  requests['packdeck.profile.create']({ name: 'Daily' });
-  requests['packdeck.profile.create']({ name: 'Review' });
-  refresh(); await tick(); nav('library');
+test('search and filters retain focus while a request is pending', async t => {
+  const { doc, nav, tick, holdSnapshot, type, refresh } = await setup(t);
+  await nav('library');
+  await chooseFilter(doc, 'Filter by status', 'on');
   const release = holdSnapshot();
-  refresh(); await tick();
+  await refresh(); await tick();
   try {
     let search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
     search.focus();
@@ -175,28 +175,27 @@ test('search and profile selection retain focus while a request is pending', asy
       assert.ok(doc.activeElement === search, `focus stays on the search box after typing ${value}`);
       assert.equal(search.value, value);
     }
-    let select = doc.querySelector<HTMLSelectElement>('select[aria-label="Profile to add to"]')!;
-    select.focus(); select.value = 'Review'; select.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
-    select = doc.querySelector<HTMLSelectElement>('select[aria-label="Profile to add to"]')!;
-    assert.ok(doc.activeElement === select, 'focus stays on the profile select');
-    assert.equal(select.value, 'Review');
+    await chooseFilter(doc, 'Filter by status', 'off');
+    const select = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter by status"]')!;
+    assert.ok(doc.activeElement === select, 'focus stays on the filter');
+    assert.equal(select.value, 'off');
   } finally { release(); await tick(); }
 });
 
 test('profile and pack summaries count skills in the singular and plural', async t => {
-  const { requests, doc, button, nav, row, tick, refresh } = await setup(t);
+  const { requests, doc, nav, tick, refresh } = await setup(t);
   const ponytail = requests['packdeck.add']({ source: path.join(fixtures, 'ponytail'), folders: [] }).id;
   requests['packdeck.profile.create']({ name: 'Daily' }); requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
   requests['packdeck.profile.create']({ name: 'Review' }); requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack' });
-  refresh(); await tick();
-  nav('profiles');
+  await refresh(); await tick();
+  await nav('profiles');
   const deck = (name: string) => doc.querySelector(`[data-focus-key="profile:${name}"]`)?.textContent;
   assert.equal(deck('Daily'), 'Daily1 skill');
   assert.equal(deck('Review'), 'Review2 skills');
-  nav('library');
-  const pack = (id: string) => row(id).querySelector('.sub')?.textContent;
-  assert.match(pack(ponytail)!, / · 1 skill$/);
-  assert.match(pack('matt')!, / · 2 skills$/);
+  await nav('library');
+  const pack = (id: string) => doc.querySelector(`[data-pack-heading="${id}"]`)!.nextElementSibling!.textContent;
+  assert.match(pack(ponytail)!, / · 1 skill( · |$)/);
+  assert.match(pack('matt')!, / · 2 skills( · |$)/);
 });
 
 // The approved panel tells people which agents to reload after a restore: one step per agent Packdeck switches.
@@ -213,38 +212,38 @@ test('restore shows the reload guidance', async t => {
   const steps = () => reloadSteps(doc);
   const done = async () => { await steps(); button('Done').click(); };
   const restore = async () => {
-    nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
+    await nav('settings'); button('Restore settings').click(); button('Confirm restore').click(); await tick();
   };
   const switchForClaude = async () => {
-    const { find } = await openAgentSwitches(doc, doc.querySelector('.skill-card[data-skill-key="installed:claude:ub-mode"]')!);
+    const { find } = await openAgentSwitches(doc, skillRow(doc, 'installed:claude:ub-mode'));
     assert.equal(find('Claude')!.getAttribute('aria-checked'), 'true');
     find('Claude')!.click(); await tick();
-    button('Close inspector').click();
+    await closePanel(doc);
   };
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
-  refresh(); await tick();
+  await refresh(); await tick();
   profileSwitch(doc, 'Daily').click();
   await confirmProfileImpact(doc, until);
   assert.deepEqual(await steps(), [...EFFECTS, GROK_EFFECT]);
-  nav('installed');
+  await nav('installed');
   await switchForClaude();
   assert.deepEqual(await steps(), [...EFFECTS, GROK_EFFECT], 'a Claude-only switch keeps the other pending steps');
   await done();
   await restore();
   assert.deepEqual(await steps(), [...EFFECTS, GROK_EFFECT]);
-  refresh(); await tick();
+  await refresh(); await tick();
   assert.deepEqual(await steps(), [...EFFECTS, GROK_EFFECT], 'rescanning does not reload any agent');
   await done();
   assert.deepEqual(await steps(), [], 'Done clears the steps');
   requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
-  nav('installed');
+  await nav('installed');
   await switchForClaude();
   assert.deepEqual(await steps(), [EFFECTS[0]]);
   // User request (fewer controls on Skills): the reload advice shows once, in Needs you, and no other screen repeats it.
   const step = '/reload-plugins';
   assert.equal(doc.body.textContent!.split(step).length - 1, 1);
-  nav('skills');
+  await nav('skills');
   assert.equal(doc.body.textContent!.split(step).length - 1, 0);
   // Pending steps accumulate by agent until dismissal, even across overlapping or empty reports.
   await restore();
@@ -258,7 +257,7 @@ test('restore shows the reload guidance', async t => {
 
 test('restore explains what happens to quarantined folders, hooks, tool servers and their approvals', async t => {
   const { doc, nav } = await setup(t);
-  nav('settings');
+  await nav('settings');
   const text = doc.body.textContent ?? '';
   assert.ok(text.includes('return quarantined folders'), text);
   assert.ok(text.includes('removes hooks and tool servers from generated plugins and clears their approvals'), text);
@@ -267,7 +266,7 @@ test('restore explains what happens to quarantined folders, hooks, tool servers 
 
 test('Restore confirmation distinguishes agent settings switches from saved copy choices', async t => {
   const { doc, nav, button } = await setup(t);
-  nav('settings');
+  await nav('settings');
   button('Restore settings').click();
   const confirmation = button('Confirm restore').closest('[data-slot=card]');
   assert.ok(confirmation);
@@ -282,26 +281,26 @@ test('Restore confirmation distinguishes agent settings switches from saved copy
 // Removing a pack names each agent copy that still holds a hook or tool server, and the panel shows those lines as its
 // notice rather than dropping them.
 test('removing a pack shows the copies that still hold its parts', async t => {
-  const { dir, doc, button, nav, row, tick } = await setup(t);
+  const { dir, doc, button, nav, tick } = await setup(t);
   const copy = path.join(dir, 'codex', 'plugins', 'cache', 'packdeck', 'pd-daily', '1.0.0');
   fs.mkdirSync(copy, { recursive: true });
   fs.writeFileSync(path.join(copy, '.mcp.json'), JSON.stringify({ mcpServers: { notes: { command: 'node', args: ['notes.js'] } } }));
-  nav('library'); row('pstack').click(); button('Remove pack').click(); button('Confirm remove').click(); await tick(); await tick();
+  await nav('library'); await chooseMenu(doc, 'More for pstack', 'Remove pack'); button('Confirm remove').click(); await tick(); await tick();
   assert.ok(!doc.querySelector('#messages .error'));
   assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, `tool server notes without a current yes is still in ${path.join(copy, '.mcp.json')}; remove that copy or reinstall the plugin there to take it out`);
 });
 
 // Copy must not replace the clipboard with nothing after a file failed to load.
 test('reader Copy is off after a failed read and on for a loaded file', async t => {
-  const { dir, doc, button, nav, row, tick } = await setup(t);
-  nav('library'); row('matt').click(); button('tdd').click(); await tick();
+  const { dir, doc, button, nav, until } = await setup(t);
+  await nav('library'); await openItem(doc, skillRow(doc, 'matt:skills/tdd')); await openPart(doc, 'files');
   assert.equal(button('Copy').disabled, false);
   const copy = fs.readdirSync(path.join(dir, 'packdeck', 'library'), { recursive: true, encoding: 'utf8' }).find(file => file.endsWith('settings.json'))!;
   fs.rmSync(path.join(dir, 'packdeck', 'library', copy));
-  button('Files').click();
-  button('settings.json').click(); await tick();
-  assert.match(doc.querySelector('#messages .error')!.textContent!, /no file settings\.json/);
-  assert.equal(button('Copy').disabled, true);
+  button('settings.json').click();
+  // The approved plan: a refusal shows in full where it belongs, which is the open panel.
+  await until('the panel says what could not be read', () => /no file settings\.json/.test(itemPanel(doc)!.querySelector('[role="alert"]')?.textContent ?? ''));
+  assert.ok(![...itemPanel(doc)!.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Copy' && !node.disabled), 'nothing is left to copy');
 });
 
 // The engine appends long warnings that start with an agent's name to the same effects list as the reload steps
@@ -312,7 +311,7 @@ test('switching keeps agent warnings out of the reload steps', async t => {
   const { requests, doc, dom, tick, refresh } = await setup(t, (name, result) => name !== 'packdeck.profile.switch' ? result : result.report ? { ...result, report: addWarning(result.report) } : addWarning(result));
   requests['packdeck.profile.create']({ name: 'Daily' }); requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
   markProfileConfirmed(dom, requests, 'Daily');
-  refresh(); await tick();
+  await refresh(); await tick();
   profileSwitch(doc, 'Daily').click(); await tick();
   assert.deepEqual(await reloadSteps(doc), [...EFFECTS, GROK_EFFECT]);
   assert.equal(doc.querySelector('#messages .notice:not(.info):not(.warn):not(.error) .text')?.textContent, warning);
@@ -320,11 +319,10 @@ test('switching keeps agent warnings out of the reload steps', async t => {
 
 // Library rows show each skill's description from its SKILL.md front matter, as the approved preview does.
 test('library skill rows show the description from each SKILL.md', async t => {
-  const { doc, nav, row, tick } = await setup(t);
-  nav('library'); row('matt').click(); await tick(); await tick();
+  const { doc, nav, until } = await setup(t);
+  await nav('library');
   const expected = fs.readFileSync(path.join(fixtures, 'matt', 'skills', 'tdd', 'SKILL.md'), 'utf8').match(/^description: (.*)$/m)![1];
-  const tdd = [...doc.querySelectorAll('.detail tr')].find(tr => tr.querySelector('.link')?.textContent === 'tdd');
-  assert.equal(tdd?.querySelector('.sub')?.textContent, expected);
+  await until('the row shows it', () => lineOf(doc, 'matt:skills/tdd') === expected);
 });
 
 // The library copy of a skill file, which the panel reads, rather than the source folder it was added from.
@@ -333,7 +331,11 @@ const libraryFile = (dir: string, pack: string, file: string) => {
   assert.equal(found.length, 1, `One library copy of ${pack} ${file}`);
   return path.join(dir, 'packdeck', 'library', found[0]);
 };
-const descriptionOf = (doc: Document, skill: string) => [...doc.querySelectorAll('.detail tr')].find(tr => tr.querySelector('.link')?.textContent === skill)?.querySelector('.sub')?.textContent;
+// What the open panel says about one agent, and why the skill's own switch stands as it does.
+const agentLine = (doc: Document, agent: string) => itemPanel(doc)!.querySelector(`[data-agent-line="${agent}"] > span > span`)?.textContent;
+const switchReason = (doc: Document) => itemPanel(doc)!.querySelector('[data-testid="switch-reason"]')?.textContent;
+// The one line under a skill's name.
+const lineOf = (doc: Document, key: string) => skillRow(doc, key)?.querySelector('[id$="-line"]')?.textContent;
 
 test('different installed folders with the same skill name keep their own descriptions in both views', async t => {
   const reads: string[] = [];
@@ -352,12 +354,12 @@ test('different installed folders with the same skill name keep their own descri
       skillRoots: [{ id: 'codex', path: root, harnesses: ['codex'], configHarnesses: ['codex'] }],
     } };
   });
-  nav('installed');
-  await until('both descriptions are visible', () => doc.querySelector('.skill-results')?.textContent?.includes('From second folder'));
-  assert.deepEqual([...doc.querySelectorAll('.skill-card[data-skill-key^="installed:codex:"] p')].map(n => n.textContent), ['From first folder', 'From second folder']);
-  nav('library');
-  await chooseFilter(doc, 'Filter packs', 'installed');
-  assert.deepEqual([...doc.querySelectorAll('.detail tr .sub')].map(n => n.textContent), ['From first folder', 'From second folder']);
+  await nav('installed');
+  await until('both descriptions are visible', () => doc.querySelector('.library-list')?.textContent?.includes('From second folder'));
+  const lines = () => [...doc.querySelectorAll('[data-skill-key^="installed:codex:"] [id$="-line"]')].map(n => n.textContent);
+  assert.deepEqual(lines(), ['From first folder', 'From second folder']);
+  await nav('library');
+  assert.deepEqual(lines(), ['From first folder', 'From second folder']);
   assert.deepEqual(reads, ['first', 'second'], 'switching views reuses each file’s description');
 });
 
@@ -373,9 +375,9 @@ test('a library skill copy shows each agent switch at the scope the agent applie
   }
   const added = requests['packdeck.add']({ source: pack, folders: [] });
   requests['packdeck.skill.switchMany']({ items: [{ packId: added.id, name: 'plan-first', relativePath: 'extra/plan-first', harness: 'codex', enabled: false }] });
-  refresh(); await tick();
-  nav('installed');
-  const card = (rel: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${added.id}:${rel}"]`)!;
+  await refresh(); await tick(); await showDetails(doc);
+  await nav('installed');
+  const card = (rel: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${added.id}:${rel}"]`)!;
   assert.match(card('extra/plan-first').textContent!, /3\/4 on/);
   assert.match(card('extra/plan-first').textContent!, /Codex off/);
   assert.doesNotMatch(card('skills/plan-first').textContent!, /Codex off|\d\/4 on/);
@@ -384,15 +386,13 @@ test('a library skill copy shows each agent switch at the scope the agent applie
     assert.ok(card(rel).querySelector('[aria-label="Toggle plan-first, all 2 copies in this pack"]'), `the ${rel} switch names both copies`);
   }
   await chooseFilter(doc, 'Filter by status', 'off');
-  assert.deepEqual([...doc.querySelectorAll('.skill-card')].map(node => node.getAttribute('data-skill-key')).filter(key => key?.startsWith(`${added.id}:`)), [`${added.id}:extra/plan-first`]);
+  assert.deepEqual([...doc.querySelectorAll('[data-skill-key]')].map(node => node.getAttribute('data-skill-key')).filter(key => key?.startsWith(`${added.id}:`)), [`${added.id}:extra/plan-first`]);
   await chooseFilter(doc, 'Filter by status', 'all');
   const inspect = async (rel: string) => {
-    [...card(rel).querySelectorAll('button')].find(node => node.textContent?.trim() === 'plan-first')!.click(); await tick();
-    assert.match(doc.querySelector('.inspector-drawer')!.textContent!, /All 2 copies/);
-    assert.ok(doc.querySelector('[aria-label="Switch plan-first, all 2 copies in this pack"]'), 'the inspector switch names both copies');
-    button('Agents & Security').click();
-    const status = doc.querySelector('.inspector-override-status')!.textContent;
-    button('Close inspector').click(); await tick();
+    await openItem(doc, card(rel)); await openPart(doc, 'agents');
+    assert.ok(doc.querySelector('[aria-label="Switch plan-first, all 2 copies in this pack"]'), 'the panel switch names both copies');
+    const status = switchReason(doc);
+    button('Close panel').click(); await tick();
     return status;
   };
   assert.equal(await inspect('extra/plan-first'), 'Off for Codex. Profiles decide for other agents.');
@@ -408,9 +408,9 @@ test('a library skill copy shows each agent switch at the scope the agent applie
   type(doc.querySelector<HTMLInputElement>('#skills-search')!, ''); await waitForResults(doc);
   card('extra/plan-first').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   assert.ok(!doc.querySelector('.batch-toolbar')!.textContent!.includes('Also switches'));
-  button('Clear').click();
+  button('Done').click();
   requests['packdeck.skill.switchMany']({ items: [{ packId: added.id, name: 'plan-first', relativePath: 'skills/plan-first', harness: 'claude', enabled: false }] });
-  refresh(); await tick();
+  await refresh(); await tick();
   assert.match(card('skills/plan-first').textContent!, /3\/4 on/);
   assert.match(card('skills/plan-first').textContent!, /Claude off/);
   assert.doesNotMatch(card('skills/plan-first').textContent!, /Codex off/);
@@ -419,73 +419,62 @@ test('a library skill copy shows each agent switch at the scope the agent applie
   assert.match(card('extra/plan-first').textContent!, /Codex off/);
   assert.equal(await inspect('extra/plan-first'), 'Off for Claude, Codex. Profiles decide for other agents.');
   assert.equal(await inspect('skills/plan-first'), 'Off for Claude. Profiles decide for other agents.');
-  nav('library');
-  await chooseFilter(doc, 'Filter packs', 'overrides');
-  assert.equal(doc.querySelector('.detail h2')?.textContent, added.id);
-  // Each row shows its copy's folder in the description its SKILL.md gives.
-  await tick();
-  assert.deepEqual(Object.fromEntries([...doc.querySelectorAll('.detail tr')].map(node => [node.textContent!.match(/\((\S+)\)/)?.[1], node.textContent!.match(/\d agents? off/)?.[0]])),
-    { 'skills/plan-first': '1 agent off', 'extra/plan-first': '2 agents off' });
-  for (const node of doc.querySelectorAll('.detail tr')) {
-    assert.match(node.textContent!, /All 2 copies/);
-    assert.ok(node.querySelector('[aria-label="Switch plan-first, all 2 copies in this pack"]'), 'each pack row switch names both copies');
-  }
-  await chooseFilter(doc, 'Filter packs', 'all');
 });
 
 // Claude and Grok switch skills by name and Antigravity by folder name, so matt's tdd and pstack's tdd switch together
 // for them: each switch says so before it is used, and a switch saved in one pack keeps the other pack's copy off after
-// Enable, as the agents' own settings show, unless the same Enable clears that switch too.
-test('a library switch names the skills it reaches in other packs, and a switch saved in another pack keeps a copy off after Enable', async t => {
+// Turn on, as the agents' own settings show, unless the same Turn on clears that switch too.
+test('a library switch names the skills it reaches in other packs, and a switch saved in another pack keeps a copy off after Turn on', async t => {
   const { dir, doc, button, nav, tick } = await setup(t);
+  await showDetails(doc);
   const claudeOff = () => JSON.parse(fs.readFileSync(path.join(dir, 'claude', 'settings.json'), 'utf8')).skillOverrides?.tdd;
   const grokDisabled = () => /^disabled = \[[^\]]*"tdd"/m.test(fs.readFileSync(path.join(dir, 'grok', 'config.toml'), 'utf8'));
-  nav('installed');
-  const card = (pack: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${pack}:skills/tdd"]`)!;
+  await nav('installed');
+  const card = (pack: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${pack}:skills/tdd"]`)!;
   const toolbar = () => doc.querySelector('.batch-toolbar')?.textContent ?? '';
-  const batch = async (packs: string | string[], action: 'Enable' | 'Disable') => {
+  const batch = async (packs: string | string[], action: 'Turn on' | 'Turn off') => {
     for (const pack of [packs].flat()) card(pack).querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
     const note = toolbar();
     [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === action)!.click(); await tick();
-    button('Clear').click();
+    button('Done').click();
     return note;
   };
   for (const [pack, other] of [['matt', 'pstack'], ['pstack', 'matt']]) {
     assert.match(card(pack).textContent!, /Also in 1 other pack/);
     assert.ok(card(pack).querySelector(`[aria-label="Toggle tdd, also tdd in ${other} for Claude, Antigravity and ${GROK}"]`), `the ${pack} switch names tdd in ${other}`);
   }
-  assert.doesNotMatch(doc.querySelector('.skill-card[data-skill-key="matt:skills/grill-with-docs"]')!.textContent!, /other pack/);
+  assert.doesNotMatch(doc.querySelector('[data-skill-key="matt:skills/grill-with-docs"]')!.textContent!, /other pack/);
 
   await chooseFilter(doc, 'Filter by agent', 'claude');
-  assert.match(await batch('pstack', 'Disable'), /Also switches 1 other skill for Claude, which switch by skill name or folder\./);
+  assert.match(await batch('pstack', 'Turn off'), /Also switches 1 other skill for Claude, which switch by skill name or folder\./);
   assert.equal(claudeOff(), 'off');
   assert.match(card('matt').textContent!, /Claude off/);
   assert.equal(card('matt').querySelector('[title^="Off by the switch of"]')?.getAttribute('title'), 'Off by the switch of tdd in pstack: switching tdd on here leaves it off for Claude');
-  [...card('matt').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
-  button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, 'Claude stays off while pstack switches tdd off: switching tdd on here leaves it off.');
-  button('Close inspector').click(); await tick();
-  assert.match(await batch('matt', 'Enable'), /1 selected skill stays off for Claude after Enable: a switch saved for another skill keeps it off\./);
+  await openItem(doc, card('matt'));
+  await openPart(doc, 'agents');
+  assert.equal(agentLine(doc, 'claude'), 'Off · Off by the switch of tdd in pstack: switching tdd on here leaves it off for Claude');
+  button('Close panel').click(); await tick();
+  assert.match(await batch('matt', 'Turn on'), /1 selected skill stays off for Claude after Turn on: a switch saved for another skill keeps it off\./);
   assert.equal(claudeOff(), 'off', "pstack's switch keeps tdd off in Claude's settings");
   assert.match(card('matt').textContent!, /Claude off/);
-  // With both packs' switches saved off and both selected, Enable clears both, so nothing is left to keep tdd off.
-  await batch('matt', 'Disable');
-  const both = await batch(['matt', 'pstack'], 'Enable');
+  // With both packs' switches saved off and both selected, Turn on clears both, so nothing is left to keep tdd off.
+  await batch('matt', 'Turn off');
+  const both = await batch(['matt', 'pstack'], 'Turn on');
   assert.doesNotMatch(both, /stays? off/, `the toolbar promised a copy stays off: ${both}`);
   assert.equal(claudeOff(), undefined);
   assert.doesNotMatch(card('matt').textContent!, /Claude off/);
   assert.doesNotMatch(card('pstack').textContent!, /Claude off/);
 
   await chooseFilter(doc, 'Filter by agent', 'grok');
-  await batch('matt', 'Disable');
+  await batch('matt', 'Turn off');
   assert.equal(grokDisabled(), true, "Grok's settings switch tdd off by name");
   assert.match(card('pstack').textContent!, new RegExp(`${GROK} off`));
 });
 
 // An installed Antigravity skill's switch writes Antigravity's settings by its folder's name, as a library switch does, so it
-// holds matt's tdd off for Antigravity. A batch that selects both clears the installed folder's switch in the same Enable, so
-// it promises nothing stays off and counts the installed tdd as selected, not as another skill it reaches.
-test('a batch Enable that also selects the installed skill holding a library skill off says nothing stays off', async t => {
+// holds matt's tdd off for Antigravity. A batch that selects both clears the installed folder's switch in the same Turn on,
+// so it promises nothing stays off and counts the installed tdd as selected, not as another skill it reaches.
+test('a batch Turn on that also selects the installed skill holding a library skill off says nothing stays off', async t => {
   const { dir, doc, button, nav, until, tick, refresh } = await setup(t, undefined, dir => {
     const root = path.join(dir, 'gemini', 'skills');
     fs.mkdirSync(path.join(root, 'tdd'), { recursive: true });
@@ -497,32 +486,33 @@ test('a batch Enable that also selects the installed skill holding a library ski
     } };
   });
   const excluded = () => (JSON.parse(fs.readFileSync(path.join(dir, 'gemini', 'skills.json'), 'utf8')).exclude as string[]).includes('tdd');
-  refresh();
+  await refresh();
   await until('Refresh finished', () => doc.querySelector('#app[aria-busy=false]'));
-  nav('installed');
-  await until('the installed tdd is listed', () => doc.querySelector('.skill-card[data-skill-key="installed:gemini:tdd"]'));
-  const card = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!;
+  await showDetails(doc);
+  await nav('installed');
+  await until('the installed tdd is listed', () => doc.querySelector('[data-skill-key="installed:gemini:tdd"]'));
+  const card = (key: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${key}"]`)!;
   const select = (keys: string[]) => {
     for (const key of keys) card(key).querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
     return doc.querySelector('.batch-toolbar')!.textContent!;
   };
-  const press = async (action: 'Enable' | 'Disable') => {
+  const press = async (action: 'Turn on' | 'Turn off') => {
     [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === action)!.click(); await tick();
-    button('Clear').click();
+    button('Done').click();
   };
   await chooseFilter(doc, 'Filter by agent', 'antigravity');
   select(['installed:gemini:tdd']);
-  await press('Disable');
+  await press('Turn off');
   assert.equal(excluded(), true);
   assert.match(card('matt:skills/tdd').textContent!, /Antigravity off/);
   const alone = select(['matt:skills/tdd']);
-  assert.match(alone, /1 selected skill stays off for Antigravity after Enable: a switch saved for another skill keeps it off\./, alone);
-  button('Clear').click();
+  assert.match(alone, /1 selected skill stays off for Antigravity after Turn on: a switch saved for another skill keeps it off\./, alone);
+  button('Done').click();
   const both = select(['installed:gemini:tdd', 'matt:skills/tdd']);
   assert.doesNotMatch(both, /stays? off/, `the toolbar promised tdd stays off: ${both}`);
   // The installed tdd is selected, so of the skills matt's tdd reaches only pstack's tdd is another.
   assert.match(both, /Also switches 1 other skill for Antigravity, which switch by skill name or folder\./, both);
-  await press('Enable');
+  await press('Turn on');
   assert.equal(excluded(), false, "Antigravity's settings no longer switch tdd off");
   assert.doesNotMatch(card('matt:skills/tdd').textContent!, /Antigravity off/);
 });
@@ -530,7 +520,7 @@ test('a batch Enable that also selects the installed skill holding a library ski
 // Intent: README.md says that while a profile that is on holds a skill, switching off your own copy leaves Claude Code with
 // the profile's, so the Library shows the library skill on there and names no switch as holding it off.
 test('a library skill a profile gives Claude Code reads on there while only the own copy of its name is switched off', async t => {
-  const { dir, requests, doc, button, nav, row, until, refresh } = await setup(t, undefined, dir => {
+  const { dir, requests, doc, button, nav, until, refresh } = await setup(t, undefined, dir => {
     const homes = { ...defaultHomes(path.join(dir, 'home')), packdeck: path.join(dir, 'packdeck') };
     fs.mkdirSync(homes.codex, { recursive: true });
     fs.mkdirSync(path.join(homes.claude, 'skills', 'tdd'), { recursive: true });
@@ -540,10 +530,11 @@ test('a library skill a profile gives Claude Code reads on there while only the 
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
   requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
-  refresh();
-  nav('installed');
+  await refresh();
+  await showDetails(doc);
+  await nav('installed');
   const idle = (what: string, ready: () => unknown) => until(what, () => doc.querySelector('#app[aria-busy=false]') && ready());
-  const card = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!;
+  const card = (key: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${key}"]`)!;
   const library = () => card('matt:skills/tdd').textContent!;
   await idle('both tdd skills are listed', () => card('installed:claude:tdd') && card('matt:skills/tdd'));
   card('installed:claude:tdd').querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
@@ -559,27 +550,20 @@ test('a library skill a profile gives Claude Code reads on there while only the 
   await chooseFilter(doc, 'Filter by status', 'all');
   card('matt:skills/tdd').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   assert.doesNotMatch(doc.querySelector('.batch-toolbar')!.textContent!, /stays? off/);
-  button('Clear').click();
+  button('Done').click();
   await chooseFilter(doc, 'Filter by agent', 'all');
-  card('matt:skills/tdd').querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
-  await idle("the skill's panel", () => doc.querySelector('.inspector-drawer'));
-  button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, 'No Packdeck switch: profiles decide');
-  assert.ok(!doc.querySelector('.inspector-switch-notes'), 'no switch is named as holding it off');
-  button('Close inspector').click();
-  nav('library');
-  await chooseFilter(doc, 'Filter packs', 'overrides');
-  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(node => node.textContent).filter(name => name === 'matt'), [], 'Overrides does not list its pack');
-  await chooseFilter(doc, 'Filter packs', 'all');
+  await openItem(doc, card('matt:skills/tdd'));
+  await openPart(doc, 'agents');
+  assert.equal(switchReason(doc), 'No Packdeck switch: profiles decide');
+  assert.equal(agentLine(doc, 'claude'), 'On');
+  await closePanel(doc);
+  await nav('library');
+  assert.match(doc.querySelector('[data-pack-heading="matt"]')!.nextElementSibling!.textContent!, /1 active · 2\/2 in library$/, 'the pack counts tdd as in the library');
 
   // Its own switch still takes it from Claude Code, and since every agent had it, Undo is offered.
-  row('matt').click();
-  const line = () => [...doc.querySelectorAll('tr')].find(node => node.querySelector('button')?.textContent === 'tdd')!;
-  await idle("matt's tdd row", line);
-  assert.doesNotMatch(line().textContent!, /agents? off/);
-  line().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
-  await idle('the library skill is off', () => line().querySelector('button[role="switch"][aria-checked="false"]'));
-  assert.match(line().textContent!, /Excluded/);
+  card('matt:skills/tdd').querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  await idle('the library skill is off', () => card('matt:skills/tdd').querySelector('button[role="switch"][aria-checked="false"]'));
+  assert.match(library(), /Excluded/);
   assert.equal(requests['packdeck.snapshot']().skillsLoaded.claude?.includes('tdd'), false);
   assert.equal(doc.querySelector('[data-testid="undo-message"]')?.textContent, 'tdd is offUndo');
 });
@@ -604,12 +588,12 @@ test('a batch names only the agents that reach the copies it does not select', a
   fs.mkdirSync(path.join(kit, 'lint-first'), { recursive: true });
   fs.writeFileSync(path.join(kit, 'lint-first', 'SKILL.md'), '---\nname: lint-first\ndescription: Runs the linter before anything else.\n---\n');
   const added = requests['packdeck.add']({ source: kit, folders: [] });
-  refresh();
+  await refresh();
   await until('Refresh finished', () => doc.querySelector('#app[aria-busy=false]'));
-  nav('installed');
+  await nav('installed');
   await until('both installed folders and the kit skill are listed', () =>
-    doc.querySelector('.skill-card[data-skill-key="installed:shared:other"]') && doc.querySelector(`.skill-card[data-skill-key="${added.id}:lint-first"]`));
-  const select = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+    doc.querySelector('[data-skill-key="installed:shared:other"]') && doc.querySelector(`[data-skill-key="${added.id}:lint-first"]`));
+  const select = (key: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${key}"]`)!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   const toolbar = () => doc.querySelector('.batch-toolbar')!.textContent!;
   select(`${added.id}:lint-first`);
   assert.match(toolbar(), /Also switches 2 other skills for Claude and Antigravity, which switch by skill name or folder\./, toolbar());
@@ -629,9 +613,9 @@ test('a library switch names a skill it reaches by folder by its own name, and a
   }
   const added = requests['packdeck.add']({ source: kit, folders: [] });
   const excluded = () => JSON.parse(fs.readFileSync(path.join(dir, 'gemini', 'skills.json'), 'utf8')).exclude as string[];
-  refresh(); await tick();
-  nav('installed');
-  const card = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!;
+  await refresh(); await tick(); await showDetails(doc);
+  await nav('installed');
+  const card = (key: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${key}"]`)!;
   const tdd = card('matt:skills/tdd'), testDriven = card(`${added.id}:tdd`);
   assert.match(tdd.textContent!, /Also in 2 other packs/);
   assert.ok(tdd.querySelector(`[aria-label="Toggle tdd, also 3 other skills for Claude, Antigravity and ${GROK}"]`), 'the switch counts the three skills it reaches');
@@ -645,16 +629,16 @@ test('a library switch names a skill it reaches by folder by its own name, and a
   card(`${added.id}:other`).querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   const note = doc.querySelector('.batch-toolbar')!.textContent!;
   assert.match(note, /Also switches 2 other skills for Antigravity, which switch by skill name or folder\./, note);
-  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Disable')!.click(); await tick();
-  button('Clear').click();
+  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Turn off')!.click(); await tick();
+  button('Done').click();
   await chooseFilter(doc, 'Filter by agent', 'all');
   assert.ok(excluded().includes('tdd'), "Antigravity's settings exclude the folder named tdd");
   assert.match(card(`${added.id}:tdd`).textContent!, /Antigravity off/);
   assert.equal(card(`${added.id}:tdd`).querySelector('[title^="Off by the switch of"]')?.getAttribute('title'), 'Off by the switch of tdd in matt: switching test-driven on here leaves it off for Antigravity');
-  [...card(`${added.id}:tdd`).querySelectorAll('button')].find(node => node.textContent?.trim() === 'test-driven')!.click(); await tick();
-  button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, 'Antigravity stays off while matt switches tdd off: switching test-driven on here leaves it off.');
-  button('Close inspector').click(); await tick();
+  await openItem(doc, card(`${added.id}:tdd`));
+  await openPart(doc, 'agents');
+  assert.equal(agentLine(doc, 'antigravity'), 'Off · Off by the switch of tdd in matt: switching test-driven on here leaves it off for Antigravity');
+  button('Close panel').click(); await tick();
 });
 
 // While a folder Grok reads holds a skill of its own named tdd, the engine leaves a library switch off for Grok
@@ -672,24 +656,25 @@ const grokCollision = (disabled: string) => (dir: string) => {
   } };
 };
 
-test('a library Grok switch the engine holds shows Grok off while Grok settings already switch the name off, and Enable leaves an entry it did not write', async t => {
+test('a library Grok switch the engine holds shows Grok off while Grok settings already switch the name off, and Turn on leaves an entry it did not write', async t => {
   const { dir, doc, button, nav, tick, type, until, refresh } = await setup(t, undefined, grokCollision('\n[skills]\ndisabled = ["tdd"]\n'));
   const grokDisabled = () => /^disabled = \[[^\]]*"tdd"/m.test(fs.readFileSync(path.join(dir, 'grok', 'config.toml'), 'utf8'));
-  refresh();
+  await refresh();
   await until('Refresh finished', () => doc.querySelector('#app[aria-busy=false]'));
-  nav('installed');
-  await until('the Grok skill is listed', () => doc.querySelector('.skill-card[data-skill-key="installed:grok:tdd"]'));
-  const card = (pack: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${pack}:skills/tdd"]`)!;
-  const batch = async (action: 'Enable' | 'Disable') => {
+  await showDetails(doc);
+  await nav('installed');
+  await until('the Grok skill is listed', () => doc.querySelector('[data-skill-key="installed:grok:tdd"]'));
+  const card = (pack: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${pack}:skills/tdd"]`)!;
+  const batch = async (action: 'Turn on' | 'Turn off') => {
     await chooseFilter(doc, 'Filter by agent', 'grok');
     card('matt').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
     const note = doc.querySelector('.batch-toolbar')!.textContent!;
     [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === action)!.click(); await tick();
-    button('Clear').click();
+    button('Done').click();
     await chooseFilter(doc, 'Filter by agent', 'all');
     return note;
   };
-  await batch('Disable');
+  await batch('Turn off');
   assert.equal(grokDisabled(), true, "Grok's own entry switches tdd off");
   for (const pack of ['matt', 'pstack']) {
     assert.match(card(pack).textContent!, new RegExp(`${GROK} external off`));
@@ -699,16 +684,16 @@ test('a library Grok switch the engine holds shows Grok off while Grok settings 
   await chooseFilter(doc, 'Filter by status', 'off');
   assert.ok(card('matt') && card('pstack'), 'Status Off lists both copies, as Grok runs neither');
   await chooseFilter(doc, 'Filter by status', 'all');
-  [...card('matt').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
-  button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, `Off for ${GROK}. Profiles decide for other agents.`);
-  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, `${GROK} stays off: its own settings switch tdd off, and switching it on here leaves them as they are.`);
-  button('Close inspector').click(); await tick();
-  const note = await batch('Enable');
-  assert.match(note, new RegExp(`1 selected skill stays off for ${GROK} after Enable: entries in ~/\\.grok/config\\.toml keep it off\\.`), note);
+  await openItem(doc, card('matt'));
+  await openPart(doc, 'agents');
+  assert.equal(switchReason(doc), 'Off for Grok. Profiles decide for other agents.');
+  assert.equal(agentLine(doc, 'grok'), "Off in the agent's settings · Off in Grok's own settings, which Packdeck leaves as they are: switching tdd on here leaves it off");
+  button('Close panel').click(); await tick();
+  const note = await batch('Turn on');
+  assert.match(note, /1 selected skill stays off for Grok after Turn on: Grok's own settings keep it off\./, note);
   assert.doesNotMatch(note, /Also switches/, note);
-  assert.equal(grokDisabled(), true, 'Enable leaves the entry Packdeck did not write');
-  assert.match(card('matt').textContent!, new RegExp(`${GROK} external off`));
+  assert.equal(grokDisabled(), true, 'Turn on leaves the entry Packdeck did not write');
+  assert.match(card('matt').textContent!, /Grok external off/);
   // The main switch asks every agent to switch tdd off; Grok's settings already have it off, so nothing runs it.
   card('matt').querySelector<HTMLButtonElement>('button[role="switch"]')!.click(); await tick();
   button('Search or ask').click();
@@ -719,29 +704,30 @@ test('a library Grok switch the engine holds shows Grok off while Grok settings 
   assert.doesNotMatch(found!.textContent!, /kept on/, 'the palette does not say Grok runs it');
 });
 
-test('a library Grok switch Packdeck wrote before another Grok folder held the name shows Grok off, and Enable takes the entry out', async t => {
+test('a library Grok switch Packdeck wrote before another Grok folder held the name shows Grok off, and Turn on takes the entry out', async t => {
   const { dir, doc, button, nav, tick, until, refresh } = await setup(t, undefined, dir => {
     const held = grokCollision('')(dir);
     fs.rmSync(path.join(dir, 'grok', 'skills', 'tdd'), { recursive: true });
     return held;
   });
   const grokDisabled = () => /^disabled = \[[^\]]*"tdd"/m.test(fs.readFileSync(path.join(dir, 'grok', 'config.toml'), 'utf8'));
-  nav('installed');
-  const card = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!;
-  const batch = async (action: 'Enable' | 'Disable') => {
+  await showDetails(doc);
+  await nav('installed');
+  const card = (key: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${key}"]`)!;
+  const batch = async (action: 'Turn on' | 'Turn off') => {
     await chooseFilter(doc, 'Filter by agent', 'grok');
     card('matt:skills/tdd').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
     const note = doc.querySelector('.batch-toolbar')!.textContent!;
     [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === action)!.click(); await tick();
-    button('Clear').click();
+    button('Done').click();
     await chooseFilter(doc, 'Filter by agent', 'all');
     return note;
   };
-  await batch('Disable');
+  await batch('Turn off');
   assert.equal(grokDisabled(), true, 'with no other tdd for Grok, Packdeck writes the entry');
   fs.mkdirSync(path.join(dir, 'grok', 'skills', 'tdd'));
   fs.writeFileSync(path.join(dir, 'grok', 'skills', 'tdd', 'SKILL.md'), '---\nname: tdd\ndescription: A tdd skill of its own, not from Packdeck.\n---\n');
-  refresh();
+  await refresh();
   await until('the Grok skill is listed', () => card('installed:grok:tdd'));
   for (const pack of ['matt', 'pstack']) {
     assert.match(card(`${pack}:skills/tdd`).textContent!, new RegExp(`${GROK} off`));
@@ -750,16 +736,16 @@ test('a library Grok switch Packdeck wrote before another Grok folder held the n
   assert.equal(card('matt:skills/tdd').querySelector('[title^="Off by an entry"]')?.getAttribute('title'), `Off by an entry Packdeck wrote in ${GROK}'s settings, which switching tdd on here takes out`);
   // Switching pstack's tdd off is held for Grok, so its switch reaches matt's tdd for Claude and Antigravity only.
   assert.ok(card('pstack:skills/tdd').querySelector('[aria-label="Toggle tdd, also tdd in matt for Claude and Antigravity"]'), 'the switch off names no Grok skill');
-  [...card('matt:skills/tdd').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
-  button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, `Off for ${GROK} by an entry Packdeck wrote in its settings, which switching tdd on here takes out.`);
-  button('Close inspector').click(); await tick();
-  const note = await batch('Enable');
-  assert.match(note, new RegExp(`Also switches 2 other skills for ${GROK}, which switch by skill name or folder\\.`), note);
+  await openItem(doc, card('matt:skills/tdd'));
+  await openPart(doc, 'agents');
+  assert.equal(agentLine(doc, 'grok'), "Off · Off by an entry Packdeck wrote in Grok's settings, which switching tdd on here takes out");
+  button('Close panel').click(); await tick();
+  const note = await batch('Turn on');
+  assert.match(note, /Also switches 2 other skills for Grok, which switch by skill name or folder\./, note);
   assert.doesNotMatch(note, /stays? off/, note);
-  assert.equal(grokDisabled(), false, 'Enable takes out the entry Packdeck wrote');
-  assert.doesNotMatch(card('matt:skills/tdd').textContent!, new RegExp(`${GROK} off|kept on`));
-  assert.doesNotMatch(card('installed:grok:tdd').textContent!, new RegExp(`${GROK} (external )?off`));
+  assert.equal(grokDisabled(), false, 'Turn on takes out the entry Packdeck wrote');
+  assert.doesNotMatch(card('matt:skills/tdd').textContent!, /Grok off|kept on/);
+  assert.doesNotMatch(card('installed:grok:tdd').textContent!, /Grok (external )?off/);
 });
 
 // Grok switches skills by name, so while a folder Grok reads holds a skill of its own named tdd, the engine leaves a
@@ -776,16 +762,17 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
     } };
   });
   const grokConfig = () => fs.readFileSync(path.join(dir, 'grok', 'config.toml'), 'utf8');
-  refresh();
+  await refresh();
   await until('Refresh finished', () => doc.querySelector('#app[aria-busy=false]'));
-  nav('installed');
-  await until('the Grok skill is listed', () => doc.querySelector('.skill-card[data-skill-key="installed:grok:tdd"]'));
-  const card = (pack: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${pack}:skills/tdd"]`)!;
+  await showDetails(doc);
+  await nav('installed');
+  await until('the Grok skill is listed', () => doc.querySelector('[data-skill-key="installed:grok:tdd"]'));
+  const card = (pack: string) => doc.querySelector<HTMLElement>(`[data-skill-key="${pack}:skills/tdd"]`)!;
   assert.ok(card('matt').querySelector('[aria-label="Toggle tdd, also tdd in pstack for Claude and Antigravity"]'), 'Grok is not named: its switch would be kept');
   await chooseFilter(doc, 'Filter by agent', 'grok');
   card('matt').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
-  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Disable')!.click(); await tick();
-  button('Clear').click();
+  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Turn off')!.click(); await tick();
+  button('Done').click();
   await chooseFilter(doc, 'Filter by agent', 'all');
   assert.doesNotMatch(grokConfig(), /"tdd"/, "Grok's settings leave tdd on");
   for (const pack of ['matt', 'pstack']) {
@@ -796,16 +783,11 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   await chooseFilter(doc, 'Filter by status', 'off');
   assert.ok(!card('matt') && !card('pstack'), 'Status Off lists neither copy, as Grok runs both');
   await chooseFilter(doc, 'Filter by status', 'all');
-  [...card('matt').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
-  button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, `Packdeck switched it off, but ${GROK} still has tdd`);
-  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, `Kept on for ${GROK}: another skill named tdd is in a folder ${GROK} reads, and ${GROK} switches by name.`);
-  button('Close inspector').click(); await tick();
-  // No switch is saved for pstack's tdd, and matt's reaches it by name.
-  [...card('pstack').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
-  button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, `Packdeck switched it off, but ${GROK} still has tdd`);
-  button('Close inspector').click(); await tick();
+  await openItem(doc, card('matt'));
+  await openPart(doc, 'agents');
+  assert.equal(switchReason(doc), "Packdeck's switch is not applied: profiles decide");
+  assert.match(agentLine(doc, 'grok')!, /^Kept on: another skill named tdd is in a folder Grok reads/);
+  button('Close panel').click(); await tick();
   // The main switch asks every agent to switch tdd off; Grok keeps it, so the card counts Grok on and the switch shows
   // Packdeck's own request, off.
   card('matt').querySelector<HTMLButtonElement>('button[role="switch"]')!.click(); await tick();
@@ -833,11 +815,11 @@ test('the batch toolbar names a shared folder instead of one agent when switchin
       skillRoots: [{ id: 'claude', path: root, harnesses: ['claude', 'kimi'], configHarnesses: ['claude'] }],
     } };
   });
-  refresh();
+  await refresh();
   await until('Refresh finished', () => doc.querySelector('#app[aria-busy=false]'));
-  nav('installed');
-  await until('the shared skill is listed', () => doc.querySelector('.skill-card[data-skill-key="installed:claude:commit-message"]'));
-  const card = () => doc.querySelector<HTMLElement>('.skill-card[data-skill-key="installed:claude:commit-message"]')!;
+  await nav('installed');
+  await until('the shared skill is listed', () => doc.querySelector('[data-skill-key="installed:claude:commit-message"]'));
+  const card = () => doc.querySelector<HTMLElement>('[data-skill-key="installed:claude:commit-message"]')!;
   card().querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   const toolbar = () => doc.querySelector('.batch-toolbar')!.textContent!;
   const warning = '1 selected skill is in a shared folder: switching moves the folder for every agent that reads it.';
@@ -847,172 +829,172 @@ test('the batch toolbar names a shared folder instead of one agent when switchin
   await chooseFilter(doc, 'Filter by agent', 'kimi');
   assert.doesNotMatch(toolbar(), /Kimi only/);
   assert.ok(toolbar().includes(warning));
-  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Disable')!.click();
+  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Turn off')!.click();
   const mainSwitch = () => card().querySelector('button[role="switch"]')!.getAttribute('aria-checked');
   const folder = path.join(dir, 'claude', 'skills', 'commit-message');
   await until('the skill shows off', () => mainSwitch() === 'false');
   assert.equal(fs.existsSync(folder), false, 'the folder moved away for Claude too');
-  assert.ok(toolbar().includes(warning), 'Enable would move the folder back for Claude too');
-  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Enable')!.click();
+  assert.ok(toolbar().includes(warning), 'Turn on would move the folder back for Claude too');
+  [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === 'Turn on')!.click();
   await until('the skill shows on', () => mainSwitch() === 'true');
   assert.ok(fs.existsSync(folder));
   await tick();
 });
 
-// A clipboard write can finish after the inspector moved on; its result belongs to the file it copied.
-test('a Copy that finishes after the inspector moved to another skill shows its result on neither skill', async t => {
-  const { dom, doc, button, nav, row, tick } = await setup(t);
+const copied = (doc: Document) => [...itemPanel(doc)?.querySelectorAll('button') ?? []].some(node => node.textContent === 'Copied');
+
+// A clipboard write can finish after the panel moved on; its result belongs to the file it copied.
+test('a Copy that finishes after the panel moved to another skill shows its result on neither skill', async t => {
+  const { dom, doc, button, nav, tick, until } = await setup(t);
   const writes: Array<{ text: string; finish: () => void; fail: () => void }> = [];
   Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: {
     writeText: (text: string) => new Promise<void>((resolve, reject) => { writes.push({ text, finish: resolve, fail: () => reject(new Error('denied')) }); }),
   } });
   const alert = () => [...doc.querySelectorAll('[role=alert]')].some(node => node.textContent?.includes('Couldn’t copy'));
-  const open = async (skill: string) => { button(skill).click(); for (let i = 0; i < 3; i++) await tick(); };
-  nav('library'); row('matt').click(); await tick();
+  const open = async (skill: string) => { await openItem(doc, skillRow(doc, `matt:skills/${skill}`)); await openPart(doc, 'files'); for (let i = 0; i < 3; i++) await tick(); };
+  await nav('library');
   await open('tdd');
   button('Copy').click(); await tick();
-  button('Close inspector').click(); await tick();
+  button('Close panel').click(); await tick();
   await open('grill-with-docs');
   writes[0]!.finish(); for (let i = 0; i < 3; i++) await tick();
   assert.equal(doc.body.textContent!.includes('Copied'), false);
   assert.ok(button('Copy'));
   button('Copy').click(); await tick();
-  button('Close inspector').click(); await tick();
+  button('Close panel').click(); await tick();
   await open('tdd');
   writes[1]!.fail(); for (let i = 0; i < 3; i++) await tick();
   assert.equal(alert(), false);
   button('Copy').click(); await tick();
   writes[2]!.finish(); for (let i = 0; i < 3; i++) await tick();
-  assert.ok(button('Copied'), 'a Copy that finishes on its own file shows Copied');
+  await until('a Copy that finishes on its own file shows Copied', () => copied(doc));
   assert.match(writes[2]!.text, /^---\nname: tdd/);
 });
 
 // Only the latest Copy shows a result, so an earlier Copy that finishes later cannot replace it, on its own file or on
-// the file the inspector moved to; and a Copy belongs to the visit it was made on, so leaving the file and coming back
+// the file the panel moved to; and a Copy belongs to the visit it was made on, so leaving the file and coming back
 // before the write finishes shows nothing from it.
 test('an earlier Copy that finishes after a later one leaves the later result shown', async t => {
-  const { dom, doc, button, nav, row, tick } = await setup(t);
+  const { dom, doc, button, nav, tick, until } = await setup(t);
   const writes: Array<{ finish: () => void; fail: () => void }> = [];
   Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: {
     writeText: () => new Promise<void>((resolve, reject) => { writes.push({ finish: resolve, fail: () => reject(new Error('denied')) }); }),
   } });
   const alert = () => [...doc.querySelectorAll('[role=alert]')].some(node => node.textContent?.includes('Couldn’t copy'));
   const settle = async () => { for (let i = 0; i < 3; i++) await tick(); };
-  const open = async (skill: string) => { button(skill).click(); await settle(); };
-  nav('library'); row('matt').click(); await tick();
+  const open = async (skill: string) => { await openItem(doc, skillRow(doc, `matt:skills/${skill}`)); await openPart(doc, 'files'); await settle(); };
+  await nav('library');
   await open('tdd');
   button('Copy').click(); await tick();
   button('Copy').click(); await tick();
-  writes[1]!.finish(); await settle();
-  assert.ok(button('Copied'));
+  writes[1]!.finish(); await until('the later Copy shows Copied', () => copied(doc));
   writes[0]!.fail(); await settle();
   assert.equal(alert(), false, 'the earlier Copy of the same file shows no failure');
   assert.ok(button('Copied'), 'the later Copy still shows Copied');
-  button('Close inspector').click(); await tick();
+  button('Close panel').click(); await tick();
   await open('grill-with-docs');
   button('Copy').click(); await tick();
-  button('Close inspector').click(); await tick();
+  button('Close panel').click(); await tick();
   await open('tdd');
   button('Copy').click(); await tick();
-  writes[3]!.finish(); await settle();
-  assert.ok(button('Copied'));
+  writes[3]!.finish(); await until('the Copy on this file shows Copied', () => copied(doc));
   writes[2]!.fail(); await settle();
   assert.equal(alert(), false, 'a Copy of another skill that fails later shows nothing here');
   assert.ok(button('Copied'), 'a Copy of another skill that fails later leaves Copied');
-  const files = () => [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer button')].find(node => node.textContent?.startsWith('Files'))!;
   const leaveAndReturn = async () => {
-    files().click(); await tick();
     button('settings.json').click(); await settle();
-    files().click(); await tick();
     button('SKILL.md').click(); await settle();
   };
   const shown = () => doc.body.textContent!.includes('Copied');
-  button('Dismiss notice').click(); await tick();
   await leaveAndReturn();
   assert.equal(shown(), false);
   button('Copy').click(); await tick();
   await leaveAndReturn();
   writes[4]!.finish(); await settle();
-  assert.equal(shown(), false, 'a Copy that finishes after the file was left and shown again shows Copied on neither the button nor the notice');
+  assert.equal(shown(), false, 'a Copy that finishes after the file was left and shown again shows Copied nowhere');
   button('Copy').click(); await tick();
   await leaveAndReturn();
   writes[5]!.fail(); await settle();
   assert.equal(alert(), false, 'a Copy that fails after the file was left and shown again shows no failure');
   button('Copy').click(); await tick();
-  writes[6]!.finish(); await settle();
-  assert.ok(button('Copied'), 'a Copy on the current visit shows Copied');
-  assert.ok(doc.querySelector('#messages')!.textContent!.includes('Copied'), 'and the notice says Copied');
+  writes[6]!.finish(); await until('a Copy on the current visit shows Copied', () => copied(doc));
 });
 
 // Skill authors write long descriptions as YAML > or | blocks; the row shows the text, never the block marker.
 test('library rows read folded and literal descriptions', async t => {
-  const { dir, doc, nav, row, tick } = await setup(t);
+  const { dir, doc, nav, until } = await setup(t);
   const set = (pack: string, skill: string, description: string) => { const file = libraryFile(dir, pack, path.join(skill, 'SKILL.md')); fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, description)); };
   set('matt', 'tdd', 'description: >-\n  Test-driven development.\n  Use when the user wants to build features test-first.');
   set('matt', 'grill-with-docs', 'description: |\n  Grill a plan against the docs.\n  Then write code.');
   set('pstack', 'blast-radius', 'description: > # what a change reaches\n  Map what a change reaches.');
-  nav('library'); row('matt').click(); await tick(); await tick(); await tick();
-  assert.equal(descriptionOf(doc, 'tdd'), 'Test-driven development. Use when the user wants to build features test-first.');
-  assert.equal(descriptionOf(doc, 'grill-with-docs'), 'Grill a plan against the docs.\nThen write code.');
-  row('pstack').click(); for (let i = 0; i < 8; i++) await tick();
-  assert.equal(descriptionOf(doc, 'blast-radius'), 'Map what a change reaches.');
+  await nav('library');
+  await until('the rows show what each says', () => lineOf(doc, 'pstack:skills/blast-radius') === 'Map what a change reaches.');
+  assert.equal(lineOf(doc, 'matt:skills/tdd'), 'Test-driven development. Use when the user wants to build features test-first.');
+  assert.equal(lineOf(doc, 'matt:skills/grill-with-docs'), 'Grill a plan against the docs.\nThen write code.');
 });
 
 // Refresh must show what SKILL.md says now, as the reader does.
 test('refresh shows a changed skill description', async t => {
-  const { dir, doc, nav, row, tick, refresh } = await setup(t);
-  nav('library'); row('matt').click(); await tick(); await tick();
-  assert.equal(descriptionOf(doc, 'tdd'), 'Test-driven development. Use when the user wants to build features or fix bugs test-first.');
+  const { dir, doc, nav, until, refresh } = await setup(t);
+  await nav('library');
+  await until('the row shows what the file says', () => lineOf(doc, 'matt:skills/tdd') === 'Test-driven development. Use when the user wants to build features or fix bugs test-first.');
   const file = libraryFile(dir, 'matt', path.join('tdd', 'SKILL.md'));
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/^description: .*$/m, 'description: Write the failing test first.'));
-  refresh(); await tick(); await tick(); await tick();
-  assert.equal(descriptionOf(doc, 'tdd'), 'Write the failing test first.');
+  await refresh();
+  await until('the row shows what the file says now', () => lineOf(doc, 'matt:skills/tdd') === 'Write the failing test first.');
 });
 
 // Description reads share the engine with foreground requests, so only rows on screen are read, and an arriving
 // description fills in its row without rebuilding the controls around it.
 test('library reads descriptions only for rows on screen and keeps the search box', async t => {
-  const reads: string[] = [];
-  const { doc, nav, tick, type } = await setup(t, (name, result, input) => { if (name === 'packdeck.read' && input.file === 'SKILL.md') reads.push(`${input.pack}/${input.skill}`); return result; });
-  nav('library');
+  const reads: string[] = []; let release = () => {};
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  t.after(release);
+  const { doc, nav, type, until } = await setup(t, async (name, result, input) => {
+    if (name === 'packdeck.read' && input.file === 'SKILL.md') { reads.push(`${input.pack}/${input.skill}`); await gate; }
+    return result;
+  });
+  await nav('library');
+  await until('the first row is being read', () => reads.length === 1);
   const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; search.focus(); type(search, 'blast');
   const box = doc.querySelector('input[type=search]');
-  for (let i = 0; i < 5; i++) await tick();
-  assert.deepEqual(reads.filter(read => read.startsWith('pstack/')), ['pstack/blast-radius']);
-  assert.ok(reads.filter(read => read.startsWith('matt/')).length <= 1, 'Leaving matt stops its reads');
-  assert.equal(descriptionOf(doc, 'blast-radius'), fs.readFileSync(path.join(fixtures, 'pstack', 'skills', 'blast-radius', 'SKILL.md'), 'utf8').match(/^description: (.*)$/m)![1]);
+  await waitForResults(doc);
+  release();
+  const said = fs.readFileSync(path.join(fixtures, 'pstack', 'skills', 'blast-radius', 'SKILL.md'), 'utf8').match(/^description: (.*)$/m)![1];
+  await until('the row left on screen says what its file says', () => lineOf(doc, 'pstack:skills/blast-radius') === said);
+  assert.deepEqual(reads.slice(1), ['pstack/blast-radius'], 'rows the search took away are not read');
   assert.ok(doc.querySelector('input[type=search]') === box, 'the search box keeps its element');
   assert.ok(doc.activeElement === box, 'focus stays on the search box');
 });
 
-// The reader's switch is Packdeck's own override; whether agents load the skill also depends on the profiles.
+// The panel's switch is Packdeck's own override; whether agents load the skill also depends on the profiles.
 test('reader labels the skill switch as Packdeck override', async t => {
-  const { doc, button, nav, row, tick } = await setup(t);
-  nav('library'); row('matt').click(); button('tdd').click(); await tick();
-  button('Agents & Security').click();
-  const label = () => doc.querySelector('.inspector-override-status')?.textContent;
-  assert.equal(label(), 'No Packdeck switch: profiles decide');
-  button(`Switch tdd, also tdd in pstack for Claude, Antigravity and ${GROK}`).click(); await tick(); await tick();
-  assert.equal(label(), 'Packdeck switched it off');
+  const { doc, button, nav, until } = await setup(t);
+  await nav('library'); await openItem(doc, skillRow(doc, 'matt:skills/tdd')); await openPart(doc, 'agents');
+  assert.equal(switchReason(doc), 'No Packdeck switch: profiles decide');
+  button('Switch tdd, also tdd in pstack for Claude, Antigravity and Grok').click();
+  await until('the panel says Packdeck switched it', () => switchReason(doc) === 'Packdeck switched it off');
 });
 
 // Selecting a row low in a long list, or opening a confirmation, redraws the panes; they stay where they were.
 test('panes keep their scroll position across redraws of the same view', async t => {
-  const { doc, button, nav, row, type } = await setup(t);
-  nav('library');
-  doc.querySelector('.rows')!.scrollTop = 140; doc.querySelector('.detail')!.scrollTop = 90;
-  row('pstack').click();
-  assert.equal(doc.querySelector('.rows')!.scrollTop, 140);
-  assert.equal(doc.querySelector('.detail')!.scrollTop, 0);
-  nav('settings'); doc.querySelector('.settings')!.scrollTop = 200;
+  const { doc, button, nav, type } = await setup(t);
+  const list = () => doc.querySelector('.library-list')!;
+  await nav('library');
+  list().scrollTop = 140;
+  skillRow(doc, 'pstack:skills/tdd')!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  assert.equal(list().scrollTop, 140, 'picking a row leaves the list where it was');
+  await openItem(doc, skillRow(doc, 'pstack:skills/tdd'));
+  assert.equal(list().scrollTop, 140, 'opening a row leaves the list where it was');
+  await nav('settings'); doc.querySelector('.settings')!.scrollTop = 200;
   button('Restore settings').click();
   assert.equal(doc.querySelector('.settings')!.scrollTop, 200);
-  nav('library');
-  assert.equal(doc.querySelector('.rows')!.scrollTop, 0);
+  await nav('library');
+  assert.equal(list().scrollTop, 0);
   // A new search shows other rows, so the list starts at the top.
-  doc.querySelector('.rows')!.scrollTop = 140;
-  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; type(search, 'tdd');
-  assert.equal(doc.querySelector('.rows')!.scrollTop, 0);
+  list().scrollTop = 140;
+  type(doc.querySelector<HTMLInputElement>('#skills-search')!, 'tdd'); await waitForResults(doc);
+  assert.equal(list().scrollTop, 0);
 });
 
 // Redraws while a description read is in flight must not read the same file twice.
@@ -1020,64 +1002,66 @@ test('library reads each description once across redraws during a read', async t
   const reads: string[] = []; let release = () => {};
   const gate = new Promise<void>(resolve => { release = resolve; });
   t.after(release);
-  const { nav, row, tick } = await setup(t, async (name, result, input) => {
+  const { nav, tick } = await setup(t, async (name, result, input) => {
     if (name === 'packdeck.read' && input.file === 'SKILL.md') { reads.push(`${input.pack}/${input.skill}`); if (reads.length === 1) await gate; }
     return result;
   });
-  nav('library'); row('matt').click(); await tick();
-  row('matt').click(); row('matt').click(); await tick();
+  await nav('library'); await tick();
+  await nav('installed'); await nav('library'); await tick();
   release(); for (let i = 0; i < 20; i++) await tick();
   assert.ok(reads.length > 1, 'More than one description was read');
   assert.equal(new Set(reads).size, reads.length, `Duplicate reads: ${reads.join(', ')}`);
 });
 
-// SCR-290's panel kept the pack it showed in place of one a search hid, so clearing the search stays on it and does
-// not bring back that pack's Remove confirmation.
-test('clearing a search keeps the pack shown while the chosen one was hidden', async t => {
-  const { doc, button, nav, row, type } = await setup(t);
-  nav('library'); row('matt').click(); button('Remove pack').click();
+const packHeadings = (doc: Document) => [...doc.querySelectorAll<HTMLElement>('[data-pack-heading]')].map(node => node.dataset.packHeading);
+
+test('a search keeps the headings of the packs it finds, and clearing it brings every pack back without a Remove question', async t => {
+  const { doc, button, nav, type, until } = await setup(t);
+  await nav('library'); await chooseMenu(doc, 'More for matt', 'Remove pack');
   assert.ok(button('Confirm remove'));
-  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
-  type(search, 'blast');
-  assert.equal(doc.querySelector('.detail h2')?.textContent, 'pstack');
-  type(search, '');
-  assert.equal(doc.querySelector('.detail h2')?.textContent, 'pstack');
-  assert.ok(![...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Confirm remove'), 'no Remove confirmation');
+  button('Cancel').click();
+  await until('the Remove question closes', () => !doc.querySelector('[role="dialog"]'));
+  const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
+  type(search, 'blast'); await waitForResults(doc);
+  assert.deepEqual(packHeadings(doc), ['pstack']);
+  type(search, ''); await waitForResults(doc);
+  assert.deepEqual(packHeadings(doc), ['matt', 'pstack']);
+  assert.ok(![...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Confirm remove'), 'no Remove question');
 });
 
-// The search stays editable while Refresh waits for its snapshot, and SCR-290 kept the pack it showed then too.
-test('clearing a search while Refresh waits keeps the pack shown', async t => {
-  const { doc, button, nav, row, tick, holdSnapshot, type, refresh } = await setup(t);
-  nav('library'); row('pstack').click();
+// The search stays editable while Refresh waits for its snapshot.
+test('a search typed and cleared while Refresh waits shows its own packs', async t => {
+  const { doc, nav, tick, holdSnapshot, type, refresh } = await setup(t);
+  await nav('library');
   const release = holdSnapshot();
-  refresh(); await tick();
-  const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
-  type(search, 'grill-with-docs');
-  assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
-  type(search, '');
+  await refresh(); await tick();
+  const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
+  type(search, 'grill-with-docs'); await waitForResults(doc);
+  assert.deepEqual(packHeadings(doc), ['matt']);
+  type(search, ''); await waitForResults(doc);
   release(); for (let i = 0; i < 5; i++) await tick();
-  assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
+  assert.deepEqual(packHeadings(doc), ['matt', 'pstack']);
 });
 
-test('the Library filter and Reader mode buttons are in the Tab order', async t => {
-  const { doc, button, nav, row, tick } = await setup(t);
-  const stops = (names: string[]) => names.map(name => button(name)).filter(node => node.tabIndex < 0 || node.disabled).map(node => node.textContent);
-  nav('library'); row('matt').click(); await tick();
-  const filter = doc.querySelector<HTMLSelectElement>('select[aria-label="Filter packs"]')!;
-  assert.ok(filter.tabIndex >= 0 && !filter.disabled);
-  assert.deepEqual([...filter.options].map(option => option.value), ['all', 'github', 'installed', 'overrides']);
-  button('tdd').click(); await tick();
-  assert.deepEqual(stops(['Rendered', 'Raw']), [], 'mode buttons taken out of the Tab order');
-  button('Raw').click(); await tick();
-  assert.equal(button('Raw').getAttribute('aria-selected'), 'true');
-  assert.ok(doc.querySelector('.doc-scroll pre.raw'), 'Raw shows the raw text');
+test('the Library filters and the parts of the panel are in the Tab order', async t => {
+  const { doc, nav } = await setup(t);
+  await nav('library');
+  await chooseFilter(doc, 'Filter by source', 'local');
+  const panel = await openItem(doc, skillRow(doc, 'matt:skills/tdd'));
+  const stops = [...doc.querySelectorAll<HTMLSelectElement>('[role="group"][aria-label="Filters"] select'), ...panel.querySelectorAll<HTMLButtonElement>('button')];
+  assert.ok(panel.querySelectorAll('[data-part] h3 button').length >= 4, 'the panel folds its parts');
+  assert.deepEqual(stops.filter(node => node.tabIndex < 0 || node.disabled).map(node => node.getAttribute('aria-label') ?? node.textContent), [], 'controls taken out of the Tab order');
+  await openPart(doc, 'files');
+  assert.match(doc.querySelector('[data-testid="raw-text"]')!.textContent!, /^---\nname: tdd/, 'Files and source shows the raw text');
 });
 
 // SCR-290's page had a sidebar, a top bar and the screen as separate landmarks for screen readers.
 test('the sidebar, top bar and screen are separate landmarks', async t => {
   const { doc, nav } = await setup(t);
   assert.ok(!doc.querySelector('header#top'), 'Home names itself and has no top bar');
-  nav('skills');
+  await nav('skills');
+  assert.ok(!doc.querySelector('header#top'), 'the Library names itself too');
+  await nav('settings');
   assert.ok(doc.querySelector('[role=complementary] nav[aria-label="Packdeck sections"]'), 'the sections sit in a complementary region');
   const top = doc.querySelector('header#top');
   assert.ok(top && !top.closest('main, aside, nav, section, article, [role=complementary], [role=main]'), 'the top bar is the page banner');
@@ -1094,8 +1078,8 @@ test('Ctrl+B is not taken by the sidebar', async t => {
 });
 
 // SCR-290's rule for the Library's background description reads, checked on every order of up to three of these
-// events after the Library opens on a pack with a read in flight: a read answers (R), Refresh starts and its snapshot
-// waits (F), that snapshot arrives (E), a search changes the rows (S), another pack on screen is picked (P). The rule: a read
+// events after the Library opens with a read in flight: a read answers (R), Refresh starts and its snapshot waits (F),
+// that snapshot arrives (E), a search changes the rows (S), another type is opened or left again (P). The rule: a read
 // starts only while no foreground request runs and only for a skill on screen, and once Refresh has started no
 // description read before it is ever shown.
 test('description reads follow the Library and never show a reply from before Refresh, in every order of three events', async t => {
@@ -1103,13 +1087,10 @@ test('description reads follow the Library and never show a reply from before Re
   const orders = steps.flatMap(a => steps.flatMap(b => steps.map(c => a + b + c)));
   assert.equal(orders.length, 125);
   let observe: Answer | undefined;
-  const { doc, button, nav, row, tick, holdSnapshot, type, refresh } = await setup(t, (name, result, input) => observe ? observe(name, result, input) : result);
-  const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
-  const onScreen = () => {
-    const pack = doc.querySelector('.detail h2')?.textContent;
-    return new Set([...doc.querySelectorAll('.detail .link')].map(node => `${pack}/${node.textContent}`));
-  };
-  nav('library');
+  const { doc, nav, tick, holdSnapshot, type, refresh } = await setup(t, (name, result, input) => observe ? observe(name, result, input) : result);
+  const settle = async () => { await waitForResults(doc); for (let i = 0; i < 5; i++) await tick(); };
+  const typeButton = (id: string) => doc.querySelector<HTMLButtonElement>(`[data-focus-key="hub-tab:${id}"]`)!;
+  await nav('library');
   // Never reuse a reply label: one leaking across orders must fail, too.
   let nextRead = 0;
   for (const order of orders) {
@@ -1124,43 +1105,33 @@ test('description reads follow the Library and never show a reply from before Re
         finishReads();
         await settle();
       });
-      // Refresh with no rows so the cache empties without starting a read.
-      // Showing matt again must start a real read just before the Refresh
-      // under test, as opening Library in a fresh window does.
+      // Refresh with no rows so what was read is forgotten without starting a read. Clearing the search then starts one,
+      // as opening the Library in a fresh window does.
+      typeButton('skills').click();
       const search = doc.querySelector<HTMLInputElement>('input[type=search]')!;
-      if (search.value) type(search, '');
-      row('matt').click();
-      type(search, 'no matching pack');
-      refresh(); await settle();
-      let opening = 0;
-      observe = (name, result, input) => {
-        if (name === 'packdeck.read' && input.file === 'SKILL.md') opening++;
-        return result;
-      };
-      type(search, '');
-      assert.equal(opening, 1, 'a description read starts before Refresh');
-      assert.equal(doc.querySelector('.detail h2')?.textContent, 'matt');
-      assert.equal(search.value, '');
+      type(search, 'no matching skill'); await settle();
+      await refresh(); await settle();
       observe = (name, result, input) => {
         if (name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
         if (doc.querySelector('#app')?.getAttribute('aria-busy') !== 'false') broken.push(`read of ${input.skill} started during a request`);
-        if (!onScreen().has(`${input.pack}/${input.skill}`)) broken.push(`read of ${input.pack}/${input.skill} started off screen`);
+        if (!doc.querySelector(`[data-skill-key^="${input.pack}:"][data-skill-key$="/${input.skill}"]`)) broken.push(`read of ${input.pack}/${input.skill} started off screen`);
         const n = nextRead++;
         epochOf.set(n, epoch);
         return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
       };
-      refresh(); await settle();
+      type(search, ''); await settle();
       assert.equal(waiting.length, 1, 'a description read is in flight');
       for (const step of order) {
         if (step === 'R') waiting.shift()?.();
-        if (step === 'F' && !button('Refresh').disabled) { release = holdSnapshot(); refresh(); epoch++; }
+        if (step === 'F' && !release) { release = holdSnapshot(); await refresh(); epoch++; }
         if (step === 'E') { release?.(); release = undefined; }
         if (step === 'S') { const search = doc.querySelector<HTMLInputElement>('input[type=search]')!; type(search, search.value ? '' : 'blast'); }
-        if (step === 'P') [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main:not([aria-current])')][0]?.click();
+        if (step === 'P') typeButton(typeButton('skills').getAttribute('aria-pressed') === 'true' ? 'hooks' : 'skills').click();
         await settle();
-        for (const node of doc.querySelectorAll('.detail td .sub')) {
-          const n = Number(node.textContent!.match(/^read-(\d+)$/)?.[1] ?? NaN);
-          if (epochOf.get(n) !== epoch) broken.push(`after ${step}: ${node.textContent} from before Refresh is shown`);
+        // Until its file is read, a row says where the skill is.
+        for (const node of doc.querySelectorAll('[data-skill-key] [id$="-line"]')) {
+          const read = node.textContent!.match(/^read-(\d+)$/);
+          if (read && epochOf.get(Number(read[1])) !== epoch) broken.push(`after ${step}: ${node.textContent} from before Refresh is shown`);
         }
       }
       release?.(); release = undefined;
@@ -1173,8 +1144,8 @@ test('description reads follow the Library and never show a reply from before Re
 
 // SCR-290's panel showed what Add (now Save after Add link or folder) and Create made, once their request's snapshot was in.
 test('Save after Add link or folder and Create profile show what they made after a slow snapshot', async t => {
-  const { requests, doc, button, nav, row, tick, holdSnapshot, type, until, stage, refresh } = await setup(t);
-  nav('library'); row('pstack').click();
+  const { requests, doc, button, nav, tick, holdSnapshot, until, stage, refresh } = await setup(t);
+  await nav('library');
   await stage(path.join(fixtures, 'lauren'));
   button('Check choices').click(); await tick();
   await until('the checked choices allow Save', () => !button('Save to library').disabled);
@@ -1182,11 +1153,11 @@ test('Save after Add link or folder and Create profile show what they made after
   button('Save to library').click(); await tick();
   release();
   await until('the saved thread says what it saved', () => doc.querySelector('[aria-label=Saved]')?.textContent?.includes('Saved to the library as lauren'));
-  button('Show in Skills').click();
-  assert.equal(doc.querySelector('.detail h2')?.textContent, 'lauren');
+  button('Show in Library').click();
+  await until('the Library stands at the saved pack', () => doc.activeElement?.getAttribute('data-pack-heading') === 'lauren');
 
   requests['packdeck.profile.create']({ name: 'Daily' });
-  refresh(); await tick(); nav('profiles');
+  await refresh(); await tick(); await nav('profiles');
   button('New profile').click();
   release = holdSnapshot();
   await nameProfile(doc, 'Review');
@@ -1202,13 +1173,13 @@ for (const action of ['Refresh', 'Add'] as const) {
     const epochOf: number[] = [], waiting: Array<() => void> = [];
     let intercept = true;
     t.after(() => { intercept = false; for (const resume of waiting.splice(0)) resume(); });
-    const { doc, button, nav, row, tick, holdSnapshot, until, stage } = await setup(t, (name, result, input) => {
+    const { doc, button, nav, tick, holdSnapshot, until, stage, refresh } = await setup(t, (name, result, input) => {
       if (!intercept || name !== 'packdeck.read' || input.file !== 'SKILL.md') return result;
       const n = epochOf.push(epoch) - 1;
       return new Promise(resolve => waiting.push(() => resolve({ ...result, text: `---\ndescription: read-${n}\n---\n` })));
     });
     const settle = async () => { for (let i = 0; i < 5; i++) await tick(); };
-    nav('library'); row('matt').click(); await settle();
+    await nav('library'); await settle();
     waiting.shift()!(); await settle();
     assert.equal(waiting.length, 1, 'one description is shown and the next read is in flight');
     if (action === 'Add') {
@@ -1217,13 +1188,14 @@ for (const action of ['Refresh', 'Add'] as const) {
       await until('the checked choices allow Save', () => !button('Save to library').disabled);
     }
     const release = holdSnapshot();
-    button(action === 'Refresh' ? 'Refresh' : 'Save to library').click(); epoch++;
+    if (action === 'Refresh') await refresh(); else button('Save to library').click();
+    epoch++;
     waiting.shift()!(); await settle();
     release(); await settle();
-    if (action === 'Add') nav('library');
-    row('matt').click(); await settle();
+    if (action === 'Add') await nav('library');
+    await settle();
     while (waiting.length) { waiting.shift()!(); await settle(); }
-    const shown = [...doc.querySelectorAll('.detail td .sub')].map(node => node.textContent!);
+    const shown = [...doc.querySelectorAll('[data-skill-key] [id$="-line"]')].map(node => node.textContent!);
     assert.ok(shown.length > 0, 'descriptions read after the action are shown');
     for (const text of shown) assert.equal(epochOf[Number(text.match(/^read-(\d+)$/)![1])], epoch, `${text} was read after ${action}`);
   });
@@ -1278,30 +1250,12 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
     await new Promise(resolve => setTimeout(resolve, 2));
   }
 
-  const nav = (view: string) => {
-    const target = view === 'library' || view === 'installed' ? 'skills' : view;
-    doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="nav:${target}"]`)!.click();
-    if (view === 'library') {
-      const packsBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'By agent / pack');
-      packsBtn?.click();
-    }
-  };
   const type = (input: HTMLInputElement, value: string) => {
     Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value')!.set!.call(input, value);
     input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
   };
 
   // The approved plan moves Turn off all profiles to the search box, and a whole pack's switch to its rows' menu.
-  const openMenuAction = async (menuLabel: string, itemLabel: string) => {
-    const trigger = doc.querySelector<HTMLButtonElement>(`button[aria-label="${menuLabel}"]`)!;
-    assert.ok(trigger, `Menu ${menuLabel} exists`);
-    trigger.click();
-    await tick();
-    const item = [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.trim() === itemLabel)!;
-    assert.ok(item, `Menu item ${itemLabel} exists`);
-    item.click();
-    await tick();
-  };
   await openProfile(doc, 'Daily');
   doc.querySelector<HTMLButtonElement>('button[aria-label="More for tdd"]')!.click();
   await tick();
@@ -1319,57 +1273,50 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   await tick();
   assert.equal(engine.status().profiles[0].on, false);
 
-  // Library: no purple border/focus halo, harness icons, no Installed badge, no "already on this computer" prefix
-  nav('library');
-  const selectedItem = doc.querySelector('.list li.selected');
-  assert.ok(selectedItem);
-  assert.equal(selectedItem.className.includes('shadow-[inset_2px_0_0_var(--brand)]'), false);
-  const rowMain = selectedItem.querySelector('.row-main')!;
-  assert.equal(rowMain.className.includes('ring-ring'), false);
-
-  const rowTitles = [...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent);
-  for (const expected of ['Claude Code', 'Codex', 'Antigravity', GROK, 'Shared agents']) {
-    assert.ok(rowTitles.includes(expected), `Expected ${expected} in ${rowTitles.join(', ')}`);
+  // Library: the skills under their agent or pack, each heading with the agent's own icon, no Installed badge and no
+  // "already on this computer".
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
+  await chooseMenu(doc, 'View', 'Group by agent or pack');
+  const headings = () => [...doc.querySelectorAll('[data-pack-heading]')].map(n => n.textContent);
+  for (const expected of ['Claude Code', 'Codex', 'Antigravity', 'Grok Build', 'Shared agents']) {
+    assert.ok(headings().includes(expected), `Expected ${expected} in ${headings().join(', ')}`);
   }
-  const listText = doc.querySelector('.list')!.textContent!;
+  const listText = doc.querySelector('.library-list')!.textContent!;
   assert.equal(listText.includes('already on this computer'), false);
-  assert.equal([...doc.querySelectorAll('.list [data-slot="badge"]')].some(b => b.textContent === 'Installed'), false);
-  assert.ok(doc.querySelector('.list .row-main svg'), 'harness SVG icon rendered');
+  assert.equal([...doc.querySelectorAll('.library-list [data-slot="badge"]')].some(b => b.textContent === 'Installed'), false);
+  const headingOf = (id: string) => doc.querySelector(`[data-pack-heading="${id}"]`)!.closest('[role="listitem"]')!;
+  assert.ok(headingOf('installed:grok').querySelector('svg'), 'harness SVG icon rendered');
 
   // Search by dot-folder (.codex) and harness name (Antigravity) and ID (installed:grok)
-  const search = doc.querySelector<HTMLInputElement>('#input-search')!;
-  type(search, '.codex');
-  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Codex']);
-  type(search, 'Antigravity');
-  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), ['Antigravity']);
-  type(search, 'installed:grok');
-  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(n => n.textContent), [GROK]);
-  type(search, '');
+  const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
+  const found = async (words: string) => { type(search, words); await waitForResults(doc); return headings(); };
+  assert.deepEqual(await found('.codex'), ['Codex']);
+  assert.ok((await found('Antigravity')).includes('Antigravity'));
+  assert.ok((await found('installed:grok')).includes('Grok Build'));
+  await found('');
 
   // Grok Build switch is unlocked in Library and switches by Grok's own settings, leaving the folder in place
-  const grokRow = [...doc.querySelectorAll('.list .row-main')].find(n => n.querySelector('b')?.textContent === GROK) as HTMLButtonElement;
-  grokRow.click();
-  const grokSwitch = doc.querySelector<HTMLButtonElement>('.detail-head button[role="switch"]')!;
+  const grokSwitch = headingOf('installed:grok').querySelector<HTMLButtonElement>('button[role="switch"]')!;
   assert.equal(grokSwitch.disabled, false);
   grokSwitch.click();
   await tick();
   assert.equal(fs.existsSync(path.join(dir, 'skills', 'grok', 'grok-skill')), true, 'the folder is not moved');
   assert.match(fs.readFileSync(path.join(dir, 'grok', 'config.toml'), 'utf8'), /disabled = \[[^\]]*"grok-skill"/);
 
-  // Library All off (inside Skill actions overflow menu) turns off remaining non-system skills while protecting .system
-  await openMenuAction('Skill actions', 'Turn off all skills');
+  // The approved plan puts Turn off all skills in the Library's View. It leaves .system on.
+  await chooseMenu(doc, 'View', 'Turn off all skills');
   assert.match(doc.querySelector('[role=dialog]')!.textContent!, /hidden by filters/);
   dialogButton('Cancel').click();
   await tick();
   assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'codex-skill')!.states[0].status, 'on');
-  await openMenuAction('Skill actions', 'Turn off all skills');
+  await chooseMenu(doc, 'View', 'Turn off all skills');
   dialogButton('Turn off skills').click();
   await tick();
   assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'sys-keep')!.states[0].status, 'on');
   assert.equal(engine.installed({ harness: 'codex' }).find(i => i.name === 'codex-skill')!.states[0].status, 'off-packdeck');
 });
 
-test('unified Skills hub supports cards, compact list, tags, Inspector drawer, batch toolbar, and Ctrl+K palette', async t => {
+test('the Library supports list, tiles, tags, the panel, picking several, and the Ctrl+K palette', async t => {
   const { requests, doc, button, nav, tick, type, until, refresh } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'pstack' });
@@ -1377,42 +1324,47 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, b
   requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack' });
   requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
   requests['packdeck.profile.switch']({ name: 'Review', enabled: true });
-  refresh(); await tick();
+  await refresh(); await tick();
 
   // The approved plan moved the Skills page's profile bar to Home, where turning a clashing profile off previews it first.
-  nav('profiles');
+  await nav('profiles');
   assert.ok(doc.querySelector('[data-need="clash"]'));
   profileSwitch(doc, 'Daily').click();
   await confirmProfileImpact(doc, until);
   assert.equal(requests['packdeck.snapshot']().profiles.find((p: any) => p.name === 'Daily').on, false);
-  nav('skills');
+  await nav('skills');
   assert.ok(!doc.querySelector('[data-focus-key^="quick-profile:"]'), 'Skills has no profile bar');
 
-  // Card Grid & Compact List toggles
-  assert.ok(doc.querySelectorAll('.skill-card').length >= 2, 'renders skill cards in Card Grid');
-  button('Compact List').click();
-  assert.equal(doc.querySelectorAll('.skill-card').length, 0);
-  assert.ok(doc.querySelectorAll('tr[data-skill-key]').length >= 2, 'renders compact list rows');
-  button('Card Grid').click();
+  // The captain chose the list as the Library's own look; View offers tiles, with the same items in each.
+  const keys = () => [...doc.querySelectorAll('[data-skill-key]')].map(node => node.getAttribute('data-skill-key'));
+  const listed = keys();
+  assert.ok(listed.length >= 2);
+  const layout = async () => {
+    button('View').click();
+    await until('the View menu opens', () => doc.querySelector('[role="menuitemradio"]'));
+    const chosen = doc.querySelector('[role="menuitemradio"][aria-checked="true"]')!.textContent;
+    button('View').click(); await tick();
+    return chosen;
+  };
+  assert.equal(await layout(), 'List');
+  await chooseMenu(doc, 'View', 'Tiles');
+  assert.equal(await layout(), 'Tiles');
+  assert.deepEqual(keys(), listed);
+  await chooseMenu(doc, 'View', 'List');
 
-  // Search + filter state preserved across slide-over Inspector open/close
+  // What was searched stays while the panel opens and closes
   const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
   type(search, 'blast-radius');
   await waitForResults(doc);
-  assert.equal(doc.querySelectorAll('.skill-card').length, 1);
+  assert.equal(doc.querySelectorAll('[data-skill-key]').length, 1);
 
-  // Open slide-over Inspector drawer and add tag
-  doc.querySelector<HTMLButtonElement>('.skill-card button[data-focus-key^="skill-inspect:"]')!.click();
-  await tick();
-  assert.ok(doc.querySelector('.inspector-drawer'), 'Inspector drawer opens');
-  button('Tags').click();
+  // Open the panel and add tags
+  await openItem(doc, skillRow(doc, 'pstack:skills/blast-radius')); await openPart(doc, 'tags');
   const tagInput = doc.querySelector<HTMLInputElement>('input[aria-label="Add tag"]')!;
   type(tagInput, 'testing, core');
   button('Add tag').click(); await tick();
 
-  // Close Inspector and verify search query is still intact
-  button('Close inspector').click();
-  assert.ok(!doc.querySelector('.inspector-drawer'));
+  await closePanel(doc);
   assert.equal(doc.querySelector<HTMLInputElement>('#skills-search')!.value, 'blast-radius');
   type(search, '');
   await waitForResults(doc);
@@ -1420,114 +1372,100 @@ test('unified Skills hub supports cards, compact list, tags, Inspector drawer, b
   // Filter by Untagged vs tagged
   await chooseFilter(doc, 'Filter by tag', 'testing');
   assert.ok(doc.querySelector('[aria-label="Filter by tag"] option[value="testing"]'), 'the tag appears in the filter');
-  assert.equal(doc.querySelectorAll('.skill-card').length, 1);
+  assert.equal(doc.querySelectorAll('[data-skill-key]').length, 1);
   await chooseFilter(doc, 'Filter by tag', '__untagged__');
-  assert.ok(doc.querySelectorAll('.skill-card').length >= 1);
+  assert.ok(doc.querySelectorAll('[data-skill-key]').length >= 1);
   await chooseFilter(doc, 'Filter by tag', 'all');
 
-  // Multi-select batch toolbar
-  const checkboxes = [...doc.querySelectorAll<HTMLButtonElement>('.skill-card [role="checkbox"]')];
+  // Picking several
+  const checkboxes = [...doc.querySelectorAll<HTMLButtonElement>('[data-skill-key] [role="checkbox"]')];
   assert.ok(checkboxes.length >= 2);
   checkboxes[0].click();
   checkboxes[1].click();
   const batchBar = doc.querySelector('.batch-toolbar')!;
   assert.ok(batchBar);
   assert.match(batchBar.textContent!, /2 selected/);
-  const batchTagInput = batchBar.querySelector<HTMLInputElement>('input[aria-label="Batch tag"]')!;
-  type(batchTagInput, 'batch-qa');
-  batchBar.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
-  await tick();
+  [...batchBar.querySelectorAll('button')].find(node => node.textContent?.trim() === 'Tag')!.click();
+  await until('the tag box opens', () => doc.querySelector('input[aria-label="Batch tag"]'));
+  type(doc.querySelector<HTMLInputElement>('input[aria-label="Batch tag"]')!, 'batch-qa');
+  button('Add tag').click(); await tick();
   await chooseFilter(doc, 'Filter by tag', 'batch-qa');
   assert.ok(doc.querySelector('[aria-label="Filter by tag"] option[value="batch-qa"]'));
   await chooseFilter(doc, 'Filter by tag', 'all');
-  button('Clear').click();
+  button('Done').click();
   assert.ok(!doc.querySelector('.batch-toolbar'));
 
-  // Batch switch library skills, harness-scoped batch disable, add-to-profile dedupe without relativePath, and Settings off path
+  // Switching library skills together, switching them off for one agent, adding them to a profile that holds some, and Settings off path
   requests['packdeck.profile.create']({ name: 'Solo' });
   requests['packdeck.profile.add']({ name: 'Solo', pack: 'matt', skill: 'tdd' });
-  refresh(); await tick();
-  const cards = [...doc.querySelectorAll<HTMLElement>('.skill-card')];
-  const tddCard = cards.find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
-  const blastCard = cards.find(c => c.getAttribute('data-skill-key')?.startsWith('pstack:') && c.textContent?.includes('blast-radius'))!;
+  await refresh(); await tick(); await showDetails(doc); await nav('installed');
+  const tddCard = skillRow(doc, 'matt:skills/tdd')!, blastCard = skillRow(doc, 'pstack:skills/blast-radius')!;
   tddCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   blastCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   const bar2 = doc.querySelector('.batch-toolbar')!;
-  ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Disable')!.click();
+  ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Turn off')!.click();
   await tick();
-  assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'false', 'batch Disable switches library skill off');
-  assert.equal(blastCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'false', 'batch Disable switches second library skill off');
-  ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Enable')!.click();
+  assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'false', 'Turn off switches a library skill off');
+  assert.equal(blastCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'false', 'Turn off switches the second library skill off');
+  ;[...bar2.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Turn on')!.click();
   await tick();
-  assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'true', 'batch Enable switches library skill back on');
-  button('Clear').click();
+  assert.equal(tddCard.querySelector<HTMLButtonElement>('button[role="switch"]')!.getAttribute('aria-checked'), 'true', 'Turn on switches a library skill back on');
+  button('Done').click();
 
-  // Disabling under the Claude filter must change both the saved override and the displayed agent status.
+  // Turn off under the Claude filter must change both the saved switch and what the row says of Claude.
   await chooseFilter(doc, 'Filter by agent', 'claude');
-  const tddClaudeCard = [...doc.querySelectorAll<HTMLElement>('.skill-card')].find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
+  const tddClaudeCard = skillRow(doc, 'matt:skills/tdd')!;
   tddClaudeCard.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
-  ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Disable')!.click();
+  ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Turn off')!.click();
   await tick();
   const tddSwitches = requests['packdeck.snapshot']().switches.filter((s: any) => s.packId === 'matt' && s.name === 'tdd');
-  assert.deepEqual(tddSwitches.map((s: any) => ({ harness: s.harness, enabled: s.enabled })), [{ harness: 'claude', enabled: false }], 'harness-scoped batch Disable writes only Claude override');
+  assert.deepEqual(tddSwitches.map((s: any) => ({ harness: s.harness, enabled: s.enabled })), [{ harness: 'claude', enabled: false }], 'Turn off for one agent writes only its switch');
   assert.match(tddClaudeCard.textContent!, /3\/4 on/);
   assert.match(tddClaudeCard.textContent!, /Claude off/);
   // Claude switches skills off by name, so pstack's tdd goes off for Claude with matt's.
   await chooseFilter(doc, 'Filter by status', 'off');
-  assert.deepEqual([...doc.querySelectorAll('.skill-card')].map(node => node.getAttribute('data-skill-key')), ['matt:skills/tdd', 'pstack:skills/tdd']);
+  assert.deepEqual([...doc.querySelectorAll('[data-skill-key]')].map(node => node.getAttribute('data-skill-key')), ['matt:skills/tdd', 'pstack:skills/tdd']);
   await chooseFilter(doc, 'Filter by status', 'on');
   assert.match(doc.querySelector('.batch-toolbar')!.textContent!, /including 1 hidden/);
   await chooseFilter(doc, 'Filter by status', 'all');
-  button('tdd').click(); await tick();
-  button('Agents & Security').click();
-  assert.match(doc.querySelector('.inspector-override-status')!.textContent!, /Off for Claude\./);
-  button('Close inspector').click();
-  nav('library');
-  await chooseFilter(doc, 'Filter packs', 'overrides');
-  assert.match(doc.querySelector('.detail tr')!.textContent!, /1 agent off/);
-  nav('installed');
-  ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Enable')!.click();
+  await openItem(doc, skillRow(doc, 'matt:skills/tdd')); await openPart(doc, 'agents');
+  assert.match(switchReason(doc)!, /Off for Claude\./);
+  await closePanel(doc);
+  ;[...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Turn on')!.click();
   await tick();
-  button('Clear').click();
+  button('Done').click();
   await chooseFilter(doc, 'Filter by agent', 'all');
 
-  // Re-select both library cards for add-to-profile dedupe without relativePath
-  const cards2 = [...doc.querySelectorAll<HTMLElement>('.skill-card')];
-  cards2.find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
-  cards2.find(c => c.getAttribute('data-skill-key')?.startsWith('pstack:') && c.textContent?.includes('blast-radius'))!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
-
-  const profileSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Target profile for batch add"]')!;
-  profileSelect.value = 'Solo';
-  profileSelect.dispatchEvent(new doc.defaultView!.Event('change', { bubbles: true }));
-  const addToProfileBtn = [...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Add to profile') as HTMLButtonElement;
-  addToProfileBtn.click();
-  await tick();
+  // Solo holds tdd, saved without its folder, so only blast-radius joins it.
+  for (const key of ['matt:skills/tdd', 'pstack:skills/blast-radius']) skillRow(doc, key)!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  await chooseMenu(doc, 'Add to profile', 'Solo');
   assert.equal(doc.querySelector('#messages .error')?.textContent ?? null, null, 'skips members already added without relativePath');
-  button('Clear').click();
+  assert.deepEqual(requests['packdeck.snapshot']().profiles.find((p: any) => p.name === 'Solo').members.map((m: any) => m.skillName), ['tdd', 'blast-radius']);
+  button('Done').click();
 
-  // Turn off Batch switch library skills in Settings -> batch toolbar skips library skills with a notice
-  nav('settings');
+  // With Batch switch library skills off in Settings, the bar leaves library skills out and says so
+  await nav('settings');
   const batchSetting = doc.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="Batch switch library skills"]')!;
   assert.equal(batchSetting.getAttribute('aria-checked'), 'true');
   batchSetting.click();
   await tick();
   assert.equal(batchSetting.getAttribute('aria-checked'), 'false');
-  nav('skills');
-  const tddCardAfter = [...doc.querySelectorAll<HTMLElement>('.skill-card')].find(c => c.getAttribute('data-skill-key')?.startsWith('matt:') && c.textContent?.includes('tdd'))!;
-  tddCardAfter.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
-  assert.match(doc.querySelector('.batch-toolbar')!.textContent!, /1 library skill skipped \(enable in Settings\)/);
-  assert.equal(([...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Disable') as HTMLButtonElement).disabled, true);
-  button('Clear').click();
+  await nav('skills');
+  skillRow(doc, 'matt:skills/tdd')!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  assert.match(doc.querySelector('.batch-toolbar')!.textContent!, /1 library skill skipped\. Allow this in Settings, Batch switch library skills\./);
+  assert.equal(([...doc.querySelectorAll('.batch-toolbar button')].find(b => b.textContent?.trim() === 'Turn off') as HTMLButtonElement).disabled, true);
+  button('Done').click();
 
   // Global Ctrl+K Command Palette
   const openCmdK = new doc.defaultView!.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
   doc.defaultView!.dispatchEvent(openCmdK);
   assert.ok(doc.querySelector('.command-palette'), 'Ctrl+K opens Command Palette');
   const paletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
-  type(paletteInput, 'By agent');
+  type(paletteInput, 'Group skills');
+  await waitForResults(doc);
   paletteInput.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   assert.ok(!doc.querySelector('.command-palette'));
-  assert.ok(doc.querySelector('.list'), 'Command Palette switched to By agent / pack');
+  assert.deepEqual(packHeadings(doc), ['matt', 'pstack'], 'the palette groups the skills by pack');
 });
 
 // Intent: the captain asked to prompt an AI to build the skills and plugins people need, review and apply them from a
@@ -1541,7 +1479,7 @@ const RELEASE_NOTES = { name: 'release-notes', description: 'Writes release note
 test('AI Studio shows your own send-agent text with a build request, before any Send', async t => {
   const { requests, doc, button, nav, type, until } = await setup(t);
   requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'set', id: 'prompt:send-agent', key: 'text', value: `${getPrompt('send-agent').text}\nKeep the reply short.\n` }] } });
-  nav('studio');
+  await nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('the request card shows', () => doc.querySelector('[aria-label=Request] pre'));
@@ -1552,8 +1490,8 @@ test('AI Studio shows your own send-agent text with a build request, before any 
 test('AI Studio builds a skill by copy and paste: the whole request, Save off while a blocker stands, a fix round, Save, Add to profile and the Built with AI badge', async t => {
   const { requests, doc, button, nav, tick, type, until, refresh } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
-  refresh(); await tick();
-  nav('studio');
+  await refresh(); await tick();
+  await nav('studio');
   assert.equal(button('Build skill').getAttribute('aria-pressed'), 'true');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
@@ -1593,12 +1531,12 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
   assert.deepEqual(requests['packdeck.snapshot']().profiles.find((p: { name: string }) => p.name === 'Daily').members, [{ packId: 'built:release-notes' }]);
   assert.match(doc.querySelector('[aria-label="Thread history"]')!.textContent!, /Request build-skill v2.*Reply checked.*Request fix-findings.*Reply checked.*Saved to the library as built:release-notes/s);
 
-  nav('installed');
-  const built = [...doc.querySelectorAll('.skill-card')].find(node => node.textContent?.includes('release-notes'));
-  assert.ok(built, 'the saved skill is listed');
-  assert.match(built.textContent!, /Built with AI/);
+  await nav('installed');
+  const built = [...doc.querySelectorAll('[data-skill-key]')].find(node => node.textContent?.includes('release-notes'));
+  await openItem(doc, built ?? null);
+  assert.match((await openPart(doc, 'files')).textContent!, /Built with AI/);
 
-  nav('studio');
+  await nav('studio');
   button('Delete thread').click();
   await until('the thread is gone from the list', () => !doc.querySelector('.list .row-main'));
 });
@@ -1607,7 +1545,7 @@ test('AI Studio builds a skill by copy and paste: the whole request, Save off wh
 // new replies into a draft, so a reply checked after the review is on screen must not be saved under that Save.
 test('AI Studio Save refuses a build whose reply changed after the review was shown and saves nothing', async t => {
   const { requests, doc, button, nav, type, until } = await setup(t);
-  nav('studio');
+  await nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('the request card shows', () => doc.querySelector('[aria-label=Request] textarea'));
@@ -1632,8 +1570,8 @@ test('AI Studio shows the request of a build the packdeck command staged, then c
   const { dir, requests, doc, button, nav, row, tick, type, until, refresh } = await setup(t);
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
   const draft = openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill') as { id: string };
-  refresh(); await tick();
-  nav('studio');
+  await refresh(); await tick();
+  await nav('studio');
   row('A skill that writes release notes from the git log').click();
   await until('the waiting build offers its request', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'));
   assert.ok(!doc.querySelector('[aria-label=Request]'));
@@ -1654,7 +1592,7 @@ test('Add link or folder reviews a folder: source, version, license, findings by
   const { dir, requests, doc, button, nav, tick, until, stage } = await setup(t);
   const folder = path.join(dir, 'review-me');
   fs.cpSync(path.join(dir, 'matt'), folder, { recursive: true });
-  nav('library');
+  await nav('library');
   await stage(folder);
   const review = doc.querySelector('[aria-label=Review]')!;
   const id = requests['packdeck.draft.list']()[0].id;
@@ -1666,11 +1604,15 @@ test('Add link or folder reviews a folder: source, version, license, findings by
   assert.deepEqual([...review.querySelectorAll('[aria-label="Works in"] [data-slot=badge]')].map(node => node.textContent), ['Claude Code: Works', 'Codex: Works', 'Antigravity: Works', `${GROK}: Works`]);
 
   button('Open files').click(); await tick();
-  await until('the reader shows the draft file', () => doc.querySelector('.inspector-drawer .document'));
-  assert.match(doc.querySelector('.inspector-drawer')!.textContent!, /Staged files, read before anything is saved/);
+  const files = () => doc.querySelector('[data-testid="draft-files"]');
+  await until('the draft files show', () => files() && !files()!.textContent!.includes('Loading…'));
+  assert.match(files()!.textContent!, /Read these before anything is saved/);
   // The copy holds matt's three files and the settings.json setup put beside tdd's SKILL.md.
-  assert.equal([...doc.querySelectorAll('.inspector-drawer [role=tab]')].map(node => node.textContent).join(','), 'Rendered,Raw,Files4');
-  button('Close inspector').click();
+  assert.equal(files()!.querySelectorAll('[aria-label="Draft files"] button').length, 4);
+  // The Add dialog under it has a Close of its own.
+  [...files()!.querySelectorAll('button')].find(node => node.textContent === 'Close')!.click(); await tick();
+  assert.ok(!files(), 'the draft files close');
+  assert.ok(review.isConnected, 'the review stays open');
 
   // Only grill-with-docs is kept: the choice is checked before Save may keep it.
   const tdd = [...review.querySelectorAll('label')].find(node => node.textContent?.startsWith('tdd'))!;
@@ -1700,8 +1642,8 @@ test('the review of a link says which # part was ignored and what the copy is fr
 test('Mix a profile with AI under New stages a mix, shows the mix request and saves the picked profile', async t => {
   const { requests, doc, button, nav, tick, type, until, refresh } = await setup(t);
   for (const [name, pack] of [['Daily', 'pstack'], ['Review', 'matt']]) { requests['packdeck.profile.create']({ name }); requests['packdeck.profile.add']({ name, pack }); }
-  refresh(); await tick();
-  nav('profiles');
+  await refresh(); await tick();
+  await nav('profiles');
   await chooseMenu(doc, 'New', 'Mix a profile with AI');
   assert.equal(button('Mix profile').getAttribute('aria-pressed'), 'true');
   type(doc.querySelector<HTMLInputElement>('form[aria-label="New thread"] input')!, 'Combined');
@@ -1728,7 +1670,7 @@ test('Settings says the subscription routes are being checked until the routes c
   const gate = new Promise<void>(resolve => { release = resolve; });
   t.after(release);
   const { doc, nav, until } = await setup(t, (name, result) => name === 'packdeck.routes' ? gate.then(() => result) : result);
-  nav('settings');
+  await nav('settings');
   await until('the AI connections section shows', () => doc.querySelector('[aria-label="AI connections"]'));
   const section = doc.querySelector('[aria-label="AI connections"]')!;
   assert.equal(section.querySelector('[role=status]')?.textContent, 'Checking subscription routes…');
@@ -1810,8 +1752,8 @@ async function studioWith(t: import('node:test').TestContext, answer: Parameters
   const stageMix = async () => {
     const { requests, nav, tick, type, refresh } = panel;
     requests['packdeck.profile.create']({ name: 'Review' }); requests['packdeck.profile.add']({ name: 'Review', pack: 'matt' });
-    refresh(); await tick();
-    nav('profiles');
+    await refresh(); await tick();
+    await nav('profiles');
     await chooseMenu(doc, 'New', 'Mix a profile with AI');
     type(doc.querySelector<HTMLInputElement>('form[aria-label="New thread"] input')!, 'Combined');
     doc.querySelector<HTMLButtonElement>('form[aria-label="New thread"] fieldset label [role=checkbox]')!.click();
@@ -1884,7 +1826,7 @@ test('a mix request offers Send to Claude Code beside Copy prompt, shows its pro
 // is a mix reply, which a build draft refuses.
 test('a sent reply the draft refuses is kept on the thread with the reason, as a pasted one is', async t => {
   const { requests, doc, button, until, type, nav, sendButtons } = await studioWith(t, undefined, claudeIn('signed-in'));
-  nav('studio');
+  await nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('Send is offered for the build request', () => sendButtons().length);
@@ -1952,8 +1894,8 @@ test('a running build Send lists the files written so far and shows the current 
   const { dir, doc, button, until, tick, nav, row, sendButtons, refresh } = await studioWith(t, undefined, claudeIn('streams-files-hang'));
   const homes = { packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [] };
   openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }).stageBuild('A skill that writes release notes from the git log', [], 'skill');
-  refresh(); await tick();
-  nav('studio');
+  await refresh(); await tick();
+  await nav('studio');
   row('A skill that writes release notes from the git log').click();
   await until('the waiting build offers its request', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Show request'));
   button('Show request').click();
@@ -2006,9 +1948,9 @@ test('returning to a running Send by the AI Studio item shows its card, text and
   await until('Send is offered', () => sendButtons().length);
   button('Send to Claude Code').click();
   await until('the reply so far shows', () => doc.querySelector('[aria-label="Live reply"]'));
-  nav('profiles');
+  await nav('profiles');
   assert.ok(!doc.querySelector('[aria-label="Live reply"]'), 'the thread draws none of it');
-  nav('studio');
+  await nav('studio');
   await until('the thread is back with its Send', () => doc.querySelector('[aria-label="Live reply"]') && doc.querySelector('[aria-label="Send progress"]'));
   assert.match(doc.querySelector('[aria-label="Send progress"]')!.textContent!, /Writing the reply/);
   button('Cancel').click();
@@ -2044,7 +1986,7 @@ test('choosing another review while a review Send runs keeps that choice when th
     fs.writeFileSync(`${step}.tmp`, JSON.stringify({ result: text }));
     fs.renameSync(`${step}.tmp`, step);
   };
-  nav('studio');
+  await nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('Send is offered for the build request', () => sendButtons().length);
@@ -2078,8 +2020,8 @@ test('choosing another review while a review Send runs keeps that choice when th
   assert.match(outcome(), /Send to Claude Code · not applied · .*compatibility-review request/);
   assert.match(request(), /security-review v\d/);
   // Back from another view no request is chosen, so only its name says what the result belongs to.
-  nav('profiles');
-  nav('studio');
+  await nav('profiles');
+  await nav('studio');
   await until('the thread is back with its result and no request card', () => outcome() && !doc.querySelector('[aria-label=Request]'));
   assert.match(outcome(), /compatibility-review request/);
 });
@@ -2089,7 +2031,7 @@ test('choosing another review while a review Send runs keeps that choice when th
 test('a held build reply keeps its place as the first file and the next one arrive, and Jump to latest shows the newest file', async t => {
   const { dir, doc, button, until, sendButtons, nav, type } = await studioWith(t, undefined, claudeIn('streams-gated'));
   const write = pieceWriter(dir);
-  nav('studio');
+  await nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('Send is offered', () => sendButtons().length);
@@ -2130,7 +2072,7 @@ test('a held build reply keeps its place as the first file and the next one arri
 // text there, adds the tab, and the choice is saved.
 test('Settings can put the live reply in a Live tab, which shows it instead of the thread and is saved', async t => {
   const { requests, doc, button, until, sendButtons, stageMix, nav } = await studioWith(t, undefined, claudeIn('streams-then-hang'));
-  nav('settings');
+  await nav('settings');
   await until('the live reply setting shows', () => doc.querySelector('[role=radiogroup][aria-label="Live reply"]'));
   assert.equal(button('In the thread').getAttribute('aria-checked'), 'true');
   button('In a Live tab').click();
@@ -2142,16 +2084,16 @@ test('Settings can put the live reply in a Live tab, which shows it instead of t
   await until('the Send runs', () => doc.querySelector('[aria-label="Send progress"]'));
   await new Promise(resolve => setTimeout(resolve, 1200));
   assert.ok(!doc.querySelector('[aria-label="Live reply"]'), 'the thread shows no live text');
-  nav('live');
+  await nav('live');
   await until('the Live tab shows the reply so far', () => doc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],');
   // With the Live tab chosen, the AI Studio item keeps what was on screen there: its Live card has Open thread.
-  nav('studio');
+  await nav('studio');
   doc.querySelector<HTMLButtonElement>('[data-focus-key="new-thread"]')!.click();
-  nav('profiles');
-  nav('studio');
+  await nav('profiles');
+  await nav('studio');
   await until('the composer is still there', () => doc.querySelector('form[aria-label="New thread"]'));
   assert.ok(!doc.querySelector('[aria-label="Send progress"]'), 'the thread draws none of it');
-  nav('live');
+  await nav('live');
   button('Cancel').click();
   await until('the tab empties', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
 });
@@ -2162,7 +2104,7 @@ test('a running Ask Send stays out of the Live tab and draft Sending indicators'
   const { doc, button, until, type, nav } = await studioWith(t, undefined, claudeIn('hang'));
   // Opening Ask, showing the request and cancelling the Send each run Windows storage checks in turn.
   const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
-  nav('studio');
+  await nav('studio');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
   button('Show request').click();
@@ -2179,15 +2121,15 @@ test('a running Ask Send stays out of the Live tab and draft Sending indicators'
     assert.ok(!item.querySelector('[role="img"][aria-label="Sending"]'), 'no draft Sending mark on the collapsed rail');
   };
   checkStudio();
-  nav('settings');
+  await nav('settings');
   await until('the live reply setting shows', () => doc.querySelector('[role=radiogroup][aria-label="Live reply"]'));
   button('In a Live tab').click();
   await until('the Live tab is added', () => doc.querySelector('#nav [data-focus-key="nav:live"]'));
   assert.equal(doc.querySelector('#nav [data-focus-key="nav:live"] .count')?.textContent ?? '', '', 'Live tab badge ignores non-draft Sends');
-  nav('live');
+  await nav('live');
   await until('the Live tab stays empty for non-draft Sends', () => /No Send is running/.test(doc.querySelector('#content')?.textContent ?? ''));
   assert.ok(!doc.querySelector('[aria-label="Live Send for draft"]'), 'no broken Draft card is drawn for Ask');
-  nav('studio');
+  await nav('studio');
   checkStudio();
   button('Cancel').click();
   await wait('the Ask Send stops', () => !doc.querySelector('[aria-label="Send progress"]'));
@@ -2226,7 +2168,7 @@ test('Antigravity is offered for a build and never for a review or revise reques
     const { program } = agyIn(dir, true);
     return { ...claudeIn('signed-in')(dir), agy: () => program };
   });
-  nav('studio');
+  await nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('Send is offered for the build request', () => sendButtons().length);
@@ -2304,7 +2246,7 @@ test('Settings connects Grok Build with its device code, keeps a Codex sign-in a
   });
   t.after(provider.close);
   const { requests, doc, button, nav, until, type } = await setup(t, undefined, (dir) => ({ ...claudeIn('signed-in')(dir), accountsHome: path.join(dir, 'accounts'), endpoints: provider.endpoints, agy: () => null }));
-  nav('settings');
+  await nav('settings');
   const row = (label: string) => doc.querySelector(`[aria-label="AI connections"] tr[aria-label="${label}"]`);
   const rowButtons = (label: string) => [...row(label)?.querySelectorAll('button') ?? []].map(node => node.textContent);
   await until('the routes are read', () => row('Claude Code'));
@@ -2318,8 +2260,8 @@ test('Settings connects Grok Build with its device code, keeps a Codex sign-in a
   assert.equal(row('Codex')!.querySelector('button')!.disabled, true, 'Connect cannot start a second sign-in');
   await until('the Codex sign-in shows its link', () => doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]'));
   // Leaving Settings keeps the sign-in, its link and its Cancel.
-  nav('profiles');
-  nav('settings');
+  await nav('profiles');
+  await nav('settings');
   await until('the Codex sign-in is still shown and the routes are read again', () => doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]') && row('Grok Build'));
   const link = new URL(doc.querySelector('[aria-label="Codex sign-in"] [aria-label="Sign-in address"]')!.textContent!);
   assert.equal(`${link.origin}${link.pathname}`, `${provider.endpoints.openaiAuth}/oauth/authorize`);
@@ -2368,7 +2310,7 @@ test('Settings says where to sign in for Claude Code and lists a found Antigravi
     return { ...claude, accountsHome: path.join(dir, 'accounts'), agy: () => agy.program };
   });
   const row = (label: string) => doc.querySelector(`[aria-label="AI connections"] tr[aria-label="${label}"]`);
-  nav('settings');
+  await nav('settings');
   await until('the routes are read', () => row('Claude Code'));
   assert.match(row('Claude Code')!.textContent!, /off.*Claude Code is not signed in; open Claude Code and sign in there with your Claude account \(\/login\)/);
   assert.equal(row('Claude Code')!.querySelectorAll('button').length, 0, 'no Connect for Claude Code');
@@ -2378,8 +2320,8 @@ test('Settings says where to sign in for Claude Code and lists a found Antigravi
 
   // Signing in inside Claude Code while the app runs shows the next time Settings opens, which checks the routes again.
   claude.claude!.env!.CLAUDE_STAND_IN = 'signed-in';
-  nav('profiles');
-  nav('settings');
+  await nav('profiles');
+  await nav('settings');
   await until('Claude Code reads signed in', () => row('Claude Code') && /readyFound and signed in as person@example\.com/.test(row('Claude Code')!.textContent!));
 });
 
@@ -2506,7 +2448,7 @@ test('turning off withdrawal before removal discloses the Undo exception in the 
   assert.ok(hook && 'hash' in hook);
   service.allowPart(hook.id, hook.hash);
 
-  nav('settings');
+  await nav('settings');
   const settingLabel = 'Take back a yes before removing a pack';
   await until('the removal setting is available', () => doc.querySelector(`button[aria-label="${settingLabel}"]`));
   const setting = button(settingLabel);
@@ -2530,7 +2472,7 @@ test('turning off withdrawal before removal discloses the Undo exception in the 
 test('Settings switched off keeps Restore reachable, and the header names the view on screen', async t => {
   const { doc, button, nav, until, requests, refresh } = await setup(t);
   requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'switch', id: 'view:settings', enabled: false }] } });
-  refresh();
+  await refresh();
   await until('Settings leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:settings"]'));
   await nav('plugins');
   await until('the plugin list is drawn', () => doc.querySelector('[data-plugin="core:journal"]'));
@@ -2546,9 +2488,9 @@ test('Mix with AI and the command palette switched off are not offered', async t
   const { doc, button, nav, until, requests, refresh } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'switch', id: 'view:mix-with-ai', enabled: false }, { op: 'switch', id: 'view:command-palette', enabled: false }] } });
-  refresh();
+  await refresh();
   await until('the palette button leaves', () => !doc.querySelector('button[aria-label="Search or ask"]'));
-  nav('profiles');
+  await nav('profiles');
   button('New').click();
   await until('the New menu opens', () => doc.querySelector('[role="menuitem"]'));
   assert.ok(!doc.querySelector('[data-focus-key="mix-with-ai"]'), 'Home does not offer Mix with AI');
@@ -2564,12 +2506,12 @@ test('AI Studio switched off hides AI Studio while keeping Add pack available on
   const { doc, button, nav, until, requests, refresh } = await setup(t);
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'remove', id: 'pack:matt' }, { op: 'remove', id: 'pack:pstack' }, { op: 'switch', id: 'view:studio', enabled: false }] } });
-  refresh();
+  await refresh();
   await until('AI Studio leaves the sidebar', () => !doc.querySelector('#nav [data-focus-key="nav:studio"]'));
   const offered = () => [...doc.querySelectorAll('button')].map(node => node.textContent?.trim()).filter(text => text === 'Add a link or folder' || text === 'Add pack');
-  nav('skills');
-  await until('the empty Skills screen is drawn', () => doc.body.textContent!.includes('No skills found'));
-  assert.ok(offered().includes('Add pack'), 'Skills keeps Add pack');
+  await nav('skills');
+  await until('the empty Library is drawn', () => doc.body.textContent!.includes('No skills yet'));
+  assert.ok(offered().includes('Add pack'), 'the Library keeps Add pack');
   await openProfile(doc, 'Daily');
   assert.ok(offered().includes('Add a link or folder'), 'an empty profile keeps it too');
   button('Add a link or folder').click();
@@ -2580,9 +2522,9 @@ test('AI Studio switched off hides AI Studio while keeping Add pack available on
 test('AI Studio builds with its enabled agents when one agent is switched off', async t => {
   const { service, doc, button, nav, until, type, refresh } = await setup(t);
   service.plugins.apply({ operations: [{ op: 'switch', id: 'agent:claude', enabled: false }] });
-  refresh();
+  await refresh();
   await until('the desktop refreshed its plugin state', () => doc.querySelector('#app[aria-busy=false]'));
-  nav('studio');
+  await nav('studio');
   await until('the build composer is drawn', () => doc.querySelector('form[aria-label="New thread"]'));
   assert.ok(!doc.querySelector('form [aria-label="Claude Code"]'), 'the disabled agent is not offered');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'Write release notes from the git log');
@@ -2630,11 +2572,11 @@ test('a notice a background read adds while an action runs stays beside the acti
     return { ok: true, value: requests[name](input), notes: first ? [kept] : [] };
   };
   requests['packdeck.profile.create']({ name: 'Daily' });
-  refresh(); await tick();
-  nav('studio');
+  await refresh(); await tick();
+  await nav('studio');
   row('A skill that writes release notes from the git log').click();
   await until('the open thread asked for its draft', () => reads > 0);
-  nav('profiles');
+  await nav('profiles');
   button('New profile').click();
   const release = holdSnapshot();
   await nameProfile(doc, 'Review');
@@ -2667,16 +2609,15 @@ test('Agent manifest preview and skill cards show the selected name and image', 
   assert.equal(service.harnesses().some(({ id }) => id === 'deepseek'), false);
   button('Apply').click();
   await until('the Agent is in Plugins', () => doc.querySelector('[data-plugin="agent:deepseek"] img'));
-  nav('installed');
-  await until('the skill cards are drawn', () => doc.querySelector('.skill-card'));
-  const source = doc.querySelector('.skill-card [title="DeepSeek Harness"]');
-  assert.equal(source?.textContent, 'DeepSeek Harness');
-  const card = source!.closest('.skill-card')!;
+  await showDetails(doc); await nav('installed');
+  const found = () => [...doc.querySelectorAll('[data-skill-key]')].find(row => row.querySelector('[data-testid="row-details"]')?.firstElementChild?.textContent === 'DeepSeek Harness');
+  await until('the skill names its Agent', found);
+  const card = found()!;
   assert.equal(card.querySelector('img')?.getAttribute('src'), logo);
   const control = (await openAgentSwitches(doc, card)).find('DeepSeek Harness');
   assert.ok(control);
-  assert.equal(control.parentElement!.querySelector('img')?.getAttribute('src'), logo);
-  button('Close inspector').click();
+  assert.equal(control.closest('li')!.querySelector('img')?.getAttribute('src'), logo);
+  button('Close panel').click();
   await nav('plugins');
   await until('the saved Agent can be removed', () => doc.querySelector('[data-plugin="agent:deepseek"] img'));
   button('Remove DeepSeek Harness').click();
@@ -2799,30 +2740,28 @@ test('Agent shared-folder identity follows the reader after both Grok Build apps
   fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(skills, 'tdd'), { recursive: true });
   const logo = `data:image/png;base64,${fs.readFileSync(path.join(root, 'desktop/assets/icon-256.png')).toString('base64')}`;
   const manifest = { id: 'orbit', name: 'Orbit', skills: [{ path: skills, switch: 'quarantine' }], reload: 'open a fresh session', logo };
-  service.plugins.apply({ operations: [{ op: 'add', id: 'agent:orbit', manifest }, { op: 'remove', id: 'agent:grok' }, { op: 'remove', id: 'agent:cursor' }] });
-  refresh();
-  nav('settings');
+  service.plugins.apply({ operations: [{ op: 'add', id: 'agent:orbit', manifest }, { op: 'remove', id: 'agent:grok' }] });
+  await refresh();
+  await nav('settings');
   await until('the surviving Agent is active', () => doc.querySelector('[data-settings-agent="orbit"]'));
-  nav('installed');
-  await until('the shared skill is drawn', () => doc.querySelector('.skill-card [title="Orbit"]'));
-  const card = doc.querySelector('.skill-card [title="Orbit"]')!.closest('.skill-card')!;
+  await showDetails(doc); await nav('installed');
+  await until('the shared skill is drawn', () => skillRow(doc, 'installed:grok:tdd'));
+  const card = skillRow(doc, 'installed:grok:tdd')!;
+  assert.equal(card.querySelector('[data-testid="row-details"]')!.firstElementChild!.textContent, 'Orbit');
   assert.equal(card.querySelector('img')?.getAttribute('src'), logo);
   assert.deepEqual((await openAgentSwitches(doc, card)).switches().map(node => node.getAttribute('aria-label')!.split('. ')[0]), ['Toggle tdd for Orbit']);
-  button('Close inspector').click();
-  nav('library');
-  await until('the surviving reader labels the folder', () => doc.querySelector('[data-focus-key="pack:installed:grok"]'));
-  const row = doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:installed:grok"]')!;
-  assert.equal(row.querySelector('b')?.textContent, 'Orbit');
-  row.click();
-  await until('the shared skill is available', () => doc.querySelector('.detail [aria-label="Switch tdd"]'));
-  doc.querySelector<HTMLButtonElement>('.detail [aria-label="Switch tdd"]')!.click();
+  button('Close panel').click();
+  await nav('library');
+  await until('the surviving reader labels the folder', () => doc.querySelector('[data-pack-heading="installed:grok"]'));
+  assert.equal(doc.querySelector('[data-pack-heading="installed:grok"]')!.textContent, 'Orbit');
+  skillRow(doc, 'installed:grok:tdd')!.querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
   await until('the switch has finished', () => doc.querySelector('#app[aria-busy=false]') && (!fs.existsSync(path.join(skills, 'tdd')) || doc.querySelector('#messages .error')));
   assert.equal(fs.existsSync(path.join(skills, 'tdd')), false);
 });
 
 // Grok and Kimi still share this folder after Claude leaves. The switch must name their source row.
-test('Agent switch explanations use the live shared-folder name on cards, in Library and in the inspector', async t => {
-  const { service, doc, button, row, nav, tick, until, refresh } = await setup(t, undefined, (dir) => {
+test('Agent switch explanations use the live shared-folder name on rows and in the panel', async t => {
+  const { service, doc, nav, until, refresh } = await setup(t, undefined, (dir) => {
     const skills = path.join(dir, 'claude/skills');
     fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(skills, 'tdd'), { recursive: true });
     return { homes: { userHome: dir, packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
@@ -2830,19 +2769,17 @@ test('Agent switch explanations use the live shared-folder name on cards, in Lib
   });
   service.plugins.apply({ operations: [{ op: 'remove', id: 'agent:claude' }] });
   service.toggleInstalledSkill({ packId: 'installed:claude', relativePath: 'tdd', harness: 'grok', enabled: false });
-  refresh();
-  nav('installed');
-  const detail = '.skill-card[data-skill-key="matt:skills/tdd"] [title^="Off by the switch of"]';
+  await refresh();
+  await showDetails(doc); await nav('installed');
+  const detail = '[data-skill-key="matt:skills/tdd"] [title^="Off by the switch of"]';
   await until('the shared switch is listed', () => doc.querySelector(detail));
   const explanation = doc.querySelector(detail)!.getAttribute('title')!;
-  nav('library'); row('matt').click(); await tick();
-  const title = doc.querySelector('[data-focus-key="pack:installed:claude"] b')!.textContent!;
+  await nav('library');
+  const title = doc.querySelector('[data-pack-heading="installed:claude"]')!.textContent!;
   assert.equal(title, 'Shared agents');
   assert.ok(explanation.includes(`tdd in ${title}:`), explanation);
-  assert.ok(doc.querySelector('.detail [title^="Off by the switch of"]')!.getAttribute('title')!.includes(`tdd in ${title} for ${GROK}`));
-  button('tdd').click(); await tick();
-  button('Agents & Security').click();
-  assert.ok(doc.querySelector('.inspector-switch-notes')!.textContent!.includes(`${GROK} stays off while ${title} switches tdd off`));
+  await openItem(doc, skillRow(doc, 'matt:skills/tdd')); await openPart(doc, 'agents');
+  assert.ok(agentLine(doc, 'grok')!.includes(`Off by the switch of tdd in ${title}:`), agentLine(doc, 'grok'));
 });
 
 test('checked draft Revise, Fix and review Sends can be cancelled after navigating away', async t => {
@@ -2852,7 +2789,7 @@ test('checked draft Revise, Fix and review Sends can be cancelled after navigati
     return result;
   }, claudeIn('hang'));
   const title = 'Turn meeting notes into a list of actions';
-  nav('studio');
+  await nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, title);
   button('Make request').click();
   await until('the initial request shows', () => doc.querySelector('[aria-label=Request] textarea'));
@@ -2871,9 +2808,9 @@ test('checked draft Revise, Fix and review Sends can be cancelled after navigati
     await until(`${action} offers Send`, () => sendButtons().includes('Send to Claude Code') && !button('Send to Claude Code').disabled);
     button('Send to Claude Code').click();
     await until(`${action} sent the request`, () => fs.existsSync(record) && progress()?.textContent?.includes('Request sent, waiting for the reply'));
-    nav('profiles');
+    await nav('profiles');
     await until('leaving unmounts the thread', () => !progress());
-    nav('studio');
+    await nav('studio');
     const thread = () => [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find((node) => node.textContent?.includes(title));
     await until('the thread row returns', thread);
     thread()!.click();
@@ -2891,7 +2828,7 @@ test('checked draft Revise, Fix and review Sends can be cancelled after navigati
   }
 });
 
-// Intent (AI Studio goal): Inspector Improve with AI copies a skill into a thread with a side-by-side diff, takes a
+// Intent (AI Studio goal): Improve in a skill's panel copies it into a thread with a side-by-side diff, takes a
 // revision (pasted here) and saves a new local pack; the original is never written.
 const withReplyFile = (dir: string): Partial<EngineOptions> => {
   const base = claudeIn('signed-in')(dir);
@@ -2899,7 +2836,7 @@ const withReplyFile = (dir: string): Partial<EngineOptions> => {
   return { ...base, claude: { ...claude, env: { ...claude.env, CLAUDE_STAND_IN_REPLY_FILE: path.join(dir, 'reply.txt') } } };
 };
 
-test('Inspector Improve with AI opens a copy with a side-by-side diff and saves it as a local pack, leaving the original untouched', async t => {
+test('Improve in the panel opens a copy with a side-by-side diff and saves it as a local pack, leaving the original untouched', async t => {
   const { requests, doc, dir, button, nav, until, type, tick } = await studioWith(t, undefined, withReplyFile);
   const files = fs.readdirSync(path.join(dir, 'packdeck'), { recursive: true, encoding: 'utf8' });
   const skill = path.dirname(path.join(dir, 'packdeck', files.find(file => file.endsWith(path.join('tdd', 'SKILL.md')))!));
@@ -2911,10 +2848,9 @@ test('Inspector Improve with AI opens a copy with a side-by-side diff and saves 
   fs.writeFileSync(path.join(skill, 'notes.md'), ['Start here', 'Early step\r', ...steps, 'A lone return\rhere', 'Late step ␍', ''].join('\n'));
   const original = ['SKILL.md', 'notes.md'].map(file => fs.readFileSync(path.join(skill, file)));
 
-  nav('skills');
-  [...doc.querySelectorAll('.skill-card')].find(card => card.getAttribute('data-skill-key')?.startsWith('matt:') && card.textContent!.includes('tdd'))!.querySelector<HTMLButtonElement>('button[data-focus-key^="skill-inspect:"]')!.click();
-  await tick();
-  button('Improve with AI').click();
+  await nav('skills');
+  await openItem(doc, skillRow(doc, 'matt:skills/tdd'));
+  button('Improve').click();
   const comparison = () => doc.querySelector('[aria-label="Changes from the original"]');
   await until('the copy shows its comparison', comparison);
   assert.match(comparison()!.textContent!, /Improved copy tdd-improved\. The original stays as it is\./);
@@ -2992,17 +2928,17 @@ test('Improve and Fork save off, and only explicit enablement publishes them to 
   const source = snapshot().packs.find((pack) => pack.id === 'matt')!.skills.find((skill) => skill.name === 'tdd')!;
   const original = fs.readFileSync(path.join(source.directory, 'SKILL.md'));
   const skillCard = (pack: string) => pack === source.packId
-    ? doc.querySelector(`.skill-card[data-skill-key="${pack}:${source.relativePath ?? source.name}"]`)
-    : doc.querySelector(`.skill-card[data-skill-key^="${pack}:"]`);
-  const openInspector = async (pack: string, name: string) => {
-    nav('installed');
-    const inspect = () => skillCard(pack)?.querySelector<HTMLButtonElement>('button[data-focus-key^="skill-inspect:"]');
-    await until(`Skills offers Inspect for ${name}`, () => inspect() && !inspect()!.disabled, 5000);
-    inspect()!.click();
-    await until(`the Inspector opens for ${name}`, () => doc.querySelector(`.inspector-drawer [role="switch"][aria-label^="Switch ${name}"]`), 5000);
+    ? doc.querySelector(`[data-skill-key="${pack}:${source.relativePath ?? source.name}"]`)
+    : doc.querySelector(`[data-skill-key^="${pack}:"]`);
+  const open = async (pack: string, name: string) => {
+    await nav('installed');
+    await until(`the Library lists ${name}`, () => skillCard(pack), 5000);
+    await openItem(doc, skillCard(pack));
+    await openPart(doc, 'files');
+    await until(`the panel opens for ${name}`, () => doc.querySelector(`[data-item-panel] [role="switch"][aria-label^="Switch ${name}"]`), 5000);
   };
-  for (const [action, name] of [['Improve with AI', 'tdd-improved'], ['Fork', 'tdd-fork']]) {
-    await openInspector('matt', 'tdd');
+  for (const [action, name] of [['Improve', 'tdd-improved'], ['Fork', 'tdd-fork']]) {
+    await open('matt', 'tdd');
     await until(`${action} is available`, () => !button(action).disabled);
     button(action).click();
     const error = () => doc.querySelector('#messages .error')?.textContent;
@@ -3012,17 +2948,14 @@ test('Improve and Fork save off, and only explicit enablement publishes them to 
     await until(`${action} saved`, () => error() || doc.querySelector('[aria-label=Saved]'));
     assert.equal(error(), undefined);
     const pack = `built:${name}`;
-    await until('Show in Skills is available', () => !button('Show in Skills').disabled);
-    button('Show in Skills').click();
-    await until('the saved pack appears', () => doc.querySelector('.detail-head h2')?.textContent === pack, 5000);
-    assert.equal(doc.querySelector('.detail-head [role=switch]')!.getAttribute('aria-checked'), 'false', 'the saved pack starts off');
-    assert.ok([...doc.querySelectorAll('.detail-head [data-slot=badge]')].some((badge) => badge.textContent === 'Excluded'));
-    await openInspector(pack, name);
+    await until('Show in Library is available', () => !button('Show in Library').disabled);
+    button('Show in Library').click();
+    await until('the saved pack appears', () => doc.querySelector(`[data-pack-heading="${pack}"]`), 5000);
+    assert.equal(doc.querySelector(`[data-focus-key="pack-switch:${pack}"]`)!.getAttribute('aria-checked'), 'false', 'the saved pack starts off');
+    await open(pack, name);
     assert.equal(skillCard(pack)!.querySelector('[role=switch]')!.getAttribute('aria-checked'), 'false');
-    assert.equal(doc.querySelector(`.inspector-drawer [role="switch"][aria-label^="Switch ${name}"]`)!.getAttribute('aria-checked'), 'false');
-    await until('Close inspector is available', () => !button('Close inspector').disabled, 5000);
-    button('Close inspector').click();
-    await until('the Inspector closes', () => !doc.querySelector('.inspector-drawer'), 5000);
+    assert.equal(doc.querySelector(`[data-item-panel] [role="switch"][aria-label^="Switch ${name}"]`)!.getAttribute('aria-checked'), 'false');
+    await closePanel(doc);
   }
   assert.deepEqual(settings.map((file) => fs.readFileSync(path.join(dir, file))), before);
   assert.deepEqual(fs.readFileSync(path.join(source.directory, 'SKILL.md')), original);
@@ -3070,8 +3003,8 @@ test('Improve and Fork save off, and only explicit enablement publishes them to 
     prior = next;
   }
   requests['packdeck.skill.switchMany']({ items: [{ packId: improved, name: saved(improved).name, harness: 'codex', enabled: true }] });
-  refresh();
-  await until('Skills shows only Codex on for the copy', () => {
+  await showDetails(doc); await refresh(); await nav('installed');
+  await until('the Library shows only Codex on for the copy', () => {
     const card = skillCard(improved);
     return card?.querySelector('button[role="switch"]')?.getAttribute('aria-checked') === 'true' && !/Codex (on|off)/.test(card.textContent!) && card.querySelector('[title="Claude off"]') && card.querySelector('[title="Antigravity off"]');
   }, 5000);
@@ -3084,7 +3017,7 @@ test('Improve and Fork save off, and only explicit enablement publishes them to 
   requests['packdeck.skill.switch']({ pack: improved, name: saved(improved).name, enabled: true });
   expectIn('Daily', improved, harnesses);
   assert.deepEqual(settings.map((file) => fs.readFileSync(path.join(dir, file))), settingsAfterProfiles, 'copy switches do not edit harness settings');
-  refresh();
+  await refresh();
   await until('Refresh reads both explicit enables', () => ['built:tdd-improved', 'built:tdd-fork'].every((pack) => skillCard(pack)?.querySelector('[role=switch]')?.getAttribute('aria-checked') === 'true'), 5000);
 });
 
@@ -3099,7 +3032,7 @@ test('the Library Organizer shows the request and audit, sends it and tags only 
     const homes = { packdeck: path.join(dir, 'packdeck'), claude, codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'claude', path: root }] };
     return { ...withReplyFile(dir), homes };
   });
-  nav('studio');
+  await nav('studio');
   button('Organize library').click();
   button('Show request').click();
   await until('the request shows', () => doc.querySelector('[aria-label=Request]'));
@@ -3150,9 +3083,9 @@ test('Ask and Organizer offer ready Send routes during history loading and prefe
   requests['packdeck.draft.confirm']({ id: draft.id });
   const kept = requests['packdeck.draft.list']().find(({ id }) => id === draft.id)!;
   assert.equal(kept.route, 'claude-code');
-  refresh();
+  await refresh();
   await until('the refreshed panel is ready', () => doc.querySelector('#app[aria-busy=false]'));
-  nav('studio');
+  await nav('studio');
   button('New thread').click();
   button('Organize library').click();
   button('Show request').click();
@@ -3180,7 +3113,7 @@ test('the Organizer drops a vanished batch and lets the person show the remainin
     const homes = { packdeck: path.join(dir, 'packdeck'), claude, codex: path.join(dir, 'codex'), gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'), skillRoots: [{ id: 'claude', path: root }] };
     return { homes, agy: () => null };
   });
-  nav('studio');
+  await nav('studio');
   button('Organize library').click();
   button('Show request').click();
   const page = () => doc.querySelector('[aria-label=Batch]')?.textContent ?? '';
@@ -3227,7 +3160,7 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   const { requests, doc, dir, button, nav, until, type, tick } = await studioWith(t, undefined, withReplyFile);
   // One step on screen makes several storage checks in turn, each with its own time limit; this only bounds a hang.
   const untilAsked = (what: string, ready: () => unknown) => until(what, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
-  nav('studio');
+  await nav('studio');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('textarea[aria-label="Your question"]')!, 'How do I tag a skill?');
   const attachment = doc.querySelector<HTMLSelectElement>('select[aria-label="Attach a skill"]')!;
@@ -3245,9 +3178,9 @@ test('Ask shows the request with the conversation so far, sends it, keeps the an
   const shown = doc.querySelector('[aria-label="Request text"]')!.textContent;
   fs.writeFileSync(path.join(dir, 'reply.txt'), JSON.stringify({ answer: 'Open it in the Inspector.' }));
   button('Send to Claude Code').click();
-  nav('skills');
+  await nav('skills');
   assert.ok(!doc.querySelector('[aria-label=Ask]'), 'the Ask view actually unmounted');
-  nav('studio');
+  await nav('studio');
   assert.equal(doc.querySelector('[aria-label="Request text"]')?.textContent, shown, 'returning during Send keeps the exact reviewed request');
   assert.ok(doc.querySelector('[aria-label="Send progress"]'), 'progress and Cancel are still available');
   await untilAsked('the answer is kept', () => doc.querySelector('[aria-label=Conversation]')?.textContent?.includes('Open it in the Inspector.'));
@@ -3270,7 +3203,7 @@ test('Ask clears a pasted preview after the conversation is deleted, but keeps i
   const input = { text: 'Where do I set tags?', library: false };
   const shown = await requests['packdeck.ask.request'](input);
   const kept = await requests['packdeck.ask.reply']({ ...input, request: shown.sha256, reply: { answer: 'In the Inspector.' } });
-  nav('studio');
+  await nav('studio');
   button('Ask').click();
   await wait('retained conversation is listed', () => [...doc.querySelectorAll('button')].some(node => node.textContent === input.text));
   button(input.text).click();
@@ -3306,7 +3239,7 @@ test('an Ask suggestion button identifies and changes exactly one of two same-na
   const settings = ['claude/settings.json', 'codex/config.toml', 'gemini/config.json', 'gemini/skills.json'];
   const snapshot = () => settings.map((name) => fs.readFileSync(path.join(dir, name), 'utf8'));
   const before = snapshot();
-  nav('studio');
+  await nav('studio');
   button('Ask').click();
   type(doc.querySelector<HTMLTextAreaElement>('[aria-label="Your question"]')!, text);
   button('Show request').click();
@@ -3367,7 +3300,7 @@ test('Ask says why when it may not read conversations (the documented storage bo
     fs.chmodSync(accounts, 0o755);
     assert.equal(fs.statSync(accounts).mode & 0o777, 0o755);
   }
-  nav('studio');
+  await nav('studio');
   button('Ask').click();
   await until('the refusal shows', () => doc.querySelector('[role=alert]')?.textContent?.includes('can be opened by other'));
   assert.match(doc.querySelector('[role=alert]')!.textContent!, /^Your conversations could not be read: the accounts folder /);
@@ -3434,7 +3367,7 @@ test('a refused change set names its reason on the card, offers no Apply, and Di
   const dock = () => doc.querySelector('[aria-label="Ask Packdeck dock"]')!;
   const card = () => dock().querySelector('[data-testid=ask-change-card]');
   const plugins = JSON.stringify(requests['packdeck.plugins.list']());
-  nav('studio');
+  await nav('studio');
   button('Ask Packdeck').click();
   await wait('the dock opens', () => doc.querySelector('[aria-label="Ask Packdeck dock"]'));
   type(dock().querySelector<HTMLTextAreaElement>('textarea[aria-label="Your message"]')!, 'Switch the library off');
@@ -3462,7 +3395,7 @@ test('an Agent in a change set shows the check\'s steps on the card: its folder,
   const wait = (label: string, ready: () => unknown) => until(label, ready, 10 * STORAGE_CHECK_TIMEOUT_MS);
   const dock = () => doc.querySelector('[aria-label="Ask Packdeck dock"]')!;
   const card = () => dock().querySelector('[data-testid=ask-change-card]');
-  nav('studio');
+  await nav('studio');
   button('Ask Packdeck').click();
   await wait('the dock opens', () => doc.querySelector('[aria-label="Ask Packdeck dock"]'));
   type(dock().querySelector<HTMLTextAreaElement>('textarea[aria-label="Your message"]')!, 'Add my DeepSeek harness');
@@ -3482,23 +3415,23 @@ test('an Agent in a change set shows the check\'s steps on the card: its folder,
 
 test('the Talk panel setting moves Ask Packdeck into an AI Studio thread, and Ctrl+J opens it there', async t => {
   const { requests, doc, nav, until } = await studioWith(t, undefined, withReplyFile);
-  nav('settings');
+  await nav('settings');
   await chooseFilter(doc, 'Talk panel', 'studio');
   await until('the setting is kept', () => requests['packdeck.snapshot']().askPanel === 'studio' && !doc.querySelector('#app[aria-busy=true]'));
-  nav('skills');
+  await nav('skills');
   pressCtrlJ(doc);
   await until('Ctrl+J opens the AI Studio thread', () => doc.querySelector('#content [aria-label="Ask Packdeck"]'));
   assert.ok(!doc.querySelector('[aria-label="Ask Packdeck dock"]'), 'no dock beside the view');
   assert.ok(doc.querySelector('#content textarea[aria-label="Your message"]'));
-  nav('settings');
+  await nav('settings');
   await chooseFilter(doc, 'Talk panel', 'dock');
   await until('the dock setting is back', () => requests['packdeck.snapshot']().askPanel === 'dock' && !doc.querySelector('#app[aria-busy=true]'));
   pressCtrlJ(doc);
   await until('Ctrl+J docks it again', () => doc.querySelector('[aria-label="Ask Packdeck dock"]'));
 });
 // Intent: approved plan (clearer screens) — while a change runs, one status line names it, and
-// navigating, search, the reader and the inspector stay usable while only writing actions wait.
-test('running change shows one status line while navigation, search and inspector stay usable', async t => {
+// navigating, search and the panel stay usable while only writing actions wait.
+test('running change shows one status line while navigation, search and the panel stay usable', async t => {
   const READ_ONLY_IPCS = new Set([
     'packdeck.snapshot', 'packdeck.parts', 'packdeck.read', 'packdeck.fingerprint', 'packdeck.draft.list', 'packdeck.draft.read',
     'packdeck.mcp.list', 'packdeck.mcp.read', 'packdeck.commands.list', 'packdeck.commands.read',
@@ -3524,8 +3457,16 @@ test('running change shows one status line while navigation, search and inspecto
   // Turn Grok Build off in Plugins so the active profile agents are Claude Code and Codex.
   const grokCheck = requests['packdeck.plugins.check']({ set: { operations: [{ op: 'switch', id: 'agent:grok', enabled: false }] } });
   requests['packdeck.plugins.apply']({ set: { operations: [{ op: 'switch', id: 'agent:grok', enabled: false }] }, digest: grokCheck.digest });
-  refresh();
+  await refresh();
   await until('Daily appears', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]'));
+  const refreshWaits = async () => {
+    button('View').click();
+    await until('the View menu opens', () => doc.querySelector('[data-focus-key="refresh"]'));
+    const waits = doc.querySelector('[data-focus-key="refresh"]')!.getAttribute('aria-disabled') === 'true';
+    button('View').click();
+    await until('the View menu closes', () => !doc.querySelector('[data-focus-key="refresh"]'));
+    return waits;
+  };
 
   trackingWrites = true;
   switchGate = new Promise<void>(resolve => { releaseSwitch = resolve; });
@@ -3537,27 +3478,27 @@ test('running change shows one status line while navigation, search and inspecto
     assert.equal(doc.querySelector('[data-testid="activity-status"]')!.textContent?.trim(), 'Switching Daily on for Claude Code and Codex');
     assert.equal(dailySwitch.disabled, true, 'writing switch waits while change runs');
 
-    // Navigating, mode/layout toggles, search, filters and inspector all stay usable.
+    // Navigating, the View menu, search and the panel all stay usable.
     const skillsNav = doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!;
     assert.equal(skillsNav.disabled, false, 'sidebar navigation stays enabled');
-    nav('installed');
-    assert.equal(button('Refresh').disabled, true, 'Refresh waits while change runs');
+    await nav('installed');
+    assert.equal(await refreshWaits(), true, 'Refresh waits while change runs');
     assert.equal(doc.querySelector('[data-testid="activity-status"]')!.textContent?.trim(), 'Switching Daily on for Claude Code and Codex');
     const search = doc.querySelector<HTMLInputElement>('#skills-search')!;
     assert.equal(search.disabled, false);
     type(search, 'tdd');
-    await until('filtered skill card appears during write', () => doc.querySelector('[data-focus-key^="skill-inspect:"]'));
-    const inspectBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!;
-    assert.equal(inspectBtn.disabled, false, 'inspector trigger stays enabled during write');
-    inspectBtn.click();
-    await until('inspector drawer opens and loads file during write', () => doc.querySelector('.inspector-drawer .document'));
-    const inspectorSwitch = doc.querySelector<HTMLButtonElement>('.inspector-drawer [role="switch"]')!;
-    assert.equal(inspectorSwitch.disabled, true, 'inspector write switch waits');
+    await until('the search answers during the write', () => skillRow(doc, 'matt:skills/tdd') && !skillRow(doc, 'matt:skills/grill-with-docs'));
+    skillRow(doc, 'matt:skills/tdd')!.querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+    await until('the panel opens during the write', () => itemPanel(doc));
+    const says = await openPart(doc, 'says');
+    await until('the panel reads the file during the write', () => says.textContent!.includes('Test-Driven Development'));
+    const panelSwitch = itemPanel(doc)!.querySelector<HTMLButtonElement>('[role="switch"]')!;
+    assert.equal(panelSwitch.disabled, true, 'the panel switch waits');
 
-    // Attempt concurrent writes through the inspector switch, top-bar Refresh and Command Palette;
+    // Attempt concurrent writes through the panel's switch, Refresh and the Command Palette;
     // every write path must wait while the first write is in flight.
-    inspectorSwitch.click();
-    refresh();
+    panelSwitch.click();
+    await refresh();
     doc.defaultView!.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
     await until('palette opens during write', () => doc.querySelector('.command-palette'));
     const paletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
@@ -3575,11 +3516,11 @@ test('running change shows one status line while navigation, search and inspecto
     releaseSwitch();
   }
   await until('status line clears once write finishes', () => !doc.querySelector('[data-testid="activity-status"]') && doc.querySelector('#app[aria-busy=false]'));
-  assert.equal(button('Refresh').disabled, false, 'Refresh re-enables after write');
+  assert.equal(await refreshWaits(), false, 'Refresh re-enables after write');
 });
 
 // Intent: approved plan (clearer screens, formal verification bounded check) — while a write runs,
-// concurrent writes are rejected and reads (navigation, inspector open, file switch) show either the
+// concurrent writes are rejected and reads (navigation, opening the panel, another file) show either the
 // before state or the after state, never a mix of before and after or of two different reader requests.
 test('bounded check: concurrent write rejection and atomic before/after reads in every order of 4 events', async t => {
   const READ_ONLY_IPCS = new Set([
@@ -3597,7 +3538,7 @@ test('bounded check: concurrent write rejection and atomic before/after reads in
   // - R_file: readFile('notes.md') on alpha resolves (started before switching to beta)
   // - R_next: openReader on beta ('SKILL.md') resolves (the latest reader request)
   // At every step before W_snap, we attempt concurrent writes and verify the UI shows strictly
-  // before state (even after W_engine finishes) and never mixes alpha's notes.md into beta's inspector.
+  // before state (even after W_engine finishes) and never mixes alpha's notes.md into beta's panel.
   const orders = permute(['W_engine', 'W_snap', 'R_file', 'R_next'] as const)
     .filter(order => order.indexOf('W_engine') < order.indexOf('W_snap'));
   assert.equal(orders.length, 12);
@@ -3654,7 +3595,9 @@ test('bounded check: concurrent write rejection and atomic before/after reads in
     requests['packdeck.profile.create']({ name: 'Daily' });
     requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
     markProfileConfirmed(dom, requests, 'Daily');
-    refresh();
+    await refresh();
+    await showDetails(doc);
+    await nav('profiles');
     await until('Daily ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]'));
 
     // Start the write (Daily: off -> on). Before snapshot has Daily off.
@@ -3665,19 +3608,20 @@ test('bounded check: concurrent write rejection and atomic before/after reads in
       dailySwitch.click();
       await until('write in flight', () => doc.querySelector('[data-testid="activity-status"]'));
 
-      // Navigate to Skills, open alpha, start readFile('notes.md'), then switch inspector to beta.
-      nav('installed');
+      // Go to the Library, open alpha, start readFile('notes.md'), then open beta.
+      await nav('installed');
       const inspectOf = (skill: string) => [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')]
         .find(node => node.textContent?.trim() === skill)!;
       assert.ok(inspectOf('alpha') && inspectOf('beta'), 'alpha and beta visible');
+      const says = () => itemPanel(doc)?.querySelector('[data-part="says"]')?.textContent ?? '';
       inspectOf('alpha').click();
-      await until('alpha SKILL.md loaded', () => doc.querySelector('.inspector-drawer .document')?.textContent?.includes('Alpha SKILL'));
-      doc.querySelector<HTMLButtonElement>('[data-focus-key="inspector-tab:files"]')!.click();
+      await openPart(doc, 'says');
+      await until('alpha SKILL.md loaded', () => says().includes('Alpha SKILL'));
+      await openPart(doc, 'files');
       await until('alpha files listed', () => doc.querySelector('[data-focus-key="file:notes.md"]'));
       gateReads = true;
       doc.querySelector<HTMLButtonElement>('[data-focus-key="file:notes.md"]')!.click();
       await until('alpha notes.md read started', () => readGates.has('alpha:notes.md'));
-      doc.querySelector<HTMLButtonElement>('[aria-label="Close inspector"]')!.click();
       inspectOf('beta').click();
       await until('beta SKILL.md read started', () => readGates.has('beta:SKILL.md'));
       gateReads = false;
@@ -3685,10 +3629,10 @@ test('bounded check: concurrent write rejection and atomic before/after reads in
       let snapDone = false;
       let nextDone = false;
       for (const step of order) {
-        // Attempt concurrent writes before snapshot commit (inspector switch, Refresh, and a card's switch).
+        // Attempt concurrent writes before snapshot commit (the panel's switch, Refresh, and a row's switch).
         if (!snapDone) {
-          doc.querySelector<HTMLButtonElement>('.inspector-drawer [role="switch"]')?.click();
-          refresh();
+          doc.querySelector<HTMLButtonElement>('[data-item-panel] [role="switch"]')?.click();
+          await refresh();
           doc.querySelector<HTMLButtonElement>('[data-focus-key="skill-switch:matt:skills/tdd"]')!.click();
           assert.equal(writeCount, 1, `order ${order.join(',')}: concurrent write rejected before ${step}`);
         }
@@ -3705,22 +3649,16 @@ test('bounded check: concurrent write rejection and atomic before/after reads in
           for (let i = 0; i < 4; i++) await tick();
         } else if (step === 'R_next') {
           readGates.get('beta:SKILL.md')!();
-          await until('beta text shown', () => doc.querySelector('.inspector-drawer .document'));
+          await until('beta text shown', () => says().includes('Beta SKILL'));
           nextDone = true;
         }
 
-        // Check invariant: inspector stays on beta and never mixes alpha's notes.md content.
-        const title = doc.querySelector('.inspector-drawer [data-slot="dialog-title"]')?.textContent?.trim();
-        assert.equal(title, 'beta', `order ${order.join(',')} after ${step}: inspector stays on beta`);
-        const docText = doc.querySelector('.inspector-drawer .document')?.textContent ?? '';
-        if (!nextDone) {
-          assert.equal(docText, '', `order ${order.join(',')} after ${step}: stale alpha notes.md never shown in beta inspector`);
-        } else {
-          assert.ok(docText.includes('Beta SKILL') && !docText.includes('Alpha Notes'), `order ${order.join(',')} after ${step}: beta content shown without alpha notes`);
-        }
+        // Check invariant: the panel stays on beta and never mixes in alpha's text.
+        assert.equal(itemPanel(doc)?.querySelector('h2')?.textContent, 'beta', `order ${order.join(',')} after ${step}: the panel stays on beta`);
+        assert.equal(says().includes('Beta SKILL'), nextDone, `order ${order.join(',')} after ${step}: beta shows once it is read`);
+        assert.ok(!/Alpha (Notes|SKILL)/.test(says()), `order ${order.join(',')} after ${step}: alpha's text is never shown for beta`);
         // Daily's skill reads as before (off) until W_snap commits, even after W_engine resolves.
-        const card = doc.querySelector('[data-skill-key="matt:skills/tdd"]');
-        assert.equal(/Active in profile/.test(card!.textContent!), snapDone, `order ${order.join(',')} after ${step}: atomic before/after state`);
+        assert.equal(/Active in profile/.test(skillRow(doc, 'matt:skills/tdd')!.textContent!), snapDone, `order ${order.join(',')} after ${step}: atomic before/after state`);
       }
       assert.equal(writeCount, 1, `order ${order.join(',')}: only one write ran`);
       assert.ok(dom.window.document === doc);
@@ -3753,20 +3691,20 @@ test('late reader error after navigation and late fingerprint reply after Hide a
   });
 
   try {
-    nav('installed');
+    await nav('installed');
     gateRead = true;
     doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
-    await until('inspector read started', () => releaseReads.length > 0, 2000);
-    // Navigate away to Profiles before the read fails; the late error must be dropped.
-    nav('profiles');
+    await until('the panel starts to read', () => releaseReads.length > 0, 2000);
+    // Go Home before the read fails; the late error must be dropped.
+    await nav('profiles');
     gateRead = false;
     for (const release of releaseReads.splice(0)) release();
     for (let i = 0; i < 4; i++) await tick();
-    assert.ok(!doc.querySelector('.inspector-drawer'), 'inspector remains closed after navigation');
-    assert.equal(doc.querySelector('#messages .error')?.textContent?.includes('late read failure') ?? false, false, 'late reader error dropped after navigation');
+    assert.ok(!itemPanel(doc), 'the panel stays closed after navigation');
+    assert.equal(doc.body.textContent!.includes('late read failure'), false, 'late reader error dropped after navigation');
 
     // In Settings, start fingerprint inspection and click Hide before it replies; late reply must not reopen it.
-    nav('settings');
+    await nav('settings');
     await until('Inspect button visible', () => [...doc.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Inspect'), 2000);
     gateFingerprint = true;
     button('Inspect').click();
@@ -3784,10 +3722,10 @@ test('late reader error after navigation and late fingerprint reply after Hide a
   }
 });
 
-// Intent: approved plan (clearer screens) — overlapping idle inspector opens keep readerRefreshing
+// Intent: approved plan (clearer screens) — overlapping idle opens of the panel keep readerRefreshing
 // locked until the latest refresh settles, closing clears it, and a write starting during load skips
 // the superseded idle snapshot refresh.
-test('idle inspector refresh sequence handles overlapping opens, close, and mid-load writes', async t => {
+test('idle panel refresh sequence handles overlapping opens, close, and mid-load writes', async t => {
   const readGates = new Map<string, Array<() => void>>();
   const releaseSkill = (skill: string) => {
     for (const release of readGates.get(skill)?.splice(0) ?? []) release();
@@ -3824,10 +3762,10 @@ test('idle inspector refresh sequence handles overlapping opens, close, and mid-
     requests['packdeck.profile.create']({ name: 'Daily' });
     requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
     markProfileConfirmed(dom, requests, 'Daily');
-    refresh();
+    await refresh();
     await until('Daily profile ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]'), 2000);
 
-    nav('installed');
+    await nav('installed');
     // Let background descriptions settle before gating reads.
     for (let i = 0; i < 6; i++) await tick();
     const inspectOf = (skill: string) => [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')]
@@ -3838,7 +3776,7 @@ test('idle inspector refresh sequence handles overlapping opens, close, and mid-
     gateSnap = true;
     inspectOf('tdd').click();
     await until('tdd read started', () => (readGates.get('tdd')?.length ?? 0) > 0, 2000);
-    doc.querySelector<HTMLButtonElement>('[aria-label="Close inspector"]')!.click();
+    doc.querySelector<HTMLButtonElement>('[aria-label="Close panel"]')!.click();
     // Closing the reader immediately clears readerRefreshing (app is not stuck busy).
     assert.equal(doc.querySelector('#app')!.getAttribute('aria-busy'), 'false', 'closing reader clears readerRefreshing');
 
@@ -3859,12 +3797,12 @@ test('idle inspector refresh sequence handles overlapping opens, close, and mid-
     await until('grill-with-docs refresh settles', () => doc.querySelector('#app[aria-busy=false]'), 2000);
 
     // 2. Starting a write while an idle openReader load is in flight skips the idle snapshot IPC.
-    doc.querySelector<HTMLButtonElement>('[aria-label="Close inspector"]')!.click();
+    doc.querySelector<HTMLButtonElement>('[aria-label="Close panel"]')!.click();
     snapCount = 0;
     inspectOf('tdd').click();
     await until('second tdd read started', () => (readGates.get('tdd')?.length ?? 0) > 0, 2000);
     gateScan = true;
-    refresh();
+    await refresh();
     await until('Refresh scan in flight', () => Boolean(releaseScan), 2000);
     releaseSkill('tdd');
     for (let i = 0; i < 4; i++) await tick();
@@ -3875,7 +3813,7 @@ test('idle inspector refresh sequence handles overlapping opens, close, and mid-
     await until('Refresh finishes cleanly', () => doc.querySelector('#app[aria-busy=false]'), 2000);
 
     // 3. An already-in-flight pre-write idle snapshot settling after a write finishes must not overwrite post-write state.
-    doc.querySelector<HTMLButtonElement>('[aria-label="Close inspector"]')!.click();
+    doc.querySelector<HTMLButtonElement>('[aria-label="Close panel"]')!.click();
     gateReads = false;
     gateSnap = true;
     inspectOf('tdd').click();
@@ -3903,9 +3841,9 @@ test('idle inspector refresh sequence handles overlapping opens, close, and mid-
   }
 });
 
-// Intent: approved plan (clearer screens) — one Refresh button replaces Scan skills and the
-// unlabeled refresh icon, rescans agent skill folders, and keeps the current screen.
-test('single Refresh button replaces Scan skills and rescans agent skill folders', async t => {
+// Intent: approved plan (where every feature goes) — Refresh leaves the bar for the Library's View menu, reads the
+// agents' skill folders again, and keeps the current screen.
+test('Refresh in the View menu rescans agent skill folders and stays on the Library', async t => {
   let claudeSkills = '';
   let scanCalls = 0;
   const { doc, button, nav, until, refresh } = await setup(t, (name, result) => {
@@ -3926,27 +3864,21 @@ test('single Refresh button replaces Scan skills and rescans agent skill folders
     };
   });
 
-  nav('skills');
-  const topButtons = [...doc.querySelectorAll<HTMLButtonElement>('#top button')];
-  assert.equal(topButtons.filter(b => /scan/i.test(b.textContent ?? '') || /scan/i.test(b.getAttribute('aria-label') ?? '')).length, 0, 'no Scan skills button in top bar');
-  const refreshButtons = topButtons.filter(b => b.textContent?.trim() === 'Refresh' || b.getAttribute('aria-label') === 'Refresh');
-  assert.equal(refreshButtons.length, 1, 'exactly one Refresh button in top bar');
-  assert.equal(refreshButtons[0].textContent?.trim(), 'Refresh', 'Refresh button has visible label');
+  await nav('skills');
+  assert.ok(![...doc.querySelectorAll('button')].some(node => /scan|refresh/i.test(`${node.textContent} ${node.getAttribute('aria-label')}`)), 'no button of its own');
 
-  // Add a new skill on disk, press Refresh in the Library's heading, stay there and see it.
+  // Add a new skill on disk, press Refresh, stay there and see it.
   fs.mkdirSync(path.join(claudeSkills, 'fresh-skill'), { recursive: true });
   fs.writeFileSync(path.join(claudeSkills, 'fresh-skill', 'SKILL.md'), '---\nname: fresh-skill\ndescription: Found by Refresh.\n---\n# fresh-skill\n');
-  refresh();
+  await refresh();
   await until('Refresh finishes', () => doc.querySelector('#app[aria-busy=false]'));
   assert.equal(scanCalls, 1, 'Refresh invokes packdeck.scan to rescan agent skill folders');
-  assert.equal(doc.querySelector('#top h1')?.textContent?.trim(), 'Library', 'Refresh keeps current screen');
-  nav('installed');
-  await until('newly scanned skill appears in Skills', () => doc.querySelector('.skill-card[data-skill-key="installed:claude:fresh-skill"]'));
+  assert.equal(doc.querySelector('h1')?.textContent?.trim(), 'Library', 'Refresh keeps current screen');
+  await until('the new skill appears', () => doc.querySelector('[data-skill-key="installed:claude:fresh-skill"]'));
 });
 
-// Intent: approved plan (clearer screens) — Skills mode button reads By agent / pack and Command
-// Palette uses agent instead of Harness, matching the sidebar and All agents filter.
-test('Skills mode button reads By agent / pack and Command Palette uses agent wording', async t => {
+// Intent: approved plan (clearer screens) — the View menu and the Command Palette both say agent, never Harness.
+test('the View menu and the Command Palette use agent wording', async t => {
   const { doc, dom, button, nav, type, until, refresh } = await setup(t, undefined, (dir) => {
     const claudeSkills = path.join(dir, 'claude-skills');
     fs.mkdirSync(path.join(claudeSkills, 'commit-message'), { recursive: true });
@@ -3962,28 +3894,27 @@ test('Skills mode button reads By agent / pack and Command Palette uses agent wo
       },
     };
   });
-  refresh();
+  await refresh();
   await until('scan finishes', () => doc.querySelector('#app[aria-busy=false]'));
 
-  nav('installed');
-  const modeButtons = [...doc.querySelectorAll<HTMLButtonElement>('[aria-label="Skills view"] button')].map(b => b.textContent?.trim());
-  assert.deepEqual(modeButtons, ['All Skills', 'By agent / pack']);
+  await nav('installed');
+  await chooseMenu(doc, 'View', 'Group by agent or pack');
+  assert.equal(doc.querySelector('[data-pack-heading="installed:claude"]')?.textContent, 'Claude Code');
 
   // Command palette uses agent wording and no Harness label.
   doc.defaultView!.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true }));
   await until('palette opens', () => doc.querySelector('.command-palette'));
   const paletteInput = doc.querySelector<HTMLInputElement>('input[aria-label="Command palette search"]')!;
   type(paletteInput, 'agent');
-  await until('palette shows agent entries', () => doc.querySelector('.command-palette [role="listbox"]')?.textContent?.includes('Switch to By agent / pack'));
+  await until('palette shows agent entries', () => doc.querySelector('.command-palette [role="listbox"]')?.textContent?.includes('Group skills by agent or pack'));
   const agentListText = doc.querySelector('.command-palette [role="listbox"]')!.textContent ?? '';
-  assert.ok(agentListText.includes('Switch to By agent / pack'), agentListText);
-  assert.ok(agentListText.includes('Browse skills grouped by agent folder and library pack'), agentListText);
+  assert.ok(agentListText.includes('Each agent and each pack under its own heading'), agentListText);
   assert.ok(!/\bHarness\b/i.test(agentListText), `unexpected Harness wording: ${agentListText}`);
   assert.ok(!agentListText.includes('Scan installed agent skills'), 'duplicate Scan action removed from palette');
 
   type(paletteInput, 'Claude Code');
   await until('Claude Code agent folder shown', () => doc.querySelector('.command-palette [role="listbox"]')?.textContent?.includes('Claude Code'));
-  const claudeOption = [...doc.querySelectorAll('.command-palette [role="option"]')].find(n => n.textContent?.includes('Claude Code'))!;
+  const claudeOption = [...doc.querySelectorAll('.command-palette [role="option"]')].find(n => n.textContent?.startsWith('Claude Code'))!;
   assert.ok(claudeOption.textContent?.includes('Agent'), `installed agent folder badged Agent: ${claudeOption.textContent}`);
   assert.ok(!/\bHarness\b/i.test(claudeOption.textContent ?? ''), claudeOption.textContent ?? '');
 });

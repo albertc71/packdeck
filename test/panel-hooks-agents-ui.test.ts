@@ -1,6 +1,6 @@
 // Panel interaction tests covering offline harness SVG icons, Sidebar/Settings live detection
-// & Grok dedupe setting, Skills | Hooks | Subagents switcher, Deduplicate banner, Hook Inspector
-// (Overview, hash-bound Approve/Deny, interactive Test Run + Stop), Agent Inspector, and Ctrl+K.
+// & Grok dedupe setting, the Library's type buttons, the duplicates row on Home, a hook's panel
+// (hash-bound yes and taking it back, interactive test run + Stop), a subagent's panel, and Ctrl+K.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -11,7 +11,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadProfiles, loadTags } from "../src/store.ts";
-import { openProfile, panelWindow, tick, waitForDom, waitForResults } from "./panel-setup.ts";
+import { chooseMenu, closePanel, itemPanel, openItem, openPart, openProfile, panelWindow, tick, waitForDom, waitForResults } from "./panel-setup.ts";
 
 function writeSkill(dir: string, name: string, description: string) {
   fs.mkdirSync(dir, { recursive: true });
@@ -250,7 +250,7 @@ test("Sidebar and Settings render offline SVG icons for Copilot, Kimi, OpenCode,
   assert.equal(grokSelect.value, "disable-compat");
 });
 
-test("Skills | Hooks | Agents top-level switcher shares Grid/List, tags, batch toolbar and Ctrl+K, and Home offers Deduplicate", async (t) => {
+test("Skills, Hooks and Subagents share the Library's layouts, tags, batch bar and Ctrl+K, and Home offers Deduplicate", async (t) => {
   const { doc, dom, packdeckHome, nav, type, idle } = await setupHub(t, { grokDesktop: true });
 
   // The Grok Build desktop app loads both copies of shared-review, the terminal's and the one in .agents: Home says so once, in Needs you
@@ -266,44 +266,46 @@ test("Skills | Hooks | Agents top-level switcher shares Grid/List, tags, batch t
   assert.match(doc.querySelector("#messages")!.textContent!, /Deduplication/);
   nav("skills");
 
-  // Switch to Hooks tab
+  // Press the Hooks type button
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  assert.ok(doc.querySelectorAll(".hook-card").length >= 4, "Hooks tab renders hook cards");
+  const hookIds = () => [...doc.querySelectorAll<HTMLElement>("[data-hook-id]")].map((node) => node.dataset.hookId);
+  const listed = hookIds();
+  assert.ok(listed.length >= 4, "Hooks lists the hooks");
 
-  // Shared Compact List & Card Grid toggle works on Hooks
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:list"]')!.click();
-  assert.equal(doc.querySelectorAll(".hook-card").length, 0);
-  assert.ok(doc.querySelectorAll("tr[data-hook-id]").length >= 4);
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:grid"]')!.click();
-  assert.ok(doc.querySelectorAll(".hook-card").length >= 4);
+  // The same hooks show as rows and as tiles; only a tile has a height of its own
+  const tiled = () => [...doc.querySelectorAll<HTMLElement>("[data-hook-id]")].every((node) => node.style.height !== "");
+  assert.equal(tiled(), false);
+  await chooseMenu(doc, "View", "Tiles");
+  assert.equal(tiled(), true);
+  assert.deepEqual(hookIds(), listed);
 
-  // Select all hooks via Select shown after picking first -> verify batch Enable skips library & policy hooks
-  doc.querySelector<HTMLButtonElement>('.hook-card [role="checkbox"]')!.click();
+  // Select all hooks via Select shown after picking first -> verify the batch bar skips hooks from packs & policy hooks
+  doc.querySelector<HTMLButtonElement>('[data-hook-id] [role="checkbox"]')!.click();
   await waitForDom(doc, "hooks batch toolbar", () => doc.querySelector(".batch-toolbar"));
   const batchBar = doc.querySelector(".batch-toolbar")!;
   assert.ok(batchBar);
   [...batchBar.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Select shown")!.click();
-  await waitForDom(doc, "hooks batch warnings", () => /library hook skipped/i.test(doc.querySelector(".batch-toolbar")?.textContent ?? ""));
-  assert.match(doc.querySelector(".batch-toolbar")!.textContent!, /library hook skipped/i);
-  assert.match(doc.querySelector(".batch-toolbar")!.textContent!, /policy-enforced hook locked/i);
+  await waitForDom(doc, "hooks batch warnings", () => /1 hook from a pack skipped/.test(doc.querySelector(".batch-toolbar")?.textContent ?? ""));
+  assert.match(doc.querySelector(".batch-toolbar")!.textContent!, /1 hook enforced by a policy/);
 
   // Batch tag hooks & add to Daily profile
-  const batchTagInput = batchBar.querySelector<HTMLInputElement>('input[aria-label="Batch tag"]')!;
-  type(batchTagInput, "security-hook");
-  [...batchBar.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Add tag")!.click();
+  [...batchBar.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Tag")!.click();
+  await waitForDom(doc, "the tag field", () => doc.querySelector('input[aria-label="Batch tag"]'));
+  type(doc.querySelector<HTMLInputElement>('input[aria-label="Batch tag"]')!, "security-hook");
+  [...doc.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Add tag")!.click();
   await idle();
   assert.ok(Object.entries(loadTags(packdeckHome)).some(([k, v]) => k.startsWith("hook:") && v.includes("security-hook")));
 
-  [...batchBar.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Add to profile")!.click();
+  await chooseMenu(doc, "Add to profile", "Daily");
   await idle();
   assert.ok(loadProfiles(packdeckHome)[0].members.some((m) => m.kind === "hook"));
 
-  // Switch to Subagents tab -> tag + add to profile
+  // Press the Subagents type button -> pick one + add to profile
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:agents"]')!.click();
-  assert.ok(doc.querySelectorAll(".agent-card").length >= 4, "Agents tab renders agent cards");
-  doc.querySelector<HTMLButtonElement>('.agent-card [role="checkbox"]')!.click();
-  const agentBatch = doc.querySelector(".batch-toolbar")!;
-  [...agentBatch.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Add to profile")!.click();
+  assert.ok(doc.querySelectorAll("[data-agent-id]").length >= 4, "Subagents lists the subagents");
+  doc.querySelector<HTMLButtonElement>('[data-agent-id] [role="checkbox"]')!.click();
+  await waitForDom(doc, "the subagents batch bar", () => doc.querySelector(".batch-toolbar"));
+  await chooseMenu(doc, "Add to profile", "Daily");
   await idle();
   assert.ok(loadProfiles(packdeckHome)[0].members.some((m) => m.kind === "agent"));
 
@@ -321,31 +323,32 @@ test("Skills | Hooks | Agents top-level switcher shares Grid/List, tags, batch t
   await waitForResults(doc);
   assert.match(doc.querySelector('.command-palette [role="listbox"]')!.textContent!, /code-reviewer/);
   paletteInput.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-  await waitForDom(doc, "agent inspector opens from palette", () => doc.querySelector('[data-testid="agent-overview"]'));
+  await waitForDom(doc, "the subagent's panel opens from the palette", () => itemPanel(doc)?.querySelector('[data-testid="agent-state"]'));
+  await openPart(doc, "setup");
   assert.match(doc.querySelector('[data-testid="agent-model"]')!.textContent!, /claude-sonnet-4-5/);
 });
 
-test("Empty skills catalog still allows switching to Hooks and Agents tabs", async (t) => {
+test("An empty skills list still leads to Hooks and Subagents", async (t) => {
   const { doc, nav } = await setupHub(t, { emptySkills: true });
   nav("skills");
-  assert.match(doc.querySelector("#content")!.textContent!, /No skills found/);
+  assert.match(doc.querySelector("#content")!.textContent!, /No skills yet/);
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  assert.ok(doc.querySelectorAll(".hook-card").length >= 3, "Hooks render even when no skills exist");
+  assert.ok(doc.querySelectorAll("[data-hook-id]").length >= 3, "Hooks render even when no skills exist");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:agents"]')!.click();
-  assert.ok(doc.querySelectorAll(".agent-card").length >= 3, "Agents render even when no skills exist");
+  assert.ok(doc.querySelectorAll("[data-agent-id]").length >= 3, "Subagents render even when no skills exist");
 });
 
-test("Hook Inspector supports hash-bound Approve/Deny and interactive Test Run without auto-run or approval mutation", async (t) => {
+test("A hook's panel supports a hash-bound yes, taking it back and an interactive Test Run without auto-run or approval mutation", async (t) => {
   const { doc, packdeckHome, nav, type, selectOption, calls, idle } = await setupHub(t);
 
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
 
-  // 1. Library hook: Overview shows exact 64-char SHA-256; Approve records approvals.json; Deny revokes it.
+  // 1. Library hook: its panel shows the exact 64-char SHA-256; Allow records approvals.json; Take back my yes revokes it.
   const reviewBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key^="hook-review:"]')!;
-  assert.ok(reviewBtn, "library hook shows Review & approve button");
+  assert.ok(reviewBtn, "the library hook has a Review button");
   reviewBtn.click();
-  await waitForDom(doc, "hook approval panel", () => doc.querySelector('[data-testid="hook-approval-hash"]'));
+  await openPart(doc, "files");
   const shownHash = doc.querySelector('[data-testid="hook-approval-hash"]')!.textContent!.trim();
   assert.match(shownHash, /^[0-9a-f]{64}$/);
   assert.equal(loadApprovals(packdeckHome).length, 0);
@@ -359,20 +362,18 @@ test("Hook Inspector supports hash-bound Approve/Deny and interactive Test Run w
   await idle();
   assert.equal(loadApprovals(packdeckHome).length, 0);
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
+  await closePanel(doc);
 
-  // 2. Installed command hook: interactive Test Run tab never auto-runs, scrubs secrets, runs deny payload, shows verdict/stdout/stderr/diff
-  const testRunButtons = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]')];
-  const claudeTestBtn = testRunButtons.find((btn) => btn.getAttribute("data-focus-key")!.includes("claude"))!;
-  assert.ok(claudeTestBtn);
-  claudeTestBtn.click();
+  // 2. Installed command hook: its test run never auto-runs, scrubs secrets, runs deny payload, shows verdict/stdout/stderr/diff
+  await openItem(doc, doc.querySelector('[data-focus-key^="hook-inspect:"][data-focus-key*="claude"]'));
+  await openPart(doc, "try");
 
   await waitForDom(doc, "preview hash loaded", () => doc.querySelector('[data-testid="hook-preview-hash"]'));
-  assert.equal(calls.filter((c) => c.name === "packdeck.hook.test").length, 0, "opening Test Run never executes the hook");
+  assert.equal(calls.filter((c) => c.name === "packdeck.hook.test").length, 0, "opening Try it never executes the hook");
   const mountPreviewCount = calls.filter((c) => c.name === "packdeck.hook.preview").length;
   await tick();
   assert.equal(calls.filter((c) => c.name === "packdeck.hook.preview").length, mountPreviewCount, "preview effect does not loop on mount");
-  assert.equal(mountPreviewCount, 1, "opening Test Run fires exactly one preview call");
+  assert.equal(mountPreviewCount, 1, "opening Try it fires exactly one preview call");
 
   // Scrubbed env list shows TEST_SECRET_API_KEY as opt-in and PACKDECK_JOB_RESULT as always blocked without checkbox
   const envList = doc.querySelector('[data-testid="hook-env-list"]')!;
@@ -435,9 +436,8 @@ test("Hook Test Run Stop cancels a running hook cleanly via packdeck.hook.cancel
 
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  const claudeTestBtn = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-test-open:"]')]
-    .find((btn) => btn.getAttribute("data-focus-key")!.includes("claude"))!;
-  claudeTestBtn.click();
+  await openItem(doc, doc.querySelector('[data-focus-key^="hook-inspect:"][data-focus-key*="claude"]'));
+  await openPart(doc, "try");
 
   await waitForDom(doc, "Run enabled", () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')?.disabled === false);
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hook-test-run"]')!.click();
@@ -450,7 +450,7 @@ test("Hook Test Run Stop cancels a running hook cleanly via packdeck.hook.cancel
   await tick();
 });
 
-test("Agent Inspector shows frontmatter, model, tools, raw prompt and toggles Grok natively and Claude via quarantine", async (t) => {
+test("A subagent's panel shows frontmatter, model, tools, raw prompt and toggles Grok natively and Claude via quarantine", async (t) => {
   const { doc, grokHome, claudeHome, nav, idle } = await setupHub(t);
 
   nav("skills");
@@ -459,7 +459,9 @@ test("Agent Inspector shows frontmatter, model, tools, raw prompt and toggles Gr
   // Inspect Claude agent
   const claudeInspect = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="agent-inspect:"]')]
     .find((b) => b.textContent?.trim() === "code-reviewer")!;
-  claudeInspect.click();
+  await openItem(doc, claudeInspect);
+  await openPart(doc, "says");
+  await openPart(doc, "setup");
 
   await waitForDom(doc, "agent raw prompt loaded", () =>
     doc.querySelector('[data-testid="agent-raw-prompt"]')?.textContent?.includes("Review every diff for edge cases"),
@@ -470,17 +472,17 @@ test("Agent Inspector shows frontmatter, model, tools, raw prompt and toggles Gr
   assert.match(doc.querySelector('[data-testid="agent-frontmatter"]')!.textContent!, /Reviews code diffs/);
 
   // Toggle Claude agent off (quarantine) and back on
-  const sw = doc.querySelector<HTMLButtonElement>('.inspector-drawer [aria-label="Switch agent code-reviewer"]')!;
+  const sw = doc.querySelector<HTMLButtonElement>('[data-item-panel] [aria-label="Switch agent code-reviewer"]')!;
   sw.click();
   await idle();
   assert.equal(fs.existsSync(path.join(claudeHome, "agents", "code-reviewer.md")), false, "Claude agent quarantined");
   sw.click();
   await idle();
   assert.equal(fs.existsSync(path.join(claudeHome, "agents", "code-reviewer.md")), true, "Claude agent restored");
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
+  await closePanel(doc);
 
   // Toggle Grok agent natively in config.toml
-  const grokToggle = doc.querySelector<HTMLButtonElement>('.agent-card [aria-label="Toggle agent security-auditor"]')!;
+  const grokToggle = doc.querySelector<HTMLButtonElement>('[data-agent-id] [aria-label="Toggle subagent security-auditor"]')!;
   grokToggle.click();
   await idle();
   assert.match(fs.readFileSync(path.join(grokHome, "config.toml"), "utf8"), /\[subagents\.toggle\]/);
@@ -492,11 +494,11 @@ test("Adding library hook to profile does not mark skills/whole pack as added, C
   // Select a library hook, add it to Daily profile, then jump to guard-pack via Ctrl+K
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  const libHookCard = doc.querySelector<HTMLButtonElement>('[data-focus-key^="hook-review:"]')?.closest<HTMLElement>(".hook-card") ?? null;
-  assert.ok(libHookCard, "library hook card exists");
-  libHookCard.querySelector<HTMLButtonElement>('[data-focus-key^="hook-select:"]')!.click();
+  const libHook = doc.querySelector<HTMLButtonElement>('[data-focus-key^="hook-review:"]')?.closest<HTMLElement>("[data-hook-id]") ?? null;
+  assert.ok(libHook, "the library hook is listed");
+  libHook.querySelector<HTMLButtonElement>('[data-focus-key^="hook-select:"]')!.click();
   await waitForDom(doc, "hooks batch toolbar shown", () => doc.querySelector(".batch-toolbar"));
-  [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((b) => b.textContent?.trim() === "Add to profile")!.click();
+  await chooseMenu(doc, "Add to profile", "Daily");
   await idle();
 
   // Switch to guard-pack via Ctrl+K: selection must be cleared and "Add whole pack" must remain enabled (not falsely added)
@@ -510,41 +512,41 @@ test("Adding library hook to profile does not mark skills/whole pack as added, C
     );
   await waitForDom(doc, "guard-pack option shown", packOption);
   packOption()!.querySelector<HTMLButtonElement>("button")!.click();
-  await waitForDom(doc, "pack detail view opens", () => doc.querySelector('[data-focus-key="pack-add:guard-pack"]'));
-  const wholeBtn = doc.querySelector<HTMLButtonElement>('[data-focus-key="pack-add:guard-pack"]')!;
-  assert.equal(wholeBtn.disabled, false, "Adding a single hook member must not disable Add whole pack");
-  assert.match(wholeBtn.textContent!, /Add whole pack/);
-
-  // Switching back to All skills must have no leaked hook selection
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-mode:all"]')!.click();
-  await tick();
+  await waitForDom(doc, "the Library opens at the pack's heading", () => doc.querySelector('[data-pack-heading="guard-pack"]'));
   assert.ok(!doc.querySelector(".batch-toolbar"), "Hook selection was cleared on pack navigation");
+  const menu = doc.querySelector<HTMLButtonElement>('[aria-label="More for guard-pack"]')!;
+  menu.click();
+  const whole = () => [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((node) => node.textContent === "Add whole pack to Daily");
+  await waitForDom(doc, "the pack's menu offers the whole pack", whole);
+  assert.notEqual(whole()!.getAttribute("aria-disabled"), "true", "Adding a single hook member must not disable Add whole pack");
+  menu.click();
+  await waitForDom(doc, "the pack's menu closes", () => !whole());
 
-  // Switching between two hooks via Ctrl+K resets local tagDraft because HookInspector is keyed by hookId
+  // Switching between two hooks via Ctrl+K resets local tagDraft because the tags part is keyed by its item
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
   const inspectButtons = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')];
   assert.ok(inspectButtons.length >= 2, "at least two hooks exist");
-  inspectButtons[0]!.click();
-  await waitForDom(doc, "first hook inspector open", () => doc.querySelector('[data-focus-key="inspector-tab:tags"]'));
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="inspector-tab:tags"]')!.click();
+  const secondHookName = inspectButtons[1]!.textContent!.trim();
+  const secondHookFullName = inspectButtons[1]!.title;
+  await openItem(doc, inspectButtons[0]!);
+  await openPart(doc, "tags");
   await waitForDom(doc, "tag input shown", () => doc.querySelector<HTMLInputElement>('[aria-label="Add tag"]'));
   type(doc.querySelector<HTMLInputElement>('[aria-label="Add tag"]')!, "unsaved-draft");
   assert.equal(doc.querySelector<HTMLInputElement>('[aria-label="Add tag"]')!.value, "unsaved-draft");
 
   // Switch to another hook via Ctrl+K
-  const secondHookName = inspectButtons[1]!.textContent!.trim();
   doc.defaultView!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "k", ctrlKey: true, bubbles: true }));
   await waitForDom(doc, "palette opens while inspector active", () => doc.querySelector(".command-palette"));
-  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, secondHookName);
+  type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, secondHookFullName);
   await waitForResults(doc);
   const secondHookOption = () =>
     [...doc.querySelectorAll<HTMLElement>('.command-palette [role="option"]')].find((el) => el.textContent?.includes(secondHookName));
   await waitForDom(doc, "second hook option shown", secondHookOption);
   secondHookOption()!.querySelector<HTMLButtonElement>("button")!.click();
   await waitForDom(doc, "second hook inspector opened", () =>
-    doc.querySelector('.inspector-drawer')?.textContent?.includes(secondHookName),
+    itemPanel(doc)?.querySelector("h2")?.textContent === secondHookName,
   );
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="inspector-tab:tags"]')!.click();
+  await openPart(doc, "tags");
   await waitForDom(doc, "second hook inspector tag input reset", () => {
     const input = doc.querySelector<HTMLInputElement>('[aria-label="Add tag"]');
     return input && input.value === "";
@@ -552,7 +554,7 @@ test("Adding library hook to profile does not mark skills/whole pack as added, C
   assert.ok(calls.filter((c) => c.name === "packdeck.hooks.read").length >= 2);
 });
 
-test("Hook Inspector Check trigger previews Claude Code events and matchers without invoking the runner or mutating files", async (t) => {
+test("When it runs, in a hook's panel, previews Claude Code events and matchers without invoking the runner or mutating files", async (t) => {
   const { dir, claudeHome, packdeckHome, doc, nav, type, selectOption, calls, requests, idle } = await setupHub(t);
   const marker = path.join(dir, "trigger-preview-marker.txt");
   const formatScript = path.join(claudeHome, "hooks", "format.mjs");
@@ -578,22 +580,26 @@ test("Hook Inspector Check trigger previews Claude Code events and matchers with
   requests["packdeck.scan"]();
   nav("skills");
   doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
-  doc.querySelector<HTMLButtonElement>('button[aria-label="Refresh"], [data-focus-key="refresh"]')?.click();
+  // A row's heading is short, and its title holds the full name with the event and matcher these hooks differ by.
+  const hookButtons = (...parts: string[]) =>
+    [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].filter((b) => parts.every((part) => b.title.includes(part)));
+  await chooseMenu(doc, "View", "Refresh");
   await idle();
   await waitForDom(doc, "Edit|Write hook card rendered", () =>
-    [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].find((b) => b.textContent?.includes("Edit|Write")),
+    hookButtons("Edit|Write")[0],
   );
 
-  const openByText = async (text: string) => {
-    const btn = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].find((b) => b.textContent?.includes(text));
-    assert.ok(btn, `expected hook button containing ${text}`);
-    btn.click();
+  const openByName = async (text: string) => {
+    const btn = hookButtons(text)[0];
+    assert.ok(btn, `expected a hook whose full name has ${text}`);
+    await openItem(doc, btn);
+    await openPart(doc, "when");
     await waitForDom(doc, `check trigger shown for ${text}`, () => doc.querySelector('[data-testid="hook-check-trigger"]'));
   };
 
   const runnerCallsBefore = calls.filter((c) => c.name.startsWith("packdeck.hook.")).length;
 
-  await openByText("Edit|Write");
+  await openByName("Edit|Write");
   const eventSel = () => doc.querySelector<HTMLSelectElement>("#hook-trigger-event")!;
   const toolInput = () => doc.querySelector<HTMLInputElement>("#hook-trigger-tool")!;
   const statusText = () => doc.querySelector('[data-testid="hook-trigger-status"]')!.textContent!.trim();
@@ -613,42 +619,40 @@ test("Hook Inspector Check trigger previews Claude Code events and matchers with
   assert.equal(statusText(), "Does not match");
   assert.match(resultText(), /Read/);
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
-  await openByText("PreToolUse:*:");
+  await closePanel(doc);
+  await openByName("PreToolUse:*:");
   assert.equal(toolInput().value, "", "Check trigger input resets on hook switch");
   type(toolInput(), "WebFetch");
   assert.equal(statusText(), "Match");
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
-  await openByText("mcp__memory__.*");
+  await closePanel(doc);
+  await openByName("mcp__memory__.*");
   type(toolInput(), "mcp__memory__get");
   assert.equal(statusText(), "Not evaluated");
   assert.match(resultText(), /regular expression/i);
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
-  const ifHookBtn = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].find((b) =>
-    b.textContent?.includes("format.mjs") && b.textContent?.includes("PreToolUse:Bash:"),
-  )!;
+  await closePanel(doc);
+  const ifHookBtn = hookButtons("PreToolUse:Bash:", "format.mjs")[0];
   assert.ok(ifHookBtn, "expected PreToolUse Bash hook with if condition");
-  ifHookBtn.click();
+  await openItem(doc, ifHookBtn);
+  await openPart(doc, "when");
   await waitForDom(doc, "if hook inspector open", () => doc.querySelector('[data-testid="hook-trigger-conditions-check"]'));
   type(toolInput(), "Bash");
   assert.equal(statusText(), "Not evaluated");
   assert.match(doc.querySelector('[data-testid="hook-trigger-conditions-check"]')!.textContent!, /Bash\(rm \*\)/);
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
-  const nonStringCandidates = [...doc.querySelectorAll<HTMLButtonElement>('[data-focus-key^="hook-inspect:"]')].filter((b) =>
-    b.textContent?.includes("format.mjs") && b.textContent?.includes("PreToolUse:*:"),
-  );
+  await closePanel(doc);
+  const nonStringCandidates = hookButtons("PreToolUse:*:", "format.mjs");
   assert.ok(nonStringCandidates.length >= 2, "expected wildcard and non-string matcher hooks");
-  nonStringCandidates[nonStringCandidates.length - 1]!.click();
+  await openItem(doc, nonStringCandidates[nonStringCandidates.length - 1]!);
+  await openPart(doc, "when");
   await waitForDom(doc, "non-string matcher hook inspector open", () => doc.querySelector('[data-testid="hook-trigger-conditions-check"]'));
   type(toolInput(), "Write");
   assert.equal(statusText(), "Not evaluated");
   assert.match(doc.querySelector('[data-testid="hook-trigger-conditions-check"]')!.textContent!, /non-string matcher/);
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="close-inspector"]')!.click();
-  await openByText("PreToolUse:run_command:");
+  await closePanel(doc);
+  await openByName("PreToolUse:run_command:");
   assert.equal(statusText(), "Not evaluated");
   assert.match(doc.querySelector('[data-testid="hook-trigger-dialect"]')!.textContent!, /Not evaluated/);
 

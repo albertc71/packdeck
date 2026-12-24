@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { fixtures, panelWindow, tick, waitForDom } from "./panel-setup.ts";
+import { chooseMenu, fixtures, openPart, panelWindow, tick, waitForDom } from "./panel-setup.ts";
 
 function writeSkill(dir: string, name: string, desc: string, body: string) {
   fs.mkdirSync(dir, { recursive: true });
@@ -135,10 +135,10 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   await waitForDom(doc, "initial load finishes", () => doc.querySelector('#app[aria-busy="false"] #nav button'));
   assert.ok(watchListener, "panel subscribes to packdeckWatch");
 
-  // Open Skills hub and switch to Coverage Matrix layout
+  // Open the Library and ask its View menu who has what
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
-  await waitForDom(doc, "layout toggle renders", () => doc.querySelector('[data-focus-key="skills-layout:matrix"]'));
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
+  await waitForDom(doc, "the View button renders", () => doc.querySelector("#library-view"));
+  await chooseMenu(doc, "View", "Who has what");
   await waitForDom(doc, "coverage matrix renders", () => doc.querySelector('[data-testid="coverage-matrix"]'));
 
   // Detected agents appear; the absent Grok Build desktop app stays hidden until Show all agents is toggled
@@ -154,6 +154,11 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   doc.querySelector<HTMLButtonElement>('[data-testid="matrix-show-all-agents"]')!.click();
   await waitForDom(doc, "absent cursor column hides again", () => !colIds().includes("cursor"));
 
+  // The table holds the type Library is on until it is asked for every type.
+  assert.ok(!doc.querySelector('[data-matrix-row-kind="mcp"]'));
+  doc.querySelector<HTMLButtonElement>('[data-matrix-kind="all"]')!.click();
+  await waitForDom(doc, "every type has its rows", () => doc.querySelector('[data-matrix-row-kind="mcp"]'));
+
   // Cross-agent drift shows on both deploy-check skill and github-tools MCP rows
   assert.equal(
     doc.querySelector('[data-matrix-cell="installed:claude:deploy-check::claude"]')?.getAttribute("data-matrix-state"),
@@ -167,9 +172,9 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
 
   // Clicking an item name opens the Inspector drawer
   doc.querySelector<HTMLButtonElement>('[data-matrix-row="claude-json:mcp:github-tools"] button')!.click();
-  await waitForDom(doc, "MCP inspector opens from matrix", () => doc.querySelector(".inspector-drawer"));
-  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
-  await waitForDom(doc, "inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  await waitForDom(doc, "MCP inspector opens from matrix", () => doc.querySelector("[data-item-panel]"));
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Close panel"]')!.click();
+  await waitForDom(doc, "inspector closes", () => !doc.querySelector("[data-item-panel]"));
 
   // Toggling a switchable skill cell updates disk & matrix cell state
   doc.querySelector<HTMLButtonElement>('[data-matrix-cell="installed:claude:deploy-check::claude"] button')!.click();
@@ -204,7 +209,7 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   // A watch refresh arriving while a skill inspector's open-time refresh is in flight must not strand readerRefreshing/aria-busy.
   snapshotGate = new Promise<void>((resolve) => { holdNextSnapshot = resolve; });
   doc.querySelector<HTMLButtonElement>('[data-matrix-row="installed:claude:watch-added"] button')!.click();
-  await waitForDom(doc, "inspector opens while snapshot is held", () => doc.querySelector(".inspector-drawer") && doc.querySelector('#app[aria-busy="true"]'));
+  await waitForDom(doc, "inspector opens while snapshot is held", () => doc.querySelector("[data-item-panel]") && doc.querySelector('#app[aria-busy="true"]'));
   watchListener!({ paths: [path.join(claudeSkills, "after-hold")], at: Date.now() });
   writeSkill(path.join(claudeSkills, "after-hold"), "after-hold", "Added while inspector refreshed", "Body");
   requests["packdeck.scan"]();
@@ -215,28 +220,28 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
     doc.querySelector('#app[aria-busy="false"]') &&
     doc.querySelector('[data-matrix-row="installed:claude:after-hold"]'),
   );
-  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
-  await waitForDom(doc, "inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Close panel"]')!.click();
+  await waitForDom(doc, "inspector closes", () => !doc.querySelector("[data-item-panel]"));
 
   // Open agent inspector stays consistent after an outside edit triggers a watch refresh.
   const agentRowBtn = doc.querySelector<HTMLButtonElement>('[data-matrix-row-kind="agent"] button')!;
   agentRowBtn.click();
-  await waitForDom(doc, "agent inspector opens", () => doc.querySelector(".inspector-drawer")?.textContent?.includes("Check diffs."));
+  await openPart(doc, "says");
+  await waitForDom(doc, "agent inspector opens", () => doc.querySelector("[data-item-panel]")?.textContent?.includes("Check diffs."));
   fs.writeFileSync(path.join(claude, "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Review helper\n---\nUpdated outside.\n");
   watchListener!({ paths: [path.join(claude, "agents", "reviewer.md")], at: Date.now() });
   await waitForDom(doc, "open agent inspector picks up outside edit", () =>
-    doc.querySelector(".inspector-drawer")?.textContent?.includes("Updated outside."),
+    doc.querySelector("[data-item-panel]")?.textContent?.includes("Updated outside."),
   );
-  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
-  await waitForDom(doc, "agent inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Close panel"]')!.click();
+  await waitForDom(doc, "agent inspector closes", () => !doc.querySelector("[data-item-panel]"));
 
   // Editing a local hook script rotates its content-hashed hook.id; an open Hook Inspector stays attached to that declaration,
   // keeps a fresh preview visible when the snapshot catches up, and never cancels an in-flight guardrail verification.
   const hookRowBtn = doc.querySelector<HTMLButtonElement>('[data-matrix-row-kind="hook"] button')!;
   hookRowBtn.click();
-  await waitForDom(doc, "hook inspector opens", () => doc.querySelector(".inspector-drawer"));
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="inspector-tab:test-run"]')!.click();
-  await waitForDom(doc, "hook test-run tab opens", () => doc.querySelector('[aria-label="Stdin JSON payload"]'));
+  await openPart(doc, "try");
+  await waitForDom(doc, "the hook's test run opens", () => doc.querySelector('[aria-label="Stdin JSON payload"]'));
   const guardrails = doc.querySelector<HTMLElement>('[aria-label="Saved guardrails"]')!;
   const setField = (el: HTMLInputElement | HTMLTextAreaElement, value: string, proto: object) => {
     Object.getOwnPropertyDescriptor(proto, "value")!.set!.call(el, value);
@@ -278,8 +283,8 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
     "watch refresh completes and updates hook.id",
   );
   await tick();
-  assert.ok(!doc.querySelector(".inspector-drawer")?.textContent?.includes("Hook not found"), "hook inspector must not show Hook not found after script edit");
-  assert.ok(doc.querySelector('[aria-label="Stdin JSON payload"]') === stdinBefore, "test-run tab stays mounted across hook.id rotation");
+  assert.ok(!doc.querySelector("[data-item-panel]")?.textContent?.includes("Hook not found"), "hook inspector must not show Hook not found after script edit");
+  assert.ok(doc.querySelector('[aria-label="Stdin JSON payload"]') === stdinBefore, "the test run stays mounted across hook.id rotation");
   const verifyBtn = [...guardrails.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Verify saved cases");
   assert.ok(verifyBtn, "fresh preview stays visible after snapshot catches up to edited script");
 
@@ -308,12 +313,12 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   );
   assert.equal(calls.filter((name) => name === "packdeck.hook.cancel").length, cancelsBefore, "hook.id rotation must not cancel in-flight verification");
 
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="inspector-tab:source"]')!.click();
+  await openPart(doc, "says");
   await waitForDom(doc, "hook source reflects edited script bytes", () =>
-    doc.querySelector(".inspector-drawer")?.textContent?.includes("// edited again"),
+    doc.querySelector("[data-item-panel]")?.textContent?.includes("// edited again"),
   );
-  doc.querySelector<HTMLButtonElement>('button[aria-label="Close inspector"]')!.click();
-  await waitForDom(doc, "hook inspector closes", () => !doc.querySelector(".inspector-drawer"));
+  doc.querySelector<HTMLButtonElement>('button[aria-label="Close panel"]')!.click();
+  await waitForDom(doc, "hook inspector closes", () => !doc.querySelector("[data-item-panel]"));
 
   dom.window.dispatchEvent(new dom.window.Event("beforeunload"));
   assert.equal(unsubscribed, true);
