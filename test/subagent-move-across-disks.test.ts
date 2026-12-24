@@ -619,6 +619,22 @@ test("a copy of a subagent on a disk that does not tell files apart is left and 
   assert.deepEqual([others, under(live), recorded()], [[], whole, []]);
 });
 
+// Intent: README.md, "with nothing lost", for a subagent cloned with Git, which makes its objects read-only. Windows can
+// refuse to change or remove such a file.
+test("a subagent with a read-only Git object moves to another disk and back with nothing lost", (t) => {
+  const { live, parked, recorded, turn } = setup(t);
+  const object = path.join(live, ".git", "objects", "2f", "8b1c");
+  fs.mkdirSync(path.dirname(object), { recursive: true });
+  fs.writeFileSync(object, "blob 27");
+  setTimes(live);
+  fs.chmodSync(object, 0o444);
+  const original = stand(live);
+  turn(false);
+  assert.deepEqual([stand(parked), fs.existsSync(live), recorded()], [original, false, ["planner"]]);
+  turn(true);
+  assert.deepEqual([stand(live), fs.existsSync(parked), recorded()], [original, false, []]);
+});
+
 // Intent: a folder that can be removed as it is, such as one another account shares, is not refused for its mode.
 test("a subagent moves to another disk when the mode of a folder in it cannot be changed and need not be", { skip: windows && "POSIX access bits to make a folder read-only" }, (t) => {
   const { live, parked, recorded, turn } = setup(t);

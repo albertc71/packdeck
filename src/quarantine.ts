@@ -203,7 +203,7 @@ function placeCopy(from: string, to: string, original: fs.Stats): string | null 
   } catch (error) {
     undoOrReport(error, `Packdeck could not clean up its unfinished copy. Check ${to}.`, () => {
       confirmOwn(to, made);
-      fs.rmSync(to);
+      removeTree(to, true, () => confirmOwn(to, made));
     });
   }
   return made;
