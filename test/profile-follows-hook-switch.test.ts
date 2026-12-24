@@ -255,9 +255,11 @@ test("a hook Codex's old copy runs twice stays reported until Codex installs the
   assert.deepEqual(reported(), ONCE, "once Codex has the new copy");
 });
 
-// The hooks list has no row for the pack's hook then, so the person's own must say by itself what else runs it.
-test("a hook left in Codex's old copy after its pack was deleted is named by that copy on your own hook", (t) => {
-  const { engine, pack, settings, ids, codex, given } = setup(t);
+// The hooks list has no row for the pack's hook then, so the person's own must say by itself what else runs it. README.md:
+// "On macOS and Linux, a hook that names its program or its script as ~/… or "$HOME/…" counts as the same hook as one that
+// gives the full path".
+test("a hook left in Codex's old copy after its pack was deleted is named by that copy on your own hook, however that names its script", (t) => {
+  const { engine, pack, settings, ids, codex, given, reported } = setup(t);
   engine.on("Work");
   engine.toggleHook(ids.codex, false);
   codex.fails = true;
@@ -266,7 +268,12 @@ test("a hook left in Codex's old copy after its pack was deleted is named by tha
   engine.toggleHook(ids.codex, true);
   assert.deepEqual(given(codex.copy), ["codex"]);
   const own = () => engine.hooks().find((hook) => hook.sourceFile === settings.codex)!.duplicateStatus;
-  assert.deepEqual([own().status, own().harnesses, own().detail], ["active-duplicate", ["codex"], "Also active from Codex's copy of pd-work in codex"]);
+  const full = read(settings.codex);
+  for (const named of [null, ...(process.platform === "win32" ? [] : ["node ~/.claude/hooks/format.js", 'node "$HOME/.claude/hooks/format.js"'])]) {
+    if (named) fs.writeFileSync(settings.codex, JSON.stringify(full, (key, value) => (key === "command" ? named : value)));
+    assert.deepEqual([own().status, own().harnesses, own().detail], ["active-duplicate", ["codex"], "Also active from Codex's copy of pd-work in codex"], named ?? "the full path");
+    assert.deepEqual(reported().dedupe, ["hook"], named ?? "the full path");
+  }
   codex.fails = false;
   engine.dedupe({ fix: true });
   assert.equal(own().status, "unique", "once Codex has the new copy");
