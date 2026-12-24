@@ -158,22 +158,57 @@ const taken = (place: string) => new MoveRefusedError(`${place} already exists`)
 
 const hiddenIn = (folder: string) => path.join(folder, `.packdeck-move-${randomUUID()}`);
 
-// An empty file of Packdeck's own. The handle that makes a file tells which one it is, whatever happens to its name.
+// Runs a step that writes in a folder with that folder as the current one, so that the step reaches this very folder and
+// nothing somebody puts at its name: Linux and macOS go by the folder itself, and Windows lets nobody move or remove a current
+// folder, nor one above it. Node offers no other way that all three have. The step has to name what it writes from here, as
+// inFolder does, and an error then gets the whole path back.
+function within<T>(folder: string, made: string | null | undefined, step: () => T): T {
+  // Nothing relative leads anywhere from a current folder that is gone or closed by now, so the top will do in its place.
+  let before = "/";
+  try {
+    before = process.cwd();
+  } catch {}
+  try {
+    process.chdir(folder);
+  } catch {
+    throw lost(folder);
+  }
+  try {
+    if (!made || entityIdentity(".") !== made) throw lost(folder);
+    return step();
+  } catch (error) {
+    if (error instanceof Error) error.message = error.message.replace(/'\.(?=[/'])/g, () => `'${folder}`);
+    throw error;
+  } finally {
+    try {
+      process.chdir(before);
+    } catch {
+      process.chdir("/");
+    }
+  }
+}
+
+const inFolder = (file: string) => `./${path.basename(file)}`;
+
+// Runs a step within a folder that Packdeck knows by what it noted: one of its copy, or the one the copy goes to.
+type Inside = <T>(folder: string, step: () => T) => T;
+
+// An empty file of Packdeck's own in the current folder. The handle that makes a file tells which one it is, whatever happens
+// to its name.
 function marker(folder: string): { file: string; remove: () => void } {
-  const file = hiddenIn(folder), handle = fs.openSync(file, "wx", 0o600);
+  const file = hiddenIn(folder), handle = fs.openSync(inFolder(file), "wx", 0o600);
   let made: string | null;
   try {
     made = identityOf(fs.fstatSync(handle, { bigint: true }));
   } finally {
     fs.closeSync(handle);
   }
-  if (!made) throw lost(file);
   return {
     file,
     remove: () => {
       confirmOwn(file, made);
       if (fs.lstatSync(file).size) throw lost(file);
-      fs.unlinkSync(file);
+      fs.unlinkSync(inFolder(file));
     },
   };
 }
@@ -258,11 +293,13 @@ port.on("message", ({ folder, until }) => {
 });`;
 
 // Takes what is in the queue of a watch on Linux. Each report there is four numbers of four bytes, of which the second tells
-// what happened and the last how long the name after them is, which zeros fill up.
+// what happened and the last how long the name after them is, which zeros fill up. A folder where others change something all
+// the time can fill the queue as fast as it is read, so reading ends with a lost report after the first one or after 64 reads.
+// Unless somebody raised its limit, a full queue takes five at most.
 const IN_MODIFY = 0x2, IN_ATTRIB = 0x4, IN_Q_OVERFLOW = 0x4000;
 function takeQueued(queue: number): Reports {
   const reports: Reports = [];
-  for (;;) {
+  for (let reads = 0; reads < 64; reads += 1) {
     let size: number;
     try {
       size = fs.readSync(queue, block, 0, block.length, null);
@@ -272,25 +309,28 @@ function takeQueued(queue: number): Reports {
     }
     for (let at = 0; at < size;) {
       const what = block.readUInt32LE(at + 4), name = at + 16, end = name + block.readUInt32LE(at + 12);
-      if (what & IN_Q_OVERFLOW) reports.push(null);
-      else if (!(what & (IN_MODIFY | IN_ATTRIB))) reports.push(block.toString("utf8", name, end).replace(/\0+$/, ""));
+      if (what & IN_Q_OVERFLOW) return [null];
+      if (!(what & (IN_MODIFY | IN_ATTRIB))) reports.push(block.toString("utf8", name, end).replace(/\0+$/, ""));
       at = end;
     }
   }
+  return [null];
 }
 
 // Runs the step that makes an entry and returns the entry that step made, or null when it could be somebody's.
-type Make = (entry: string, create: () => void) => fs.BigIntStats | null;
+type Make = (entry: string, create: (name: string) => void) => fs.BigIntStats | null;
 
 // Makes folders and links, which no handle tells from others, while the system reports what happens beside them: one report
-// for the name of an entry is its making, and any other one means that it could be another entry by now. back is where the
-// folder has to return to in the same way.
-function whileWatched(folder: string, back?: string): { make: Make; end: () => void } {
+// for the name of an entry is its making, and any other one means that it could be another entry by now. confirmReturn finds
+// out whether the same can be done later in the folder that the original has to come back to.
+function whileWatched(folder: string, inside: Inside): { make: Make; confirmReturn: (back: string) => void; end: () => void } {
   const refused = (what: string, why: string) => new MoveRefusedError(`Packdeck could not ${what} (${why}), so it moved nothing`);
-  const unwatched = (at: string, why: string) => refused(`make sure that nobody else changes its copy in ${at}`, why);
-  const unreported = whyUnreported(folder), oneWay = back && whyUnreported(back);
-  if (unreported) throw unwatched(folder, unreported);
-  if (oneWay) throw refused(`put it back in ${back} later`, oneWay);
+  const unwatched = (at: string) => (why: string) => refused(`make sure that nobody else changes its copy in ${at}`, why);
+  const confirmReported = (at: string, refuse: (why: string) => Error) => {
+    const why = whyUnreported(at);
+    if (why) throw refuse(why);
+  };
+  confirmReported(folder, unwatched(folder));
   const linux = process.platform === "linux";
   const { port1: port, port2 } = new MessageChannel(), turn = new Int32Array(new SharedArrayBuffer(8));
   const worker = new Worker(linux ? LINUX_WATCHER : WINDOWS_WATCHER, { eval: true, execArgv: [], workerData: { port: port2, turn }, transferList: [port2] });
@@ -305,25 +345,23 @@ function whileWatched(folder: string, back?: string): { make: Make; end: () => v
     taken += 1;
     return receiveMessageOnPort(port)!.message;
   };
-  // Starts a watch and returns what ends it and gives its reports.
-  const watch = (at: string): () => Reports => {
+  // Starts a watch of the current folder and returns what ends it and gives its reports.
+  const watch = (at: string, refuse = unwatched(at)): () => Reports => {
     // Made ahead of the entry, so that a disk with no room for both is found out before there is an entry. Its removal is the
     // report that all earlier ones have come in.
     const last = linux ? undefined : marker(at);
-    port.postMessage(last ? { folder: at, until: path.basename(last.file) } : at);
+    port.postMessage(last ? { folder: at, until: path.basename(last.file) } : ".");
     const { queue, why } = answer();
     if (why) {
       last?.remove();
-      throw unwatched(at, why);
+      throw refuse(why);
     }
     if (last) return () => {
       last.remove();
       // The watch is over by then, which on Windows would keep the folder from being moved or removed.
       return answer().names ?? [null];
     };
-    // The end of the watch before this one is still in the queue.
-    takeQueued(queue!);
-    return () => {
+    const end = () => {
       try {
         return takeQueued(queue!);
       } finally {
@@ -331,19 +369,28 @@ function whileWatched(folder: string, back?: string): { make: Make; end: () => v
         Atomics.notify(turn, 1);
       }
     };
+    // The end of the watch before this one is still in the queue.
+    if (!takeQueued(queue!).includes(null)) return end;
+    end();
+    throw refuse("more changes there than it can follow");
   };
   return {
-    make: (entry, create) => {
+    make: (entry, create) => inside(path.dirname(entry), () => {
       const name = path.basename(entry), end = watch(path.dirname(entry));
       let made: fs.BigIntStats | undefined, reports: Reports;
       try {
-        create();
-        made = fs.lstatSync(entry, { bigint: true, throwIfNoEntry: false });
+        create(inFolder(entry));
+        made = fs.lstatSync(inFolder(entry), { bigint: true, throwIfNoEntry: false });
       } finally {
         reports = end();
       }
-      const about = reports.filter((report) => !report || report === name);
+      const about = reports.filter((report) => report === null || report === name);
       return made && about.length === 1 && about[0] === name ? made : null;
+    }),
+    confirmReturn: (back) => {
+      const refuse = (why: string) => refused(`put it back in ${back} later`, why);
+      confirmReported(back, refuse);
+      within(back, entityIdentity(back), () => watch(back, refuse)());
     },
     end: () => {
       port.close();
@@ -353,8 +400,9 @@ function whileWatched(folder: string, back?: string): { make: Make; end: () => v
 }
 
 // What Packdeck made in a hidden copy, a folder ahead of what is in it: which entry it is, for a file what it wrote there and,
-// but for a folder that is still being filled, how Packdeck left it.
-type Own = Map<string, { made: string | null; left?: string; sum?: string }>;
+// but for a folder that is still being filled, how Packdeck left it. mark is what it wrote on Windows to tell that the file came
+// from the web.
+type Own = Map<string, { made: string | null; left?: string; sum?: string; mark?: Buffer }>;
 
 // Another entry that is there by now does not take the place of the one first noted, and neither does none.
 function note(own: Own, file: string, info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }), filling = false): void {
@@ -386,17 +434,35 @@ function confirmLeft(file: string, own: Own): fs.BigIntStats {
 
 // Removes a hidden copy, or nothing of it when anything in it is not as Packdeck left it. The entries go one by one and a
 // folder only while it is empty, so that what somebody puts in or changes meanwhile stays too. at hears which one is next.
-function removeMade(copy: string, own: Own, at: (file: string) => void = () => {}): void {
+// On Windows somebody can give a file another stream before writeNew looks at its times, and then it seems to be as it was left.
+function removeMade(copy: string, own: Own, inside: Inside, at: (file: string) => void = () => {}): void {
   const confirmAll = (file: string) => {
     at(file);
     if (confirmLeft(file, own).isDirectory()) for (const name of fs.readdirSync(file)) confirmAll(path.join(file, name));
   };
   confirmAll(copy);
+  if (process.platform === "win32") {
+    at(copy);
+    const extra = keptWith(copy).find(({ what }) => what.startsWith("the stream "));
+    if (extra) {
+      at(extra.file);
+      throw lost(extra.file);
+    }
+    for (const [file, { mark, sum }] of own) {
+      at(file);
+      // Only a file has a sum. Asked of a link, this could be the mark of what it leads to.
+      const found = sum && originOf(file);
+      // The mark can be cut short, as on a full disk.
+      if (found && !mark?.subarray(0, found.length).equals(found)) throw lost(file);
+    }
+  }
   // What is gone by now needs nothing more, and the folder it was in shows whether something else is there instead.
   const each = (files: string[], step: (file: string, info: fs.BigIntStats) => void) => {
     for (const file of files) {
       at(file);
-      if (fs.lstatSync(file, { throwIfNoEntry: false })) step(file, confirmLeft(file, own));
+      if (!fs.lstatSync(file, { throwIfNoEntry: false })) continue;
+      const info = confirmLeft(file, own);
+      inside(path.dirname(file), () => step(file, info));
     }
   };
   each([...own.keys()], (file, info) => {
@@ -404,31 +470,34 @@ function removeMade(copy: string, own: Own, at: (file: string) => void = () => {
     // Windows can refuse to remove a read-only file, and elsewhere a read-only folder gives up nothing.
     const needed = info.isSymbolicLink() ? 0n : process.platform === "win32" ? 0o200n : folder ? 0o700n : 0n;
     const shut = (info.mode & needed) !== needed;
-    if (shut) fs.chmodSync(file, Number(info.mode | needed));
+    if (shut) fs.chmodSync(inFolder(file), Number(info.mode | needed));
     if (folder || shut) note(own, file, undefined, folder);
   });
-  each([...own.keys()].reverse(), (file, info) => info.isDirectory() ? fs.rmdirSync(file) : fs.unlinkSync(file));
+  each([...own.keys()].reverse(), (file, info) => info.isDirectory() ? fs.rmdirSync(inFolder(file)) : fs.unlinkSync(inFolder(file)));
 }
 
 const wouldLose = (file: string, what: string) => new MoveRefusedError(`Packdeck cannot copy ${file} to another disk with all that Windows keeps with it (${what}), so it moved nothing`);
 
 // Windows keeps in a second stream of a file that it came from the web, and warns before it runs such a file. A file without
 // that stream, and a disk without streams, are both "not found".
-function keepOrigin(from: string, to: string): void {
-  const found = (step: () => Buffer): Buffer | undefined => {
-    try {
-      return step();
-    } catch (error) {
-      if (!isGone(error)) throw error;
-    }
-  };
-  const mark = found(() => fs.readFileSync(`${from}:Zone.Identifier`));
+function originOf(file: string): Buffer | undefined {
+  try {
+    return fs.readFileSync(`${file}:Zone.Identifier`);
+  } catch (error) {
+    if (!isGone(error)) throw error;
+  }
+}
+
+function keepOrigin(from: string, to: string, own: Own, inside: Inside): void {
+  const mark = originOf(from);
   if (!mark) return;
-  const kept = found(() => {
-    fs.writeFileSync(`${to}:Zone.Identifier`, mark, { flag: "wx" });
-    return fs.readFileSync(`${to}:Zone.Identifier`);
-  });
-  if (!kept?.equals(mark)) throw wouldLose(from, "the mark that it came from the web");
+  own.get(to)!.mark = mark;
+  try {
+    inside(path.dirname(to), () => fs.writeFileSync(`${inFolder(to)}:Zone.Identifier`, mark, { flag: "wx" }));
+  } catch (error) {
+    if (!isGone(error)) throw error;
+  }
+  if (!originOf(to)?.equals(mark)) throw wouldLose(from, "the mark that it came from the web");
 }
 
 // Tells of each file in a folder, or of a single one, what else Windows keeps with it and a copy would lose. It tells of nothing
@@ -449,18 +518,24 @@ function Look($entry) {
 }
 try { Look (Get-Item -LiteralPath $env:PACKDECK_MOVE_FROM -Force); Say "" "" } catch { Say "" $_.Exception.Message }`;
 
-function confirmCarried(from: string): void {
-  const { error, stdout } = runPowerShell(WINDOWS_EXTRAS, { PACKDECK_MOVE_FROM: from });
+function keptWith(file: string): { what: string; file: string }[] {
+  const { error, stdout } = runPowerShell(WINDOWS_EXTRAS, { PACKDECK_MOVE_FROM: file });
   const told = (stdout ?? "").trimEnd().split(/\r?\n/).map((line) => line.split("|").map((text) => String.fromCharCode(...text.split(" ").filter(Boolean).map(Number))));
-  const [[what, file]] = told, [done, why] = told.at(-1)!;
-  if (what && file) throw wouldLose(file, what);
-  if (error || done || why !== "") throw new MoveRefusedError(`Packdeck could not find out what else Windows keeps with ${from} (${error?.message || why || "PowerShell did not tell"}), so it moved nothing`);
+  const [done, why] = told.pop()!;
+  if (error || done || why !== "") throw new MoveRefusedError(`Packdeck could not find out what else Windows keeps with ${file} (${error?.message || why || "PowerShell did not tell"}), so it moved nothing`);
+  return told.map(([what, of]) => ({ what, file: of }));
+}
+
+function confirmCarried(from: string): void {
+  const [extra] = keptWith(from);
+  if (extra) throw wouldLose(extra.file, extra.what);
 }
 
 // Writes a copy of a file at a free place, and notes how it leaves it, finished or not. The handle that made the file tells
 // which one it is and sets everything on it, so that nothing put there meanwhile is changed.
-function writeNew(from: string, to: string, original: fs.Stats, own: Own): void {
-  const windows = process.platform === "win32", sum = createHash("sha256"), handle = fs.openSync(to, "wx", 0o600);
+function writeNew(from: string, to: string, original: fs.Stats, own: Own, inside: Inside): void {
+  const windows = process.platform === "win32", sum = createHash("sha256");
+  const handle = inside(path.dirname(to), () => fs.openSync(inFolder(to), "wx", 0o600));
   // Until it can be told from others, it is there and nobody's.
   own.set(to, { made: null });
   try {
@@ -474,7 +549,7 @@ function writeNew(from: string, to: string, original: fs.Stats, own: Own): void 
     });
     if (windows) {
       confirmMade(to, own);
-      keepOrigin(from, to);
+      keepOrigin(from, to, own, inside);
     }
     fs.futimesSync(handle, timeOf(original.atimeMs), timeOf(original.mtimeMs));
     fs.fchmodSync(handle, original.mode);
@@ -494,11 +569,11 @@ function writeNew(from: string, to: string, original: fs.Stats, own: Own): void 
   }
 }
 
-// Fills an empty folder with a whole copy of another, with the modes and times of the original. confirm looks again at the
-// folder and at every one above it before something is put into it or set on it, so that nothing somebody put there meanwhile
-// is filled or changed. Node's own recursive copy does not look, and follows a link there. own gets every entry made, since
-// an undo may remove no other.
-function copyTree(from: string, to: string, confirm: () => void, own: Own, make: Make): void {
+// Fills an empty folder with a whole copy of another, with the modes and times of the original. inside puts everything into that
+// very folder, so that nothing somebody put there meanwhile is filled or changed, and confirm looks again at it and at every one
+// above it, so that a name found in another folder is not taken for one of the copy. Node's own recursive copy does not look, and
+// follows a link there. own gets every entry made, since an undo may remove no other.
+function copyTree(from: string, to: string, confirm: () => void, own: Own, inside: Inside, make: Make): void {
   const info = fs.lstatSync(from);
   for (const name of fs.readdirSync(from)) {
     const source = path.join(from, name), copy = path.join(to, name), entry = fs.lstatSync(source), folder = entry.isDirectory();
@@ -508,22 +583,19 @@ function copyTree(from: string, to: string, confirm: () => void, own: Own, make:
       confirm();
       confirmMade(copy, own);
     };
-    if (entry.isFile()) writeNew(source, copy, entry, own);
+    if (entry.isFile()) writeNew(source, copy, entry, own, inside);
     else {
-      const made = make(copy, () => {
-        if (folder) fs.mkdirSync(copy, { mode: 0o700 });
-        else fs.symlinkSync(fs.readlinkSync(source), copy, leadsToFolder(source) ? "dir" : "file");
-      });
+      const made = make(copy, (at) => folder ? fs.mkdirSync(at, { mode: 0o700 }) : fs.symlinkSync(fs.readlinkSync(source), at, leadsToFolder(source) ? "dir" : "file"));
       if (made) note(own, copy, made, folder);
     }
     confirmCopy();
-    if (folder) copyTree(source, copy, confirmCopy, own, make);
+    if (folder) copyTree(source, copy, confirmCopy, own, inside, make);
   }
-  confirm();
-  fs.lutimesSync(to, timeOf(info.atimeMs), timeOf(info.mtimeMs));
-  note(own, to, undefined, true);
-  confirm();
-  fs.chmodSync(to, info.mode);
+  inside(to, () => {
+    fs.lutimesSync(".", timeOf(info.atimeMs), timeOf(info.mtimeMs));
+    fs.chmodSync(".", info.mode);
+  });
+  // Not from inside it, since the mode it has by now can bar everybody from entering.
   note(own, to);
 }
 
@@ -556,29 +628,29 @@ function linked(file: string, to: string): boolean {
 
 // Puts a finished file at a free place where it can have no second name, and returns which file it is. It stays there only
 // whole and with its time. That comes from the original, as the finished file's did, so that a disk rounds both alike.
-function placeCopy(from: string, to: string, original: fs.Stats): string | null {
+function placeCopy(from: string, to: string, original: fs.Stats, inside: Inside): string | null {
   const own: Own = new Map();
   try {
-    writeNew(from, to, original, own);
+    writeNew(from, to, original, own, inside);
     if (fs.lstatSync(to).mtimeMs !== fs.lstatSync(from).mtimeMs) throw new Error(`${to} did not keep its time`);
   } catch (error) {
     undoOrReport(error, `Packdeck could not clean up its unfinished copy. Check ${to}.`, () => {
       if (!own.has(to)) return;
       checkWriteRoute(to);
-      removeMade(to, own);
+      removeMade(to, own, inside);
     });
   }
   return own.get(to)!.made;
 }
 
-// Gives a finished folder, or on Windows also a finished file, the name of its place, in one step that never replaces a file.
-// On Windows Node's own rename asks for that, so PowerShell does it there, with a command that works where Windows limits
-// PowerShell too.
+// Gives a finished folder, or on Windows also a finished file, the name of its place in the current folder, in one step that
+// never replaces a file. On Windows Node's own rename asks for that, so PowerShell does it there, with a command that works
+// where Windows limits PowerShell too.
 function takePlace(from: string, to: string): void {
   let failure: unknown;
   if (process.platform !== "win32") {
     try {
-      return fs.renameSync(from, to);
+      return fs.renameSync(inFolder(from), inFolder(to));
     } catch (error) {
       failure = error;
     }
@@ -611,37 +683,44 @@ interface DiskCopy {
 // name beside its place and takes the place in one step, as a folder does on one disk: all of it is there or nothing is, and
 // the step refuses anything there except, outside Windows, an empty folder made since the look just before it. Only a file on a
 // disk without hard links, outside Windows, is written at its place, by placeCopy.
-// Packdeck fills, changes and removes only what it surely made. The handle that makes a file tells, and for a folder the
-// system's reports of what happens to it do. Where those cannot be had in full, no folder is moved. An undo removes the hidden
-// copy only when every entry in it is as Packdeck left it, and names one that is not. Once the copy is there, Packdeck removes
-// nothing of it, since no check could tell for sure that nobody changed it: a later failure names it instead.
+// Packdeck fills, changes and removes only what it surely made, and writes only in a folder that is still the one it knows. The
+// handle that makes a file tells, and for a folder the system's reports of what happens to it do. Where those cannot be had in
+// full, no folder is moved. An undo removes the hidden copy only when every entry in it is as Packdeck left it, and names one
+// that is not. Once the copy is there, Packdeck removes nothing of it, since no check could tell for sure that nobody changed
+// it: a later failure names it instead.
 function copyToOtherDisk(home: string, from: string, to: string, { name, returns, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
   const beside = path.dirname(to), hidden = hiddenIn(beside);
   const own: Own = new Map();
   let left = hidden, recorded = false;
   let placed: string | null | undefined;
   let watched: ReturnType<typeof whileWatched> | undefined;
+  const known = entityIdentity(beside);
+  const inside: Inside = (folder, step) => within(folder, folder === beside ? known : own.get(folder)?.made, step);
   const confirmCopy = () => {
     confirmMade(hidden, own);
     checkWriteRoute(hidden);
   };
+  // A copy that is no longer there although Packdeck made it went somewhere with somebody, so that one is named too.
   const removeHidden = () => {
-    if (!fs.lstatSync(hidden, { throwIfNoEntry: false })) return;
+    if (!own.size && !fs.lstatSync(hidden, { throwIfNoEntry: false })) return;
     checkWriteRoute(hidden);
-    removeMade(hidden, own, (file) => { left = file; });
+    removeMade(hidden, own, inside, (file) => { left = file; });
+    own.clear();
   };
   try {
     confirm();
+    checkWriteRoute(to);
     const original = stampOf(from), info = fs.lstatSync(from);
     if (process.platform === "win32") confirmCarried(from);
     if (info.isDirectory()) {
-      watched = whileWatched(beside, returns ? path.dirname(from) : undefined);
-      const root = watched.make(hidden, () => fs.mkdirSync(hidden, { mode: 0o700 }));
+      watched = whileWatched(beside, inside);
+      if (returns) watched.confirmReturn(path.dirname(from));
+      const root = watched.make(hidden, (at) => fs.mkdirSync(at, { mode: 0o700 }));
       if (root) note(own, hidden, root, true);
       confirmCopy();
-      copyTree(from, hidden, confirmCopy, own, watched.make);
+      copyTree(from, hidden, confirmCopy, own, inside, watched.make);
     } else {
-      writeNew(from, hidden, info, own);
+      writeNew(from, hidden, info, own, inside);
       confirmCopy();
     }
     verify(hidden);
@@ -653,13 +732,14 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
     if (fs.lstatSync(to, { throwIfNoEntry: false })) throw taken(to);
     const { made } = own.get(hidden)!;
     if (info.isDirectory() || process.platform === "win32") {
-      takePlace(hidden, to);
+      inside(beside, () => takePlace(hidden, to));
       placed = made;
-    } else if (linked(hidden, to)) {
+      own.clear();
+    } else if (inside(beside, () => linked(inFolder(hidden), inFolder(to)))) {
       // A rename would replace a file. A second name is the same file as the first, whose change time it moves on.
       placed = made;
       note(own, hidden);
-    } else placed = placeCopy(hidden, to, info);
+    } else placed = placeCopy(hidden, to, info, inside);
     removeHidden();
     record.save();
     recorded = true;
