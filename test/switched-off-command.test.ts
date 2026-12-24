@@ -8,12 +8,20 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, resolveHarnessHomes } from "../src/paths.ts";
+import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { installStandIns } from "./agent-env.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 installStandIns("node", "sh");
 
 const body = (name: string) => `---\ndescription: Used for ${name}\n---\n\nHow to do ${name}\n`;
+// A command as a profile publishes it, whole, and the skill made from it for Codex.
+const command = (place: string, name: string): [string, string][] => [
+  [`command-skills/${place.replaceAll("/", "-")}/SKILL.md`, `---\nname: ${place.replaceAll("/", "-")}\ndescription: "Used for ${name}"\n---\nHow to do ${name}\n`],
+  [`commands/${place}.md`, body(name)],
+];
+const inOrder = (files: [string, string][]) => files.sort(([one], [other]) => (one < other ? -1 : 1));
 
 function write(file: string, text: string): string {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -38,28 +46,30 @@ function setup(t: TestContext) {
   save("Daily", [ids.deploy, ids.standup]);
   save("Review", [ids.deploy]);
   engine.on("Daily");
-  // Each command a profile publishes and each skill it makes from one for Codex, with its text.
-  const published = (slug: string) => ["commands", "command-skills"].flatMap((folder) => {
+  // Every command file a profile publishes and every skill it makes from one for Codex, with its whole text.
+  const published = (slug: string) => inOrder(["commands", "command-skills"].flatMap((folder) => {
     const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", slug);
     if (!fs.existsSync(path.join(plugin, folder))) return [];
-    return (fs.readdirSync(path.join(plugin, folder), { recursive: true }) as string[]).filter((file) => file.endsWith(".md")).map((file) =>
-      `${folder}/${file.split(path.sep).join("/")}: ${/How to do .*/.exec(fs.readFileSync(path.join(plugin, folder, file), "utf8"))?.[0]}`);
-  }).sort();
+    return (fs.readdirSync(path.join(plugin, folder), { recursive: true, withFileTypes: true })).filter((entry) => entry.isFile()).map((entry): [string, string] => {
+      const file = path.join(entry.parentPath, entry.name);
+      return [path.relative(plugin, file).split(path.sep).join("/"), fs.readFileSync(file, "utf8")];
+    });
+  }));
   const moved = path.join(homes.packdeck, "disabled", "commands", "claude", "commands", "deploy.md");
   const switchSkill = (enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "changelog", enabled }).effects;
   return { root, homes, engine, own, ids, moved, save, published, switchSkill };
 }
 
-const DEPLOY = ["command-skills/deploy/SKILL.md: How to do deploy", "commands/deploy.md: How to do deploy"];
-const STANDUP = ["command-skills/team-standup/SKILL.md: How to do standup", "commands/team/standup.md: How to do standup"];
-const DAILY = [...DEPLOY, ...STANDUP].sort();
+const DEPLOY = command("deploy", "deploy");
+const STANDUP = command("team/standup", "standup");
+const DAILY = inOrder([...DEPLOY, ...STANDUP]);
 const leftOut = (said: string[]) => said.filter((line) => line.includes("left out"));
 const active = (said: string[]) => said.filter((line) => line.includes("remains active"));
 
 // Bounded check of one rule on the real engine: from every combination of the two commands, a skill and a profile being on or
 // off, every switch, All off and Restore leaves each saved profile's published copy with all its commands and their text.
 test("whichever commands, skill and profile are on, every switch, All off and Restore keeps each saved profile's commands published", (t) => {
-  const { engine, own, ids, published, switchSkill } = setup(t);
+  const { homes, engine, own, ids, published, switchSkill } = setup(t);
   type State = { deploy: boolean; standup: boolean; skill: boolean; daily: boolean };
   const parts: (keyof State)[] = ["deploy", "standup", "skill", "daily"];
   const actions = [...parts, "both commands", "All off", "Restore"] as const;
@@ -76,12 +86,19 @@ test("whichever commands, skill and profile are on, every switch, All off and Re
     : action === "daily" ? (to.daily ? engine.on("Daily") : engine.off("Daily")).effects
     : action === "All off" ? engine.allPacksOff().effects
     : engine.restore();
+  // What is on as the agents find it: each command by its own file, the skill and the profile by Claude Code's settings.
+  const real = (): State => {
+    const file = path.join(homes.claude, "settings.json");
+    const { skillOverrides, enabledPlugins } = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+    return { deploy: fs.existsSync(own.deploy), standup: fs.existsSync(own.standup), skill: skillOverrides?.changelog !== "off", daily: enabledPlugins?.["pd-daily@packdeck"] === true };
+  };
   let now: State = { deploy: true, standup: true, skill: true, daily: true };
+  assert.deepEqual(real(), now);
   const act = (action: Action) => {
     const label = `${action} from ${JSON.stringify(now)}`;
     const to = next(now, action);
     const said = run(to, action);
-    for (const name of ["deploy", "standup"] as const) assert.equal(fs.existsSync(own[name]), to[name], `${name}'s own file, ${label}`);
+    assert.deepEqual(real(), to, label);
     assert.deepEqual([published("pd-daily"), published("pd-review")], [DAILY, DEPLOY], label);
     assert.deepEqual(said.filter((line) => /left out|could not/.test(line)), [], label);
     now = to;
@@ -105,7 +122,7 @@ test("a profile keeps a switched-off command from each commands folder Packdeck 
   engine.scan();
   save("Every agent", added.map(({ id }) => id));
   engine.on("Every agent");
-  const whole = added.flatMap(({ name }) => [`command-skills/${name}/SKILL.md: How to do ${name}`, `commands/${name}.md: How to do ${name}`]).sort();
+  const whole = inOrder(added.flatMap(({ name }) => command(name, name)));
   assert.deepEqual(published("pd-every-agent"), whole);
   const off = engine.toggleCommandsMany(added.map(({ id }) => ({ id, enabled: false })));
   assert.deepEqual([off.errors, added.filter(({ file }) => fs.existsSync(file))], [[], []], "each file moved");
@@ -148,11 +165,11 @@ test("a switched-off command whose moved file cannot be used is left out by name
   engine.toggleCommand(ids.deploy, false);
   write(own.deploy, body("it anew"));
   assert.deepEqual(leftOut(switchSkill(false)), []);
-  assert.deepEqual(published("pd-review"), ["command-skills/deploy/SKILL.md: How to do it anew", "commands/deploy.md: How to do it anew"]);
+  assert.deepEqual(published("pd-review"), command("deploy", "it anew"));
 });
 
-// VISION.md: "Failures are named, never guessed". The switch says a profile still has a command only when the write it just
-// made published it there.
+// VISION.md: "Failures are named, never guessed". The switch says a profile still has a command only when the profile's
+// published copy, looked at after the switch, holds it.
 test("a command's switch says a profile still has it only when that profile publishes it", (t) => {
   const { engine, own, ids, published } = setup(t);
   const line = "Standalone file quarantined; generated copy remains active in profile(s): Daily";
@@ -179,4 +196,69 @@ test("a command's switch stands beside a saved profile that cannot be written, a
   const batch = engine.toggleCommandsMany([{ id: ids.deploy, enabled: true }, { id: "claude:command:nobody.md", enabled: false }]);
   assert.deepEqual([fs.existsSync(own.deploy), batch.results.map((item) => item.command.quarantined), unwritten(batch.effects)], [true, [false], 1], batch.effects.join("\n"));
   assert.deepEqual(batch.errors, [{ id: "claude:command:nobody.md", error: "no slash command found: claude:command:nobody.md" }]);
+});
+
+// VISION.md: Packdeck names what it cannot match to its record. Restore takes a left-out command's published copy away too,
+// so it says so as a switch does.
+type Unusable = { what: string; why: (moved: string) => string; from?: string; before?: (own: string) => void; after?: (moved: string) => void; skip?: string | false };
+const unusable: Unusable[] = [
+  { what: "was edited", why: (moved) => `its file at ${moved} does not match Packdeck's record of what it moved`, after: (moved) => fs.writeFileSync(moved, body("something else")) },
+  // SOURCE_LIMITS.bytes and one more; the file takes no room on most disks.
+  { what: "is over the size limit", why: () => "its file is missing, linked, or too large", after: (moved) => fs.truncateSync(moved, SOURCE_LIMITS.bytes + 1) },
+  { what: "cannot be read", why: () => "its file changed or could not be read safely", after: denyRead, skip: readsEverything },
+  { what: "has front matter that never ends", from: " from installed:claude", why: () => "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see", before: (own) => fs.writeFileSync(own, "---\ndescription: Used for deploy\n\nHow to do deploy\n") },
+];
+for (const { what, why, from = "", before, after, skip } of unusable) {
+  test(`a switched-off command whose file ${what} is left out as switched off, by a switch and by Restore`, { skip }, (t) => {
+    const { engine, own, ids, moved, published, switchSkill } = setup(t);
+    const line = (state: string) => ["Daily", "Review"].map((profile) => `${profile}: left out the command deploy${from}; it ${state} switched off, and ${why(moved)}`);
+    before?.(own.deploy);
+    assert.deepEqual(leftOut(engine.toggleCommand(ids.deploy, false).effects), before ? line("is") : []);
+    after?.(moved);
+    assert.deepEqual(leftOut(engine.restore()), line("was"));
+    assert.deepEqual([published("pd-daily"), published("pd-review")], [STANDUP, []]);
+    // Restore puts back only a file that is the one Packdeck moved.
+    assert.equal(fs.existsSync(own.deploy), before !== undefined);
+    if (after) assert.deepEqual(leftOut(switchSkill(false)), line("is"));
+  });
+}
+
+// An earlier version published the profiles without a switched-off command. Restore adds no file to a published plugin
+// (docs/plugin-parts.md), so it says what is missing and why, never that the profile gained a command it always held.
+test("Restore names a switched-off command the published profile was already without, and the next switch adds it back", (t) => {
+  const { engine, own, ids, moved, published, switchSkill } = setup(t);
+  engine.toggleCommand(ids.deploy, false);
+  const text = fs.readFileSync(moved);
+  fs.rmSync(moved);
+  switchSkill(false);
+  fs.writeFileSync(moved, text);
+  assert.deepEqual([published("pd-daily"), published("pd-review")], [STANDUP, []]);
+  const said = engine.restore();
+  assert.deepEqual(said.filter((line) => /left out|did not add|gained/.test(line)), [["pd-daily", ""], ["pd-review", ", .packdeck-commands.json"]].map(([plugin, record]) =>
+    `Packdeck's generated plugin ${plugin}: Restore did not add the files commands/deploy.md, command-skills/deploy/SKILL.md${record}, since the published plugin was already without the command deploy, which was switched off; the next skill or profile switch writes the command deploy into it`));
+  assert.deepEqual([published("pd-daily"), published("pd-review"), fs.existsSync(own.deploy)], [STANDUP, [], true]);
+  switchSkill(false);
+  assert.deepEqual([published("pd-daily"), published("pd-review")], [DAILY, DEPLOY]);
+});
+
+// Intent: a review of this change. Moving a command no saved profile holds changes nothing a profile publishes, so it leaves
+// the agents' settings alone, here a settings.json the person took Packdeck's entries out of.
+test("switching a command no saved profile holds, alone or in a batch, writes no profile and no agent's settings", (t) => {
+  const { homes, engine, own, ids } = setup(t);
+  const names = ["notes", "retro"];
+  const files = names.map((name) => write(path.join(homes.claude, "commands", `${name}.md`), body(name)));
+  engine.scan();
+  const settings = path.join(homes.claude, "settings.json");
+  const mine = '{\n  "model": "example"\n}\n';
+  fs.writeFileSync(settings, mine);
+  for (const enabled of [false, true]) {
+    engine.toggleCommand("claude:command:notes.md", enabled);
+    assert.deepEqual([fs.existsSync(files[0]), fs.readFileSync(settings, "utf8")], [enabled, mine], `alone, ${enabled}`);
+    const batch = engine.toggleCommandsMany(names.map((name) => ({ id: `claude:command:${name}.md`, enabled: name === "notes" ? !enabled : enabled })));
+    assert.deepEqual([batch.errors, files.map((file) => fs.existsSync(file)), fs.readFileSync(settings, "utf8")], [[], [!enabled, enabled], mine], `in a batch, ${enabled}`);
+  }
+  // One of a batch in a profile is enough to write them.
+  engine.toggleCommandsMany([{ id: "claude:command:retro.md", enabled: false }, { id: ids.deploy, enabled: false }]);
+  assert.equal(fs.existsSync(own.deploy), false);
+  assert.notEqual(fs.readFileSync(settings, "utf8"), mine);
 });

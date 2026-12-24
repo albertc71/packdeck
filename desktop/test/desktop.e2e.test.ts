@@ -1101,7 +1101,7 @@ journey("a command switched off in the window stays in the saved profile that ho
     const said = await messages.innerText();
     assert.equal(await messages.locator(".error").count(), 0, `${step}: ${said}`);
     assert.equal(fs.existsSync(deploy), inPlace, step);
-    assert.equal(fs.readFileSync(published, "utf8"), text, step);
+    assert.equal(fs.existsSync(published) && fs.readFileSync(published, "utf8"), text, `the profile's published command after ${step}`);
     assert.ok(!said.includes("left out"), `${step}: ${said}`);
     return said;
   };
