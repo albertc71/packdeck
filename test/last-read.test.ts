@@ -40,7 +40,7 @@ test("bounded check: a refresh is skipped only when all that changed is what the
   const script = path.join(dir, "guard.mjs");
   const skills = path.join(dir, "skills");
   fs.mkdirSync(skills);
-  const list: RebuildReads = { files: [file, steady], scripts: [script], folders: [skills], unfollowed: [], claudeJson: path.join(dir, ".claude.json") };
+  const list: RebuildReads = { files: [file, steady], scripts: [script], markers: [], folders: [skills], unfollowed: [], claudeJson: path.join(dir, ".claude.json") };
   const company: Array<{ name: string; paths: string[]; known: boolean }> = [
     { name: "alone", paths: [], known: true },
     { name: "with a listed file that was written again as it was", paths: [steady], known: true },
@@ -77,7 +77,7 @@ test("bounded check: a refresh is skipped only when all that changed is what the
 test("a file that moved while a rebuild read it, a rebuild that failed, and a change already reported each leave nothing to compare with", (t) => {
   const dir = scratchFolder(t, "packdeck-last-read-");
   const file = path.join(dir, "switches.json");
-  const lastRead = createLastRead(() => ({ files: [file], scripts: [], folders: [], unfollowed: [], claudeJson: path.join(dir, ".claude.json") }));
+  const lastRead = createLastRead(() => ({ files: [file], scripts: [], markers: [], folders: [], unfollowed: [], claudeJson: path.join(dir, ".claude.json") }));
   fs.writeFileSync(file, "old");
   lastRead.during(() => fs.writeFileSync(file, "new"));
   assert.equal(lastRead.stillHolds([file]), false, "the rebuild may have read the old content");
@@ -139,7 +139,7 @@ test("a report too full to name every change is passed on, though each file it n
   const events: FsChangeEvent[] = [];
   const worker = createWorker({}, true, () => ({ "packdeck.snapshot": () => ({}) }), {
     onFsChange: (event) => events.push(event),
-    watcherOptions: { reads: () => ({ files, scripts: [], folders: [], unfollowed: [], claudeJson: path.join(dir, ".claude.json") }), debounceMs: 60 },
+    watcherOptions: { reads: () => ({ files, scripts: [], markers: [], folders: [], unfollowed: [], claudeJson: path.join(dir, ".claude.json") }), debounceMs: 60 },
   });
   t.after(() => worker.dispose());
   worker({ watch: true });

@@ -8,6 +8,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createLiveWatcher, readsForWatchEnv } from "../desktop/src/file-watcher.ts";
+import { createLastRead } from "../desktop/src/last-read.ts";
 import { engineFromEnv } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { claudeServersDigest, type RebuildReads } from "../src/rebuild-reads.ts";
@@ -269,8 +270,7 @@ const AT_ONCE = 40;
 for (const [layout, options] of Object.entries(LAYOUTS)) {
   test(`bounded check: each listed file and hook script made, edited, replaced and removed is reported, plain or linked: ${layout}`, async (t) => {
     const { home, list } = rich(t, options);
-    // Nobody has a plugin's manifest beside every agent's settings, which would take a folder each; they have their own test.
-    const files = [...list.files, ...list.scripts.filter((file) => path.basename(file) !== "plugin.json")];
+    const files = [...list.files, ...list.scripts];
     for (const file of files) fs.mkdirSync(path.dirname(file), { recursive: true });
     for (const folder of list.folders) fs.mkdirSync(folder, { recursive: true });
     const elsewhere = path.join(home, "dotfiles");
@@ -450,7 +450,7 @@ for (const how of ["settings in the hooks folder of a plugin", "settings that ar
   });
 }
 
-test("adding and removing the plugin manifest that decides which script the open hook's screen shows is reported, and the script then shown is followed", { skip: process.platform === "win32" && "Windows looks beside the settings file whatever manifests are there" }, async (t) => {
+test("adding and removing the plugin manifest that decides which script the open hook's screen shows is reported, an edit in it is not, and the script then shown is followed", { skip: process.platform === "win32" && "Windows looks beside the settings file whatever manifests are there" }, async (t) => {
   const home = scratchFolder(t, "packdeck-marker-");
   liveIn(t, home);
   const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0" };
@@ -477,6 +477,21 @@ test("adding and removing the plugin manifest that decides which script the open
     reported.clear();
     fs.writeFileSync(script, `// edited once the manifest was ${way}\n`);
     await arrive([script], `the script shown once the manifest was ${way}`);
+    await delay(8 * DEBOUNCE_MS);
+    reported.clear();
+    if (way === "removed") continue;
+    for (const edit of [() => fs.writeFileSync(manifest, "{}"), () => { fs.writeFileSync(`${manifest}.tmp`, "{ }"); fs.renameSync(`${manifest}.tmp`, manifest); }]) edit();
+    await delay(8 * DEBOUNCE_MS);
+    assert.deepEqual([...reported], [], "only whether the manifest is there is read");
+    const lastRead = createLastRead(() => readsForWatchEnv(env));
+    assert.equal(traced(() => lastRead.during(() => undefined)).opened.has(manifest), false, "a refresh does not read the manifest");
+  }
+
+  // The hook list reads every file in this folder, so there a file of that name counts by its content too.
+  const inHooks = path.join(codex, "hooks", "plugin.json");
+  for (const [way, text] of [["added", "{}"], ["edited", "{ }"]]) {
+    fs.writeFileSync(inHooks, text);
+    await arrive([inHooks], `a file in the hooks folder ${way}`);
     await delay(8 * DEBOUNCE_MS);
     reported.clear();
   }
@@ -509,6 +524,38 @@ test("finding the scripts looks around a settings file only for a script named w
     : [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"].map((name) => `.codex/${name}`));
 });
 
+// Looking for the folders to follow runs after every refresh.
+for (const parent of ["there", "not made yet", "in a linked folder"]) {
+  test(`the folders above hooks' scripts are looked at once, however many scripts share them: ${parent}`, (t) => {
+    const home = scratchFolder(t, "packdeck-probes-");
+    const real = path.join(home, "work", "checks", "strict");
+    if (parent !== "not made yet") fs.mkdirSync(real, { recursive: true });
+    if (parent === "in a linked folder") fs.symlinkSync(path.join(home, "work"), path.join(home, "own"), "junction");
+    const shared = parent === "in a linked folder" ? path.join(home, "own", "checks", "strict") : real;
+    const looked: string[] = [];
+    const noting = <T>(what: string, look: (target: string) => T) => (target: string) => {
+      if (!path.basename(target).startsWith("guard-")) looked.push(`${what} ${target}`);
+      return look(target);
+    };
+    const readlink = fs.readlinkSync;
+    t.mock.method(fs, "readlinkSync", noting("readlink", (target) => readlink(target)));
+    const lookups = (scripts: number) => {
+      looked.length = 0;
+      const watcher = createLiveWatcher({
+        reads: () => ({ files: [], scripts: Array.from({ length: scripts }, (_, i) => path.join(shared, `guard-${i}.mjs`)), markers: [], folders: [], unfollowed: [], claudeJson: path.join(home, ".claude.json") }),
+        onChange: () => {}, watchDir: () => ({ close() {} }), fileWatch: { watchFile: () => () => {} },
+        lstat: noting("lstat", (target) => fs.lstatSync(target, { bigint: true })), realpath: noting("realpath", (target) => fs.realpathSync(target)),
+      });
+      watcher.start();
+      watcher.dispose();
+      return [...looked];
+    };
+    const one = lookups(1);
+    assert.ok(one.includes(`lstat ${path.dirname(shared)}`));
+    assert.deepEqual(lookups(40), one);
+  });
+}
+
 test("when too few folders can be watched, what linked settings lead to is followed before any hook's script", async (t) => {
   const home = scratchFolder(t, "packdeck-few-");
   if (!canLinkFiles(t, home)) return t.skip(NO_FILE_LINKS);
@@ -519,7 +566,7 @@ test("when too few folders can be watched, what linked settings lead to is follo
   fs.symlinkSync(target, settings);
   const scripts = ["lint", "format"].map((name) => path.join(home, name, "guard.mjs"));
   for (const script of scripts) put(script, "process.exit(0);\n");
-  const { watcher, reported, arrive } = watching(t, () => ({ files: [settings], scripts, folders: [], unfollowed: [], claudeJson: path.join(home, ".claude.json") }), { maxWatchers: 2 });
+  const { watcher, reported, arrive } = watching(t, () => ({ files: [settings], scripts, markers: [], folders: [], unfollowed: [], claudeJson: path.join(home, ".claude.json") }), { maxWatchers: 2 });
   watcher.start();
   assert.equal(watcher.isLimited(), true);
   for (const file of [...scripts, target]) fs.writeFileSync(file, "changed");
@@ -549,7 +596,7 @@ test("what agents write that no rebuild reads is reported as nothing, and an ite
 test("an event that spells a listed name in another letter case or accent form is reported under the list's own path", async (t) => {
   const home = scratchFolder(t, "packdeck-names-");
   const list: RebuildReads = {
-    files: [path.join(home, "opencode.jsonc"), path.join(home, "R\u00e9glages.json")], scripts: [], folders: [], unfollowed: [], claudeJson: path.join(home, ".claude.json"),
+    files: [path.join(home, "opencode.jsonc"), path.join(home, "R\u00e9glages.json")], scripts: [], markers: [], folders: [], unfollowed: [], claudeJson: path.join(home, ".claude.json"),
   };
   let say = (_name: string) => {};
   const reported: string[] = [];
@@ -600,7 +647,7 @@ test("bounded check: .claude.json counts only by its tool servers, the person's 
       let poll = () => {};
       let reports = 0;
       const watcher = createLiveWatcher({
-        reads: () => ({ files: [], scripts: [], folders: [], unfollowed: [], claudeJson: file }), debounceMs: 0, onChange: () => { reports++; },
+        reads: () => ({ files: [], scripts: [], markers: [], folders: [], unfollowed: [], claudeJson: file }), debounceMs: 0, onChange: () => { reports++; },
         fileWatch: { watchFile: (_file, listener) => { poll = listener; return () => {}; } },
       });
       watcher.start();

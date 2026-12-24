@@ -1879,14 +1879,15 @@ class FoundCommands {
 }
 
 // What a refresh looks up for the hooks in the agents' settings and those Packdeck took out of them, to tell equal hooks
-// apart, and what the open hook's screen reads again. scripts: each file one would start, whether or not it is there, and
-// the plugin manifests that decide where that screen looks for one named without a full path.
+// apart, and what the open hook's screen reads again. scripts: each file one would start, whether or not it is there.
+// markers: the plugin manifests that, by being there, decide where that screen looks for one named without a full path.
 // programFolders: where a program named by its full path is, whose links are resolved.
-export function hookReads(homes: Homes, home: string): { scripts: string[]; programFolders: string[] } {
+export function hookReads(homes: Homes, home: string): { scripts: string[]; markers: string[]; programFolders: string[] } {
   const found = new FoundCommands();
   scanInstalledHooks(homes, home, found);
   const takenOut = loadStashedHooks(home).map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile }));
   const scripts = new Set(found.scriptFiles);
+  const markers = new Set<string>();
   const programFolders = new Set<string>();
   // One settings file can hold many hooks, and what is around it is looked up once for all of them.
   const around = oncePerFile(manifestsAround);
@@ -1906,13 +1907,13 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; prog
         const named = words[script.scriptIndex];
         if (!path.isAbsolute(named)) {
           scripts.add(path.resolve(shownScriptBase(hook, realOf, around), named));
-          if (process.platform !== "win32") for (const manifest of around(hook.sourceFile).lookedFor) scripts.add(manifest);
+          if (process.platform !== "win32") for (const manifest of around(hook.sourceFile).lookedFor) markers.add(manifest);
         }
       }
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
     }
   }
-  return { scripts: [...scripts], programFolders: [...programFolders] };
+  return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders] };
 }
 
 function scanInstalledHooks(homes: Homes, home: string): HookRecord[];
@@ -2402,11 +2403,17 @@ const HOOK_PLUGIN_ROOT_VARS = [
   "$PLUGIN_ROOT",
 ] as const;
 
-function oncePerFile<T>(look: (file: string) => T): (file: string) => T {
-  const known = new Map<string, T>();
+// Asks about each file once and gives the same answer after that, an error included.
+export function oncePerFile<T>(look: (file: string) => T): (file: string) => T {
+  const known = new Map<string, { value: T } | { error: unknown }>();
   return (file) => {
-    if (!known.has(file)) known.set(file, look(file));
-    return known.get(file)!;
+    let answer = known.get(file);
+    if (!answer) {
+      try { answer = { value: look(file) }; } catch (error) { answer = { error }; }
+      known.set(file, answer);
+    }
+    if ("error" in answer) throw answer.error;
+    return answer.value;
   };
 }
 

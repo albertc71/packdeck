@@ -6,7 +6,7 @@ import path from "node:path";
 import { agentRegistry } from "../../src/agent-plugins.ts";
 import { CREW_ID } from "../../src/crew-reader-contract.ts";
 import { whileShowing } from "../../src/closed-folders.ts";
-import { hookReads } from "../../src/hooks.ts";
+import { hookReads, oncePerFile } from "../../src/hooks.ts";
 import { homesFromEnv, withCustomSkillRoots } from "../../src/paths.ts";
 import { loadPlugins, type Plugin } from "../../src/plugins.ts";
 import { claudeServersDigest, rebuildReads, type RebuildReads } from "../../src/rebuild-reads.ts";
@@ -91,9 +91,12 @@ export function shouldIgnoreChange(filename: string): boolean {
 const diskName = (name: string) => name.normalize().toLowerCase();
 
 // One listed name in a folder: its spelling on the list, and the listed paths a change to it is reported as. A link on
-// the list gives its target's folder such a name too. A folder that is followed itself counts here only when it
-// appears, goes or is replaced, because Windows also names it for every change inside it.
-type Listed = { name: string; reports: Set<string>; folder: boolean };
+// the list gives its target's folder such a name too. counts says which changes to it do.
+type Listed = { name: string; reports: Set<string>; counts: Counts };
+// itself: a folder or link only when it appears, goes or is replaced, because Windows also names a folder for every change
+// inside it. there: a file only when it appears or goes. One name listed in several ways counts by the first of these.
+const COUNTS = ["any", "itself", "there"] as const;
+type Counts = (typeof COUNTS)[number];
 // What counts in one real folder. every holds each path it is followed by when all its items count.
 type Followed = { dir: string; dirs: Set<string>; names: Map<string, Listed>; every: Set<string> };
 
@@ -101,7 +104,9 @@ const MAX_LINKS = 8;
 
 // Orders folders by priority: those that hold listed files, ~/.packdeck first, get handles before the rest, and what only
 // a hook's script needs comes last, after the targets of every other link.
-function followedFolders(reads: RebuildReads, look: { lstat: (target: string) => StatLike; realpath: (target: string) => string; linksIn: (dir: string) => string[] }): Map<string, Followed & { stat: StatLike }> {
+function followedFolders(reads: RebuildReads, disk: { lstat: (target: string) => StatLike; realpath: (target: string) => string; linksIn: (dir: string) => string[] }): Map<string, Followed & { stat: StatLike }> {
+  // Many scripts share the folders above them, so the disk is asked once about each path, there or not.
+  const look = { lstat: oncePerFile(disk.lstat), realpath: oncePerFile(disk.realpath), readlink: oncePerFile((link) => fs.readlinkSync(link)), linksIn: disk.linksIn };
   const found = new Map<string, Followed & { stat: StatLike }>();
   const follow = (dir: string) => {
     try {
@@ -119,12 +124,12 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
       return null;
     }
   };
-  const list = (dir: string, name: string, report: string, folder = false) => {
+  const list = (dir: string, name: string, report: string, counts: Counts = "any") => {
     const names = follow(dir)?.names;
     if (!names) return false;
-    const listed = names.get(diskName(name)) ?? { name, reports: new Set<string>(), folder };
+    const listed = names.get(diskName(name)) ?? { name, reports: new Set<string>(), counts };
     listed.reports.add(report);
-    listed.folder &&= folder;
+    listed.counts = COUNTS.find((one) => one === listed.counts || one === counts)!;
     names.set(diskName(name), listed);
     return true;
   };
@@ -142,20 +147,20 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
       if (seen.has(at)) continue;
       seen.add(at);
       if (!isLink(at)) continue;
-      list(up, path.basename(at), report, true);
-      try { listLinksOnWay(path.resolve(look.realpath(up), fs.readlinkSync(at)), report, seen); } catch { /* It went away; the next refresh looks again. */ }
+      list(up, path.basename(at), report, "itself");
+      try { listLinksOnWay(path.resolve(look.realpath(up), look.readlink(at)), report, seen); } catch { /* It went away; the next refresh looks again. */ }
     }
   };
   // Lists a file whose folder may not be there yet: then the first missing part of its path counts, and once that is made
   // the next refresh lists the part after it.
-  const listAhead = (dir: string, name: string, report: string, step = 0) => {
-    const listed = list(dir, name, report);
+  const listAhead = (dir: string, name: string, report: string, counts: Counts = "any", step = 0) => {
+    const listed = list(dir, name, report, counts);
     listLinksOnWay(dir, report);
     if (listed) return;
     for (const { at, up } of wayTo(dir)) {
-      if (!list(up, path.basename(at), report, true)) continue;
+      if (!list(up, path.basename(at), report, "itself")) continue;
       // A link to a folder that is not there yet.
-      if (isLink(at)) followLink(at, report, step);
+      if (isLink(at)) followLink(at, report, counts, step);
       return;
     }
   };
@@ -165,17 +170,17 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
   const leadsToFolder = (link: string) => {
     try { return look.lstat(look.realpath(link)).isDirectory(); } catch { return false; }
   };
-  const followLink = (link: string, report: string, from = 0) => {
+  const followLink = (link: string, report: string, counts: Counts = "any", from = 0) => {
     let at = link;
     for (let step = from; step < MAX_LINKS && isLink(at); step++) {
       // The contents of a linked folder, such as a skill kept elsewhere, need Refresh like those of a plain one.
       if (step === 0 && leadsToFolder(at)) break;
       try {
-        at = path.resolve(look.realpath(path.dirname(at)), fs.readlinkSync(at));
+        at = path.resolve(look.realpath(path.dirname(at)), look.readlink(at));
       } catch {
         break;
       }
-      listAhead(path.dirname(at), path.basename(at), report, step + 1);
+      listAhead(path.dirname(at), path.basename(at), report, counts, step + 1);
     }
   };
 
@@ -192,10 +197,14 @@ function followedFolders(reads: RebuildReads, look: { lstat: (target: string) =>
   for (const link of links) followLink(link, link);
   for (const file of reads.scripts) listAhead(path.dirname(file), path.basename(file), file);
   for (const file of reads.scripts) followLink(file, file);
+  for (const file of reads.markers) {
+    listAhead(path.dirname(file), path.basename(file), file, "there");
+    followLink(file, file, "there");
+  }
   // These parents are followed already, so this takes no handle.
-  const parents = new Set([...reads.files, ...reads.scripts].map((file) => path.dirname(file)));
+  const parents = new Set([...reads.files, ...reads.scripts, ...reads.markers].map((file) => path.dirname(file)));
   for (const dir of new Set([...reads.folders, ...parents])) {
-    if (parents.has(path.dirname(dir))) list(path.dirname(dir), path.basename(dir), dir, true);
+    if (parents.has(path.dirname(dir))) list(path.dirname(dir), path.basename(dir), dir, "itself");
   }
   return found;
 }
@@ -329,6 +338,12 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     timer.unref?.();
   };
 
+  // Where every item of a folder counts, so does every change to one that is also listed by its name.
+  const countsOf = (folder: Folder, name: string): Counts => {
+    const counts = folder.names.get(diskName(name))?.counts ?? "any";
+    return counts === "there" && folder.every.size > 0 ? "any" : counts;
+  };
+
   // A folder counts by identity and mode alone: its times move with what is inside it, which fs.watch does not report.
   const signatureOf = (target: string): string => {
     try {
@@ -341,7 +356,8 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
   };
 
   const changedSinceSeen = (folder: Folder, name: string): boolean => {
-    const signature = signatureOf(path.join(folder.dir, name));
+    const target = path.join(folder.dir, name);
+    const signature = countsOf(folder, name) === "there" ? (fs.existsSync(target) ? "there" : "") : signatureOf(target);
     if (signature === (folder.seen.get(name) ?? "")) return false;
     if (signature) folder.seen.set(name, signature);
     else folder.seen.delete(name);
@@ -392,7 +408,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
     const name = listedName(folder, filename);
     if (reportsOf(folder, name).length === 0) return;
     // FSEvents also delivers changes from shortly before watching began.
-    if ((waitForStream || folder.names.get(diskName(name))?.folder) && !changedSinceSeen(folder, name)) return;
+    if ((waitForStream || countsOf(folder, name) !== "any") && !changedSinceSeen(folder, name)) return;
     reportName(folder, name);
   };
 
@@ -455,8 +471,8 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
         const gained = [...next.names.values()].filter(({ name, reports }) => [...reports].some((file) => !reportsOf(current, name).includes(file)));
         const gainedAll = [...next.every].filter((dir) => !current.every.has(dir));
         Object.assign(current, { dirs: next.dirs, names: next.names, every: next.every });
-        for (const { name, reports, folder } of gained) {
-          if (waitForStream || folder) changedSinceSeen(current, name);
+        for (const { name, reports } of gained) {
+          if (waitForStream || countsOf(current, name) !== "any") changedSinceSeen(current, name);
           for (const file of reports) schedule(file);
         }
         if (gainedAll.length > 0) scan(current);
@@ -482,7 +498,7 @@ export function createLiveWatcher(options: LiveWatcherOptions) {
       }
       const folder: Folder = { dir: candidate.dir, dirs: candidate.dirs, names: candidate.names, every: candidate.every, seen: new Map() };
       if (waitForStream) scan(folder);
-      else for (const { name, folder: isFolder } of folder.names.values()) if (isFolder) changedSinceSeen(folder, name);
+      else for (const { name } of folder.names.values()) if (countsOf(folder, name) !== "any") changedSinceSeen(folder, name);
       try {
         const handle = watchDir(
           candidate.dir,
