@@ -333,6 +333,11 @@ export function normalizeHookEvent(event: string): string {
   return event.trim().replace(/[_-]/g, "").toLowerCase();
 }
 
+// What a clash calls a pack's hook. The hook's record carries the same name, so the app can find the hook a clash is about.
+export function hookClashName(hook: { event?: string; matcher?: string; command: string }): string {
+  return `${normalizeHookEvent(hook.event ?? "")}:${(hook.matcher ?? "").trim() || "*"}:${hook.command.trim()}`;
+}
+
 // Agents read "*" and no matcher alike, as every tool. A persisted id keeps the two apart, since saved tags hold it.
 export function comparableMatcher(matcher: string): string {
   return matcher.trim() === "*" ? "" : matcher.trim();

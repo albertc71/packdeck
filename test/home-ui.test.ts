@@ -587,6 +587,8 @@ test("a clash says what agents do with each kind of item, on Home and in the swi
 
 // A hook that two profiles share runs once for each, and the duplicates row on the same screen counts it twice, so its row
 // must not say agents need it once. A second copy of any other kind runs nothing, and those rows keep that sentence.
+// The row once called the shared hook two versions, and the profile's page did not mark it: the engine named it by the
+// command the pack writes, and the app by the full path of the program that command starts.
 test("a hook that two profiles share is said to run in each, and the other kinds to be needed once", async (t) => {
   const { doc } = await clashing(t, "first-kit", "first-kit", ["first-kit"]);
   assert.deepEqual(clashRows(doc), [
@@ -596,6 +598,9 @@ test("a hook that two profiles share is said to run in each, and the other kinds
     ["Two profiles hold tool server notes", "Daily and Review hold the same one. Agents need it once."],
     ["Two profiles hold command ship", "Daily and Review hold the same one. Agents need it once."],
   ]);
+  await openProfile(doc, "Daily");
+  const row = [...doc.querySelectorAll('[data-testid="profile-page"] li')].find((item) => item.textContent!.includes("Hook, runs on PreToolUse"))!;
+  assert.deepEqual([...row.querySelectorAll('[data-slot="badge"]')].map((badge) => badge.textContent), ["Also in Review", "Allowed"]);
 });
 
 test("a whole pack that brings nothing still has a row that can remove it", async (t) => {
