@@ -553,6 +553,29 @@ export function canAddCommandToProfile(cmd: SlashCommandRecord, profile: Profile
 export const readerless = (item: Pick<InstalledSkill, "states">) => !item.states.length
 export const restorable = (item: Pick<InstalledSkill, "states" | "quarantined">) => readerless(item) && item.quarantined
 
+// Whether an installed skill counts as on for its switch in the list, for its folder's switch, and for the inspector's
+// switch when the skill is locked. An agent no switch reaches counts only when that is every agent: counted beside the
+// others, it would hold a switch on that has nothing left to switch off.
+export const installedOn = (item: Pick<InstalledSkill, "states" | "quarantined">) => {
+  if (readerless(item)) return !item.quarantined
+  const toggleable = item.states.filter((s) => s.canToggle)
+  return toggleable.length > 0
+    ? toggleable.some((s) => s.status === "on" || s.status === "custom-external")
+    : item.states.some((s) => s.status === "on")
+}
+
+// Why no switch reaches an installed skill, one line for each reason, naming its agents when the reasons differ. Empty
+// for a skill with a switch to press, which includes one that only a link to another skill keeps in place.
+export function lockReasons(item: Pick<InstalledSkill, "states">, labels: Record<string, string>): string[] {
+  if (item.states.some((s) => s.canToggle) || keptByLink(item)) return []
+  const agents = new Map<string, string[]>()
+  for (const s of item.states) {
+    const reason = s.detail ?? "Read-only"
+    agents.set(reason, [...(agents.get(reason) ?? []), labels[s.harness] ?? s.harness])
+  }
+  return [...agents].map(([reason, names]) => agents.size > 1 ? `${names.join(", ")}: ${reason}` : reason)
+}
+
 export function packSwitchState(
   p: Pack,
   installed: InstalledSkill[],
@@ -563,7 +586,7 @@ export function packSwitchState(
     const items = installed.filter((item) => item.packId === p.id)
     if (items.length > 0) {
       const toggleable = items.filter((item) => !item.system && (item.states.some((s) => s.canToggle) || restorable(item)))
-      const onCount = toggleable.filter((item) => item.states.some((s) => s.status === "on" || s.status === "custom-external")).length
+      const onCount = toggleable.filter((item) => installedOn(item)).length
       const systemCount = items.filter((item) => item.system).length
       const total = toggleable.length
       return {

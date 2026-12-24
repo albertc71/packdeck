@@ -11,6 +11,8 @@ await runElectronProof(electron, [desktop, `--user-data-dir=${profile}`, `--remo
 });
 ```
 
+On Linux, run the driver on a private display, `sh desktop/scripts/with-xvfb.sh node <driver>`: `runElectronProof` refuses your desktop's display and keeps the app off your session bus, so a proof puts no tray icon or notification in your bar. A proof that needs a bus names its own private one in `PACKDECK_TEST_SESSION_BUS` in `env`. A driver that starts Electron some other way calls `requireTestDisplay(env)` and passes Electron `offDesktopBus(env)`, both from the same file.
+
 Supply the debugger wait and panel assertions in the driver. Register the connection immediately. Let failures propagate, including every error in an `AggregateError`. Report success and remove scratch data only after the helper settles (remove data in `finally`).
 
 Never send SIGTERM to the process group first: losing GPU helpers while Electron is running can cause SIGTRAP. The helper disconnects Playwright, asks the main process to quit, then sweeps its group after exit. A missed deadline forces a group stop and fails the proof. A signal or nonzero exit fails even when all UI checks passed.

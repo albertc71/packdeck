@@ -23,7 +23,9 @@ import {
   grokOnly,
   agentList,
   inProfile,
+  installedOn,
   installedPackInfo,
+  lockReasons,
   NO_READER_NOTE,
   packName,
   readerless,
@@ -206,6 +208,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
   const override = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill && (!item.relativePath || item.relativePath === r.relativePath))
   const offFor = enabled.agents.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
   const installedMatch = installed.find((item) => item.packId === r.pack && item.name === r.skill && (!r.relativePath || item.relativePath === r.relativePath))
+  const locked = installedMatch && !installedMatch.system ? lockReasons(installedMatch, labels) : []
   const packSkillRel = p?.skills.find((s) => s.name === r.skill)?.relativePath
   const key = r.key ?? installedMatch?.key ?? skillTagKey(r.pack, r.skill, r.relativePath ?? packSkillRel)
   const skillTags = tags[key] ?? []
@@ -282,10 +285,10 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
             {r.draft ? null : <SharedSwitchBadge pack={r.pack} name={r.skill} copies={switchedCopies(p, r.skill)} reach={reach} />}
             {librarySkill ? <Badge variant={activeInProfile ? "success" : "secondary"}>{skillEnabled ? (activeInProfile ? "Active in profile" : "In library") : "Excluded"}</Badge> : null}
             {r.draft ? null : <PanelSwitch
-              checked={skillEnabled}
+              checked={installedMatch && locked.length ? installedOn(installedMatch) : skillEnabled}
               allowedOnly={librarySkill && skillEnabled && !activeInProfile}
               label={switchLabel(`Switch ${r.skill}`, switchedCopies(p, r.skill), r.pack, reach)}
-              disabled={busy || Boolean(installedMatch?.system) || Boolean(installedMatch && readerless(installedMatch) && !installedMatch.quarantined)}
+              disabled={busy || locked.length > 0 || Boolean(installedMatch?.system) || Boolean(installedMatch && readerless(installedMatch) && !installedMatch.quarantined)}
               onChange={() => actions.toggleSkill(r.pack, r.skill, r.relativePath)}
             />}
             {r.draft || !viewOn(state.data, "studio") ? null : (
@@ -314,6 +317,13 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
           </div>
         </div>
 
+        {locked.length ? (
+          <div data-testid="inspector-lock" className="flex items-start gap-2 border-b bg-surface px-4 py-2 text-xs">
+            <LockIcon className="mt-0.5 size-3 shrink-0 text-muted-foreground" />
+            <span className="shrink-0 font-semibold">Locked</span>
+            <div className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{locked.map((reason) => <p key={reason}>{reason}</p>)}</div>
+          </div>
+        ) : null}
         {copyStatus === "failed" && <p role="alert" className="px-4 py-2 text-sm text-destructive">Couldn’t copy to the clipboard. Select the text in Raw and copy it manually.</p>}
         <div className="flex flex-wrap items-center gap-1 border-b bg-surface px-4 py-1.5">
           <div role="tablist" aria-label="Inspector sections" className="flex flex-wrap items-center gap-1">
