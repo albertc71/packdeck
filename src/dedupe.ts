@@ -2388,6 +2388,7 @@ export function evaluateGrokFallbacks(
   const grokDisabled = safeArray("plugins", "disabled");
   const claudePd = readClaudePdPlugins(homes.claude);
 
+  const recordedSet = new Set(recordedSlugs.filter(isPluginSlug));
   const sourcesBySlug = new Map<string, Set<GrokFallbackStatus["sources"][number]>>();
   const addSource = (slug: string, source: GrokFallbackStatus["sources"][number]) => {
     const set = sourcesBySlug.get(slug) ?? new Set();
@@ -2400,11 +2401,10 @@ export function evaluateGrokFallbacks(
     addSource(slug, "profile");
     if (profile.on) activeProfileSlugs.add(slug);
   }
-  for (const slug of recordedSlugs) addSource(slug, "recorded");
+  for (const slug of recordedSet) addSource(slug, "recorded");
   for (const slug of claudePd.enabled) addSource(slug, "claude-enabled");
   for (const slug of claudePd.installed) addSource(slug, "claude-installed");
 
-  const recordedSet = new Set(recordedSlugs);
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const out: GrokFallbackStatus[] = [];
   for (const [slug, sources] of [...sourcesBySlug].sort(([a], [b]) => a.localeCompare(b))) {

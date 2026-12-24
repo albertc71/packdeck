@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { TestContext } from "node:test";
-import { openEngine } from "../src/engine.ts";
+import { openEngine, type EngineOptions } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { denyRead } from "./deny-read.ts";
@@ -21,7 +21,7 @@ export function closed(folders: string[], check: () => void): void {
 }
 
 // Every agent folder in a home folder, each with something of its own inside. A closed folder also closes those in it.
-export function agentFolders(t: TestContext, options?: { beforeWrite: (file: string) => void }) {
+export function agentFolders(t: TestContext, options?: Pick<EngineOptions, "beforeWrite" | "registerWithCli" | "runner">) {
   const home = scratchFolder(t, "packdeck-agent-folders-");
   const homes = defaultHomes(home);
   const write = (file: string, text: string) => {

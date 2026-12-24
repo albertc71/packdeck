@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -899,11 +899,11 @@ export function openEngine(options: EngineOptions) {
   };
   // apply() filters out absent agents, so a skill switch writes only found agents' settings and names only their reload
   // steps. A library switch is still kept for every reader, so an agent installed later gets it with its first profile switch.
-  const applySwitches = (packs: PackRecord[], remaining: SkillSwitch[], selected: SkillSwitch[]) => {
+  const applySwitches = (packs: PackRecord[], remaining: SkillSwitch[], selected: SkillSwitch[], plugins?: PluginWrites) => {
     const switches = [...remaining, ...selected];
     const isCopy = copySwitch(packs);
     return apply(options.home, options, {
-      switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)),
+      switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)), plugins,
     });
   };
   // The request a Send would carry for these options, rendered again.
@@ -2599,6 +2599,7 @@ export function openEngine(options: EngineOptions) {
       ).map(({ op }) => op);
       let restoreIndex = 0;
       const orderedQuarantineOps = quarantineOps.map((op) => (op.enabled ? orderedRestores[restoreIndex++] : op));
+      const changed = new Set<string>();
       try {
         for (const op of orderedQuarantineOps) {
           const rel = op.skill.relativePath ?? path.basename(op.skill.directory);
@@ -2667,7 +2668,7 @@ export function openEngine(options: EngineOptions) {
             }
             remaining.push(...kept(item).filter(({ harness }) => matched.some((op) => op.enabled && (!op.harness || op.harness === harness))));
           }
-          report = applySwitches(packs, remaining, configOps);
+          report = applySwitches(packs, remaining, configOps, { changed });
         } else if (appliedQuarantine.length > 0) {
           const after = applyAfterMove(options.home, options);
           report = after.report ?? report;
@@ -2707,13 +2708,17 @@ export function openEngine(options: EngineOptions) {
         }
         const failures = [error, ...rollbackErrors];
         if (rescanned) {
+          const leftOut: string[] = [];
           try {
             // apply() wrote the profiles back while the folders were still moved.
-            scanInstalled(options.homes, options.home);
-            writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, options.homes);
+            leavingOut(closedAgentFolders(options.homes), () => {
+              scanInstalled(options.homes, options.home);
+              writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, options.homes, { only: changed, leftOut });
+            });
           } catch (rebuildError) {
             failures.push(rebuildError);
           }
+          failures.push(...leftOut.filter((line) => !failures.some((e) => String(e).includes(line))));
         }
         if (failures.length > 1) {
           const details = failures.map((e) => (e instanceof Error ? e.message : String(e))).join("; ");
@@ -4377,22 +4382,26 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
     // Every plugin is written from the saved switches, so they are read before the yes is saved: a yes saved first
     // could stay on record after a refusal that nothing about the part caused.
     loadSwitches(options.home);
+    const changed = new Set<string>();
     saveApprovals(options.home, approvals);
     try {
-      if (holds) return apply(options.home, options, { approvals });
-      const effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes);
+      if (holds) return apply(options.home, options, { approvals, plugins: { changed } });
+      const effects = writeProfilePlugins(options.home, approvals, inventory, undefined, undefined, options.homes, { changed });
       return { effects: [...effects, ...stillActive(options.home, options.homes, approvals, inventory)] };
     } catch (error) {
       const problems: string[] = [];
+      const leftOut: string[] = [];
       try {
         // An agent's folder that closed during the write would stop this too, and leave the part in the other agents' plugins.
         leavingOut(closedAgentFolders(options.homes), () => {
-          if (holds) apply(options.home, options, { approvals: previous });
-          else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes);
+          const plugins = { only: changed, leftOut };
+          if (holds) apply(options.home, options, { approvals: previous, plugins });
+          else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes, plugins);
         });
       } catch (reconcileError) {
         problems.push(`the plugins could not all be put back without it: ${message(reconcileError)}`);
       }
+      problems.push(...leftOut.filter((line) => ![message(error), ...problems].some((said) => said.includes(line))));
       // Only the copies that hold a part because of this yes keep it; a copy that was already stale says nothing here,
       // and one that cannot be checked may hold it, so it keeps the yes too. A kept staging name is no copy an
       // agent loads, so it holds no yes back however its two observations here differ.
