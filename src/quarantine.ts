@@ -158,34 +158,40 @@ function removeMoved(target: string, beforeRetry?: (error: unknown) => void): vo
 // a rename replaces a file without a word and, outside Windows, an empty folder. So the copy arrives piece by piece, and an
 // agent that reads the place meanwhile may see only some of it. The files directly in a folder come after its subfolders,
 // so that whoever finds a subagent's agent.md finds the folders it points to.
-function putInPlace(copy: string, original: string, to: string, confirmCopy: () => void, begun?: (made: string | null) => void): void {
+// confirm runs before every step and looks at each folder made on the way down, so that one somebody replaced meanwhile
+// gets no more than the single step that was already under way.
+function putInPlace(copy: string, original: string, to: string, confirm: () => void, begun?: (made: string | null) => void): void {
   const info = fs.lstatSync(copy);
+  confirm();
   if (info.isDirectory()) {
     fs.mkdirSync(to, { mode: 0o700 });
     const made = entityIdentity(to);
     begun?.(made);
-    // Nothing can be taken out of a read-only folder.
-    confirmCopy();
-    fs.chmodSync(copy, 0o700);
-    for (const { name } of fs.readdirSync(copy, { withFileTypes: true }).sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()))) {
+    const confirmBoth = () => {
+      confirm();
       confirmOwn(to, made);
-      putInPlace(path.join(copy, name), path.join(original, name), path.join(to, name), confirmCopy);
+    };
+    for (const { name } of fs.readdirSync(copy, { withFileTypes: true }).sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()))) {
+      putInPlace(path.join(copy, name), path.join(original, name), path.join(to, name), confirmBoth);
     }
     // Last, since each entry put in a folder changes its time, and nothing can be put in a read-only one.
     const { atime, mtime } = fs.lstatSync(original);
-    confirmOwn(to, made);
+    confirmBoth();
     fs.lutimesSync(to, atime, mtime);
+    confirmBoth();
     fs.chmodSync(to, info.mode);
     return;
   }
   const copied = info.isFile() && !linked(copy, to);
   if (copied) fs.copyFileSync(copy, to, fs.constants.COPYFILE_EXCL);
   else if (!info.isFile()) fs.symlinkSync(fs.readlinkSync(copy), to);
-  begun?.(entityIdentity(to));
-  if (copied) fs.lutimesSync(to, info.atime, info.mtime);
-  // Taken out at once, so that the disk needs room for one file more and not for a second copy.
-  confirmCopy();
-  removeTree(copy, true);
+  const made = entityIdentity(to);
+  begun?.(made);
+  if (copied) {
+    confirm();
+    confirmOwn(to, made);
+    fs.lutimesSync(to, info.atime, info.mtime);
+  }
 }
 
 // Gives a file its second name, which takes no room. Some disks have none. On Windows the two names share the read-only
@@ -210,7 +216,7 @@ interface DiskCopy {
   name: string;
   confirm: () => void;
   verify: (copy: string) => void;
-  record?: { save: () => void; undo: () => void };
+  record: { save: () => void; undo: () => void };
   explain?: (error: unknown) => unknown;
 }
 
@@ -229,15 +235,16 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, confirm
   };
   try {
     confirm();
+    const original = entityIdentity(from);
     fs.mkdirSync(hidden, { mode: 0o700 });
     made = entityIdentity(hidden);
     confirmHidden();
     copyTree(from, copy);
-    // The place takes each folder a second time, and each file or link while it is still in the copy. That many entries are
-    // held until then, so that a disk that fills does so while nothing is at the place.
-    fs.mkdirSync(room);
-    fs.cpSync(copy, path.join(room, "folders"), { recursive: true, filter: (file) => fs.lstatSync(file).isDirectory() });
+    // Holds all that the place will take, file contents too where a file cannot have a second name, so that a disk that fills
+    // does so while nothing is at the place.
+    fs.cpSync(copy, room, { recursive: true, verbatimSymlinks: true, filter: (file, at) => !fs.lstatSync(file).isFile() || !linked(file, at) });
     verify(copy);
+    const whole = writeDigest(copy);
     confirm();
     remove(room);
     if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} already exists`);
@@ -245,18 +252,23 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, confirm
     finished = true;
     remove(hidden);
     made = undefined;
-    record?.save();
+    record.save();
     recorded = true;
+    // The original goes next, so nothing may be missing from the copy by now, nor be new in the original.
+    for (const place of [to, from]) if (writeDigest(place) !== whole) throw new Error(`${place} changed while Packdeck moved it`);
+    if (entityIdentity(from) !== original) throw new Error(`${from} changed while Packdeck moved it`);
     confirm();
     confirmOwn(to, placed);
   } catch (error) {
     const cause = explain(error);
-    const left = `Packdeck left ${finished ? "its" : "an unfinished"} copy of ${name} at ${to}. Check it and move it away before you try again`;
+    const left = entityIdentity(to) === placed
+      ? `Packdeck left ${finished ? "its" : "an unfinished"} copy of ${name} at ${to}. Check it and move it away before you try again`
+      : `Packdeck no longer finds its copy of ${name} at ${to}, and left what is there as it is`;
     undoOrReport(
       placed === undefined ? cause : new PackdeckError(`${cause instanceof Error ? cause.message : String(cause)}. ${left}`, { cause: error }),
       `Packdeck could not clean up its copy of ${name}. Check ${recorded ? path.join(home, "disabled") : hidden}.`,
       () => {
-        if (recorded) record?.undo();
+        if (recorded) record.undo();
         if (made !== undefined) remove(hidden);
         pruneEmptyDirs(path.dirname(to), path.join(home, "disabled"));
       },
@@ -1022,7 +1034,7 @@ function makeParent(name: string, file: string): void {
   }
 }
 
-function copyEntity(home: string, entry: EntityQuarantineEntry, from: string, to: string, confirm: () => void, record?: DiskCopy["record"]): void {
+function moveEntityToOtherDisk(home: string, entry: EntityQuarantineEntry, from: string, to: string, confirm: () => void, record: DiskCopy["record"]): void {
   copyToOtherDisk(home, from, to, {
     name: entry.name,
     confirm,
@@ -1039,6 +1051,14 @@ function copyEntity(home: string, entry: EntityQuarantineEntry, from: string, to
         : error);
     },
   });
+  try {
+    removeMoved(from, confirm);
+  } catch (error) {
+    throw new PackdeckError(
+      `${entry.name} is ${to === entry.quarantinePath ? "recorded as switched off" : "switched back on"} at ${to}, but removal of ${from} did not finish: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
 }
 
 export interface QuarantineEntityInput {
@@ -1183,7 +1203,7 @@ export function quarantineEntity(
   if (existing) return existing;
 
   const { entry, confirmTarget } = checkEntityQuarantine(home, input, allowRoots);
-  const { originalPath: target, quarantinePath, isSymlink, isDirectory } = entry;
+  const { originalPath: target, quarantinePath, isSymlink } = entry;
   if (isSymlink) {
     saveEntityQuarantine(home, [...manifest, entry]);
     try {
@@ -1209,18 +1229,10 @@ export function quarantineEntity(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "EXDEV") throw error;
-    copyEntity(home, entry, target, quarantinePath, confirm, {
+    moveEntityToOtherDisk(home, entry, target, quarantinePath, confirm, {
       save: () => saveEntityQuarantine(home, [...manifest, entry]),
       undo: () => saveEntityQuarantine(home, manifest),
     });
-    try {
-      removeMoved(target, confirmTarget);
-    } catch (removeError) {
-      throw new PackdeckError(
-        `${input.name} is recorded as switched off at ${quarantinePath}, but removal of ${target} did not finish: ${removeError instanceof Error ? removeError.message : String(removeError)}`,
-        { cause: removeError },
-      );
-    }
     return entry;
   }
 
@@ -1274,6 +1286,11 @@ export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: str
 
 export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEntry, allowRoots: string[]): void {
   checkEntityRestore(entry, allowRoots);
+  const manifest = loadEntityQuarantine(home);
+  const record = {
+    save: () => saveEntityQuarantine(home, manifest.filter((item) => !(item.entityKind === entry.entityKind && item.id === entry.id))),
+    undo: () => saveEntityQuarantine(home, manifest),
+  };
   if (entry.isSymlink) {
     fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
     fs.symlinkSync(
@@ -1288,12 +1305,11 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EXDEV") throw error;
-      copyEntity(home, entry, entry.quarantinePath, entry.originalPath, () => assertEntityRestoreRoute(entry, allowRoots));
-      removeMoved(entry.quarantinePath, () => assertEntityRestoreRoute(entry, allowRoots));
+      moveEntityToOtherDisk(home, entry, entry.quarantinePath, entry.originalPath, () => assertEntityRestoreRoute(entry, allowRoots), record);
+      return pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
     }
   }
-  const remaining = loadEntityQuarantine(home).filter((item) => !(item.entityKind === entry.entityKind && item.id === entry.id));
-  saveEntityQuarantine(home, remaining);
+  record.save();
   pruneEmptyDirs(path.dirname(entry.quarantinePath), path.join(home, "disabled"));
 }
 

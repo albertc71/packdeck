@@ -38,7 +38,7 @@ for (const bulk of [false, true]) for (const kind of ["folder", "link", "copy"])
       const destination = path.join(homes.packdeck, "disabled", "cursor", rel);
       const target = path.join(base, "reports");
       // A verified copy alone cannot distinguish a replacement with the same bytes.
-      const role = kind === "copy" && moment === "hash" ? "support" : "sales";
+      const role = kind === "copy" ? "support" : "sales";
       if (kind === "link") {
         skill(target, "triage", "support");
         fs.mkdirSync(path.dirname(source), { recursive: true });
