@@ -423,11 +423,25 @@ function dailyWithPacks(t: TestContext) {
     const { profile } = engine.saveCurrentStateProfile("Saved", shown.digest);
     engine.deleteProfile("Saved");
     return {
-      saved: profile.members.map((member) => `${member.packId}/${member.skillName}`).sort(),
+      saved: profile.members.map((member) => `${member.packId}/${member.skillName ?? member.memberName}`).sort(),
       leftOut: shown.omitted.map(({ reason, name, detail }) => [reason, name, detail]).sort(),
     };
   };
-  return { ...base, places, badges, capture };
+  // The two ways to add a pack from a folder: packdeck add, and the review Add link or folder opens.
+  const bringing = {
+    add: (source: string) => engine.add(source),
+    import: (source: string) => {
+      const draft = engine.stageFolder(source);
+      try {
+        engine.validateDraft(draft.id, { selection: draft.choices.map((choice) => choice.code) });
+        engine.confirmDraft(draft.id);
+      } catch (error) {
+        engine.cancelDraft(draft.id);
+        throw error;
+      }
+    },
+  };
+  return { ...base, places, badges, capture, bringing };
 }
 const librarySaved = ["handbook/api-design", "handbook/commit-messages", "house-rules/pull-requests"];
 const missing = (name: string, folder: string) => ["gone-skill", name, `Daily holds it, but Packdeck could not find or open it in ${folder}.`];
@@ -461,35 +475,22 @@ test("whatever has become of the installed skills of a profile that is on, the c
 // installed one was gone at that moment, whether the profile is on or off."
 // Bounded check of one rule on the real engine: whatever has become of the two installed skills a profile names, a pack it
 // holds is updated or added again exactly when it brings neither name, and a refusal leaves the library as it was. For
-// every pair of ways two skills can go, before and after a scan: by an update with the profile off, as Packdeck asks of every
-// update, and by either way to add a pack whose library folder was lost, with the profile off and on. With it off, also
-// while Packdeck's record of the skills' own folder is lost with it; with it on, no pack can be added again then.
+// every pair of ways two skills can go, before and after a scan, and while Packdeck's record of the skills' own folder is
+// lost with the pack's: by an update with the profile off, as Packdeck asks of every update, and by either way to add a pack
+// whose library folder was lost, with the profile off and on.
 test("whatever has become of the installed skills a profile names, a pack it holds can be updated and added again unless it then brings one of those names, whether the profile is on or off", { skip: readsEverything }, async (t) => {
-  const { root, homes, engine, skill, published, places } = dailyWithPacks(t);
+  const { root, homes, engine, skill, published, places, bringing } = dailyWithPacks(t);
   const { put, go, pairs } = movable(t, root, skill, places);
   engine.setPackUpdates(true);
   const source = path.join(root, "handbook");
   const library = (pack: string) => path.join(homes.packdeck, "library", pack);
-  const ways: Record<string, () => unknown> = {
-    update: () => engine.update("handbook"),
-    add: () => engine.add(source),
-    import: () => {
-      const draft = engine.stageFolder(source);
-      try {
-        engine.validateDraft(draft.id, { selection: draft.choices.map((choice) => choice.code) });
-        engine.confirmDraft(draft.id);
-      } catch (error) {
-        engine.cancelDraft(draft.id);
-        throw error;
-      }
-    },
-  };
+  const ways: Record<string, () => unknown> = { update: () => engine.update("handbook"), add: () => bringing.add(source), import: () => bringing.import(source) };
   const kept = () => {
     const file = path.join(library("handbook"), "files", "skills", "api-design", "SKILL.md");
     return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "not in the library";
   };
   let version = 0;
-  for (const chosen of pairs) for (const on of [false, true]) for (const looked of ["not scanned", "scanned", ...(on ? [] : ["record lost"])]) for (const [way, bring] of Object.entries(ways)) {
+  for (const chosen of pairs) for (const on of [false, true]) for (const looked of ["not scanned", "scanned", "record lost"]) for (const [way, bring] of Object.entries(ways)) {
     if (on && way === "update") continue;
     const label = `${way}, Daily ${on ? "on" : "off"}, ${[...places.keys()].map((name, index) => `${name} ${chosen[index]}`).join(", ")}, ${looked}`;
     const attempt = async (what: string, run: () => unknown) => {
@@ -526,12 +527,14 @@ test("whatever has become of the installed skills a profile names, a pack it hol
     assert.equal(kept(), changed, label);
     if (on) {
       const there = [...places.keys()].filter((_, index) => chosen[index] === "there");
+      // As the app does each time it looks: a switch needs the record of the skills' folder back.
+      if (looked === "record lost") engine.scan();
       await attempt("switch after adding it", () => engine.on("Daily"));
       assert.deepEqual(published("Daily"), ["api-design", "commit-messages", "pull-requests", ...there].sort(), label);
     }
     reopen();
   }
-  assert.equal(version, pairs.length * (3 * 3 + 2 * 2));
+  assert.equal(version, pairs.length * (3 * 3 + 2 * 3));
 });
 
 // The same intent for the skill folder of an Agent the person added, which Packdeck goes without while it is missing or a
@@ -605,4 +608,154 @@ test("a profile that is on keeps its library skills, its crew badge and its pack
     fs.rmSync(path.join(homes.packdeck, "library", "handbook"), { recursive: true });
     engine.add(path.join(root, "handbook"));
   }
+});
+
+// Intent: "While a profile that is on holds library packs whose library folders were lost, Save current setup keeps the
+// profile's other library skills and names what is missing, and each lost pack can be added again."
+// Daily also holds the command deploy of a third pack, runbooks, so it holds one pack whole, one by a skill and one by a
+// part that is no skill. lose deletes the folders of the named packs, or the whole library folder with every record in it.
+function dailyWithThreePacks(t: TestContext) {
+  const base = dailyWithPacks(t);
+  const { root, homes, engine, skill } = base;
+  const runbooks = path.join(root, "runbooks");
+  skill(path.join(runbooks, "skills", "on-call"), "on-call");
+  fs.mkdirSync(path.join(runbooks, ".claude-plugin"));
+  fs.writeFileSync(path.join(runbooks, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "runbooks" }));
+  fs.mkdirSync(path.join(runbooks, "commands"));
+  fs.writeFileSync(path.join(runbooks, "commands", "deploy.md"), "---\ndescription: Deploys the service\n---\n\nFollow the runbook.\n");
+  engine.add(runbooks);
+  const deploy = engine.commands().find((command) => command.packId === "runbooks")!;
+  engine.addToProfile("Daily", "runbooks", undefined, undefined, { kind: "command", memberId: deploy.id, memberName: deploy.name });
+  const library = path.join(homes.packdeck, "library");
+  const lose = (lost: Lost) => {
+    for (const folder of lost === "whole library" ? [library] : lost.map((pack) => path.join(library, pack))) fs.rmSync(folder, { recursive: true });
+  };
+  return { ...base, library, lose };
+}
+type Lost = string[] | "whole library";
+const heldPacks = ["handbook", "house-rules", "runbooks"];
+const someLost: Lost[] = [["handbook"], ["house-rules"], ["runbooks"], ["handbook", "house-rules"], ["handbook", "runbooks"], ["house-rules", "runbooks"], heldPacks, "whole library"];
+const lostPacks = (lost: Lost) => (lost === "whole library" ? heldPacks : lost);
+const lostRows: Record<string, string[]> = {
+  handbook: ["lost-pack", "handbook", "Daily holds this pack, but Packdeck could not find or open it in the library."],
+  "house-rules": ["lost-pack", "pull-requests", "Daily holds it from house-rules, but Packdeck could not find or open that pack in the library."],
+  runbooks: ["lost-pack", "deploy", "Daily holds it from runbooks, but Packdeck could not find or open that pack in the library."],
+};
+
+// Bounded check of one rule on the real engine: whichever library packs of a profile that is on were lost, and whether an
+// installed skill it holds is gone too, before and after a scan, saving the current setup keeps what the profile holds from
+// the packs that are there and the installed skills that are there, and names everything else it holds once. The crew badge
+// names the profile on each library skill it holds that is there, since the crew still reads the written copies.
+test("whichever library packs of a profile that is on were lost, saving the current setup keeps the rest and names what is missing, and the crew badge names the profile", (t) => {
+  const { root, engine, skill, places, badges, capture, lose } = dailyWithThreePacks(t);
+  const keeps: Record<string, string[]> = { handbook: ["handbook/api-design", "handbook/commit-messages"], "house-rules": ["house-rules/pull-requests"], runbooks: ["runbooks/deploy"] };
+  const badgesOf: Record<string, string[]> = { handbook: ["api-design", "commit-messages"], "house-rules": ["pull-requests", "issue-triage"], runbooks: ["on-call"] };
+  const notes = places.get("release-notes")!;
+  for (const lost of [[], ...someLost]) for (const notesGone of [false, true]) for (const scanned of [false, true]) {
+    const label = `${lost.length ? lost : "nothing"} lost, release-notes ${notesGone ? "deleted" : "there"}, ${scanned ? "scanned" : "not scanned"}`;
+    skill(notes, "release-notes");
+    for (const pack of heldPacks) engine.add(path.join(root, pack));
+    engine.scan();
+    engine.on("Daily");
+    lose(lost);
+    if (notesGone) fs.rmSync(notes, { recursive: true });
+    if (scanned) engine.scan();
+    const there = heldPacks.filter((pack) => !lostPacks(lost).includes(pack));
+    assert.deepEqual(capture(), {
+      saved: [...there.flatMap((pack) => keeps[pack]), ...(notesGone ? [] : ["installed:claude/release-notes"]), "installed:claude/sql-tuning"].sort(),
+      leftOut: [...(notesGone ? [missing("release-notes", notes)] : []), ...lostPacks(lost).map((pack) => lostRows[pack])].sort(),
+    }, label);
+    assert.deepEqual(badges(), Object.fromEntries(there.flatMap((pack) => badgesOf[pack]).map((name) => [name, badgesOfDaily[name as keyof typeof badgesOfDaily] ?? "Infinitary crew: not read"])), label);
+  }
+});
+
+// Bounded check of one rule on the real engine: whichever library packs of a profile that is on were lost, before and after a
+// scan, each can be added again with the profile on, in every order and by either way to add one, and the next switch then
+// publishes what the profile held. handbook, held whole, brings the profile every skill it has: with one under a name the
+// profile holds from elsewhere, lost or not, it is refused and leaves nothing in the library.
+test("whichever library packs of a profile that is on were lost, each can be added again in any order, unless it then brings a name the profile holds", async (t) => {
+  const { root, engine, skill, published, capture, bringing, library, lose } = dailyWithThreePacks(t);
+  const orders = (packs: string[]): string[][] => (packs.length < 2 ? [packs] : packs.flatMap((first) => orders(packs.filter((pack) => pack !== first)).map((rest) => [first, ...rest])));
+  engine.on("Daily");
+  const whole = { published: published("Daily"), capture: capture() };
+  assert.deepEqual(whole.capture.leftOut, []);
+  for (const lost of someLost) for (const order of orders(lostPacks(lost))) for (const scanned of [false, true]) for (const [way, bring] of Object.entries(bringing)) {
+    const label = `${way} ${order}, ${lost} lost, ${scanned ? "scanned" : "not scanned"}`;
+    lose(lost);
+    if (scanned) engine.scan();
+    for (const pack of order) {
+      const source = path.join(root, pack);
+      for (const name of pack === "handbook" ? ["release-notes", "pull-requests"] : []) {
+        const taken = path.join(source, "skills", name);
+        skill(taken, name);
+        assert.throws(() => bring(source), new RegExp(`Daily already holds a skill named ${name}`), `${label}: with ${name}`);
+        assert.equal(fs.existsSync(path.join(library, pack)), false, `${label}: with ${name}`);
+        fs.rmSync(taken, { recursive: true });
+      }
+      try {
+        bring(source);
+      } catch (error) {
+        throw new Error(`${label}: ${pack}: ${(error as Error).message}`);
+      }
+    }
+    // As the app does each time it looks: the installed skills' records went with the whole library.
+    engine.scan();
+    engine.on("Daily");
+    assert.deepEqual({ published: published("Daily"), capture: capture() }, whole, label);
+  }
+});
+
+// Intent: an imported profile that is off and names packs this computer lacks never blocks updating other packs.
+// So the name of a skill it holds from a lost library pack is free, unlike an installed one's: another pack it holds may bring
+// it, by an update or when it is added again. The lost pack is then the one refused, so the profile never holds both.
+test("a profile that is off keeps no name from a lost library pack, so another pack may bring it, and the lost one is then refused", async (t) => {
+  const { root, engine, skill, bringing, library, lose } = dailyWithThreePacks(t);
+  engine.setPackUpdates(true);
+  const source = path.join(root, "handbook");
+  const taken = path.join(source, "skills", "pull-requests");
+  const brought = path.join(library, "handbook", "files", "skills", "pull-requests", "SKILL.md");
+  const ways: Record<string, () => unknown> = { update: () => engine.update("handbook"), add: () => bringing.add(source), import: () => bringing.import(source) };
+  for (const [way, bring] of Object.entries(ways)) {
+    lose(way === "update" ? ["house-rules"] : ["house-rules", "handbook"]);
+    skill(taken, "pull-requests");
+    await bring();
+    assert.equal(fs.existsSync(brought), true, way);
+    assert.throws(() => engine.add(path.join(root, "house-rules")), /Daily already holds a skill named pull-requests/, way);
+    assert.equal(fs.existsSync(path.join(library, "house-rules")), false, way);
+    fs.rmSync(taken, { recursive: true });
+    lose(["handbook"]);
+    for (const pack of ["handbook", "house-rules"]) engine.add(path.join(root, pack));
+  }
+});
+
+// The same intent where the whole library took records no scan writes again: that of a custom folder taken off the list and
+// that of an added Agent's folder that is missing. What the profile holds from them is named, and stops no pack. A command
+// of an Agent switched off in Packdeck has no such record either, but its file is there: it is saved, and not named.
+test("after the whole library was lost, each pack of a profile that is on can be added again beside what it holds from a custom folder taken off the list and an added Agent's missing folder, which saving the current setup names", (t) => {
+  const { root, homes, engine, skill, places, capture, lose } = dailyWithThreePacks(t);
+  const { packId, skills } = addAgent(root, engine);
+  skill(path.join(skills, "deploy-checks"), "deploy-checks");
+  const team = path.join(root, "team");
+  skill(path.join(team, "standup"), "standup");
+  engine.addCustomSkillRoot(team);
+  engine.addToProfile("Daily", packId);
+  engine.addToProfile("Daily", "installed:custom-team", "standup", "standup");
+  fs.mkdirSync(path.join(homes.opencode!, "commands"), { recursive: true });
+  fs.writeFileSync(path.join(homes.opencode!, "commands", "changelog.md"), "---\ndescription: Writes the changelog\n---\n\nList the merged changes.\n");
+  engine.plugins.apply({ operations: [{ op: "switch", id: "agent:opencode", enabled: false }] });
+  const changelog = engine.commands().find((command) => command.name === "changelog")!;
+  engine.addToProfile("Daily", changelog.packId, undefined, undefined, { kind: "command", memberId: changelog.id, memberName: changelog.name });
+  engine.on("Daily");
+  engine.removeCustomSkillRoot("custom-team");
+  fs.rmSync(skills, { recursive: true });
+  lose("whole library");
+  engine.scan();
+  for (const pack of heldPacks) engine.add(path.join(root, pack));
+  assert.deepEqual(capture(), {
+    saved: [...librarySaved, "runbooks/deploy", "installed:opencode/changelog", ...[...places.keys()].map((name) => `installed:claude/${name}`)].sort(),
+    leftOut: [
+      ["lost-pack", packId, "Daily holds this pack, but Packdeck could not find or open it in the library."],
+      ["lost-pack", "standup", "Daily holds it from installed:custom-team, but Packdeck could not find or open that pack in the library."],
+    ],
+  });
 });
