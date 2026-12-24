@@ -46,21 +46,23 @@ const operations: Array<[string, (store: ReturnType<typeof openAccounts>) => unk
   ["an account's lock", (store) => store.withLock("codex", undefined, async () => {})],
 ];
 for (const [name, operation] of operations) {
-  test(`${name} has Packdeck's data folder made before anything is written there`, async (t) => {
+  test(`${name} asks for Packdeck's data folder before anything is written there`, async (t) => {
     for (const dataThere of [false, true]) {
       const { data, accounts, library } = accountFolders(t);
       const calls: Array<{ folder: string; data: boolean; accounts: boolean }> = [];
-      // Stands in for the launcher, which makes the folder outside the package.
+      // Stands in for the launcher, and ends the operation where the launcher would make the folder: going on would judge
+      // who may open a new folder, which depends on the Windows account running the test and is not this test's fact.
+      const asked = new Error("the launcher was asked");
       const hooks: AccountHooks = {
         makeParent: (folder) => {
           calls.push({ folder, data: fs.existsSync(data), accounts: fs.existsSync(accounts) });
-          fs.mkdirSync(folder, { recursive: true });
+          throw asked;
         },
       };
       if (dataThere) fs.mkdirSync(data);
-      await operation(openAccounts(accounts, library, hooks));
-      assert.deepEqual(calls[0], { folder: data, data: dataThere, accounts: false }, `data folder there: ${dataThere}`);
-      assert.ok(fs.existsSync(accounts), `data folder there: ${dataThere}`);
+      await assert.rejects(async () => operation(openAccounts(accounts, library, hooks)), (error) => error === asked, `data folder there: ${dataThere}`);
+      assert.deepEqual(calls, [{ folder: data, data: dataThere, accounts: false }], `data folder there: ${dataThere}`);
+      assert.deepEqual([fs.existsSync(data), fs.existsSync(accounts)], [dataThere, false], `data folder there: ${dataThere}`);
     }
   });
 }
