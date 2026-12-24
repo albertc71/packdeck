@@ -11,9 +11,10 @@ import type { Homes } from "./types.ts";
 export interface RebuildReads {
   // Followed one by one, whether they exist yet or not.
   files: string[];
-  // The scripts that hooks in the agents' settings start, and the plugin manifests that decide where the open hook's
-  // screen finds one, followed like files wherever they are.
+  // The scripts that hooks in the agents' settings start, followed like files wherever they are.
   scripts: string[];
+  // Followed only by whether they are there: the plugin manifests that decide where the open hook's screen finds a script.
+  markers: string[];
   // Followed by what is directly in them. What lies deeper, such as a skill's own files, needs Refresh.
   folders: string[];
   // Read, but never followed. Each says why. itself: only whether the folder is there is read, and nothing in it.
@@ -29,12 +30,12 @@ const PACKDECK_FILES = [
 ];
 
 // crew says whether the crew reader is on: it reads the person's own .claude and .agents folders wherever the
-// environment points Packdeck. checked holds the hook and agent folders of agents the person added. scripts and
+// environment points Packdeck. checked holds the hook and agent folders of agents the person added. scripts, markers and
 // programFolders come from the hooks in the agents' settings, and searchPath holds the folders of PATH.
 export function rebuildReads(
   homes: Homes,
-  { crew = false, checked = [], scripts = [], programFolders = [], searchPath = [] }:
-    { crew?: boolean; checked?: string[]; scripts?: string[]; programFolders?: string[]; searchPath?: string[] } = {},
+  { crew = false, checked = [], scripts = [], markers = [], programFolders = [], searchPath = [] }:
+    { crew?: boolean; checked?: string[]; scripts?: string[]; markers?: string[]; programFolders?: string[]; searchPath?: string[] } = {},
 ): RebuildReads {
   const at = resolveHarnessHomes(homes);
   const homeFolders = [at.claude, at.codex, at.gemini, at.geminiCli, at.grok, at.pi, at.copilot, at.kimi, at.kimiCode, at.opencode, at.cursor, at.agents];
@@ -91,6 +92,7 @@ export function rebuildReads(
   return {
     files: [...new Set(files)],
     scripts: scripts.filter((file) => !files.includes(file)),
+    markers: markers.filter((file) => !files.includes(file) && !scripts.includes(file)),
     folders: [...new Set(folders)],
     unfollowed,
     claudeJson: path.join(at.userHome, ".claude.json"),
