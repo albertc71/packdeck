@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- electron-builder fills in each ${name}. The second application gives the typed command its name. Packdeck asks for
-     no capability beyond runFullTrust and leaves Windows' file virtualization on. -->
+<!-- electron-builder fills in every name written as a dollar sign and braces, in a comment too, and refuses one it does
+     not know. The second application gives the typed command its name. Packdeck asks for no capability beyond
+     runFullTrust and leaves Windows' file virtualization on. -->
 <Package
    xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
    xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"

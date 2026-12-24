@@ -3,8 +3,10 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
 import { openAccounts, type Account, type AccountHooks } from "../src/accounts.ts";
 import { makeRealFolder, spawnOutsidePackage, spawnSyncOutsidePackage, windowStarter } from "../src/store-package.ts";
 import { PackdeckError } from "../src/store.ts";
@@ -250,4 +252,51 @@ test("property test (seed 20261225, 10 commands): a program started outside the 
   }
   const missing = spawnSyncOutsidePackage(path.join(cwd, "no such.exe"), [], { cwd, env: { ...process.env }, timeout: 30_000 });
   assert.equal(missing.error?.code, "ENOENT", missing.stderr);
+});
+
+// Intent: the Windows release produces a Store package for Windows 11 that asks for runFullTrust alone and takes its
+// names from one file. electron-builder refuses the whole build over any dollar-brace name in the manifest it cannot
+// fill in, one in a comment included.
+test("electron-builder writes the Store package's manifest from the Store config", async (t) => {
+  const desktop = createRequire(new URL("../desktop/package.json", import.meta.url));
+  const builder = createRequire(desktop.resolve("electron-builder"));
+  const AppXTarget = builder("app-builder-lib/out/targets/AppxTarget").default;
+  const { SaxesParser } = desktop("saxes");
+  const config = desktop("./store/electron-builder.cjs");
+  const identity = desktop("./store/identity.json");
+  const app = desktop("./package.json");
+  const desktopFolder = fileURLToPath(new URL("../desktop/", import.meta.url));
+  // Its own manifest writer, given what electron-builder reads from package.json and the Store config.
+  const target = Object.assign(Object.create(AppXTarget.prototype), {
+    options: config.appx,
+    packager: {
+      appInfo: {
+        name: app.name,
+        productName: config.productName,
+        productFilename: config.productName,
+        description: app.description,
+        getVersionInWeirdWindowsForm: () => `${app.version}.0`,
+      },
+      config,
+      platformSpecificBuildOptions: config.win,
+      info: { metadata: app, appDir: desktopFolder },
+      getResource: async (file: string) => path.join(desktopFolder, file),
+    },
+  });
+  const file = path.join(scratchFolder(t, "packdeck-store-manifest-"), "AppxManifest.xml");
+
+  await target.writeManifest(file, desktop("electron-builder").Arch.x64, config.appx.publisher, []);
+
+  const elements: Array<{ name: string; attributes: Record<string, string>; text: string }> = [];
+  const parser = new SaxesParser();
+  parser.on("opentag", (tag: { name: string; attributes: Record<string, string> }) => elements.push({ name: tag.name, attributes: { ...tag.attributes }, text: "" }));
+  parser.on("text", (text: string) => { const last = elements.at(-1); if (last) last.text += text.trim(); });
+  parser.write(fs.readFileSync(file, "utf8")).close();
+  const all = (name: string) => elements.filter((element) => element.name === name);
+  const { Name, Publisher } = all("Identity")[0]!.attributes;
+  assert.deepEqual([Name, Publisher, all("PublisherDisplayName")[0]!.text], [identity.identityName, identity.publisher, identity.publisherDisplayName]);
+  assert.equal(all("TargetDeviceFamily")[0]!.attributes.MinVersion, "10.0.22000.0");
+  assert.deepEqual(elements.filter((element) => element.name.endsWith("Capability")).map((element) => element.attributes.Name), ["runFullTrust"]);
+  // Windows' file virtualization stays on.
+  assert.deepEqual(elements.filter((element) => element.name.includes("Virtualization")), []);
 });
