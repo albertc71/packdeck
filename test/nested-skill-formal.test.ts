@@ -137,6 +137,35 @@ test("a skill switched off anyway has its own folder moved whole and put back wh
   assert.equal(tried, 8 * 3 * 3 * 6);
 });
 
+// Intent: a report that Codex kept a skill off after packdeck pack off, off again and on. The first off takes away the link
+// that hid suite/lint from the scan, the second switches suite/lint off, and the link that comes back hides it again.
+test("switching a whole folder of skills off, however often, and on again brings every skill back for every agent, also one that a link hides from the scan", (t) => {
+  let tried = 0;
+  // Not tried are the layouts such a switch refuses: a skill reached through a linked folder, and suite once the skill in
+  // its folder has been moved by itself.
+  for (const layout of contents.filter(({ at }) => at !== "tools")) for (const beside of ["a-first", "z-last"]) for (const offs of layout.other === "held" && beside === "z-last" ? [1] : [1, 2, 3]) {
+    const home = scratchFolder(t, "packdeck-nested-");
+    const homes = defaultHomes(home);
+    for (const folder of [homes.packdeck, homes.codex, homes.grok, homes.kimi!, homes.pi!]) fs.mkdirSync(folder, { recursive: true });
+    const shared = homes.skillRoots.find((root) => root.id === "agents")!.path, suite = path.join(shared, "suite");
+    skill(suite, "suite", "Runs every check the project has");
+    layout.make(suite, path.join(home, "team"));
+    link(path.join(suite, layout.at), path.join(shared, beside));
+    const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [homes.userHome!], registerWithCli: false });
+    engine.scan();
+    const found = () => ({ files: tree(shared), skills: engine.installed().map((item) => [item.relativePath, item.states.map(({ harness, status }) => `${harness} ${status}`)]) });
+    const before = found(), label = `${offs} times off, ${layout.what}, ${beside}`;
+    for (let off = 0; off < offs; off++) engine.packSwitch("installed:agents", false);
+    engine.packSwitch("installed:agents", true);
+    assert.deepEqual(found(), before, label);
+    for (const file of [path.join(homes.codex, "config.toml"), path.join(homes.pi!, "settings.json")]) {
+      assert.doesNotMatch(fs.readFileSync(file, "utf8"), /\.agents/, `${path.basename(file)} still switches a skill off, ${label}`);
+    }
+    tried += 1;
+  }
+  assert.equal(tried, 6 * 2 * 3 - 2);
+});
+
 test("a skill whose SKILL.md is a link that cannot be followed still keeps the folder it lies in from being moved", {
   skip: readsEverything || (process.platform === "win32" && "Windows makes no link to a file without extra rights"),
 }, (t) => {
