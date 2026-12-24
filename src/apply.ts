@@ -4228,8 +4228,9 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
   let staged: Custody | null = null;
   try {
     copyTreeInto(source, stage, grok);
-    staged = antigravityCopy(stage);
-    if (!staged || staged.identity !== madeId || staged.hash !== publishedHash) throw new PackdeckError(`the copy of ${slug} for ${GROK_NAME} did not match the generated plugin`);
+    const copied = antigravityCopy(stage);
+    if (!copied || copied.identity !== madeId || copied.hash !== publishedHash) throw new PackdeckError(`the copy of ${slug} for ${GROK_NAME} did not match the generated plugin`);
+    staged = copied;
     assertGrokDest(options, dest, before ?? undefined);
     const previous = state.grokPlugins?.[key];
     let moved = false;
