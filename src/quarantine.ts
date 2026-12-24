@@ -152,24 +152,6 @@ function copyTree(from: string, to: string, confirm: () => void): void {
   finish(from, to);
 }
 
-// A copy keeps the modes of what it copies, and outside Windows nothing can be removed from a read-only folder.
-function removeMoved(target: string, beforeRetry?: (error: unknown) => void): void {
-  const open = (file: string): void => {
-    const info = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!info?.isDirectory()) return;
-    if ((info.mode & 0o700) !== 0o700 && info.uid === process.getuid?.()) fs.chmodSync(file, info.mode | 0o700);
-    for (const name of fs.readdirSync(file)) open(path.join(file, name));
-  };
-  try {
-    removeTree(target, true, beforeRetry);
-  } catch (error) {
-    if (process.platform === "win32" || !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-    beforeRetry?.(error);
-    open(target);
-    removeTree(target, true, beforeRetry);
-  }
-}
-
 // What every entry of a folder reports about itself. Each change shows in it, and unlike a digest it is quick to take.
 function stampOf(file: string): string {
   const info = fs.lstatSync(file, { bigint: true });
@@ -232,7 +214,7 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, confirm
   const confirmHidden = () => confirmOwn(hidden, made);
   const removeHidden = () => {
     confirmHidden();
-    removeMoved(hidden, confirmHidden);
+    removeTree(hidden, true, confirmHidden);
     made = undefined;
   };
   try {
@@ -483,7 +465,7 @@ export function quarantineSkill(
     });
     let firstFailure: unknown;
     try {
-      removeMoved(skill.directory, (error) => {
+      removeTree(skill.directory, true, (error) => {
         firstFailure = error;
         confirm();
       });
@@ -1062,7 +1044,7 @@ function moveEntityToOtherDisk(home: string, entry: EntityQuarantineEntry, from:
     },
   });
   try {
-    removeMoved(from, confirm);
+    removeTree(from, true, confirm);
   } catch (error) {
     throw new PackdeckError(
       `${entry.name} is ${to === entry.quarantinePath ? "recorded as switched off" : "switched back on"} at ${to}, but removal of ${from} did not finish: ${error instanceof Error ? error.message : String(error)}`,
