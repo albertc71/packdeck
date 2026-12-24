@@ -19,6 +19,8 @@ import { isStrictDescendant } from "./quarantine.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
+import type { ProfileOutcome } from "./apply.ts";
+import { boundDigest, type Bound, type ShownChecks } from "./shown-checks.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, SkillRoot, StateFile } from "./types.ts";
 
@@ -330,11 +332,12 @@ export interface Library {
   // Read only. A string says why the draft cannot be saved.
   draft(id: string): DraftView | string;
   checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
+  profileOutcome(homes: Homes, profiles: Profile[], packs: PackRecord[]): ProfileOutcome;
   checkQuarantine(packId: string, only?: string[]): { destination: string; stamp: string; nestedIn?: string[] }[];
   packStamp(packId: string, removed: boolean): string;
 }
 
-interface AgentStep {
+export interface AgentStep {
   record: Plugin;
   logo?: string;
   writeLogo?: boolean;
@@ -427,9 +430,10 @@ const nextVersion = (settings: Record<string, string>, prompt: string): number =
 
 // Reads every operation against a copy of the list, in order, so a name an earlier operation added is known to a later
 // one. Every refusal is collected: one refusal refuses the set, and the person sees them all at once.
-export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Library): Checked {
+export function checkChangeSet(set: ChangeSet, loaded: Plugin[], library: Library, shown?: ShownChecks): Checked {
   const slots = { deferred: false };
-  const checked = inspectChangeSet(set, loaded, library, new Map(), slots);
+  const { bound, ...checked } = inspectChangeSet(set, loaded, library, new Map(), slots);
+  shown?.keep(checked.digest, bound);
   if (checked.ok && slots.deferred) {
     checked.note = [checked.note, "Two folder names differ only by case. Before saving, Apply will check that the library can keep them separate."].filter(Boolean).join(" ");
   }
@@ -460,7 +464,7 @@ function inspectChangeSet(
   settingsHomes = new Map<Operation, Homes>(),
   checkedTargets?: { files: Map<string, "codex" | "antigravity" | undefined>; grokCopies: Set<string> },
   sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>(),
-): Checked {
+): Checked & { bound: Bound } {
   const world = virtualWorld(loaded, library);
   // A hold this set ends takes its kept names with it, as saving the profiles will.
   let heldNames = library.heldNames;
@@ -483,6 +487,9 @@ function inspectChangeSet(
   const affectedPacks = new Set<string>();
   const withdrawals: Array<{ pack: string; parts: string[] }> = [];
   let touchesSettings = false;
+  // What the last settings write makes every plugin from. A later step that changes a profile that is off, or removes a pack
+  // or an agent, writes none, so its change is not in them.
+  let written: { homes: Homes; profiles: Profile[]; packs: PackRecord[] } | undefined;
   const refuse = (n: number, text: string) => refusals.push({ n, text });
   const settings = (n: number, op: Operation, previousProfiles?: Profile[]) => {
     touchesSettings = true;
@@ -493,6 +500,7 @@ function inspectChangeSet(
       const { files, grokCopies } = library.checkProfileSettings(present, [...world.profiles.values()], [...world.packs.values()], previousProfiles);
       destinations.push({ n, agents, files: files.map(({ path: file }) => file), grokCopies });
       settingsHomes.set(op, present);
+      written = { homes: present, profiles: structuredClone([...world.profiles.values()]), packs: [...world.packs.values()] };
       for (const { path: file, agentSettings } of files) {
         if (checkedTargets && (!checkedTargets.files.has(file) || agentSettings)) checkedTargets.files.set(file, agentSettings);
       }
@@ -770,10 +778,15 @@ function inspectChangeSet(
   const profiles = library.profiles.filter((profile) => touchesSettings || affectedProfiles.has(profile.name));
   for (const profile of profiles) for (const { packId } of profile.members) affectedPacks.add(packId);
   const packs = [...affectedPacks].sort().filter((id) => library.packs.some((pack) => pack.id === id))
-    .map((id) => [id, library.packStamp(id, set.operations.some((op) => op.op === "remove" && op.id === `pack:${id}`)), library.approved.get(id) ?? []]);
-  const kept = library.heldNames.filter((entry) => profiles.some((profile) => profile.name === entry.profile));
-  const seen = { kept, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []), operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], restores: [...restores], profiles, packs };
-  return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, digest: createHash("sha256").update(JSON.stringify(seen)).digest("hex"), ...(note ? { note } : {}) };
+    .map((id) => ({ id, stamp: library.packStamp(id, set.operations.some((op) => op.op === "remove" && op.id === `pack:${id}`)), yeses: library.approved.get(id) ?? [] }));
+  // Only the kept names this set frees by ending a whole-folder hold; unrelated holds stay untouched on disk.
+  const kept = library.heldNames.filter((entry) => !heldNames.includes(entry));
+  const outcome = refusals.length || !written ? undefined : library.profileOutcome(written.homes, written.profiles, written.packs);
+  const bound: Bound = {
+    operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []),
+    withdrawals, drafts: [...drafts].map(([id, stamp]) => ({ id, stamp })), restores: [...restores.values()], profiles, packs, kept, outcome,
+  };
+  return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, digest: boundDigest(bound), bound, ...(note ? { note } : {}) };
 }
 
 // Which placeholders sit inside a data block and which outside, or null when the block marks do not pair up.
@@ -893,7 +906,7 @@ export interface Applied {
 }
 
 // Check again under the caller's write lock: the library can change after the person sees the preview.
-export function applyChangeSet(home: string, host: Host, set: ChangeSet, library: Library, expected?: string, now = new Date()): Applied {
+export function applyChangeSet(home: string, host: Host, set: ChangeSet, library: Library, expected?: string, shown?: ShownChecks, now = new Date()): Applied {
   const loaded = loadPlugins(home);
   const history = readHistory(home);
   const historyText = readText(path.join(home, HISTORY_FILE));
@@ -904,7 +917,10 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
   const sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>();
   const checked = inspectChangeSet(set, loaded.plugins, library, restores, "locked", readers, settingsHomes, checkedTargets, sameSkills);
   if (!checked.ok) throw new PackdeckError(`the set is refused and nothing changed: ${checked.refusals.map((item) => `operation ${item.n}: ${item.text}`).join("; ")}`);
-  if (expected !== undefined && expected !== checked.digest) throw new PackdeckError("what this set would do differs from what was shown, so nothing changed; review it again");
+  if (expected !== undefined && expected !== checked.digest) {
+    const changes = shown?.changesSince(expected, checked.bound);
+    throw new PackdeckError(`what this set would do differs from what was shown, so nothing changed${changes ? `: ${changes}. Review it again` : "; review it again"}`);
+  }
   const id = newId();
   const folder = saves(home, id);
   const effects = new Set<string>();
