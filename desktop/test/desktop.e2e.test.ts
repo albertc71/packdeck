@@ -47,8 +47,8 @@ const QUIT_ROOM_MS = 300_000;
 // The person's own Git configuration (signing, hooks, URL rewrites) must not reach the fixture or the app:
 // every inherited GIT_ variable (a repository, inline -c settings, a template folder) is dropped,
 // and global and system configuration are replaced by an empty file.
-// Nothing a test starts from it gets the person's session bus either.
-const inherited: NodeJS.ProcessEnv = offDesktopBus(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_"))));
+// Nothing a test starts from it gets the person's session bus either, or a bus the outer run opted into.
+const inherited: NodeJS.ProcessEnv = offDesktopBus(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_") && name !== "PACKDECK_TEST_SESSION_BUS")));
 delete inherited.PACKDECK_SHELL_TIMEOUT_MS;
 
 function gitIsolation(root: string): NodeJS.ProcessEnv {
@@ -1177,6 +1177,20 @@ test("a launched app never connects to a session bus the test did not opt into",
   await once(bus, "listening");
   await quit(t, await launch(root, { ...scratch(root), DBUS_SESSION_BUS_ADDRESS: `unix:path=${address}` }));
   assert.equal(clients, 0);
+});
+
+// Intent: a capture refused for its display leaves the recording already in its output folder.
+test("a media capture refused for its display keeps the earlier recording", { skip: process.platform !== "linux" && "test isolation is checked only on Linux", timeout: 60_000 }, (t) => {
+  const root = scratchRoot(t);
+  // capture.mjs empties a folder that holds seed.log, which is how it knows an earlier capture.
+  const out = path.join(root, "capture");
+  fs.mkdirSync(out);
+  fs.writeFileSync(path.join(out, "seed.log"), "seeded\n");
+  fs.writeFileSync(path.join(out, "cli.txt"), "$ packdeck list\n");
+  // No X server listens at this path, so a capture that got past the refusal would still reach no display.
+  const run = spawnSync(process.execPath, [path.join(desktop, "scripts", "media", "capture.mjs"), out], { env: { ...inherited, DISPLAY: path.join(root, "no-display") }, encoding: "utf8", timeout: 45_000 });
+  assert.match(run.stderr, /is not a test display/);
+  assert.deepEqual(fs.readdirSync(out).sort(), ["cli.txt", "seed.log"]);
 });
 
 // A wait given the test's signal ends when the test times out, so it cannot keep the test process running after it.

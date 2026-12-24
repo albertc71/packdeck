@@ -12,12 +12,14 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { runElectronProof } from "../../test/electron-cleanup.ts";
+import { requireTestDisplay, runElectronProof } from "../../test/electron-cleanup.ts";
 import { createDemoHome, packdeck, seedLibrary, writeFolderPack } from "./demo-library.mjs";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const out = path.resolve(process.argv[2] ?? "");
 if (!process.argv[2]) throw new Error("Usage: node scripts/media/capture.mjs <output folder>");
+// Ahead of the output folder being emptied, so a refused run keeps the earlier recording.
+requireTestDisplay();
 if (!fs.existsSync(path.join(desktop, "dist", "main.mjs"))) throw new Error("Build the app first: node build.mjs");
 const timing = JSON.parse(fs.readFileSync(path.join(desktop, "..", "docs", "media", "timing.json"), "utf8"));
 const scene = Object.fromEntries(timing.scenes.map((item) => [item.id, item]));
