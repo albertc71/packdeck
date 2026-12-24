@@ -4385,8 +4385,11 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
     } catch (error) {
       const problems: string[] = [];
       try {
-        if (holds) apply(options.home, options, { approvals: previous });
-        else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes);
+        // An agent's folder that closed during the write would stop this too, and leave the part in the other agents' plugins.
+        leavingOut(closedAgentFolders(options.homes), () => {
+          if (holds) apply(options.home, options, { approvals: previous });
+          else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes);
+        });
       } catch (reconcileError) {
         problems.push(`the plugins could not all be put back without it: ${message(reconcileError)}`);
       }

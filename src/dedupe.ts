@@ -1353,7 +1353,8 @@ export interface GrokPdGuardInput {
 export function planGrokPdGuard(input: GrokPdGuardInput): Map<string, boolean> {
   const result = new Map<string, boolean>();
   const foreign = new Set(input.foreignGrokSlugs);
-  const recorded = new Set(input.recordedSlugs);
+  // A copy Packdeck set aside is on record too, under a name that is no plugin's.
+  const recorded = new Set(input.recordedSlugs.filter(isPluginSlug));
   const claudePd = new Set(input.claudeEnabledPdSlugs.filter(isPluginSlug));
   const currentEnabled = new Set(input.currentlyEnabledInGrok ?? []);
 
