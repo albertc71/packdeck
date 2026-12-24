@@ -48,7 +48,7 @@ export function shellVariables(env: Record<string, unknown>): Record<string, str
     typeof value === "string" && SHELL_VARIABLES.has(name.toUpperCase()) ? [[name.toUpperCase(), value]] : []));
 }
 
-function isFile(file: string): boolean {
+export function isPlainFile(file: string): boolean {
   try {
     return fs.statSync(file).isFile();
   } catch {
@@ -81,7 +81,7 @@ function windowsHome(env: Record<string, string>): string | null {
 // Claude Code uses the bash its variable names, else looks for the one beside the git on PATH; its documentation does not
 // say which git it takes when there are two, so each must have one. A prefix hands the command to another program, and the
 // MSYS variables can stop Git Bash turning /c/Users into a path Windows programs open.
-function startsInGitBash(env: Record<string, string>): boolean {
+function startsInGitBash(env: Record<string, string>, isFile: (file: string) => boolean): boolean {
   if (env.CLAUDE_CODE_SHELL_PREFIX || env.MSYS_NO_PATHCONV || env.MSYS2_ARG_CONV_EXCL) return false;
   const isGitBash = (file: string) => /[\\/](?:bash|sh)\.exe$/i.test(file) && isFile(file) && isFile(path.join(file, "..", "..", "cmd", "git.exe"));
   if (env.CLAUDE_CODE_GIT_BASH_PATH) return isGitBash(env.CLAUDE_CODE_GIT_BASH_PATH);
@@ -92,8 +92,9 @@ function startsInGitBash(env: Record<string, string>): boolean {
 
 // How the shell that runs an agent's own hook reads its home folder. On Windows the agents use different shells, so
 // Packdeck reads it only for Claude Code, and only when it can tell the hook will start: a pack's copy left out for a
-// hook that starts nothing would run nowhere, which is worse than running twice.
-export function readHookHome(homes: Homes): HookHome {
+// hook that starts nothing would run nowhere, which is worse than running twice. isFile is asked about each file that tells
+// whether Git Bash is there.
+export function readHookHome(homes: Homes, isFile = isPlainFile): HookHome {
   if (process.platform !== "win32" && !homes.windowsEnv) {
     const everywhere = homes.userHome ? inPosixShell(homes.userHome) : null;
     return { everywhere, claude: () => everywhere };
@@ -101,6 +102,6 @@ export function readHookHome(homes: Homes): HookHome {
   const env = claudeEnv(homes);
   const home = env && windowsHome(env);
   if (!home) return { everywhere: null, claude: () => null };
-  const gitBash = startsInGitBash(env) ? inPosixShell(home) : null, powershell = inPowerShell(home);
+  const gitBash = startsInGitBash(env, isFile) ? inPosixShell(home) : null, powershell = inPowerShell(home);
   return { everywhere: null, claude: (shell) => (shell === "powershell" ? powershell : shell === undefined || shell === "bash" ? gitBash : null) };
 }
