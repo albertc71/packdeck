@@ -3,12 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { COMMANDS_RECORD, type ApplyOptions } from "./apply.ts";
 import { AGENTS, PACKDECK_WRITES_FOR, RULES } from "./compatibility.ts";
+import { folderEntries } from "./closed-folders.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
 import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
 import { packParts, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import type { DiscoverOptions } from "./skills.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import type {
   CommandSkillCollision,
@@ -81,7 +83,7 @@ function canonicalCollisionKeys(commandName: string): string[] {
   return [...new Set([lower, leaf, flat])];
 }
 
-function walkCommandFiles(dir: string, base: string, out: Array<{ full: string; rel: string; isSymlink: boolean; symlinkTarget?: string }>): void {
+function walkCommandFiles(dir: string, base: string, out: Array<{ full: string; rel: string; isSymlink: boolean; symlinkTarget?: string }>, unopened: DiscoverOptions["unopened"]): void {
   let dirStat: fs.Stats | undefined;
   try {
     dirStat = fs.lstatSync(dir, { throwIfNoEntry: false });
@@ -89,13 +91,7 @@ function walkCommandFiles(dir: string, base: string, out: Array<{ full: string; 
     return;
   }
   if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
+  for (const entry of folderEntries(dir, unopened)) {
     const full = path.join(dir, entry.name);
     let stat: fs.Stats | undefined;
     try {
@@ -117,7 +113,7 @@ function walkCommandFiles(dir: string, base: string, out: Array<{ full: string; 
       continue;
     }
     if (stat.isDirectory()) {
-      walkCommandFiles(full, base, out);
+      walkCommandFiles(full, base, out, unopened);
       continue;
     }
     if (stat.isFile() && entry.name.toLowerCase().endsWith(".md")) {
@@ -476,7 +472,24 @@ function safeReadPlainBytes(file: string, boundary: string, maxBytes: number): B
   }
 }
 
-export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
+// The command files in each agent's folder of commands. unopened hears of each such folder, or folder inside one, that
+// Packdeck cannot look inside.
+export function installedCommandFiles(homes: Homes, unopened?: DiscoverOptions["unopened"]) {
+  return installedCommandRoots(homes).flatMap((spec) => {
+    // Anchor safety checks at the harness home so a symlinked harness home itself is never walked.
+    try {
+      const homeStat = fs.lstatSync(spec.relativeBase, { throwIfNoEntry: false });
+      if (!homeStat || homeStat.isSymbolicLink() || !homeStat.isDirectory()) return [];
+    } catch {
+      return [];
+    }
+    const found: Array<{ full: string; rel: string; isSymlink: boolean; symlinkTarget?: string }> = [];
+    walkCommandFiles(spec.folder, spec.folder, found, unopened);
+    return [{ spec, found }];
+  });
+}
+
+export function scanCommands(homes: Homes, home: string, { unopened }: Pick<DiscoverOptions, "unopened"> = {}): SlashCommandRecord[] {
   const records: SlashCommandRecord[] = [];
   const roots = installedCommandRoots(homes);
   const quarantined = managedCommandQuarantine(home, roots);
@@ -485,21 +498,7 @@ export function scanCommands(homes: Homes, home: string): SlashCommandRecord[] {
   const profiles = loadProfiles(home);
   const emittedIndex = buildEmittedCommandsIndex(home, profiles);
 
-  for (const spec of roots) {
-    // Anchor safety checks at the harness home so a symlinked harness home itself is never walked.
-    let homeStat: fs.Stats | undefined;
-    let rootStat: fs.Stats | undefined;
-    try {
-      homeStat = fs.lstatSync(spec.relativeBase, { throwIfNoEntry: false });
-      if (!homeStat || homeStat.isSymbolicLink() || !homeStat.isDirectory()) continue;
-      rootStat = fs.lstatSync(spec.folder, { throwIfNoEntry: false });
-      if (!rootStat || rootStat.isSymbolicLink() || !rootStat.isDirectory()) continue;
-    } catch {
-      continue;
-    }
-
-    const found: Array<{ full: string; rel: string; isSymlink: boolean; symlinkTarget?: string }> = [];
-    walkCommandFiles(spec.folder, spec.folder, found);
+  for (const { spec, found } of installedCommandFiles(homes, unopened)) {
     for (const file of found) {
       const { name, slashName } = commandDisplayName(file.rel);
       const id = `${spec.rootId}:command:${file.rel}`;
