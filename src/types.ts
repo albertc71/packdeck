@@ -34,8 +34,10 @@ export interface SkillRecord {
 export interface UnopenedFolder {
   path: string;
   code: string;
-  // An agent's own folder, such as ~/.claude, rather than a skill folder inside one.
+  // An agent's own folder, such as ~/.claude, rather than a folder of skills or subagents inside one.
   agentFolder?: true;
+  // A folder of subagents, such as ~/.claude/agents, or one inside it.
+  subagentFolder?: true;
 }
 
 export interface PackRecord {

@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { applyAfterMove, editGrokSubagentToggle, type ApplyOptions } from "./apply.ts";
+import { closedBy } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
   readGrokSubagentTogglesFromFile,
+  SKIP_DIRS,
 } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -14,6 +16,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import { isGone, type DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
@@ -28,7 +31,6 @@ import type {
 } from "./types.ts";
 
 const MAX_SCAN_FILE_BYTES = 1024 * 1024;
-const SKIP_DIRS = new Set([".git", "node_modules"]);
 
 function sha256Buffer(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -141,14 +143,19 @@ function scanAgentDir(
     allowNestedAgentMd?: boolean;
     acceptToml?: boolean;
     records: AgentRecord[];
+    unopened?: DiscoverOptions["unopened"];
   },
 ): void {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    if (!isGone(error)) opts.unopened?.(dir, error as NodeJS.ErrnoException);
     return;
   }
+  // A folder without search permission can still be listed, but nothing in it can be read.
+  const closed = opts.unopened && closedBy(dir);
+  if (closed) return opts.unopened!(dir, closed);
 
   const pushEntry = (
     sourceFile: string,
@@ -240,8 +247,16 @@ function scanAgentDir(
   };
 
   for (const entry of entries) {
-    if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
+    if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
+    // Every folder is asked, also one this list leaves out, because the duplicate check looks for an agent.md in it. A link
+    // that cannot be followed is named as a folder unless its name is a subagent file's; one that only leads back to itself
+    // holds nothing.
+    if (opts.unopened && (entry.isDirectory() || (entry.isSymbolicLink() && !/\.(?:md|toml)$/i.test(entry.name)))) {
+      const error = closedBy(full);
+      if (error && error.code !== "ELOOP") opts.unopened(full, error);
+    }
+    if (entry.name.startsWith(".")) continue;
     let stat: fs.Stats;
     try {
       stat = fs.statSync(full);
@@ -473,7 +488,8 @@ function annotateAgentDuplicates(records: AgentRecord[]): void {
   }
 }
 
-export function scanAgents(homes: Homes, home: string): AgentRecord[] {
+// unopened hears of each folder of subagents, or folder inside one, that Packdeck cannot look inside.
+export function scanAgents(homes: Homes, home: string, { unopened }: Pick<DiscoverOptions, "unopened"> = {}): AgentRecord[] {
   const records: AgentRecord[] = [];
   const resolved = resolveHarnessHomes(homes);
   const state = loadState(home);
@@ -495,6 +511,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     grokToggles,
     state,
     records,
+    unopened,
   });
 
   scanAgentDir(path.join(homes.grok, "agents"), {
@@ -507,6 +524,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     grokToggles,
     state,
     records,
+    unopened,
   });
   scanAgentDir(path.join(homes.grok, "personas"), {
     rootId: "grok",
@@ -519,6 +537,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     state,
     acceptToml: true,
     records,
+    unopened,
   });
 
   scanAgentDir(path.join(homes.codex, "agents"), {
@@ -532,6 +551,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     state,
     acceptToml: true,
     records,
+    unopened,
   });
   scanCodexInlineAgents(homes.codex, records);
 
@@ -546,6 +566,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     state,
     allowNestedAgentMd: true,
     records,
+    unopened,
   });
 
   scanAgentDir(path.join(resolved.pi, "agents"), {
@@ -558,6 +579,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     grokToggles,
     state,
     records,
+    unopened,
   });
 
   scanAgentDir(path.join(resolved.copilot, "agents"), {
@@ -570,6 +592,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     grokToggles,
     state,
     records,
+    unopened,
   });
 
   for (const [rootId, dir] of [
@@ -586,6 +609,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
       grokToggles,
       state,
       records,
+      unopened,
     });
   }
 
@@ -600,6 +624,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
       grokToggles,
       state,
       records,
+      unopened,
     });
   }
 
@@ -614,6 +639,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     grokToggles,
     state,
     records,
+    unopened,
   });
 
   const sharedHarnesses = sharedFolderAgents(homes);
@@ -628,6 +654,7 @@ export function scanAgents(homes: Homes, home: string): AgentRecord[] {
     state,
     allowNestedAgentMd: true,
     records,
+    unopened,
   });
 
   scanLibraryAgents(home, records);

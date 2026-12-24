@@ -36,22 +36,36 @@ function UnreadNotice({ label, title, detail, items }: { label: string; title: s
 
 export function ClosedAgentFolders() {
   const { state } = usePanel()
-  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => folder.agentFolder)
-  if (!folders.length) return null
-  const it = folders.length === 1 ? "it" : "them"
+  const unopened = state.data?.unopenedFolders ?? []
+  const agents = unopened.filter((folder) => folder.agentFolder)
+  const subagents = unopened.filter((folder) => folder.subagentFolder)
+  const refuses = (it: string) => `Packdeck may refuse to switch skills and profiles until you can open ${it} again.`
+  const them = (folders: unknown[]) => (folders.length === 1 ? "it" : "them")
   return (
-    <UnreadNotice
-      label="Agent folders Packdeck could not open"
-      title={`${count(folders.length, "agent folder")} could not be opened.`}
-      detail={`Anything inside ${it} is missing here, and Packdeck may refuse to switch skills and profiles until you can open ${it} again.`}
-      items={folders.map((folder) => ({ key: folder.path, ...folder }))}
-    />
+    <>
+      {agents.length ? (
+        <UnreadNotice
+          label="Agent folders Packdeck could not open"
+          title={`${count(agents.length, "agent folder")} could not be opened.`}
+          detail={`Anything inside ${them(agents)} is missing here, and ${refuses(them(agents))}`}
+          items={agents.map((folder) => ({ key: folder.path, ...folder }))}
+        />
+      ) : null}
+      {subagents.length ? (
+        <UnreadNotice
+          label="Subagent folders Packdeck could not open"
+          title={`${count(subagents.length, "subagent folder")} could not be opened.`}
+          detail={`Any subagent inside ${them(subagents)} is missing here, and ${refuses(them(subagents))}`}
+          items={subagents.map((folder) => ({ key: folder.path, ...folder }))}
+        />
+      ) : null}
+    </>
   )
 }
 
 export function UnreadNotices() {
   const { state, installed } = usePanel()
-  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder)
+  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder && !folder.subagentFolder)
   const skills = installed.filter((skill) => skill.unreadable)
   const held = installed.filter((skill) => keptInPlace(skill))
   return (

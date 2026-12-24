@@ -148,7 +148,8 @@ function prepareWrite(home: string, candidate: string, onRecoveryTrouble?: (erro
     if (entry.isDirectory() && /^\.(?:import|publish)-[A-Za-z0-9]{6}$/.test(entry.name)) removeTree(path.join(home, entry.name), true);
     // A released lock whose removal failed. Another process retiring its own lock may be removing it too.
     if (entry.isDirectory() && /^\.retired-lock-[0-9a-f-]{36}$/.test(entry.name)) {
-      try { removeTree(path.join(home, entry.name), true); } catch { /* the next write tries again */ }
+      // Packdeck closes no folder in a lock, so one that will not go was closed by someone else. removeTree would open it.
+      try { fs.rmSync(path.join(home, entry.name), { recursive: true, force: true }); } catch { /* the next write tries again */ }
     }
     // A candidate lock a write could not remove. Only one whose owner has ended, or one this process made while
     // it holds the lock, is removed: another process's candidate may still be about to take the lock.

@@ -222,7 +222,7 @@ function lookAt(place: string, read: typeof fs.statSync | typeof fs.lstatSync): 
   }
 }
 
-function isLink(place: string): boolean {
+export function isLink(place: string): boolean {
   const info = lookAt(place, fs.lstatSync);
   return typeof info === "object" && info.isSymbolicLink();
 }

@@ -11,7 +11,7 @@ import type { RequestAsk } from "./threads.ts";
 import type { HookDialect, HookGuardrailInput } from "./hook-runner.ts";
 import { hookReach, mcpReach, skillDetails } from "./checks.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
-import { insideClosed } from "./closed-folders.ts";
+import { insideClosed, whileShowing } from "./closed-folders.ts";
 import { createSharedReads } from "./dedupe.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from "./types.ts";
@@ -308,6 +308,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error" });
     });
     return reads.during(() => {
+      const subagents = engine.agents(undefined, (folder, { code }) => {
+        if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error", subagentFolder: true });
+      });
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
@@ -323,7 +326,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         installed,
         unopenedFolders: [...unopened.values()],
         hooks: engine.hooks(),
-        subagents: engine.agents(),
+        subagents,
         mcpServers: mcpServers.map((server) => ({ ...server, reach: mcpReach(server) })),
         partSummaries,
         ...(stashError ? { mcpStashError: stashError } : {}),
@@ -352,7 +355,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.plugins.check": async ({ set, profile }: { set: unknown; profile?: string }) => {
       // Read before the check, so a file changed in between leaves a scope that no longer matches, never one unseen.
       let scope: string | undefined;
-      try { if (profile !== undefined) scope = engine.profileScope(profile); } catch { /* without a scope nothing is remembered, and the check names the trouble */ }
+      try { if (profile !== undefined) scope = engine.profileScope(profile); } catch { /* without a scope nothing is remembered, and the check names whatever stops the switch */ }
       try {
         const prepared = await engine.plugins.prepare(set);
         return { ...engine.plugins.check(prepared), prepared, ...(scope === undefined ? {} : { scope }) };
@@ -420,14 +423,16 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.toggleHook(id, enabled, harness, approvalHash),
     "packdeck.hooks.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId; approvalHash?: string }> }) =>
       engine.toggleHooksMany(items),
+    // Opening an item only shows it, so like the snapshot that listed it, this goes on without a folder Packdeck cannot
+    // open; the snapshot names that folder. The previews before a run or a save refuse.
     "packdeck.hooks.read": ({ id }: { id: string }) => {
-      const read = engine.readHook(id);
+      const read = whileShowing(() => engine.readHook(id));
       const code = read.hook.storage === "standalone-file" || read.hook.storage === "extension"
         ? { file: read.hook.relativePath, text: read.content }
         : read.scriptPath !== undefined && read.scriptContent !== undefined ? { file: read.scriptPath, text: read.scriptContent } : undefined;
       return { ...read, reach: hookReach(read.hook, code) };
     },
-    "packdeck.hook.guardrails": ({ id }: { id: string }) => engine.hookGuardrails(id),
+    "packdeck.hook.guardrails": ({ id }: { id: string }) => whileShowing(() => engine.hookGuardrails(id)),
     "packdeck.hook.guardrail.save": ({ id, input }: { id: string; input: HookGuardrailInput }) => engine.saveHookGuardrail(id, input),
     "packdeck.hook.guardrail.remove": ({ id, caseId }: { id: string; caseId: string }) => engine.removeHookGuardrail(id, caseId),
     "packdeck.hook.guardrail.preview": ({ id }: { id: string }) => engine.previewHookGuardrails(id),
@@ -549,7 +554,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       engine.toggleAgent(id, enabled, harness),
     "packdeck.agents.toggleMany": ({ items }: { items: Array<{ id: string; enabled: boolean; harness?: HarnessId }> }) =>
       engine.toggleAgentsMany(items),
-    "packdeck.agents.read": ({ id }: { id: string }) => engine.readAgent(id),
+    "packdeck.agents.read": ({ id }: { id: string }) => whileShowing(() => engine.readAgent(id)),
     "packdeck.nativePlugins.list": () => engine.nativePlugins(),
     "packdeck.instructions.list": () => engine.instructions(),
     "packdeck.mcp.list": ({ harness, sourceKind, transport }: { harness?: HarnessId; sourceKind?: "installed" | "library"; transport?: "stdio" | "http" | "sse" | "unknown" } = {}) =>
@@ -577,7 +582,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       return engine.launchTerminalTest({ ...input, confirmed: true });
     },
     // Always return redacted summaries over IPC so raw command, launch, and writes stay strictly in the interactive CLI.
-    "packdeck.parts": ({ profile }: { profile?: string } = {}) => engine.parts(profile, { summary: true }),
+    "packdeck.parts": ({ profile }: { profile?: string } = {}) => whileShowing(() => engine.parts(profile, { summary: true })),
     "packdeck.part.allow": ({ id, hash }: { id: string; hash: string }) => {
       if (typeof hash !== "string" || !/^[0-9a-f]{64}$/.test(hash)) {
         throw new PackdeckError("packdeck.part.allow requires the exact 64-character SHA-256 hash shown to the user");

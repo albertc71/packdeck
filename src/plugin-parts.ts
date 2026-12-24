@@ -147,10 +147,19 @@ export interface PluginParts {
   unlisted: string[];
   // Commands and subagents that are there but could not be read, for the caller to name.
   unread: UnreadPart[];
+  // Manifests and configs that could not be read, for the caller to name.
+  unreadConfigs: UnreadConfig[];
 }
 
 // name and file are what the part's TextPart would have.
 export type UnreadPart = { kind: TextPart["kind"]; name: string; file: string; error: unknown };
+
+export type PartKind = TextPart["kind"] | ExecPart["kind"];
+const PART_KINDS: readonly PartKind[] = ["command", "agent", "hook", "server"];
+
+// place is relative to the pack's files. In a closed folder Packdeck cannot tell whether a manifest is there, so that
+// folder stands for every manifest and config it may hold. kinds are the parts a plugin can lose with it.
+export type UnreadConfig = { place: string; is: "config" | "manifest" | "folder"; kinds: readonly PartKind[]; error: unknown };
 
 function posix(value: string): string {
   return value.replaceAll("\\", "/");
@@ -184,6 +193,8 @@ export class PackReader {
   private bytes = new Map<string, Buffer | null>();
   // Why read gave null for a file that may well be there, by its full path.
   readonly unread = new Map<string, unknown>();
+  // For a file in unread that sits in a folder that cannot be entered, that folder.
+  private closed = new Map<string, string>();
   private step: () => void;
 
   constructor(filesRoot: string, step: () => void = () => {}) {
@@ -226,8 +237,13 @@ export class PackReader {
   private outOfReach(target: string, kind: "isFile" | "isDirectory"): unknown {
     const full = path.resolve(target);
     let blocked: unknown = null;
-    const leaf = routeLeaf(full, this.filesRoot, undefined, (error) => { blocked = error; });
-    if (blocked) return ["EACCES", "EPERM"].includes((blocked as NodeJS.ErrnoException).code ?? "") ? blocked : null;
+    let entered = this.filesRoot;
+    const leaf = routeLeaf(full, this.filesRoot, (place) => { entered = place; }, (error) => { blocked = error; });
+    if (blocked) {
+      if (!["EACCES", "EPERM"].includes((blocked as NodeJS.ErrnoException).code ?? "")) return null;
+      this.closed.set(full, entered);
+      return blocked;
+    }
     if (!leaf?.[kind]()) return null;
     return [...this.refused].find(([folder]) => full.startsWith(folder + path.sep))?.[1] ?? null;
   }
@@ -251,6 +267,18 @@ export class PackReader {
       this.bytes.set(full, found);
     }
     return this.bytes.get(full)!;
+  }
+
+  // The manifest or config at file, of the plugin at root, as one to name when read gives null though it may be there.
+  unreadConfig(root: string, file: string, kinds: readonly PartKind[]): UnreadConfig | null {
+    const full = path.resolve(root, file);
+    this.read(full);
+    const error = this.unread.get(full);
+    if (!error) return null;
+    const closed = this.closed.get(full);
+    const hidden = closed !== undefined && !closed.startsWith(path.resolve(root) + path.sep);
+    const place = posix(path.relative(this.filesRoot, hidden ? closed : full)) || ".";
+    return hidden ? { place, is: "folder", kinds: PART_KINDS, error } : { place, is: MANIFESTS.includes(file) ? "manifest" : "config", kinds, error };
   }
 
   // A file's length, found without reading it, or null where read would give null. A length does not promise that
@@ -1132,10 +1160,17 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     const bytes = reader.read(path.join(root, file));
     return bytes ? [textFile(context, file, bytes, inText, "skill")] : [];
   });
-  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [], unread: [] };
+  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [], unread: [], unreadConfigs: [] };
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
   const configs = new Set<string>(MANIFESTS.filter((file) => keeps.takes(file) && reader.read(path.join(root, file))));
+  const unreadConfigs: UnreadConfig[] = [];
+  const noteUnread = (relative: string, kinds: readonly PartKind[]) => {
+    const found = keeps.takes(relative) ? reader.unreadConfig(root, relative, kinds) : null;
+    if (found) unreadConfigs.push(found);
+  };
+  // Only the first manifest that can be read says what the plugin holds, so one after it takes nothing away.
+  for (const file of manifestFile ? MANIFESTS.slice(0, MANIFESTS.indexOf(manifestFile)) : MANIFESTS) noteUnread(file, PART_KINDS);
   const unread: UnreadPart[] = [];
   const commands = textParts("command", context, record.commands, inText, unread);
   const agents = textParts("agent", context, record.agents, inText, unread);
@@ -1157,10 +1192,12 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     if (config) {
       configs.add(relative);
       hooks.push(...hookParts(context, relative, config.record.hooks ?? config.record));
-    }
+    } else noteUnread(relative, ["hook"]);
   }
   const portable = readConfig("plugin.json");
   const portableSchema = portable && agentPluginMcpSchema(portable.record);
+  // Beside another manifest, plugin.json only says whether the tool servers in mcp.json count.
+  if (manifestFile === MANIFESTS[0] && reader.exact(path.join(root, AGENT_PLUGIN_MCP_FILE))) noteUnread("plugin.json", ["server"]);
   const declaredServers = portableSchema && manifestFile === "plugin.json" ? undefined : record.mcpServers;
   const serversIn = (config: string, value: unknown) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
@@ -1182,7 +1219,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     if (config) {
       configs.add(relative);
       serversIn(relative, config.record.mcpServers ?? config.record.servers ?? config.record);
-    }
+    } else noteUnread(relative, ["server"]);
   }
   if (portable && portableSchema) {
     const config = readConfig(AGENT_PLUGIN_MCP_FILE);
@@ -1200,10 +1237,10 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
           }));
         }
       }
-    }
+    } else noteUnread(AGENT_PLUGIN_MCP_FILE, ["server"]);
   }
   const declarations = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
-  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: [...new Set(context.unlisted)], unread };
+  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: [...new Set(context.unlisted)], unread, unreadConfigs };
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
@@ -1247,9 +1284,9 @@ export function unsearchedHides(folder: string, root: string, config: string): b
 export type Inventory = Map<string, PackParts>;
 
 // A pack's parts by plugin root, with the folders Packdeck could not list while looking for plugin manifests or for a
-// plugin's commands and subagents, so a caller can name what it could not search rather than leave it out without a
-// word.
-export type PackParts = PluginParts[] & { unsearched: string[] };
+// plugin's commands and subagents, and the manifests and configs it could not read, each once, so a caller can name what
+// it could not search or read rather than leave it out without a word.
+export type PackParts = PluginParts[] & { unsearched: string[]; unreadConfigs: UnreadConfig[] };
 
 // Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy, or from its manifests when
 // it holds no skills.
@@ -1265,14 +1302,26 @@ export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inven
 
 function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners: boolean): PackParts {
   const unsearched: string[] = [];
-  if (pack.origin === "installed" || pack.libraryOnly) return Object.assign([], { unsearched });
+  if (pack.origin === "installed" || pack.libraryOnly) return Object.assign([], { unsearched, unreadConfigs: [] });
   const reader = new PackReader(filesRoot);
   const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader, unsearched);
   // Each skill's SKILL.md is read with the plugin root above it, or with its own folder when no manifest is above it.
   const skillsAt = new Map<string, string[]>(roots.map((root) => [root, []]));
   const loose = new Set<string>();
+  const unreadConfigs: UnreadConfig[] = [];
+  const passed = new Set<string>();
   for (const skill of pack.skills) {
     const root = pluginRootOf(filesRoot, skill.directory, reader);
+    // A manifest that cannot be read marks no plugin root, so neither it nor that plugin's own configs are met below.
+    for (let folder = path.resolve(skill.directory); folder !== root && !passed.has(folder); folder = path.dirname(folder)) {
+      passed.add(folder);
+      const manifests = MANIFESTS.flatMap((file) => reader.unreadConfig(folder, file, PART_KINDS) ?? []);
+      const configs = manifests.some((found) => found.is === "manifest")
+        ? [reader.unreadConfig(folder, "hooks/hooks.json", ["hook"]) ?? [], reader.unreadConfig(folder, ".mcp.json", ["server"]) ?? []].flat()
+        : [];
+      unreadConfigs.push(...manifests, ...configs);
+      if (folder === reader.filesRoot) break;
+    }
     if (root) skillsAt.get(root)?.push(posix(path.relative(root, path.join(skill.directory, "SKILL.md"))));
     else loose.add(path.resolve(skill.directory));
   }
@@ -1280,8 +1329,14 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [], false, KEEP_ALL, allowPackageRunners)),
     ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
+  // One file can declare both hooks and tool servers, and one closed folder can hide several files.
+  const byPlace = new Map<string, UnreadConfig>();
+  for (const found of [...unreadConfigs, ...parts.flatMap((group) => group.unreadConfigs)]) {
+    const kinds = byPlace.get(found.place)?.kinds ?? [];
+    byPlace.set(found.place, { ...found, kinds: PART_KINDS.filter((kind) => kinds.includes(kind) || found.kinds.includes(kind)) });
+  }
   // Finding manifests and reading a plugin's commands can both meet one folder that refuses listing; it is named once.
-  return Object.assign(parts, { unsearched: [...new Set([...unsearched, ...parts.flatMap((group) => group.unlisted)])] });
+  return Object.assign(parts, { unsearched: [...new Set([...unsearched, ...parts.flatMap((group) => group.unlisted)])], unreadConfigs: [...byPlace.values()] });
 }
 
 export type Target = "claude" | "codex" | "antigravity";
@@ -1824,24 +1879,42 @@ const SKILL_FOLDERS: Record<LayoutSet, Record<string, string[][]>> = (() => {
   return { plugin, grok: { ...plugin, ".claude-plugin/plugin.json": [[], grok], "plugin.json": [[], ["./command-skills/"], grok] } };
 })();
 
-// Whether a manifest is one Packdeck could have written there itself with the hooks, tool servers and commands it writes
-// now. A plugin leaves out each skill and subagent an agent already loads from its own folders, so a manifest's skills and
-// agents routes follow the agents' settings. A switch lays the plugins out before it changes those settings, and Restore
-// puts them back after it cleaned the plugins, so a manifest Packdeck wrote can hold the layout from before. The files
-// these routes lead to are audited all the same.
-function ownLayout(manifest: string, route: string, expected: string | undefined, layouts: LayoutSet): boolean {
+// How a copy may differ from what Packdeck writes now and still be Packdeck's own. whole is what Packdeck would write were
+// no hook left out because an agent already loads it from its own settings. idle marks a copy no agent runs, one of a
+// profile that is off or in Claude Code's cache, which can stay behind what Packdeck writes.
+export type OwnLayouts = { layouts: LayoutSet; whole: Payload; idle: boolean };
+
+const CODEX_MANIFEST = ".codex-plugin/plugin.json";
+
+// Whether a manifest is one Packdeck could have written there itself with the tool servers and commands it writes now. A
+// plugin leaves out each skill, subagent and hook an agent already loads from its own folders and settings, so a
+// manifest's skills and agents routes, and whether Codex's names a hooks file, follow the agents' settings. A switch lays
+// the plugins out before it changes those settings, Restore puts them back after it cleaned the plugins, and Codex keeps
+// its copy of a profile that is off, so a manifest Packdeck wrote can hold the layout from before. The files these routes
+// lead to are audited all the same.
+function ownLayout(manifest: string, route: string, expected: string | undefined, own: OwnLayouts): boolean {
   if (expected === undefined) return false;
+  if (route === expected) return true;
   const split = (routes: string) => {
-    const { skills, agents, ...rest } = JSON.parse(routes) as Record<string, unknown>;
-    return { skills: canonical(skills), agents, rest: canonical(rest) };
+    const { skills, agents, hooks, ...rest } = JSON.parse(routes) as Record<string, unknown>;
+    return { skills: canonical(skills), agents, hooks: canonical(hooks), rest: canonical(rest) };
   };
-  const held = split(route);
-  if (held.rest !== split(expected).rest) return false;
-  if (!SKILL_FOLDERS[layouts][manifest]?.some((folders) => held.skills === canonical(folders.length === 0 ? "./skills/" : ["./skills/", ...folders]))) return false;
+  const held = split(route), now = split(expected), whole = split(own.whole.routes?.get(manifest) ?? expected);
+  if (held.rest !== now.rest) return false;
+  if (held.hooks !== now.hooks && held.hooks !== whole.hooks && !(manifest === CODEX_MANIFEST && held.hooks === "null")) return false;
+  if (!SKILL_FOLDERS[own.layouts][manifest]?.some((folders) => held.skills === canonical(folders.length === 0 ? "./skills/" : ["./skills/", ...folders]))) return false;
   if (held.agents === null) return true;
   // Packdeck lists no subagents for Codex, which loads none from a plugin, or in Grok Build's copy, which holds only its own.
-  if (manifest === ".codex-plugin/plugin.json" || layouts === "grok") return false;
+  if (manifest === CODEX_MANIFEST || own.layouts === "grok") return false;
   return Array.isArray(held.agents) && held.agents.every((item) => typeof item === "string" && /^\.\/agents\/.+\.md$/i.test(item) && item === `./${underRoot(item)}`);
+}
+
+// Whether a copy's Codex manifest names no hooks file while the copy holds one. Codex then reads hooks/hooks.json, which is
+// Claude Code's, instead of its own. Packdeck leaves the name out only of a plugin with neither file, except in Grok
+// Build's copy, which Codex does not read.
+function leavesOutCodexHooks(manifest: string, route: string, copy: Payload, layouts: LayoutSet): boolean {
+  if (manifest !== CODEX_MANIFEST || layouts !== "plugin" || (JSON.parse(route) as { hooks: unknown }).hooks !== null) return false;
+  return [...copy.declarations, ...copy.unreadable].some(({ file }) => /^hooks\/(?:codex-)?hooks\.json$/i.test(file));
 }
 
 // Each hook, tool server or part file in a copy of a generated plugin beyond what Packdeck writes for that profile now,
@@ -1849,9 +1922,10 @@ function ownLayout(manifest: string, route: string, expected: string | undefined
 // Packdeck writes in the same file, so a part agreed to in one place, or once, is not taken as agreed to in another or
 // twice. textAnywhere matches front matter declarations by their text alone, for a copy whose installer moved its
 // command and skill files; they still count once each. This reads what the copy holds, not its own list of parts, so a
-// copy whose list is missing or wrong is still checked. ownLayouts accepts a manifest that differs from the expected one
-// only by another of Packdeck's own layouts; see ownLayout.
-export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere = false, ownLayouts?: LayoutSet): { what: string; file: string }[] {
+// copy whose list is missing or wrong is still checked. own accepts a manifest that differs from the expected one only by
+// another of Packdeck's own layouts, see ownLayout, and in an idle copy a hook with a yes that is left out now only for an
+// agent that loads it itself. In a copy an agent runs, that hook runs twice, so it is named.
+export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere = false, own?: OwnLayouts): { what: string; file: string }[] {
   const found = [...copy.unreadable];
   // A manifest can send an agent to another file than Packdeck's for the same parts, such as another agent's form, and
   // one taken away lets an agent fall back to another manifest or its usual places, so a copy's manifests must be the
@@ -1863,15 +1937,15 @@ export function unexpectedPayload(copy: Payload, expected: Payload, textAnywhere
       const route = copy.routes?.get(manifest);
       if (route === undefined) {
         if (!copy.unreadable.some((item) => item.file === manifest)) found.push({ what: "a missing plugin manifest, so an agent looks elsewhere than Packdeck writes", file: manifest });
-      } else if (expected.routes.get(manifest) !== route && !(ownLayouts && ownLayout(manifest, route, expected.routes.get(manifest), ownLayouts))) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
+      } else if (own ? !ownLayout(manifest, route, expected.routes.get(manifest), own) || leavesOutCodexHooks(manifest, route, copy, own.layouts) : expected.routes.get(manifest) !== route) found.push({ what: "a plugin manifest that points an agent elsewhere than Packdeck writes", file: manifest });
     }
   }
   // A reference decides which server a command or subagent starts, so it is matched in the file that declares it even
   // where front matter declarations are otherwise matched by their text alone.
   const place = (item: Payload["declarations"][number]) => (textAnywhere && item.inText && !item.reference ? item.text : `${item.file}\0${item.text}`);
   const left = new Map<string, number>();
-  for (const item of expected.declarations) left.set(place(item), (left.get(place(item)) ?? 0) + 1);
-  const known = new Set(expected.declarations.map((item) => item.text));
+  for (const item of (own?.idle ? own.whole : expected).declarations) left.set(place(item), (left.get(place(item)) ?? 0) + 1);
+  const known = new Set((own?.whole ?? expected).declarations.map((item) => item.text));
   for (const item of copy.declarations) {
     const count = left.get(place(item)) ?? 0;
     if (count > 0) left.set(place(item), count - 1);
