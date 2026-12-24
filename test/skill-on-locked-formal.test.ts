@@ -1,10 +1,7 @@
 // Intent: a report that packdeck skill on naming one skill whose folder only links to another skill and that no agent
 // can switch exited 1 suggesting --anyway, which only skill off takes, and described switching the skill off though it
 // was on already.
-// Rule (bounded check): switching one skill on never suggests --anyway or a switch-off warning; it exits 1 and changes
-// nothing when the agent named, or with no agent named every agent not already loading the skill, cannot switch it on
-// (and with --harness all, when no agent already loads or can switch it on; where some agent does, it exits 0 and names
-// the others).
+// Rule (bounded check): Switching one skill on never suggests --anyway or a switch-off warning.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -82,7 +79,7 @@ function setup(t: TestContext, agents = [".claude", ".codex", ".grok", ".copilot
 // Codex switchable + Grok ignore + linked agents, mixed linked + Grok ignore, installed linked + library copy, and
 // unreadable SKILL.md), with every combination of --harness (none, all, each reader), --pack (none, installed pack) and
 // --path (none, relative path).
-test("bounded check: packdeck skill on with one name never suggests --anyway and exits 1 only when the named agent or every non-loading agent cannot switch it on", async (t) => {
+test("bounded check: Switching one skill on never suggests --anyway or a switch-off warning.", async (t) => {
   const { home, skill, link, packdeck, files, withoutReceipts, off } = setup(t);
   fs.writeFileSync(path.join(home, ".grok/config.toml"), '[skills]\nignore = ["mixed", "partial"]\n');
 
