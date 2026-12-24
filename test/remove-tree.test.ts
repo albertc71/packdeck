@@ -14,8 +14,8 @@ import { scratchFolder } from "./scratch-folder.ts";
 const SCALE = Math.max(1, Number(process.env.PACKDECK_PROPERTY_SCALE ?? 1));
 const SEED = 842;
 const CASES = 150 * SCALE;
-// A source folder can hold any of these, and a copy of it keeps them.
-const FOLDER_MODES = [0o755, 0o700, 0o555, 0o500, 0o444, 0o300, 0o200, 0o000];
+// Every combination of the owner's read, write and search bits, so removal meets each way a folder can be closed.
+const FOLDER_MODES = [0o755, 0o700, 0o600, 0o555, 0o500, 0o444, 0o300, 0o200, 0o100, 0o000];
 const FILE_MODES = [0o644, 0o755, 0o444, 0o400, 0o000];
 
 function seeded(seed: number) {
