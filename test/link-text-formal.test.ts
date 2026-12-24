@@ -32,9 +32,8 @@ const texts: Array<{ what: string; relative: boolean; beside?: true; text: (at: 
   { what: "a full path no program would write", relative: false, text: ({ base, target }) => [base, ".", path.relative(base, target)].join(path.sep) },
 ];
 
-const blocked = (base: string) => path.join(base, ".packdeck", "disabled", "cursor", "release");
 const skillWays = (rel: string): Record<string, (engine: Engine, base: string, gone: () => void) => void> => {
-  const packId = "installed:cursor", item = { packId, relativePath: rel }, both = [item, { packId, relativePath: "release" }];
+  const packId = "installed:cursor", item = { packId, relativePath: rel }, both = [item, { packId, relativePath: "notes/release" }];
   return {
     "its switch": (engine, _, gone) => { engine.toggleInstalledSkill({ ...item, enabled: false }); gone(); engine.toggleInstalledSkill({ ...item, enabled: true }); },
     "skill off and on": (engine, _, gone) => { engine.skillSwitch("lint", false, packId); gone(); engine.skillSwitch("lint", true, packId); },
@@ -53,13 +52,13 @@ const skillWays = (rel: string): Record<string, (engine: Engine, base: string, g
       engine.toggleInstalledSkill({ ...item, enabled: true });
     },
     "a switch off that fails on the next skill": (engine, base) => {
-      fs.mkdirSync(blocked(base), { recursive: true });
-      assert.throws(() => engine.toggleInstalledMany({ items: both, enabled: false }), /destination already exists for release/);
+      write(path.join(base, ".packdeck", "disabled", "cursor", "notes"), "");
+      assert.throws(() => engine.toggleInstalledMany({ items: both, enabled: false }), /release is not reached through a plain directory/);
     },
     "a switch on that fails on the next skill": (engine, base, gone) => {
-      const place = path.join(base, ".cursor", "skills", "release");
+      const place = path.join(base, ".cursor", "skills", "notes", "release");
       engine.toggleInstalledMany({ items: both, enabled: false });
-      fs.mkdirSync(place);
+      fs.mkdirSync(place, { recursive: true });
       assert.throws(() => engine.toggleInstalledMany({ items: both, enabled: true }), /Cannot restore release/);
       gone();
       fs.rmdirSync(place);
@@ -91,7 +90,7 @@ for (const link of links) test(`${link.what} that is a link comes back with the 
     const place = path.join(base, link.at), from = path.dirname(place);
     const store = beside ? path.join(from, "node_modules") : path.join(base, "team");
     write(path.join(store, link.file), link.text);
-    write(path.join(base, ".cursor", "skills", "release", "SKILL.md"), release);
+    write(path.join(base, ".cursor", "skills", "notes", "release", "SKILL.md"), release);
     for (const folder of ["deep/down", ".claude", ".codex", ".gemini/config"]) fs.mkdirSync(path.join(base, folder), { recursive: true });
     fs.symlinkSync(path.join(base, "deep", "down"), path.join(base, "shortcut"), "junction");
     fs.mkdirSync(from, { recursive: true });
