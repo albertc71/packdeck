@@ -9,7 +9,6 @@ import { scratchFolder } from "./scratch-folder.ts";
 
 const matt = fileURLToPath(new URL("fixtures/matt/", import.meta.url));
 
-// Intent: removing a pack also takes the read-only files its library copy holds.
 test("approved pack removal handles read-only library files", (t) => {
   const root = scratchFolder(t, "packdeck-readonly-");
   const homes = defaultHomes(root);
