@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { checkWriteRoute, ensurePluginDirectory, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
+import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 
 export interface Target {
@@ -63,10 +63,11 @@ export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => b
     checkWriteRoute(copy);
     if (item.before !== ABSENT && item.link === undefined && digest(copy) !== item.before) throw new Error(`the saved copy of ${item.path} is gone or changed`);
     ensurePluginDirectory(path.dirname(item.path));
-    const staged = preparePluginCopy(path.join(path.dirname(item.path), `.packdeck-undo-${randomUUID()}`));
+    const staged = path.join(path.dirname(item.path), `.packdeck-undo-${randomUUID()}`);
     try {
       const proposed = prepare?.(item, copy, staged);
       if (proposed === undefined && item.before !== ABSENT) {
+        preparePluginCopy(staged, item.link !== undefined ? [heldLink(item.link)] : heldIn(copy));
         if (item.link !== undefined) fs.symlinkSync(item.link, staged, process.platform === "win32" ? "junction" : "dir");
         else fs.cpSync(copy, staged, { recursive: true, verbatimSymlinks: true });
         if (digest(staged) !== item.before) throw new Error(`the saved copy of ${item.path} changed while Undo prepared it`);

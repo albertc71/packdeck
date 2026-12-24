@@ -2,6 +2,9 @@
 // and offered only Close. The rule: when Apply of a staged set stops, the card offers the set again exactly when everything is
 // as it was before the press; a set that was applied, or whose changes were not all put back, is never offered again. What
 // could not be put back is put back by the next locked write once the disk works again.
+// A second rule, from VISION.md: "A file or folder that someone edited by hand is left as it is and named, never overwritten or
+// removed". A copy the set was preparing that someone changed as the press stopped stays where it is and is named, the set is
+// not offered again while it is there, and once a person has moved it away the next write puts everything else back.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,7 +12,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { recoverPluginWrites } from "../src/plugin-writes.ts";
+import { heldIn, leavePluginCopy, preparePluginCopy, recoverPluginWrites, replacePluginPath, withPluginWrites } from "../src/plugin-writes.ts";
 import { readHistory } from "../src/plugins.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
@@ -63,9 +66,37 @@ function changed(before: Record<string, string>, after: Record<string, string>):
   return [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((file) => before[file] !== after[file]).sort();
 }
 
+// The copies a set prepares beside the place each goes to.
+const COPY = /(?:^|[\\/])(?:\.packdeck-(?:directory|restore|undo)-[0-9a-f-]{36}|\.[^\\/]+\.packdeck-[0-9a-f]{12}|\.[^\\/]+\.[0-9a-f-]{36}\.tmp|[^\\/]+\.json\.[0-9a-f]{16}\.next)$/;
+// The call that makes one of these takes it away itself when it stops, so it is there afterwards only when that failed too.
+const TAKEN_BY_ITS_MAKER = /\.packdeck-(?:directory|restore|undo)-|\.tmp$/;
+const copiesIn = (root: string) => (fs.readdirSync(root, { recursive: true }) as string[]).filter((file) => COPY.test(file) && !NOT_THE_SET.test(file)).map((file) => path.join(root, file));
+
+const BY_HAND = {
+  "is edited"(copy: string) {
+    const file = fs.statSync(copy).isDirectory() ? (fs.readdirSync(copy, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => path.join(entry.parentPath, entry.name))[0] ?? path.join(copy, "notes.md")) : copy;
+    fs.appendFileSync(file, "A line added by hand.\n");
+  },
+  "is taken away and another put there"(copy: string) {
+    const folder = fs.statSync(copy).isDirectory();
+    fs.rmSync(copy, { recursive: true });
+    if (folder) fs.mkdirSync(copy);
+    fs.writeFileSync(folder ? path.join(copy, "notes.md") : copy, "Written by hand.\n");
+  },
+  // Only the code that made a copy knows which file or folder it was, so this is asked where that code itself says what it left.
+  "is taken away and one with the same bytes put there"(copy: string) {
+    if (TAKEN_BY_ITS_MAKER.test(copy)) return false;
+    fs.cpSync(copy, `${copy}-other`, { recursive: true });
+    fs.rmSync(copy, { recursive: true });
+    fs.renameSync(`${copy}-other`, copy);
+  },
+};
+type ByHand = { change: (copy: string) => boolean | void } | { found: Set<number> };
+
 // Presses Apply on a fresh staged set, or Undo on that set once applied, and lets the disk fail at the write numbered at.
-// Returns undefined when the press made fewer writes.
-async function stopAt(t: TestContext, kind: Kind, failure: (typeof FAILURES)[number], at: number, button: "Apply" | "Undo" = "Apply") {
+// Returns undefined when the press made fewer writes. byHand changes each copy that is there as the disk fails, or only notes
+// the writes at which there is one.
+async function stopAt(t: TestContext, kind: Kind, failure: (typeof FAILURES)[number], at: number, button: "Apply" | "Undo" = "Apply", byHand?: ByHand) {
   const root = plainFolder("packdeck-stop-");
   try {
     const homes = defaultHomes(root);
@@ -86,11 +117,21 @@ async function stopAt(t: TestContext, kind: Kind, failure: (typeof FAILURES)[num
     const before = filesIn(root);
     commands.length = 0;
     let writes = 0;
+    const altered = new Map<string, string>();
     for (const name of WRITES) {
       const real = fs[name] as (...args: unknown[]) => unknown;
       t.mock.method(fs, name, (...args: unknown[]) => {
         if (args.some((arg) => typeof arg === "string" && NOT_THE_SET.test(arg))) return real(...args);
         writes++;
+        if (byHand && "found" in byHand && copiesIn(root).length > 0) byHand.found.add(writes);
+        if (byHand && "change" in byHand && writes === at) {
+          // The changes themselves are not writes of the press.
+          writes = -Infinity;
+          for (const copy of copiesIn(root)) {
+            if (byHand.change(copy) !== false) altered.set(copy, heldIn(copy).join("\n"));
+          }
+          writes = at;
+        }
         const agents = args.some((arg) => typeof arg === "string" && path.isAbsolute(arg) && !arg.startsWith(homes.packdeck + path.sep));
         if (writes < at || (writes > at && failure !== FAILURES[2] && !(failure === FAILURES[3] && agents))) return real(...args);
         if (failure === FAILURES[1]) real(...args);
@@ -98,16 +139,29 @@ async function stopAt(t: TestContext, kind: Kind, failure: (typeof FAILURES)[num
       });
     }
     let stopped = false;
-    try { press(); }
-    catch { stopped = true; }
+    let said = "";
+    try { said = (press() as { warning?: string }).warning ?? ""; }
+    catch (error) {
+      stopped = true;
+      said = String(error);
+    }
     finally { t.mock.restoreAll(); }
     if (writes < at) return undefined;
     const card = engine.stagedSets.list()[0].decision ?? "offered again";
     const left = changed(before, filesIn(root));
+    const still = () => [...altered].filter(([copy, holds]) => heldIn(copy).join("\n") === holds).map(([copy]) => copy);
+    const atStop = still();
+    let next = "";
+    if (atStop.length > 0) {
+      try { recoverPluginWrites(homes.packdeck); }
+      catch (error) { next = String(error); }
+    }
+    const kept = { altered: [...altered.keys()], atStop, after: still(), said, next };
+    for (const copy of atStop) fs.rmSync(copy, { recursive: true });
     // The next locked write finishes what a stop left, once the disk works again.
     recoverPluginWrites(homes.packdeck);
     const tookEffect = readHistory(homes.packdeck).sets.length === (button === "Apply" ? 1 : 0);
-    return { card, stopped, commands, changed: left, recovered: tookEffect ? [] : changed(before, filesIn(root)), digest, checkedAgain: card === "offered again" ? engine.stagedSets.check({ id }) : undefined };
+    return { card, kept, stopped, commands, changed: left, recovered: tookEffect ? [] : changed(before, filesIn(root)), digest, checkedAgain: card === "offered again" ? engine.stagedSets.check({ id }) : undefined };
   } finally {
     t.mock.restoreAll();
     fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
@@ -134,6 +188,33 @@ for (const [name, kind] of Object.entries(KINDS)) for (const failure of FAILURES
   });
 }
 
+for (const name of ["swaps two agents and puts two skills back", "changes a profile and switches it on"]) for (const [change, byHand] of Object.entries(BY_HAND)) {
+  // This set prepares no copy that its maker would leave.
+  if (name.startsWith("swaps") && change.endsWith("same bytes put there")) continue;
+  test(`a copy that ${change} by hand as a set that ${name} stops is left and named, whichever write stops`, async (t) => {
+    const found = new Set<number>();
+    assert.equal(await stopAt(t, KINDS[name], FAILURES[0], Infinity, "Apply", { found }), undefined);
+    const left = new Set<string>();
+    for (const failure of [FAILURES[0], FAILURES[3]]) for (const at of found) {
+      const end = await stopAt(t, KINDS[name], failure, at, "Apply", { change: byHand });
+      assert.ok(end);
+      const { altered, atStop, after, said, next } = end.kept;
+      const where = `write ${at} ${failure}: ${end.card}, ${said}`;
+      for (const copy of altered) if (!TAKEN_BY_ITS_MAKER.test(copy)) assert.ok(atStop.includes(copy), `${copy} stays, ${where}`);
+      assert.deepEqual(after, atStop, `the next write leaves it too, ${where}`);
+      if (atStop.length > 0) assert.notEqual(end.card, "offered again", where);
+      for (const copy of atStop) {
+        left.add(path.basename(copy).replace(/[0-9a-f-]{12,}/, "*"));
+        // A profile is switched on without its Grok Build plugin when Grok's plugins folder cannot be made, so such a set applies.
+        assert.ok((said.includes(copy) || end.card === "applied") && next.includes(copy), `${copy} is named by the press and by the next write, ${where}, ${next}`);
+      }
+      assert.deepEqual(end.recovered, [], `everything is as before once it is moved away, ${where}`);
+    }
+    t.diagnostic(`${found.size} writes with a copy there; left: ${[...left].join(", ")}`);
+    assert.ok(left.size > 0, "some changed copy was still there");
+  });
+}
+
 // Undo prepares its copies in the same folders as Apply, so the same recovery has to take them away.
 test("an Undo that stops leaves everything as before the press once the disk works again, whichever write it stops at", async (t) => {
   let stops = 0;
@@ -145,3 +226,57 @@ test("an Undo that stops leaves everything as before the press once the disk wor
   }
   assert.ok(stops > 0, "some press was stopped");
 });
+
+// What a stop inside one set leaves of a copy, and what recovery makes of it, without an engine around it.
+const STOPS: Record<string, { stays: boolean; stop: (copy: string, place: string) => void }> = {
+  "half made": { stays: false, stop: (copy) => fs.rmSync(path.join(copy, "scripts"), { recursive: true }) },
+  "whole": { stays: false, stop: () => {} },
+  "with a file the full disk left empty": { stays: false, stop: (copy) => fs.truncateSync(path.join(copy, "scripts", "run.sh")) },
+  "with a file more": { stays: true, stop: (copy) => fs.writeFileSync(path.join(copy, "notes.md"), "Written by hand.\n") },
+  "with one file edited": { stays: true, stop: (copy) => fs.appendFileSync(path.join(copy, "scripts", "run.sh"), "echo by hand\n") },
+  "that its maker would not remove": { stays: true, stop: (copy) => leavePluginCopy(copy) },
+  "in a folder that is no longer the one it was made in": {
+    stays: true,
+    stop(copy) {
+      const folder = path.dirname(copy);
+      fs.renameSync(folder, `${folder}-earlier`);
+      fs.cpSync(`${folder}-earlier`, folder, { recursive: true });
+    },
+  },
+  "that is another folder with the same files": {
+    stays: true,
+    stop: (copy, place) => replacePluginPath(place, copy, {
+      confirm() {
+        fs.renameSync(copy, `${copy}-earlier`);
+        fs.cpSync(`${copy}-earlier`, copy, { recursive: true });
+      },
+    }),
+  },
+};
+for (const [state, { stays, stop }] of Object.entries(STOPS)) {
+  test(`a stopped set ${stays ? "leaves and names" : "takes away"} a copy ${state}`, (t) => {
+    const root = plainFolder("packdeck-copy-");
+    t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
+    const [home, skills, source] = ["packdeck", "skills", "source"].map((name) => path.join(root, name));
+    fs.mkdirSync(home);
+    fs.mkdirSync(skills);
+    fs.mkdirSync(path.join(source, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(source, "SKILL.md"), "---\nname: changelog\ndescription: How this team writes its changelog\n---\n");
+    fs.writeFileSync(path.join(source, "scripts", "run.sh"), "echo changelog\n");
+    const copy = path.join(skills, ".packdeck-restore-3f0c2b1e-5a7d-4c1b-9a53-0d6f1c2e4b88");
+    const press = () => withPluginWrites(home, () => {
+      preparePluginCopy(copy, heldIn(source));
+      fs.cpSync(source, copy, { recursive: true });
+      stop(copy, path.join(skills, "changelog"));
+      throw new Error("the set stopped");
+    });
+    assert.throws(press, (error: Error) => error.message.includes(`Packdeck left ${copy},`) === stays);
+    assert.equal(fs.existsSync(copy), stays);
+    if (!stays) return;
+    const held = heldIn(copy);
+    assert.throws(() => withPluginWrites(home, () => {}), (error: Error) => error.message.includes(`Packdeck left ${copy},`), "the next write names it");
+    assert.deepEqual(heldIn(copy), held, "the next write leaves it as it is");
+    fs.rmSync(copy, { recursive: true });
+    withPluginWrites(home, () => {});
+  });
+}

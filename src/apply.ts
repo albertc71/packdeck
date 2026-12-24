@@ -17,7 +17,7 @@ import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, fol
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
-import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
+import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
@@ -3563,7 +3563,7 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
   inParent(parent);
   const folderStat = "held" in folder && folder.held !== null ? fs.fstatSync(folder.held, { bigint: true }) : null;
   const instance: Instance | null = "instance" in folder ? folder.instance : folderStat && folderStat.isDirectory() && folderStat.birthtimeNs !== 0n ? { dev: String(folderStat.dev), ino: String(folderStat.ino), birth: String(folderStat.birthtimeNs) } : null;
-  const next = preparePluginCopy(`${place}.${randomBytes(8).toString("hex")}.next`);
+  const next = preparePluginCopy(`${place}.${randomBytes(8).toString("hex")}.next`, [instance, null].map((made) => heldFile(recordText(record, made))));
   inParent(next);
   // On POSIX the record's mode is owner-only within the process's mask, set on the handle rather than left to the create,
   // since a folder's inherited default access list can take the place of the mask there. It gives group and others no
@@ -3648,11 +3648,13 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
         else if (left.isFile() && created !== undefined && isMade(created, left) && verified !== undefined && mark(left) === verified) {
           fs.unlinkSync(next);
           removed = true;
-        }
+        // One that was whole was changed since, or is another file.
+        } else if (verified !== undefined) leavePluginCopy(next);
       } catch {
         // Named below.
       }
-      if (!removed) error.message += `; Packdeck left ${next} as it is, the record it began there, which it could not show is still the one it wrote`;
+      // A set's recovery removes a record it can show is this one, and names any other itself.
+      if (!removed && !pluginWriteActive()) error.message += `; Packdeck left ${next} as it is, the record it began there, which it could not show is still the one it wrote`;
     }
     throw error;
   }
@@ -4169,8 +4171,9 @@ export function grokCopies(home: string, agents: Homes): (source: string, to: st
   }
   return (source, to) => {
     const own = overrides.get(path.basename(source));
-    const grok: GrokProjection = { hash: createHash("sha256"), ...(own ? { overrides: own } : {}) };
+    const grok: GrokProjection = { hash: createHash("sha256"), holds: [], ...(own ? { overrides: own } : {}) };
     if (wholeCopyHash(source, grok) === null) throw new PackdeckError(`${source} could not be read whole, or holds a link`);
+    preparePluginCopy(to, [heldFolder(), ...grok.holds]);
     fs.mkdirSync(to);
     copyTreeInto(source, to, grok);
     return grok.hash.digest("hex");
@@ -4181,7 +4184,7 @@ export function grokCopies(home: string, agents: Homes): (source: string, to: st
 // made when Packdeck published it still matches is replaced: one a person put there, even with the same bytes, stays.
 function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile, slug: string, changes: GrokChanges, expectedHash?: string, overrides?: GrokPluginOverrides): string | null {
   const source = path.join(home, "generated", "marketplace", "plugins", slug);
-  const grok: GrokProjection = { hash: createHash("sha256"), ...(overrides ? { overrides } : {}) };
+  const grok: GrokProjection = { hash: createHash("sha256"), holds: [], ...(overrides ? { overrides } : {}) };
   const sourceHash = wholeCopyHash(source, grok);
   if (expectedHash !== undefined && sourceHash !== expectedHash) return `Packdeck did not publish ${slug} for ${GROK_NAME}: its generated plugin changed after it was verified`;
   if (sourceHash === null) return `Packdeck did not publish ${slug} for ${GROK_NAME}: its generated plugin could not be read whole, or holds a link`;
@@ -4217,7 +4220,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
       return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${folder} cannot be made (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`;
     }
   }
-  const stage = preparePluginCopy(path.join(folder, `.${slug}.packdeck-${randomBytes(6).toString("hex")}`));
+  const stage = preparePluginCopy(path.join(folder, `.${slug}.packdeck-${randomBytes(6).toString("hex")}`), [heldFolder(), ...grok.holds]);
   const aside = `${stage}.old`;
   // mkdir without recursion fails on an existing name, so the folder under the staging name is the one made here.
   fs.mkdirSync(stage);
@@ -4266,11 +4269,15 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     return null;
   } finally {
     // Only a stage whose identity and contents are the recorded ones is deleted; one whose contents cannot be shown to be
-    // Packdeck's, a half-made copy included, is left and named. In a set, recovery then removes what is left at the name.
+    // Packdeck's, a half-made copy included, is left and named.
     if (pathExists(stage)) {
       const now = antigravityCopy(stage);
       if (staged !== null && now !== null && now.identity === madeId && sameCustody(now, staged)) removeTree(stage, true);
-      else changes.stages.push(`Packdeck left ${stage}: it could not be shown to be the copy Packdeck staged`);
+      else {
+        // A set's recovery removes a half-made copy it can show is this one. One that was whole, or is another folder, was changed.
+        if (staged !== null || now?.identity !== madeId) leavePluginCopy(stage);
+        changes.stages.push(`Packdeck left ${stage}: it could not be shown to be the copy Packdeck staged`);
+      }
     }
   }
 }
@@ -5267,9 +5274,20 @@ function antigravityCopy(copy: string): { identity: string; hash: string } | nul
 // file or folder, cannot be read or goes past the audit's limits: such a copy cannot be shown to be unchanged.
 type GrokProjection = {
   hash: ReturnType<typeof createHash>;
+  holds: string[];
   overrides?: GrokPluginOverrides;
   manifests?: Map<string, Buffer>;
 };
+
+function projectFolder(grok: GrokProjection, child: string): void {
+  grok.hash.update(`${child}/\0`);
+  grok.holds.push(heldFolder(child));
+}
+
+function projectFile(grok: GrokProjection, child: string, bytes: Buffer): void {
+  grok.hash.update(`${child}\0${bytes.length}\0`).update(bytes);
+  grok.holds.push(heldFile(bytes, child));
+}
 
 // Both digests must cover the same read, even when the destination needs a scoped manifest or per-harness overrides.
 function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
@@ -5282,10 +5300,10 @@ function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
     for (const extra of extras) {
       const child = relative === "." ? extra.name : `${relative}/${extra.name}`;
       if (extra.folder) {
-        grok.hash.update(`${child}/\0`);
+        projectFolder(grok, child);
         visitGrokExtra(child);
       } else if (extra.bytes) {
-        grok.hash.update(`${child}\0${extra.bytes.length}\0`).update(extra.bytes);
+        projectFile(grok, child, extra.bytes);
       }
     }
   };
@@ -5307,10 +5325,10 @@ function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
         const extra = extraByName.get(name)!;
         if (grok) {
           if (extra.folder) {
-            grok.hash.update(`${child}/\0`);
+            projectFolder(grok, child);
             visitGrokExtra(child);
           } else if (extra.bytes) {
-            grok.hash.update(`${child}\0${extra.bytes.length}\0`).update(extra.bytes);
+            projectFile(grok, child, extra.bytes);
           }
         }
         continue;
@@ -5318,7 +5336,7 @@ function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
       if (disk.folder) {
         const skipGrokDir = Boolean(grok && relative === "." && GROK_SKIP_TOP_DIRS.has(name));
         hash.update(`${child}/\0`);
-        if (grok && !skipGrokDir) grok.hash.update(`${child}/\0`);
+        if (grok && !skipGrokDir) projectFolder(grok, child);
         if (skipGrokDir) {
           // Hash source-only folders into sourceHash without advancing grok.hash.
           const visitSourceOnly = (rel: string): boolean => {
@@ -5358,7 +5376,7 @@ function wholeCopyHash(copy: string, grok?: GrokProjection): string | null {
         } else if (child === "hooks/hooks.json" && Buffer.isBuffer(grok.overrides?.hooksJson)) {
           published = grok.overrides.hooksJson;
         }
-        grok.hash.update(`${child}\0${published.length}\0`).update(published);
+        projectFile(grok, child, published);
       }
     }
     return true;
