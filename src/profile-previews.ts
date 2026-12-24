@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { packFilesRoot, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
+import { packFilesRoot } from "./paths.ts";
 import { SOURCE_LIMITS } from "./plugin-parts.ts";
 import { writeDigest } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
@@ -16,18 +16,20 @@ export const PROFILE_PREVIEWS_FILE = "profile-previews.json";
 
 // What a switch of this profile can put in front of an agent. A pack Packdeck copied counts whole, so a hook or tool
 // server added anywhere in it changes the scope; an installed skill counts by its own folder and, when its SKILL.md is a
-// link, by the text that link leads to; an installed subagent counts by its file, wherever a switch has moved it; an
-// installed slash command counts by its file.
+// link, by the text that link leads to; an installed subagent or slash command counts by its file, wherever a switch has
+// moved it.
 export function profileScope(home: string, name: string, homes: Homes, allowRoots: string[]): string {
   const profile = loadProfiles(home).find((item) => item.name === name);
   if (!profile) throw new PackdeckError(`no profile ${name}`);
   const packs = new Map(loadPacks(home).map((pack) => [pack.id, pack]));
   const members = profile.members.map((m) => JSON.stringify([m.kind ?? "skill", m.packId, m.skillName ?? null, m.relativePath ?? null, m.memberId ?? null, m.memberName ?? null])).sort();
-  // An installed subagent's or command's pack is left aside: it lists every skill in that agent's folder, which holding
-  // the subagent or command does not publish, and there is none until Packdeck has scanned the folder.
-  const installedSubagents = profile.members.filter(({ kind, packId }) => kind === "agent" && packId.startsWith("installed:"));
-  const installedCommands = profile.members.filter(({ kind, packId }) => kind === "command" && packId.startsWith("installed:"));
-  const contents = [...new Set(profile.members.filter((member) => !installedSubagents.includes(member) && !installedCommands.includes(member)).map((member) => member.packId))].sort().map((id) => {
+  // The pack of an installed subagent or slash command is left aside: it lists every skill in that agent's folder,
+  // which holding the subagent or command does not publish, and there is none until Packdeck has scanned the folder.
+  const ownFiles = profile.members.filter(
+    (member): member is typeof member & { kind: "agent" | "command" } =>
+      (member.kind === "agent" || member.kind === "command") && member.packId.startsWith("installed:"),
+  );
+  const contents = [...new Set(profile.members.filter((member) => !ownFiles.includes(member)).map((member) => member.packId))].sort().map((id) => {
     const pack = packs.get(id);
     if (!pack) throw new PackdeckError(`profile ${name} names a pack that is not in the library: ${id}`);
     const skills = pack.skills.map((skill) => [skill.name, skill.relativePath ?? null]);
@@ -35,42 +37,23 @@ export function profileScope(home: string, name: string, homes: Homes, allowRoot
     // An installed skill can be a link to its folder; the digest of a link is only where it points.
     return [id, skills, pack.skills.flatMap((skill) => [writeDigest(fs.realpathSync.native(skill.directory)), ...linkedText(skill)])];
   });
-  const subagents = installedSubagents.flatMap(({ packId, relativePath }) => relativePath
-    ? [JSON.stringify([packId, relativePath, subagentText(home, homes, packId, relativePath, allowRoots)])] : []).sort();
-  const commands = installedCommands.flatMap(({ packId, relativePath }) => relativePath
-    ? [JSON.stringify([packId, relativePath, commandText(homes, packId, relativePath, allowRoots)])] : []).sort();
-  // Each is added only when present, so a confirmation saved before it was counted still holds for other profiles.
-  return createHash("sha256").update(JSON.stringify([
-    members,
-    contents,
-    ...(subagents.length > 0 ? [subagents] : []),
-    ...(commands.length > 0 ? [["commands", commands]] : []),
-  ])).digest("hex");
+  const own = ownFiles.flatMap(({ kind, packId, relativePath }) => relativePath
+    ? [JSON.stringify([packId, relativePath, ownFileText(kind, home, homes, packId, relativePath, allowRoots)])] : []).sort();
+  // Added only when there are any, so a confirmation saved before they were counted still holds for other profiles.
+  return createHash("sha256").update(JSON.stringify([members, contents, ...(own.length > 0 ? [own] : [])])).digest("hex");
 }
 
-// A switch leaves out a subagent it finds no plain file for, finds too large or cannot read, and names it. Failing here
-// instead would bring up the preview at every press, also after the person confirmed one that names it.
-function subagentText(home: string, homes: Homes, packId: string, relativePath: string, allowRoots: string[]): string {
-  const found = profileOwnFile("agent", home, homes, packId, relativePath, allowRoots);
+// A switch leaves out a subagent or command it finds no plain file for, finds too large or cannot read (and a
+// switched-off command whose moved copy no longer matches Packdeck's record), and names it. Failing here instead would
+// bring up the preview at every press, also after the person confirmed one that names it.
+function ownFileText(kind: "agent" | "command", home: string, homes: Homes, packId: string, relativePath: string, allowRoots: string[]): string {
+  const found = profileOwnFile(kind, home, homes, packId, relativePath, allowRoots);
   if (!("file" in found)) return "left out";
   try {
     const stat = fs.lstatSync(found.file);
-    return stat.isFile() && stat.size <= SOURCE_LIMITS.bytes ? writeDigest(found.file) : "left out";
-  } catch {
-    return "left out";
-  }
-}
-
-// A switch leaves out a command it finds no plain file for, finds too large or cannot read, and names it. Failing here
-// instead would bring up the preview at every press, also after the person confirmed one that names it.
-function commandText(homes: Homes, packId: string, relativePath: string, allowRoots: string[]): string {
-  const found = resolveInstalledCommandFile(homes, packId, relativePath, allowRoots);
-  if (!found) return "left out";
-  try {
-    const leaf = routeLeaf(found.file, found.root);
-    if (!leaf || !leaf.isFile() || leaf.size > BigInt(SOURCE_LIMITS.bytes)) return "left out";
-    const bytes = readPlain(found.file, found.root, leaf, (fd) => fs.readFileSync(fd));
-    return `f:${createHash("sha256").update(bytes).digest("hex")}`;
+    if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) return "left out";
+    const digest = writeDigest(found.file);
+    return kind === "command" && found.movedSha256 !== undefined && digest !== `f:${found.movedSha256}` ? "left out" : digest;
   } catch {
     return "left out";
   }
