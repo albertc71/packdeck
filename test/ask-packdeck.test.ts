@@ -185,6 +185,52 @@ test("a press that finds the library changed by another program's set offers thi
   assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, undefined, "the set can still be read and decided");
 });
 
+// Intent: the same report. What is left is read before the press gives up the write lock, so a set that another program applies
+// right after the press stopped never closes this card either.
+test("a press that stopped offers its set again although another program's set reaches History right after it", async (t) => {
+  const { engine, homes } = workspace(t);
+  const other = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false });
+  const input = { conversation: null, text: "Stop sending through Grok Build" };
+  const shown = await engine.changePlanRequest(input);
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can switch it off.", SWITCH_GROK_OFF) });
+  const { digest } = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  const rename = fs.renameSync;
+  const disk = t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    if (path.basename(to) === "plugins.json") throw new Error("the disk went away");
+    rename(from, to);
+    if (path.basename(from) === ".write-lock") {
+      disk.mock.restore();
+      other.plugins.apply({ operations: [{ op: "switch", id: "route:claude-code", enabled: false }] });
+    }
+  });
+  await assert.rejects(engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest }), /the disk went away/);
+  assert.equal(readHistory(homes.packdeck).sets.length, 1, "only the other program's set is in History");
+  assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, undefined, "the set can still be read and decided");
+});
+
+// Intent: the same report. A set offered again is checked afresh, so the check must not count the agent that the stopped press
+// had added and taken back.
+test("a press that added an agent and stopped offers a check that reads as before", async (t) => {
+  const { engine, root } = workspace(t);
+  const skills = path.join(root, "orbit", "skills");
+  fs.mkdirSync(path.join(skills, "changelog"), { recursive: true });
+  fs.writeFileSync(path.join(skills, "changelog", "SKILL.md"), "---\nname: changelog\ndescription: How this team writes its changelog\n---\n");
+  const input = { conversation: null, text: "Add Orbit" };
+  const shown = await engine.changePlanRequest(input);
+  const addOrbit = { operations: [{ op: "add", id: "agent:orbit", manifest: { id: "orbit", name: "Orbit", reload: "open a fresh session", skills: [{ path: skills, switch: "quarantine" }] } }] };
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can add it.", addOrbit) });
+  const before = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  assert.ok(before.ok);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    if (path.basename(to) === "plugin-history.json") throw new Error("the disk went away");
+    rename(from, to);
+  });
+  await assert.rejects(engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest: before.digest }), /the disk went away/);
+  t.mock.restoreAll();
+  assert.deepEqual(await engine.changePlanCheck({ conversation: kept.id, message: 1 }), before);
+});
+
 test("a refused change set names its reason and changes nothing, and Discard records the choice", async (t) => {
   const { engine, written } = workspace(t);
   const input = { conversation: null, text: "Switch off the library" };

@@ -193,6 +193,8 @@ test("Apply that stops after the set took effect keeps the set off the card's ch
   const { home, engine } = scratch(t);
   const checked = engine.plugins.check(DAILY_SET);
   const record = stageSet(home, { name: "set.json", file: JSON.stringify(DAILY_SET), set: parseChangeSet(DAILY_SET), checked });
+  const recorded = path.join(home, "staged-sets", `${record.id}.json`);
+  const waiting = fs.readFileSync(recorded);
   const decide = (apply: () => never) => decideStaged(home, { id: record.id, decision: "apply", person: true }, apply);
   assert.throws(() => decide(() => { throw new Error("the disk went away"); }), /^Error: the disk went away$/);
   assert.equal(readStaged(home, record.id).decision, undefined);
@@ -203,6 +205,21 @@ test("Apply that stops after the set took effect keeps the set off the card's ch
   assert.match(unknown.warning!, /^Packdeck could not confirm that the set was applied\. Check its History\. the disk went away$/);
   assert.equal(readStaged(home, record.id).decision, "unconfirmed");
   assert.throws(() => decideStaged(home, { id: record.id, decision: "apply", person: true }, () => { throw new Error("never called"); }), /you already chose/);
+  // Then the disk refuses more than the write that stopped Apply: History cannot be read, or the choice cannot be put back.
+  for (const [method, name] of [["readFileSync", "plugin-history.json"], ["renameSync", `${record.id}.json`]] as const) {
+    fs.writeFileSync(recorded, waiting);
+    const real = fs[method] as (...args: unknown[]) => unknown;
+    const closed = decide(() => {
+      t.mock.method(fs, method, (...args: unknown[]) => {
+        if (args.some((arg) => typeof arg === "string" && path.basename(arg) === name)) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+        return real(...args);
+      });
+      throw new Error("the disk went away");
+    });
+    t.mock.restoreAll();
+    assert.match(closed.warning!, /the disk went away$/, "the card is told why Apply stopped");
+    assert.equal(readStaged(home, record.id).decision, "unconfirmed");
+  }
 });
 
 test("a staged set expires a day after it was staged, and at most twenty wait at once", (t) => {

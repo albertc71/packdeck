@@ -1404,13 +1404,16 @@ export function openEngine(options: EngineOptions) {
     changePlanCheck: async (input: { conversation: string; message: number }) => checkPlan((await withTranscripts((files) => readPlan(files, input.conversation, input.message))).set),
     changePlanDecide(input: { conversation: string; message: number; decision: "apply" | "discard"; digest?: string }) {
       if (input.decision === "apply" && (typeof input.digest !== "string" || !/^[0-9a-f]{64}$/.test(input.digest))) throw new PackdeckError("Apply needs the digest of the check that was shown");
-      return withTranscripts((files) => decidePlan(files, options.home, input, (set, begin) => locked(() => {
-        begin();
-        return applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), input.digest);
+      return withTranscripts((files) => decidePlan(files, options.home, input, (set, watched) => locked(() => {
+        try { return watched(() => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), input.digest)); }
+        finally { refreshAgents(); }
       })));
     },
     changePlanUndo(input: { conversation: string; message: number }) {
-      return withTranscripts((files) => undoPlan(files, input, (history) => locked(() => undoNewest(options.home, pluginHost(), history))));
+      return withTranscripts((files) => undoPlan(files, input, (history) => locked(() => {
+        try { return undoNewest(options.home, pluginHost(), history); }
+        finally { refreshAgents(); }
+      })));
     },
     async converseSuggestion(input: Parameters<typeof decideSuggestion>[1]) {
       const check = (target: ConverseTarget) => {
