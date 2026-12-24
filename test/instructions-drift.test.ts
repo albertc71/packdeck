@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { agentName } from "../src/harness-registry.ts";
 import { openEngine } from "../src/engine.ts";
 import {
   compareInstructionPair,
@@ -100,8 +101,8 @@ test("scanInstructionsAndRules reports tool mapping, UTF-8 byte/token weights, a
   const cursorRule = report.files.find((f) => f.id === "rule:cursor:security.mdc");
   assert.ok(cursorRule);
   assert.equal(cursorRule.loadedBy[0]?.id, "grok");
-  assert.equal(cursorRule.loadedBy[0]?.label, "Grok Build");
-  assert.match(cursorRule.loadedBy[0]?.note ?? "", /renamed to Grok Build/i);
+  assert.equal(cursorRule.loadedBy[0]?.label, agentName("grok"));
+  assert.match(cursorRule.loadedBy[0]?.note ?? "", /reads \.cursor\/rules/);
   assert.equal(cursorRule.frontmatter?.alwaysApply, true);
 
   const driftDrifted = report.drifts.find((d) => d.id === "global:claude:CLAUDE.md::global:codex:AGENTS.md");

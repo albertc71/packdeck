@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { agentName } from "../src/harness-registry.ts";
 import { checkedLogo, image } from "../src/agent-logo.ts";
 import { caseSensitive } from "./case-folders.ts";
 import { newCommandRecord } from "../src/command-records.ts";
@@ -1077,7 +1078,7 @@ test("Undo leaves a Grok Build plugin folder alone that someone replaced with th
   fs.cpSync(`${folder}-aside`, folder, { recursive: true });
   fs.rmSync(`${folder}-aside`, { recursive: true });
   const before = tree(dir);
-  refusal(() => engine.plugins.undo(set.id), /no longer the Grok Build plugin folder Packdeck published/);
+  refusal(() => engine.plugins.undo(set.id), new RegExp(`no longer the ${agentName("grok")} plugin folder Packdeck published`));
   assert.deepEqual(tree(dir), before);
 });
 

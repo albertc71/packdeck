@@ -18,6 +18,7 @@ import { McpInspector } from "./mcp-inspector"
 import { SwitchOffAnyway } from "./switch-off-anyway"
 import { TerminalLaunchDialog } from "./terminal-launch-dialog"
 
+import { agentName } from "../../../src/harness-registry"
 import {
   frontMatter,
   grokOnly,
@@ -258,6 +259,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
     : status === "quarantined" ? "Quarantined"
     : status === "off-external" ? "External off"
     : status === "custom-external" ? "Custom"
+    : status === "on-elsewhere" ? "Still on"
     : "Read-only"
 
   return (
@@ -454,7 +456,9 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                             </div>
                           </div>
                           {st.offAnyway ? <Badge variant="warning" className="gap-1 text-[10.5px]"><LockIcon className="size-2.5" />Locked</Badge> : null}
-                          {st.canToggle || st.offAnyway ? (
+                          {st.status === "on-elsewhere" ? (
+                            <Button variant="outline" size="xs" disabled={busy} aria-label={`Put this copy of ${r.skill} back`} onClick={() => actions.toggleInstalled(r.pack, installedMatch.relativePath, true, st.harness as HarnessId)}>Put back</Button>
+                          ) : st.canToggle || st.offAnyway ? (
                             <PanelSwitch
                               checked={isOn}
                               label={`Toggle ${r.skill} for ${label}${shared ? `. ${SHARED_FOLDER_WARNING} ${st.detail ?? ""}` : ""}`}
@@ -472,7 +476,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                   <div className="rounded-lg border bg-card px-3 py-2.5 text-xs text-muted-foreground">
                     <div className="inspector-override-status font-medium text-foreground">
                       {grok
-                        ? "Grok Build: switched in its config.toml"
+                        ? `${agentName("grok")}: switched in ~/.grok/config.toml`
                         : (enabled.agents.length ? offFor.length === enabled.agents.length : !enabled(r.pack, r.skill, undefined, r.relativePath)) ? "Packdeck switched it off"
                         : offFor.length ? `Off for ${offFor.map((id) => labels[id]).join(", ")}. Profiles decide for other agents.`
                         : override?.enabled ? "Packdeck switched it on"
@@ -484,15 +488,15 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
                         {[
                           ...elsewhere.map((where) => `${agentList(where.agents)} ${where.agents.length === 1 ? "stays" : "stay"} off while ${packName(where)} switches ${where.name} off: switching ${r.skill} on here leaves ${where.agents.length === 1 ? "it" : "them"} off.`),
                           ...(kept.length ? [`Kept on for ${agentList(kept)}: another skill named ${r.skill} is in a folder ${agentList(kept)} reads, so Packdeck did not switch it off there.`] : []),
-                          ...(grokSettings === "off-external" ? [`Grok stays off: its own settings switch ${r.skill} off, and switching it on here leaves them as they are.`] : []),
-                          ...(grokSettings === "off-packdeck" ? [`Off for Grok by an entry Packdeck wrote in its settings, which switching ${r.skill} on here takes out.`] : []),
+                          ...(grokSettings === "off-external" ? [`${agentName("grok")} stays off: its own settings switch ${r.skill} off, and switching it on here leaves them as they are.`] : []),
+                          ...(grokSettings === "off-packdeck" ? [`Off for ${agentName("grok")} by an entry Packdeck wrote in its settings, which switching ${r.skill} on here takes out.`] : []),
                         ].join(" ")}
                       </div>
                     ) : null}
                     <div className="mt-1">
                       {p?.libraryOnly
                         ? "Library-only manifest pack: cannot be switched on in agents."
-                        : "Library pack skill: switches across Claude Code, Codex, and Grok Build via profiles or skill overrides. Antigravity supports existing skills and installed-plugin settings only."}
+                        : `Library pack skill: switches across Claude Code, Codex, and ${agentName("grok")} via profiles or skill overrides. Antigravity supports existing skills and installed-plugin settings only.`}
                     </div>
                   </div>
                 )}

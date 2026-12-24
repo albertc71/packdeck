@@ -31,6 +31,8 @@ export interface HarnessReport {
   label: string;
   display: string;
   short: string;
+  oldNames?: string[];
+  formerly?: string;
   logo?: string;
   mark?: string;
   manifest?: boolean;
@@ -78,7 +80,7 @@ export function geminiCliFound(homes: Homes): boolean {
 }
 
 // Harness-owned home directories outside settings-backed harnesses so hook-only or agent-only
-// setups for Copilot CLI, Kimi Code, OpenCode, and Cursor are also live-detected.
+// setups for Copilot CLI, Kimi Code, OpenCode, and the Grok Build desktop app are also live-detected.
 function ownHomeDirs(spec: HarnessSpec, homes: Homes): string[] {
   const dirs: string[] = [];
   const settingsHome = spec.settings ? homes[spec.settings.home] : undefined;
@@ -110,7 +112,7 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
     return {
       id: spec.id,
       label: spec.label,
-      short: spec.short, display: spec.display, own: spec.own,
+      short: spec.short, display: spec.display, oldNames: spec.oldNames, formerly: spec.formerly, own: spec.own,
       manifest: spec.manifest, mark: spec.mark, logo: spec.logo, reload: spec.reload, profile: spec.profile, restore: spec.restore,
       hooks: spec.hooks, agents: spec.agents,
       infinitary: spec.infinitary,

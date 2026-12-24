@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { agentName } from "../src/harness-registry.ts";
 import { computeTriggerTest, judgeExpectation, routeRequest, type ExpectationInput, type TriggerReport, type TriggerSkill } from "../src/trigger-test.ts";
 import { defaultHomes } from "../src/paths.ts";
 
@@ -217,7 +218,7 @@ test("--expect does not say a skill runs when typed where the agent refuses a ty
   const home = scratch(t);
   skill(home, ".grok", "release-notes", RELEASE_NOTES, "user-invocable: false\n");
   const report = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "draft the release notes", { agent: "grok", expect: "release-notes" });
-  assert.deepEqual(report.expected?.reasons, ["Grok Build may not pick release-notes by itself"]);
+  assert.deepEqual(report.expected?.reasons, [`${agentName("grok")} may not pick release-notes by itself`]);
 });
 
 test("the extra trigger phrases each agent documents are compared, and another agent's are not", (t) => {

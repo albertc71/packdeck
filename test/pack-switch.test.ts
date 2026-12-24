@@ -63,6 +63,8 @@ test("packSwitch toggles installed:grok via settings, protects .system skills, a
   const dir = plainFolder("packdeck-pack-switch-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const homes = setupEnv(dir);
+  // Without the Grok Build desktop app, which reads Grok's folder too, only Grok's settings decide these skills.
+  for (const own of ["cursor", "cursor-system"]) fs.rmdirSync(path.join(dir, "skills", own));
   makeSkill(path.join(dir, "skills", "grok", "g-one"), "g-one");
   makeSkill(path.join(dir, "skills", "grok", "g-two"), "g-two");
   makeSkill(path.join(dir, "skills", "codex", "c-one"), "c-one");

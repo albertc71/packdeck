@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { packagedWorker } from "./code-contracts.ts";
 import { codeViews } from "./code-views.ts";
+import { agentName, isAgentNamed } from "./harness-registry.ts";
 import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
 import { unreadableDetail } from "./skills.ts";
@@ -1005,7 +1006,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     if (asJson) {
       emit(report);
     } else {
-      console.log(`Grok deduplication mode: ${report.grokMode}`);
+      console.log(`${agentName("grok")} deduplication mode: ${report.grokMode}`);
       console.log(`Active duplicates: ${report.activeDuplicates.length}`);
       console.log(`Shadowed overrides: ${report.shadowed.length}`);
       console.log(`Symlink aliases: ${report.symlinkAliases.length}`);
@@ -1033,7 +1034,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const filtered = agentFilter
         ? {
             ...report,
-            agents: report.agents.filter((a) => a.harness === agentFilter || a.short.toLowerCase() === agentFilter.toLowerCase()),
+            agents: report.agents.filter((a) => isAgentNamed(a.harness, agentFilter)),
           }
         : report;
       emit(filtered);

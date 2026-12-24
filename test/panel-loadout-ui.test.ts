@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { denyRead, readsEverything } from "./deny-read.ts";
+import { defaultHomes } from "../src/paths.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 
 test("Loadout view stays hidden behind a default-off Settings switch and renders per-agent cost, profile deltas, and workspace badges when enabled", async (t) => {
@@ -151,4 +152,35 @@ test("the matrix and the Loadout keep an agent whose folder cannot be opened and
   } finally {
     reopen();
   }
+});
+
+// The ask: every search finds the Grok Build apps by their old names too. Part of an agent's name is an ordinary search.
+test("Loadout lists all an agent loads for its whole name, old ones included, and filters for part of one", async (t) => {
+  const { doc, nav, type } = await setup(t, undefined, (dir) => {
+    for (const folder of [".claude/skills/code-review", ".claude/skills/release-notes"]) {
+      fs.mkdirSync(path.join(dir, folder), { recursive: true });
+      fs.writeFileSync(path.join(dir, folder, "SKILL.md"), `---\nname: ${path.basename(folder)}\ndescription: Helps with ${path.basename(folder)}.\n---\n`);
+    }
+    fs.mkdirSync(path.join(dir, ".cursor"), { recursive: true });
+    return { homes: defaultHomes(dir) };
+  });
+  nav("settings");
+  await waitForDom(doc, "the Loadout switch", () => doc.querySelector('[aria-label="Loadout view"]'));
+  doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
+  await waitForDom(doc, "Loadout in the sidebar", () => doc.querySelector('[data-focus-key="nav:loadout"]'));
+  nav("loadout");
+  const listed = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:skill:"]')].map((row) => row.getAttribute("data-testid")!.split(":")[2]).sort();
+  const search = async (words: string, names: string[]) => {
+    type(doc.querySelector<HTMLInputElement>('.loadout-view input[type="search"]')!, words);
+    await waitForDom(doc, `"${words}" lists ${names.join(" and ")}`, () => listed().join() === names.join());
+  };
+  for (const [agent, name] of [["claude", "Claude Code"], ["cursor", "Cursor"]]) {
+    await waitForDom(doc, `the ${agent} tab`, () => doc.querySelector(`[data-testid="loadout-agent-tab:${agent}"]`));
+    doc.querySelector<HTMLButtonElement>(`[data-testid="loadout-agent-tab:${agent}"]`)!.click();
+    await waitForDom(doc, `the ${agent} panel`, () => doc.querySelector(`[data-testid="loadout-agent-panel:${agent}"]`));
+    await search("", ["code-review", "release-notes"]);
+    await search("code", ["code-review"]);
+    await search(name.toLowerCase(), ["code-review", "release-notes"]);
+  }
+  await search("curs", []);
 });

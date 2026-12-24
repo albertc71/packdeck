@@ -5,6 +5,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { agentName } from "./harness-registry.ts";
 import { lineDiff, splitLines, type DiffRow } from "./line-diff.ts";
 import { insideRoot, resolveHarnessHomes } from "./paths.ts";
 import type { HarnessId, Homes } from "./types.ts";
@@ -494,7 +495,7 @@ export function scanInstructionsAndRules(homes: Homes): InstructionsDriftReport 
       id: "global:grok:AGENTS.md",
       fileName: "AGENTS.md",
       fullPath: path.join(resolved.grok, "AGENTS.md"),
-      loadedBy: [{ id: "grok", label: "Grok Build" }],
+      loadedBy: [{ id: "grok", label: agentName("grok") }],
     },
     {
       id: "global:gemini:GEMINI.md",
@@ -593,15 +594,14 @@ export function scanInstructionsAndRules(homes: Homes): InstructionsDriftReport 
     warnings,
   );
 
-  // Cursor has been renamed to Grok Build; credit Grok Build as primary reader alongside legacy Cursor.
   const cursorRules = collectRuleFiles(
     path.join(resolved.cursor, "rules"),
     {
       prefix: "cursor",
       extensions: [".mdc", ".md"],
       loadedBy: [
-        { id: "grok", label: "Grok Build", note: "reads .cursor/rules (Cursor renamed to Grok Build)" },
-        { id: "cursor", label: "Cursor (legacy)" },
+        { id: "grok", label: agentName("grok"), note: "reads .cursor/rules" },
+        { id: "cursor", label: agentName("cursor") },
       ],
       userHome,
       boundaries,
@@ -667,7 +667,7 @@ export function scanInstructionsAndRules(homes: Homes): InstructionsDriftReport 
   const weightMap = new Map<HarnessId, ToolInstructionWeight>([
     ["claude", { id: "claude", label: "Claude Code", fileCount: 0, globalCount: 0, ruleCount: 0, bytes: 0, estimatedTokens: 0 }],
     ["codex", { id: "codex", label: "Codex", fileCount: 0, globalCount: 0, ruleCount: 0, bytes: 0, estimatedTokens: 0 }],
-    ["grok", { id: "grok", label: "Grok Build", fileCount: 0, globalCount: 0, ruleCount: 0, bytes: 0, estimatedTokens: 0 }],
+    ["grok", { id: "grok", label: agentName("grok"), fileCount: 0, globalCount: 0, ruleCount: 0, bytes: 0, estimatedTokens: 0 }],
     ["antigravity", { id: "antigravity", label: "Antigravity", fileCount: 0, globalCount: 0, ruleCount: 0, bytes: 0, estimatedTokens: 0 }],
     ["copilot", { id: "copilot", label: "GitHub Copilot CLI", fileCount: 0, globalCount: 0, ruleCount: 0, bytes: 0, estimatedTokens: 0 }],
   ]);

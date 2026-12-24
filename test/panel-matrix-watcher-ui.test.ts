@@ -141,7 +141,7 @@ test("Coverage Matrix switches layouts, filters kinds/agents, opens Inspector, t
   doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
   await waitForDom(doc, "coverage matrix renders", () => doc.querySelector('[data-testid="coverage-matrix"]'));
 
-  // Detected agents appear; absent Cursor stays hidden until Show all agents is toggled
+  // Detected agents appear; the absent Grok Build desktop app stays hidden until Show all agents is toggled
   const colIds = () =>
     [...doc.querySelectorAll('[data-testid="coverage-matrix"] th[data-matrix-harness]')].map((el) =>
       el.getAttribute("data-matrix-harness"),

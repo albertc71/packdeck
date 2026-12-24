@@ -22,6 +22,9 @@ import { AGENT_PATH_REFUSED, profileAgentFile } from "./quarantine.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
+import { agentName } from "./harness-registry.ts";
+
+const GROK_NAME = agentName("grok");
 
 const active = (homes: Homes, spec: HarnessSpec) => !homes.inactiveAgents?.includes(spec.id);
 
@@ -351,7 +354,7 @@ export function apply(
         const left = undo();
         if (left) grok.notices.push(left);
       } catch (undoError) {
-        grok.notices.push(`Packdeck could not put back a Grok Build plugin folder: ${errorMessage(undoError)}`);
+        grok.notices.push(`Packdeck could not put back a ${GROK_NAME} plugin folder: ${errorMessage(undoError)}`);
       }
     }
     // What rollback could not put back is part of the failure, since no report follows it.
@@ -376,7 +379,7 @@ export function apply(
       const left = settle();
       if (left) grok.notices.push(left);
     } catch (settleError) {
-      grok.notices.push(`Packdeck could not remove a Grok Build plugin folder it set aside: ${errorMessage(settleError)}`);
+      grok.notices.push(`Packdeck could not remove a ${GROK_NAME} plugin folder it set aside: ${errorMessage(settleError)}`);
     }
   }
   if (changedPlugins.size) {
@@ -1206,11 +1209,11 @@ function packdeckFolder(text: string, keyPath: string[]): string | null {
 function foreignGrokFolder(options: ApplyOptions, state: StateFile, slug: string): string | null {
   const checked = grokPluginsFolder(options);
   // A route that cannot be read says nothing about the folder, so the setting stays as it is.
-  if ("refusal" in checked) return `Packdeck left ${slug} as Grok Build has it in config.toml: ${checked.refusal}`;
+  if ("refusal" in checked) return `Packdeck left ${slug} as ${GROK_NAME} has it in config.toml: ${checked.refusal}`;
   const dest = path.join(checked.folder, slug);
   if (!pathExists(dest)) return null;
   if (sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null)) return null;
-  return `Packdeck left ${slug} as Grok Build has it in config.toml: the folder at ${dest} is not one Packdeck published`;
+  return `Packdeck left ${slug} as ${GROK_NAME} has it in config.toml: the folder at ${dest} is not one Packdeck published`;
 }
 
 // Why restore writes nothing at the place Packdeck recorded for a settings file, or null when it can write there. A
@@ -2950,7 +2953,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
   const state = loadState(home);
   const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
   const checked = grokPluginsFolder(options);
-  if ("refusal" in checked) return [...left, `Packdeck left Grok Build's plugin folders as they are: ${checked.refusal}`];
+  if ("refusal" in checked) return [...left, `Packdeck left ${GROK_NAME}'s plugin folders as they are: ${checked.refusal}`];
   const gone = new Set(withheld.map((file) => path.resolve(file)));
   for (const profile of profiles) {
     const slug = pluginSlug(profile.name);
@@ -2958,7 +2961,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
     if (!profile.on || !(pathExists(dest) || gone.has(dest))) continue;
     const hash = verified.get(slug);
     if (hash === undefined) {
-      left.push(`Packdeck left the Grok Build folder for ${slug} as it is: its generated plugin was not verified as Packdeck's`);
+      left.push(`Packdeck left the ${GROK_NAME} folder for ${slug} as it is: its generated plugin was not verified as Packdeck's`);
       continue;
     }
     const refused = publishGrokPlugin(home, options, state, slug, changes, hash, grokOverrides.get(slug));
@@ -3278,7 +3281,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       const within = grokHomes.find((grokHome) => insideRoot(recorded, [grokHome]));
       // With no Grok home to anchor the route, a link higher up could lead anywhere, so the copy is named, not audited.
       if (within === undefined) {
-        if (!blockedByPlainFile(path.dirname(recorded)) && pathExists(recorded)) found.push({ id: `a Grok Build plugin copy in a home Packdeck cannot verify`, where: recorded, unverified: true });
+        if (!blockedByPlainFile(path.dirname(recorded)) && pathExists(recorded)) found.push({ id: `a ${GROK_NAME} plugin copy in a home Packdeck cannot verify`, where: recorded, unverified: true });
         continue;
       }
       if (there(recorded, within)) folders.push({ folder: recorded, reader: "grok", moved: false, grok: true });
@@ -3991,7 +3994,7 @@ function grokPluginsFolder(options: ApplyOptions): { folder: string } | { refusa
   const plugins = path.join(options.homes.grok, "plugins");
   const folder = resolvedPlace(plugins);
   if (folder === null) return { refusal: `${plugins} is a link that leads nowhere or cannot be read` };
-  if (!insideRoot(folder, [placeKey(options.homes.grok)])) return { refusal: `${plugins} is a link to ${folder}, outside Grok Build's own folder` };
+  if (!insideRoot(folder, [placeKey(options.homes.grok)])) return { refusal: `${plugins} is a link to ${folder}, outside ${GROK_NAME}'s own folder` };
   if (!insideRoot(folder, options.allowRoots.map(placeKey))) return { refusal: `${plugins} is a link to ${folder}, outside the folders Packdeck writes to` };
   // A missing folder is fine, but a file where a folder should be, in it or above it, is not a verified route.
   try {
@@ -4021,8 +4024,8 @@ export function grokPluginTargets(options: ApplyOptions, state: StateFile, profi
 // that very folder with those very contents.
 function assertGrokDest(options: ApplyOptions, dest: string, expect?: Custody): void {
   const checked = grokPluginsFolder(options);
-  if ("refusal" in checked || path.dirname(dest) !== checked.folder) throw new PackdeckError(`Grok Build's plugins folder changed while ${dest} was being switched`);
-  if (expect !== undefined && !sameCustody(antigravityCopy(dest), expect)) throw new PackdeckError(`${dest} changed while it was being switched for Grok Build`);
+  if ("refusal" in checked || path.dirname(dest) !== checked.folder) throw new PackdeckError(`${GROK_NAME}'s plugins folder changed while ${dest} was being switched`);
+  if (expect !== undefined && !sameCustody(antigravityCopy(dest), expect)) throw new PackdeckError(`${dest} changed while it was being switched for ${GROK_NAME}`);
 }
 
 // Grok Build prefers root plugin.json over .claude-plugin/plugin.json when both exist, so both manifests
@@ -4114,38 +4117,38 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
   const source = path.join(home, "generated", "marketplace", "plugins", slug);
   const grok: GrokProjection = { hash: createHash("sha256"), ...(overrides ? { overrides } : {}) };
   const sourceHash = wholeCopyHash(source, grok);
-  if (expectedHash !== undefined && sourceHash !== expectedHash) return `Packdeck did not publish ${slug} for Grok Build: its generated plugin changed after it was verified`;
-  if (sourceHash === null) return `Packdeck did not publish ${slug} for Grok Build: its generated plugin could not be read whole, or holds a link`;
+  if (expectedHash !== undefined && sourceHash !== expectedHash) return `Packdeck did not publish ${slug} for ${GROK_NAME}: its generated plugin changed after it was verified`;
+  if (sourceHash === null) return `Packdeck did not publish ${slug} for ${GROK_NAME}: its generated plugin could not be read whole, or holds a link`;
   const publishedHash = grok.hash.digest("hex");
   const checked = grokPluginsFolder(options);
-  if ("refusal" in checked) return `Packdeck did not publish ${slug} for Grok Build: ${checked.refusal}`;
+  if ("refusal" in checked) return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${checked.refusal}`;
   const folder = checked.folder;
   const dest = path.join(folder, slug);
   const key = copyKey(dest);
   let before: Custody | null = null;
   let observed: { digest: string; node: string | null } = { digest: "-", node: null };
   if (pathExists(dest)) {
-    if (pathIsLink(dest) || !fs.lstatSync(dest).isDirectory()) return `Grok Build has ${dest}, which is not a plain folder Packdeck made, so Packdeck left it and did not switch ${slug} for Grok Build`;
+    if (pathIsLink(dest) || !fs.lstatSync(dest).isDirectory()) return `${GROK_NAME} has ${dest}, which is not a plain folder Packdeck made, so Packdeck left it and did not switch ${slug} for ${GROK_NAME}`;
     before = antigravityCopy(dest);
     if (!sameCustody(before, state.grokPlugins?.[key] ?? null)) {
-      return `Grok Build already has a plugin at ${dest} that Packdeck did not publish, so Packdeck left it and did not switch ${slug} for Grok Build`;
+      return `${GROK_NAME} already has a plugin at ${dest} that Packdeck did not publish, so Packdeck left it and did not switch ${slug} for ${GROK_NAME}`;
     }
     // Read only once custody is established, so an outside folder is never read through; the write inside a set replaces only this.
     observed = { digest: writeDigest(dest), node: writeNode(dest) };
     if (before!.hash === publishedHash) return null;
   }
   if (!isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`);
-  if (!isFolder(options.homes.grok)) return `Packdeck did not publish ${slug} for Grok Build: ${options.homes.grok} is no longer a folder`;
+  if (!isFolder(options.homes.grok)) return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${options.homes.grok} is no longer a folder`;
   try {
     if (!isFolder(folder)) {
       if (pluginWriteActive()) {
-        if (!isFolder(path.dirname(folder))) return `Packdeck did not publish ${slug} for Grok Build: ${path.dirname(folder)} is no longer a folder`;
+        if (!isFolder(path.dirname(folder))) return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${path.dirname(folder)} is no longer a folder`;
         ensurePluginDirectory(folder);
       } else fs.mkdirSync(folder);
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !isFolder(folder)) {
-      return `Packdeck did not publish ${slug} for Grok Build: ${folder} cannot be made (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`;
+      return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${folder} cannot be made (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`;
     }
   }
   const stage = path.join(folder, `.${slug}.packdeck-${randomBytes(6).toString("hex")}`);
@@ -4157,7 +4160,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
   try {
     copyTreeInto(source, stage, grok);
     staged = antigravityCopy(stage);
-    if (!staged || staged.identity !== madeId || staged.hash !== publishedHash) throw new PackdeckError(`the copy of ${slug} for Grok Build did not match the generated plugin`);
+    if (!staged || staged.identity !== madeId || staged.hash !== publishedHash) throw new PackdeckError(`the copy of ${slug} for ${GROK_NAME} did not match the generated plugin`);
     assertGrokDest(options, dest, before ?? undefined);
     const previous = state.grokPlugins?.[key];
     let moved = false;
@@ -4217,7 +4220,7 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
   const key = copyKey(dest);
   const recorded = state.grokPlugins?.[key];
   if (!recorded) {
-    return pathExists(dest) ? { gone: false, notice: `Grok Build has ${dest}, which Packdeck did not publish, so Packdeck left it and did not change its setting` } : { gone: false };
+    return pathExists(dest) ? { gone: false, notice: `${GROK_NAME} has ${dest}, which Packdeck did not publish, so Packdeck left it and did not change its setting` } : { gone: false };
   }
   const forget = () => {
     const { [key]: _gone, ...rest } = state.grokPlugins ?? {};
@@ -4225,12 +4228,12 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
   };
   // Whether the folder is gone is only known on a route that has been checked, so that comes first.
   const checked = grokPluginsFolder(options);
-  if ("refusal" in checked || path.dirname(dest) !== checked.folder) return { gone: false, notice: `Packdeck left ${dest}: the folder holding it now leads outside Grok Build's own folder or the folders Packdeck writes to, or cannot be checked` };
+  if ("refusal" in checked || path.dirname(dest) !== checked.folder) return { gone: false, notice: `Packdeck left ${dest}: the folder holding it now leads outside ${GROK_NAME}'s own folder or the folders Packdeck writes to, or cannot be checked` };
   if (!pathExists(dest)) {
     forget();
     return { gone: true };
   }
-  if (!sameCustody(antigravityCopy(dest), recorded)) return { gone: false, notice: `Packdeck left ${dest} in Grok Build's plugins: it is no longer exactly what Packdeck published there` };
+  if (!sameCustody(antigravityCopy(dest), recorded)) return { gone: false, notice: `Packdeck left ${dest} in ${GROK_NAME}'s plugins: it is no longer exactly what Packdeck published there` };
   assertGrokDest(options, dest, recorded);
   if (changes && !isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`);
   if (changes && pluginWriteActive()) {
@@ -4286,7 +4289,7 @@ function syncGrokPlugins(
 ): { enabled: Map<string, boolean>; notices: string[] } {
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked) {
-    return { enabled: new Map(), notices: [`Packdeck left Grok Build's plugin folders as they are: ${checked.refusal}`] };
+    return { enabled: new Map(), notices: [`Packdeck left ${GROK_NAME}'s plugin folders as they are: ${checked.refusal}`] };
   }
   const notices: string[] = [];
   const slugs = new Set(profiles.map((profile) => pluginSlug(profile.name)));
@@ -4326,7 +4329,7 @@ function syncGrokPlugins(
     if (slugs.has(slug) || recordedSlugs.includes(slug)) continue;
     const dest = path.join(folder, slug);
     if (pathExists(dest)) {
-      notices.push(`Grok Build has ${dest}, which Packdeck did not publish, so Packdeck left it and did not change its setting`);
+      notices.push(`${GROK_NAME} has ${dest}, which Packdeck did not publish, so Packdeck left it and did not change its setting`);
       foreignSlugs.push(slug);
     }
   }
@@ -4537,11 +4540,11 @@ function grokSettings(
 function confirmGrokRestore(options: ApplyOptions, state: StateFile, slugs: string[]): void {
   if (slugs.length === 0) return;
   const checked = grokPluginsFolder(options);
-  if ("refusal" in checked) throw new PackdeckError(`Grok Build's plugins folder changed while its settings were being restored: ${checked.refusal}`);
+  if ("refusal" in checked) throw new PackdeckError(`${GROK_NAME}'s plugins folder changed while its settings were being restored: ${checked.refusal}`);
   for (const slug of new Set(slugs)) {
     const dest = path.join(checked.folder, slug);
     if (pathExists(dest) && !sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null)) {
-      throw new PackdeckError(`${dest} changed while Grok Build's settings were being restored, so they were not changed`);
+      throw new PackdeckError(`${dest} changed while ${GROK_NAME}'s settings were being restored, so they were not changed`);
     }
   }
 }
@@ -4549,11 +4552,11 @@ function confirmGrokRestore(options: ApplyOptions, state: StateFile, slugs: stri
 function confirmGrokFolders(options: ApplyOptions, state: StateFile, enabled: Map<string, boolean>): void {
   if (enabled.size === 0) return;
   const checked = grokPluginsFolder(options);
-  if ("refusal" in checked) throw new PackdeckError(`Grok Build's plugins folder changed while its settings were being written: ${checked.refusal}`);
+  if ("refusal" in checked) throw new PackdeckError(`${GROK_NAME}'s plugins folder changed while its settings were being written: ${checked.refusal}`);
   for (const [slug, on] of enabled) {
     const dest = path.join(checked.folder, slug);
     const ok = on ? sameCustody(antigravityCopy(dest), state.grokPlugins?.[copyKey(dest)] ?? null) : !pathExists(dest);
-    if (!ok) throw new PackdeckError(`${dest} changed while Grok Build's settings were being written, so they were not changed`);
+    if (!ok) throw new PackdeckError(`${dest} changed while ${GROK_NAME}'s settings were being written, so they were not changed`);
   }
 }
 
@@ -4620,7 +4623,7 @@ function writeAgentSettings(
   switched?: (settings: string, id: string) => void,
 ): { codexPlace: string; claudePlace: string } {
   const routed = routeSwitches(home, switches, packs, options.homes);
-  grok?.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for Grok Build: another skill with that name is in a folder Grok Build reads, and Grok Build's switch is by name`));
+  grok?.notices.push(...routed.grok.held.map((name) => `Packdeck did not switch ${name} off for ${GROK_NAME}: another skill with that name is in a folder ${GROK_NAME} reads, and ${GROK_NAME}'s switch is by name`));
   const selectedCodex = selectedSwitches && new Set(routeSwitches(home, selectedSwitches, packs, options.homes).codex.map(({ skillMd }) => skillMd));
 
   let codexPlace = "";
@@ -6252,7 +6255,7 @@ export function editGrokSubagentToggle(
     let changed = false;
     editOwned(home, state, file, writeOptions, (text, resolved) => {
       if (hasDottedTableConflict(text, ["subagents", "toggle"])) {
-        throw new PackdeckError("Grok Build config.toml defines [subagents.toggle] in a form Packdeck cannot safely edit; edit config.toml manually");
+        throw new PackdeckError(`${GROK_NAME} config.toml defines [subagents.toggle] in a form Packdeck cannot safely edit; edit config.toml manually`);
       }
       const header = "[subagents.toggle]";
       const section = "subagents.toggle";
