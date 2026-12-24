@@ -2,6 +2,7 @@
 // folder without it, and no message said so. Such a skill must load, or be named as left out. VISION.md: "When a file
 // cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -375,16 +376,29 @@ test("two copies of one text still answer to one name, and a confirmed profile s
 // skill's folder since the preview was confirmed, the tray's switch publishes the confirmed text while that is the skill's
 // text, and asks for the preview while the text is edited, gone or taken from another file. Every combination of the nine
 // ways to reach a SKILL.md with a plain or linked skill folder, confirmed while the skill is on and while it is off, beside
-// other skills whose linked files are closed.
+// other skills whose linked files are closed or have become a folder, which gains a file before each switch, or a pipe.
 test("a confirmed profile switches from the tray only while the text its skill's SKILL.md leads to is the confirmed one, wherever a switch has put the skill's folder", (t) => {
-  const { root, homes, put, text, skills } = linkedSkills(t, [false]);
+  const { root, homes, links, installed, put, text, skills } = linkedSkills(t, [false]);
   // Where a relative link would lead if it were followed from the place its folder is moved to.
   for (const { name } of skills) put(path.join(homes.packdeck, "dotfiles", `${name}.md`), text(name, 99));
   // Kimi Code reads Claude Code's folder and has no skill switch of its own, so switching a skill off moves its folder.
   fs.mkdirSync(homes.kimi!, { recursive: true });
+  const dotfiles = path.join(root, "dotfiles");
+  // Packdeck keeps a switched-off skill in its list whatever its link leads to.
+  const strays = links ? ["folder", ...(process.platform === "win32" ? [] : ["pipe"])].map((kind) => ({ kind, name: `stray-${kind}`, file: path.join(dotfiles, `stray-${kind}`) })) : [];
+  for (const { name, file } of strays) {
+    put(file, text(name, 0));
+    fs.mkdirSync(path.join(installed, name));
+    fs.symlinkSync(file, path.join(installed, name, "SKILL.md"), "file");
+  }
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   engine.scan();
-  const dotfiles = path.join(root, "dotfiles");
+  if (links) engine.toggleInstalledMany({ items: strays.map(({ name }) => ({ packId: "installed:claude", relativePath: name })), enabled: false });
+  for (const { kind, file } of strays) {
+    fs.rmSync(file);
+    if (kind === "folder") fs.mkdirSync(file);
+    else execFileSync("mkfifo", [file]);
+  }
   for (const { target, readable } of skills) if (!readable && target.startsWith(dotfiles + path.sep)) denyRead(target);
   const held = skills.filter(({ readable }) => readable);
   engine.createProfile("Daily");
@@ -407,6 +421,7 @@ test("a confirmed profile switches from the tray only while the text its skill's
     ["then switched on", () => switchThem(true)],
   ] as const) {
     act();
+    for (const { kind, file } of strays) if (kind === "folder") put(path.join(file, `${state}.md`), "Not a skill's text\n");
     assert.deepEqual(press(), confirmed, `${state}, nothing changed`);
     for (const { name, target } of held) {
       // A file inside a plain skill folder moves with it.
