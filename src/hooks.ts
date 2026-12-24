@@ -24,6 +24,7 @@ import {
   isGrokHookDisabled,
   loadedPlugins,
   normalizeHookEvent,
+  pluginHookIdentities,
   readGrokCompatState,
   readGrokDisabledHookNames,
   homeWrittenOut,
@@ -1547,17 +1548,26 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopen
   }
 }
 
+interface LoadedPackHooks {
+  loaded: Map<string, HarnessId[]>;
+  // Hooks in the copies Codex runs that no approved pack hook accounts for.
+  codexLeft: { slug: string; identity: CanonicalIdentity }[];
+}
+
 // The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
-// same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
-function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): Map<string, HarnessId[]> {
+// same words give the same text, so each text found is counted once, in the order the profile wrote its parts. The copy
+// Codex runs stays behind when an install fails, so it can also hold a hook whose pack has since changed or gone.
+function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): LoadedPackHooks {
   const loaded = new Map<string, HarnessId[]>();
-  if (hooks.size === 0) return loaded;
+  const codexLeft: LoadedPackHooks["codexLeft"] = [];
+  const profiles = loadProfiles(home);
+  if (hooks.size === 0 && !profiles.some((profile) => profile.on)) return { loaded, codexLeft };
   const json = (file: string): Record<string, unknown> => {
     const value = parseJsonOrJsonc(safeReadText(file) ?? "")?.value;
     return isRecord(value) ? value : {};
   };
-  for (const { harness, folder } of loadedPlugins(home, homes, loadProfiles(home)).plugins) {
+  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const uncounted = new Map<string, Map<string, string[]>>();
@@ -1593,12 +1603,15 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
       };
       if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), harness]);
     }
+    if (!installedInCodex) continue;
+    const left = Object.fromEntries([...eventsIn(config)].map(([event, groups]) => [event, groups.map((text) => JSON.parse(text))]));
+    codexLeft.push(...pluginHookIdentities(left, path.join(folder, config), folder).map((identity) => ({ slug, identity })));
   }
-  return loaded;
+  return { loaded, codexLeft };
 }
 
-// Returns each hook as its pack declares it and the agents that load each approved one.
-function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): { parts: Map<string, ExecPart>; loaded: Map<string, HarnessId[]> } {
+// Returns each hook as its pack declares it and what the agents load of them.
+function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
   const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
@@ -1691,7 +1704,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): { 
       }
     }
   }
-  return { parts: declared, loaded: loadedPackHooks(home, homes, approved) };
+  return { parts: declared, ...loadedPackHooks(home, homes, approved) };
 }
 
 function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): void {
@@ -1794,7 +1807,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded, codexLeft }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -1867,9 +1880,16 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
       return [reading, beside.filter((other) => other.id !== hook.id && sameContent(read(hook, reading), read(other, reading)))];
     }));
     const hookIds = [...new Set([...same.values()].flat().map((other) => other.id))];
+    const loadedFrom = (harness: HarnessId): string[] => {
+      const from = same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)).map((other) => other.rootId);
+      // A pack hook's own row already counts the copies that hold it.
+      if (harness !== "codex" || from.length > 0 || hook.sourceKind === "library") return from;
+      const held = codexLeft.find(({ identity }) => sameContent(read(hook, "everywhere"), identity));
+      return held ? [`Codex's copy of ${held.slug}`] : [];
+    };
     const alsoIn = (mine: HarnessId[]) => {
-      const found = mine.map((harness) => ({ harness, from: same.get(readingOf(harness))!.filter((other) => runsIn(other).includes(harness)) })).filter(({ from }) => from.length > 0);
-      return { harnesses: found.map(({ harness }) => harness), from: [...new Set(found.flatMap(({ from }) => from.map((other) => other.rootId)))].join(", ") };
+      const found = mine.map((harness) => ({ harness, from: loadedFrom(harness) })).filter(({ from }) => from.length > 0);
+      return { harnesses: found.map(({ harness }) => harness), from: [...new Set(found.flatMap(({ from }) => from))].join(", ") };
     };
     const running = runsIn(hook);
     const twice = alsoIn(running);
