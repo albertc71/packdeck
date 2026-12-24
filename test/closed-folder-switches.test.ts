@@ -11,7 +11,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
 import { loadProfiles, loadSwitches } from "../src/store.ts";
 import { agents, readJson, source, writeJson } from "./agent-commands.ts";
-import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
+import { agentFiles, agentFolders, closed, filesOf, inside, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { linearSpec } from "./mcp-translate-fixture.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -20,26 +20,6 @@ const skip = readsEverything || passesThrough;
 const folders = [".claude", ".agents", ".codex", ".grok", ".gemini", ".gemini/config", ".cursor", ".pi", ".pi/agent", ".copilot", ".kimi", ".kimi-code", ".config", ".config/agents", ".config/opencode"];
 // The folders not inside another one.
 const outer = folders.filter((folder) => !folders.some((other) => folder.startsWith(`${other}/`)));
-const inside = (folder: string, shut: string[]) => shut.some((other) => folder === other || folder.startsWith(`${other}/`));
-
-// Every file and link outside the closed folders: in the home folder, but for Packdeck's own, and in the plugins Packdeck
-// generates there for agents to load.
-function filesOf(home: string, shut: string[] = []): Map<string, string> {
-  const files = new Map<string, string>();
-  const walk = (at: string) => {
-    for (const entry of fs.readdirSync(path.join(home, at), { withFileTypes: true })) {
-      const name = path.posix.join(at, entry.name);
-      if (name === ".packdeck" || inside(name, shut)) continue;
-      if (entry.isDirectory()) walk(name);
-      else files.set(name, (entry.isSymbolicLink() ? `link to ${fs.readlinkSync(path.join(home, name))}` : fs.readFileSync(path.join(home, name), "utf8")).replaceAll(home, "~"));
-    }
-  };
-  walk("");
-  if (fs.existsSync(path.join(home, ".packdeck/generated/marketplace"))) walk(".packdeck/generated/marketplace");
-  return files;
-}
-// Restore leaves the plugins Packdeck generated in its own folder, where no agent is told to load them any more.
-const agentFiles = (home: string, shut?: string[]) => new Map([...filesOf(home, shut)].filter(([name]) => !name.startsWith(".packdeck/")));
 
 // Two library packs in a profile each, the first on, with a hook a person said yes to, and something of each kind Packdeck
 // takes out of an agent's folder and puts back on Restore. A third pack was switched off. The linked folders are kept in one folder of settings, as many
