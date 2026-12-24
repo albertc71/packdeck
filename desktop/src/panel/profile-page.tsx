@@ -11,7 +11,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
 import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded } from "./home-parts"
-import { count, isSkillMember, isWholePackMember, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile } from "./model"
+import { count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile } from "./model"
 import { acting, useDescription, usePanel } from "./panel-state"
 import { PanelSwitch, switchLabel } from "./parts"
 
@@ -195,11 +195,12 @@ function SkillRow({ name, packId, relativePath, studioKey, item, focusKey, clash
   const description = useDescription(packId, name, relativePath, studioKey)
   const { reached } = agentReach(agents)
   const isOn = Boolean(item?.isOn)
+  const kept = item?.installed && keptByLink(item.installed)
   return (
     <ItemRow name={name} detail={description} clash={clash} focusKey={focusKey} menu={menu} onOpen={() => actions.openReader(packId, name, relativePath, "rendered", undefined, studioKey)}>
       <span className="flex w-[90px] justify-end max-[560px]:hidden"><AgentStack agents={reached} off={off} has={has} /></span>
-      {item && (item.canToggle || !item.installed) ? (
-        <PanelSwitch size="md" checked={isOn} allowedOnly={off && isOn && !item.installed} label={switchLabel(`Turn ${isOn ? "off" : "on"} ${name}`, item.copies, item.packId, item.reach)} focusKey={`profile-skill-switch:${item.key}`} disabled={state.busy}
+      {item && (item.canToggle || !item.installed || kept) ? (
+        <PanelSwitch size="md" checked={isOn} allowedOnly={off && isOn && !item.installed} label={kept ? `Turn off ${name}. ${kept.detail}` : switchLabel(`Turn ${isOn ? "off" : "on"} ${name}`, item.copies, item.packId, item.reach)} focusKey={`profile-skill-switch:${item.key}`} disabled={state.busy}
           onChange={() => (item.installed ? actions.toggleInstalled(item.packId, item.installed.relativePath, !isOn) : actions.toggleSkill(item.packId, item.name, item.relativePath))} />
       ) : null}
     </ItemRow>
