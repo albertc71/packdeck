@@ -3,6 +3,7 @@
 // Every listed change is made to a real library and tried with every press, on the pressed profile and, for an
 // exclusive switch, on the other profile it would turn off.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -296,15 +297,16 @@ test("a confirmed profile switches from the tray only while each installed subag
 // Intent: a report that the tray switched a confirmed profile without its preview after an installed slash command file
 // it holds was edited, and failed before the first scan or on edits to unrelated skills.
 // desktop/README.md: a profile you confirmed in its preview, and whose files have not changed since, switches from the
-// tray without the window; a changed one opens its preview.
+// tray without the window; a changed one opens its preview. README.md: a saved profile keeps a switched-off slash
+// command while its moved file matches Packdeck's record.
 //
 // Bounded check of one rule on the real engine: a confirmed profile switches from the tray without its preview only
-// while each installed slash command it holds has its confirmed text (or stays unusable if confirmed while left out);
-// while one has another text, becomes unusable, or returns after being confirmed left out, the press asks for the
-// preview. Another command, skill or subagent beside them never brings the preview up. Covers every folder Packdeck
-// reads slash commands from (five agents), both top-level and nested, before and after the first scan, and together
-// with an installed subagent.
-test("a confirmed profile switches from the tray only while each installed slash command it holds has its confirmed text", (t) => {
+// while each installed slash command it holds has its confirmed text, wherever a switch has put its file (or stays
+// unusable if confirmed while left out); while one has another text, becomes unusable, or returns after being confirmed
+// left out, the press asks for the preview. Another command, skill or subagent beside them never brings the preview up.
+// Covers every folder Packdeck reads slash commands from (five agents), both top-level and nested, confirmed while on
+// and while off, before and after each switch, before and after the first scan, and together with an installed subagent.
+test("a confirmed profile switches from the tray only while each installed slash command it holds has its confirmed text, wherever a switch has put its file", (t) => {
   const root = scratchFolder(t, "packdeck-previews-commands-");
   const links = canLinkFiles(t, root);
   const homes = defaultHomes(root);
@@ -317,12 +319,27 @@ test("a confirmed profile switches from the tray only while each installed slash
     ["opencode", from.opencode, "commands"],
   ] as const;
   const held = roots.flatMap(([rootId, dir, folder]) => [
-    { key: `${rootId}-top.md`, name: `${rootId}-top`, own: path.join(dir, folder, `${rootId}-top.md`), id: `${rootId}:command:${rootId}-top.md`, nested: false },
-    { key: `team/${rootId}-nested.md`, name: `${rootId}-nested`, own: path.join(dir, folder, "team", `${rootId}-nested.md`), id: `${rootId}:command:team/${rootId}-nested.md`, nested: true },
+    {
+      key: `${rootId}-top.md`,
+      name: `${rootId}-top`,
+      own: path.join(dir, folder, `${rootId}-top.md`),
+      moved: path.join(homes.packdeck, "disabled", "commands", rootId, folder, `${rootId}-top.md`),
+      id: `${rootId}:command:${rootId}-top.md`,
+      nested: false,
+    },
+    {
+      key: `team/${rootId}-nested.md`,
+      name: `${rootId}-nested`,
+      own: path.join(dir, folder, "team", `${rootId}-nested.md`),
+      moved: path.join(homes.packdeck, "disabled", "commands", rootId, folder, "team", `${rootId}-nested.md`),
+      id: `${rootId}:command:team/${rootId}-nested.md`,
+      nested: true,
+    },
   ]);
   const text = (name: string, draft: number, summary = "Reviews a pull request", hook = "") =>
     `---\ndescription: ${summary}\n${hook}---\n\nCheck ${name}, draft ${draft}.\n`;
   const HOOK = "hooks:\n  PostToolUse:\n    - hooks:\n        - type: command\n          command: echo done\n";
+  const sha = (bytes: string) => createHash("sha256").update(bytes).digest("hex");
   const put = (file: string, bytes: string) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, bytes);
@@ -342,6 +359,10 @@ test("a confirmed profile switches from the tray only while each installed slash
   engine.createProfile("Daily");
   engine.addManyToProfile("Daily", held.map(({ id }) => ({ packId: "", kind: "command", memberId: id })));
   const confirm = () => engine.markProfilePreviewed("Daily", engine.profileScope("Daily"));
+  const switchThem = (enabled: boolean) => {
+    const res = engine.toggleCommandsMany(held.map(({ id }) => ({ id, enabled })));
+    assert.deepEqual(res.errors, [], `switch commands ${enabled ? "on" : "off"}`);
+  };
   const readPublished = () => {
     const folder = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "commands");
     if (!fs.existsSync(folder)) return {};
@@ -361,49 +382,82 @@ test("a confirmed profile switches from the tray only while each installed slash
     return readPublished();
   };
   const confirmed = Object.fromEntries(held.map(({ key, name }) => [key, text(name, 0)]));
+  const now = ({ own, moved }: (typeof held)[number]) => (fs.existsSync(own) ? own : moved);
+  const entitiesFile = path.join(homes.packdeck, "disabled", "entities.json");
+  const editEntityDigests = (updates: Record<string, string>) => {
+    const before = fs.readFileSync(entitiesFile, "utf8");
+    const entries = JSON.parse(before) as Array<{ entityKind: string; id: string; sha256?: string }>;
+    for (const entry of entries) {
+      if (entry.entityKind === "command" && Object.hasOwn(updates, entry.id)) entry.sha256 = updates[entry.id];
+    }
+    fs.writeFileSync(entitiesFile, JSON.stringify(entries, null, 2) + "\n");
+    return () => fs.writeFileSync(entitiesFile, before);
+  };
   const away = (file: string, instead?: () => void) => {
     fs.renameSync(file, `${file}.away`);
     instead?.();
     return () => { fs.rmSync(file, { recursive: true, force: true }); fs.renameSync(`${file}.away`, file); };
   };
-  const unusable = (cmd: (typeof held)[number]): Record<string, () => () => void> => ({
-    gone: () => away(cmd.own),
-    "switched off": () => { engine.toggleCommand(cmd.id, false); return () => { engine.toggleCommand(cmd.id, true); }; },
-    ...(readsEverything ? {} : { "that cannot be read": () => denyRead(cmd.own) }),
-    ...(!readsEverything && process.platform !== "win32" && cmd.nested ? { "in a closed folder": () => denyRead(path.dirname(cmd.own)) } : {}),
-    ...(links ? { "that is a link": () => away(cmd.own, () => fs.symlinkSync(other, cmd.own, "file")) } : {}),
+  const unusable = (cmd: (typeof held)[number], file: string): Record<string, () => () => void> => ({
+    gone: () => away(file),
+    ...(readsEverything ? {} : { "that cannot be read": () => denyRead(file) }),
+    ...(!readsEverything && process.platform !== "win32" && cmd.nested ? { "in a closed folder": () => denyRead(path.dirname(file)) } : {}),
+    ...(links ? { "that is a link": () => away(file, () => fs.symlinkSync(other, file, "file")) } : {}),
     ...(links && cmd.nested ? {
       "in a linked folder": () => {
-        const teamDir = path.dirname(cmd.own);
-        const mirror = path.join(linkedTeamDir, cmd.name);
-        put(path.join(mirror, path.basename(cmd.own)), text(cmd.name, 0));
+        const teamDir = path.dirname(file);
+        const mirror = path.join(linkedTeamDir, `${cmd.name}-${file === cmd.own ? "on" : "off"}`);
+        put(path.join(mirror, path.basename(file)), text(cmd.name, 0));
         fs.renameSync(teamDir, `${teamDir}.away`);
         fs.symlinkSync(mirror, teamDir, "dir");
         return () => { fs.rmSync(teamDir, { force: true }); fs.renameSync(`${teamDir}.away`, teamDir); };
       },
     } : {}),
-    "replaced by a folder": () => away(cmd.own, () => fs.mkdirSync(cmd.own)),
-    "over the size limit": () => away(cmd.own, () => { put(cmd.own, text("large", 0)); fs.truncateSync(cmd.own, SOURCE_LIMITS.bytes + 1); }),
+    "replaced by a folder": () => away(file, () => fs.mkdirSync(file)),
+    "over the size limit": () => away(file, () => { put(file, text("large", 0)); fs.truncateSync(file, SOURCE_LIMITS.bytes + 1); }),
   });
 
   for (const [state, act] of [
-    ["confirmed before the first scan", confirm],
+    ["confirmed while on", confirm],
     ["then scanned for the first time", () => engine.scan()],
-    ["then bystander skill deleted", () => fs.rmSync(skill, { recursive: true })],
+    ["then switched off", () => switchThem(false)],
+    ["confirmed while off", confirm],
+    ["then switched on", () => switchThem(true)],
   ] as const) {
     act();
     fs.appendFileSync(bystanderCommand, "Be brief.\n");
     fs.appendFileSync(bystanderAgent, "Be brief.\n");
-    if (fs.existsSync(path.join(skill, "SKILL.md"))) fs.appendFileSync(path.join(skill, "SKILL.md"), "Be brief.\n");
+    if (state === "then switched on") fs.rmSync(skill, { recursive: true });
+    else fs.appendFileSync(path.join(skill, "SKILL.md"), "Be brief.\n");
     assert.deepEqual(press(), confirmed, `${state}, nothing it holds changed`);
 
+    const off = state === "then switched off" || state === "confirmed while off";
     for (const cmd of held) {
-      const write = (bytes: string) => () => { fs.writeFileSync(cmd.own, bytes); return () => fs.writeFileSync(cmd.own, text(cmd.name, 0)); };
+      const file = now(cmd);
+      assert.equal(file === cmd.own, !off, `${cmd.key}, ${state}`);
+      const write = (bytes: string) => () => { fs.writeFileSync(file, bytes); return () => fs.writeFileSync(file, text(cmd.name, 0)); };
       const changes: Record<string, () => () => void> = {
         "body edited": write(text(cmd.name, 1)),
         "front matter edited": write(text(cmd.name, 0, "Reviews a pull request carefully")),
         "given a hook": write(text(cmd.name, 0, "Reviews a pull request", HOOK)),
-        ...unusable(cmd),
+        ...unusable(cmd, file),
+        ...(off ? {
+          "edited with record digest updated": () => {
+            const edited = text(cmd.name, 2);
+            fs.writeFileSync(file, edited);
+            const undoRecord = editEntityDigests({ [cmd.id]: sha(edited) });
+            return () => { undoRecord(); fs.writeFileSync(file, text(cmd.name, 0)); };
+          },
+          "record digest cleared": () => editEntityDigests({ [cmd.id]: "" }),
+          "written anew in its own folder": () => {
+            put(cmd.own, text(cmd.name, 3));
+            return () => { fs.rmSync(cmd.own); if (cmd.nested) fs.rmdirSync(path.dirname(cmd.own)); };
+          },
+          "old place taken by a folder": () => {
+            fs.mkdirSync(cmd.own, { recursive: true });
+            return () => { fs.rmdirSync(cmd.own); if (cmd.nested) fs.rmdirSync(path.dirname(cmd.own)); };
+          },
+        } : {}),
       };
       for (const [what, change] of Object.entries(changes)) {
         const undo = change();
@@ -413,11 +467,16 @@ test("a confirmed profile switches from the tray only while each installed slash
     }
 
     const [one, two] = held;
-    fs.writeFileSync(one.own, text(two.name, 0));
-    fs.writeFileSync(two.own, text(one.name, 0));
+    fs.writeFileSync(now(one), text(two.name, 0));
+    fs.writeFileSync(now(two), text(one.name, 0));
     assert.equal(press(), "asks for the preview", `${state}, two commands traded their texts`);
-    fs.writeFileSync(one.own, text(one.name, 0));
-    fs.writeFileSync(two.own, text(two.name, 0));
+    if (off) {
+      const undoSwapped = editEntityDigests({ [one.id]: sha(text(two.name, 0)), [two.id]: sha(text(one.name, 0)) });
+      assert.equal(press(), "asks for the preview", `${state}, two commands traded texts and record digests`);
+      undoSwapped();
+    }
+    fs.writeFileSync(now(one), text(one.name, 0));
+    fs.writeFileSync(now(two), text(two.name, 0));
     assert.deepEqual(press(), confirmed, `${state}, every command put back`);
   }
 
@@ -436,7 +495,7 @@ test("a confirmed profile switches from the tray only while each installed slash
   // Confirmed in a preview that names it as left out, a command without a usable file brings the preview up only once,
   // also when another reason to leave it out takes the first one's place.
   const { [nested.key]: left, ...others } = confirmed;
-  const nestedUnusable = unusable(nested);
+  const nestedUnusable = unusable(nested, nested.own);
   for (const [what, make] of Object.entries(nestedUnusable)) {
     const undo = make();
     confirm();
@@ -449,6 +508,24 @@ test("a confirmed profile switches from the tray only while each installed slash
     }
     assert.equal(press(), "asks for the preview", `a file ${what} is back with ${left}`);
   }
+
+  // Confirmed while switched off with an edited moved file (left out because its digest no longer matches the record):
+  // stays quiet across other left-out states, and asks again once the moved copy matches the record or the record matches it.
+  engine.toggleCommand(nested.id, false);
+  fs.writeFileSync(nested.moved, text(nested.name, 4));
+  confirm();
+  assert.deepEqual([press(), press()], [others, others], "confirmed while switched off with edited moved file");
+  fs.writeFileSync(nested.moved, text(nested.name, 5));
+  assert.deepEqual(press(), others, "switched off edited moved file changed to another unrecorded text stays left out");
+  const undoCleared = editEntityDigests({ [nested.id]: "" });
+  assert.deepEqual(press(), others, "switched off cleared record digest stays left out");
+  undoCleared();
+  const undoRecordMatch = editEntityDigests({ [nested.id]: sha(text(nested.name, 5)) });
+  assert.equal(press(), "asks for the preview", "switched off edited moved file now matches updated record");
+  undoRecordMatch();
+  fs.writeFileSync(nested.moved, text(nested.name, 0));
+  assert.equal(press(), "asks for the preview", "switched off moved file restored to recorded text");
+  engine.toggleCommand(nested.id, true);
 
   // Holding both an installed subagent and installed commands in one profile tracks both independently.
   const subagent = path.join(from.claude, "agents", "helper.md");
