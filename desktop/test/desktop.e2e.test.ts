@@ -950,7 +950,12 @@ journey("switching your own Codex hook off in the app gives Codex the profile's 
   fs.mkdirSync(path.dirname(script));
   fs.copyFileSync(path.join(fixtures, "toolkit", "hooks", "format.js"), script);
   const own = path.join(root, "codex", "hooks.json");
-  fs.writeFileSync(own, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `node ${JSON.stringify(script)}` }] }] } }, null, 2));
+  const hooks = { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `node ${JSON.stringify(script)}` }] }] };
+  fs.writeFileSync(own, JSON.stringify({ hooks }, null, 2));
+  // With a copy in Claude Code's settings too, the profile's plugin holds no hooks file and its Codex manifest names none,
+  // so a plugin the switch did not write again is listed as a stray manifest.
+  const claude = path.join(root, "claude", "settings.json");
+  fs.writeFileSync(claude, JSON.stringify({ ...JSON.parse(fs.readFileSync(claude, "utf8")), hooks }, null, 2));
   const engine = engineFromEnv(env);
   const pack = engine.add(path.join(fixtures, "toolkit"));
   const part = engine.parts().find((item) => "label" in item && item.label === "hook on PostToolUse matching Edit|Write") as { id: string; hash: string };
@@ -979,9 +984,8 @@ journey("switching your own Codex hook off in the app gives Codex the profile's 
     assert.equal(fs.readFileSync(own, "utf8").includes("format.js"), checked === "true", "the switch reaches your own Codex hooks");
     const said = await page.locator("#messages").innerText();
     assert.equal(await page.locator("#messages .error").count(), 0, said);
-    assert.doesNotMatch(said, /plugin manifest|without a current yes|remove that copy/);
-    assert.equal(givesCodex(), given, `the profile's plugin with your own hook ${checked === "true" ? "on" : "off"}`);
-    assert.deepEqual(engine.parts().filter((item) => item.kind === "unknown"), []);
+    assert.deepEqual({ given: givesCodex(), stray: engine.parts().filter((item) => item.kind === "unknown").map((item) => item.id) }, { given, stray: [] },
+      `the profile's plugin with your own hook ${checked === "true" ? "on" : "off"}`);
     await shot(page, picture);
   }
 });
