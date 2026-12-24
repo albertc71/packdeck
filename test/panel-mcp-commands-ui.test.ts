@@ -189,7 +189,7 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   assert.ok(notices.some((n) => n.includes("added by hand") || n.includes("could not restore MCP server claude-json-srv")));
   assert.equal(JSON.parse(fs.readFileSync(cjPath, "utf8")).mcpServers["claude-json-srv"].command, "hand-edited-cmd");
 
-  // Mount panel UI and exercise packdeck.parts, MCP tab, McpInspector Approve/Deny, Commands tab, Contents, and Ctrl+K
+  // The built panel: a profile's page, Tool servers, a server's yes and no in its panel, Commands and Ctrl+K
   const handlers = createPanelRequests(engine);
   const called: string[] = [];
   mount(async (name, input) => {
@@ -572,9 +572,9 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
   assert.equal(loadApprovals(env.packdeck).length, 0);
 });
 
-// VISION.md: a file Packdeck cannot read is left alone "and says so". An empty MCP section has no tab, so the tab has to
-// stay while it holds the only notice about the record of the servers Packdeck switched off.
-test("the MCP tab stays with no servers while its record cannot be read, and its notice names the failure", async (t) => {
+// VISION.md: a file Packdeck cannot read is left alone "and says so". A type the person has none of has no button, so
+// Tool servers has to stay while it holds the only notice about the record of the servers Packdeck switched off.
+test("the Tool servers button stays with no servers while its record cannot be read, and its notice names the failure", async (t) => {
   let record = "";
   const { doc, nav, button, refresh } = await setup(t, undefined, (dir) => {
     record = path.join(dir, "packdeck", "disabled-mcp.json");

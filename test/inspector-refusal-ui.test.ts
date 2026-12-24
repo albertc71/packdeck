@@ -126,8 +126,8 @@ test('a refused change keeps its reason to its own inspector and only until the 
   assert.deepEqual(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.members.map(m => m.skillName), ['blast-radius']);
 });
 
-// The defect: a copy that failed in the hook, subagent or MCP server inspector said so only on the page behind it, where
-// the inspector's backdrop blurs it, so the button seemed to do nothing.
+// The defect: a copy that failed in the open panel of a hook, subagent or tool server said so only on the page, outside
+// the panel, so the button seemed to do nothing.
 test('the hook, subagent and MCP server inspectors say when a copy from them failed', async t => {
   const { doc, button, inspect, press, alerts, end } = await open(t);
   const hook = '[data-focus-key^="hook-inspect:"]';
