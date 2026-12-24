@@ -14,7 +14,7 @@ import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, packParts, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
-import { discoverSkills, frontmatter, listSkillFiles } from "./skills.ts";
+import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
@@ -1500,12 +1500,12 @@ type SubagentReaders = Map<string, string[]>;
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
-// it is gone, and of each skill, skill's file or subagent left out because it could not be read, and the place in the
-// plugin of each such file of a skill it still holds.
+// it is gone, and of each skill, file or folder of a skill, subagent or command left out because it could not be read, and
+// the place in the plugin of each such file or folder of a skill it still holds.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; files: Set<string> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[] }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
   const notices: string[] = [];
   const leaveOut = (what: string, from: string, why: string) => {
     const line = `${profile.name}: left out ${what} from ${from}; ${why}`;
@@ -1643,7 +1643,10 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       });
     const whole = partSources.filter((entry) => entry.isWhole);
     for (const { pack, roots } of partSources) {
-      if (roots.unsearched.length > 0) notices.push(`${profile.name}: a plugin or part in ${pack.id} may be left out; Packdeck ${unsearchedFolders(roots.unsearched)}`);
+      if (roots.unsearched.length === 0) continue;
+      const line = `${profile.name}: a plugin or part in ${pack.id} may be left out; Packdeck ${unsearchedFolders(roots.unsearched)}`;
+      notices.push(line);
+      unread?.notices.push(line);
     }
     for (const { pack, isWhole, roots } of partSources) {
       for (const parts of roots) {
@@ -1758,10 +1761,11 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     };
     // Each skill's files that could not be read, by full path. A write that is not dry finds them only once it compares or
     // copies the files.
-    const unreadFiles: { skill: SkillRecord; failed: Map<string, unknown> }[] = [];
+    const unreadFiles: { skill: SkillRecord; failed: Map<string, unknown>; closed: Map<string, unknown> }[] = [];
     const leaveOutUnreadFiles = () => {
-      for (const { skill, failed } of unreadFiles) {
+      for (const { skill, failed, closed } of unreadFiles) {
         if (failed.size > 0) leaveOutUnread(`${failed.size === 1 ? "a file" : `${failed.size} files`} of the skill ${skill.name}`, skill.packId, failed);
+        if (closed.size > 0) leaveOutUnread(`${closed.has(skill.directory) ? "the files beside SKILL.md" : closed.size === 1 ? "a folder" : `${closed.size} folders`} of the skill ${skill.name}`, skill.packId, closed);
       }
     };
     // Each skill file is matched to its pack's reading of it, by full path.
@@ -1779,7 +1783,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const omitted = dedupe?.omitSkills.get(key);
       const harnesses = omitted?.size ? baseHarnesses.filter((harness) => !omitted.has(harness)) : baseHarnesses;
       if (harnesses.length === 0) return [];
-      const file = path.join(skill.directory, "SKILL.md");
+      const file = skillTextFile(skill);
       let bytes: Buffer;
       try {
         bytes = fs.readFileSync(file);
@@ -1804,22 +1808,22 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       // All agents can scan the conventional skills/ folder. A scoped copy must live outside it.
       const roots = harnesses.length === COPY_HARNESSES.length ? ["skills"] : harnesses.map(scopedSkillRoot);
       const links: string[] = [];
-      const files = dry ? [] : listSkillFiles(skill.directory, links);
+      const closed = new Map<string, unknown>();
+      const files = dry && !unread ? [] : listSkillFiles(skill.directory, links, (folder, error) => closed.set(folder, error));
       // The list passes over links, and a SKILL.md can be one. Its text was read above, through the link, and is what is written.
       if (!files.includes("SKILL.md")) files.push("SKILL.md");
       const leftOut = links.filter((link) => link !== "SKILL.md").sort();
       if (leftOut.length > 0) notices.push(`${profile.name}: left out ${leftOut.join(", ")} of the skill ${skill.name} from ${skill.packId}; ${leftOut.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`);
       const failed = new Map<string, unknown>();
-      unreadFiles.push({ skill, failed });
+      unreadFiles.push({ skill, failed, closed });
       // A dry write copies none of a skill's other files, so for Restore each is only opened, to find those to leave out.
-      for (const file of dry && unread ? listSkillFiles(skill.directory) : []) {
+      for (const file of dry ? files : []) {
         if (file === "SKILL.md") continue;
         const source = path.join(skill.directory, file);
         try {
           fs.closeSync(fs.openSync(source, OPEN_PLAIN));
         } catch (error) {
           failed.set(source, error);
-          for (const root of roots) unread!.files.add(`${root}/${skillLinkName(skill.name)}/${file}`);
         }
       }
       for (const root of roots) {
@@ -1834,6 +1838,10 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           const relativeName = `${folder}/${file.split(path.sep).join("/")}`;
           entries.push(file === "SKILL.md" ? { name: relativeName, bytes: text, mode: null } : { name: relativeName, from: path.join(skill.directory, file), unread: failed });
         }
+      }
+      for (const source of [...failed.keys(), ...closed.keys()]) {
+        const place = path.relative(skill.directory, source).split(path.sep).join("/");
+        for (const root of roots) unread?.places.push(path.posix.join(root, skillLinkName(skill.name), place));
       }
     }
     let sharedCommandSkills = false;
@@ -1853,15 +1861,27 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           taken[kind].set(key.toLowerCase(), pack.id);
           return true;
         };
+        const commandSelected = (part: { name: string; file: string }) => isWhole || selectedCommandMembers.some(
+          (member) =>
+            member.packId === pack.id &&
+            (member.memberId
+              ? member.memberId === libraryCommandId(pack.id, rootRel, part.file)
+              : member.memberName?.toLowerCase() === part.name.replace(/\.md$/i, "").toLowerCase()),
+        );
+        const agentSelected = (part: { name: string }, agentName: string) => isWhole || selectedAgentMembers.some(
+          (member) =>
+            member.packId === pack.id &&
+            (member.memberId === `library:${pack.id}:agent:${part.name}` ||
+              member.memberId === part.name ||
+              member.memberName?.toLowerCase() === agentName.toLowerCase()),
+        );
+        for (const part of parts.unread) {
+          const selected = part.kind === "command" ? commandSelected(part) : agentSelected(part, part.name.replace(/\.md$/i, ""));
+          if (selected) leaveOutUnread(`the ${part.kind === "command" ? "command" : "subagent"} ${part.name}`, pack.id, new Map([[path.join(parts.root, part.file), part.error]]));
+        }
         for (const found of parts.commands) {
-          const cmdName = found.name.replace(/\.md$/i, "");
+          if (!commandSelected(found)) continue;
           const cmdId = libraryCommandId(pack.id, rootRel, found.file);
-          const cmdSelected = isWhole || selectedCommandMembers.some(
-            (member) =>
-              member.packId === pack.id &&
-              (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
-          );
-          if (!cmdSelected) continue;
           const bytes = textFor(found, parts.root, found.bytes, `the command ${found.name}`, pack.id);
           if (!bytes) continue;
           const published = claim("command", found.name, `the command ${found.name}`);
@@ -1896,14 +1916,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         }
         for (const part of parts.agents) {
           const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
-          const selected = isWhole || selectedAgentMembers.some(
-            (member) =>
-              member.packId === pack.id &&
-              (member.memberId === `library:${pack.id}:agent:${part.name}` ||
-                member.memberId === part.name ||
-                member.memberName?.toLowerCase() === agentName.toLowerCase()),
-          );
-          if (!selected) continue;
+          if (!agentSelected(part, agentName)) continue;
           const bytes = textFor(part, parts.root, part.bytes, `the subagent ${part.name}`, pack.id, false);
           if (!bytes || !claim("agent", part.name, `the subagent ${part.name}`)) continue;
           const rendered = toolsAsList(bytes);
@@ -1926,7 +1939,12 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     }
     for (const member of selectedAgentMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
-      const resolved = homes ? profileAgentFile(home, homes, member.packId, member.relativePath, allowRoots) : { why: AGENT_PATH_REFUSED };
+      const blocked = new Map<string, unknown>();
+      const resolved = homes ? profileAgentFile(home, homes, member.packId, member.relativePath, allowRoots, (file, error) => blocked.set(file, error)) : { why: AGENT_PATH_REFUSED };
+      if (blocked.size > 0) {
+        leaveOutUnread(`the subagent ${member.memberName ?? member.relativePath}`, member.packId, blocked);
+        continue;
+      }
       if ("why" in resolved) {
         notices.push(`${profile.name}: left out the subagent ${member.memberName ?? member.relativePath}; ${resolved.why}`);
         continue;
@@ -1973,7 +1991,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     }
     for (const member of selectedCommandMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
-      const resolved = homes ? resolveInstalledCommandFile(homes, member.packId, member.relativePath, allowRoots) : null;
+      const what = `the command ${member.memberName ?? member.relativePath}`;
+      const blocked = new Map<string, unknown>();
+      const resolved = homes ? resolveInstalledCommandFile(homes, member.packId, member.relativePath, allowRoots, (file, error) => blocked.set(file, error)) : null;
+      if (blocked.size > 0) {
+        leaveOutUnread(what, member.packId, blocked);
+        continue;
+      }
       if (!resolved) {
         notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its path is outside allowed command folders, linked, or not a plain markdown file`);
         continue;
@@ -1986,8 +2010,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       let rawBytes: Buffer;
       try {
         rawBytes = readPlain(resolved.file, resolved.root, leaf, (fd) => fs.readFileSync(fd));
-      } catch {
-        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its file changed or could not be read safely`);
+      } catch (error) {
+        leaveOutUnread(what, member.packId, new Map([[resolved.file, error]]));
         continue;
       }
       const subRel = member.relativePath.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
@@ -2265,7 +2289,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   const target = new Map<string, Buffer>();
   const skillFolders = new Set<string>();
   const notices: string[] = [];
-  const unread = { notices, files: new Set<string>() };
+  const unread = { notices, places: [] as string[] };
   writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe, undefined, homes, undefined, unread);
   const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
   const seenFolder = folderOf(sight);
@@ -2332,10 +2356,10 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       }
     };
     // A skill's other files are kept as published while Packdeck still writes that skill for the profile, except one whose
-    // source it cannot read now, which the next switch would leave out too.
+    // source, or a folder it is in, cannot be read now, which the next switch would leave out too.
     const keeps = (file: string) => {
       const skill = /^((?:(?:claude|codex|antigravity|grok)-)?skills\/[^/]+)\/(.+)$/.exec(file);
-      return skill !== null && skill[2] !== "SKILL.md" && skillFolders.has(skill[1]) && !unread.files.has(file);
+      return skill !== null && skill[2] !== "SKILL.md" && skillFolders.has(skill[1]) && !unread.places.some((place) => file === place || file.startsWith(`${place}/`));
     };
     const remove: string[] = [];
     const replace = new Map<string, Buffer>();

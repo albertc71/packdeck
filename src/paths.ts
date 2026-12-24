@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { HARNESSES, configReadersOfRoot, readersOfRoot } from "./harness-registry.ts";
+import { isGone } from "./skills.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
 interface SkillRootSpec {
@@ -291,6 +292,7 @@ export function resolveInstalledCommandFile(
   packId: string,
   relativePath: string,
   allowRoots?: string[],
+  unread?: (file: string, error: unknown) => void,
 ): { file: string; root: string } | null {
   const spec = installedCommandRoots(homes).find((item) => item.packId === packId);
   if (!spec || !relativePath || path.isAbsolute(relativePath)) return null;
@@ -302,7 +304,7 @@ export function resolveInstalledCommandFile(
   const candidate = path.resolve(root, ...segments);
   if (!insideRoot(candidate, [root])) return null;
   if (allowRoots && !insideRoot(candidate, allowRoots)) return null;
-  const leaf = routeLeaf(candidate, root);
+  const leaf = routeLeaf(candidate, root, undefined, (error) => { if (!isGone(error)) unread?.(candidate, error); });
   if (!leaf || !leaf.isFile()) return null;
   return { file: candidate, root };
 }
@@ -339,10 +341,10 @@ export function reachedThroughLink(target: string, within: string): boolean {
 
 // The lstat of target's own leaf, taken by the same walk that finds no link on the way to it and in it: null when the
 // route holds a link or could not be checked. What is returned is the very observation that accepted the route.
-// watch, when given, is shown each folder or file the walk looks at, as it saw it.
+// watch, when given, is shown each folder or file the walk looks at, as it saw it, and failed the error that stopped it.
 export type RouteWatch = (place: string, stat: fs.BigIntStats | null) => void;
 
-export function routeLeaf(target: string, within: string, watch?: RouteWatch): fs.BigIntStats | null {
+export function routeLeaf(target: string, within: string, watch?: RouteWatch, failed?: (error: unknown) => void): fs.BigIntStats | null {
   const base = path.resolve(within);
   const full = path.resolve(target);
   // path.relative folds case on Windows even in a folder that tells case apart, and keeps it on a macOS volume
@@ -362,7 +364,8 @@ export function routeLeaf(target: string, within: string, watch?: RouteWatch): f
       leaf = fs.lstatSync(current, { bigint: true });
       watch?.(current, leaf);
       if (leaf.isSymbolicLink()) return null;
-    } catch {
+    } catch (error) {
+      failed?.(error);
       return null;
     }
   }

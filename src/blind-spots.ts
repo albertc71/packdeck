@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { whileShowing } from "./closed-folders.ts";
-import { computeLoadout, type AgentLoadout, type LoadoutEntry, type LoadoutWarning } from "./loadout.ts";
+import { computeLoadout, entryTextFile, type AgentLoadout, type LoadoutEntry, type LoadoutWarning } from "./loadout.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { createMcpAuditContext, redactMcpArgs, redactMcpUrl, scanMcpServers, type McpAuditContext } from "./mcp.ts";
@@ -193,7 +193,7 @@ function findClipping(agents: AgentLoadout[], contextWindowTokens: number | unde
     const sizes: Array<{ skill: string; chars: number }> = [];
     for (const entry of skillEntries(agent)) {
       if (!entry.activeOnSession) continue;
-      const text = skillFileText(entry.sourcePath);
+      const text = readHead(entryTextFile(entry), SKILL_MD_BYTES);
       if (text === null) continue;
       const matter = readFrontMatter(text);
       const disabled = matter.fields.get("disable-model-invocation");

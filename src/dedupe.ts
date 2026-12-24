@@ -13,10 +13,10 @@ import { buildInstalledInventory, normalizePath, type SettingsReader } from "./h
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { profileAgentFile } from "./quarantine.ts";
-import { discoverSkills } from "./skills.ts";
-import { isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills } from "./store.ts";
+import { discoverSkills, linksBefore } from "./skills.ts";
+import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills, readableQuarantine } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
-import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, SkillSwitch } from "./types.ts";
+import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
 export type DedupeKind = "skill" | "hook" | "agent";
 export type CopyHarness = (typeof COPY_HARNESSES)[number];
@@ -661,6 +661,8 @@ export function canonicalSkillIdentity(
   warnings: DedupeWarning[],
   harness?: HarnessId,
   baseRoot?: string,
+  // Where a link in a folder a switch moved led before it.
+  ledTo: (file: string) => string = (file) => file,
 ): CanonicalIdentity | null {
   let isSymlink = false;
   let symlinkTarget: string | undefined;
@@ -739,7 +741,7 @@ export function canonicalSkillIdentity(
         let target: string;
         let stat: fs.Stats;
         try {
-          target = fs.realpathSync(full);
+          target = fs.realpathSync(ledTo(full));
           stat = fs.statSync(target);
         } catch {
           pushWarningOnce(warnings, { code: "broken-symlink", harness, path: full, message: `${full} is a broken symbolic link` });
@@ -976,6 +978,14 @@ function pushWarningOnce(warnings: DedupeWarning[] | undefined, warning: DedupeW
   if (!warnings) return;
   if (warnings.some((existing) => existing.code === warning.code && existing.path === warning.path && existing.message === warning.message)) return;
   warnings.push(warning);
+}
+
+function switchedOffSkills(home: string, warnings: DedupeWarning[]): QuarantineEntry[] {
+  return readableQuarantine(home, (record, error) => pushWarningOnce(warnings, {
+    code: "unreadable-path",
+    path: record,
+    message: `${record} could not be read (${error.message}), so skills were compared as if Packdeck had moved none of their folders`,
+  }));
 }
 
 function lstatIf(target: string): fs.Stats | undefined {
@@ -1806,7 +1816,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         code: "unreadable-path",
         message: `Could not read all harness skill settings (${(error as Error).message}); deduplication checked discovered skill folders directly`,
       });
-      const quarantined = new Set(loadQuarantine(home).map((entry) => `${entry.packId}\0${entry.relativePath}`));
+      const quarantined = new Set(switchedOffSkills(home, warnings).map((entry) => `${entry.packId}\0${entry.relativePath}`));
       for (const skill of discoveredSkills) {
         const rel = skill.relativePath ?? path.basename(skill.directory);
         if (quarantined.has(`${skill.packId}\0${rel}`)) continue;
@@ -1980,6 +1990,7 @@ export function buildProfileItems(
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
+  const ledTo = linksBefore(switchedOffSkills(home, warnings));
 
   for (const rawProfile of profiles) {
     if (!includeInactive && !rawProfile.on) continue;
@@ -2006,7 +2017,7 @@ export function buildProfileItems(
         ? [...savedCopyHarnesses([...switches], skill.packId, skill.name)]
         : [...COPY_HARNESSES];
       if (harnesses.length === 0) continue;
-      const identity = canonicalSkillIdentity(skill.directory, warnings);
+      const identity = canonicalSkillIdentity(skill.directory, warnings, undefined, undefined, ledTo);
       if (!identity) continue;
       items.push({
         id: `profile:${slug}:skill:${skill.packId}:${skillLinkName(skill.name)}`,
