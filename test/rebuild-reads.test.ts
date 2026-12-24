@@ -11,6 +11,7 @@ import { createLiveWatcher, readsForWatchEnv } from "../desktop/src/file-watcher
 import { engineFromEnv } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { claudeServersDigest, type RebuildReads } from "../src/rebuild-reads.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const pack = path.join(import.meta.dirname, "fixtures", "matt");
@@ -268,7 +269,8 @@ const AT_ONCE = 40;
 for (const [layout, options] of Object.entries(LAYOUTS)) {
   test(`bounded check: each listed file and hook script made, edited, replaced and removed is reported, plain or linked: ${layout}`, async (t) => {
     const { home, list } = rich(t, options);
-    const files = [...list.files, ...list.scripts];
+    // Nobody has a plugin's manifest beside every agent's settings, which would take a folder each; they have their own test.
+    const files = [...list.files, ...list.scripts.filter((file) => path.basename(file) !== "plugin.json")];
     for (const file of files) fs.mkdirSync(path.dirname(file), { recursive: true });
     for (const folder of list.folders) fs.mkdirSync(folder, { recursive: true });
     const elsewhere = path.join(home, "dotfiles");
@@ -295,6 +297,7 @@ for (const [layout, options] of Object.entries(LAYOUTS)) {
     for (const [way, change] of Object.entries(ways)) await inBatches(change, way);
 
     // A person who keeps settings in a dotfiles folder links each one from its usual place.
+    if (!canLinkFiles(t, home)) return;
     const targets = new Map<string, string>();
     await inBatches((file) => {
       const target = path.join(elsewhere, `${made++}-${path.basename(file)}`);
@@ -312,27 +315,33 @@ for (const [layout, options] of Object.entries(LAYOUTS)) {
 // Rule: wherever the path of a hook's script, or of what a listed link leads to, begins to be missing, making each part of
 // it is reported, and so is the file made and edited in it. Every number of missing folders from 1 to 3 is tried for each
 // way the path can be named, with the folders made one at a time and all at once.
-const MISSING: Record<string, (home: string, file: string) => { report: string; command: string }> = {
+type Named = (home: string, file: string) => { report: string; command: string };
+const linkedScript: Named = (home, file) => {
+  const link = path.join(home, "own", "guard.mjs");
+  fs.mkdirSync(path.dirname(link));
+  fs.symlinkSync(file, link);
+  return { report: link, command: `node "${link}"` };
+};
+const linkedSettings: Named = (home, file) => {
+  const link = path.join(home, ".claude", "settings.local.json");
+  fs.symlinkSync(file, link);
+  return { report: link, command: "echo done" };
+};
+const linksFile = (name: Named) => name === linkedScript || name === linkedSettings;
+const MISSING: Record<string, Named> = {
   "a script": (_home, file) => ({ report: file, command: `node "${file}"` }),
-  "what a linked script leads to": (home, file) => {
-    const link = path.join(home, "own", "guard.mjs");
-    fs.mkdirSync(path.dirname(link));
-    fs.symlinkSync(file, link);
-    return { report: link, command: `node "${link}"` };
-  },
+  "what a linked script leads to": linkedScript,
   "a script in a linked folder": (home, file) => {
     const link = path.join(home, "own-checks");
     fs.symlinkSync(path.dirname(file), link, "junction");
     return { report: path.join(link, path.basename(file)), command: `node "${path.join(link, path.basename(file))}"` };
   },
-  "what linked settings lead to": (home, file) => {
-    const link = path.join(home, ".claude", "settings.local.json");
-    fs.symlinkSync(file, link);
-    return { report: link, command: "echo done" };
-  },
+  "what linked settings lead to": linkedSettings,
 };
+const NO_FILE_LINKS = "this account cannot make file links";
 for (const [what, name] of Object.entries(MISSING)) {
   test(`bounded check: ${what} is reported once made under 1 to 3 folders that were not there when watching began`, async (t) => {
+    if (linksFile(name) && !canLinkFiles(t, scratchFolder(t, "packdeck-links-"))) return t.skip(NO_FILE_LINKS);
     for (const depth of [1, 2, 3]) {
       for (const atOnce of [false, true]) {
         const home = scratchFolder(t, "packdeck-missing-");
@@ -369,6 +378,47 @@ for (const [what, name] of Object.entries(MISSING)) {
   });
 }
 
+// Rule: when a linked folder on the way to a hook's script, or to what a listed link leads to, is pointed at another folder
+// while the first one stays, that is reported, and so is an edit in the new folder. Every way the path can be named is
+// tried with the link first, in the middle and last on the way, and reached through another link.
+const RETARGETED: Record<string, Named> = {
+  "a script": (_home, file) => ({ report: file, command: `node "${file}"` }),
+  "a linked script": linkedScript,
+  "linked settings": linkedSettings,
+};
+for (const [what, name] of Object.entries(RETARGETED)) {
+  test(`bounded check: a linked folder on the way to ${what} counts when it is pointed elsewhere, and what is there then is followed`, async (t) => {
+    if (linksFile(name) && !canLinkFiles(t, scratchFolder(t, "packdeck-links-"))) return t.skip(NO_FILE_LINKS);
+    for (const below of [[], ["checks"], ["checks", "strict"]]) {
+      for (const through of [false, true]) {
+        const home = scratchFolder(t, "packdeck-retarget-");
+        liveIn(t, home);
+        const linkTo = (target: string, link: string) => fs.symlinkSync(target, link, "junction");
+        const inFolder = (folder: string) => path.join(home, folder, ...below, "guard.mjs");
+        for (const folder of ["old", "new"]) put(inFolder(folder), "{}");
+        fs.mkdirSync(path.join(home, ".claude"));
+        const link = path.join(home, "links", "current");
+        fs.mkdirSync(path.dirname(link));
+        linkTo(path.join(home, "old"), link);
+        if (through) linkTo(link, path.join(home, "own-link"));
+        const { report, command } = name(home, path.join(through ? path.join(home, "own-link") : link, ...below, "guard.mjs"));
+        put(path.join(home, ".claude", "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command }] }] } }));
+        const { watcher, reported, arrive } = watching(t, () => readsForWatchEnv({ HOME: home, USERPROFILE: home }), { refreshes: true });
+        watcher.start();
+        const label = `${below.length} folders below the link${through ? ", through another link" : ""}`;
+        fs.rmSync(link);
+        linkTo(path.join(home, "new"), link);
+        await arrive([report], `${label}, pointed elsewhere`);
+        await delay(8 * DEBOUNCE_MS);
+        reported.clear();
+        fs.writeFileSync(inFolder("new"), "{ }");
+        await arrive([report], `${label}, edited in the new folder`);
+        watcher.dispose();
+      }
+    }
+  });
+}
+
 // The open hook's screen finds a relative script beside the plugin that seems to hold the settings, and on Windows beside
 // the real settings file, where the hook list looks only beside the settings' own name.
 for (const how of ["settings in the hooks folder of a plugin", "settings that are a link"]) {
@@ -381,6 +431,7 @@ for (const how of ["settings in the hooks folder of a plugin", "settings that ar
     fs.mkdirSync(path.join(home, ".packdeck"), { recursive: true });
     for (const folder of [codex, path.join(codex, "hooks"), path.join(codex, "dotfiles")]) put(path.join(folder, "checks", "guard.mjs"), `// ${path.basename(folder)}\n`);
     if (how.endsWith("link")) {
+      if (!canLinkFiles(t, home)) return t.skip(NO_FILE_LINKS);
       put(path.join(codex, "dotfiles", "hooks.json"), hooks);
       fs.symlinkSync(path.join(codex, "dotfiles", "hooks.json"), path.join(codex, "hooks.json"));
     } else {
@@ -399,8 +450,68 @@ for (const how of ["settings in the hooks folder of a plugin", "settings that ar
   });
 }
 
+test("adding and removing the plugin manifest that decides which script the open hook's screen shows is reported, and the script then shown is followed", { skip: process.platform === "win32" && "Windows looks beside the settings file whatever manifests are there" }, async (t) => {
+  const home = scratchFolder(t, "packdeck-marker-");
+  liveIn(t, home);
+  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, PACKDECK_REGISTER_CLI: "0" };
+  const codex = path.join(home, ".codex");
+  const beside = path.join(codex, "hooks", "checks", "guard.mjs");
+  const inPlugin = path.join(codex, "checks", "guard.mjs");
+  for (const script of [beside, inPlugin]) put(script, "process.exit(0);\n");
+  put(path.join(codex, "hooks", "stop.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "node checks/guard.mjs" }] }] } }));
+  fs.mkdirSync(path.join(home, ".packdeck"));
+  const requests = createPanelRequests(engineFromEnv(env));
+  const shown = () => requests["packdeck.hooks.read"]({ id: requests["packdeck.hooks.list"]().find(({ command }) => command === "node checks/guard.mjs")!.id }).scriptPath;
+  const { watcher, reported, arrive } = watching(t, () => readsForWatchEnv(env), { refreshes: true });
+  watcher.start();
+  assert.equal(shown(), fs.realpathSync(beside));
+  const manifest = path.join(codex, ".claude-plugin", "plugin.json");
+  for (const [way, change, script] of [
+    ["added", () => put(manifest, JSON.stringify({ name: "guard" })), inPlugin],
+    ["removed", () => fs.rmSync(manifest), beside],
+  ] as const) {
+    change();
+    await arrive([manifest], `manifest ${way}`);
+    assert.equal(shown(), fs.realpathSync(script), `manifest ${way}`);
+    await delay(8 * DEBOUNCE_MS);
+    reported.clear();
+    fs.writeFileSync(script, `// edited once the manifest was ${way}\n`);
+    await arrive([script], `the script shown once the manifest was ${way}`);
+    await delay(8 * DEBOUNCE_MS);
+    reported.clear();
+  }
+});
+
+// Finding the scripts runs around every refresh.
+test("finding the scripts looks around a settings file only for a script named without a full path, and once for all its hooks", (t) => {
+  const home = scratchFolder(t, "packdeck-lookups-");
+  liveIn(t, home);
+  const settings = path.join(home, ".codex", "hooks.json");
+  const looked: string[] = [];
+  const note = (name: "existsSync" | "realpathSync", counts: (target: string) => boolean) => {
+    const real = fs[name] as (...args: unknown[]) => unknown;
+    t.mock.method(fs, name, (...args: unknown[]) => {
+      if (counts(String(args[0]))) looked.push(path.relative(home, String(args[0])));
+      return real(...args);
+    });
+  };
+  note("existsSync", (target) => path.basename(target) === "plugin.json" && target.startsWith(path.dirname(settings)));
+  note("realpathSync", (target) => target === settings);
+  const lookups = (commands: string[]) => {
+    put(settings, JSON.stringify({ hooks: { Stop: [{ hooks: commands.map((command) => ({ type: "command", command })) }] } }));
+    looked.length = 0;
+    readsForWatchEnv({ HOME: home, USERPROFILE: home });
+    return looked.map((file) => file.replaceAll(path.sep, "/"));
+  };
+  assert.deepEqual(lookups([1, 2, 3].map((n) => `node "${path.join(home, `guard-${n}.mjs`)}"`)), []);
+  assert.deepEqual(lookups([1, 2, 3].map((n) => `node checks/guard-${n}.mjs`)), process.platform === "win32"
+    ? [".codex/hooks.json"]
+    : [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"].map((name) => `.codex/${name}`));
+});
+
 test("when too few folders can be watched, what linked settings lead to is followed before any hook's script", async (t) => {
   const home = scratchFolder(t, "packdeck-few-");
+  if (!canLinkFiles(t, home)) return t.skip(NO_FILE_LINKS);
   const settings = path.join(home, ".claude", "settings.json");
   const target = path.join(home, "dotfiles", "settings.json");
   put(target, "{}");
@@ -477,13 +588,14 @@ test("bounded check: .claude.json counts only by its tool servers, the person's 
     { group: "broken", text: "{\"mcpServers\": {" },
   ];
   const target = path.join(path.dirname(file), "dotfiles.json");
+  const tried = canLinkFiles(t, path.dirname(file)) ? contents : contents.filter(({ linked }) => !linked);
   const write = ({ text, linked }: (typeof contents)[number]) => {
     fs.rmSync(file, { force: true });
     if (text !== null) fs.writeFileSync(linked ? target : file, text);
     if (linked) fs.symlinkSync(target, file);
   };
-  for (const before of contents) {
-    for (const after of contents) {
+  for (const before of tried) {
+    for (const after of tried) {
       write(before);
       let poll = () => {};
       let reports = 0;

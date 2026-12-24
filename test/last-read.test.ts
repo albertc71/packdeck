@@ -15,20 +15,21 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { rebuildReads, type RebuildReads } from "../src/rebuild-reads.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const posix = process.platform !== "win32";
 // The superuser reads a file whatever its mode says.
 const refusable = posix && process.getuid?.() !== 0;
 
-type State = { name: string; plain: boolean; make: (file: string, dir: string) => void };
+type State = { name: string; plain: boolean; link?: true; make: (file: string, dir: string) => void };
 const STATES: State[] = [
   { name: "absent", plain: false, make: () => {} },
   { name: "one content", plain: true, make: (file) => fs.writeFileSync(file, "[\"tdd\"]\n") },
   { name: "another content of the same length", plain: true, make: (file) => fs.writeFileSync(file, "[\"doc\"]\n") },
   ...(posix ? [{ name: "one content with another mode", plain: true, make: (file: string) => { fs.writeFileSync(file, "[\"tdd\"]\n"); fs.chmodSync(file, 0o600); } }] : []),
   ...(refusable ? [{ name: "a file that cannot be read", plain: false, make: (file: string) => { fs.writeFileSync(file, "[\"tdd\"]\n"); fs.chmodSync(file, 0o000); } }] : []),
-  { name: "a link to one content", plain: false, make: (file, dir) => { fs.writeFileSync(path.join(dir, "elsewhere.json"), "[\"tdd\"]\n"); fs.symlinkSync(path.join(dir, "elsewhere.json"), file); } },
+  { name: "a link to one content", plain: false, link: true, make: (file, dir) => { fs.writeFileSync(path.join(dir, "elsewhere.json"), "[\"tdd\"]\n"); fs.symlinkSync(path.join(dir, "elsewhere.json"), file); } },
   { name: "a folder", plain: false, make: (file) => fs.mkdirSync(file) },
 ];
 
@@ -50,8 +51,9 @@ test("bounded check: a refresh is skipped only when all that changed is what the
   ];
   fs.writeFileSync(path.join(dir, "other.json"), "{}");
   let cases = 0;
-  for (const before of STATES) {
-    for (const after of STATES) {
+  const states = canLinkFiles(t, dir) ? STATES : STATES.filter(({ link }) => !link);
+  for (const before of states) {
+    for (const after of states) {
       for (const { name, paths, known } of company) {
         fs.rmSync(file, { recursive: true, force: true });
         before.make(file, dir);
@@ -68,7 +70,7 @@ test("bounded check: a refresh is skipped only when all that changed is what the
       }
     }
   }
-  assert.equal(cases, STATES.length ** 2 * company.length);
+  assert.equal(cases, states.length ** 2 * company.length);
   t.diagnostic(`${cases} cases`);
 });
 
