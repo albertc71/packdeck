@@ -7,8 +7,7 @@
 //   back once the record is right.
 // Bound: a record of a subagent, a slash command and a linked subagent as Packdeck saves it, with each value of an entry
 //   swapped for every other kind of JSON value and each field left out; the whole file swapped the same way; texts that
-//   are no JSON; and a file that cannot be read. A file holding null has nothing saved in it and is no damage, as for
-//   profiles.json and state.json.
+//   are no JSON; and a file that cannot be read.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -76,7 +75,7 @@ test("bounded check: Restore puts the agents' settings back beside a record of s
   };
   const texts: Array<[what: string, text: string, wrong: string]> = [
     ...["", "[", saved.slice(0, -3), `<<<<<<< HEAD\n${saved}=======\n[]\n>>>>>>> laptop\n`].map((text): [string, string, string] => [`not JSON: ${text.slice(0, 20)}`, text, notJson]),
-    ...except("a list", "null").map(([kind, value]): [string, string, string] => [`the file is ${kind}`, JSON.stringify(value), notList]),
+    ...except("a list").map(([kind, value]): [string, string, string] => [`the file is ${kind}`, JSON.stringify(value), notList]),
     ...except("an object").map(([kind, value]): [string, string, string] => [`an entry is ${kind}`, JSON.stringify([...JSON.parse(saved), value]), notList]),
   ];
   for (const [what, text, wrong] of texts) {

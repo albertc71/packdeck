@@ -928,10 +928,11 @@ export function saveQuarantine(home: string, entries: QuarantineEntry[]): void {
   atomicWrite(path.join(dir, "manifest.json"), JSON.stringify(entries, null, 2) + "\n");
 }
 
-// An entry with a wrong field passes, so that one does not stop every switch and list; Restore looks into each.
+// An entry with a wrong field passes, so that one does not stop every switch and list; Restore looks into each. Null is
+// refused: Packdeck removes this file once nothing is switched off, so a file holding null has lost its entries.
 export function loadEntityQuarantine(home: string): EntityQuarantineEntry[] {
   const isEntries = (value: unknown): value is EntityQuarantineEntry[] => isListOf(isObject)(value);
-  return parseSaved(SWITCHED_OFF_FILES, readText(path.join(home, SWITCHED_OFF_FILES)), orNull(isEntries), "a list of switched-off files", FIX_OR_PUT_BACK) ?? [];
+  return parseSaved(SWITCHED_OFF_FILES, readText(path.join(home, SWITCHED_OFF_FILES)), isEntries, "a list of switched-off files", FIX_OR_PUT_BACK) ?? [];
 }
 
 // For Restore: the entries it can put back, and what is wrong with the record when it does not hold them all.
