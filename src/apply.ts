@@ -5855,6 +5855,11 @@ function routeSwitches(home: string, switches: SkillSwitch[], packs: PackRecord[
     const library = !sw.packId.startsWith("installed:");
     const targets: HarnessId[] = sw.harness ? (allowed.includes(sw.harness) ? [sw.harness] : []) : allowed;
     const records = (pack?.skills ?? []).filter((item) => item.name === sw.name && (!sw.relativePath || item.relativePath === sw.relativePath));
+    // A scan lists a folder only under the first path it meets, so a link that this same switch put back can leave a skill
+    // switched on with it out of the list. The setting that keeps it off still names its own path.
+    if (pack && !library && sw.enabled && sw.relativePath && !pack.skills.some((item) => item.relativePath === sw.relativePath)) {
+      records.push({ packId: sw.packId, name: sw.name, author: pack.author, relativePath: sw.relativePath, directory: path.join(pack.source, sw.relativePath) });
+    }
 
     if (targets.includes("claude")) {
       const prev = claudeStates.get(sw.name);
