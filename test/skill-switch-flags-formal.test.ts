@@ -8,6 +8,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { homesFromEnv } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -47,8 +49,9 @@ function setup(t: TestContext) {
     .map((entry) => path.join(entry.parentPath, entry.name)).sort()
     .map((file) => [path.relative(home, file), fs.lstatSync(file).isFile() ? fs.readFileSync(file, "utf8") : null]);
   const read = (file: string) => fs.existsSync(path.join(home, file)) ? fs.readFileSync(path.join(home, file), "utf8") : "";
-  // What each agent's own settings switch off: Codex by folder, Grok Build by name.
+  // What each agent's own settings switch off: Codex by folder, Claude Code and Grok Build by name.
   const off = () => ({
+    claude: Object.entries(JSON.parse(read(".claude/settings.json") || "{}").skillOverrides ?? {}).filter(([, value]) => value === "off").map(([name]) => name).sort(),
     codex: [...read(".codex/config.toml").matchAll(/^path = '(.*)'\nenabled = false$/gm)]
       .map((match) => path.relative(home, path.dirname(match[1])).replaceAll("\\", "/")).sort(),
     grok: [...(/^disabled = \[(.*)\]$/m.exec(read(".grok/config.toml"))?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((match) => match[1]).sort(),
@@ -124,9 +127,9 @@ test("packdeck skill switches the skills, agents, pack and folder its own flags 
   for (const [line, expected] of forms) {
     const result = await packdeck(...line.split(" "));
     assert.equal(result.status, 0, `${line}: ${result.stderr}`);
-    assert.deepEqual(off(), expected, line);
+    assert.deepEqual(off(), { claude: [], ...expected }, line);
     assert.equal((await packdeck(...everything)).status, 0);
-    assert.deepEqual(off(), { codex: [], grok: [] }, `on again after ${line}`);
+    assert.deepEqual(off(), { claude: [], codex: [], grok: [] }, `on again after ${line}`);
   }
 });
 
@@ -138,23 +141,31 @@ const COPIES = [
   { name: "review", pack: "installed:codex", at: "review", folder: ".codex/skills/review", readers: ["codex"] },
   { name: "deploy", pack: "installed:codex", at: "deploy", folder: ".codex/skills/deploy", readers: ["codex"] },
   // In the library: switched only when it is the one name given, and not with --harness all.
-  { name: "libby", pack: "team-pack", at: undefined, folder: undefined, readers: ["claude", "codex", "grok"] },
+  { name: "libby", pack: "team-pack", at: undefined, folder: ".packdeck/library/team-pack/files/skills/libby", readers: ["claude", "codex", "grok"] },
 ];
-// Agents a switch cannot be for, with how the refusal names each: mistyped, without a folder, switched off in Plugins.
+// Agents a switch cannot be for, with how the refusal names each: mistyped, one Packdeck switches only MCP servers for,
+// removed from Plugins, without a folder, switched off in Plugins.
 const NO_SWITCH: Record<string, RegExp> = {
   codx: / is called codx; agents here: claude, codex, grok$/,
+  "gemini-cli": / is called gemini-cli; agents here: claude, codex, grok$/,
+  opencode: / is called opencode; agents here: claude, codex, grok$/,
   pi: /^Packdeck found no Pi folder on this computer/,
   kimi: /^agent:kimi is switched off in Plugins$/,
 };
 
 // Bounded check of one rule: packdeck skill on or off exits 0 only when every name it is given picks out a skill it can
-// switch, in the pack and folder and for the agent it names, and then it switches each. Otherwise it names each one that
-// does not, or the agent, and nothing on disk changes. Every line of one or two names is run, in every order.
+// switch, in the pack and folder and for the agent it names, and then it switches each and nothing else. Otherwise it
+// names each one that does not, or the agent, and nothing on disk changes. Every line of one or two names is run, in
+// every order.
 test("packdeck skill on or off names every name or agent that matches nothing and then changes nothing", async (t) => {
   const { home, packdeck, files, off, skill } = setup(t);
   skill(".codex/skills/deploy");
   skill("team-pack/skills/libby");
-  for (const words of [["scan"], ["add", path.join(home, "team-pack")], ["plugins", "off", "agent:kimi"]]) {
+  fs.mkdirSync(path.join(home, ".gemini"));
+  fs.writeFileSync(path.join(home, ".gemini/settings.json"), "{}\n");
+  const removal = path.join(home, "removal.json");
+  fs.writeFileSync(removal, JSON.stringify({ operations: [{ op: "remove", id: "agent:opencode" }] }));
+  for (const words of [["scan"], ["add", path.join(home, "team-pack")], ["plugins", "off", "agent:kimi"], ["plugins", "apply", removal]]) {
     const result = await packdeck(...words);
     assert.equal(result.status, 0, `${words.join(" ")}: ${result.stderr}`);
   }
@@ -172,7 +183,7 @@ test("packdeck skill on or off names every name or agent that matches nothing an
     const said = `packdeck ${words.join(" ")}`;
     const agent = harness === "all" ? undefined : harness;
     const alone = line.length === 1 && harness !== "all";
-    const copies = COPIES.filter((copy) => line.includes(copy.name) && (copy.folder || alone)
+    const copies = COPIES.filter((copy) => line.includes(copy.name) && (copy.pack !== "team-pack" || alone)
       && (!agent || copy.readers.includes(agent)) && (!pack || copy.pack === pack) && (!at || copy.at === at));
     const passed = [...new Set(line)].filter((name) => !copies.some((copy) => copy.name === name));
     const before = files();
@@ -184,18 +195,16 @@ test("packdeck skill on or off names every name or agent that matches nothing an
       assert.deepEqual([...new Set(line)].filter((name) => named.includes(name)), passed, `${said}: ${result.stderr}`);
     } else {
       assert.equal(result.status, 0, `${said}: ${result.stderr}`);
-      const now = off();
-      for (const { name, folder, readers } of copies) {
-        if (folder && agent !== "grok") assert.equal(now.codex.includes(folder), which === "off", `${said}: ${folder} for Codex`);
-        if (agent !== "codex" && readers.includes("grok")) assert.equal(now.grok.includes(name), which === "off", `${said}: ${name} for Grok Build`);
-      }
+      const switched = (reader: string, as: "name" | "folder") => which === "on" || (agent && agent !== reader) ? []
+        : [...new Set(copies.filter((copy) => copy.readers.includes(reader)).map((copy) => copy[as]))].sort();
+      assert.deepEqual(off(), { claude: switched("claude", "name"), codex: switched("codex", "folder"), grok: switched("grok", "name") }, said);
       continue;
     }
     assert.equal(result.status, 1, said);
     assert.equal(result.stdout, "", said);
     assert.deepEqual(files(), before, said);
   }
-  assert.equal(run, (5 + 25) * (4 * 3 + 3) * 2);
+  assert.equal(run, (5 + 25) * (4 * 3 + 5) * 2);
 });
 
 test("packdeck skill names a flag typed with a long dash, an agent beside one name, and a name left empty", async (t) => {
@@ -204,13 +213,23 @@ test("packdeck skill names a flag typed with a long dash, an agent beside one na
   const before = files();
   for (const [words, said] of [
     [["tidy", "—harness", "codex"], "no skill —harness; no skill codex; nothing was switched"],
-    [["tidy", "--harness", "Codex"], "no agent Packdeck can switch for is called Codex; agents here: claude, codex, grok"],
+    [["tidy", "--harness", "Codex"], "no agent Packdeck can switch skills for is called Codex; agents here: claude, codex, grok"],
     [["tidy", ""], "skill needs a name"],
   ] as Array<[string[], string]>) {
     const result = await packdeck("skill", "off", ...words);
     assert.equal(result.stderr, said);
     assert.equal(result.status, 1, said);
   }
+  assert.deepEqual(files(), before);
+});
+
+// The command always gives a name, so the engine is asked directly, as code that uses it can ask.
+test("the engine refuses a switch by name that is given no names, and records nothing", async (t) => {
+  const { home, packdeck, files } = setup(t);
+  assert.equal((await packdeck("scan")).status, 0);
+  const engine = openEngine({ home: path.join(home, ".packdeck"), homes: homesFromEnv(process.env), allowRoots: [], registerWithCli: false });
+  const before = files();
+  for (const enabled of [false, true]) assert.throws(() => engine.toggleInstalledMany({ names: [], enabled }), /^PackdeckError: skill needs a name$/);
   assert.deepEqual(files(), before);
 });
 
