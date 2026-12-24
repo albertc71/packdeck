@@ -156,12 +156,12 @@ test("a swap that puts a skill back is still refused, with nothing changed, when
   }
 });
 
-// A scan lists a folder once, under whichever of its names the disk gives first, so either name can be the one listed.
+// A scan lists a folder once, under the first of its names, so putting one back can hide the other or be hidden by it.
 test("a swap applies when the skill it puts back and a link beside it are one folder", (t) => {
-  for (const linkedLater of [false, true]) for (const swap of ordersOf(["remove Kimi", "add Orbit"])) {
+  for (const linkName of ["a-link", "notes"]) for (const linkedLater of [false, true]) for (const swap of ordersOf(["remove Kimi", "add Orbit"])) {
     const { engine, skills, steps, switchOff } = setup(t, FOLDERS["Claude Code's"]);
     write(path.join(skills, "changelog"), "changelog");
-    const link = () => linkTo(path.join(skills, "changelog"), path.join(skills, "notes"));
+    const link = () => linkTo(path.join(skills, "changelog"), path.join(skills, linkName));
     if (!linkedLater) link();
     const listed = () => {
       engine.scan();
@@ -172,6 +172,6 @@ test("a swap applies when the skill it puts back and a link beside it are one fo
     if (linkedLater) link();
     const set = { operations: swap.map((step) => steps[step]) };
     engine.plugins.apply(set, engine.plugins.check(set).digest);
-    assert.deepEqual(listed(), ["changelog"], `${linkedLater ? "linked while it was away" : "linked before"}: ${swap.join(", ")}`);
+    assert.deepEqual(listed(), ["changelog"], `${linkName} ${linkedLater ? "linked while it was away" : "linked before"}: ${swap.join(", ")}`);
   }
 });
