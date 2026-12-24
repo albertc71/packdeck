@@ -222,6 +222,13 @@ for (const { name, field, damaged, readable } of both) {
     const goes: Record<string, () => void> = ledger ? {
       ...needNeither,
       "an agent's hook off": () => { engine.toggleHook(remind, false); assert.ok(!inSettings("npm run remind")); },
+      "a command that a profile holds": () => {
+        engine.addToProfile("Review", "", undefined, undefined, { kind: "command", memberId: command.id });
+        const { effects } = engine.toggleCommand(command.id, false);
+        assert.ok(!fs.existsSync(path.join(homes.claude, "commands", "ship.md")));
+        assert.ok(effects.includes(`The switch went through, but Packdeck could not write the saved profiles again: ${damaged.at(-1)![2]}`), effects.join("\n"));
+        engine.toggleCommand(command.id, true);
+      },
       "several of an agent's hooks at once": () => { engine.toggleHooksMany([{ id: remind, enabled: true }, { id: lint, enabled: true }]); assert.ok(inSettings("npm run remind") && inSettings("npm run lint")); },
     } : {
       ...needNeither,
