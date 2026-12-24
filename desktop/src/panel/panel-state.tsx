@@ -1020,7 +1020,7 @@ function usePanelState() {
           ? counts.shadowed > 0
             ? `Deduplication applied. Zero active duplicates remain; ${count(counts.shadowed, "manual on-disk shadow")} left untouched for your review.`
             : "Deduplication complete: no active duplicate loads remain."
-          : `Deduplication applied. ${count(counts.activeDuplicates, "manual duplicate")} and ${count(counts.shadowed, "shadowed item")} still exist on disk; Packdeck never deletes unmanaged files silently.`
+          : `Deduplication applied. ${count(counts.activeDuplicates, "duplicate load")} and ${count(counts.shadowed, "shadowed item")} remain. Open Details to see why.`
         effects.push(summary)
         return { effects, commands: res?.applied?.commands ?? [] }
       }, "Running deduplication"),
