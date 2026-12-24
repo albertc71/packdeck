@@ -870,7 +870,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "on" || action === "off") {
       const id = required(rest[1], `commands ${action} needs a command id`);
-      emit(engine.toggleCommand(id, action === "on"));
+      const result = engine.toggleCommand(id, action === "on");
+      emit(result);
+      printReport({ effects: result.effects, commands: result.commands });
       return;
     }
     throw new PackdeckError("commands needs list, read <id>, on <id>, or off <id>");

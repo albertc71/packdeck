@@ -1076,6 +1076,57 @@ journey("a subagent switched off in the window stays in the saved profile that h
   await kept("restoring the settings", true);
 });
 
+// Intent: a report that a saved profile lost a slash command once it was switched off, stayed without it after Restore, and
+// blamed the file's path. The window must keep it published, and say that a profile that is on still has it.
+journey("a command switched off in the window stays in the saved profile that holds it, through a skill's switch and Restore, and the window says the profile still has it", { timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const deploy = path.join(root, "claude", "commands", "deploy.md");
+  const text = "---\ndescription: Ships the site\n---\n\nBuild the site, then upload it.\n";
+  fs.mkdirSync(path.dirname(deploy), { recursive: true });
+  fs.writeFileSync(deploy, text);
+  fs.mkdirSync(env.PACKDECK_HOME!);
+  fs.writeFileSync(path.join(env.PACKDECK_HOME!, "profiles.json"), `${JSON.stringify([{ name: "Daily", on: false, members: [{ packId: "installed:claude", kind: "command", memberId: "claude:command:deploy.md", memberName: "deploy", relativePath: "commands/deploy.md" }] }], null, 2)}\n`);
+
+  const { page } = await launch(root, env);
+  await tab(page, "Profiles");
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+  assert.equal(await profileSwitch(page, "Daily").getAttribute("aria-checked"), "true");
+
+  const messages = page.locator("#messages");
+  const published = path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-daily", "commands", "deploy.md");
+  const kept = async (step: string, inPlace: boolean) => {
+    await idle(page);
+    const said = await messages.innerText();
+    assert.equal(await messages.locator(".error").count(), 0, `${step}: ${said}`);
+    assert.equal(fs.existsSync(deploy), inPlace, step);
+    assert.equal(fs.readFileSync(published, "utf8"), text, step);
+    assert.ok(!said.includes("left out"), `${step}: ${said}`);
+    return said;
+  };
+  await tab(page, "Installed");
+  await page.locator('[data-focus-key="hub-tab:commands"]').click();
+  const command = page.getByRole("switch", { name: "Switch command /deploy" });
+  await command.click();
+  await idle(page);
+  await shot(page, "command-off-in-profile");
+  assert.equal(await command.getAttribute("aria-checked"), "false");
+  assert.ok((await kept("switching the command off", false)).includes("Standalone file quarantined; generated copy remains active in profile(s): Daily"));
+
+  await page.locator('[data-focus-key="hub-tab:skills"]').click();
+  await page.locator("[data-skill-key]").filter({ hasText: "ub-mode" }).getByRole("switch", { name: /^Toggle ub-mode/ }).click();
+  await idle(page);
+  await shot(page, "command-off-skill-switched");
+  await kept("switching a skill off", false);
+
+  await tab(page, "Settings");
+  await click(page, "Restore settings");
+  await click(page, "Confirm restore");
+  await shot(page, "command-restored-in-profile");
+  await kept("restoring the settings", true);
+});
+
 // Intent: a report that an agent's own folder without permission, such as ~/.claude, left the app showing only the error.
 // The app must show every other agent and name that folder.
 journey("an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again", {

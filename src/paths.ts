@@ -2,7 +2,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { HARNESSES, configReadersOfRoot, loadsSkillAt, readersOfRoot } from "./harness-registry.ts";
-import { isGone } from "./skills.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
 interface SkillRootSpec {
@@ -308,12 +307,13 @@ export function installedCommandRoots(homes: Homes) {
   }));
 }
 
-export function resolveInstalledCommandFile(
+// The place a home-relative installed command path names inside its agent's commands folder, whether or not a file is
+// there, refusing absolute paths, traversal, non-markdown files and paths outside allowRoots.
+export function installedCommandPlace(
   homes: Homes,
   packId: string,
   relativePath: string,
   allowRoots?: string[],
-  unread?: (file: string, error: unknown) => void,
 ): { file: string; root: string } | null {
   const spec = installedCommandRoots(homes).find((item) => item.packId === packId);
   if (!spec || !relativePath || path.isAbsolute(relativePath)) return null;
@@ -325,9 +325,18 @@ export function resolveInstalledCommandFile(
   const candidate = path.resolve(root, ...segments);
   if (!insideRoot(candidate, [root])) return null;
   if (allowRoots && !insideRoot(candidate, allowRoots)) return null;
-  const leaf = routeLeaf(candidate, root, undefined, (error) => { if (!isGone(error)) unread?.(candidate, error); });
-  if (!leaf || !leaf.isFile()) return null;
   return { file: candidate, root };
+}
+
+// The same place, only while a plain file is there and nothing on the way to it is a link.
+export function resolveInstalledCommandFile(
+  homes: Homes,
+  packId: string,
+  relativePath: string,
+  allowRoots?: string[],
+): { file: string; root: string } | null {
+  const place = installedCommandPlace(homes, packId, relativePath, allowRoots);
+  return place && routeLeaf(place.file, place.root)?.isFile() ? place : null;
 }
 
 export function withCustomSkillRoots(homes: Homes, customRoots: Array<{ id: string; path: string }>): Homes {

@@ -9,7 +9,7 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
@@ -18,7 +18,7 @@ import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./sk
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
-import { AGENT_PATH_REFUSED, profileAgentFile } from "./quarantine.ts";
+import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -254,8 +254,9 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
   });
 }
 
-// Writes the saved profiles again after a switch moved a skill's folder or a subagent's file, which changes which agents
-// load it themselves, and so which copies a profile needs; report is null when there is no profile. The move stands on its
+// Writes the saved profiles again after a switch moved a skill's folder, a subagent's file or a command's file. A move
+// changes which agents load a skill or subagent themselves, and so which copies a profile needs, and a command switched on
+// again may be one a profile had to leave out; report is null when there is no profile. The move stands on its
 // own, so profiles that cannot be read or written are named in unwritten and do not undo it.
 export function applyAfterMove(home: string, options: ApplyOptions, agentsOff?: SwitchedOffAgent[]): { report: ApplyReport | null; unwritten: string | null } {
   try {
@@ -1966,10 +1967,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     }
     for (const member of selectedAgentMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
-      const blocked = new Map<string, unknown>();
-      const resolved = homes ? profileAgentFile(home, homes, member.packId, member.relativePath, allowRoots, (file, error) => blocked.set(file, error)) : { why: AGENT_PATH_REFUSED };
-      if (blocked.size > 0) {
-        leaveOutUnread(`the subagent ${member.memberName ?? member.relativePath}`, member.packId, blocked);
+      const resolved: ReturnType<typeof profileOwnFile> = homes ? profileOwnFile("agent", home, homes, member.packId, member.relativePath, allowRoots) : { why: PATH_REFUSED.agent };
+      if ("unread" in resolved) {
+        leaveOutUnread(`the subagent ${member.memberName ?? member.relativePath}`, member.packId, resolved.unread);
         continue;
       }
       if ("why" in resolved) {
@@ -2019,14 +2019,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     for (const member of selectedCommandMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
       const what = `the command ${member.memberName ?? member.relativePath}`;
-      const blocked = new Map<string, unknown>();
-      const resolved = homes ? resolveInstalledCommandFile(homes, member.packId, member.relativePath, allowRoots, (file, error) => blocked.set(file, error)) : null;
-      if (blocked.size > 0) {
-        leaveOutUnread(what, member.packId, blocked);
+      const resolved: ReturnType<typeof profileOwnFile> = homes ? profileOwnFile("command", home, homes, member.packId, member.relativePath, allowRoots) : { why: PATH_REFUSED.command };
+      if ("unread" in resolved) {
+        leaveOutUnread(what, member.packId, resolved.unread);
         continue;
       }
-      if (!resolved) {
-        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its path is outside allowed command folders, linked, or not a plain markdown file`);
+      if ("why" in resolved) {
+        notices.push(`${profile.name}: left out ${what}; ${resolved.why}`);
         continue;
       }
       const leaf = routeLeaf(resolved.file, resolved.root);
