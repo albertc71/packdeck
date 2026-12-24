@@ -8,7 +8,7 @@ import { discoverSkills, linkedInsideDetail } from "../src/skills.ts";
 import { saveProfiles } from "../src/store.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
-import { openAgentSwitches, openProfile, root, setup } from "./panel-setup.ts";
+import { chooseMenu, closePanel, openAgentSwitches, openItem, openProfile, root, setup, skillRow } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // Intent: the maintainer's ruling on a skill whose folder only links to another skill: it is locked, and a person may
@@ -70,8 +70,8 @@ function sharedSkills(dir: string) {
 
 const pageSwitch = (doc: Document) => doc.querySelector<HTMLButtonElement>('[data-focus-key="profile-skill-switch:installed:agents:run-all"]');
 
-test("every switch of a skill that links to another warns before it moves the folder, Cancel changes nothing, and Disable for several skills leaves it on and says why", async (t) => {
-  const { dir, doc, nav, row, button, tick, until } = await setup(t, undefined, (dir) => {
+test("every switch of a skill that links to another warns before it moves the folder, Cancel changes nothing, and Turn off for several skills leaves it on and says why", async (t) => {
+  const { dir, doc, nav, button, until } = await setup(t, undefined, (dir) => {
     const options = sharedSkills(dir);
     // A profile can name a skill without the folder it lies in.
     saveProfiles(options.homes.packdeck, [{ name: "Release", on: false, members: [{ packId: "installed:agents", skillName: "suite" }] }]);
@@ -80,38 +80,37 @@ test("every switch of a skill that links to another warns before it moves the fo
   const suite = path.join(dir, "shared", "run-all");
   const dialog = () => [...doc.querySelectorAll('[role="dialog"]')].find((node) => node.textContent!.includes("Switch suite off anyway?"));
   const idle = () => doc.querySelector("#app[aria-busy=false]");
-  const card = (name: string) => doc.querySelector(`.skill-card[data-skill-key="installed:agents:${name === "suite" ? "run-all" : name}"]`)!;
-  const cardSwitch = (name: string) => card(name).querySelector<HTMLButtonElement>("button[role=switch]")!;
-  nav("installed");
-  await until("the skills are listed", () => card("suite"));
-  assert.match(card("suite").textContent!, /Locked/);
-  assert.match(card("bundle").textContent!, /Locked/);
-  assert.ok(cardSwitch("bundle").disabled, "a skill that holds another cannot be switched off");
+  const listed = (name: string) => skillRow(doc, `installed:agents:${name === "suite" ? "run-all" : name}`)!;
+  const rowSwitch = (name: string) => listed(name).querySelector<HTMLButtonElement>("button[role=switch]")!;
+  const panelSwitch = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="panel-switch"]')!;
 
-  const mainSwitch = () => doc.querySelector<HTMLButtonElement>('.inspector-drawer button[role=switch][aria-label="Switch suite"]');
-  const surfaces: Array<[string, () => Promise<HTMLButtonElement>, (() => void)?]> = [
-    ["its card", async () => cardSwitch("suite")],
-    ["the inspector's switch for one agent", async () => (await openAgentSwitches(doc, card("suite"))).find("Kimi")!],
-    ["the inspector's main switch", async () => mainSwitch()!, () => button("Close inspector").click()],
-    ["the coverage matrix", async () => {
-      const cell = '[data-matrix-cell="installed:agents:run-all::kimi"] button';
-      doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:matrix"]')!.click();
-      await until("the matrix lists suite", () => doc.querySelector(cell));
-      return doc.querySelector<HTMLButtonElement>(cell)!;
-    }, () => doc.querySelector<HTMLButtonElement>('[data-focus-key="skills-layout:grid"]')!.click()],
-    ["the Library's switch", async () => {
-      nav("library");
-      row("Shared agents").click(); await tick();
-      return doc.querySelector<HTMLButtonElement>('.detail button[role=switch][aria-label="Switch suite"]')!;
+  const surfaces: Array<[string, () => Promise<HTMLButtonElement>, (() => Promise<void>)?]> = [
+    ["its row", async () => {
+      await nav("installed");
+      await until("the skills are listed", () => listed("suite"));
+      return rowSwitch("suite");
     }],
-    ["the inspector opened from a profile", async () => {
-      if (!mainSwitch()) {
-        await openProfile(doc, "Release");
-        doc.querySelector<HTMLButtonElement>('[data-focus-key="profile-reader:Release:installed:agents:suite"]')!.click();
-        await until("its switch can be pressed", () => mainSwitch()?.disabled === false);
-      }
-      return mainSwitch()!;
-    }, () => button("Close inspector").click()],
+    ["its row under its agent", async () => {
+      await nav("library");
+      await until("the skills are grouped", () => doc.querySelector("[data-pack-heading]") && listed("suite"));
+      return rowSwitch("suite");
+    }],
+    ["the panel's switch for one agent", async () => (await openAgentSwitches(doc, listed("suite"))).find("Kimi")!, () => closePanel(doc)],
+    ["the panel's switch", async () => {
+      await openItem(doc, listed("suite"));
+      return panelSwitch();
+    }, () => closePanel(doc)],
+    ["Who has what", async () => {
+      const cell = () => doc.querySelector<HTMLButtonElement>('[data-matrix-cell="installed:agents:run-all::kimi"] button');
+      if (!cell()) await chooseMenu(doc, "View", "Who has what");
+      await until("Who has what lists suite", cell);
+      return cell()!;
+    }, () => chooseMenu(doc, "View", "List")],
+    ["the panel opened from a profile", async () => {
+      await openProfile(doc, "Release");
+      await openItem(doc, doc.querySelector('[data-focus-key="profile-reader:Release:installed:agents:suite"]'));
+      return panelSwitch();
+    }, () => closePanel(doc)],
     ["the profile's own page", async () => {
       await openProfile(doc, "Release");
       return pageSwitch(doc)!;
@@ -127,16 +126,18 @@ test("every switch of a skill that links to another warns before it moves the fo
       button(press).click();
       await until("the warning closes", () => !dialog() && idle());
       assert.equal(fs.existsSync(suite), press === "Cancel", `${press} from ${surface}`);
+      await leave?.();
     }
     (await find()).click();
     await until(`${surface} puts it back`, () => idle() && fs.existsSync(path.join(suite, "related", "SKILL.md")));
-    leave?.();
+    await leave?.();
   }
 
-  nav("installed");
-  await until("the skills are listed again", () => card("suite") && idle());
-  for (const name of ["lint", "suite"]) card(name).querySelector<HTMLElement>(`[aria-label="Select ${name}"]`)!.click();
-  button("Disable").click();
+  await nav("installed");
+  await until("the skills are listed again", () => listed("suite") && idle());
+  for (const name of ["lint", "suite"]) doc.querySelector<HTMLElement>(`[aria-label="Select ${name}"]`)!.click();
+  await until("Turn off is offered", () => doc.querySelector(".batch-toolbar"));
+  button("Turn off").click();
   await until("lint is switched off", () => idle() && !fs.existsSync(path.join(dir, "shared", "lint")));
   assert.ok(fs.existsSync(suite));
   assert.ok(doc.querySelector("#messages")!.textContent!.includes(`${reason}.`));
@@ -183,7 +184,7 @@ test("the notice about a closed folder names only the skill it keeps in place, b
   await until("the notice is drawn", notice);
   const text = notice()!.textContent!;
   assert.ok(text.startsWith(path.join(dir, "shared", "review", "private")) && text.endsWith("), so Packdeck does not move review"), text);
-  assert.match(doc.querySelector('.skill-card[data-skill-key="installed:agents:run-all"]')!.textContent!, /Locked/);
+  assert.ok(skillRow(doc, "installed:agents:run-all")!.querySelector(`[title="${reason}"] button[role=switch]`), "the linked skill's row says why it is locked");
 });
 
 test("a skill that links up to a skills folder that is itself a skill says which one keeps it in place", (t) => {

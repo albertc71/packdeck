@@ -29,7 +29,7 @@ function skillBatch(items: Picked<"skills">, all: LibraryEntry[], selected: Set<
   // A folder no found agent reads that Packdeck moved can only be put back, which Turn on does for every agent at once.
   const restoreTargets = only ? [] : items.filter((item) => item.installed && !item.system && restorable(item)).map(target)
   // Nothing switches these; they are sent along so the report names each one it left out. A skill that a closed folder
-  // keeps in place is named by Turn off alone, since Turn on moves nothing.
+  // or a link to another skill keeps in place is named by Turn off alone, since Turn on moves nothing.
   const leftOutTargets = items
     .filter((item) => item.installed && !item.system && !installedItems.includes(item) &&
       (keptInPlace(item.installed, only) || (item.installed.unreadable && item.states.some((s) => !only || s.harness === only)))).map(target)
