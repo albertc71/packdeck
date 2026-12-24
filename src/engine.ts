@@ -962,6 +962,7 @@ export function openEngine(options: EngineOptions) {
     const agent = oneAgent(input);
     const library = loadPacks(options.home).filter((pack) => !pack.id.startsWith("installed:") && (!input.pack || pack.id === input.pack)).flatMap((pack) => pack.skills);
     const lines: string[] = [];
+    const warnings: string[] = [];
     const reasons = [...new Set(input.names)].flatMap((name) => {
       const copies = items.filter((item) => item.name === name);
       const inLibrary = library.filter((skill) => skill.name === name);
@@ -976,12 +977,13 @@ export function openEngine(options: EngineOptions) {
       if (left.some(({ item, state }) => item.system && state.canToggle)) return `${name} is a system skill, switched off only by itself or with --harness`;
       if (left.length && (agent || left.length === asked.length)) {
         if (input.names.length === 1 && copies.length === 1) throw readOnly(copies[0]);
+        if (left.every(({ state }) => state.offAnyway)) warnings.push([...new Set(left.map(({ state }) => state.offAnyway))].join(" "));
         return `${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${left[0].state.detail}`;
       }
       const alsoIn = new Set(inLibrary.filter((skill) => (!agent || skillRootMeta(skill).harnesses.includes(agent)) && (!input.path || skill.relativePath === input.path)).map((skill) => skill.packId));
       if (alsoIn.size) {
         const installed = [...new Set(copies.map((item) => item.packId))].join(" or ");
-        return `${name} is also a library skill in ${[...alsoIn].join(" and ")}, switched only by itself and without --harness all, or left out with --pack ${installed}`;
+        return `${name} is also a library skill in ${[...alsoIn].join(" and ")}, switched only by itself and without --harness all (add --pack ${installed} for the installed copy alone)`;
       }
       // leftOut already says why for a file that cannot be read and for a folder heldBy names.
       const unsaid = left.filter(({ item, state }) => !item.unreadable && state.detail !== heldBy(item));
@@ -991,7 +993,10 @@ export function openEngine(options: EngineOptions) {
       }
       return [];
     });
-    if (reasons.length) throw new PackdeckError(`${reasons.join("; ")}; nothing was switched`);
+    const refused = `${reasons.join("; ")}; nothing was switched`;
+    // Only when --anyway would let the whole switch through is it offered, with what it does to each of these skills.
+    if (reasons.length && warnings.length === reasons.length) throw new LinkedSkillKept(`${refused}. ${warnings.join(" ")}`);
+    if (reasons.length) throw new PackdeckError(refused);
     return lines;
   };
   // The selection and the move share the first lookup. Later inventory checks can veto a switch,
