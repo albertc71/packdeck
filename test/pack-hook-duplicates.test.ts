@@ -422,7 +422,7 @@ test("of two packs with the same hook in one profile, only the one the plugin le
 
 test("the Hooks list and the report tell hooks apart by the arguments and the script each one gets, also where both command lines are written alike", (t) => {
   // Packdeck writes a word holding an apostrophe in quotes of its own.
-  const { home, homes, bin, add, allowAll, profileOn, list, reported } = open(t, "First $& O'Last");
+  const { home, homes, bin, panel, add, allowAll, profileOn, list, reported } = open(t, "First $& O'Last");
   t.after(scopeHomeFolder(home));
   const pairs: { pack: string; own: { command: string; args?: string[] }; same: boolean }[] = [
     { pack: "echo 'a  b'", own: { command: "echo 'a b'" }, same: false },
@@ -444,9 +444,15 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
   allowAll();
   profileOn();
   write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: pairs.map(({ own }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", ...own }] })) } }));
-  const packs = list("library");
-  for (const [index, { pack, own, same }] of pairs.entries()) assert.equal(packs.find((hook) => hook.matcher === `Tool${index}`)!.duplicateStatus.status, same ? "active-duplicate" : "unique", `${pack} beside ${JSON.stringify(own)}`);
+  const marked = (status: string) => {
+    const packs = list("library");
+    for (const [index, { pack, own, same }] of pairs.entries()) assert.equal(packs.find((hook) => hook.matcher === `Tool${index}`)!.duplicateStatus.status, same ? status : "unique", `${pack} beside ${JSON.stringify(own)}`);
+  };
+  marked("active-duplicate");
   assert.deepEqual(reported().sort(), ["claude", "grok"].flatMap((agent) => pairs.filter(({ same }) => same).map(() => agent)));
+  panel["packdeck.dedupe"]({ fix: true });
+  marked("inactive-duplicate");
+  assert.deepEqual(reported(), []);
   // Grok Build reads both files, and each agent's line names the script beside its own settings.
   for (const [agent, text] of [[homes.claude, "one\n"], [homes.grok, "two\n"]]) write(path.join(agent, "check.sh"), text);
   write(path.join(homes.claude, "settings.json"), declared([{ command: "sh ./check.sh && true" }]));
