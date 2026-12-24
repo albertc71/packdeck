@@ -1449,13 +1449,12 @@ function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: 
   return { ...(profile !== undefined ? { profile } : {}), ...(dir !== undefined ? { dir } : {}), stack, dryRun };
 }
 
-// The flags these commands take, each with its value after it. A command alone stands for its list too, and on stands for
-// off. hooks test and mcp translate check their own words.
+// The flags these commands take, each with its value after it. hooks, agents, mcp and commands alone stand for their list
+// too, and on stands for off. hooks test and mcp translate check their own words.
 const SWITCH_FLAGS = new Map<string, string[]>([
   ["on", []],
   ["off", []],
   ["restore", []],
-  ["pack", []],
   ["pack on", []],
   ["skill on", ["--pack", "--harness", "--path"]],
   ["hooks", ["--harness", "--source", "--event"]],
@@ -1476,6 +1475,8 @@ const SWITCH_FLAGS = new Map<string, string[]>([
 // Every word is checked before any is read as a value. An option passed over here would widen what the command does:
 // --agent codex for --harness codex switches an item for every agent, and restore --dry-run restores.
 function refuseUnknownFlags(command: string, words: string[]): void {
+  // pack is a command only with on or off, so alone it has no flags to offer instead.
+  if (command === "pack" && words[0]?.startsWith("-")) throw new PackdeckError(`pack does not take ${words[0]}; use pack on or pack off`);
   const action = ["on", "off", "restore"].includes(command) || words[0]?.startsWith("-") ? undefined : words[0];
   const said = action === undefined ? command : `${command} ${action}`;
   const valued = SWITCH_FLAGS.get(action === "off" ? `${command} on` : action === "list" ? command : said);
