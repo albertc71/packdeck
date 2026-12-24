@@ -404,9 +404,9 @@ function whileWatched(folder: string, inside: Inside): { make: Make; confirmRetu
 // from the web.
 type Own = Map<string, { made: string | null; left?: string; sum?: string; mark?: Buffer }>;
 
-// Another entry that is there by now does not take the place of the one first noted, and neither does none.
+// Another entry that is there by now does not take the place of the one first noted.
 function note(own: Own, file: string, info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }), filling = false): void {
-  if (!info) return;
+  if (!info) throw lost(file);
   const made = identityOf(info), known = own.get(file) ?? { made };
   if (known.made === made) own.set(file, { ...known, left: filling ? undefined : leftAs(info) });
 }
