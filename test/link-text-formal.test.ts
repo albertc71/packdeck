@@ -26,8 +26,9 @@ const texts: Array<{ what: string; relative: boolean; beside?: true; text: (at: 
   { what: "a relative path", relative: true, text: ({ from, target }) => path.relative(from, target) },
   { what: "a relative path into its own folder", relative: true, beside: true, text: ({ from, target }) => path.relative(from, target) },
   { what: "a relative path no program would write", relative: true, text: ({ from, target, folder }) => `.${path.sep}${path.relative(from, target).split(path.sep).join(path.sep + path.sep)}${folder ? path.sep : ""}` },
-  // shortcut leads to deep/down, so the system climbs from there, where joining the text to the link's folder climbs from base.
-  { what: "a relative path that climbs out of a linked folder", relative: true, text: ({ from, base, target }) => [path.relative(from, path.join(base, "shortcut")), "..", "..", path.relative(base, target)].join(path.sep) },
+  // shortcut leads to deep/down. Linux and macOS climb from there, where joining the text to the link's folder climbs from
+  // base. Windows joins the text as well, so one step up from shortcut is base.
+  { what: "a relative path that climbs out of a linked folder", relative: true, text: ({ from, base, target }) => [path.relative(from, path.join(base, "shortcut")), "..", ...(process.platform === "win32" ? [] : [".."]), path.relative(base, target)].join(path.sep) },
   { what: "a full path", relative: false, text: ({ target }) => target },
   { what: "a full path no program would write", relative: false, text: ({ base, target }) => [base, ".", path.relative(base, target)].join(path.sep) },
 ];
