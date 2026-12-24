@@ -228,6 +228,33 @@ test("a hook picked from a pack that is one skill is named by Restore and by a s
   }
 });
 
+// Intent: the same ask for a switch of one of the person's own subagents, which writes every saved profile too, and README.md,
+// "Hooks and subagents": a saved profile that holds a subagent keeps it while the subagent is switched off.
+test("switching a person's own subagent off or on, and Restore, name a pack's unreadable settings files and keep that subagent in the profile", { skip: readsEverything }, (t) => {
+  const { homes, engine, at, published } = library(t, { ...SCRIPTS, "skills/sql-tuning/SKILL.md": SQL, ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }), "commands/deploy.md": DEPLOY, "hooks/hooks.json": GUARD });
+  const own = path.join(homes.claude, "agents", "reviewer.md");
+  fs.mkdirSync(path.dirname(own), { recursive: true });
+  fs.writeFileSync(own, "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nList each problem.\n");
+  engine.scan();
+  const id = "claude:agent:agents/reviewer.md";
+  engine.addToProfile("Daily", "", undefined, undefined, { kind: "agent", memberId: id });
+  const inProfile = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "agents", "reviewer.md");
+  const holds = () => ({ ownFile: fs.existsSync(own), reviewer: fs.existsSync(inProfile), pack: published("Daily") });
+  const [manifest, hooks] = [".claude-plugin/plugin.json", "hooks/hooks.json"].map(at);
+  const says = [message("Daily", `any ${EVERY_KIND} that need .claude-plugin/plugin.json`, manifest), message("Daily", "any hooks declared in hooks/hooks.json", hooks)].sort();
+  const reopen = [manifest, hooks].map((file) => denyRead(file));
+  for (const enabled of [false, true]) {
+    assert.deepEqual(leftOut(engine.toggleAgent(id, enabled).effects), says, `switched ${enabled ? "on" : "off"}`);
+    assert.deepEqual(holds(), { ownFile: enabled, reviewer: true, pack: [] }, `switched ${enabled ? "on" : "off"}`);
+  }
+  for (const allow of reopen) allow();
+  assert.deepEqual(leftOut(engine.toggleAgent(id, false).effects), []);
+  assert.deepEqual(holds(), { ownFile: false, reviewer: true, pack: ["command", "hook"] });
+  for (const file of [manifest, hooks]) denyRead(file);
+  assert.deepEqual(leftOut(engine.restore()), says, "Restore");
+  assert.deepEqual(holds(), { ownFile: true, reviewer: true, pack: [] }, "Restore");
+});
+
 // Intent: confirming a preview must never apply what it did not show, so one shown while a file could not be read ends once
 // the file can be, and the other way round.
 test("a profile's preview shown before a pack's hooks.json closed or opened again applies nothing, and a new one goes through", { skip: readsEverything }, (t) => {
