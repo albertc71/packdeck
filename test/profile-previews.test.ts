@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, packFilesRoot, resolveHarnessHomes } from "../src/paths.ts";
+import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -65,12 +66,11 @@ async function confirm({ api, name }: Pick<World, "api" | "name">): Promise<void
   api["packdeck.profile.previewed"]({ name, scope: (checked as { scope: string }).scope });
 }
 
-async function holdReviewer(world: World): Promise<string> {
+async function holdReviewer(world: Pick<World, "api" | "name" | "root">): Promise<string> {
   const file = path.join(world.root, "claude", "agents", "reviewer.md");
   fs.mkdirSync(path.dirname(file));
   fs.writeFileSync(file, "---\nname: reviewer\ndescription: Reviews a pull request\n---\n\nName each bug you find.\n");
   world.api["packdeck.profile.add"]({ name: world.name, pack: "installed:claude", kind: "agent", memberId: "claude:agent:agents/reviewer.md" });
-  world.api["packdeck.scan"]();
   await confirm(world);
   return file;
 }
@@ -85,7 +85,7 @@ function library(t: test.TestContext): Pick<World, "api" | "home" | "root"> & { 
   const home = path.join(root, "packdeck");
   const agents = Object.fromEntries(["claude", "codex", "gemini", "grok"].map((agent) => [agent, path.join(root, agent)]));
   for (const dir of Object.values(agents)) fs.mkdirSync(dir);
-  const homes = { packdeck: home, ...agents, skillRoots: [{ id: "claude", path: path.join(root, "claude", "skills"), harnesses: ["claude"], configHarnesses: ["claude"] }] } as unknown as Parameters<typeof openEngine>[0]["homes"];
+  const homes = { packdeck: home, ...agents, skillRoots: [] } as unknown as Parameters<typeof openEngine>[0]["homes"];
   const api = createPanelRequests(openEngine({ home, homes, allowRoots: [root], registerWithCli: false }));
   // Two copies of one pack, so a change to one profile's files leaves the other's alone.
   for (const pack of ["matt", "mattb"]) fs.cpSync(path.join(fixtures, "matt"), path.join(root, pack), { recursive: true });
@@ -144,7 +144,7 @@ test("a confirmed profile whose skill clashes with another profile's previews, u
 });
 
 test("a confirmed profile that uses an installed skill previews when that skill declares a hook or was edited", async (t) => {
-  for (const [what, quiet] of [["nothing", true], ["edited", false], ["declares a hook, confirmed", false]] as const) {
+  for (const [what, quiet, beside] of ([["nothing", true], ["edited", false], ["declares a hook, confirmed", false]] as const).flatMap(([what, quiet]) => [[what, quiet, false], [what, quiet, true]] as const)) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-previews-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const claude = path.join(root, "claude");
@@ -157,9 +157,9 @@ test("a confirmed profile that uses an installed skill previews when that skill 
     api["packdeck.profile.create"]({ name: "Daily" });
     api["packdeck.profile.add"]({ name: "Daily", pack: "installed:claude", skill: "watch-tests" });
     if (what.startsWith("declares")) fs.copyFileSync(path.join(fixtures, "embedded", "skills", "watch-tests", "SKILL.md"), skill);
-    await confirm({ api, name: "Daily" });
+    await (beside ? holdReviewer : confirm)({ api, name: "Daily", root });
     if (what === "edited") fs.appendFileSync(skill, "One more line.\n");
-    assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: true }).switched, quiet, what);
+    assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: true }).switched, quiet, beside ? `${what}, beside a subagent of the same agent` : what);
   }
 });
 
@@ -170,8 +170,9 @@ test("a confirmed profile that uses an installed skill previews when that skill 
 //
 // Bounded check of one rule on the real engine: a confirmed profile switches from the tray while each installed subagent it
 // holds has the confirmed text, wherever a switch has put its file, and asks for the preview while one has another text or
-// none a profile can use. Every folder Packdeck reads subagents from, as a file and, where an agent takes one, as a folder,
-// confirmed while they are on and while they are off, each before and after they are switched.
+// none a profile can use. What it does not hold, a subagent or a skill beside them, never brings the preview up. Every folder
+// Packdeck reads subagents from, as a file and, where an agent takes one, as a folder, confirmed while they are on and while
+// they are off, each before and after they are switched, and before and after Packdeck's first scan.
 test("a confirmed profile switches from the tray only while each installed subagent it holds has its confirmed text, wherever a switch has put its file", (t) => {
   const root = scratchFolder(t, "packdeck-previews-subagents-");
   const links = canLinkFiles(t, root);
@@ -191,14 +192,15 @@ test("a confirmed profile switches from the tray only while each installed subag
   };
   const other = path.join(root, "dotfiles", "other.md");
   const bystander = path.join(homes.claude, "agents", "bystander.md");
+  const skill = path.join(homes.claude, "skills", "notes");
   put(other, text("other", 5));
   put(bystander, text("bystander", 0));
+  put(path.join(skill, "SKILL.md"), text("notes", 0));
   for (const { name, own } of held) put(own, text(name, 0));
 
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   engine.createProfile("Daily");
   engine.addManyToProfile("Daily", held.map(({ id }) => ({ packId: "", kind: "agent", memberId: id })));
-  engine.scan();
   const confirm = () => engine.markProfilePreviewed("Daily", engine.profileScope("Daily"));
   const switchThem = (enabled: boolean) => engine.toggleAgentsMany(held.map(({ id }) => ({ id, enabled })));
   const press = () => {
@@ -218,16 +220,20 @@ test("a confirmed profile switches from the tray only while each installed subag
     gone: (file) => away(file),
     ...(readsEverything ? {} : { "that cannot be read": denyRead }),
     ...(links ? { "that is a link": (file: string) => away(file, () => fs.symlinkSync(other, file, "file")) } : {}),
+    "over the size limit": (file) => away(file, () => { put(file, text("large", 0)); fs.truncateSync(file, SOURCE_LIMITS.bytes + 1); }),
   };
 
   for (const [state, act] of [
     ["confirmed while on", confirm],
+    ["then scanned for the first time", () => engine.scan()],
     ["then switched off", () => switchThem(false)],
     ["confirmed while off", confirm],
     ["then switched on", () => switchThem(true)],
   ] as const) {
     act();
-    put(bystander, text("bystander", held.length));
+    fs.appendFileSync(bystander, "Be brief.\n");
+    if (state === "then switched on") fs.rmSync(skill, { recursive: true });
+    else fs.appendFileSync(path.join(skill, "SKILL.md"), "Be brief.\n");
     assert.deepEqual(press(), confirmed, `${state}, nothing it holds changed`);
     const off = state === "then switched off" || state === "confirmed while off";
     for (const subagent of held) {
@@ -256,7 +262,8 @@ test("a confirmed profile switches from the tray only while each installed subag
     assert.deepEqual(press(), confirmed, `${state}, every file put back`);
   }
 
-  // Confirmed in a preview that names it as left out, a subagent without a usable file brings the preview up only once.
+  // Confirmed in a preview that names it as left out, a subagent without a usable file brings the preview up only once,
+  // also when another reason to leave it out takes the first one's place.
   const [{ name, own }] = held;
   const { [name]: left, ...others } = confirmed;
   for (const [what, make] of Object.entries(unusable)) {
@@ -264,6 +271,11 @@ test("a confirmed profile switches from the tray only while each installed subag
     confirm();
     assert.deepEqual([press(), press()], [others, others], `confirmed with a file ${what}`);
     undo();
+    for (const [then, change] of Object.entries(unusable)) {
+      const back = change(own);
+      assert.deepEqual(press(), others, `confirmed with a file ${what}, now ${then}`);
+      back();
+    }
     assert.equal(press(), "asks for the preview", `a file ${what} is back with ${left}`);
   }
 });

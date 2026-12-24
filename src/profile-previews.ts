@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { packFilesRoot } from "./paths.ts";
+import { SOURCE_LIMITS } from "./plugin-parts.ts";
 import { writeDigest } from "./plugin-writes.ts";
 import { profileAgentFile } from "./quarantine.ts";
 import { isLink, skillTextFile } from "./skills.ts";
@@ -21,7 +22,10 @@ export function profileScope(home: string, name: string, homes: Homes, allowRoot
   if (!profile) throw new PackdeckError(`no profile ${name}`);
   const packs = new Map(loadPacks(home).map((pack) => [pack.id, pack]));
   const members = profile.members.map((m) => JSON.stringify([m.kind ?? "skill", m.packId, m.skillName ?? null, m.relativePath ?? null, m.memberId ?? null, m.memberName ?? null])).sort();
-  const contents = [...new Set(profile.members.map((member) => member.packId))].sort().map((id) => {
+  // An installed subagent's pack is left aside: it lists every skill in that agent's folder, which holding the subagent
+  // does not publish, and there is none until Packdeck has scanned the folder.
+  const installedSubagents = profile.members.filter(({ kind, packId }) => kind === "agent" && packId.startsWith("installed:"));
+  const contents = [...new Set(profile.members.filter((member) => !installedSubagents.includes(member)).map((member) => member.packId))].sort().map((id) => {
     const pack = packs.get(id);
     if (!pack) throw new PackdeckError(`profile ${name} names a pack that is not in the library: ${id}`);
     const skills = pack.skills.map((skill) => [skill.name, skill.relativePath ?? null]);
@@ -29,19 +33,20 @@ export function profileScope(home: string, name: string, homes: Homes, allowRoot
     // An installed skill can be a link to its folder; the digest of a link is only where it points.
     return [id, skills, pack.skills.flatMap((skill) => [writeDigest(fs.realpathSync.native(skill.directory)), ...linkedText(skill)])];
   });
-  const subagents = profile.members.flatMap(({ kind, packId, relativePath }) => kind === "agent" && packId.startsWith("installed:") && relativePath
+  const subagents = installedSubagents.flatMap(({ packId, relativePath }) => relativePath
     ? [JSON.stringify([packId, relativePath, subagentText(home, homes, packId, relativePath, allowRoots)])] : []).sort();
   // Added only when there are any, so a confirmation saved before subagents were counted still holds for other profiles.
   return createHash("sha256").update(JSON.stringify([members, contents, ...(subagents.length > 0 ? [subagents] : [])])).digest("hex");
 }
 
-// A switch leaves out a subagent it finds no plain file for or cannot read, and names it. Failing here instead would bring
-// up the preview at every press, also after the person confirmed one that names it.
+// A switch leaves out a subagent it finds no plain file for, finds too large or cannot read, and names it. Failing here
+// instead would bring up the preview at every press, also after the person confirmed one that names it.
 function subagentText(home: string, homes: Homes, packId: string, relativePath: string, allowRoots: string[]): string {
   const found = profileAgentFile(home, homes, packId, relativePath, allowRoots);
   if ("why" in found) return "left out";
   try {
-    return writeDigest(found.file);
+    const stat = fs.lstatSync(found.file);
+    return stat.isFile() && stat.size <= SOURCE_LIMITS.bytes ? writeDigest(found.file) : "left out";
   } catch {
     return "left out";
   }
