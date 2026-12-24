@@ -838,7 +838,7 @@ Ask your agent to switch something on or off, or to put a skill in a profile or 
 
 Staging checks the set as Apply would, and keeps it on the change card in the desktop app's Plugins view, marked as made by your coding agent. A set that touches the locked core is not kept, and neither is one the check refuses for any other reason. Nothing else changes until you press Apply on its card. Discard drops the set. Undo on its card takes back the applied set while it is the newest in History. A set nobody applies is dropped after a day.
 
-Only the desktop app's Apply applies a staged set. No `packdeck` command does, because your agent could run that command too. Apply applies the set as its card shows it. If the check reads differently by then, nothing changes and the card shows the new check.
+Only the desktop app's Apply applies a staged set. No `packdeck` command does, because your agent could run that command too. Apply applies the set as its card shows it. If the check reads differently by then, or Apply stops and puts everything back, nothing changes and the card offers the set again with a new check.
 
 `packdeck-change` runs only `plugins list`, `list`, `plugins check` and `plugins stage`. It tells the agent never to apply, switch, undo, restore, add or remove anything itself.
 

@@ -77,7 +77,7 @@ function node(file: string): string | null {
   if (!info || info.isFile() || info.ino === 0n) return null;
   return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
-type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string; node: string | null }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]> };
+type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string; node: string | null }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]>; prepared?: string[] };
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
 
@@ -263,6 +263,28 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     (current.wrote ??= new Map()).set(path.resolve(file), next);
     if (owed) owed.to = next;
     else (current.pending.rebound ??= []).push({ file, from: old, to: next });
+  }
+}
+
+const PREPARED = /^\.packdeck-restore-[0-9a-f-]{36}$/;
+
+// Names the place for a copy that a set is about to prepare beside file. An agent reads what stands in its skill folder, so
+// the place is recorded before the copy is made, and recovery is not over while the copy is still there.
+export function preparePluginCopy(file: string): string {
+  const copy = path.join(path.dirname(path.resolve(file)), `.packdeck-restore-${randomUUID()}`);
+  if (current) {
+    (current.pending.prepared ??= []).push(copy);
+    save(current.home, current.pending);
+  }
+  return copy;
+}
+
+function removePrepared(pending: Pending): void {
+  for (const copy of pending.prepared ?? []) {
+    if (!path.isAbsolute(copy) || !PREPARED.test(path.basename(copy))) throw new Error("Packdeck cannot locate a copy that a pending plugin write prepared");
+    if (!stat(copy)) continue;
+    checkWriteRoute(copy);
+    removeTree(copy, true);
   }
 }
 
@@ -831,6 +853,7 @@ export function recoverPluginWrites(home: string): boolean {
   if (pending.version !== 1 || !["writing", "committed"].includes(pending.phase) || !Array.isArray(pending.steps)) throw new Error("Packdeck cannot read its pending plugin writes");
   announceRecorded(pending);
   finishSteps(home, pending, refreshers.has(home) && (pending.refresh === true || pending.steps.some((step) => step.withdrawn !== undefined)));
+  removePrepared(pending);
   const refresh = pending.refresh ? refreshers.get(home)?.refresh : undefined;
   if (!refresh) {
     rebindHistory(home, pending);

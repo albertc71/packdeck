@@ -188,14 +188,18 @@ test("Undo takes an applied staged set back byte for byte, Discard and Close cha
   assert.match(panel["packdeck.plugins.staged.check"]({ id: "../plugins" }).refusals[0].text, /invalid staged set id/);
 });
 
-test("Apply whose outcome is unknown keeps the set off the card's choices, and one that changed nothing puts the choice back", (t) => {
+// Intent (a stopped Apply leaves a staged set you cannot review again): what is left of the set decides, not the error's words.
+test("Apply that stops after the set took effect keeps the set off the card's choices, and one that left nothing puts the choice back", (t) => {
   const { home, engine } = scratch(t);
   const checked = engine.plugins.check(DAILY_SET);
   const record = stageSet(home, { name: "set.json", file: JSON.stringify(DAILY_SET), set: parseChangeSet(DAILY_SET), checked });
   const decide = (apply: () => never) => decideStaged(home, { id: record.id, decision: "apply", person: true }, apply);
-  assert.throws(() => decide(() => { throw new PackdeckError("the set is refused and nothing changed: test"); }), /nothing changed/);
+  assert.throws(() => decide(() => { throw new Error("the disk went away"); }), /^Error: the disk went away$/);
   assert.equal(readStaged(home, record.id).decision, undefined);
-  const unknown = decide(() => { throw new Error("the disk went away"); });
+  const unknown = decide(() => {
+    engine.plugins.apply(DAILY_SET, checked.digest);
+    throw new Error("the disk went away");
+  });
   assert.match(unknown.warning!, /^Packdeck could not confirm that the set was applied\. Check its History\. the disk went away$/);
   assert.equal(readStaged(home, record.id).decision, "unconfirmed");
   assert.throws(() => decideStaged(home, { id: record.id, decision: "apply", person: true }, () => { throw new Error("never called"); }), /you already chose/);
