@@ -226,5 +226,5 @@ test("the parts list says it cannot work out a plugin only for a profile holding
   const unknown = () => engine.parts().filter((item) => item.kind === "unknown").map((item) => item.id);
   assert.deepEqual(unknown(), []);
   fs.writeFileSync(switches, "{}\n");
-  assert.deepEqual(unknown().filter((id) => id.includes("cannot work out")), ["Daily", "Review"].map((name) => `what Packdeck writes for ${name}, which it cannot work out (${NOT_A_LIST})`));
+  assert.deepEqual(unknown(), ["Daily", "Review"].map((name) => `what Packdeck writes for ${name}, which it cannot work out (${NOT_A_LIST})`));
 });

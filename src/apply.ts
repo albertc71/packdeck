@@ -2989,7 +2989,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
   const { state, error: stateError } = readState(home);
   // Which Grok Build folders are Packdeck's is known only from the profiles and state.json.
   const unowned = profilesError ?? stateError;
-  if (unowned !== undefined) return [...left, `Packdeck left Grok Build's plugin folders as they are: ${unowned}`];
+  if (unowned !== undefined) return [...left, `Packdeck left ${GROK_NAME}'s plugin folders as they are: ${unowned}`];
   const changes: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [] };
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked) return [...left, `Packdeck left ${GROK_NAME}'s plugin folders as they are: ${checked.refusal}`];
@@ -3384,10 +3384,12 @@ export function placesOf(audited: { id: string; where: string; claude?: true; re
 }
 
 // A row for each thing the copies hold that no listed part accounts for, still active only where a copy other than one in
-// Claude Code's cache holds it.
-export function unlistedParts(audited: { id: string; where: string; claude?: true }[]) {
-  return [...new Set(audited.map((item) => item.id))].map((id) => {
-    const { activeIn, oldCopies } = placesOf(audited, id);
+// Claude Code's cache holds it. Copy-level rows from comparing against nothing are dropped so approved parts are not
+// blamed; the gap row with no copy stays.
+export function unlistedParts(audited: { id: string; where: string; copy?: string; uncompared?: string; claude?: true }[]) {
+  const checked = audited.filter((item) => item.copy === undefined || item.uncompared === undefined);
+  return [...new Set(checked.map((item) => item.id))].map((id) => {
+    const { activeIn, oldCopies } = placesOf(checked, id);
     return { id, kind: "unknown" as const, ...(activeIn.length > 0 ? { status: "still-active" as const, activeIn } : {}), ...(oldCopies.length > 0 ? { oldCopies } : {}) };
   });
 }

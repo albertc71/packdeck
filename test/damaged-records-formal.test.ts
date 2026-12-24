@@ -167,7 +167,12 @@ for (const { name, field, damaged, readable } of both) {
       assert.deepEqual(shown.rest, saved.rest, what);
       assert.deepEqual(shown.activity, every(name === "profiles.json" ? "unknown" : "active"), what);
       assert.deepEqual(shown.grokFallbacks, [], what);
-      assert.ok(shown.unchecked.some((id) => id.includes(`cannot ${name === "profiles.json" ? "work out" : "look for"} (${error})`)), what);
+      const expectedUnchecked = (id: string) => id.includes(`cannot ${name === "profiles.json" ? "work out" : "look for"} (${error})`);
+      assert.ok(shown.unchecked.some(expectedUnchecked), what);
+      assert.deepEqual(shown.unchecked.filter((id) => !expectedUnchecked(id)), [], `${what}: snapshot.partSummaries blames no uncompared copy`);
+      const partUnknown = engine.parts().filter((item) => item.kind === "unknown").map((item) => item.id);
+      assert.ok(partUnknown.some(expectedUnchecked), `${what}: engine.parts() names the unread file`);
+      assert.deepEqual(partUnknown.filter((id) => !expectedUnchecked(id)), [], `${what}: engine.parts() blames no uncompared copy`);
       const tray = requests["packdeck.tray.state"]();
       assert.deepEqual([tray.profiles.length, tray.profilesError], name === "profiles.json" ? [0, error] : [2, undefined], what);
       assert.deepEqual(engine.loadout().warnings.filter((warning) => warning.path === file), [{ path: file, scope: "library", message: error }], what);
@@ -350,11 +355,10 @@ for (const { name, field, damaged, readable } of both) {
     assert.deepEqual([sent, listed()], [["claude uninstall pd-daily@packdeck"], []]);
   });
 
-  // Of the agents' own skills only Cursor's are on, and with Grok Build gone nothing but their folders moves.
+  // Of the agents' own skills only the Grok Build desktop app's are on, and with Grok Build terminal gone nothing but their folders moves.
   test(`bounded check: a switch of an agent's own skills and the library's together moves no folder while ${name} is damaged`, (t) => {
     const { engine, homes, pack, at, files } = library(t);
     fs.rmSync(homes.grok, { recursive: true });
-    engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false });
     const cursorSkills = path.join(homes.cursor, "skills");
     fs.mkdirSync(path.join(cursorSkills, "incident-report"), { recursive: true });
     fs.writeFileSync(path.join(cursorSkills, "incident-report", "SKILL.md"), "---\nname: incident-report\ndescription: Writes up an incident from its timeline\n---\n\nRead the project's instructions first.\n");
@@ -362,6 +366,8 @@ for (const { name, field, damaged, readable } of both) {
     const own = pack.skills.find((skill) => skill.name === "test-first")!;
     fs.cpSync(own.directory, path.join(cursorSkills, "test-first"), { recursive: true });
     engine.scan();
+    // Disable installed:claude after homes.cursor exists, since Grok Build desktop also reads ~/.claude/skills.
+    engine.packSwitch("installed:claude", false);
     const both = ["incident-report", "test-first"], file = at(name), saved = fs.readFileSync(file, "utf8");
     const there = () => fs.readdirSync(cursorSkills).sort();
     const refused = (change: string, run: () => unknown) => {
