@@ -22,6 +22,9 @@ export interface DiscoverOptions {
   keepUnreadable?: boolean;
   // The name last read from a SKILL.md, by relativePath, for one that cannot be read now.
   knownName?: (relativePath: string) => string | undefined;
+  // Where the scanned folder will be, when that is not where it is read from. Folders, and names taken from them, are of
+  // that place.
+  place?: string;
   // Told of each folder the scan met but could not look inside, the root included. A skill in one is not listed, so
   // whoever shows the list names the folder.
   unopened?: (directory: string, error: NodeJS.ErrnoException) => void;
@@ -58,9 +61,10 @@ export function discoverSkills(
   noteSkillsInside(skillFolders, "reaches");
   for (const file of files) {
     check?.();
-    const directory = path.dirname(file);
+    const found = path.dirname(file);
+    const directory = options?.place === undefined ? found : path.join(options.place, path.relative(root, found));
     const folderName = path.basename(directory);
-    const relativePath = path.relative(root, directory).split(path.sep).join("/") || ".";
+    const relativePath = path.relative(root, found).split(path.sep).join("/") || ".";
     let name: string;
     let skillAuthor = author;
     let unreadable: string | undefined;
@@ -79,15 +83,15 @@ export function discoverSkills(
       unreadable = code;
       name = options.knownName?.(relativePath) ?? folderName;
     }
-    const link = linkInfo(root, directory);
+    const link = linkInfo(root, found);
     const system = Boolean(options?.systemRoot) || relativePath === ".system" || relativePath.startsWith(".system/");
     // Only a skill installed in a root is ever moved, and switching a linked one off takes away its link alone.
     // Its folder is walked by itself, because the walk above reports a folder that two skills reach under only one of them.
     const unopenedInside: UnopenedFolder[] = [];
     if (metClosed && options?.rootId && !link.isSymlink) {
-      walk(directory, followLinks, check, { unopened: (folder, error) => unopenedInside.push({ path: folder, code: error.code ?? "error" }) });
+      walk(found, followLinks, check, { unopened: (folder, error) => unopenedInside.push({ path: folder, code: error.code ?? "error" }) });
     }
-    const met = options?.rootId && !link.isSymlink ? folders.get(directory)! : undefined;
+    const met = options?.rootId && !link.isSymlink ? folders.get(found)! : undefined;
     const holdsSkill = met?.holds.some((other) => other !== met);
     const linked = holdsSkill ? undefined : met?.reaches.find((other) => other !== met);
     skills.push({
@@ -311,7 +315,7 @@ export function frontmatter(text: string, key: string): string | null {
 let head = Buffer.alloc(0);
 
 // Reads at most maxBytes from the start of a file, so a huge SKILL.md costs no more than the front matter limit.
-function readHead(file: string, maxBytes: number): string {
+export function readHead(file: string, maxBytes: number): string {
   const handle = fs.openSync(file, "r");
   try {
     if (head.length < maxBytes) head = Buffer.allocUnsafe(maxBytes);
