@@ -3243,9 +3243,12 @@ export function openEngine(options: EngineOptions) {
         saveSwitches(options.home, loadSwitches(options.home).filter(copySwitch(loadPacks(options.home))));
         const result = restoreAllQuarantined(options.home, current.allowRoots);
         failed = result.failed;
-        // The profiles were cleaned before the folders went back, so a file in one was named where it no longer is.
+        // The profiles were cleaned before the folders went back, so a folder, or a file in one, was named where it no longer is.
+        // A place that goes on another way is a neighbour that may not have gone back, such as "changelog (EN)", so an error
+        // code counts only with the words the notice has after it.
+        const placeEnds = (rest: string) => rest.startsWith(path.sep) || /^ \(E[A-Z0-9]+\)\. The next /.test(rest);
         for (const [at, line] of notices.entries()) {
-          notices[at] = result.restored.reduce((text, entry) => text.replaceAll(entry.quarantinePath + path.sep, () => entry.originalPath + path.sep), line);
+          notices[at] = result.restored.reduce((text, entry) => text.split(entry.quarantinePath).reduce((said, rest) => said + (placeEnds(rest) ? entry.originalPath : entry.quarantinePath) + rest), line);
         }
         if (result.restored.length > 0) {
           try {
