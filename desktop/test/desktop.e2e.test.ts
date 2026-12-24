@@ -1096,8 +1096,7 @@ journey("switching your own Codex hook off in the app gives Codex the profile's 
   const { page } = await launch(root, env);
   await tab(page, "Installed");
   await page.locator('[data-focus-key="hub-tab:hooks"]').click();
-  const card = page.locator('.hook-card[data-hook-id^="codex:hooks.json:"]');
-  const toggle = card.getByRole("switch", { name: /^Toggle hook / });
+  const toggle = page.locator('[data-hook-id^="codex:hooks.json:"]').getByRole("switch", { name: /^Toggle hook / });
   await toggle.waitFor();
   await shot(page, "own-hook-on");
   for (const [checked, given, picture] of [["false", true, "own-hook-off"], ["true", false, "own-hook-on-again"]] as const) {
@@ -1319,18 +1318,17 @@ async function namesClosed(page: Page, kind: "Subagent" | "Hook" | "Command", fo
   assert.deepEqual(await notice.getByRole("listitem").allInnerTexts(), [`${folder} (permission denied, EACCES)`], where);
 }
 
-async function opensWith(page: Page, item: Locator, view: string, text: string): Promise<void> {
-  const inspector = page.locator(".inspector-drawer");
-  await item.click();
-  await inspector.getByRole("tab", { name: view, exact: true }).or(inspector.getByRole("button", { name: view, exact: true })).click();
-  await inspector.getByText(text).or(inspector.getByRole("alert")).first().waitFor();
-  assert.ok(await inspector.getByText(text).count(), `opens with its text: ${await inspector.innerText()}`);
+async function opensWith(page: Page, item: Locator, id: string, text: string): Promise<void> {
+  const panel = await openItem(page, item);
+  const part = await openPart(page, id);
+  await part.getByText(text).or(panel.getByRole("alert")).first().waitFor();
+  assert.ok(await part.getByText(text).count(), `opens with its text: ${await panel.innerText()}`);
 }
 
 // Intent: a report that a folder without permission inside an agent's agents folder, such as ~/.claude/agents/reviewer, left
 // the app showing only the error. The app must show everything else and name that folder. A review then found that every
 // hook was listed but opened on the error alone, so what is listed must also open.
-journey("a subagent folder the app cannot open is named on every tab while everything else shows and opens, and it is no longer named once it opens again", {
+journey("a subagent folder the app cannot open is named beside every type while everything else shows and opens, and it is no longer named once it opens again", {
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 4 * SHOT_ROOM_MS,
 }, async (t) => {
   const root = scratchRoot(t);
@@ -1348,54 +1346,50 @@ journey("a subagent folder the app cannot open is named on every tab while every
   let reopen = denyRead(reviewer);
   try {
     const { page } = await launch(root, env);
-    const inspector = page.locator(".inspector-drawer");
     assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
     await tab(page, "Installed");
     await page.locator('[data-skill-key="installed:claude:ub-mode"]').waitFor();
-    await namesClosed(page, "Subagent", reviewer, "the Skills tab");
+    await namesClosed(page, "Subagent", reviewer, "the Library's skills");
     assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the folder a second time as a duplicate check's warning");
     await shot(page, "closed-subagent-folder-skills");
-    await opensWith(page, page.locator('[data-focus-key="skill-inspect:installed:claude:ub-mode"]'), "Raw", "name: ub-mode");
+    await opensWith(page, page.locator('[data-skill-key="installed:claude:ub-mode"]'), "files", "name: ub-mode");
     await closeInspector(page);
     await hubTab(page, "hooks").click();
-    await opensWith(page, page.locator('[data-hook-id] [data-focus-key^="hook-inspect:"]'), "Source", '"matcher":"Bash"');
+    await opensWith(page, page.locator("[data-hook-id]"), "says", '"matcher":"Bash"');
     await shot(page, "closed-subagent-folder-hook-source");
-    await inspector.getByRole("tab", { name: "Test Run", exact: true }).click();
-    const guardrails = inspector.getByRole("region", { name: "Saved guardrails" });
+    const guardrails = (await openPart(page, "try")).getByRole("region", { name: "Saved guardrails" });
     await guardrails.getByText("No guardrails saved for this hook.").or(guardrails.getByRole("alert")).first().waitFor();
     assert.equal(await guardrails.getByRole("alert").count(), 0, "the hook's saved guardrails load");
     await closeInspector(page);
-    await namesClosed(page, "Subagent", reviewer, "the Hooks tab");
+    await namesClosed(page, "Subagent", reviewer, "its hooks");
     await hubTab(page, "agents").click();
     await page.locator("#content").getByText("planner").first().waitFor();
-    await namesClosed(page, "Subagent", reviewer, "the Subagents tab");
+    await namesClosed(page, "Subagent", reviewer, "its subagents");
     await shot(page, "closed-subagent-folder-subagents");
-    await opensWith(page, page.locator('[data-focus-key^="agent-inspect:"]', { hasText: "planner" }), "Raw", "Name each file you read.");
+    await opensWith(page, page.locator("[data-agent-id]", { hasText: "planner" }), "says", "Name each file you read.");
     await closeInspector(page);
     await hubTab(page, "mcp").click();
     await page.locator("#content").getByText("docs-server").first().waitFor();
-    await namesClosed(page, "Subagent", reviewer, "the MCP tab");
-    await page.locator("[data-mcp-id]", { hasText: "docs-server" }).click();
-    await inspector.locator('[data-focus-key="mcp-tab:config"]').click();
-    assert.match(await inspector.getByTestId("mcp-config").innerText(), /"command": "docs-server"/);
+    await namesClosed(page, "Subagent", reviewer, "its tool servers");
+    await opensWith(page, page.locator("[data-mcp-id]", { hasText: "docs-server" }), "says", '"command": "docs-server"');
     await closeInspector(page);
 
     reopen();
-    await click(page, "Refresh");
+    await rescan(page);
     await closedNotice(page, "Subagent").waitFor({ state: "detached" });
     await hubTab(page, "agents").click();
     await page.locator("#content").getByText("planner").first().waitFor();
 
-    // With no subagent left to list, the hub has no Subagents tab to name the folder on.
+    // With no subagent left to list, the Library has no Subagents button, so the folder is named beside the skills.
     await hubTab(page, "skills").click();
     reopen = denyRead(subagents);
-    await click(page, "Refresh");
+    await rescan(page);
     await closedNotice(page, "Subagent").waitFor();
     assert.equal(await hubTab(page, "agents").count(), 0);
     await page.locator('[data-skill-key="installed:claude:ub-mode"]').waitFor();
-    await namesClosed(page, "Subagent", subagents, "the hub without a Subagents tab");
+    await namesClosed(page, "Subagent", subagents, "the Library without its Subagents button");
     assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the agents folder either");
-    await shot(page, "closed-subagent-folder-without-its-tab");
+    await shot(page, "closed-subagent-folder-without-its-button");
   } finally {
     reopen();
   }
