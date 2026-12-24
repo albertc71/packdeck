@@ -208,9 +208,9 @@ test("a press that stopped offers its set again although another program's set r
   assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, undefined, "the set can still be read and decided");
 });
 
-// Intent: the same report. A set offered again is checked afresh, so the check must not count the agent that the stopped press
-// had added and taken back.
-test("a press that added an agent and stopped offers a check that reads as before", async (t) => {
+// Intent: the same report. What a stopped or undone set took back is gone for the rest of the app too: the organizer reads the
+// skills of the agents Packdeck then has, and its request must not list those of an agent that is no longer there.
+test("an agent that a stopped press or Undo took back leaves its skills out of the organizer's request", async (t) => {
   const { engine, root } = workspace(t);
   const skills = path.join(root, "orbit", "skills");
   fs.mkdirSync(path.join(skills, "changelog"), { recursive: true });
@@ -219,16 +219,21 @@ test("a press that added an agent and stopped offers a check that reads as befor
   const shown = await engine.changePlanRequest(input);
   const addOrbit = { operations: [{ op: "add", id: "agent:orbit", manifest: { id: "orbit", name: "Orbit", reload: "open a fresh session", skills: [{ path: skills, switch: "quarantine" }] } }] };
   const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can add it.", addOrbit) });
-  const before = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
-  assert.ok(before.ok);
+  const { digest } = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  const listed = async () => (await engine.organizerRequest()).prompt.text.includes("How this team writes its changelog");
+  const press = () => engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest });
   const rename = fs.renameSync;
   t.mock.method(fs, "renameSync", (from: string, to: string) => {
     if (path.basename(to) === "plugin-history.json") throw new Error("the disk went away");
     rename(from, to);
   });
-  await assert.rejects(engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest: before.digest }), /the disk went away/);
+  await assert.rejects(press(), /the disk went away/);
   t.mock.restoreAll();
-  assert.deepEqual(await engine.changePlanCheck({ conversation: kept.id, message: 1 }), before);
+  assert.equal(await listed(), false, "after the stopped press");
+  await press();
+  assert.equal(await listed(), true, "while Orbit is there");
+  await engine.changePlanUndo({ conversation: kept.id, message: 1 });
+  assert.equal(await listed(), false, "after Undo");
 });
 
 test("a refused change set names its reason and changes nothing, and Discard records the choice", async (t) => {

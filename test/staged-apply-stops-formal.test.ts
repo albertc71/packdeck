@@ -18,12 +18,15 @@ type Kind = { prepare: (engine: Engine, root: string) => void; operations: (root
 
 const matt = fileURLToPath(new URL("./fixtures/matt", import.meta.url));
 const KINDS: Record<string, Kind> = {
-  "swaps two agents and puts a skill back": {
+  "swaps two agents and puts two skills back": {
     prepare(engine, root) {
+      const folder = path.join(root, ".claude", "skills");
+      fs.mkdirSync(path.join(folder, "release-notes"));
+      fs.writeFileSync(path.join(folder, "release-notes", "SKILL.md"), "---\nname: release-notes\ndescription: How this team writes its release notes\n---\n\nName each fix.\n");
       engine.scan();
-      engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "team/changelog", harness: "kimi", enabled: false });
-      // The skill's own folder went with it, so putting the skill back makes that folder again.
-      fs.rmSync(path.join(root, ".claude", "skills", "team"), { recursive: true, force: true });
+      for (const relativePath of ["release-notes", "team/changelog"]) engine.toggleInstalledSkill({ packId: "installed:claude", relativePath, harness: "kimi", enabled: false });
+      // The first skill goes back into a folder that is there; the second one's folder is gone, so the set makes it again.
+      fs.rmSync(path.join(folder, "team"), { recursive: true, force: true });
     },
     operations: (root) => [{ op: "remove", id: "agent:kimi" }, { op: "add", id: "agent:orbit", manifest: { id: "orbit", name: "Orbit", reload: "open a fresh session", skills: [{ path: path.join(root, ".claude", "skills"), switch: "quarantine" }] } }],
   },
@@ -135,7 +138,7 @@ for (const [name, kind] of Object.entries(KINDS)) for (const failure of FAILURES
 test("an Undo that stops leaves everything as before the press once the disk works again, whichever write it stops at", async (t) => {
   let stops = 0;
   for (const failure of [FAILURES[2], FAILURES[3]]) for (let at = 1; ; at++) {
-    const end = await stopAt(t, KINDS["swaps two agents and puts a skill back"], failure, at, "Undo");
+    const end = await stopAt(t, KINDS["swaps two agents and puts two skills back"], failure, at, "Undo");
     if (!end) break;
     if (end.stopped) stops++;
     assert.deepEqual(end.recovered, [], `write ${at} ${failure}`);
