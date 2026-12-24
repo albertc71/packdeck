@@ -29,7 +29,7 @@ const Dot = ({ kind }: { kind: keyof typeof DOT }) => <span role="img" aria-labe
 
 function Coverage({ rows, agents, picked, onPick, gets }: { rows: CoverageRow[]; agents: AgentIdentity[]; picked?: Set<string>; onPick?: (name: string) => void; gets?: Set<string> }) {
   return (
-    <div className="mt-5 max-h-[min(46vh,420px)] overflow-auto">
+    <div className="mt-5 max-h-[min(48vh,436px)] overflow-auto">
       <table className="w-full table-fixed border-collapse text-sm" aria-label="Which agent has which skill">
         <thead className="sticky top-0 z-10 bg-background">
           <tr className="border-b">
