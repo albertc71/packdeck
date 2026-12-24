@@ -152,9 +152,11 @@ test("a switched-off command whose moved file cannot be used is left out by name
   const record = path.join(homes.packdeck, "disabled", "entities.json");
   const entries = fs.readFileSync(record);
   fs.writeFileSync(record, "[");
-  const unread = leftOut(engine.on("Review").effects);
-  assert.equal(unread.length, 2);
-  for (const said of unread) assert.match(said, /: left out the command deploy; it is not in its folder, and Packdeck could not read its record of switched-off files \(/);
+  const unread = (said: string[], why: string) => assert.deepEqual(leftOut(said).map((line) => line.split(" (")[0]), ["Daily", "Review"].map((profile) => `${profile}: left out the command deploy; ${why}, and Packdeck could not read its record of switched-off files`));
+  unread(engine.on("Review").effects, "it is not in its folder");
+  fs.mkdirSync(own.deploy);
+  unread(engine.off("Review").effects, "its path is outside allowed command folders, linked, or not a plain markdown file");
+  fs.rmdirSync(own.deploy);
   fs.writeFileSync(record, entries);
 
   // Switched on again, the command is back in each profile that had to leave it out, without another switch.
@@ -200,25 +202,28 @@ test("a command's switch stands beside a saved profile that cannot be written, a
 
 // VISION.md: Packdeck names what it cannot match to its record. Restore takes a left-out command's published copy away too,
 // so it says so as a switch does.
-type Unusable = { what: string; why: (moved: string) => string; from?: string; before?: (own: string) => void; after?: (moved: string) => void; skip?: string | false };
+type Unusable = { what: string; why: (moved: string, own: string) => string; from?: string; before?: (own: string) => void; after?: (moved: string, own: string) => void; stays?: true; skip?: string | false };
+const takenPlace = (own: string) => `something else, such as a link or a folder, has taken its place at ${own}`;
 const unusable: Unusable[] = [
   { what: "was edited", why: (moved) => `its file at ${moved} does not match Packdeck's record of what it moved`, after: (moved) => fs.writeFileSync(moved, body("something else")) },
   // SOURCE_LIMITS.bytes and one more; the file takes no room on most disks.
   { what: "is over the size limit", why: () => "its file is missing, linked, or too large", after: (moved) => fs.truncateSync(moved, SOURCE_LIMITS.bytes + 1) },
+  { what: "has a folder in its old place", why: (_, own) => takenPlace(own), after: (_, own) => fs.mkdirSync(own), stays: true },
+  { what: "has a link in its old place", why: (_, own) => takenPlace(own), after: (moved, own) => fs.symlinkSync(moved, own), stays: true, skip: process.platform === "win32" && "a link to a file needs a right there" },
   { what: "cannot be read", why: () => "its file changed or could not be read safely", after: denyRead, skip: readsEverything },
   { what: "has front matter that never ends", from: " from installed:claude", why: () => "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see", before: (own) => fs.writeFileSync(own, "---\ndescription: Used for deploy\n\nHow to do deploy\n") },
 ];
-for (const { what, why, from = "", before, after, skip } of unusable) {
+for (const { what, why, from = "", before, after, stays, skip } of unusable) {
   test(`a switched-off command whose file ${what} is left out as switched off, by a switch and by Restore`, { skip }, (t) => {
     const { engine, own, ids, moved, published, switchSkill } = setup(t);
-    const line = (state: string) => ["Daily", "Review"].map((profile) => `${profile}: left out the command deploy${from}; it ${state} switched off, and ${why(moved)}`);
+    const line = (state: string) => ["Daily", "Review"].map((profile) => `${profile}: left out the command deploy${from}; it ${state} switched off, and ${why(moved, own.deploy)}`);
     before?.(own.deploy);
     assert.deepEqual(leftOut(engine.toggleCommand(ids.deploy, false).effects), before ? line("is") : []);
-    after?.(moved);
-    assert.deepEqual(leftOut(engine.restore()), line("was"));
+    after?.(moved, own.deploy);
+    assert.deepEqual(leftOut(engine.restore()), line(stays ? "is" : "was"));
     assert.deepEqual([published("pd-daily"), published("pd-review")], [STANDUP, []]);
-    // Restore puts back only a file that is the one Packdeck moved.
-    assert.equal(fs.existsSync(own.deploy), before !== undefined);
+    // Restore puts back only a file that is the one Packdeck moved, and only where nothing is.
+    assert.equal(fs.existsSync(moved), after !== undefined);
     if (after) assert.deepEqual(leftOut(switchSkill(false)), line("is"));
   });
 }
@@ -241,8 +246,8 @@ test("Restore names a switched-off command the published profile was already wit
   assert.deepEqual([published("pd-daily"), published("pd-review")], [DAILY, DEPLOY]);
 });
 
-// Intent: a review of this change. Moving a command no saved profile holds changes nothing a profile publishes, so it leaves
-// the agents' settings alone, here a settings.json the person took Packdeck's entries out of.
+// Moving a command no saved profile holds changes nothing a profile publishes, so it leaves the agents' settings alone, here
+// a settings.json the person took Packdeck's entries out of.
 test("switching a command no saved profile holds, alone or in a batch, writes no profile and no agent's settings", (t) => {
   const { homes, engine, own, ids } = setup(t);
   const names = ["notes", "retro"];

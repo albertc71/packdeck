@@ -5,7 +5,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES, type FrontMatter } fr
 import { parkedNames } from "./plugin-writes.ts";
 import type { HarnessId, QuarantineEntry, SkillRecord, UnopenedFolder } from "./types.ts";
 
-const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
+export const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
 
 // Front matter as parsed from each SKILL.md, by file, with the text it came from.
 export type ParsedMatter = Map<string, { text: string; matter: FrontMatter }>;

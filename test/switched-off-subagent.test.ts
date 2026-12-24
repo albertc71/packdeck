@@ -8,7 +8,9 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes, resolveHarnessHomes } from "../src/paths.ts";
+import { SOURCE_LIMITS } from "../src/plugin-parts.ts";
 import { installStandIns } from "./agent-env.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 installStandIns("node", "sh");
@@ -253,16 +255,82 @@ test("a subagent's switch stands beside a saved profile that cannot be written, 
 test("a switched-off subagent whose file or folder was edited is left out as switched off, by a switch and by Restore", (t) => {
   const { homes, engine, own, ids, moved, published, switchSkill } = setup(t);
   engine.toggleAgentsMany([{ id: ids.reviewer, enabled: false }, { id: ids.planner, enabled: false }]);
-  const planner = path.join(homes.packdeck, "disabled", "agents", "agents", "agents", "planner", "agent.md");
-  const line = (state: string) => (([["Daily", "reviewer", moved], ["Daily", "planner", planner], ["Review", "reviewer", moved]]) as const).map(([profile, name, file]) =>
-    `${profile}: left out the subagent ${name}; it ${state} switched off, and its file at ${file} does not match Packdeck's record of what it moved`);
+  const planner = path.join(homes.packdeck, "disabled", "agents", "agents", "agents", "planner");
+  const line = (state: string) => (([["Daily", "reviewer", `file at ${moved}`], ["Daily", "planner", `folder at ${planner}`], ["Review", "reviewer", `file at ${moved}`]]) as const).map(([profile, name, place]) =>
+    `${profile}: left out the subagent ${name}; it ${state} switched off, and its ${place} does not match Packdeck's record of what it moved`);
   const leftOut = (said: string[]) => said.filter((item) => item.includes("left out"));
-  for (const file of [moved, planner]) fs.appendFileSync(file, "One more step\n");
+  for (const file of [moved, path.join(planner, "agent.md")]) fs.appendFileSync(file, "One more step\n");
   assert.deepEqual(leftOut(switchSkill(false)), line("is"));
   assert.deepEqual([published("pd-daily"), published("pd-review")], [[], []]);
   assert.deepEqual(leftOut(engine.restore()), line("was"));
   assert.deepEqual([fs.existsSync(own.reviewer), fs.existsSync(own.planner)], [false, false]);
 });
+
+// The same for one whose old place is taken: Packdeck takes no folder and follows no link there.
+test("a switched-off subagent whose old place holds a folder or a link is left out as switched off, by a switch and by Restore", (t) => {
+  const { root, engine, own, ids, moved, published, switchSkill } = setup(t);
+  engine.toggleAgentsMany([{ id: ids.reviewer, enabled: false }, { id: ids.planner, enabled: false }]);
+  fs.mkdirSync(own.reviewer);
+  const elsewhere = path.join(root, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  fs.writeFileSync(path.join(elsewhere, "agent.md"), "---\nname: planner\n---\n\nHow to do something else\n");
+  fs.symlinkSync(elsewhere, path.dirname(own.planner), process.platform === "win32" ? "junction" : "dir");
+  const lines = ([["Daily", "reviewer"], ["Daily", "planner"], ["Review", "reviewer"]] as const).map(([profile, name]) =>
+    `${profile}: left out the subagent ${name}; it is switched off, and something else, such as a link or a folder, has taken its place at ${own[name]}`);
+  const leftOut = (said: string[]) => said.filter((item) => item.includes("left out"));
+  assert.deepEqual(leftOut(switchSkill(false)), lines);
+  assert.deepEqual([published("pd-daily"), published("pd-review")], [[], []]);
+  assert.deepEqual(leftOut(engine.restore()), lines);
+  assert.equal(fs.existsSync(moved), true);
+});
+
+// Every switch writes every profile, so one subagent's folder must not hold the others up, nor a part of it that can be read
+// pass for the whole: a switch records a folder without what it could not open in it.
+type Unchecked = { what: string; why: string; before?: (folder: string) => () => void; after?: (folder: string) => () => void; skip?: string | false };
+const DENIED = process.platform === "win32" ? "EPERM" : "EACCES";
+const over = `over the limit of ${SOURCE_LIMITS.files} files and folders and 100 MB for one folder`;
+const tooLarge = (folder: string) => {
+  const file = path.join(folder, "data.bin");
+  fs.writeFileSync(file, "");
+  // The file takes no room on most disks.
+  fs.truncateSync(file, SOURCE_LIMITS.bytes + 1);
+  return () => fs.rmSync(file);
+};
+const tooMany = (folder: string) => {
+  const cases = path.join(folder, "cases");
+  fs.mkdirSync(cases);
+  for (let index = 0; index < SOURCE_LIMITS.files; index += 1) fs.writeFileSync(path.join(cases, `${index}`), "");
+  return () => fs.rmSync(cases, { recursive: true });
+};
+const unchecked: Unchecked[] = [
+  { what: "holds a file larger than a pack may be", why: `data.bin: ${over}`, before: tooLarge },
+  { what: "holds more files than a pack may", why: `${path.join("cases", path.sep)}: ${over}`, before: tooMany },
+  { what: "holds a file that cannot be read", why: `${path.join("notes", "steps.md")}: ${DENIED}`, after: (folder) => denyRead(path.join(folder, "notes", "steps.md")), skip: readsEverything },
+  { what: "holds a folder that was closed before the switch", why: `${path.join("notes", path.sep)}: ${DENIED}`, before: (folder) => denyRead(path.join(folder, "notes")), skip: readsEverything },
+];
+for (const { what, why, before, after, skip } of unchecked) {
+  test(`a switched-off subagent whose folder ${what} is left out as switched off, and every profile is written`, { skip }, (t) => {
+    const { homes, engine, own, ids, published, switchSkill } = setup(t);
+    const home = path.dirname(own.planner);
+    const folder = path.join(homes.packdeck, "disabled", "agents", "agents", "agents", "planner");
+    const leftOut = (said: string[]) => said.filter((item) => item.includes("left out"));
+    const line = (state: string) => [`Daily: left out the subagent planner; it ${state} switched off, and Packdeck could not check its folder at ${folder} against its record of what it moved (${path.join(folder, why)})`];
+    const anew = "reviewer.md: How to do it anew";
+    fs.mkdirSync(path.join(home, "notes"));
+    fs.writeFileSync(path.join(home, "notes", "steps.md"), "One step\n");
+    let undo = before?.(home);
+    const off = engine.toggleAgent(ids.planner, false).effects;
+    assert.deepEqual([fs.existsSync(own.planner), leftOut(off), published("pd-daily")], [false, before ? line("is") : [], before ? [REVIEWER] : [PLANNER, REVIEWER]]);
+    undo ??= after!(folder);
+    fs.writeFileSync(own.reviewer, "---\nname: reviewer\n---\n\nHow to do it anew\n");
+    assert.deepEqual(leftOut(switchSkill(false)), line("is"));
+    assert.deepEqual([published("pd-daily"), published("pd-review")], [[anew], [anew]]);
+    if (before) assert.deepEqual(leftOut(engine.restore()), line("was"));
+    undo();
+    assert.deepEqual(leftOut(switchSkill(true)), []);
+    assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER, anew], [anew]]);
+  });
+}
 
 // A profile gives an agent one of two subagents that say the same. One that is left out must not count as that one.
 test("a switched-off subagent edited to say what another one in the profile says does not keep that one from Claude Code", (t) => {
