@@ -783,8 +783,9 @@ export interface ParsedTomlHook {
   env?: Record<string, string>;
   headers?: Record<string, string>;
   name?: string;
-  // Every key of the hook's own table, of its group's and of the tables under it, known to Packdeck or not.
-  fields: string[];
+  // For a hook in a group, every key of the group and every key of the hook, known to Packdeck or not, each with its
+  // value or undefined where Packdeck cannot read one. A dotted key and a table under either are named by their path.
+  grouped?: { group: ReadonlyMap<string, unknown>; hook: ReadonlyMap<string, unknown> };
   groupIndex: number;
   hookIndex: number;
   // Exact character span of the removable block in source text (the [[hooks]] or [[hooks.<Event>]] / [[hooks.<Event>.hooks]] block).
@@ -1203,10 +1204,11 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
     enforced: boolean;
     groupIndex: number;
     hookIndex: number;
-    fields: string[];
     blockStart: number;
     blockEnd: number;
   } | null = null;
+  // The last group of each event and that group's last hook, which any later table under either still belongs to.
+  const lastGroups = new Map<string, { group: Map<string, unknown>; hook?: Map<string, unknown> }>();
 
   for (let bi = 0; bi < blocks.length; bi += 1) {
     const block = blocks[bi];
@@ -1246,7 +1248,6 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         ...(env ? { env } : {}),
         ...(headers ? { headers } : {}),
         ...(name ? { name } : {}),
-        fields: Object.keys(fields),
         groupIndex: kimiIndex,
         hookIndex: 0,
         blockStart: block.start,
@@ -1270,12 +1271,14 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         enforced: blockEnforced,
         groupIndex,
         hookIndex: 0,
-        fields: Object.keys(fields),
         blockStart: block.start,
         blockEnd: block.end,
       };
+      const group = tableKeys(body);
+      lastGroups.set(event, { group });
       if (Array.isArray(fields.hooks)) {
         const handlers = fields.hooks.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && !Array.isArray(item)));
+        const written = inlineTablesAt(body, "hooks");
         for (let hi = 0; hi < handlers.length; hi += 1) {
           const rec = handlers[hi];
           const command = typeof rec.command === "string" ? rec.command : undefined;
@@ -1301,7 +1304,7 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
             ...(enforced !== undefined ? { enforced } : {}),
             ...(env ? { env } : {}),
             ...(headers ? { headers } : {}),
-            fields: [...currentEventBlock.fields, ...Object.keys(rec)],
+            grouped: { group, hook: inlineTableKeys(written[hi] ?? "") },
             groupIndex,
             hookIndex: currentEventBlock.hookIndex++,
             blockStart: block.start,
@@ -1333,7 +1336,6 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
           ...(enforced !== undefined ? { enforced } : {}),
           ...(env ? { env } : {}),
           ...(headers ? { headers } : {}),
-          fields: Object.keys(fields),
           groupIndex,
           hookIndex: currentEventBlock.hookIndex++,
           blockStart: block.start,
@@ -1351,6 +1353,9 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       const matcher = typeof fields.matcher === "string" ? fields.matcher : (parentMatch?.matcher ?? "");
       const groupIndex = parentMatch ? parentMatch.groupIndex : (eventGroupCounts.get(event) ?? 0);
       const hookIndex = parentMatch ? parentMatch.hookIndex++ : 0;
+      const last = lastGroups.get(event);
+      const hook = tableKeys(body);
+      if (last) last.hook = hook;
       const command = typeof fields.command === "string" ? fields.command : undefined;
       const url = typeof fields.url === "string" ? fields.url : undefined;
       if (!command && !url) continue;
@@ -1374,7 +1379,8 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
         ...(enforced !== undefined ? { enforced } : {}),
         ...(env ? { env } : {}),
         ...(headers ? { headers } : {}),
-        fields: [...(parentMatch?.fields ?? []), ...Object.keys(fields)],
+        // Without parentMatch the group's matcher was not read, so what the hook runs on is not known.
+        ...(last && parentMatch ? { grouped: { group: last.group, hook } } : {}),
         groupIndex,
         hookIndex,
         blockStart: block.start,
@@ -1384,7 +1390,11 @@ export function parseTomlHooks(text: string): ParsedTomlHook[] {
       continue;
     }
 
-    if (!isArray && segs[0] === "hooks" && segs.length > 1) results.at(-1)?.fields.push(segs[segs.length - 1]);
+    if (segs[0] === "hooks" && segs.length > 2) {
+      const last = lastGroups.get(segs[1]);
+      if (segs[2] === "hooks" && segs.length > 3) last?.hook?.set(segs.slice(3).join("."), undefined);
+      else last?.group.set(segs.slice(2).join("."), undefined);
+    }
 
     // Subtable headers/http_headers immediately following a TOML hook block:
     // [hooks.headers], [hooks.<Event>.headers], or [hooks.<Event>.hooks.headers].
@@ -1622,6 +1632,34 @@ function parseTomlValueAt(text: string, start: number, allowDottedInline = false
   const lineEnd = text.indexOf("\n", i);
   const line = text.slice(i, lineEnd < 0 ? text.length : lineEnd);
   return parseTomlScalar(line, allowDottedInline);
+}
+
+// Every key a table's body sets, by its path. A value or a whole line this file cannot read is undefined.
+function tableKeys(body: string): Map<string, unknown> {
+  const keys = new Map<string, unknown>();
+  for (const statement of tomlStatements(body)) {
+    if (!("header" in statement)) keys.set(statement.keys?.join(".") ?? "", statement.keys ? parseTomlValueAt(body, statement.valueStart) : undefined);
+  }
+  return keys;
+}
+
+function inlineTableKeys(raw: string): Map<string, unknown> {
+  const keys = new Map<string, unknown>();
+  for (const part of splitTomlTopLevel(raw.slice(1, -1))) {
+    const match = inlineEntryLine.exec(part);
+    keys.set(match ? Array.from(match[1].matchAll(headerKey), ([key]) => keyName(key) ?? "").join(".") : "", match ? parseTomlScalar(match[2]) : undefined);
+  }
+  return keys;
+}
+
+// The inline tables in the array a table's body sets key to, as written, in the order parseTomlScalar reads them.
+function inlineTablesAt(body: string, key: string): string[] {
+  for (const statement of tomlStatements(body)) {
+    if ("header" in statement || statement.keys?.join(".") !== key) continue;
+    const array = stripTomlCommentsMultiline(sliceTomlBalanced(body, statement.valueStart, "[", "]")).trim();
+    return splitTomlTopLevel(array.slice(1, -1)).filter((item) => item.startsWith("{") && item.endsWith("}"));
+  }
+  return [];
 }
 
 function readBlockFields(body: string): Record<string, unknown> {

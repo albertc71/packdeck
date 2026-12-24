@@ -1613,13 +1613,22 @@ export function askedProgram(part: ExecPart): string | null {
   return line && installedAt(line[1]) ? line[2] : null;
 }
 
-// Beside a settings hook that starts the same script directly, the pack's copy ends here when the agent's shell finds
-// the script's program, since the settings' copy runs then, and starts with the program Packdeck found when it does not.
-// Asking for a file that can run, with any shell function of that name put aside, is what keeps the hook from being
-// lost: command -v alone also names a function and, in some shells, a file that cannot run, and env starts neither.
-const askingFor = (program: string) => `[ -x "$(unset -f ${program} 2>/dev/null; command -v ${program})" ] || `;
-const ASKING = /^\[ -x "\$\(unset -f ([\w/][\w.+/-]*) 2>\/dev\/null; command -v \1\)" \] \|\| /;
-export const asksFirst = (command: string): boolean => ASKING.test(command);
+// Beside a settings hook that starts the same script directly, the pack's copy ends here when env finds the script's
+// program, since the settings' copy runs then, and starts with the program Packdeck found when it does not. The question
+// looks as env does, for a file that can run in each folder of PATH in turn, because a shell's own lookup also names a
+// function, an alias, a builtin or a file that cannot run, and env starts none of those. PATH is split by hand since zsh
+// leaves a variable in one piece, and in a subshell so that p and d never reach the hook.
+const askingFor = (program: string): string =>
+  program.includes("/")
+    ? `[ -f ${program} ] && [ -x ${program} ] || `
+    : `(p="\${PATH}:"; while [ "$p" ]; do d=\${p%%:*}; p=\${p#*:}; [ -f "\${d:-.}/${program}" ] && [ -x "\${d:-.}/${program}" ] && exit; done; exit 1) || `;
+
+// A hook command without the question askingFor puts before it, or the same command when it asks nothing.
+export function withoutQuestion(command: string): string {
+  const program = /^(?:\[ -f |\(p=[^/]*\/)([\w/][\w.+/-]*)/.exec(command)?.[1];
+  const question = program === undefined ? "" : askingFor(program);
+  return command.startsWith(question) ? command.slice(question.length) : command;
+}
 
 export type Written = { entry: Record<string, unknown>; matcher?: string } | { reason: string };
 
@@ -1734,7 +1743,7 @@ const unverifiedAs = (kind: ExecPart["kind"], what: string): Declaration => ({ k
 // same program and script either way, so a yes to the hook covers both.
 const withoutAsking = (form: Target, entry: unknown): unknown => {
   const command = form !== "antigravity" && entry && typeof entry === "object" ? (entry as Record<string, unknown>).command : undefined;
-  return typeof command === "string" && asksFirst(command) ? { ...(entry as Record<string, unknown>), command: command.replace(ASKING, "") } : entry;
+  return typeof command === "string" ? { ...(entry as Record<string, unknown>), command: withoutQuestion(command) } : entry;
 };
 // A matcher is classified once for its group, not once for each hook in it.
 const hookDeclaration = (form: Target, event: string, matcher: unknown, entry: unknown): Declaration =>

@@ -12,7 +12,7 @@ import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { askedProgram, asksFirst, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { askedProgram, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, linksBefore } from "./skills.ts";
@@ -64,6 +64,8 @@ export interface DedupeItem {
   // For a pack hook that can ask for its script's program first: that program, the identity of a settings hook that
   // starts the same script directly, and the plain command as each agent's file holds it.
   asks?: { program: string; startedDirectly: string; plain: Partial<Record<CopyHarness, string>> };
+  // A hook in a published plugin that asks first, compared and named by the command that follows the question.
+  asksFirst?: true;
 }
 
 export type DedupeWarningCode =
@@ -1509,19 +1511,19 @@ function extractHooksFromObject(
   const hooksVal = obj.hooks;
   if (!hooksVal || typeof hooksVal !== "object" || Array.isArray(hooksVal)) return;
   let index = 0;
-  const pushHook = (event: string, matcher: string, record: Record<string, unknown>, group: string[] = []): void => {
+  const pushHook = (event: string, matcher: string, record: Record<string, unknown>, group?: Record<string, unknown>): void => {
     const hookType = typeof record.type === "string" ? record.type : typeof record.url === "string" ? "http" : "command";
     const command = typeof record.command === "string" ? record.command : undefined;
     const explicitArgs = Array.isArray(record.args)
       ? record.args.filter((item): item is string => typeof item === "string")
       : undefined;
-    const rawTarget = command !== undefined
+    const written = command !== undefined
       ? (explicitArgs && explicitArgs.length > 0 ? [command, ...explicitArgs].join(" ") : command)
       : typeof record.url === "string"
         ? record.url
         : "";
-    // A plugin's copy that asks first stands by for the settings' copy, so the two never both run.
-    if (!rawTarget || (fromPlugin && asksFirst(rawTarget))) return;
+    const rawTarget = fromPlugin ? withoutQuestion(written) : written;
+    if (!rawTarget) return;
     const expandRoot = (value: string): string =>
       pluginRoot
         ? value
@@ -1534,7 +1536,7 @@ function extractHooksFromObject(
       ? [expandRoot(command), ...explicitArgs.map(expandRoot)]
       : null;
     const within = fromPlugin ? pluginRoot : undefined;
-    const plain = onlyPlainFields([...group, ...Object.keys(record)]);
+    const plain = group !== undefined && alwaysRuns(Object.entries(group), Object.entries(record));
     const identityWith = (home?: HomeReader | null) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, home, plain });
     const everywhere = hookHome?.everywhere, claude = rootId === "claude" ? hookHome?.claude(record.shell) : null;
     const identity = identityWith(everywhere);
@@ -1548,6 +1550,7 @@ function extractHooksFromObject(
       path: filePath,
       identity,
       ...(claude && claude !== everywhere ? { claudeIdentity: identityWith(claude) } : {}),
+      ...(rawTarget !== written ? { asksFirst: true } : {}),
       hookMeta: { event: normalizeHookEvent(event), matcher: matcher.trim(), hookType, target: rawTarget.trim() },
     });
   };
@@ -1559,7 +1562,7 @@ function extractHooksFromObject(
       const matcher = typeof rec.matcher === "string" ? rec.matcher : "";
       if (Array.isArray(rec.hooks)) {
         for (const inner of rec.hooks) {
-          if (inner && typeof inner === "object") pushHook(event, matcher, inner as Record<string, unknown>, Object.keys(rec));
+          if (inner && typeof inner === "object") pushHook(event, matcher, inner as Record<string, unknown>, rec);
         }
       } else if (typeof rec.command === "string" || typeof rec.url === "string") {
         pushHook(event, matcher, rec);
@@ -1629,10 +1632,19 @@ export function homeWrittenOut(command: string, home: HomeReader | null | undefi
   });
 }
 
-// The fields of a settings hook that leave open neither whether it runs nor where its shell looks for a program. Any
-// other, such as a condition, a shell or an environment of its own, could keep it from running where the pack's would.
-const PLAIN_HOOK_FIELDS = new Set(["type", "command", "args", "timeout", "matcher", "hooks", "name", "description", "statusMessage"]);
-const onlyPlainFields = (fields: readonly string[]) => fields.every((field) => PLAIN_HOOK_FIELDS.has(field));
+// The keys of a settings hook and of the group it stands in that change neither whether an agent runs it nor where its
+// shell looks for a program, each with the values every agent takes. An agent skips a hook with another value or without
+// a type, any other key could be a condition, a shell or an environment, and Codex starts a hook without its args. The
+// pack's copy must not stand by for a hook that may stay silent.
+const isText = (value: unknown) => typeof value === "string";
+const PLAIN_LABELS = { name: isText, description: isText };
+const PLAIN_GROUP: Record<string, (value: unknown) => boolean> = { ...PLAIN_LABELS, matcher: isText, hooks: Array.isArray };
+const PLAIN_HOOK: Record<string, (value: unknown) => boolean> = { ...PLAIN_LABELS, type: (value) => value === "command", command: isText, statusMessage: isText, timeout: (value) => Number.isInteger(value) && Number(value) > 0 };
+function alwaysRuns(group: Iterable<[string, unknown]>, hook: Iterable<[string, unknown]>): boolean {
+  const keys = [...hook];
+  const only = (entries: Iterable<[string, unknown]>, plain: typeof PLAIN_HOOK) => [...entries].every(([key, value]) => Object.hasOwn(plain, key) && plain[key](value));
+  return keys.some(([key]) => key === "type") && only(group, PLAIN_GROUP) && only(keys, PLAIN_HOOK);
+}
 
 function canStart(file: string): boolean {
   try {
@@ -1668,8 +1680,9 @@ export function writtenHookIdentity(
     hook.argv,
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
-  // A relative path is read from whatever folder the agent works in, not from the settings' own.
-  const starts = options?.plain && script?.launcher.length === 0 && path.isAbsolute(script.file) && process.platform !== "win32" && canStart(script.file);
+  // A relative path is read from whatever folder the agent works in, not from the settings' own, and words the shell
+  // still changes may start another script or give it other arguments.
+  const starts = options?.plain && script?.launcher.length === 0 && path.isAbsolute(script.file) && process.platform !== "win32" && posixComparisonWords(target) !== null && canStart(script.file);
   return starts ? { ...identity, starts } : identity;
 }
 
@@ -1880,7 +1893,7 @@ function extractTomlHooks(
     const explicitArgv = parsed.type === "command" && parsed.command && parsed.args !== undefined
       ? [parsed.command, ...parsed.args]
       : null;
-    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir, { home: hookHome?.everywhere, plain: onlyPlainFields(parsed.fields) });
+    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir, { home: hookHome?.everywhere, plain: parsed.grouped !== undefined && alwaysRuns(parsed.grouped.group, parsed.grouped.hook) });
     const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:toml:${idx++}:${identity.sha256.slice(0, 12)}`,
@@ -2953,8 +2966,9 @@ export function runDedupeCheck(
       // A skill's own hooks come last and never join loadedHooks: they run while their skill is in use, beside every
       // hook that always runs but not beside another skill's.
       for (const pub of [...publishedItems.filter((item) => !item.declaredBySkill), ...publishedItems.filter((item) => item.declaredBySkill)]) {
-        // A copy written before the settings started the same script does not ask first yet, so both run.
-        const source = pub.kind === "hook" && !pub.declaredBySkill
+        // A copy written before the settings started the same script does not ask first yet, so both run. One that asks
+        // never runs beside that settings hook, only beside another plugin's copy where the agent lacks the program.
+        const source = pub.kind === "hook" && !pub.declaredBySkill && !pub.asksFirst
           ? profileItems.find(({ slug, asks, hookMeta }) => slug === pub.slug && asks?.plain[copyHarness] === pub.hookMeta!.target && hookMeta!.event === pub.hookMeta!.event && hookMeta!.matcher === pub.hookMeta!.matcher)
           : undefined;
         const standby = source && selection.standbys.find(({ slug, partId }) => slug === source.slug && partId === source.partId);

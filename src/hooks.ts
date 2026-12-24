@@ -1803,12 +1803,10 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
   // A yes alone runs nothing, so a pack hook's "allowed" state counts only where a written plugin holds the hook.
-  const copyIn = (hook: HookRecord, harness: HarnessId) => loaded.get(hook.id)?.find((copy) => copy.harness === harness);
+  // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
+  const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
   const runsIn = (hook: HookRecord) =>
-    hook.states.filter((s) => {
-      const copy = s.status === "allowed" ? copyIn(hook, s.harness) : undefined;
-      return s.status === "allowed" ? copy && !copy.standsBy : isActiveStatus(s.status);
-    }).map((s) => s.harness);
+    hook.states.filter((s) => (s.status === "allowed" ? copiesIn(hook, s.harness).some((copy) => !copy.standsBy) : isActiveStatus(s.status))).map((s) => s.harness);
   const active = records.filter(isActive);
   // Two agents read a hook in a way of their own. Claude Code may read a path in its settings unlike Grok Build, which
   // loads those hooks too. Antigravity has other names for the tools, so there a pack's hook has the matcher Packdeck
@@ -1882,9 +1880,9 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
     const running = runsIn(hook);
     const twice = alsoIn(running);
     const idle = hook.states.filter((s) => s.status === "allowed" && !running.includes(s.harness)).map((s) => s.harness);
-    const program = idle.map((harness) => copyIn(hook, harness)?.standsBy).find(Boolean);
-    const standby = alsoIn(idle.filter((harness) => copyIn(hook, harness)));
-    const elsewhere = alsoIn(idle.filter((harness) => !copyIn(hook, harness)));
+    const program = idle.flatMap((harness) => copiesIn(hook, harness)).find((copy) => copy.standsBy)?.standsBy;
+    const standby = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length > 0));
+    const elsewhere = alsoIn(idle.filter((harness) => copiesIn(hook, harness).length === 0));
     hook.duplicateStatus = twice.harnesses.length > 0
       ? { status: "active-duplicate", harnesses: twice.harnesses, hookIds, detail: `Also active from ${twice.from} in ${twice.harnesses.join(", ")}` }
       : standby.harnesses.length > 0
