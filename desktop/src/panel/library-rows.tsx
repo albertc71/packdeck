@@ -54,7 +54,8 @@ export function testEntry(actions: Actions, entry: LibraryEntry) {
 export function entrySwitchLabel(entry: LibraryEntry) {
   if (entry.kind === "skills") {
     const { canToggle, copies, reach } = entry.record
-    return canToggle ? switchLabel(`Toggle ${entry.name}`, copies, entry.packId, reach) : `Toggle ${entry.name}`
+    const { control } = entry
+    return canToggle ? switchLabel(`Toggle ${entry.name}`, copies, entry.packId, reach) : `Toggle ${entry.name}${control.type === "switch" && control.asks ? `. ${control.why}` : ""}`
   }
   return `Toggle ${({ hooks: "hook", agents: "subagent", mcp: "tool server", commands: "command" } as const)[entry.kind]} ${entry.name}`
 }
@@ -74,7 +75,7 @@ function EntryControl({ entry, tile, latestActions }: { entry: LibraryEntry; til
   const busy = React.useContext(Busy)
   const { control } = entry
   if (control.type === "switch") {
-    const toggle = <PanelSwitch checked={control.on} allowedOnly={control.idle} focusKey={`${PREFIX[entry.kind]}-switch:${entry.key}`} label={entrySwitchLabel(entry)} disabled={busy || control.locked} onChange={() => switchEntry(latestActions.current, entry)} />
+    const toggle = <PanelSwitch checked={control.on} allowedOnly={control.idle} focusKey={`${PREFIX[entry.kind]}-switch:${entry.key}`} label={entrySwitchLabel(entry)} disabled={busy || (control.locked && !control.asks)} onChange={() => switchEntry(latestActions.current, entry)} />
     return <span title={control.locked ? control.why : undefined} className={`${above} flex shrink-0 items-center gap-1.5`}>{control.locked ? <LockIcon aria-hidden="true" className="size-3.5 text-muted-foreground" /> : null}{toggle}</span>
   }
   if (control.type === "waits") {

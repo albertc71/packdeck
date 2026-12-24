@@ -12,7 +12,7 @@ import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 import type { HarnessId } from "../src/types.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
-import { setup } from "./panel-setup.ts";
+import { closePanel, openItem, setup, skillRow } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 function skill(folder: string, description: string) {
@@ -135,8 +135,8 @@ test("a folder's switch reads off once it has switched off all it can, and the n
   }
 });
 
-test("a skill no switch reaches is drawn as its agents load it, and its inspector's switch cannot be pressed and says why on every tab", async (t) => {
-  const { dir, doc, nav, button, until } = await setup(t, undefined, (dir) => {
+test("a skill no switch reaches is drawn as its agents load it in the list, under its agent and in its panel, no switch there can be pressed, and the panel says why", async (t) => {
+  const { dir, doc, nav, until } = await setup(t, undefined, (dir) => {
     const at = (...parts: string[]) => path.join(dir, ...parts);
     skill(at("shared", "suite"), "Runs every check the project has");
     skill(at("shared", "suite", "lint"), "Runs the linter alone");
@@ -156,11 +156,10 @@ test("a skill no switch reaches is drawn as its agents load it, and its inspecto
     ] } };
   });
   const idle = () => doc.querySelector("#app[aria-busy=false]");
-  const card = (key: string) => doc.querySelector(`.skill-card[data-skill-key="installed:${key}"]`)!;
-  const mainSwitch = () => doc.querySelector<HTMLButtonElement>('.inspector-drawer button[role=switch][aria-label^="Switch "]')!;
-  const lock = () => [...doc.querySelectorAll('[data-testid="inspector-lock"] p')].map((line) => line.textContent);
-  nav("installed");
-  await until("the skills are listed", () => card("agents:suite"));
+  const listed = (key: string) => skillRow(doc, `installed:${key}`)!;
+  const drawn = (found: HTMLButtonElement) => [found.getAttribute("aria-checked"), found.disabled];
+  const panelSwitch = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="panel-switch"]')!;
+  const lock = () => [...doc.querySelectorAll('[data-testid="skill-lock"] .block')].map((line) => line.textContent);
 
   const nested = "Contains nested skills; cannot quarantine", grokOff = "Disabled in ~/.grok/config.toml";
   const locked: Array<[key: string, on: string, reasons: string[]]> = [
@@ -170,26 +169,22 @@ test("a skill no switch reaches is drawn as its agents load it, and its inspecto
     ["agents:team/changelog", "true", [`changelog is inside a linked folder (${path.join(dir, "shared", "team")}), so Packdeck leaves it in place`]],
     ["grok:deploy", "false", [grokOff]],
   ];
+  for (const view of ["installed", "library"]) {
+    await nav(view);
+    await until("the skills are listed", () => Boolean(doc.querySelector("[data-pack-heading]")) === (view === "library") && locked.every(([key]) => listed(key)));
+    for (const [key, on] of locked) assert.deepEqual(drawn(listed(key).querySelector<HTMLButtonElement>("button[role=switch]")!), [on, true], `${key} in ${view}`);
+  }
   for (const [key, on, reasons] of locked) {
-    assert.match(card(key).textContent!, /Locked/, key);
-    assert.equal(card(key).querySelector("button[role=switch]")!.getAttribute("aria-checked"), on, `${key} in the list`);
-    card(key).querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
-    await until(`${key} opens`, () => mainSwitch() && idle());
-    const tabs = [...doc.querySelectorAll<HTMLButtonElement>('.inspector-drawer [role="tab"]')];
-    assert.equal(tabs.length, 5);
-    for (const tab of tabs) {
-      tab.click();
-      await until(`${tab.textContent} is shown`, () => tab.getAttribute("aria-selected") === "true" && idle());
-      assert.deepEqual([mainSwitch().getAttribute("aria-checked"), mainSwitch().disabled, lock()], [on, true, reasons], `${key}, ${tab.textContent}`);
-    }
-    button("Close inspector").click();
-    await until("the inspector closes", () => !doc.querySelector(".inspector-drawer"));
+    await openItem(doc, listed(key));
+    await until(`the panel says why ${key} is locked`, () => lock().length);
+    assert.deepEqual([...drawn(panelSwitch()), lock()], [on, true, reasons], key);
+    await closePanel(doc);
   }
 
-  card("agents:release-notes").querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
-  await until("a skill with a switch can still be pressed", () => mainSwitch()?.disabled === false);
+  await openItem(doc, listed("agents:release-notes"));
+  await until("a skill with a switch can still be pressed", () => panelSwitch()?.disabled === false);
   assert.deepEqual(lock(), []);
-  mainSwitch().click();
+  panelSwitch().click();
   await until("it is switched off", () => idle() && !fs.existsSync(path.join(dir, "shared", "release-notes")));
 });
 

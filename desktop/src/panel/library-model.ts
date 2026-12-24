@@ -3,7 +3,7 @@
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
   agentCanDirectToggle, agentIsOn, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
-  hookTitle, hubTabShown, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, readerless,
+  hookTitle, hubTabShown, keptByLink, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
 import type { HubTab } from "./panel-state"
@@ -13,9 +13,10 @@ export const LIBRARY_KINDS: LibraryKind[] = ["skills", "hooks", "agents", "mcp",
 export const isLibraryKind = (tab: HubTab): tab is LibraryKind => (LIBRARY_KINDS as HubTab[]).includes(tab)
 
 // What stands at the end of a row. A part that runs code has no switch: its yes covers one exact file, so the row only
-// leads to the panel that shows that file.
+// leads to the panel that shows that file. A locked switch that asks can still be pressed: only a link to another skill
+// keeps that skill on, so the person is warned first.
 export type RowControl =
-  | { type: "switch"; on: boolean; locked: boolean; idle: boolean; why?: string }
+  | { type: "switch"; on: boolean; locked: boolean; asks?: boolean; idle: boolean; why?: string }
   | { type: "waits"; text: string }
   | { type: "allowed" }
   | { type: "refused"; why?: string }
@@ -114,11 +115,12 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
   const idle = !item.installed && item.isOn && !item.activeInProfile
   const unread = Boolean(item.installed && readerless(item))
   const on = item.isOn && !idle && !unread
-  const why = unread ? NO_READER_NOTE : item.canToggle ? undefined : item.states.find((s) => s.detail)?.detail
+  const kept = keptByLink(item)
+  const why = unread ? NO_READER_NOTE : item.canToggle ? undefined : (kept ?? item.states.find((s) => s.detail))?.detail
   return {
     kind: "skills", record: item, key: item.key, name: item.name, packId: item.packId, line: item.installed ? item.compactPath : `From ${item.packTitle}`,
     agents: agentsShown(item.harnesses, item.states, on), on,
-    control: { type: "switch", on: item.isOn, locked: !item.canToggle, idle, ...(why ? { why } : {}) },
+    control: { type: "switch", on: item.isOn, locked: !item.canToggle, asks: Boolean(kept), idle, ...(why ? { why } : {}) },
     waits: false,
     trouble: item.installed?.unreadable ? { text: "Can't be read" } : loadsTwice(duplicate), duplicate,
     tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
