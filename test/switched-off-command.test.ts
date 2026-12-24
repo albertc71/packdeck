@@ -204,7 +204,7 @@ test("a command's switch stands beside a saved profile that cannot be written, a
 // so it says so as a switch does.
 // Restore puts back only a file that is the one Packdeck moved, and only where nothing is: left is what is then in the moved
 // file's place, if not the command as it was, and in its old one, if anything.
-type Unusable = { what: string; why: (moved: string, own: string) => string; from?: string; before?: (own: string) => void; after?: (moved: string, own: string) => void | (() => void); left?: { moved?: string | null; own?: string }; stays?: true; skip?: string | false };
+type Unusable = { what: string; why: (moved: string, own: string) => string; from?: string; before?: (own: string) => void; after?: (moved: string, own: string) => void | (() => void); left?: { moved?: string | null; own?: string }; on?: string; stays?: true; skip?: string | false };
 const holds = (place: string): string | null => {
   const stat = fs.lstatSync(place, { throwIfNoEntry: false });
   if (!stat) return null;
@@ -215,8 +215,15 @@ const holds = (place: string): string | null => {
 const DENIED = process.platform === "win32" ? "EPERM" : "EACCES";
 const ENDLESS = "---\ndescription: Used for deploy\n\nHow to do deploy\n";
 const takenPlace = (own: string) => `something else, such as a link or a folder, has taken its place at ${own}`;
+const dropDigest = (moved: string) => {
+  const record = path.join(moved, "..", "..", "..", "..", "entities.json");
+  const [{ sha256, ...entry }] = JSON.parse(fs.readFileSync(record, "utf8"));
+  assert.match(sha256, /^[0-9a-f]{64}$/);
+  fs.writeFileSync(record, JSON.stringify([entry]));
+};
 const unusable: Unusable[] = [
   { what: "was edited", why: (moved) => `its file at ${moved} does not match Packdeck's record of what it moved`, after: (moved) => fs.writeFileSync(moved, body("something else")), left: { moved: body("something else") } },
+  { what: "has no digest in Packdeck's record", why: (moved) => `its file at ${moved} does not match Packdeck's record of what it moved`, after: dropDigest, on: "Cannot restore deploy: Packdeck's record has no SHA-256 digest to check the quarantined copy against" },
   // SOURCE_LIMITS.bytes and one more; the file takes no room on most disks.
   { what: "is over the size limit", why: () => "its file is missing, linked, or too large", after: (moved) => fs.truncateSync(moved, SOURCE_LIMITS.bytes + 1), left: { moved: `${body("deploy")}and ${SOURCE_LIMITS.bytes + 1 - body("deploy").length} empty bytes` } },
   { what: "has a folder in its old place", why: (_, own) => takenPlace(own), after: (_, own) => fs.mkdirSync(own), left: { own: "a folder" }, stays: true },
@@ -224,7 +231,7 @@ const unusable: Unusable[] = [
   { what: "cannot be read", from: " from installed:claude", why: (moved) => `Packdeck could not read ${moved} (${DENIED}). The next skill or profile switch tries it again`, after: denyRead, skip: readsEverything },
   { what: "has front matter that never ends", from: " from installed:claude", why: () => "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see", before: (own) => fs.writeFileSync(own, ENDLESS), left: { moved: null, own: ENDLESS } },
 ];
-for (const { what, why, from = "", before, after, left, stays, skip } of unusable) {
+for (const { what, why, from = "", before, after, left, on, stays, skip } of unusable) {
   test(`a switched-off command whose file ${what} is left out as switched off, by a switch and by Restore`, { skip }, (t) => {
     const { engine, own, ids, moved, published, switchSkill } = setup(t);
     const line = (state: string) => ["Daily", "Review"].map((profile) => `${profile}: left out the command deploy${from}; it ${state} switched off, and ${why(moved, own.deploy)}`);
@@ -234,6 +241,7 @@ for (const { what, why, from = "", before, after, left, stays, skip } of unusabl
     assert.deepEqual(leftOut(engine.restore()), line(stays ? "is" : "was"));
     assert.deepEqual([published("pd-daily"), published("pd-review")], [STANDUP, []]);
     if (after) assert.deepEqual(leftOut(switchSkill(false)), line("is"));
+    if (on) assert.throws(() => engine.toggleCommand(ids.deploy, true), { message: on });
     undo?.();
     assert.deepEqual({ moved: holds(moved), own: holds(own.deploy) }, { moved: body("deploy"), own: null, ...left });
   });

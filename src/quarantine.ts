@@ -423,12 +423,12 @@ export const PATH_REFUSED = {
 
 // The file a saved profile reads one of the person's own subagents or commands from, and the folder it is reached from
 // without a link: the one in its agent's folder or, while it is switched off, the one Packdeck moved away. That one comes
-// with movedSha256, the digest Restore holds what was moved to. A profile holds a command to it and publishes a subagent
-// without it: the digest of one kept as a folder covers files no profile publishes, and a change to one of those must not
-// take the subagent from its profiles. unread is the one in its agent's folder that Packdeck could not look at, such as in
-// a folder that cannot be entered, with the error, and off how the notice about it starts when the file is switched off or
-// Packdeck cannot tell. why says what to tell the person when there is none of these, and maybeOff that the file is
-// switched off or that Packdeck cannot tell.
+// with movedSha256, the digest Restore holds what was moved to, empty when the record has none so that no file matches it.
+// A profile holds a command to it and publishes a subagent without it: the digest of one kept as a folder covers files no
+// profile publishes, and a change to one of those must not take the subagent from its profiles. unread is the one in its
+// agent's folder that Packdeck could not look at, such as in a folder that cannot be entered, with the error, and off how
+// the notice about it starts when the file is switched off or Packdeck cannot tell. why says what to tell the person when
+// there is none of these, and maybeOff that the file is switched off or that Packdeck cannot tell.
 export function profileOwnFile(kind: "agent" | "command", home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[]): { file: string; root: string; movedSha256?: string } | { why: string; maybeOff?: true } | { unread: Map<string, unknown>; off: string } {
   const place = (kind === "agent" ? installedAgentPlace : installedCommandPlace)(homes, packId, relativePath, allowRoots);
   const refused = { why: PATH_REFUSED[kind] };
@@ -455,7 +455,7 @@ export function profileOwnFile(kind: "agent" | "command", home: string, homes: H
   const file = movedPlace(home, kind, packId.slice("installed:".length), path.relative(place.root, place.file));
   const root = path.join(home, "disabled");
   if (!file || !routeLeaf(file, root)?.isFile()) return { why: `it is switched off, and Packdeck has no plain copy of its file at ${file}`, maybeOff: true };
-  return { file, root, movedSha256: entry.sha256 };
+  return { file, root, movedSha256: entry.sha256 ?? "" };
 }
 
 export function quarantineEntity(
@@ -626,6 +626,8 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
     if (!entry.isDirectory && !qStat.isFile()) {
       throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy is not a plain file`);
     }
+    // Every move records a digest, so a record without one was changed since.
+    if (!entry.sha256 && entry.entityKind === "command") throw new PackdeckError(`Cannot restore ${entry.name}: Packdeck's record has no SHA-256 digest to check the quarantined copy against`);
     if (entry.sha256) {
       const actual = entry.isDirectory ? hashSkill(entry.quarantinePath) : hashFile(entry.quarantinePath);
       if (actual !== entry.sha256) {
