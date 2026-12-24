@@ -9,7 +9,7 @@ import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches
 import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, resolveInstalledCommandFile, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
@@ -18,7 +18,7 @@ import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./sk
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, isPluginTracked, pluginExpectedDigest, pluginWriteActive, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
-import { AGENT_PATH_REFUSED, profileAgentFile } from "./quarantine.ts";
+import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { atomicWrite } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -254,12 +254,14 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
   });
 }
 
-// Writes the saved profiles again after a switch moved a skill's folder or a subagent's file, which changes which agents
-// load it themselves, and so which copies a profile needs; report is null when there is no profile. The move stands on its
-// own, so profiles that cannot be read or written are named in unwritten and do not undo it.
-export function applyAfterMove(home: string, options: ApplyOptions, agentsOff?: SwitchedOffAgent[]): { report: ApplyReport | null; unwritten: string | null } {
+// Writes the saved profiles again after a switch moved a skill's folder, a subagent's file or a command's file. A move
+// changes which agents load a skill or subagent themselves, and so which copies a profile needs, and a command switched on
+// again may be one a profile had to leave out; report is null when no profile is touched, which touches tells of a move
+// that only some profiles can notice. The move stands on its own, so profiles that cannot be read or written are named in
+// unwritten and do not undo it.
+export function applyAfterMove(home: string, options: ApplyOptions, agentsOff?: SwitchedOffAgent[], touches: (profile: Profile) => boolean = () => true): { report: ApplyReport | null; unwritten: string | null } {
   try {
-    return { report: loadProfiles(home).length > 0 ? apply(home, options, { agentsOff }) : null, unwritten: null };
+    return { report: loadProfiles(home).some(touches) ? apply(home, options, { agentsOff }) : null, unwritten: null };
   } catch (error) {
     return { report: null, unwritten: `The switch went through, but Packdeck could not write the saved profiles again: ${errorMessage(error)}` };
   }
@@ -1504,18 +1506,19 @@ type SubagentReaders = Map<string, string[]>;
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
-// it is gone, of each skill, file or folder of a skill, subagent or command left out because it could not be read and of
-// each pack manifest or config that could not be, and the place in the plugin of each such file or folder of a skill it
-// still holds.
+// it is gone, of each skill, file or folder of a skill, subagent or command left out because it could not be read, of each
+// pack manifest or config that could not be, and of each of the person's own subagents and commands left out while it is
+// switched off; the place in the plugin of each such file or folder of a skill it still holds; and in switchedOff, by its
+// place in the plugin, each file made from a switched-off subagent or command, with its name.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[] }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff: Map<string, string> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
   const notices: string[] = [];
-  const leaveOut = (what: string, from: string, why: string) => {
-    const line = `${profile.name}: left out ${what} from ${from}; ${why}`;
+  const leaveOut = (what: string, from: string | null, why: string, inRestore = true) => {
+    const line = `${profile.name}: left out ${what}${from === null ? "" : ` from ${from}`}; ${why}`;
     notices.push(line);
-    unread?.notices.push(line);
+    if (inRestore) unread?.notices.push(line);
   };
   ({ profile, packs } = writable(profile, packs, (what, pack, them, folder) =>
     leaveOut(what, pack.id, `Packdeck could not find or open ${them} in ${folder}. The first switch after Packdeck finds ${them} there again adds ${them} back`)));
@@ -1732,14 +1735,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // out whole, since it could declare parts Packdeck cannot see.
     // Antigravity skips a whole subagent whose front matter names a tool server declared elsewhere, and Claude Code
     // ignores the tool servers a plugin's subagent names, so a subagent is written without those names.
-    const textFor = (text: TextFile | null, root: string | null, bytes: Buffer, what: string, from: string, keepReferences = true): Buffer | null => {
+    const textFor = (text: TextFile | null, root: string | null, bytes: Buffer, what: string, from: string, keepReferences = true, off = ""): Buffer | null => {
       const checked = text ?? (() => {
         const gated = gateFrontMatter(bytes);
         if (gated && gated.removed.length > 0) notices.push(`${profile.name}: left out the ${gated.removed.join(" and ")} that ${what} from ${from} declares in its front matter; they come only with the whole pack`);
         return gated && { written: gated.bytes, embedded: gated.removed, unreadable: [], references: [], serverList: false, file: "" };
       })();
       if (!checked?.written) {
-        notices.push(`${profile.name}: left out ${what} from ${from}; its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see`);
+        leaveOut(what, from, `${off}its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see`, off !== "");
         return null;
       }
       if (checked.unreadable.length > 0) notices.push(`${profile.name}: left out the ${checked.unreadable.join(" and ")} that ${what} from ${from} declares in its front matter, in a form Packdeck does not read`);
@@ -1760,9 +1763,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     };
     // Every skill or profile switch and Restore works through every profile, so refusing a file that cannot be read would
     // block them all.
-    const leaveOutUnread = (what: string, from: string, failed: Map<string, unknown>) => {
+    const leaveOutUnread = (what: string, from: string, failed: Map<string, unknown>, off = "") => {
       const files = [...failed].map(([file, error]) => `${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`);
-      leaveOut(what, from, `Packdeck could not read ${files.join(", ")}. The next skill or profile switch tries ${files.length === 1 ? "it" : "them"} again`);
+      leaveOut(what, from, `${off}Packdeck could not read ${files.join(", ")}. The next skill or profile switch tries ${files.length === 1 ? "it" : "them"} again`);
     };
     // Each skill's files that could not be read, by full path. A write that is not dry finds them only once it compares or
     // copies the files.
@@ -1964,28 +1967,33 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         if (failed.size > 0) leaveOutUnread(`the ${what}`, pack.id, failed);
       }
     }
+    // How a notice about one of the person's own files starts while that file is switched off. Restore repeats only these
+    // notices, since it would otherwise take the published copy out without a word, and says was, since it tries to put the
+    // file itself back next.
+    const switchedOff = (own: { movedSha256?: string }) => own.movedSha256 !== undefined ? `it ${unread ? "was" : "is"} switched off, and ` : "";
     for (const member of selectedAgentMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
-      const blocked = new Map<string, unknown>();
-      const resolved = homes ? profileAgentFile(home, homes, member.packId, member.relativePath, allowRoots, (file, error) => blocked.set(file, error)) : { why: AGENT_PATH_REFUSED };
-      if (blocked.size > 0) {
-        leaveOutUnread(`the subagent ${member.memberName ?? member.relativePath}`, member.packId, blocked);
+      const what = `the subagent ${member.memberName ?? member.relativePath}`;
+      const resolved: ReturnType<typeof profileOwnFile> = homes ? profileOwnFile("agent", home, homes, member.packId, member.relativePath, allowRoots) : { why: PATH_REFUSED.agent };
+      if ("unread" in resolved) {
+        leaveOutUnread(what, member.packId, resolved.unread, resolved.off);
         continue;
       }
       if ("why" in resolved) {
-        notices.push(`${profile.name}: left out the subagent ${member.memberName ?? member.relativePath}; ${resolved.why}`);
+        leaveOut(what, null, resolved.why, resolved.maybeOff === true);
         continue;
       }
+      const off = switchedOff(resolved);
       const stat = fs.lstatSync(resolved.file, { throwIfNoEntry: false });
       if (!stat || stat.isSymbolicLink() || !stat.isFile() || stat.size > SOURCE_LIMITS.bytes) {
-        notices.push(`${profile.name}: left out the subagent ${member.memberName ?? member.relativePath}; its file is missing, linked, or too large`);
+        leaveOut(what, null, `${off}its file is missing, linked, or too large`, off !== "");
         continue;
       }
       let rawBytes: Buffer;
       try {
         rawBytes = fs.readFileSync(resolved.file);
       } catch (error) {
-        leaveOutUnread(`the subagent ${member.memberName ?? member.relativePath}`, member.packId, new Map([[resolved.file, error]]));
+        leaveOutUnread(what, member.packId, new Map([[resolved.file, error]]), off);
         continue;
       }
       const fallbackName = path.basename(resolved.file).replace(/\.(?:agent\.md|md)$/i, "");
@@ -1993,12 +2001,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const partName = `${skillLinkName(agentName)}.md`;
       const holder = taken.agent.get(partName.toLowerCase());
       if (holder !== undefined) {
-        notices.push(`${profile.name}: left out the subagent ${partName} from ${member.packId}; ${holder} already has that name`);
+        leaveOut(`the subagent ${partName}`, member.packId, `${off}${holder} already has that name`, off !== "");
         continue;
       }
-      const bytes = textFor(null, null, rawBytes, `the subagent ${partName}`, member.packId, false);
+      const bytes = textFor(null, null, rawBytes, `the subagent ${partName}`, member.packId, false, off);
       if (!bytes) continue;
       taken.agent.set(partName.toLowerCase(), member.packId);
+      if (off) unread?.switchedOff.set(`agents/${partName}`, what);
       const rendered = toolsAsList(bytes);
       const omitted = dedupe?.omitAgents.get(partName);
       const forClaude = !omitted?.has("claude");
@@ -2019,40 +2028,45 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     for (const member of selectedCommandMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
       const what = `the command ${member.memberName ?? member.relativePath}`;
-      const blocked = new Map<string, unknown>();
-      const resolved = homes ? resolveInstalledCommandFile(homes, member.packId, member.relativePath, allowRoots, (file, error) => blocked.set(file, error)) : null;
-      if (blocked.size > 0) {
-        leaveOutUnread(what, member.packId, blocked);
+      const resolved: ReturnType<typeof profileOwnFile> = homes ? profileOwnFile("command", home, homes, member.packId, member.relativePath, allowRoots) : { why: PATH_REFUSED.command };
+      if ("unread" in resolved) {
+        leaveOutUnread(what, member.packId, resolved.unread, resolved.off);
         continue;
       }
-      if (!resolved) {
-        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its path is outside allowed command folders, linked, or not a plain markdown file`);
+      if ("why" in resolved) {
+        leaveOut(what, null, resolved.why, resolved.maybeOff === true);
         continue;
       }
+      const off = switchedOff(resolved);
       const leaf = routeLeaf(resolved.file, resolved.root);
       if (!leaf || !leaf.isFile() || leaf.size > BigInt(SOURCE_LIMITS.bytes)) {
-        notices.push(`${profile.name}: left out the command ${member.memberName ?? member.relativePath}; its file is missing, linked, or too large`);
+        leaveOut(what, null, `${off}its file is missing, linked, or too large`, off !== "");
         continue;
       }
       let rawBytes: Buffer;
       try {
         rawBytes = readPlain(resolved.file, resolved.root, leaf, (fd) => fs.readFileSync(fd));
       } catch (error) {
-        leaveOutUnread(what, member.packId, new Map([[resolved.file, error]]));
+        leaveOutUnread(what, member.packId, new Map([[resolved.file, error]]), off);
+        continue;
+      }
+      if (off && digest(rawBytes) !== resolved.movedSha256) {
+        leaveOut(what, null, `${off}its file at ${resolved.file} does not match Packdeck's record of what it moved`);
         continue;
       }
       const subRel = member.relativePath.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
       const cmdName = subRel.replace(/\.md$/i, "");
       const partName = `${subRel.split("/").map((seg) => skillLinkName(seg.replace(/\.md$/i, ""))).join("/")}.md`;
-      const bytes = textFor(null, null, rawBytes, `the command ${cmdName}`, member.packId, false);
+      const bytes = textFor(null, null, rawBytes, `the command ${cmdName}`, member.packId, false, off);
       if (!bytes) continue;
       if (taken.command.has(partName.toLowerCase())) {
-        notices.push(`${profile.name}: left out the command ${cmdName} from ${member.packId}; ${taken.command.get(partName.toLowerCase())} already has that name`);
+        leaveOut(`the command ${cmdName}`, member.packId, `${off}${taken.command.get(partName.toLowerCase())} already has that name`, off !== "");
         continue;
       }
       taken.command.set(partName.toLowerCase(), member.packId);
       const fileRel = `commands/${partName}`;
       write(fileRel, bytes);
+      if (off) for (const file of [fileRel, COMMANDS_RECORD]) unread?.switchedOff.set(file, what);
       const cmdRec: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string } = { id: member.memberId ?? member.packId, file: fileRel, sha256: digest(bytes) };
       writtenCommands.push(cmdRec);
       const offered = commandSkill({ file: fileRel, written: bytes, embedded: [], unreadable: [], references: [], serverList: false, kind: "command", packId: member.packId, name: partName, bytes });
@@ -2061,6 +2075,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         sharedCommandSkills = true;
         const skillRel = `command-skills/${offered.name}/SKILL.md`;
         write(skillRel, offered.text);
+        if (off) unread?.switchedOff.set(skillRel, what);
         cmdRec.skillFile = skillRel;
         cmdRec.skillSha256 = digest(offered.text);
       }
@@ -2316,7 +2331,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   const target = new Map<string, Buffer>();
   const skillFolders = new Set<string>();
   const notices: string[] = [];
-  const unread = { notices, places: [] as string[] };
+  const unread = { notices, places: [] as string[], switchedOff: new Map<string, string>() };
   writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe, undefined, homes, undefined, unread);
   const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
   const seenFolder = folderOf(sight);
@@ -2605,7 +2620,11 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         change([], new Map([[CODEX_MANIFEST, bytes]]));
       }
     }
-    if (added.length > 0) notices.push(`Packdeck's generated plugin ${name}: Restore did not add ${added.length === 1 ? "the file" : "the files"} ${added.join(", ")}, which this profile gained since the plugin was published; the next switch writes them`);
+    const notAdded = (files: string[], why: string) => {
+      if (files.length > 0) notices.push(`Packdeck's generated plugin ${name}: Restore did not add ${files.length === 1 ? "the file" : "the files"} ${files.join(", ")}, ${why}`);
+    };
+    notAdded(added.filter((file) => !unread.switchedOff.has(file)), "which this profile gained since the plugin was published; the next switch writes them");
+    for (const what of new Set(unread.switchedOff.values())) notAdded(added.filter((file) => unread.switchedOff.get(file) === what), `since the published plugin was already without ${what}, which was switched off; the next skill or profile switch writes ${what} into it`);
     if (kept) {
       let copied = 0;
       for (const [file, wrote] of [...actual].sort(([one], [other]) => (one < other ? -1 : one > other ? 1 : 0))) {
