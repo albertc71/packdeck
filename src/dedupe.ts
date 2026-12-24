@@ -12,6 +12,7 @@ import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { parkedNames } from "./plugin-writes.ts";
 import { profileAgentFile } from "./quarantine.ts";
 import { discoverSkills, linksBefore } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills, readableQuarantine } from "./store.ts";
@@ -704,6 +705,7 @@ export function canonicalSkillIdentity(
   const files: Array<{ rel: string; real: string }> = [];
   const activeAncestors = new Set<string>([normalizePath(realRoot)]);
   let limitHit = false;
+  const parked = parkedNames();
   // Null once the skill is reached through a link, holds one or has a folder that cannot be listed: it is then read in full.
   let looks: { rel: string; stat: fs.BigIntStats }[] | null = switchReads && !isSymlink && realRoot === path.resolve(directory) ? [] : null;
 
@@ -721,7 +723,7 @@ export function canonicalSkillIdentity(
     }
     for (const entry of entries) {
       if (limitHit) return;
-      if (SKIP_DIRS.has(entry.name)) continue;
+      if (SKIP_DIRS.has(entry.name) || parked.has(entry.name)) continue;
       const full = path.join(dir, entry.name);
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {

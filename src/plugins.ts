@@ -12,6 +12,7 @@ import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
 import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
+import { removeTree } from "./remove-tree.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type SlotCheck } from "./store.ts";
@@ -802,6 +803,9 @@ export interface Host {
   removePack(packId: string): string[];
   confirmDraft(draftId: string): string[];
   refreshUndoPlugins(output: string): string[];
+  // Writes Grok Build's copy of a generated plugin at a new folder and returns the hash its custody must have. The plugin
+  // keeps its own name, which finds its profile.
+  grokCopies(): (source: string, to: string) => string;
   // A published Grok Build folder as it stands now, with the key its ownership record uses.
   grokCustody(dest: string): { key: string; custody: { identity: string; hash: string } | null; recorded: { identity: string; hash: string } | null };
   undoOwnership(reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes">;
@@ -1303,9 +1307,9 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       verifiedGenerated.push({ root: item.path, copy });
       return copy;
     });
-    // A Grok Build folder is a copy of its generated plugin. It comes back as the saved copy while that still equals the
-    // generated plugin Undo has just checked or rebuilt from the yeses now standing, and otherwise as that rebuilt
-    // plugin, so a withdrawn hook or tool server is never given back; a plugin whose profile is gone stays out.
+    // A Grok Build folder is Grok's own form of its generated plugin, so it is never compared with that plugin whole. It is
+    // written again from the plugin Undo has just checked or rebuilt from the yeses now standing: that gives the bytes the
+    // saved copy has, less any hook or tool server withdrawn since. A plugin whose profile is gone stays out.
     const generatedFor = (item: Saved) => path.join(home, "generated", "marketplace", "plugins", path.basename(item.path));
     // The digest the generated plugin must have: the tree this transaction verified when Undo restores the generated
     // folder, and otherwise the recorded end of the set while the whole folder still matches it. A live scan alone could
@@ -1332,18 +1336,27 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       if (!whole || read.whole !== whole.after || digestOf === undefined) throw new PackdeckError(`the generated plugin for ${item.path} could not be verified`);
       return digestOf;
     };
-    // What Undo installed for each Grok folder: the digest of the verified source and the identity of the staged folder,
-    // which the replacement keeps, so ownership is recorded for that folder and no other.
+    // What Undo installed for each Grok folder: the digest and custody of the copy it staged. The replacement keeps that
+    // folder's identity, so ownership is recorded for that folder and no other.
     const installed = new Map<string, { digest: string; custody: { identity: string; hash: string } | null }>();
+    let writeGrokCopy: ReturnType<Host["grokCopies"]> | undefined;
     putBack(entry.targets, copies, (item) => !changed(item) || item.grokCopy !== true || (item.before !== "-" && verifiedFor(item) === "-"), (item, copy, staged) => {
       if (item.before === "-") return undefined;
-      const verified = verifiedFor(item);
-      const source = verified === item.before ? copy : generatedFor(item);
-      const checked = source === copy ? item.before : verified;
-      fs.cpSync(source, staged, { recursive: true, verbatimSymlinks: true });
-      // The staged bytes are what is checked: a source that changed after Undo verified it, before or during the copy, differs here.
-      if (digest(staged) !== checked) throw new PackdeckError(`the plugin for ${item.path} changed after Undo checked it, or while it was copied`);
-      installed.set(item.path, { digest: checked, custody: host.grokCustody(staged).custody });
+      const generated = generatedFor(item);
+      const read = fs.mkdtempSync(path.join(folder, "grok-"));
+      let hash: string;
+      try {
+        const source = path.join(read, path.basename(generated));
+        fs.cpSync(generated, source, { recursive: true, verbatimSymlinks: true });
+        // The bytes read here are what is checked: a plugin that changed after Undo verified it, before or during the copy, differs.
+        if (digest(source) !== verifiedFor(item)) throw new PackdeckError(`the plugin for ${item.path} changed after Undo checked it, or while it was copied`);
+        hash = (writeGrokCopy ??= host.grokCopies())(source, staged);
+      } finally {
+        removeTree(read, true);
+      }
+      const made = { digest: digest(staged), custody: host.grokCustody(staged).custody };
+      if (made.custody?.hash !== hash) throw new PackdeckError(`the plugin Undo staged for ${item.path} changed while it was made`);
+      installed.set(item.path, made);
       return staged;
     }, (item, replacement) => {
       const refused = grokNotOwned(host, item);
