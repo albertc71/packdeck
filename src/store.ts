@@ -973,6 +973,17 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
   );
 }
 
+// What putting a moved skill back adds to its folder. A moved folder still holds what its record says, or it is not put
+// back. A moved link is only its record, and what it leads to can have changed since.
+export function returningSkills(entry: QuarantineEntry): Pick<SkillRecord, "name" | "directory">[] {
+  if (!entry.isSymlink) return [{ name: entry.name, directory: entry.originalPath }];
+  return discoverSkills(entry.symlinkTarget!, entry.packId, INSTALLED_AUTHOR, true, undefined, {
+    keepUnreadable: true,
+    place: entry.originalPath,
+    knownName: (relativePath) => (relativePath === "." ? entry.name : undefined),
+  });
+}
+
 export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "unopened">): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const skills = rootSkills(root, quarantine, { ...scan, knownName: recordedName(home, root) });
