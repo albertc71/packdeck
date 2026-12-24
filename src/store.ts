@@ -1,9 +1,9 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { SKILL_MD_BYTES } from "./front-matter.ts";
+import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
-import { discoverSkills, isDeletedSkill, linksBefore, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
+import { discoverSkills, isDeletedSkill, isGone, linksBefore, readHead, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -943,9 +943,11 @@ export function skillRealFolder(skill: SkillRecord): string {
 }
 
 // What a skill folder's scan lists once the moved skills in back are in it again. A moved folder still holds what its
-// record says, or it is not put back. A moved link is only its record, and what it leads to can have changed since.
+// record says, or it is not put back. What a link leads to can have changed since: a moved link, which is only its record,
+// or a SKILL.md in a moved folder.
 function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[], onDisk: SkillRecord[]): SkillRecord[] {
   const folder = path.resolve(root.path);
+  const ledTo = linksBefore(back);
   const returning = back.flatMap((entry): SkillRecord[] => {
     // The folder can be spelled in other capitals than when the skill was moved, and its scan uses the folder's own.
     const start = entry.originalPath.slice(0, folder.length);
@@ -953,7 +955,17 @@ function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[]
     if (!rest.startsWith(path.sep) || (start !== folder && !sameFolderSpelledPlainly(start, folder))) return [];
     const place = folder + rest;
     const inFolder = (directory: string) => path.relative(folder, directory).split(path.sep).join("/");
-    if (!entry.isSymlink) return [{ packId: entry.packId, name: entry.name, author: INSTALLED_AUTHOR, directory: place, relativePath: inFolder(place) }];
+    if (!entry.isSymlink) {
+      const file = path.join(entry.quarantinePath, "SKILL.md");
+      const textFile = ledTo(file);
+      let name = entry.name;
+      if (textFile !== file) try {
+        name = frontMatterText(readFrontMatter(readHead(textFile, SKILL_MD_BYTES)), "name") ?? path.basename(place);
+      } catch (error) {
+        if (isGone(error)) return [];
+      }
+      return [{ packId: entry.packId, name, author: INSTALLED_AUTHOR, directory: place, relativePath: inFolder(place) }];
+    }
     return discoverSkills(entry.symlinkTarget!, entry.packId, INSTALLED_AUTHOR, true, undefined, {
       keepUnreadable: true,
       place,
