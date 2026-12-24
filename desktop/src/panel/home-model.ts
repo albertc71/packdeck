@@ -46,8 +46,8 @@ export function contentsOf(p: Profile, { memberSkills, hooks, subagents, mcpServ
   }
 }
 
-// The names a clash may give a hook: its own, or its event, matcher and command as the engine joins them.
-export const hookNames = (hook: HookRecord) => [hook.name ?? hook.id, `${hook.event}:${(hook.matcher ?? "").trim() || "*"}:${((hook.kind === "http" ? hook.url : hook.command) ?? "").trim()}`]
+// The names a clash may give a hook: its own, or the one the engine gives a pack's hook.
+export const hookNames = (hook: HookRecord) => [hook.name ?? hook.id, ...(hook.clashName ? [hook.clashName] : [])]
 
 // How many different items a clash is between. The engine compares names only, so two profiles that hold the same skill
 // of the same pack clash over one version. When a profile's item cannot be told, each profile counts as a version.

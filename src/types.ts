@@ -188,6 +188,8 @@ export interface HookRecord {
   rawEvent?: string;
   matcher: string;
   command?: string;
+  // Set on a pack's hook. It holds the command as the pack writes it, where command starts the program by its full path.
+  clashName?: string;
   argv?: string[];
   explicitArgv?: boolean;
   url?: string;
