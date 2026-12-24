@@ -9,7 +9,8 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createWorker } from "../desktop/src/engine-worker.ts";
 import { createLastRead } from "../desktop/src/last-read.ts";
-import { MAX_PENDING_PATHS, type FsChangeEvent } from "../desktop/src/requests.ts";
+import { MAX_PENDING_PATHS, type Answer, type FsChangeEvent } from "../desktop/src/requests.ts";
+import { createTrayController, createTrayFollower, type TraySnapshot } from "../desktop/src/tray.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
@@ -148,4 +149,58 @@ test("a report too full to name every change is passed on, though each file it n
   for (const file of files) fs.writeFileSync(file, "{}");
   for (let i = 0; i < 100 && events.length === 0; i++) await delay(20);
   assert.deepEqual(events.map(({ paths }) => paths.length), [MAX_PENDING_PATHS]);
+});
+
+// Intent source: PACK-609, "a change to each listed file still appears without Refresh". A whole library asked for only
+// for the tray would count as shown in the window, and the change it holds would never be reported.
+test("an update the tray cannot fit asks only for the tray's small answer, so a file changed at that moment is still reported", async (t) => {
+  const root = scratchFolder(t, "packdeck-tray-misfit-");
+  const homes = defaultHomes(root);
+  const settings = path.join(homes.claude, "settings.json");
+  fs.mkdirSync(homes.packdeck, { recursive: true });
+  fs.mkdirSync(homes.claude, { recursive: true });
+  fs.writeFileSync(settings, JSON.stringify({ env: {} }));
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const events: FsChangeEvent[] = [];
+  const worker = createWorker({}, true, () => createPanelRequests(engine) as never, {
+    onFsChange: (event) => events.push(event),
+    watcherOptions: { reads: () => rebuildReads(homes), debounceMs: 60 },
+  });
+  t.after(() => worker.dispose());
+  const ask = (name: string, input: unknown = {}) => {
+    const value = worker({ id: 1, name, input });
+    worker.afterRequest(name);
+    return value as { stamp: { session: string; version: number }; from?: number };
+  };
+  const tray = createTrayController({ showWindow() {}, sendIfReady: () => true, onMenuChange() {}, quit() {}, resting: () => false, switchQuietly: async () => ({ switched: false }) });
+  const asked: string[] = [];
+  const kept: TraySnapshot[] = [];
+  let trayRead = () => {};
+  const read = new Promise<void>((resolve) => { trayRead = resolve; });
+  const follower = createTrayFollower(tray, async (name, input): Promise<Answer> => {
+    asked.push(name);
+    fs.writeFileSync(settings, JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "say done" }] }] } }));
+    return { ok: true, value: ask(name, input) };
+  }, () => trayRead());
+
+  worker({ watch: true });
+  const first = ask("packdeck.snapshot", { since: null });
+  follower.shown(first, (library) => kept.push(library));
+  assert.equal(kept.length, 1, "an update that fits is kept for the next launch");
+  engine.createProfile("Daily");
+  const missed = ask("packdeck.snapshot", { since: first.stamp });
+  engine.createProfile("Review");
+  const update = ask("packdeck.snapshot", { since: missed.stamp });
+  assert.equal(update.from, missed.stamp.version, "a partial update on a version the tray never got");
+  // The folders the first write makes are reported before the change under test.
+  await delay(400);
+  events.length = 0;
+
+  follower.shown(update, (library) => kept.push(library));
+  for (let i = 0; i < 100 && !events.some((event) => event.paths.includes(settings)); i++) await delay(20);
+  assert.ok(events.some((event) => event.paths.includes(settings)), `the changed file is reported: ${JSON.stringify(events)}`);
+  await read;
+  assert.deepEqual(asked, ["packdeck.tray.state"]);
+  assert.deepEqual(tray.snapshot?.profiles.map((profile) => profile.name).sort(), ["Daily", "Review"]);
+  assert.equal(kept.length, 1, "an update that does not fit is not kept");
 });

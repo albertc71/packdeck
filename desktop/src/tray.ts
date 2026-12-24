@@ -1,6 +1,6 @@
 import { createSnapshotHolder } from "../../src/snapshot-parts.ts";
 import path from "node:path";
-import { MAX_PENDING_PATHS } from "./requests.ts";
+import { MAX_PENDING_PATHS, type Answer } from "./requests.ts";
 
 export interface TrayProfile {
   name: string;
@@ -243,5 +243,29 @@ export function createTrayController(host: TrayControllerHost) {
     tooltip: () => trayTooltip(snapshot),
     takePending: (): TrayCommand[] => pending.splice(0),
     get snapshot() { return snapshot; },
+  };
+}
+
+// Keeps the menu up to date: from the window's own answers, or by a small request of its own. Never asks for a
+// snapshot: the engine takes one as what the window shows, and stays quiet about a change that one already holds.
+export function createTrayFollower(
+  tray: ReturnType<typeof createTrayController>,
+  request: (name: string, input: unknown) => Promise<Answer>,
+  onRead: (notes: string[]) => void,
+) {
+  const refresh = async (): Promise<void> => {
+    const answer = await request("packdeck.tray.state", {});
+    if (answer.ok) tray.updateState(answer.value as TraySnapshot);
+    onRead(answer.notes ?? []);
+  };
+  return {
+    refresh,
+    // Takes a snapshot the window was answered. One that does not fit is not kept, so the library kept for the next
+    // launch stays the last one that did.
+    shown(value: unknown, keep: (library: TraySnapshot) => void): void {
+      // Not awaited, so the window's own answer never waits for the tray's.
+      if (!tray.updateSnapshot(value)) void refresh();
+      else if (tray.snapshot) keep(tray.snapshot);
+    },
   };
 }
