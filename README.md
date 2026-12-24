@@ -389,7 +389,7 @@ The sidebar has Home, Library, Create and Settings, with the agents Packdeck fou
 
 The Library, its **View** button, the panel beside the list and the command palette work as described under [What it does](#what-it-does). In a narrow window the panel covers the list until you close it.
 
-When the app opens, it shows your library as you last saw it, with **Checking…** at the bottom of the window, while it reads the files again. Until that ends you can look around and search, but every switch is locked, and skill cards show their folder in place of their description. The checked library then replaces the saved one. If the check fails, the saved one is taken away and the error is shown. The first time the app opens, and after an update, it shows a loading screen instead.
+When the app opens, it shows your library as you last saw it, with **Checking…** at the bottom of the window, while it reads the files again. Until that ends you can look around and search, but every switch is locked, and skills show no description yet. The checked library then replaces the saved one. If the check fails, the saved one is taken away and the error is shown. The first time the app opens, and after an update, it shows a loading screen instead.
 
 The app keeps that copy in `last-library.json` in its own settings folder, which only your account can read. It holds what the app's lists show, such as skill names, folder paths and hook commands. The environment values, headers and secret arguments of MCP servers are hidden in it, as they are in the app, but a hook command is kept as you wrote it, with any secret typed into it. Delete the file while the app is closed to start without it.
 
