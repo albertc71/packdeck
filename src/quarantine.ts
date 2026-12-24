@@ -5,7 +5,7 @@ import { activeLinkTargets } from "./harness-state.ts";
 import { insideRoot, installedAgentPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
-import { listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
+import { isGone, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
 
@@ -49,6 +49,38 @@ function undoOrReport(cause: unknown, remaining: string, undo: () => void): neve
     throw new AggregateError([cause, failure], `${cause instanceof Error ? cause.message : String(cause)}. ${remaining}`, { cause });
   }
   throw cause;
+}
+
+// Thrown while the skill's folder is untouched and unrecorded, so a switch of several leaves this skill on and goes on.
+export class SkillStaysOnError extends PackdeckError {
+  readonly reasons: string[];
+  constructor(...reasons: string[]) {
+    super(reasons.join(". "));
+    this.reasons = reasons;
+  }
+}
+
+const block = Buffer.allocUnsafe(1 << 20);
+
+// What in a folder cannot be read, and why. It looks at everything a copy takes, .git included, which the skill scan
+// passes over. A link is copied as a link, so nothing behind it is read.
+function unreadableEntries(file: string): { file: string; why: string }[] {
+  try {
+    const info = fs.lstatSync(file);
+    if (info.isSymbolicLink()) return [];
+    if (info.isDirectory()) return fs.readdirSync(file).flatMap((name) => unreadableEntries(path.join(file, name)));
+    // Opening a pipe waits for its other end.
+    if (!info.isFile()) return [{ file, why: "not a plain file" }];
+    const handle = fs.openSync(file, "r");
+    try {
+      while (fs.readSync(handle, block, 0, block.length, null) > 0);
+    } finally {
+      fs.closeSync(handle);
+    }
+    return [];
+  } catch (error) {
+    return isGone(error) ? [] : [{ file, why: (error as NodeJS.ErrnoException).code ?? String(error) }];
+  }
 }
 
 export function quarantineSkill(
@@ -100,9 +132,12 @@ export function quarantineSkill(
   const quarantinePath = path.join(home, "disabled", rootId, rel);
   checkWriteRoute(skill.directory);
   checkWriteRoute(quarantinePath);
-  if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
-    throw new PackdeckError(`Quarantine destination already exists for ${skill.name}: ${quarantinePath}`);
-  }
+  const checkFree = () => {
+    if (fs.existsSync(quarantinePath) || isLink(quarantinePath)) {
+      throw new SkillStaysOnError(`${quarantinePath} already exists, so Packdeck could not move the skill's folder there`);
+    }
+  };
+  checkFree();
   const raw = isSymlink ? fs.readlinkSync(skill.directory) : undefined;
   const symlinkTarget = raw && !path.isAbsolute(raw) ? path.resolve(path.dirname(skill.directory), raw) : raw;
   const sha256 = hashSkill(skill.directory);
@@ -139,14 +174,30 @@ export function quarantineSkill(
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "EXDEV") throw error;
-    // Cross-device fallback: copy first, verify digest, record manifest, and only then remove source.
+    // Cross-device fallback: read everything, copy, verify digest, record manifest, and only then remove source.
+    // The reading comes first to tell a file that cannot be read, which leaves only this skill on, from a copy that
+    // cannot be written, which stops the switch.
+    const [unreadable, ...others] = unreadableEntries(skill.directory);
+    if (unreadable) {
+      pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
+      const more = others.length ? ` and ${others.length} more` : "";
+      throw new SkillStaysOnError(`Packdeck could not read ${unreadable.file} (${unreadable.why})${more}, so it could not copy the skill's folder to ${path.join(home, "disabled")}, which is on another disk`);
+    }
     checkWriteRoute(quarantinePath);
+    checkFree();
     confirm();
-    fs.cpSync(skill.directory, quarantinePath, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
-    const copy = switchRoutes(quarantinePath);
-    const confirmCopy = () => copy.confirm(quarantinePath, skill.name, "folder");
+    let copy: ReturnType<typeof switchRoutes> | undefined;
+    const confirmCopy = () => copy?.confirm(quarantinePath, skill.name, "folder");
     let recorded = false;
     try {
+      try {
+        // The filter keeps Node from copying folders in C++, where on some versions, such as 22.18, a folder it cannot
+        // create ends the whole process instead of throwing, so nothing would be undone.
+        fs.cpSync(skill.directory, quarantinePath, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true, filter: () => true });
+      } finally {
+        // A copy that stopped part way, as on a full disk, is removed below like one that does not match.
+        if (fs.existsSync(quarantinePath)) copy = switchRoutes(quarantinePath);
+      }
       if (!sha256 || hashSkill(quarantinePath) !== sha256) {
         throw new PackdeckError(`Quarantine copy verification failed for ${skill.name}; original folder left intact`);
       }
@@ -159,6 +210,7 @@ export function quarantineSkill(
         if (recorded) saveQuarantine(home, manifest);
         confirmCopy();
         removeTree(quarantinePath, true, confirmCopy);
+        pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
       });
     }
     let firstFailure: unknown;
