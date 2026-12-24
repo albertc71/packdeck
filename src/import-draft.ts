@@ -5,7 +5,7 @@ import { AGENT_PLUGIN_MCP_FILE, agentPluginMcpSchema } from "./agent-plugin-form
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
-import { assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, describePack, ensureHome, loadPacks, packageRunnersAllowed, PackdeckError } from "./store.ts";
+import { assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, packageRunnersAllowed, packStorage, PackdeckError, replacePackDirectory, sameLocalSource } from "./store.ts";
 import { pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -408,6 +408,8 @@ interface StageContext {
   totals: SourceTotals;
   // The one site every download must stay on, when a source parser chose the source.
   origin?: string;
+  parser?: boolean;
+  entry?: string;
   // Bytes this source has downloaded so far, over every hop; all of them share one allowance.
   received: number;
   // With onLine, Git's output is handed over a line at a time as it arrives, and not kept.
@@ -448,8 +450,91 @@ function keepOnlySkill(draft: ImportDraft, skill: string | undefined): ImportDra
   return { ...draft, choices: [{ ...chosen[0], code: "S1" }], hidden: draft.choices.filter((choice) => choice !== chosen[0]).map((choice) => choice.folder) };
 }
 
-function assertNewPack(home: string, packId: string): void {
-  if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("pack already exists");
+type ImportSourceCheck =
+  | { kind: "folder"; source: string }
+  | { kind: "git"; source: string; remote: string; subpath: string; label: string | null; ref: string; sha?: string; entry?: string; parser: boolean; skillFilter?: boolean }
+  | { kind: "link"; source: string; entry?: string; parser: boolean };
+
+function existingGitRemote(source: string): { remote: string; hasSkillFilter: boolean } | null {
+  try {
+    const parsed = parseLink(source);
+    if (parsed.kind === "git") return { remote: parsed.remote, hasSkillFilter: Boolean(parsed.skill || parsed.at) };
+  } catch {}
+  const trimmed = source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "");
+  const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/]+)(?:\/(?:tree|blob)\/.+)?$/);
+  if (github) return { remote: `https://github.com/${github[1]}/${github[2].replace(/\.git$/, "")}.git`, hasSkillFilter: /#@/.test(source) };
+  if (/^[^/\\]+\/[^/\\]+$/.test(trimmed)) return { remote: `https://github.com/${trimmed}.git`, hasSkillFilter: /#@/.test(source) };
+  return null;
+}
+
+function sameGitRemote(a: string, b: string): boolean {
+  return /^https:\/\/github\.com\//i.test(a) && /^https:\/\/github\.com\//i.test(b)
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b;
+}
+
+function sameImportTarget(existing: import("./types.ts").PackRecord, check: ImportSourceCheck): boolean {
+  if (existing.builtWithAi || existing.manifestHome || existing.source === "built into Packdeck") return false;
+  if (check.kind === "folder") return sameLocalSource(existing, check.source);
+  if (check.parser !== (existing.refresh?.kind === "parser")) return false;
+  if ((check.entry ?? undefined) !== (existing.refresh?.entry ?? undefined)) return false;
+  if (check.kind === "link") return existing.source === check.source;
+  if (existing.source === check.source) {
+    if ((existing.sourceSubpath ?? "") !== check.subpath) return false;
+    if (existing.branch && check.label && existing.branch !== check.label) return false;
+    return true;
+  }
+  if (check.parser || check.skillFilter) return false;
+  if (/#@/.test(existing.source) || /^https?:\/\/(?:www\.)?skills\.sh\//i.test(existing.source)) return false;
+  const prev = existingGitRemote(existing.source);
+  if (!prev || !sameGitRemote(prev.remote, check.remote)) return false;
+  // An @ref or @skill suffix that did not resolve to the pack's branch or commit narrowed the import to one skill.
+  if (prev.hasSkillFilter) {
+    const suffix = existing.source.trim().slice(existing.source.trim().lastIndexOf("@") + 1);
+    if (suffix !== existing.branch && suffix !== existing.commit) return false;
+  }
+  if ((existing.sourceSubpath ?? "") !== check.subpath) return false;
+  if (existing.branch) return check.label === existing.branch || (Boolean(check.sha) && check.sha === existing.branch);
+  return Boolean(existing.commit && ((check.sha && check.sha === existing.commit) || check.ref === existing.commit));
+}
+
+function assertCanImportPack(home: string, packId: string, check: ImportSourceCheck): void {
+  const existing = loadPacks(home).find((pack) => pack.id === packId);
+  if (!existing) return;
+  if (packStorage(home, existing) !== "copy") throw new PackdeckError("pack already exists");
+  const state = inspectCopyFiles(home, existing);
+  if (state.kind === "present") throw new PackdeckError("pack already exists");
+  if (state.kind !== "gone") throw copyFilesProblem(existing.id, state);
+  if (!sameImportTarget(existing, check)) {
+    if (existing.builtWithAi) throw new PackdeckError(`${existing.id} was built with AI and its files are gone; Packdeck cannot put them back from ${check.source}`);
+    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+  }
+}
+
+function assertCanImportDraft(home: string, draft: ImportDraft): void {
+  const gitInfo = draft.publicSource && draft.sourceKind === "git" ? existingGitRemote(draft.source) : null;
+  const check: ImportSourceCheck = !draft.publicSource
+    ? { kind: "folder", source: draft.source }
+    : draft.sourceKind === "git"
+      ? {
+          kind: "git",
+          source: draft.source,
+          remote: gitInfo?.remote ?? "",
+          subpath: draft.subpath,
+          label: draft.branch,
+          ref: draft.commit ?? "",
+          ...(draft.branch === null && draft.commit ? { sha: draft.commit } : {}),
+          ...(draft.catalogEntry === undefined ? {} : { entry: draft.catalogEntry }),
+          parser: Boolean(draft.parserSource),
+          skillFilter: Boolean(draft.hidden?.length),
+        }
+      : {
+          kind: "link",
+          source: draft.source,
+          ...(draft.catalogEntry === undefined ? {} : { entry: draft.catalogEntry }),
+          parser: Boolean(draft.parserSource),
+        };
+  assertCanImportPack(home, draft.packId, check);
 }
 
 // Every Git command runs with these settings. Git speaks only http, and only to Packdeck's
@@ -635,9 +720,22 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
     }
   }
   if (ref.startsWith("-")) throw new PackdeckError("no such revision");
+  const label = target.sha && !target.ref ? null : ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
+  const gitCheck = (folder: string): ImportSourceCheck => ({
+    kind: "git",
+    source: context.source,
+    remote: target.remote,
+    subpath: folder,
+    label,
+    ref,
+    ...(target.sha ? { sha: target.sha } : {}),
+    ...(context.entry !== undefined ? { entry: context.entry } : target.catalog ? { entry: target.catalog.entry } : {}),
+    parser: Boolean(context.parser),
+    skillFilter: Boolean(skill),
+  });
   // An exact commit pin is what Git fetches; a ref given beside it only names the branch.
   const wanted = target.sha ?? ids.get(ref) ?? ref;
-  if (!target.catalog) assertNewPack(context.home, packIdFor(subpath));
+  if (!target.catalog) assertCanImportPack(context.home, packIdFor(subpath), gitCheck(subpath));
   fs.mkdirSync(context.files);
   await git(["init", "--quiet", "--template="], context.files);
   // Git reads a pack's header, which holds its object count, as soon as the pack starts to arrive,
@@ -708,7 +806,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
       return resolveStage(context, found.stage, undefined);
     }
     if (found.stage.subpath) subpath = [...pathParts, ...found.stage.subpath.split("/")].join("/");
-    assertNewPack(context.home, packIdFor(subpath));
+    assertCanImportPack(context.home, packIdFor(subpath), gitCheck(subpath));
   }
   const packId = packIdFor(subpath);
   // The tree's entry count and sizes are checked before anything is written out of Git's store.
@@ -748,7 +846,6 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
   fs.writeFileSync(path.join(context.files, ".git", "info", "attributes"), "* -text -eol -ident -filter -working-tree-encoding\n");
   await git(["checkout", "--detach", "FETCH_HEAD"], context.files);
   removeTree(path.join(context.files, ".git"), true);
-  const label = target.sha && !target.ref ? null : ref === "HEAD" ? defaultBranch : ref.replace(/^refs\/(heads|tags)\//, "");
   const draft = describeTree(context.home, context.id, context.source, true, null, packId, target.author, commit, label, defaultBranch, subpath, context.totals);
   for (const choice of draft.choices) {
     const sha = trees.get(choice.folder);
@@ -763,7 +860,7 @@ async function stageGit(context: StageContext, target: GitSource): Promise<Impor
 
 async function stageArchive(context: StageContext, target: Extract<LinkSource, { kind: "archive" }>): Promise<ImportDraft> {
   const packId = archivePackId(target.url);
-  assertNewPack(context.home, packId);
+  assertCanImportPack(context.home, packId, { kind: "link", source: context.source, ...(context.entry === undefined ? {} : { entry: context.entry }), parser: Boolean(context.parser) });
   const fetched = await fetchFor(context, target.url);
   const digest = sha256(fetched.bytes);
   if (target.sha256 && digest !== target.sha256) throw new PackdeckError(`archive SHA-256 is ${digest}, not the pinned ${target.sha256}`);
@@ -790,7 +887,7 @@ function skillFolderName(text: string, fallback: string): string {
 
 async function stageSkillFile(context: StageContext, target: Extract<LinkSource, { kind: "skill-file" }>): Promise<ImportDraft> {
   const packId = fileFolderPackId(target.url);
-  assertNewPack(context.home, packId);
+  assertCanImportPack(context.home, packId, { kind: "link", source: context.source, ...(context.entry === undefined ? {} : { entry: context.entry }), parser: Boolean(context.parser) });
   const fetched = await fetchFor(context, target.url, { maxBytes: SMALL_FILE_BYTES });
   const text = skillText(fetched.bytes);
   countFile(context.totals, fetched.bytes.length);
@@ -807,7 +904,7 @@ async function stageSkillFile(context: StageContext, target: Extract<LinkSource,
 async function stageWellKnown(context: StageContext, target: Extract<LinkSource, { kind: "well-known" }>): Promise<ImportDraft> {
   const prefix = target.url.pathname.replace(/\/\.well-known\/(agent-)?skills\/index\.json$/, "");
   const packId = `${target.url.hostname.toLowerCase()}${prefix}`;
-  assertNewPack(context.home, packId);
+  assertCanImportPack(context.home, packId, { kind: "link", source: context.source, ...(context.entry === undefined ? {} : { entry: context.entry }), parser: Boolean(context.parser) });
   const index = await fetchFor(context, target.url, { maxBytes: SMALL_FILE_BYTES });
   const parsed = json(index.bytes, "the skills index") as { skills?: unknown };
   if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.skills) || parsed.skills.length > 500) throw new PackdeckError("invalid skills index");
@@ -1001,7 +1098,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
       };
       controller.signal.addEventListener("abort", stop, { once: true });
     });
-    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile }, ...(chosen ? { origin: chosen.origin } : {}), received: 0, git, cleanups };
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile }, ...(chosen ? { origin: chosen.origin, parser: true } : {}), ...(options.entry === undefined ? {} : { entry: options.entry }), received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
     if (chosen) draft.parserSource = true;
     if (options.entry !== undefined) draft.catalogEntry = options.entry;
@@ -1034,7 +1131,7 @@ export function stageFolder(home: string, source: string, started?: (id: string)
   const homePath = fs.realpathSync(home);
   if (insideSource(homePath, original)) throw new PackdeckError("the library cannot be inside the source folder");
   const packId = path.basename(original);
-  if (loadPacks(home).some((pack) => pack.id === packId)) throw new PackdeckError("pack already exists");
+  assertCanImportPack(home, packId, { kind: "folder", source: original });
   const id = randomUUID();
   const dir = directory(home, id);
   fs.mkdirSync(dir, { recursive: true });
@@ -1122,7 +1219,7 @@ function validated(home: string, id: string, value: unknown, write = true): { dr
   })) throw new PackdeckError("links are not allowed inside selected skills");
   const names = selected.map((choice) => skillLinkName(choice.name).toLowerCase());
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
-  if (loadPacks(home).some((pack) => pack.id === draft.packId)) throw new PackdeckError("pack already exists");
+  assertCanImportDraft(home, draft);
   checkPackSlot(home, draft.packId);
   draft.selection = selection;
   const retained = withRetention(home, draft);
@@ -1426,10 +1523,9 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
     checkPackSlot(home, valid.packId);
-    if (!loadPacks(home).some((existing) => existing.id === valid.packId)) {
-      assertProfilesCompatibleWithPack(home, pack);
-    }
-    replacePluginPath(target, temporary);
+    assertCanImportDraft(home, valid);
+    assertProfilesCompatibleWithPack(home, pack);
+    replacePackDirectory(home, valid.packId, temporary);
   } finally {
     removeTree(temporary, true);
   }
