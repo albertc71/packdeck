@@ -282,13 +282,14 @@ test("a switched-off subagent whose old place holds a folder or a link is left o
   assert.deepEqual([fs.readdirSync(own.reviewer), fs.lstatSync(path.dirname(own.planner)).isSymbolicLink(), fs.readFileSync(path.join(elsewhere, "agent.md"), "utf8")], [[], true, "---\nname: planner\n---\n\nHow to do something else\n"]);
 });
 
-// VISION.md: "Failures are named, never guessed". While Packdeck cannot look at the subagent's old place, the notice says both
-// that the subagent is switched off and that Packdeck could not read that place.
-test("a switched-off subagent whose old folder cannot be entered is left out as switched off, by a switch and by Restore", { skip: process.platform === "win32" ? "there a file in a folder that refuses its listing can still be looked at" : readsEverything }, (t) => {
+// VISION.md: "Failures are named, never guessed". While Packdeck cannot look at the subagent's old place, or at the file it
+// moved, the notice says both that the subagent is switched off and which of the two Packdeck could not read.
+for (const which of ["old", "moved"]) test(`a switched-off subagent whose ${which} file is in a folder that cannot be entered is left out as switched off, by a switch and by Restore`, { skip: process.platform === "win32" ? "there a file in a folder that refuses its listing can still be looked at" : readsEverything }, (t) => {
   const { engine, own, ids, moved, published, switchSkill } = setup(t);
   engine.toggleAgent(ids.reviewer, false);
-  const open = denyRead(path.dirname(own.reviewer));
-  const lines = ["Daily", "Review"].map((profile) => `${profile}: left out the subagent reviewer from installed:claude; it is switched off, and Packdeck could not read ${own.reviewer} (EACCES). The next skill or profile switch tries it again`);
+  const file = which === "old" ? own.reviewer : moved;
+  const open = denyRead(path.dirname(file));
+  const lines = ["Daily", "Review"].map((profile) => `${profile}: left out the subagent reviewer from installed:claude; it is switched off, and Packdeck could not read ${file} (EACCES). The next skill or profile switch tries it again`);
   const leftOut = (said: string[]) => said.filter((item) => item.includes("left out"));
   const said = [switchSkill(false), engine.restore()].map(leftOut);
   open();

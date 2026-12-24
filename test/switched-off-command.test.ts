@@ -236,6 +236,7 @@ const unusable: Unusable[] = [
   { what: "has a folder in its old place", why: (_, own) => takenPlace(own), after: (_, own) => fs.mkdirSync(own), left: { own: "a folder" }, stays: true },
   { what: "has a link in its old place", why: (_, own) => takenPlace(own), after: (moved, own) => fs.symlinkSync(moved, own), left: { own: "a link to deploy.md" }, stays: true, skip: process.platform === "win32" && "a link to a file needs a right there" },
   { what: "has an old place in a folder that cannot be entered", from: " from installed:claude", why: (_, own) => closed(own), after: (_, own) => denyRead(path.dirname(own)), stays: true, skip: NO_CLOSED_FOLDER },
+  { what: "was moved to a folder that cannot be entered", from: " from installed:claude", why: closed, after: (moved) => denyRead(path.dirname(moved)), stays: true, skip: NO_CLOSED_FOLDER },
   { what: "cannot be read", from: " from installed:claude", why: closed, after: denyRead, skip: readsEverything },
   { what: "has front matter that never ends", from: " from installed:claude", why: () => "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see", before: (own) => fs.writeFileSync(own, ENDLESS), left: { moved: null, own: ENDLESS } },
 ];
