@@ -79,6 +79,15 @@ export function Sheet({ title, description, onClose, busy, wide, children, testI
   )
 }
 
+// Where the keyboard goes as a menu closes. A menu closes after the sheet it opened has taken the keyboard, and would
+// otherwise take it back to its own button, behind the sheet, so what is typed next would reach no field.
+export function afterMenu(): HTMLElement | boolean {
+  const now = document.activeElement
+  const sheet = [...document.querySelectorAll<HTMLElement>("[role=dialog]")].at(-1)
+  if (sheet) return sheet.contains(now) ? false : sheet.querySelector<HTMLElement>("input:enabled, textarea:enabled, button:enabled") ?? sheet
+  return !now || now === document.body || Boolean(now.closest("[role=menu]"))
+}
+
 export const SheetEnd = ({ children }: { children: React.ReactNode }) => <div className="mt-5 flex flex-wrap justify-end gap-2">{children}</div>
 
 export function SheetRow({ title, detail, children }: { title: React.ReactNode; detail?: React.ReactNode; children?: React.ReactNode }) {

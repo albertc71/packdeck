@@ -7,7 +7,7 @@ import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
-import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, waitForDom, type Answer } from "./panel-setup.ts";
+import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
 
 const DESKTOP = agentName("cursor");
 
@@ -605,4 +605,21 @@ test("while the files are checked New profile, Restore and a clash's choice can 
   failing = false;
   press("read-again");
   await waitForDom(doc, "the library read again", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
+});
+
+// The approved first minute goes from New to a named profile without a press in between. A menu closes only after the
+// form it opened is drawn, and took the keyboard back to New, so the name typed next reached no field.
+test("New profile and Add a link or folder keep the keyboard in their field once the New menu has closed", async (t) => {
+  const { doc, requests, refresh, until } = await setup(t);
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  refresh();
+  await until("Home is drawn", () => doc.querySelector('[data-focus-key="home-new"]'));
+  for (const [choice, field] of [["New profile", "#input-name"], ["Add a link or folder", "#input-source"]]) {
+    await chooseMenu(doc, "New", choice);
+    await until(`the menu closes behind ${choice}`, () => doc.querySelector(field) && !doc.querySelector('[role="menu"]'));
+    await tick();
+    assert.ok(doc.activeElement === doc.querySelector(field), `${choice}: the keyboard is at ${doc.activeElement?.getAttribute("data-focus-key") ?? doc.activeElement?.tagName}`);
+    doc.activeElement!.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await until(`${choice} closes`, () => !doc.querySelector(field));
+  }
 });
