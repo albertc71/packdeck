@@ -251,7 +251,7 @@ Two switches do not need a found agent:
 - A skill in a custom folder you added is still switched by moving its folder, since you named that folder yourself.
 - A library skill can be switched for every agent even when none is found. Packdeck keeps the switch for every agent but writes it only into the settings of the agents it found, so an agent you install later follows it from the next profile switch. Switching a library skill for one named agent is refused if that agent has no folder or is switched off in Plugins.
 
-Before Packdeck moves a skill or removes its link, it checks that the skill and its parent folders still match the ones it found during the switch. If a folder was replaced or a parent is a link, the switch stops. Refresh the list and check the folder before you try again. Packdeck also refuses to move a system skill, a folder that contains another skill, or the target of an active skill link.
+Before Packdeck moves a skill or removes its link, it checks that the skill and its parent folders still match the ones it found during the switch. If a folder was replaced or a parent is a link, the switch stops. Refresh the list and check the folder before you try again. Packdeck also refuses to move a system skill, a folder that contains another skill, or the target of an active skill link. A skill that contains another, or that a link leads to, still shows as on for each agent that loads it. **Save current setup** includes it, or names it as left out when it already includes a skill with the same name. Its switch is locked only when no agent can switch it in its own settings, and the inspector then says why.
 
 A skill whose folder only links to another skill is locked too, and stays on when you switch several skills off together. You can still switch it off by itself. Packdeck first warns you that links in that folder, and links that lead through it, may not work until you switch the skill on again. In the app, press its switch and choose **Switch off anyway**. With the command, add `--anyway` to `packdeck skill off`.
 
@@ -521,7 +521,7 @@ packdeck account list
 packdeck account disconnect codex|grok
 ```
 
-`packdeck skill on|off` accepts several skill names before the flags, so you can switch them together. It also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. If you give either command a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing.
+`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. If you give either command a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing. It does the same when a name matches no skill it can switch, or when `--harness` names an agent it cannot switch skills for: it says which one, and the other names are not switched either.
 
 ### Finding skills an agent does not see
 
@@ -695,7 +695,7 @@ Every import or mix starts as a draft, so you can inspect it before you save. Dr
 2. Inspect it with `packdeck inspect <draft-id>`, or in the desktop review, where **Capability reach** shows what the files could do (see below).
 3. Ask your AI. `request` produces a prompt that works with any provider, for you to copy into your own AI app. Review the request before you share it. Packdeck sends it only when you run `send` (see [AI routes and Send](#ai-routes-and-send)). An import's own request has no prompt and is for copying.
 4. Save the response as a JSON file with a `selection` array of the offered codes. For a mix, an optional `name` changes the new profile name.
-5. Validate the response before you confirm. Validation rejects unknown choices, conflicts and changed previews.
+5. Validate the response before you confirm. Validation rejects unknown choices, conflicts and changed previews. An import that holds no skill, such as a plugin with only hooks, has nothing to choose, so you can confirm it as soon as nothing blocks it.
 6. Confirm it with `packdeck confirm <draft-id>`.
 
 **Capability reach** explains clues about hook events, commands, files, private data, content controlled by others, network access and references that can change. Packdeck warns when private data, outside content and network access appear together. This static scan does not run code, predict every behavior or approve any part. The skill, hook and MCP inspectors show clues for the part you opened. The Skill Inspector also shows a declared `context: fork` and `agent` binding.
