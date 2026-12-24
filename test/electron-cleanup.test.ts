@@ -46,6 +46,36 @@ test("proofs disconnect and quit main first, retaining both UI and exit failures
   }
 });
 
+// Intent: a proof's app puts no tray icon or notification on the desktop of whoever runs it, and a proof can still give it
+// a bus of its own. Every address a driver can start with is tried against every environment it can pass.
+test("a proof's app never gets the session bus its driver was started with", { skip: process.platform === "win32" && "needs macOS or Linux", timeout: 120_000 }, async (t) => {
+  const started = process.env.DBUS_SESSION_BUS_ADDRESS;
+  const restore = (address: string | undefined) => {
+    if (address === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    else process.env.DBUS_SESSION_BUS_ADDRESS = address;
+  };
+  t.after(() => restore(started));
+  const script = "process.on('SIGTERM', () => process.exit(0)); process.send(process.env.DBUS_SESSION_BUS_ADDRESS ?? 'unset'); setTimeout(() => process.exit(99), 10000)";
+  const standIn = "unix:path=/tmp/stand-in-bus";
+  for (const driver of [undefined, "", "unix:path=/run/user/1000/bus", "disabled:"]) {
+    restore(driver);
+    const passed: Array<[string, NodeJS.ProcessEnv | undefined, string]> = [
+      ["no environment", undefined, "disabled:"],
+      ["a copy of its own", { ...process.env }, "disabled:"],
+      ["no address", { ...process.env, DBUS_SESSION_BUS_ADDRESS: undefined }, "disabled:"],
+      ["an empty address", { ...process.env, DBUS_SESSION_BUS_ADDRESS: "" }, "disabled:"],
+      ["a stand-in bus", { ...process.env, DBUS_SESSION_BUS_ADDRESS: standIn }, standIn],
+    ];
+    for (const [name, env, expected] of passed) {
+      let got: unknown;
+      await runElectronProof(process.execPath, ["-e", script], { env, stdio: ["ignore", "ignore", "inherit", "ipc"] }, async (child) => {
+        [got] = await once(child, "message");
+      });
+      assert.equal(got, expected, `started with ${JSON.stringify(driver)}, passed ${name}`);
+    }
+  }
+});
+
 // An explicit Quit can finish before the journey returns. Its helper must not live until teardown.
 test("an early main exit sweeps the surviving helper during the journey", { skip: process.platform === "win32" }, async () => {
   const helper = `
