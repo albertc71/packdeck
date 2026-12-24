@@ -3648,8 +3648,8 @@ function savePublished(home: string, slug: string, record: Omit<Published, "inst
         else if (left.isFile() && created !== undefined && isMade(created, left) && verified !== undefined && mark(left) === verified) {
           fs.unlinkSync(next);
           removed = true;
-        // One that was whole was changed since, or is another file.
-        } else if (verified !== undefined) leavePluginCopy(next);
+        // Another file, or this one changed since its handle last saw it, is left even with the very bytes written.
+        } else if ((created !== undefined && !(left.isFile() && isMade(created, left))) || (closing !== undefined && mark(left) !== mark(closing))) leavePluginCopy(next);
       } catch {
         // Named below.
       }

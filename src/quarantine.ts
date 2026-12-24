@@ -4,7 +4,7 @@ import path from "node:path";
 import { activeLinkTargets, liesInside } from "./harness-state.ts";
 import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
-import { removeTree } from "./remove-tree.ts";
+import { removeLink, removeTree } from "./remove-tree.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
@@ -328,21 +328,6 @@ function isLink(target: string): boolean {
     return fs.lstatSync(target).isSymbolicLink();
   } catch {
     return false;
-  }
-}
-
-function removeLink(target: string, confirm: () => void): void {
-  confirm();
-  try {
-    fs.unlinkSync(target);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EPERM" || code === "EISDIR") {
-      confirm();
-      fs.rmdirSync(target);
-      return;
-    }
-    throw error;
   }
 }
 
