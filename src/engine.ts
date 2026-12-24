@@ -949,10 +949,10 @@ export function openEngine(options: EngineOptions) {
     return inventory.filter((item) =>
       input.names.includes(item.name) && (!input.pack || item.packId === input.pack) && (!input.path || item.relativePath === input.path));
   };
-  // An agent that switches skills by moving their folders still loads one whose folder has to stay, though its state is
-  // read-only.
+  // A system skill's folder never moves, so an agent that switches skills by moving folders always loads it, though its
+  // state there is read-only.
   const isAsAsked = (item: InstalledSkillView, state: HarnessSkillState, enabled: boolean) => enabled
-    ? state.status === "on" || (state.status === "read-only" && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
+    ? state.status === "on" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
     : state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined";
   // A name that would not be switched as asked stops the whole switch before anything changes: whoever reads the exit
   // status takes every name as switched, and a word left over, such as the codex in tidy codex, can mean the switch was

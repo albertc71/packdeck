@@ -325,6 +325,23 @@ test("packdeck skill off with several names stops at a skill a link locks and at
   assert.deepEqual(files(), before);
 });
 
+test("packdeck skill with several names says which agent keeps a system skill on, and only when it is switched off", async (t) => {
+  const { home, packdeck, off, skill } = setup(t);
+  // Kimi Code reads Codex's folder too. It has no setting for a skill, and Packdeck never moves a system skill's folder.
+  fs.mkdirSync(path.join(home, ".kimi"));
+  skill(".codex/skills/.system/sys");
+  assert.equal((await packdeck("scan")).status, 0);
+  const kept = async (which: string) => {
+    const result = await packdeck("skill", which, "tidy", "sys", "--harness", "all");
+    assert.equal(result.status, 0, result.stderr);
+    return result.stderr.split("\n").filter((line) => line.includes(" was not switched for "));
+  };
+  assert.deepEqual(await kept("off"), ["sys was not switched for Kimi Code CLI: Built-in system skill cannot be quarantined."]);
+  assert.ok(off().codex.includes(".codex/skills/.system/sys"));
+  assert.deepEqual(await kept("on"), []);
+  assert.deepEqual(off().codex, []);
+});
+
 test("packdeck skill off with several names offers --anyway only where it lets the whole switch through, and does it with --anyway", async (t) => {
   const { home, packdeck, files, skill } = setup(t);
   for (const name of ["lint", "suite", "bundle", "bundle/part"]) skill(`.cursor/skills/${name}`);
