@@ -177,11 +177,13 @@ function independentSetTomlKey(text: string, sectionHeader: string, key: string,
 // For every supported harness, Grok mode, root inventory, symlink alias, disabled state, and enabled profile set,
 // Packdeck never emits a skill, hook, or agent when an identical active item already loads from a user root that
 // harness reads or earlier in the same profile; any identical emission across two distinct profiles is reported
-// in activeDuplicates, and every omission cites an actual covering item.
+// in activeDuplicates, and every omission cites an actual covering item. A later skill of a name the profile already gives
+// the agent is neither emitted nor omitted, unless a user root covers it or both are one skill: the plugin writer names it.
 test("Rule 1 (property, seed 20261218): zero duplicate user-root or same-profile emissions per harness", () => {
   const rng = makeRng(20261218);
   const cases = 2000 * SCALE;
   const kinds: DedupeKind[] = ["skill", "hook", "agent"];
+  let namesTaken = 0;
 
   for (let c = 0; c < cases; c++) {
     const harness = rng.pick(SUPPORTED_HARNESSES);
@@ -280,16 +282,25 @@ test("Rule 1 (property, seed 20261218): zero duplicate user-root or same-profile
       }
     }
 
-    // 3. Every targeted profile item is either emitted or omitted (partition invariant), and each omission
+    // 3. Every targeted profile item is emitted, omitted or left to the writer for its name (partition invariant), and each omission
     //    references a real item in independentActive or emittedProfileItems with the same kind AND identity.
     const targeted = profileItems.filter((item) => item.targetHarnesses?.includes(harness));
+    const emittedIds = new Set(res.emittedProfileItems.map((item) => item.id));
+    const sameFolder = (a: DedupeItem, b: DedupeItem) => a.identity.realPath !== null && a.identity.realPath === b.identity.realPath;
+    const leftToWriter = targeted.filter((item, at) => {
+      if (item.kind !== "skill" || independentActive.some((active) => active.kind === "skill" && sameIdentity(item, active))) return false;
+      const first = targeted.slice(0, at).find((prior) =>
+        emittedIds.has(prior.id) && prior.kind === "skill" && prior.slug === item.slug && prior.name.toLowerCase() === item.name.toLowerCase());
+      return first !== undefined && !sameFolder(first, item);
+    });
+    namesTaken += leftToWriter.length;
+    for (const item of leftToWriter) assert.ok(!emittedIds.has(item.id), `case ${c}: ${item.id} emitted under a taken name`);
     assert.equal(
-      res.emittedProfileItems.length + res.omissions.length,
+      res.emittedProfileItems.length + res.omissions.length + leftToWriter.length,
       targeted.length,
       `case ${c}: partition mismatch`,
     );
-    const emittedIds = new Set(res.emittedProfileItems.map((item) => item.id));
-    const omittedItems = targeted.filter((item) => !emittedIds.has(item.id));
+    const omittedItems = targeted.filter((item) => !emittedIds.has(item.id) && !leftToWriter.includes(item));
     assert.equal(omittedItems.length, res.omissions.length, `case ${c}: omitted item count mismatch`);
     const pool = new Map([...independentActive, ...res.emittedProfileItems].map((item) => [item.id, item]));
     for (const om of res.omissions) {
@@ -306,6 +317,7 @@ test("Rule 1 (property, seed 20261218): zero duplicate user-root or same-profile
       assert.ok(matchingOmitted, `case ${c}: omission ${om.name} cover ${om.coveredBy} does not share canonical identity`);
     }
   }
+  assert.ok(namesTaken > 0, "no case gave a profile a second skill of one name");
 });
 
 // Rule 2 — Exhaustive bounded check (3 slugs x 48 states per slug = 110,592 combinations):

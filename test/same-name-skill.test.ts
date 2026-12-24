@@ -1,12 +1,15 @@
-// Intent: "When a profile that holds the whole skill folder of an Agent the person added also holds a pack with a skill of
-// the same name as one in that folder, every other profile still switches, and Packdeck names the two skills and the
-// profile, also when the pack came in while the whole library was lost and nothing had been scanned since."
+// Intent: a profile that holds an added Agent's whole skill folder and a pack with a skill of the same name stops no other
+// profile's switch, and Packdeck names both skills and the profile. That includes a pack added after the whole library was
+// lost and before the next scan.
 // docs/plugin-parts.md says which one stays: "the first keeps it and the notices name the one left out."
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { switchNotice } from "../desktop/src/tray.ts";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadPacks } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -52,7 +55,7 @@ function setup(t: TestContext, agents: readonly Agent[] = AGENTS) {
     const folder = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", kind);
     return fs.existsSync(folder) && fs.readdirSync(folder).includes(name) ? [/first\. (.*)/.exec(fs.readFileSync(path.join(folder, name, "SKILL.md"), "utf8"))![1]] : [];
   });
-  return { homes, open, engine, folders, skill, hold, given };
+  return { root, homes, open, engine, folders, skill, hold, given };
 }
 
 // Each line that says a skill was left out for its name: the one left out, for which agents, and the one that has the name.
@@ -71,9 +74,8 @@ test("whatever skills of one name a profile comes to hold, every switch goes thr
   const { engine, folders, skill, hold, given } = setup(t);
   skill(path.join(folders.handbook, "release-notes"), "release-notes", "From handbook.");
   engine.add(path.dirname(folders.handbook));
-  // What each agent loads from its own folders; Grok Build reads Claude Code's too.
+  // What each agent loads from its own folders; Grok Build's terminal reads Claude Code's too.
   const own: Record<Agent, string[]> = { claude: ["claude"], codex: ["codex"], antigravity: [], grok: ["claude"] };
-  const shown: Record<Agent, string> = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", grok: "Grok Build" };
   const sources = {
     deepseek: [{ folder: path.join(folders.deepseek, "release-notes"), pack: DEEPSEEK }],
     deepseekTwice: ["release-notes", "release-notes-2"].map((name) => ({ folder: path.join(folders.deepseek, name), pack: DEEPSEEK })),
@@ -109,12 +111,12 @@ test("whatever skills of one name a profile comes to hold, every switch goes thr
       for (const index of held.keys()) {
         if (loads.includes(words[index])) continue;
         const holder = (first[agent] ??= index);
-        if (words[holder] !== words[index]) lost.set(`${index} ${holder}`, [...(lost.get(`${index} ${holder}`) ?? []), agent]);
+        if (holder !== index) lost.set(`${index} ${holder}`, [...(lost.get(`${index} ${holder}`) ?? []), agent]);
       }
     }
     const expected = [...lost].map(([pair, agents]) => {
       const [out, kept] = pair.split(" ").map(Number);
-      return { out: place(out), agents: agents.length === 4 ? "every agent" : agents.map((agent) => shown[agent]).join(", ").replace(/, ([^,]+)$/, " and $1"), kept: place(kept) };
+      return { out: place(out), agents: agents.length === 4 ? "every agent" : agents.map((agent) => agentName(agent)).join(", ").replace(/, ([^,]+)$/, " and $1"), kept: place(kept) };
     });
     const sorted = (list: typeof expected) => list.map((item) => JSON.stringify(item)).sort();
     const steps: [string, () => string[]][] = [
@@ -167,25 +169,98 @@ test("a pack that comes back with a taken name after the whole library was lost 
   }
 });
 
+test("a skill that two folders lead to is one skill, so no switch names it as left out", (t) => {
+  const { engine, folders, skill, hold, given } = setup(t);
+  hold(["installed:claude", "installed:codex"]);
+  const own = path.join(folders.claude, "release-notes");
+  skill(own, "release-notes", "From the person.");
+  fs.symlinkSync(own, path.join(folders.codex, "release-notes"), "junction");
+  engine.scan();
+  for (const run of [() => engine.on("Other").effects, () => engine.restore(), () => engine.on("Daily").effects]) {
+    assert.deepEqual(leftOut(run()), []);
+    // The other two load it from their own folders.
+    assert.deepEqual(AGENTS.map((agent) => given(agent)), [[], [], ["From the person."], []]);
+  }
+});
+
+// Intent: a profile that holds two skills of one name turns on with the first from every entry point, so none refuses what
+// another allows, and an info message names the skill left out (README.md, Profiles).
+test("a profile that holds two skills of one name turns on with the first every way there is, and each says which was left out", async (t) => {
+  const { engine, folders, skill, hold, given } = setup(t);
+  skill(path.join(folders.handbook, "release-notes"), "release-notes", "From handbook.");
+  engine.add(path.dirname(folders.handbook));
+  hold([DEEPSEEK, "handbook"]);
+  const own = path.join(folders.deepseek, "release-notes");
+  skill(own, "release-notes", "From the person.");
+  engine.scan();
+  const api = createPanelRequests(engine);
+  const set = { operations: [{ op: "switch", id: "profile:Daily", enabled: true }] };
+  const ways: Record<string, () => Promise<string[]>> = {
+    "packdeck on": async () => engine.on("Daily").effects,
+    "packdeck use": async () => engine.useProfile("Daily").report.effects,
+    "the window's preview, and a change set": async () => {
+      const checked = await api["packdeck.plugins.check"]({ set, profile: "Daily" }) as { ok: boolean; refusals: unknown[]; digest: string; scope: string };
+      assert.deepEqual([checked.ok, checked.refusals], [true, []]);
+      const applied = await api["packdeck.plugins.apply"]({ set, digest: checked.digest }) as { effects: string[] };
+      api["packdeck.profile.previewed"]({ name: "Daily", scope: checked.scope });
+      return applied.effects;
+    },
+    "the tray, once that preview was confirmed": async () => {
+      const answer = api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: true });
+      assert.ok(answer.switched);
+      const { title, body } = switchNotice({ kind: "toggle", name: "Daily", enabled: true }, answer.report);
+      assert.equal(title, "Daily is on");
+      return body.split("\n");
+    },
+  };
+  for (const [way, turnOn] of Object.entries(ways)) {
+    assert.deepEqual(leftOut(await turnOn()), [{ out: "handbook", agents: "every agent", kept: `${DEEPSEEK} (${own})` }], way);
+    assert.equal(engine.status().profiles.find((profile) => profile.name === "Daily")!.on, true, way);
+    for (const agent of AGENTS) assert.deepEqual(given(agent), ["From the person."], `${way}, ${agent}`);
+    engine.off("Daily");
+  }
+});
+
 test("a refusal to give a profile a second skill of one name says where both are from", (t) => {
-  const { engine, folders, skill, hold } = setup(t);
+  const { root, homes, engine, folders, skill, hold } = setup(t);
   const own = path.join(folders.deepseek, "release-notes");
   skill(path.join(folders.handbook, "release-notes"), "release-notes", "From handbook.");
   engine.add(path.dirname(folders.handbook));
   hold([DEEPSEEK]);
   skill(own, "release-notes", "From the person.");
   engine.scan();
-  const refused = `Daily already holds a skill named release-notes, from ${DEEPSEEK} (${own}); the other is from handbook`;
-  assert.throws(() => engine.addToProfile("Daily", "handbook"), { message: refused });
+  assert.throws(() => engine.addToProfile("Daily", "handbook"), { message: `Daily already holds a skill named release-notes, from ${DEEPSEEK} (${own}); the other is from handbook` });
 
+  // A switch gives an agent one of two names that differ in letter case alone, so nothing may bring a profile the second.
+  engine.createProfile("Weekly");
+  engine.addToProfile("Weekly", "handbook");
+  const capitals = path.join(root, "capitals", "skills");
+  skill(path.join(capitals, "notes"), "Release-Notes", "From capitals.");
+  engine.add(path.dirname(capitals));
+  assert.throws(() => engine.addToProfile("Weekly", "capitals"), { message: "Weekly already holds release-notes, which differs from Release-Notes only in letter case, from handbook; the other is from capitals" });
+  engine.createProfile("Monthly");
+  engine.addToProfile("Monthly", "capitals");
+  engine.add(path.dirname(folders.style));
+  engine.addToProfile("Monthly", "style");
+  fs.rmSync(path.join(homes.packdeck, "library", "style"), { recursive: true });
+  skill(path.join(folders.style, "release-notes"), "release-notes", "From style.");
+  assert.throws(() => engine.add(path.dirname(folders.style)), { message: "Monthly already holds Release-Notes, which differs from release-notes only in letter case, from capitals; the other is from style" });
+
+  // Renaming a skill in a whole folder by letter case alone leaves no gone name behind, and a deleted one's name stays
+  // taken under every letter case until freed.
+  skill(own, "Release-Notes", "From the person.");
+  engine.scan();
+  assert.deepEqual(engine.status().goneNames, []);
+  engine.addToProfile("Daily", "team");
   fs.rmSync(own, { recursive: true });
   engine.scan();
+  assert.deepEqual(engine.status().goneNames.map((item) => item.name), ["Release-Notes"]);
+  assert.throws(() => engine.addToProfile("Daily", "handbook"), {
+    message: `Daily already holds Release-Notes, which differs from release-notes only in letter case, from ${DEEPSEEK}; the other is from handbook. Release-Notes is gone from ${folders.deepseek}, which Daily holds whole; remove Release-Notes from Daily to free the name`,
+  });
+  engine.removeFromProfile("Daily", DEEPSEEK, "release-notes");
+  assert.deepEqual(engine.status().goneNames, []);
   engine.addToProfile("Daily", "handbook");
-  skill(own, "release-notes", "From the person.");
-  engine.scan();
-  const checked = engine.plugins.check({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
-  assert.equal(checked.ok, false);
-  assert.ok(JSON.stringify(checked).includes(JSON.stringify(refused).slice(1, -1)), JSON.stringify(checked, null, 1));
 });
 
 test("Loadout, the crew badge and the duplicate check treat a skill left out for its name as not loaded", (t) => {
@@ -226,7 +301,7 @@ test("a skill only agents this computer lacks would miss is not named, and one t
   const other = path.join(folders.codex, "release-notes");
   skill(other, "Release-Notes", "From Codex.");
   engine.scan();
-  // Claude Code and Codex each load their own and get the other's from Daily; only Antigravity and Grok Build would miss one.
+  // Claude Code and Codex each load their own and get the other's from Daily; only Antigravity and Grok Build's terminal would miss one.
   for (const said of [engine.on("Other").effects, engine.restore(), engine.on("Daily").effects]) assert.deepEqual(said.filter((line) => line.startsWith("Daily: left out")), []);
   assert.deepEqual([given("claude", "Release-Notes"), given("codex")], [["From Codex."], ["From Claude Code."]]);
 
@@ -234,4 +309,7 @@ test("a skill only agents this computer lacks would miss is not named, and one t
   const named = `Daily: left out the skill Release-Notes from installed:codex (${other}) for Antigravity; the skill release-notes from installed:claude (${path.join(folders.claude, "release-notes")}) already has that name. To load both, rename one of them`;
   for (const said of [engine.off("Other").effects, engine.restore()]) assert.deepEqual(said.filter((line) => line.startsWith("Daily: left out")), [named]);
   assert.deepEqual([given("antigravity"), given("antigravity", "Release-Notes")], [["From Claude Code."], []]);
+  assert.deepEqual(engine.previewCurrentStateProfile().omitted.filter((item) => item.kind === "skill"), [
+    { reason: "duplicate-skill-name", kind: "skill", name: "Release-Notes", detail: "Skipped installed copy in installed:codex; release-notes from installed:claude already uses link name release-notes." },
+  ]);
 });

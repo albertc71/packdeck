@@ -1977,19 +1977,19 @@ export function openEngine(options: EngineOptions) {
         a.packId.localeCompare(b.packId) || a.name.localeCompare(b.name) || (a.relativePath ?? "").localeCompare(b.relativePath ?? ""),
       );
       for (const skill of activeLibrarySkills) {
-        const link = skillLinkName(skill.name);
-        const existing = claimedSkillLinks.get(link);
+        const nameKey = skillNameKey(skill.name);
+        const existing = claimedSkillLinks.get(nameKey);
         if (existing) {
           if (existing.packId === skill.packId && existing.name === skill.name && existing.relativePath === skill.relativePath) continue;
           omitted.push({
             reason: "duplicate-skill-name",
             kind: "skill",
             name: skill.name,
-            detail: `Skipped copy from ${skill.packId}; ${existing.name} from ${existing.packId} already uses link name ${link}.`,
+            detail: `Skipped copy from ${skill.packId}; ${existing.name} from ${existing.packId} already uses link name ${skillLinkName(existing.name)}.`,
           });
           continue;
         }
-        claimedSkillLinks.set(link, skill);
+        claimedSkillLinks.set(nameKey, skill);
         addIncluded({
           kind: "skill",
           packId: skill.packId,
@@ -2021,19 +2021,19 @@ export function openEngine(options: EngineOptions) {
             detail: `On for ${onStates.map((s) => s.harness).join(", ")} and off for ${offStates.map((s) => s.harness).join(", ")}; profiles do not store per-agent overrides.`,
           });
         }
-        const link = skillLinkName(item.name);
-        const existing = claimedSkillLinks.get(link);
+        const nameKey = skillNameKey(item.name);
+        const existing = claimedSkillLinks.get(nameKey);
         if (existing) {
           if (existing.packId === item.packId && existing.relativePath === item.relativePath) continue;
           omitted.push({
             reason: "duplicate-skill-name",
             kind: "skill",
             name: item.name,
-            detail: `Skipped installed copy in ${item.packId}; ${existing.name} from ${existing.packId} already uses link name ${link}.`,
+            detail: `Skipped installed copy in ${item.packId}; ${existing.name} from ${existing.packId} already uses link name ${skillLinkName(existing.name)}.`,
           });
           continue;
         }
-        claimedSkillLinks.set(link, { packId: item.packId, name: item.name, relativePath: item.relativePath });
+        claimedSkillLinks.set(nameKey, { packId: item.packId, name: item.name, relativePath: item.relativePath });
         addIncluded({
           kind: "skill",
           packId: item.packId,

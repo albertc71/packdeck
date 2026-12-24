@@ -1263,6 +1263,13 @@ export function selectHarnessDedupe(
       const sameIdentity = (prior: DedupeItem) =>
         sameRealPath(prior.identity.realPath, item.identity.realPath) || sameContentIn(harness, prior, item);
       const rootCover = activeForKind.find(sameIdentity);
+      // The writer gives an agent one skill of a name from a profile, the first it holds, and names each other one with
+      // where both are from. An omission here would keep a later one from the writer, so it is passed on even when it reads
+      // the same, and it covers no copy of itself. Two links to one skill are one skill, which no renaming could tell apart.
+      const holder = kind === "skill" && !rootCover
+        ? emittedForKind.find((prior) => prior.slug === item.slug && skillNameKey(prior.name) === skillNameKey(item.name))
+        : undefined;
+      if (holder && !sameRealPath(holder.identity.realPath, item.identity.realPath)) continue;
       const sameProfileCover = !rootCover
         ? emittedForKind.find((prior) => prior.slug === item.slug && sameIdentity(prior))
         : undefined;
@@ -1283,9 +1290,6 @@ export function selectHarnessDedupe(
         });
         continue;
       }
-      // The writer gives an agent one skill of a name from a profile, the first it holds, so a later one is not loaded
-      // and covers no copy of itself.
-      if (kind === "skill" && emittedForKind.some((prior) => prior.slug === item.slug && skillNameKey(prior.name) === skillNameKey(item.name))) continue;
 
       // Separate enabled profiles stay faithful to their own members (Packdeck surfaces profile overlap
       // via clashes). What is written for an agent is not always loaded there, so runDedupeCheck keeps such a

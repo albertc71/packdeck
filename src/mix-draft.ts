@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { libraryRoot, packFilesRoot, pluginSlug, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
+import { libraryRoot, packFilesRoot, pluginSlug, sameFolderSpelledPlainly } from "./paths.ts";
 import { assertUniqueNames, isSkillMember, isWholePackMember, packStorage, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError, profileSkills, saveProfiles } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { cleanExpiredDrafts, DRAFT_LIFETIME_MS, withSend } from "./draft-lifecycle.ts";
@@ -224,8 +224,6 @@ export function validateMix(home: string, roots: Roots, id: string, value: unkno
   const packs = loadPacks(home);
   const skills = profileSkills({ name: draft.name, members, on: false }, packs, boundaryFor(home, roots, packs));
   assertUniqueNames(skills, draft.name);
-  const links = skills.map((skill) => skillLinkName(skill.name).toLowerCase());
-  if (new Set(links).size !== links.length) throw new PackdeckError("selected skills have conflicting names");
   draft.selection = normalized.map((choice) => choice.code);
   draft.checks = runChecks(home, roots, draft);
   Object.assign(draft, withSend(draft, send));
