@@ -14,6 +14,7 @@ import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
+import { normalizePath } from "./harness-state.ts";
 import { isStrictDescendant } from "./quarantine.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
@@ -443,6 +444,12 @@ function skillPreview(skills: SkillRecord[]) {
   return skills.map(({ name, directory }) => ({ name, folder: directory }));
 }
 
+function overlapsRestored(occupied: ReadonlySet<string>, destination: string, nestedIn?: readonly string[]): boolean {
+  const place = normalizePath(destination);
+  const allowed = new Set((nestedIn ?? []).map(normalizePath));
+  return [...occupied].some((other) => other === place || other.startsWith(place + path.sep) || (place.startsWith(other + path.sep) && !allowed.has(other)));
+}
+
 function inspectChangeSet(
   set: ChangeSet,
   loaded: Plugin[],
@@ -597,10 +604,8 @@ function inspectChangeSet(
             const only = held.filter((entry) => entry.packId === pack).map((entry) => entry.id);
             const entries = library.checkQuarantine(pack, only);
             for (const { destination, nestedIn } of entries) {
-              const place = process.platform === "win32" ? destination.toLowerCase() : destination;
-              const allowed = new Set((nestedIn ?? []).map((p) => (process.platform === "win32" ? p.toLowerCase() : p)));
-              if ([...restoredPaths].some((other) => other === place || other.startsWith(place + path.sep) || (place.startsWith(other + path.sep) && !allowed.has(other)))) throw new PackdeckError(`overlapping restores at ${destination}`);
-              restoredPaths.add(place);
+              if (overlapsRestored(restoredPaths, destination, nestedIn)) throw new PackdeckError(`overlapping restores at ${destination}`);
+              restoredPaths.add(normalizePath(destination));
               destinations.push(destination);
             }
             restores.push({ pack, only, stamps: entries.map(({ stamp }) => stamp) });
@@ -686,12 +691,10 @@ function inspectChangeSet(
           const entries = library.checkQuarantine(pack);
           const occupied = new Set(restoredPaths);
           for (const { destination, nestedIn } of entries) {
-            const place = process.platform === "win32" ? destination.toLowerCase() : destination;
-            const allowed = new Set((nestedIn ?? []).map((p) => (process.platform === "win32" ? p.toLowerCase() : p)));
-            if ([...occupied].some((other) => other === place || other.startsWith(place + path.sep) || (place.startsWith(other + path.sep) && !allowed.has(other)))) {
+            if (overlapsRestored(occupied, destination, nestedIn)) {
               throw new PackdeckError(`quarantined skills would restore to overlapping locations at ${destination}`);
             }
-            occupied.add(place);
+            occupied.add(normalizePath(destination));
           }
           for (const place of occupied) restoredPaths.add(place);
           restores.set(op, entries.map(({ stamp }) => stamp));

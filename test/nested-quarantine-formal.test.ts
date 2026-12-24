@@ -1,7 +1,7 @@
-// Intent: Goal (PACK-822): after the skill inside a skill's folder is switched off, the outer skill can be switched off
-// too, and switching each on again puts both folders back where they were. VISION.md: Packdeck changes only what it can
-// match to its own record, never overwrites a file or folder created or edited by hand, and undoes a switch that fails
-// part way.
+// Intent: after the skill inside a skill's folder is switched off, the outer skill can be switched off too, and
+// switching each on again puts both folders back where they were with their original permissions. VISION.md: Packdeck
+// changes only what it can match to its own record, never overwrites a file or folder created or edited by hand, and
+// undoes a switch that fails part way.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,7 +9,6 @@ import test, { type TestContext } from "node:test";
 import { packSwitchState } from "../desktop/src/panel/hub-shared.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { isStrictDescendant } from "../src/quarantine.ts";
 import { loadQuarantine } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -23,6 +22,10 @@ function skill(folder: string, name: string, description: string, extras: Record
   }
 }
 
+function setDirMode(dir: string, mode: number) {
+  if (process.platform !== "win32") fs.chmodSync(dir, mode);
+}
+
 function tree(root: string, at = ""): string[] {
   if (!fs.existsSync(root)) return [];
   return fs.readdirSync(path.join(root, at), { withFileTypes: true })
@@ -31,7 +34,11 @@ function tree(root: string, at = ""): string[] {
       const rel = at ? `${at}/${entry.name}` : entry.name;
       const full = path.join(root, rel);
       if (entry.isSymbolicLink()) return [`${rel} -> ${fs.readlinkSync(full)}`];
-      return entry.isDirectory() ? [`${rel}/`, ...tree(root, rel)] : [`${rel}: ${fs.readFileSync(full, "utf8")}`];
+      if (entry.isDirectory()) {
+        const mode = process.platform === "win32" ? "" : ` (${(fs.lstatSync(full).mode & 0o777).toString(8)})`;
+        return [`${rel}/${mode}`, ...tree(root, rel)];
+      }
+      return [`${rel}: ${fs.readFileSync(full, "utf8")}`];
     });
 }
 
@@ -45,15 +52,22 @@ function permutations<T>(items: readonly T[]): T[][] {
   return out;
 }
 
+function pathContains(parent: string, child: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 function assertDisjointQuarantine(home: string) {
   const entries = loadQuarantine(home).filter((e) => !e.isSymlink);
   for (let i = 0; i < entries.length; i++) {
     for (let j = i + 1; j < entries.length; j++) {
       const a = path.resolve(entries[i].quarantinePath);
       const b = path.resolve(entries[j].quarantinePath);
-      assert.notEqual(a, b, `quarantine paths must not match: ${a}`);
-      assert.equal(isStrictDescendant(a, b), false, `${a} must not lie inside ${b}`);
-      assert.equal(isStrictDescendant(b, a), false, `${b} must not lie inside ${a}`);
+      const normA = process.platform === "win32" ? a.toLowerCase() : a;
+      const normB = process.platform === "win32" ? b.toLowerCase() : b;
+      assert.notEqual(normA, normB, `quarantine paths must not match: ${a}`);
+      assert.equal(pathContains(normA, normB), false, `${b} must not lie inside ${a}`);
+      assert.equal(pathContains(normB, normA), false, `${a} must not lie inside ${b}`);
     }
   }
 }
@@ -74,6 +88,7 @@ const layouts: Layout[] = [
     make: (skills) => {
       skill(path.join(skills, "suite"), "suite", "Runs every check the project has", { "notes.md": "Suite guide\n" });
       skill(path.join(skills, "suite", "lint"), "lint", "Runs the linter alone", { "rules.md": "Lint rules\n" });
+      setDirMode(path.join(skills, "suite"), 0o700);
     },
   },
   {
@@ -86,6 +101,8 @@ const layouts: Layout[] = [
         "tools/extra/info.md": "More info\n",
       });
       skill(path.join(skills, "suite", "tools", "lint"), "lint", "Runs the linter alone", { "rules.md": "Lint rules\n" });
+      setDirMode(path.join(skills, "suite", "tools"), 0o700);
+      setDirMode(path.join(skills, "suite"), 0o700);
     },
   },
   {
@@ -96,6 +113,7 @@ const layouts: Layout[] = [
       skill(path.join(skills, "suite"), "suite", "Runs every check the project has", { "tools/helper.md": "Helper\n" });
       skill(path.join(skills, "suite", "lint"), "lint", "Runs the linter alone");
       skill(path.join(skills, "suite", "fmt"), "fmt", "Formats source files");
+      setDirMode(path.join(skills, "suite"), 0o700);
     },
   },
   {
@@ -106,6 +124,8 @@ const layouts: Layout[] = [
       skill(path.join(skills, "suite"), "suite", "Top level suite", { "top.md": "Top file\n" });
       skill(path.join(skills, "suite", "sub"), "sub", "Middle level checks", { "mid.md": "Mid file\n" });
       skill(path.join(skills, "suite", "sub", "lint"), "lint", "Deepest linter", { "leaf.md": "Leaf file\n" });
+      setDirMode(path.join(skills, "suite", "sub"), 0o700);
+      setDirMode(path.join(skills, "suite"), 0o700);
     },
   },
 ];
@@ -149,7 +169,6 @@ test("bounded check: once inner skills are off, outer skills switch off into dis
         const { homes, skills, engine, packId, assertCleanConfigs } = setupPlace(t, place, layout);
         const before = tree(skills);
 
-        // Outer skill must still be refused for the quarantine harness while inner skills remain on disk.
         assert.throws(
           () => engine.toggleInstalledSkill({ packId, relativePath: "suite", harness: place.quarantineHarness, enabled: false }),
           /contains nested skills/i,
@@ -249,16 +268,35 @@ test("bounded check: once inner skills are off, outer skills switch off into dis
   assert.equal(cases, places.length * (2 * (2 + 4) + 2 * (6 + 4)));
 });
 
-test("unexpected files, stray quarantine leftovers, symlinks, and tampered copies are refused without overwriting anything", (t) => {
-  // 1. Stray file beside quarantined inner skill in disabled/<root>/suite blocks quarantining outer suite.
+test("unexpected files, stray quarantine entries, unrecorded disabled folders, symlinks, and tampered copies stay safe", (t) => {
+  // 1a. Stray file beside quarantined inner skill in disabled/<root>/suite still lets outer suite switch off into .nested and leaves the stray file intact.
   {
     const { homes, skills, engine, packId } = setupPlace(t, places[0], layouts[0]);
+    const before = tree(skills);
     engine.toggleInstalledSkill({ packId, relativePath: "suite/lint", enabled: false });
-    const stray = path.join(homes.packdeck, "disabled", "cursor", "suite", "stray.txt");
-    fs.writeFileSync(stray, "do not touch\n");
-    assert.throws(() => engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: false }), /already exists/);
-    assert.equal(fs.readFileSync(stray, "utf8"), "do not touch\n");
-    assert.ok(fs.existsSync(path.join(skills, "suite", "SKILL.md")));
+    const stray = path.join(homes.packdeck, "disabled", "cursor", "suite", ".DS_Store");
+    fs.writeFileSync(stray, "finder metadata\n");
+    engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: false });
+    assert.deepEqual(tree(skills), []);
+    assert.equal(fs.readFileSync(stray, "utf8"), "finder metadata\n");
+    assertDisjointQuarantine(homes.packdeck);
+    engine.toggleInstalledSkill({ packId, relativePath: "suite/lint", enabled: true });
+    engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: true });
+    assert.deepEqual(tree(skills), before);
+    assert.equal(fs.readFileSync(stray, "utf8"), "finder metadata\n");
+  }
+
+  // 1b. Unrecorded folder in disabled/<root>/changelog (with no recorded manifest entry overlapping it) is still refused.
+  {
+    const { homes, skills, engine, packId } = setupPlace(t, places[0], layouts[0]);
+    skill(path.join(skills, "changelog"), "changelog", "Writes release notes");
+    engine.scan();
+    const rogue = path.join(homes.packdeck, "disabled", "cursor", "changelog");
+    fs.mkdirSync(rogue, { recursive: true });
+    fs.writeFileSync(path.join(rogue, "SKILL.md"), "unrecorded copy\n");
+    assert.throws(() => engine.toggleInstalledSkill({ packId, relativePath: "changelog", enabled: false }), /already exists/);
+    assert.equal(fs.readFileSync(path.join(rogue, "SKILL.md"), "utf8"), "unrecorded copy\n");
+    assert.ok(fs.existsSync(path.join(skills, "changelog", "SKILL.md")));
   }
 
   // 2. Hand-created file inside <root>/suite while suite is off and suite/lint is on refuses restore of suite.
@@ -292,11 +330,15 @@ test("unexpected files, stray quarantine leftovers, symlinks, and tampered copie
     const { home, skills, engine, packId } = setupPlace(t, places[0], layouts[1]);
     engine.toggleInstalledSkill({ packId, relativePath: "suite/tools/lint", enabled: false });
     engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: false });
+    engine.toggleInstalledSkill({ packId, relativePath: "suite/tools/lint", enabled: true });
     const outside = path.join(home, "outside-tools");
-    fs.mkdirSync(path.join(outside, "lint"), { recursive: true });
-    fs.mkdirSync(path.join(skills, "suite"), { recursive: true });
-    fs.symlinkSync(outside, path.join(skills, "suite", "tools"), process.platform === "win32" ? "junction" : "dir");
-    assert.throws(() => engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: true }), /already exists/);
+    const toolsLink = path.join(skills, "suite", "tools");
+    fs.renameSync(toolsLink, outside);
+    fs.symlinkSync(outside, toolsLink, process.platform === "win32" ? "junction" : "dir");
+    const outsideBefore = tree(outside);
+    assert.throws(() => engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: true }), /tools already exists/);
+    assert.ok(fs.lstatSync(toolsLink).isSymbolicLink(), "symlink left untouched");
+    assert.deepEqual(tree(outside), outsideBefore, "linked folder left untouched");
   }
 
   // 5. Tampered quarantined outer copy refuses merge-restore and leaves inner skill untouched.
@@ -394,6 +436,9 @@ test("rollback of a merge-restore puts only the outer skill back in quarantine a
   const suiteAfter = loadQuarantine(homes.packdeck).find((e) => e.relativePath === "suite");
   assert.ok(suiteAfter, "outer skill still recorded in manifest after rollback");
   assert.deepEqual(tree(suiteAfter.quarantinePath), qTreeBefore, "quarantined outer copy restored whole on rollback");
+  if (process.platform !== "win32") {
+    assert.equal(fs.lstatSync(suiteAfter.quarantinePath).mode & 0o777, 0o700, "outer folder permissions preserved on rollback");
+  }
 });
 
 test("reading a moved skill, linksBefore, Organizer, and Plugins removal + Undo work when nested skills are quarantined", async (t) => {
@@ -403,6 +448,7 @@ test("reading a moved skill, linksBefore, Organizer, and Plugins removal + Undo 
   const skills = path.join(agentRoot, "skills");
   skill(path.join(skills, "suite"), "suite", "Runs every check", { "shared.md": "Outer shared doc\n" });
   skill(path.join(skills, "suite", "lint"), "lint", "Runs linter", { "rules.md": "Inner lint rules\n" });
+  setDirMode(path.join(skills, "suite"), 0o700);
   const before = tree(skills);
   const engine = openEngine({
     home: homes.packdeck,
@@ -413,7 +459,6 @@ test("reading a moved skill, linksBefore, Organizer, and Plugins removal + Undo 
     agy: () => null,
   });
 
-  // Add a manifest Agent whose skills folder holds suite + suite/lint.
   const addSet = {
     operations: [{
       op: "add" as const,
@@ -435,18 +480,15 @@ test("reading a moved skill, linksBefore, Organizer, and Plugins removal + Undo 
   engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: false });
   assert.deepEqual(tree(skills), []);
 
-  // Reading the quarantined outer skill (stored in .nested) still works for an added Agent.
   const readOuter = engine.read(packId, "suite", "SKILL.md", "suite");
   assert.match(readOuter.text ?? "", /Runs every check/);
   const readInner = engine.read(packId, "lint", "rules.md", "suite/lint");
   assert.match(readInner.text ?? "", /Inner lint rules/);
 
-  // Organizer still discovers both the inner skill and the .nested-quarantined outer skill.
   const org = await engine.organizerRequest();
   assert.ok(org.keys.includes(`${packId}:suite`), `organizer finds outer skill in .nested: ${org.keys.join(", ")}`);
   assert.ok(org.keys.includes(`${packId}:suite/lint`), `organizer finds inner skill: ${org.keys.join(", ")}`);
 
-  // Removing the Agent restores both quarantined skills; Undo puts both back in quarantine.
   const removeSet = { operations: [{ op: "remove" as const, id: "agent:orbit" }] };
   const checkedRemove = engine.plugins.check(removeSet);
   assert.equal(checkedRemove.ok, true, JSON.stringify(checkedRemove.refusals));
@@ -458,7 +500,7 @@ test("reading a moved skill, linksBefore, Organizer, and Plugins removal + Undo 
   assert.deepEqual(tree(skills), [], "Undo returned both skills to quarantine");
   assert.equal(loadQuarantine(homes.packdeck).length, 2);
 
-  // Also test Agent removal + Undo when suite/lint is already restored and only suite is quarantined (merge-restore inside plugin write).
+  // Merge-restore inside a journaled change set when the inner skill is already back on disk.
   engine.toggleInstalledSkill({ packId, relativePath: "suite/lint", enabled: true });
   const lintOnlyTree = tree(skills);
   const checkedRemove2 = engine.plugins.check(removeSet);
