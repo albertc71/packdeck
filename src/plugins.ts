@@ -17,7 +17,7 @@ import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "
 import { normalizePath } from "./harness-state.ts";
 import { isStrictDescendant } from "./quarantine.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
+import { assertCanAdd, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, SkillRoot, StateFile } from "./types.ts";
@@ -718,7 +718,7 @@ function inspectChangeSet(
         affectedProfiles.add(name);
         if (profile.on !== op.enabled) {
           const packs = [...world.packs.values()];
-          const trouble = op.enabled ? profileTrouble(() => assertUniqueNames(profileSkills(withoutGoneSkills(profile, packs), packs), name)) : null;
+          const trouble = op.enabled ? profileTrouble(() => profileSkills(withoutGoneSkills(profile, packs), packs)) : null;
           if (trouble) return refuse(n, `${id} cannot be switched on: ${trouble}`);
           profile.on = op.enabled;
           settings(n, op);
