@@ -272,7 +272,7 @@ type SwitchedOffAgent = { id: string; name: string };
 export function apply(
   home: string,
   rawOptions: ApplyOptions,
-  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; settled?: () => void },
+  pending?: { profiles?: Profile[]; switches?: SkillSwitch[]; selectedSwitches?: SkillSwitch[]; keepSwitches?: SkillSwitch[]; previousProfiles?: Profile[]; previousSingleSkillSwitch?: boolean; approvals?: Approval[]; checkedHomes?: Homes; agentsOff?: SwitchedOffAgent[]; reached?: Set<"plugins" | "settings"> },
 ): ApplyReport {
   assertCommandsStopped(home);
   const assertCheckedAgents = () => {
@@ -330,6 +330,7 @@ export function apply(
   try {
     // Inside the rollback: when one plugin or the settings cannot be written, every plugin is written again from the
     // saved profiles and yeses.
+    pending?.reached?.add("plugins");
     marketplace = writeMarketplace(home, profiles, packs);
     notices = [
       ...profiles.flatMap((profile) => writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(pluginSlug(profile.name)), grokOverrides, options.homes, options.allowRoots, undefined, true, subagents)),
@@ -377,7 +378,7 @@ export function apply(
     throw error;
   }
   // From here on nothing takes the settings back, so a caller that moved folders for them must leave those moved too.
-  pending?.settled?.();
+  pending?.reached?.add("settings");
   for (const settle of grok.settle) {
     try {
       const left = settle();

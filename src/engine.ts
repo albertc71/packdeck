@@ -12,7 +12,7 @@ import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
 import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
-import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
+import { assertCommandsStopped, newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
 import { runDedupeCheck, type DedupeReport } from "./dedupe.ts";
@@ -876,11 +876,11 @@ export function openEngine(options: EngineOptions) {
   };
   // apply() filters out absent agents, so a skill switch writes only found agents' settings and names only their reload
   // steps. A library switch is still kept for every reader, so an agent installed later gets it with its first profile switch.
-  const applySwitches = (packs: PackRecord[], remaining: SkillSwitch[], selected: SkillSwitch[], settled?: () => void) => {
+  const applySwitches = (packs: PackRecord[], remaining: SkillSwitch[], selected: SkillSwitch[], reached?: Set<"plugins" | "settings">) => {
     const switches = [...remaining, ...selected];
     const isCopy = copySwitch(packs);
     return apply(options.home, options, {
-      switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)), settled,
+      switches, selectedSwitches: selected, keepSwitches: switches.filter((item) => !item.enabled || isCopy(item)), reached,
     });
   };
   // The request a Send would carry for these options, rendered again.
@@ -1043,16 +1043,22 @@ export function openEngine(options: EngineOptions) {
     if (reasons.length) throw new PackdeckError(refused);
     return lines;
   };
-  // Which agents load each of these skills and what Packdeck's own records say of it, as the files are now. The folder
-  // itself is looked for: when an undo fails, the record of a move can say the opposite of where the folder is.
+  // Which agents load each of these skills and what Packdeck's own records say of it, as the files are now. The skill is
+  // looked for in its agent's folder and in each agent's settings without asking the record of a move: when an undo fails,
+  // that record can say the opposite of where the folder is.
   const standing = (skills: SkillRecord[], missing: ReadonlySet<HarnessId>) => {
-    const { switches } = readSwitches(options.home);
-    return buildInstalledInventory(options.homes, options.home, skills, missing).map(({ packId, name, rootId, relativePath, quarantined, states }) => {
-      const installed = packId.startsWith("installed:");
-      const root = installed && options.homes.skillRoots.find(({ id }) => id === rootId);
-      const readers = root && !fs.existsSync(path.join(root.path, relativePath)) ? [] : states.filter(({ status }) => ["on", "custom-external", "quarantined"].includes(status));
-      const saved = installed ? [] : switches.filter((item) => item.packId === packId && item.name === name);
-      return { name, quarantined, saved: saved.map(({ harness, enabled }) => ({ harness, enabled })), readers: readers.map(({ harness }) => harness) };
+    const { switches } = readSwitches(options.home), moved = loadQuarantine(options.home);
+    const placed = skills.map((skill) => {
+      const root = skill.packId.startsWith("installed:") && options.homes.skillRoots.find(({ id }) => id === skillRootMeta(skill).rootId);
+      return root ? { ...skill, directory: path.join(root.path, skill.relativePath ?? path.basename(skill.directory)) } : skill;
+    });
+    return buildInstalledInventory(options.homes, options.home, placed, missing, undefined, []).map(({ packId, name, directory, relativePath, states }) => {
+      const readers = fs.existsSync(path.join(directory, "SKILL.md")) ? states.filter(({ status }) => !status.startsWith("off-")) : [];
+      const saved = packId.startsWith("installed:") ? [] : switches.filter((item) => item.packId === packId && item.name === name);
+      return {
+        name, quarantined: moved.some((entry) => entry.packId === packId && entry.relativePath === relativePath),
+        saved: saved.map(({ harness, enabled }) => ({ harness, enabled })), readers: readers.map(({ harness }) => harness),
+      };
     });
   };
   // The selection and the move share the first lookup. Later inventory checks can veto a switch,
@@ -2495,11 +2501,15 @@ export function openEngine(options: EngineOptions) {
       const staysOn = new Map<string, { name: string; why: string; readers: HarnessId[] }>();
       let leftOn: string[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
-      // Settings cannot be written without this file, so a damaged one stops the switch before any folder is moved.
-      if (configOps.length > 0 || library) loadState(options.home);
+      // Settings cannot be written without this file, nor while an agent command may still run, so either stops the switch
+      // before any folder is moved.
+      if (configOps.length > 0 || library) {
+        loadState(options.home);
+        assertCommandsStopped(options.home, { readOnly: true });
+      }
       const before = standing([...asked], missing);
       let rescanned = false;
-      let settled = false;
+      const reached = new Set<"plugins" | "settings">();
       try {
         for (const op of quarantineOps) {
           const rel = op.skill.relativePath ?? path.basename(op.skill.directory);
@@ -2565,7 +2575,7 @@ export function openEngine(options: EngineOptions) {
               }
             }
           }
-          report = applySwitches(packs, remaining, [...configOps, ...(library?.selected ?? [])], () => { settled = true; });
+          report = applySwitches(packs, remaining, [...configOps, ...(library?.selected ?? [])], reached);
         } else if (appliedQuarantine.length > 0) {
           const after = applyAfterMove(options.home, options);
           report = after.report ?? report;
@@ -2573,6 +2583,7 @@ export function openEngine(options: EngineOptions) {
         }
       } catch (error) {
         const rollbackErrors: unknown[] = [];
+        const settled = reached.has("settings");
         if (!settled) for (const done of [...appliedQuarantine].reverse()) {
           try {
             if (done.action === "quarantine") {
@@ -2603,9 +2614,10 @@ export function openEngine(options: EngineOptions) {
         const failures = [error, ...rollbackErrors];
         if (rescanned && !settled) {
           try {
-            // apply() wrote the profiles back while the folders were still moved. Like apply(), only for the agents found.
             scanInstalled(options.homes, options.home);
-            writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, withPresentAgents(options.homes));
+            // When apply() wrote the profiles, it wrote them back while the folders were still moved. Like apply(), only for
+            // the agents found. Otherwise they are left alone, as an agent command that still runs may read them.
+            if (reached.has("plugins")) writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, withPresentAgents(options.homes));
           } catch (rebuildError) {
             failures.push(rebuildError);
           }
@@ -2626,7 +2638,8 @@ export function openEngine(options: EngineOptions) {
         const lines = settled
           ? [`The switch went through${held && ` for ${held}`}, but Packdeck could not finish after it: ${details}`, ...leftOn]
           : [details, ...(held ? [`Packdeck could not ${now ? "switch" : "check whether it switched"} ${held} back`] : [])];
-        throw new AggregateError(failures, [...lines, ...reloads].map((line) => line.replace(/\.$/, "")).join(". "), { cause: error });
+        throw new AggregateError(failures, [...lines, ...reloads].map((line) => line.replace(/\.$/, "")).join(". "),
+          { cause: failures.length === 1 && error instanceof Error ? error.cause ?? error : error });
       }
 
       if (quarantineOps.length > 0) {

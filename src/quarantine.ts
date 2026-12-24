@@ -266,7 +266,8 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
   const { stamp, copy } = checkQuarantineRestore(entry, allowRoots, journaled);
   if (reviewed !== undefined && reviewed !== stamp) throw new PackdeckError(`the checked quarantine restore for ${entry.name} changed; review the set again`);
   ensurePluginDirectory(path.dirname(entry.originalPath));
-  // Unset inside a change set, which puts back every file it wrote by itself.
+  // Unset inside a change set, which puts back every file it wrote by itself, and for a finished copy from another disk,
+  // since no check could tell that nobody has changed it.
   let undo: (() => void) | undefined;
   let copied = false;
   if (pluginWriteActive()) {
@@ -292,28 +293,44 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
   } else {
     try {
       fs.renameSync(entry.quarantinePath, entry.originalPath);
-      undo = () => fs.renameSync(entry.originalPath, entry.quarantinePath);
+      const made = switchRoutes(entry.originalPath);
+      undo = () => {
+        made.confirm(entry.originalPath, entry.name, "folder");
+        fs.renameSync(entry.originalPath, entry.quarantinePath);
+      };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EXDEV") throw error;
       copied = true;
-      undo = () => removeTree(entry.originalPath, true);
+      // The copy takes its place only once it is whole, so cleaning up never reaches a folder somebody else put there.
+      const staged = path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`);
+      fs.mkdirSync(staged);
+      const made = switchRoutes(staged);
+      const confirm = () => made.confirm(staged, entry.name, "folder");
       try {
         // The filter is there for the reason quarantineSkill gives.
-        fs.cpSync(entry.quarantinePath, entry.originalPath, { recursive: true, verbatimSymlinks: true, filter: () => true });
-        if (entry.sha256 && hashSkill(entry.originalPath) !== entry.sha256) {
+        fs.cpSync(entry.quarantinePath, staged, { recursive: true, verbatimSymlinks: true, filter: () => true });
+        if (entry.sha256 && hashSkill(staged) !== entry.sha256) {
           throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined folder left intact`);
         }
+        checkQuarantineRestore(entry, allowRoots, false);
+        fs.chmodSync(staged, fs.statSync(entry.quarantinePath).mode);
+        fs.renameSync(staged, entry.originalPath);
       } catch (cause) {
-        undoOrReport(cause, `Packdeck could not clean up the copy of ${entry.name}. Check ${entry.originalPath}.`, undo);
+        undoOrReport(cause, `Packdeck could not clean up its unfinished copy of ${entry.name}. Check ${staged}.`, () => {
+          confirm();
+          removeTree(staged, true, confirm);
+        });
       }
     }
   }
   try {
     saveQuarantine(home, loadQuarantine(home).filter((item) => item.id !== entry.id));
   } catch (error) {
+    const stays = `${entry.name} stays switched on at ${entry.originalPath}, though its switch record still says it is off.`;
+    if (copied) throw new PackdeckError(`${error instanceof Error ? error.message : String(error)}. ${stays} Packdeck's own copy is still at ${entry.quarantinePath}.`, { cause: error });
     if (!undo) throw error;
-    undoOrReport(error, `${entry.name} stays switched on at ${entry.originalPath}, though its switch record still says it is off.`, undo);
+    undoOrReport(error, stays, undo);
   }
   // Only now, so that the record never names a folder that is gone.
   if (copied) {

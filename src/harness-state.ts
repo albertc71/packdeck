@@ -89,7 +89,7 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
 
 // absent names agents whose folder Packdeck did not find: a skill lists, and can be switched for, only the agents found.
 // read is given by a switch that has yet to write the agents' settings, to list each skill as those settings will leave it.
-export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set(), read: SettingsReader = readIf): InstalledSkillView[] {
+export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set(), read: SettingsReader = readIf, quarantine = loadQuarantine(home)): InstalledSkillView[] {
   const blocked = blockedSettingsAgents(homes);
   const paused = new Set([...(homes.inactiveAgents ?? []), ...blocked]);
   const unavailable = new Set([...absent, ...blocked]);
@@ -100,7 +100,6 @@ export function buildInstalledInventory(homes: Homes, home: string, skills: Skil
   const codexHasArrayTables = codexText.includes("[[");
   const piExcluded = readPiExcluded(homes.pi && !paused.has("pi") ? path.join(homes.pi, "settings.json") : "", read);
   const { switches } = readSwitches(home);
-  const quarantine = loadQuarantine(home);
   const quarantineByKey = new Map(quarantine.map((entry) => [skillKey(entry.packId, entry.relativePath), entry]));
   const linkTargets = activeLinkTargets(skills);
   const nestedParents = nestedSkillParents(skills);

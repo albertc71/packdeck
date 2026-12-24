@@ -17,7 +17,7 @@ import { scratchFolder } from "./scratch-folder.ts";
 type Engine = ReturnType<typeof openEngine>;
 const SHARED = "pr-summary";
 const NAMES = ["style-guide", SHARED, "code-review", "release-notes", "sql-review"];
-const switches: Record<string, { run: (engine: Engine) => unknown; first?: (engine: Engine) => unknown; bySettings: boolean }> = {
+const switches: Record<string, { run: (engine: Engine) => { effects: string[] }; first?: (engine: Engine) => unknown; bySettings: boolean }> = {
   "every skill off": { run: (engine) => engine.allPacksOff(), bySettings: true },
   "a shared name off": { run: (engine) => engine.skillSwitch(SHARED, false), bySettings: false },
   "a shared name on": { run: (engine) => engine.skillSwitch(SHARED, true), first: (engine) => engine.skillSwitch(SHARED, false), bySettings: true },
@@ -42,7 +42,8 @@ function library(t: TestContext, bySettings: boolean) {
   if (bySettings) for (const name of ["code-review", "release-notes"]) skill(path.join(homes.claude, "skills"), name, `Steps for ${name}`);
   const settings = path.join(homes.claude, "settings.json");
   fs.writeFileSync(settings, JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "npm run lint" }] }] } }));
-  const open = (runner: CommandRunner = agents(homes, {}, [])) => openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner });
+  const open = (runner: CommandRunner = agents(homes, {}, []), beforeWrite?: (file: string) => void) =>
+    openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: true, runner, beforeWrite });
   const engine = open();
   engine.scan();
   const pack = engine.add(source);
@@ -64,11 +65,11 @@ function library(t: TestContext, bySettings: boolean) {
       library: saved.filter((item) => item.name === name && item.packId === pack.id), away: away.includes(JSON.stringify(name)),
     }]));
   };
-  // Every file below the scratch home with what it holds, or where it leads, but for Packdeck's notes on the profile's
-  // plugin: they name inodes, and which agents to ask for its install again, so they change when it is written and put back.
+  // Every file below the scratch home with what it holds, or where it leads. Packdeck's notes on the profile's plugin name
+  // inodes, and which agents to ask for its install again, so they change when it is written and put back.
   const notes = /^\.packdeck[\\/](agent-installs\.json|generated[\\/]published[\\/])/;
-  const files = () => new Map((fs.readdirSync(root, { recursive: true }) as string[]).map((name) => [name, fs.lstatSync(path.join(root, name))] as const)
-    .filter(([name, info]) => !info.isDirectory() && !notes.test(name)).map(([name, info]) => [name, info.isSymbolicLink() ? fs.readlinkSync(path.join(root, name)) : text(path.join(root, name))]));
+  const files = ({ withNotes = false } = {}) => new Map((fs.readdirSync(root, { recursive: true }) as string[]).map((name) => [name, fs.lstatSync(path.join(root, name))] as const)
+    .filter(([name, info]) => !info.isDirectory() && (withNotes || !notes.test(name))).map(([name, info]) => [name, info.isSymbolicLink() ? fs.readlinkSync(path.join(root, name)) : text(path.join(root, name))]));
   const copy = (from: string, to: string) => {
     fs.rmSync(to, { recursive: true, force: true });
     fs.cpSync(from, to, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
@@ -78,12 +79,27 @@ function library(t: TestContext, bySettings: boolean) {
     fs.rmSync(path.join(homes.codex, "plugins"), { recursive: true, force: true });
     copy(root, kept);
   };
-  return { root, homes, cursor, settings, open, loads, files, keep, back: () => copy(kept, root) };
+  // The agents that load a skill in one of these readings and not in the other, by the step that reloads each.
+  const reloads = (was: ReturnType<typeof loads>, is: ReturnType<typeof loads>) => {
+    const reads = (name: string, { cursor, claude, codex, grok }: ReturnType<typeof loads>[string]) => ({
+      "Claude Code: run /reload-plugins": claude !== "off",
+      "Codex: start a new session": codex.length === 0,
+      // Grok Build reads Cursor's folder too, and has the library's skills and Claude Code's.
+      ...(bySettings ? { "Grok Build: start a new session": [cursor && !grok, name !== "style-guide" && !grok] } : {}),
+      "Cursor: start a new session": cursor,
+    });
+    return [...new Set(NAMES.flatMap((name) => {
+      const [before, after] = [reads(name, was[name]), reads(name, is[name])];
+      return (Object.keys(before) as Array<keyof typeof before>).filter((step) => !isDeepStrictEqual(before[step], after[step]));
+    }))].sort();
+  };
+  return { root, homes, cursor, settings, open, loads, reloads, files, keep, back: () => copy(kept, root) };
 }
 
 // The skills an error says are not as they were, each in the words that say so.
 const told = (message: string) => [/could not switch (.+?) back/g, /went through for (.+?), but/g, /([\w-]+) stays switched (?:on|off) at/g]
   .flatMap((words) => [...message.matchAll(words)].flatMap(([, names]) => names.split(/, | and /)));
+const steps = (message: string) => [...new Set(message.match(/(Claude Code|Codex|Grok Build|Cursor|OpenCode): (run \/reload-plugins|start a new session)/g))].sort();
 
 const WRITES = ["writeFileSync", "renameSync", "rmSync", "mkdirSync", "cpSync", "openSync", "symlinkSync", "unlinkSync", "rmdirSync", "chmodSync", "fchmodSync",
   "copyFileSync", "linkSync", "writeSync", "ftruncateSync", "mkdtempSync"] as const;
@@ -159,10 +175,12 @@ for (const [what, { run, first, bySettings }] of Object.entries(switches)) {
         const changed = NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name]));
         if (error) {
           assert.deepEqual([...new Set(told(error.message))].sort(), changed.sort(), label);
-          if (changed.some((name) => now[name].cursor !== before[name].cursor)) assert.match(error.message, /\bCursor: start a new session/, label);
-          // One failure is always undone, unless the settings already stand. Between disks a folder can also be left half removed.
+          assert.deepEqual(steps(error.message), lab.reloads(before, now), label);
+          // One failure is always undone, unless the settings already stand. Between disks a folder can also be left half
+          // removed, and a finished copy stays when its record cannot be saved.
           if (!("onward" in how) && !("apart" in how) && changed.length > 0) assert.match(error.message, /^The switch went through for /, label);
         } else assert.deepEqual(now, after, label);
+        for (const name of fs.readdirSync(lab.cursor)) assert.ok(NAMES.includes(name) || error?.message.includes(name), `${name} left behind: ${label}`);
         seen[!error ? "wentThrough" : !changed.length ? "undone" : error.message.startsWith("The switch went through") ? "finished" : "kept"]++;
       }
     }
@@ -171,15 +189,29 @@ for (const [what, { run, first, bySettings }] of Object.entries(switches)) {
   });
 }
 
-// The first is the reported fault; each of them stopped a switch between its two halves.
-const damage: Record<string, (lab: ReturnType<typeof library>) => void> = {
-  "Claude Code's settings hold a list": ({ settings }) => fs.writeFileSync(settings, "[]\n"),
-  "Claude Code's settings are cut short": ({ settings }) => fs.writeFileSync(settings, fs.readFileSync(settings, "utf8").slice(0, 40)),
-  "Claude Code's settings are a link out of the allowed folders": ({ root, settings }) => {
-    fs.renameSync(settings, path.join(root, "dotfiles.json"));
-    fs.symlinkSync(path.join(root, "dotfiles.json"), settings);
+// The first is the reported fault; each of them stopped a switch between its two halves. Each returns its repair.
+const damage: Record<string, (lab: ReturnType<typeof library>) => () => void> = {
+  "Claude Code's settings hold a list": ({ settings }) => {
+    const text = fs.readFileSync(settings);
+    fs.writeFileSync(settings, "[]\n");
+    return () => fs.writeFileSync(settings, text);
   },
-  "the record of a running agent command cannot be read": ({ homes }) => fs.writeFileSync(path.join(homes.packdeck, "commands"), "claude"),
+  "Claude Code's settings are cut short": ({ settings }) => {
+    const text = fs.readFileSync(settings);
+    fs.writeFileSync(settings, text.subarray(0, 40));
+    return () => fs.writeFileSync(settings, text);
+  },
+  "Claude Code's settings are a link out of the allowed folders": ({ root, settings }) => {
+    const away = path.join(root, "dotfiles.json");
+    fs.renameSync(settings, away);
+    fs.symlinkSync(away, settings);
+    return () => fs.renameSync(away, settings);
+  },
+  "the record of a running agent command cannot be read": ({ homes }) => {
+    const records = path.join(homes.packdeck, "commands");
+    fs.writeFileSync(records, "claude");
+    return () => fs.rmSync(records);
+  },
 };
 for (const [what, { run, first }] of Object.entries(switches)) {
   test(`a refused switch changes no file, and goes through once the reason is gone: ${what}`, (t) => {
@@ -190,16 +222,105 @@ for (const [what, { run, first }] of Object.entries(switches)) {
     const after = lab.loads();
     for (const [reason, cause] of Object.entries(damage)) {
       lab.back();
-      cause(lab);
-      const engine = lab.open(), before = lab.files();
+      const repair = cause(lab), engine = lab.open(), before = lab.files();
       assert.throws(() => run(engine), (error: Error) => {
         assert.deepEqual(told(error.message), [], reason);
         return true;
       }, reason);
       assert.deepEqual(lab.files(), before, reason);
+      repair();
+      const { effects } = run(engine);
+      assert.deepEqual(lab.loads(), after, reason);
+      for (const step of ["Claude Code: run /reload-plugins", "Codex: start a new session", "Cursor: start a new session"]) assert.ok(effects.includes(step), `${reason}: ${effects.join(" | ")}`);
     }
-    lab.back();
-    run(lab.open());
-    assert.deepEqual(lab.loads(), after);
+  });
+
+  // The agent whose command may still run reads the profile's plugin, so nothing may write it, not even as it was.
+  test(`an agent command that may still run leaves the profile's plugin alone: ${what}`, (t) => {
+    const lab = library(t, false);
+    first?.(lab.open());
+    lab.keep();
+    const records = path.join(lab.homes.packdeck, "commands");
+    for (const found of ["before the switch", "once a folder has moved"]) {
+      lab.back();
+      const engine = lab.open(), move = fs.renameSync;
+      if (found === "before the switch") fs.writeFileSync(records, "claude");
+      const before = lab.files({ withNotes: true });
+      let moves = 0;
+      const mock = t.mock.method(fs, "renameSync", ((from: fs.PathLike, to: fs.PathLike) => {
+        move(from, to);
+        if (![from, to].some((file) => String(file).startsWith(lab.cursor))) return;
+        moves++;
+        fs.writeFileSync(records, "claude");
+      }) as never);
+      try {
+        assert.throws(() => run(engine), /could not read the records of agent commands/, found);
+      } finally {
+        mock.mock.restore();
+      }
+      assert.equal(moves === 0, found === "before the switch", `${found}: ${moves} folder moves`);
+      fs.rmSync(records);
+      before.delete(path.join(".packdeck", "commands"));
+      assert.deepEqual(lab.files({ withNotes: true }), before, found);
+    }
   });
 }
+
+// What a person or another program does while the switch runs, so that a moved folder cannot go back.
+const closing = process.platform === "win32" ? "POSIX access bits to close a folder" : process.getuid?.() === 0 && "root writes to folders whatever their permissions";
+const blocked: Array<{ what: string; how: string; stay: string[]; skip?: string | false; block: (lab: ReturnType<typeof library>) => void; undo?: (lab: ReturnType<typeof library>) => void }> = [
+  { what: "every skill off", how: "one skill's place is taken", stay: ["style-guide"], block: ({ cursor }) => fs.mkdirSync(path.join(cursor, "style-guide")) },
+  { what: "every skill off", how: "Cursor's folder is closed", stay: [SHARED, "style-guide"], skip: closing, block: ({ cursor }) => fs.chmodSync(cursor, 0o500), undo: ({ cursor }) => fs.chmodSync(cursor, 0o700) },
+  { what: "every skill off", how: "Cursor's folder is another one", stay: [SHARED, "style-guide"], block: ({ cursor }) => { fs.renameSync(cursor, `${cursor}-old`); fs.mkdirSync(cursor); } },
+  { what: "a shared name off", how: "the skill's place is taken", stay: [SHARED], block: ({ cursor }) => fs.mkdirSync(path.join(cursor, SHARED)) },
+  { what: "a shared name off", how: "Cursor's folder is closed", stay: [SHARED], skip: closing, block: ({ cursor }) => fs.chmodSync(cursor, 0o500), undo: ({ cursor }) => fs.chmodSync(cursor, 0o700) },
+  { what: "a shared name on", how: "its place in Packdeck's folder is taken", stay: [SHARED], block: ({ homes }) => fs.mkdirSync(path.join(homes.packdeck, "disabled", "cursor", SHARED), { recursive: true }) },
+];
+for (const { what, how, stay, skip, block, undo } of blocked) {
+  test(`a refused switch names only the skills that cannot go back: ${what}, ${how}`, { skip }, (t) => {
+    const lab = library(t, false), { run, first } = switches[what];
+    first?.(lab.open());
+    const before = lab.loads();
+    let edited = "";
+    // Someone edits the first settings file just as the switch is about to write it, which refuses the switch.
+    const engine = lab.open(undefined, (file) => {
+      if (edited) return;
+      edited = path.basename(file);
+      fs.appendFileSync(file, "\n");
+      block(lab);
+    });
+    let refusal = "";
+    try { run(engine); } catch (error) { refusal = (error as Error).message; } finally { undo?.(lab); }
+    assert.match(refusal, new RegExp(`${edited} changed while Packdeck was reading it`));
+    const now = lab.loads();
+    assert.deepEqual(NAMES.filter((name) => !isDeepStrictEqual(now[name], before[name])).sort(), stay, refusal);
+    assert.deepEqual([...new Set(told(refusal))].sort(), stay, refusal);
+    assert.deepEqual(steps(refusal), ["Cursor: start a new session"], refusal);
+  });
+}
+
+test("a shared folder that stays switched back on names only the agents that load it now", (t) => {
+  const lab = library(t, false), shared = path.join(lab.root, ".agents", "skills", SHARED);
+  fs.mkdirSync(path.join(lab.root, ".config", "opencode"), { recursive: true });
+  fs.mkdirSync(path.dirname(shared), { recursive: true });
+  fs.renameSync(path.join(lab.cursor, SHARED), shared);
+  lab.open().scan();
+  // Codex has its own switch for the folder, and keeps it off; OpenCode has none, so the folder moves.
+  lab.open().skillSwitch(SHARED, false, "installed:agents", { harness: "codex" });
+  lab.open().skillSwitch(SHARED, false, "installed:agents", { harness: "opencode" });
+  assert.equal(fs.existsSync(shared), false);
+  let edited = false;
+  const engine = lab.open(undefined, (file) => {
+    if (edited) return;
+    edited = true;
+    fs.appendFileSync(file, "\n");
+    fs.mkdirSync(path.join(lab.homes.packdeck, "disabled", "agents", SHARED), { recursive: true });
+  });
+  assert.throws(() => engine.skillSwitch(SHARED, true), (error: Error) => {
+    assert.match(error.message, /changed while Packdeck was reading it/);
+    assert.deepEqual([...new Set(told(error.message))], [SHARED], error.message);
+    assert.ok(fs.existsSync(path.join(shared, "SKILL.md")));
+    assert.deepEqual(steps(error.message), ["OpenCode: start a new session"], error.message);
+    return true;
+  });
+});
