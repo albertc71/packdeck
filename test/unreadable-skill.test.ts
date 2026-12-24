@@ -467,7 +467,7 @@ for (const { where, kimi } of waysToSwitch) test(`${where}whichever of a skill's
 // command it cannot read, each switch and Restore must name what the profile lacks. Both kinds are tried installed for an
 // agent and in a library pack, and the folders at both depths: straight in the skill's folder and one further down.
 for (const { where, kimi } of waysToSwitch) test(`${where}whichever folders of two skills and slash commands cannot be read, every switch goes through, publishes the readable files and names the rest`, { skip: readsEverything }, (t) => {
-  const scratch = setup(t);
+  const scratch = setup(t, false);
   const { root, homes, engine, rootPath, write, skill } = scratch;
   if (kimi) fs.mkdirSync(homes.kimi!);
   const notes = path.join(rootPath("claude"), "release-notes");
