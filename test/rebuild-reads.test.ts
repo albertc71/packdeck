@@ -271,6 +271,8 @@ for (const [layout, options] of Object.entries(LAYOUTS)) {
   test(`bounded check: each listed file and hook script made, edited, replaced and removed is reported, plain or linked: ${layout}`, async (t) => {
     const { home, list } = rich(t, options);
     const files = [...list.files, ...list.scripts];
+    // This test writes and removes every listed path, and a wrong entry on the list can name a file that is not its own.
+    assert.deepEqual([...files, ...list.folders].filter((file) => !inside(file, home)), [], "listed outside the test's own folder, so nothing was touched");
     for (const file of files) fs.mkdirSync(path.dirname(file), { recursive: true });
     for (const folder of list.folders) fs.mkdirSync(folder, { recursive: true });
     const elsewhere = path.join(home, "dotfiles");
