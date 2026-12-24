@@ -221,3 +221,31 @@ test("a skill switched off keeps its folder when something goes from the copy ju
   }
   assert.equal(entries.length, 5);
 });
+
+// Intent: VISION.md, "A file or folder that someone edited by hand is left as it is and named, never overwritten or
+// removed", for a skill as for a subagent: here a link takes the place of a folder in the hidden copy as soon as that is made.
+test("a link put in the copy of a skill being switched off stays and is named, and a later try works", (t) => {
+  const { root, engine, disabled, skill, skillRoot } = setup(t, "cursor");
+  const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog"), theirs = path.join(root, "Notes");
+  skill(from, "changelog");
+  fs.mkdirSync(theirs);
+  fs.writeFileSync(path.join(theirs, "notes.md"), "Kept by hand");
+  engine.scan();
+  const { mkdirSync } = fs;
+  let place = "";
+  t.mock.method(fs, "mkdirSync", (folder: string, options?: fs.MakeDirectoryOptions) => {
+    const first = mkdirSync(folder, options);
+    if (!place && path.basename(folder) === "templates") {
+      place = folder;
+      fs.rmdirSync(folder);
+      fs.symlinkSync(theirs, folder, "junction");
+    }
+    return first;
+  });
+  const off = () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false });
+  assert.throws(off, (error: Error) => { assert.ok(error.message.endsWith(`Packdeck could not clean up its copy of changelog. Check ${place}.`), error.message); return true; });
+  const kept = () => [fs.realpathSync(place), under(theirs)];
+  assert.deepEqual([kept(), under(from), fs.existsSync(to)], [[fs.realpathSync(theirs), ["notes.md"]], whole, false]);
+  off();
+  assert.deepEqual([kept(), fs.existsSync(from), under(to)], [[fs.realpathSync(theirs), ["notes.md"]], false, whole]);
+});
