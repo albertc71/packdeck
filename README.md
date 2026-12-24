@@ -562,7 +562,7 @@ When you give several names, or one name with `--harness all`, the command also 
 
 - An agent's own system skill, such as one that comes with Codex, is switched off only by itself or with `--harness`.
 - A skill that is locked for the agent you name, or for every agent that reads it, stays as it is. The other names switch once you leave it out.
-- A skill Packdeck moved out of an agent folder it cannot open now stays off until that folder opens. The other names switch once you leave it out.
+- A skill Packdeck moved out of a folder it cannot open now, such as an agent's own folder or one inside its agents folder, stays off until that folder opens. The other names switch once you leave it out.
 - A skill that is also in your library is switched by itself and without `--harness all`, which switches both copies. To switch only the installed copy, add `--pack` with the pack the message names.
 
 When `packdeck skill on|off` has no named agent (for one skill, several skills, or with `--harness all`) and only some agents can switch a skill, the command switches it for those, names each agent that was not switched and gives the reason. Switching one such skill off by itself in the desktop app shows the same notice.
