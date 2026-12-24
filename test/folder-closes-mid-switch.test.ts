@@ -236,6 +236,8 @@ test("a refused switch of an installed skill takes the skill out of the profile'
   assert.equal(said.split("Style: left out the skill deploy-checks from installed:codex").length, 2, `named once: ${said}`);
   assert.ok(fs.existsSync(path.join(home, ".claude/skills/code-review/SKILL.md")));
   assert.deepEqual(forClaude(), []);
+  engine.on("Style");
+  assert.deepEqual(forClaude(), ["deploy-checks"], "the first switch after the folder opened");
 });
 
 // Daily is on and holds a pack whose hook has no yes yet, and a skill from Cursor's folder. Weekly is on with a library skill
