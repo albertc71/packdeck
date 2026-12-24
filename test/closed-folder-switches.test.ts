@@ -379,21 +379,22 @@ test("beside a folder that was already closed, a switch refuses and is undone wh
   }
   engine.on("Daily");
   const before = filesOf(home);
-  const codex = path.join(home, ".codex");
-  let reopen: (() => void) | undefined;
-  // Claude Code's settings are written before Codex's.
-  onWrite = (file) => { if (inside(file, [codex])) reopen ??= denyRead(codex); };
-  closed([path.join(home, ".pi")], () => {
-    try {
-      assert.throws(() => engine.on("Release"), (error: Error) => error.message.includes(codex));
-    } finally {
-      reopen?.();
-    }
-  });
-  assert.ok(reopen, "the folder closed during the switch");
-  onWrite = () => {};
-  assert.deepEqual(filesOf(home), before);
-  assert.deepEqual(snapshot().profiles.map((profile) => [profile.name, profile.on]), [["Daily", true], ["Release", false]]);
+  // Claude Code's settings are written before Codex's, and nothing is written for the Grok Build desktop app.
+  for (const [folder, writing] of [[".codex", ".codex"], [".cursor", ".claude"]].map((names) => names.map((name) => path.join(home, name)))) {
+    let reopen: (() => void) | undefined;
+    onWrite = (file) => { if (inside(file, [writing])) reopen ??= denyRead(folder); };
+    closed([path.join(home, ".pi")], () => {
+      try {
+        assert.throws(() => engine.on("Release"), (error: Error) => error.message.includes(folder), folder);
+      } finally {
+        reopen?.();
+      }
+    });
+    assert.ok(reopen, `${folder} closed during the switch`);
+    onWrite = () => {};
+    assert.deepEqual(filesOf(home), before, folder);
+    assert.deepEqual(snapshot().profiles.map((profile) => [profile.name, profile.on]), [["Daily", true], ["Release", false]]);
+  }
 });
 
 // Packdeck never writes Grok's own settings. With ~/.grok closed it cannot tell whether a file's second name on disk is
