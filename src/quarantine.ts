@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { activeLinkTargets } from "./harness-state.ts";
+import { activeLinkTargets, liesInside } from "./harness-state.ts";
 import { insideRoot, installedAgentPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
 import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
-import { isGone, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
+import { isGone, linkedInsideDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
 
@@ -90,6 +90,8 @@ export function quarantineSkill(
   allowRoots: string[],
   harness?: string,
   routes = switchRoutes(skill.directory),
+  // Whether the person asked to switch this skill off though its folder links to another skill.
+  anyway = false,
 ): QuarantineEntry {
   if (skill.system) {
     throw new PackdeckError(`Built-in system skill ${skill.name} cannot be quarantined`);
@@ -119,14 +121,11 @@ export function quarantineSkill(
     if (linkedBy?.length) {
       throw new PackdeckError(`Cannot quarantine ${skill.name} because ${linkedBy[0]} links to it`);
     }
-    const prefix = norm.endsWith(path.sep) ? norm : norm + path.sep;
-    const hasNested = allSkills.some((other) => {
-      const otherNorm = process.platform === "win32" ? path.resolve(other.directory).toLowerCase() : path.resolve(other.directory);
-      return otherNorm !== norm && otherNorm.startsWith(prefix);
-    });
-    if (hasNested) {
+    if (skill.holdsSkill || allSkills.some((other) => liesInside(skill, other))) {
       throw new PackdeckError(`Cannot quarantine ${skill.name} because it contains nested skills`);
     }
+    const linked = linkedInsideDetail(skill);
+    if (linked && !anyway) throw new PackdeckError(linked);
   }
 
   const quarantinePath = path.join(home, "disabled", rootId, rel);
