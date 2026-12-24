@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -684,33 +684,44 @@ process.stdout.write(JSON.stringify(draft.checks.findings.filter((finding) => fi
   assert.deepEqual(JSON.parse(child.stdout), ["skills/long/notes.md:2"]);
 });
 
-// Grouping the same configs into equal slices lets the whole-tree scan be compared against the sum of its slices
-// in processor time, so load on a busy computer cannot cause a timeout while matching every config against every
-// other still grows super-linearly. The step count catches locating lines more than once per kept config or past
-// the display cap, and the child deadline only stops a runaway scan.
+// A production-capped pass checks the display caps, counts finding.file reads to catch cap-preserving config-key
+// pair matching on finding objects without step calls, and bounds steps to catch a second fieldLines pass on kept
+// configs, per-server passes, or locating configs past the cap. An uncapped grouped-versus-whole pass then runs the
+// same linear work across all configs in both halves with zero cap asymmetry, so even a cap-preserving plain-string
+// all-pairs config matcher without step calls grows in processor time while busy-machine load cannot trip a wall
+// timeout. The safety watchdog arms only after the child signals that it has started.
 test("many configs are located in one pass each: kept servers carry their own lines and every server stays restricted past the display caps", async (t) => {
   const { dir } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const source = path.join(dir, "many-configs-plugin");
-  const groups = 25;
-  const foldersPerGroup = 100;
-  const names = [".mcp.json", "mcp.json"];
-  const configs = groups * foldersPerGroup * names.length;
-  const perConfig = 25;
-  // One server per line: server n of a config is on line n + 2.
-  const config = (index: number) => `{\n"mcpServers": {\n${Array.from({ length: perConfig }, (_, server) => `"s${server + 1}": { "command": "npx", "args": ["c${index}-s${server + 1}"] }`).join(",\n")}\n}\n}\n`;
+  const groups = 80;
+  const perGroup = 300;
+  const configs = groups * perGroup;
+  // Configs 0..49 hold 25 servers each (1,000 kept, 250 dropped by the per-file cap) and configs 50..23999 hold 1
+  // server each (1,000 kept, yielding 1,050 kept configs at the 2,000-finding cap, and 22,950 blocked past the cap;
+  // 25,200 servers across 24,000 configs in 80 folders).
+  const config = (index: number, servers: number) => `{\n"mcpServers": {\n${Array.from({ length: servers }, (_, server) => `"s${server + 1}": { "command": "npx", "args": ["c${index}-s${server + 1}"] }`).join(",\n")}\n}\n}\n`;
+  const manifest = JSON.stringify({
+    name: "many",
+    mcpServers: Array.from({ length: perGroup - 1 }, (_, item) => `./c${String(item + 1).padStart(3, "0")}.json`),
+  });
   let index = 0;
+  let totalServers = 0;
   for (let group = 0; group < groups; group++) {
     const groupDir = `g${String(group).padStart(2, "0")}`;
-    for (let folder = 0; folder < foldersPerGroup; folder++) {
-      const folderDir = `${groupDir}/d${String(folder).padStart(3, "0")}`;
-      for (const name of names) write(source, `${folderDir}/${name}`, config(index++));
+    write(source, `${groupDir}/plugin.json`, manifest);
+    for (let item = 0; item < perGroup; item++) {
+      const servers = index < 50 ? 25 : 1;
+      totalServers += servers;
+      const name = item === 0 ? ".mcp.json" : `c${String(item).padStart(3, "0")}.json`;
+      write(source, `${groupDir}/${name}`, config(index++, servers));
     }
   }
   const scan = `import path from "node:path";
-import { scanTree } from ${JSON.stringify(new URL("../src/checks.ts", import.meta.url).href)};
+import { Collector, scanTree } from ${JSON.stringify(new URL("../src/checks.ts", import.meta.url).href)};
 const source = process.argv[1];
 const groupDirs = Array.from({ length: ${groups} }, (_, group) => path.join(source, "g" + String(group).padStart(2, "0")));
+process.send?.("started");
 const measure = (run) => {
   let steps = 0;
   const began = process.cpuUsage();
@@ -718,32 +729,136 @@ const measure = (run) => {
   const used = process.cpuUsage(began);
   return { value, steps, ms: (used.user + used.system) / 1000 };
 };
-// Warm compilation once before timing, then scan every group first so the whole-tree scan reads warm files.
-scanTree(groupDirs[0], []);
+class CountingCollector extends Collector {
+  stepsAfterEmit = 0;
+  fileReads = 0;
+  add(finding) {
+    this.stepsAfterEmit = 0;
+    const kept = super.add(finding);
+    if (!kept) return null;
+    const raw = finding.file;
+    if (typeof raw === "string") {
+      Object.defineProperty(finding, "file", {
+        enumerable: true,
+        configurable: true,
+        get: () => { this.fileReads++; return raw; },
+      });
+    }
+    return kept;
+  }
+}
+class UncappedCollector extends Collector {
+  add(finding) {
+    this.findings.push(finding);
+    return finding;
+  }
+}
+const counting = new CountingCollector();
+const capped = measure((step) => scanTree(source, [], {
+  out: counting,
+  step: () => { step(); counting.stepsAfterEmit++; },
+}));
+const findingFileReads = counting.fileReads;
+const postEmitSteps = counting.stepsAfterEmit;
+// Warm the uncapped collector path on one group, then compare scanning all groups separately against scanning the
+// whole tree under the same UncappedCollector so both perform identical linear work across all 24,000 configs.
+scanTree(groupDirs[0], [], { out: new UncappedCollector() });
 const grouped = measure((step) => {
+  let shown = 0;
   let blocked = 0;
-  for (const group of groupDirs) blocked += scanTree(group, [], { step }).switchOnBlocked.length;
-  return blocked;
+  for (const group of groupDirs) {
+    const slice = scanTree(group, [], { out: new UncappedCollector(), step });
+    shown += slice.findings.filter((finding) => finding.rule === "tool-server").length;
+    blocked += slice.switchOnBlocked.length;
+  }
+  return { shown, blocked };
 });
-const whole = measure((step) => scanTree(source, [], { step }));
-const result = whole.value;
+const whole = measure((step) => scanTree(source, [], { out: new UncappedCollector(), step }));
+const result = capped.value;
 const servers = result.findings.filter((finding) => finding.rule === "tool-server");
-process.stdout.write(JSON.stringify({ first: servers.filter((finding) => finding.file === "g00/d000/.mcp.json").map((finding) => [finding.server, finding.line]), located: servers.every((finding) => finding.line === Number(finding.server.slice(1)) + 2), shown: servers.length, blocked: result.switchOnBlocked.length, groupedBlocked: grouped.value, files: new Set(result.switchOnBlocked.map((block) => block.file)).size, steps: whole.steps, groupedMs: grouped.ms, wholeMs: whole.ms }));`;
-  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", scan, source], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
-  assert.equal(child.error, undefined, "the scan finished before the safety deadline");
-  assert.equal(child.status, 0, child.stderr);
-  const result = JSON.parse(child.stdout);
+const wholeServers = whole.value.findings.filter((finding) => finding.rule === "tool-server");
+process.stdout.write(JSON.stringify({
+  first: servers.filter((finding) => finding.file === "g00/.mcp.json").map((finding) => [finding.server, finding.line]),
+  located: servers.every((finding) => finding.line === Number(finding.server.slice(1)) + 2),
+  shown: servers.length,
+  blocked: result.switchOnBlocked.length,
+  files: new Set(result.switchOnBlocked.map((block) => block.file)).size,
+  steps: capped.steps,
+  stepsAfterEmit: postEmitSteps,
+  fileReads: findingFileReads,
+  groupedShown: grouped.value.shown,
+  groupedBlocked: grouped.value.blocked,
+  wholeShown: wholeServers.length,
+  wholeBlocked: whole.value.switchOnBlocked.length,
+  wholeLocated: wholeServers.every((finding) => finding.line === Number(finding.server.slice(1)) + 2),
+  groupedMs: grouped.ms,
+  wholeMs: whole.ms,
+}));
+process.disconnect?.();`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", scan, source], { stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  t.after(() => {
+    if (watchdog) clearTimeout(watchdog);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  const run = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error; stdout: string; stderr: string; started: boolean; timedOut: boolean; childWallMs: number | null }>((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let started = false;
+    let timedOut = false;
+    let startedAt: number | null = null;
+    child.stdout!.setEncoding("utf8");
+    child.stderr!.setEncoding("utf8");
+    child.stdout!.on("data", (chunk) => { stdout += chunk; });
+    child.stderr!.on("data", (chunk) => { stderr += chunk; });
+    child.on("message", (message) => {
+      if (message !== "started" || started) return;
+      started = true;
+      startedAt = performance.now();
+      watchdog = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGKILL");
+      }, 120_000);
+    });
+    child.on("error", (error) => {
+      if (watchdog) clearTimeout(watchdog);
+      resolve({ code: null, signal: null, error, stdout, stderr, started, timedOut, childWallMs: startedAt === null ? null : performance.now() - startedAt });
+    });
+    child.on("close", (code, signal) => {
+      if (watchdog) clearTimeout(watchdog);
+      resolve({ code, signal, stdout, stderr, started, timedOut, childWallMs: startedAt === null ? null : performance.now() - startedAt });
+    });
+  });
+  assert.equal(run.error, undefined, run.error?.message);
+  assert.equal(run.started, true, run.stderr || "the child signaled its start before the watchdog armed");
+  assert.equal(run.timedOut, false, "the scan finished before the safety deadline after starting");
+  assert.equal(run.code, 0, run.stderr);
+  const result = JSON.parse(run.stdout);
+  const ratio = result.wholeMs / Math.max(result.groupedMs, 1);
+  t.diagnostic(`many-configs: childWallMs=${run.childWallMs?.toFixed(0)} groupedMs=${result.groupedMs.toFixed(0)} wholeMs=${result.wholeMs.toFixed(0)} ratio=${ratio.toFixed(2)} steps=${result.steps} stepsAfterEmit=${result.stepsAfterEmit} fileReads=${result.fileReads} load1m=${os.loadavg()[0].toFixed(2)}/${os.cpus().length}`);
   assert.deepEqual(result.first, Array.from({ length: 20 }, (_, server) => [`s${server + 1}`, server + 3]));
   assert.equal(result.located, true);
   assert.equal(result.shown, LIMITS.findings);
-  assert.equal(result.blocked, configs * perConfig);
-  assert.equal(result.groupedBlocked, configs * perConfig);
+  assert.equal(result.blocked, totalServers);
   assert.equal(result.files, configs);
-  // One pass over 5,000 configs with 25 servers each plus line lookup on 100 kept configs takes ~167,000 steps;
-  // scanning kept configs once per server exceeds 400,000, and locating lines for every config exceeds 900,000.
-  assert.ok(result.steps < 280_000, `expected one pass per kept config, got ${result.steps} steps`);
-  // Under linear scanning the whole tree runs the same configs with 25x fewer line-lookup passes than the groups;
-  // matching every config against every other grows with the square of config count and pushes this ratio past 4x.
+  assert.equal(result.groupedShown, totalServers);
+  assert.equal(result.groupedBlocked, totalServers);
+  assert.equal(result.wholeShown, totalServers);
+  assert.equal(result.wholeBlocked, totalServers);
+  assert.equal(result.wholeLocated, true);
+  // Map lookup reads finding.file twice per kept finding (4,000 reads) and never for dropped findings;
+  // comparing kept config keys once per pair via finding.file exceeds 1,000,000 reads without calling step.
+  assert.ok(result.fileReads <= LIMITS.findings * 4, `expected indexed config lookup, got ${result.fileReads} finding.file reads`);
+  // After the last finding is emitted, three conventional-config checks, part-target matching (24,080), one
+  // fieldLines pass across the 1,050 kept configs (12,300), and line assignment (2,000) take 38,383 steps; a second
+  // pass across the kept configs takes 50,683 and a pass per kept server or locating all configs past the cap
+  // exceeds 150,000.
+  assert.ok(result.stepsAfterEmit < 45_000, `expected one line-lookup pass per kept config, got ${result.stepsAfterEmit} post-emit steps`);
+  // One pass over 24,000 configs and 25,200 servers plus one line-lookup pass on the 1,050 kept configs takes 208,540
+  // steps; locating lines per kept server or for all 24,000 configs past the display cap exceeds 300,000.
+  assert.ok(result.steps < 260_000, `expected kept configs only to be located, got ${result.steps} steps`);
+  // Both uncapped runs perform identical linear work across all 24,000 configs; matching config keys against every
+  // other config grows 80x faster in the whole-tree scan and pushes this processor-time ratio well past 2.5x.
   assert.ok(result.wholeMs <= Math.max(result.groupedMs, 1) * 2.5, `expected linear scaling: whole scan used ${result.wholeMs.toFixed(0)} ms CPU vs ${result.groupedMs.toFixed(0)} ms across ${groups} groups`);
 });
 
