@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
+import { approvedNow, APPROVALS_FILE, readApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
@@ -2788,13 +2788,13 @@ export function runDedupeCheck(
   const grokMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
   const { profiles, error: profilesError } = readProfiles(home);
   const packs = loadPacks(home);
-  const approvals = loadApprovals(home);
+  const { approvals, error: approvalsError } = readApprovals(home);
   const { switches, error: switchesError } = readSwitches(home);
   const { state, error: stateError } = readState(home);
   const inventory: Inventory = new Map();
 
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode);
-  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, stateError]] as const) {
+  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, stateError], [APPROVALS_FILE, approvalsError]] as const) {
     if (error) warnings.push({ code: "unreadable-path", path: path.join(home, file), message: error });
   }
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes);

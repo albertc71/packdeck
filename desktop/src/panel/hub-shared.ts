@@ -12,6 +12,8 @@ import type { HubTab } from "./panel-state"
 
 // Said wherever the window would otherwise call a pack's part inactive: with no profiles read, that is not known.
 export const ACTIVE_UNKNOWN = "Your profiles could not be read, so Packdeck cannot tell whether it is active."
+// Said in place of an approval state: the yes may be saved, so the item is not called unapproved.
+export const APPROVAL_UNREAD = "Approval not read"
 
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
@@ -88,6 +90,7 @@ export function hookStatusLabel(hook: HookRecord): string {
     if (hook.approvalStatus === "allowed") return "Approved"
     if (hook.approvalStatus === "changed") return "Changed"
     if (hook.approvalStatus === "still-active") return "Still active"
+    if (hook.approvalStatus === "unread") return APPROVAL_UNREAD
     return "Needs approval"
   }
   if (hook.stashed) return "Stashed"
@@ -131,6 +134,7 @@ export function entityStateLabel(status: string): string {
     case "stashed": return "Stashed"
     case "enforced": return "Enforced by policy"
     case "needs-yes": return "Needs approval"
+    case "unread": return APPROVAL_UNREAD
     case "allowed": return "Approved"
     case "changed": return "Changed (re-approve)"
     case "refused": return "Refused"
@@ -314,7 +318,7 @@ export function canApproveHook(hook: HookRecord | null | undefined, busy: boolea
   if (!hook || busy) return false
   if (hook.sourceKind !== "library") return false
   if (hook.refused || hook.approvalStatus === "refused") return false
-  if (hook.approvalStatus === "allowed") return false
+  if (hook.approvalStatus === "allowed" || hook.approvalStatus === "unread") return false
   return typeof hook.approvalHash === "string" && SHA256_RE.test(hook.approvalHash)
 }
 
@@ -473,6 +477,7 @@ export function mcpStatusLabel(mcp: McpServerRecord): string {
     if (mcp.approvalStatus === "allowed") return "Approved"
     if (mcp.approvalStatus === "changed") return "Changed"
     if (mcp.approvalStatus === "still-active") return "Still active"
+    if (mcp.approvalStatus === "unread") return APPROVAL_UNREAD
     return "Needs approval"
   }
   if (mcp.stashed) return "Stashed"
@@ -533,6 +538,7 @@ export function mcpStateBadgeText(mcp: McpServerRecord): string | null {
   }
   if (mcp.approvalStatus === "changed") return "Changed · re-approve"
   if (mcp.approvalStatus === "still-active") return "Still active"
+  if (mcp.approvalStatus === "unread") return APPROVAL_UNREAD
   return "Needs approval"
 }
 

@@ -49,6 +49,7 @@ function matchesMcpStatus(mcp: McpServerRecord, status: McpStatusFilter): boolea
   }
   if (status === "stashed") return Boolean(mcp.stashed)
   if (status === "duplicate") return mcp.duplicateStatus.status !== "unique"
+  if (mcp.approvalStatus === "unread") return false
   if (status === "on") return mcpIsOn(mcp)
   return !mcpIsOn(mcp)
 }
@@ -191,7 +192,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
           disabled={state.busy}
           onClick={(e) => { e.stopPropagation(); actions.openMcpInspector(mcp.id, "overview") }}
         >
-          {mcp.refused || mcp.approvalStatus === "refused" ? "Details" : mcp.approvalStatus === "allowed" ? "Review" : "Approve…"}
+          {mcp.refused || mcp.approvalStatus === "refused" ? "Details" : mcp.approvalStatus === "allowed" || mcp.approvalStatus === "unread" ? "Review" : "Approve…"}
         </Button>
       )
     }

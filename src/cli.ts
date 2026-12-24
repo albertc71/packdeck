@@ -6,6 +6,8 @@ import { homesFromEnv, withCustomSkillRoots } from "./paths.ts";
 import { readMcpSpec, type previewMcpTranslation } from "./mcp-translate.ts";
 import { unreadableDetail } from "./skills.ts";
 import { LinkedSkillKept, PackdeckError, loadProfiles, loadSettings, readProfiles, readState, readSwitches } from "./store.ts";
+import { readApprovals } from "./approvals.ts";
+import { readStashedHooks } from "./hooks.ts";
 import { listBindingViews, resolveBindingReadOnly } from "./bindings.ts";
 import { formatDoctorText, runDoctor } from "./doctor.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -174,8 +176,9 @@ async function main(): Promise<void> {
 }
 
 // Each command that prints a list, or one item's record, names the saved files it depends on that could not be read:
-// without the switches or state.json it cannot tell what Packdeck switched off from what someone else did, and without the
-// profiles it leaves out what they hold. The JSON has no place for the reason, so it goes to the error output.
+// without the switches or state.json it cannot tell what Packdeck switched off from what someone else did, without the
+// profiles or the hooks switched off it leaves out what they hold, and without the yeses it cannot tell which hooks and
+// tool servers have one. The JSON has no place for the reason, so it goes to the error output.
 function nameUnread(...reads: Array<(home: string) => { error?: string }>): void {
   const home = homesFromEnv(process.env).packdeck;
   for (const read of reads) {
@@ -653,7 +656,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(sourceKind ? { sourceKind } : {}),
         ...(event ? { event } : {}),
       });
-      nameUnread(readProfiles, readState);
+      nameUnread(readProfiles, readState, readApprovals, readStashedHooks);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -677,13 +680,13 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(ids[0], `hooks ${action} needs a hook id`);
       if (ids.length === 1) {
         const result = engine.toggleHook(id, action === "on", harness);
-        nameUnread(readProfiles, readState);
+        nameUnread(readProfiles, readState, readApprovals, readStashedHooks);
         emit(result);
         printReport({ ...result, effects: [...result.effects, ...result.notices] });
         return;
       }
       const result = engine.toggleHooksMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
-      nameUnread(readProfiles, readState);
+      nameUnread(readProfiles, readState, readApprovals, readStashedHooks);
       emit(result);
       printReport({ ...result, effects: [...result.effects, ...result.notices] });
       return;
@@ -692,7 +695,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       const id = required(positionalArgs(rest.slice(1))[0], "hooks read needs a hook id");
       const result = engine.readHook(id);
       if (asJson) {
-        nameUnread(readProfiles, readState);
+        nameUnread(readProfiles, readState, readApprovals, readStashedHooks);
         emit(result);
       } else {
         process.stdout.write(result.content.endsWith("\n") ? result.content : `${result.content}\n`);
@@ -793,7 +796,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(sourceKind ? { sourceKind } : {}),
         ...(transport ? { transport } : {}),
       });
-      nameUnread(readProfiles, readState);
+      nameUnread(readProfiles, readState, readApprovals);
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
@@ -831,7 +834,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "read") {
       const result = engine.readMcpServer(required(rest[1], "mcp read needs an MCP server id"));
-      nameUnread(readProfiles, readState);
+      nameUnread(readProfiles, readState, readApprovals);
       emit(result);
       return;
     }
@@ -842,7 +845,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         throw new PackdeckError(`cannot toggle library MCP server ${id} via mcp ${action}; use \`packdeck parts ${action === "on" ? "allow" : "deny"} ${id}\` instead`);
       }
       const res = engine.toggleMcpServer(id, action === "on", flag(rest, "--harness") as HarnessId | undefined);
-      nameUnread(readProfiles, readState);
+      nameUnread(readProfiles, readState, readApprovals);
       emit(res);
       return;
     }
@@ -1115,7 +1118,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "parts") {
     emit(engine.parts(rest[0]));
-    nameUnread(readProfiles, readState);
+    nameUnread(readProfiles, readState, readApprovals);
     return;
   }
   if (command === "restore") {

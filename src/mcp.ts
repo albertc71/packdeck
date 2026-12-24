@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { activeCopies, discoverTakeovers, placesOf, unlistedParts, PARTS_RECORD, settingsPlace, type ApplyOptions } from "./apply.ts";
-import { approvedNow, loadApprovals } from "./approvals.ts";
+import { approvedNow, readApprovals, type ApprovalsRead } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -812,7 +812,7 @@ function generatedProfilesForServer(
 function libraryServerRecord(
   generatedIndex: GeneratedMcpIndex,
   part: ExecPart,
-  approvals: ReturnType<typeof loadApprovals>,
+  { approvals, error: approvalsError }: ApprovalsRead,
   active: { id: string; where: string; claude?: true; reader?: HarnessId }[],
   native: { agent: string; pluginId: string }[],
   profiles: Profile[],
@@ -821,7 +821,7 @@ function libraryServerRecord(
   const agreed = approvals.some((approval) => approval.id === part.id);
   const { activeIn, activeFor, oldCopies } = placesOf(active, part.id);
   const isApproved = approvedNow(approvals, part);
-  const withoutCopies = part.refused ? "refused" : isApproved ? "allowed" : agreed ? "changed" : "needs-yes";
+  const withoutCopies = part.refused ? "refused" : approvalsError !== undefined ? "unread" : isApproved ? "allowed" : agreed ? "changed" : "needs-yes";
   const approvalStatus: NonNullable<McpServerRecord["approvalStatus"]> = activeIn.length > 0 ? "still-active" : withoutCopies;
   const emitted = isApproved && !part.refused ? generatedProfilesForServer(generatedIndex, profiles, part) : { activeProfiles: [], compatibleHarnesses: [] };
   const activeInProfiles = emitted.activeProfiles;
@@ -859,7 +859,7 @@ function libraryServerRecord(
     status: activeFor.includes(harness) ? "still-active" : withoutCopies,
     canToggle: false,
     mode: "approval",
-    ...(part.refused ? { detail: part.refused } : {}),
+    ...(part.refused ? { detail: part.refused } : withoutCopies === "unread" && !activeFor.includes(harness) ? { detail: approvalsError } : {}),
   }));
   return {
     id: part.id,
@@ -967,7 +967,7 @@ export interface RedactedPartSummary {
   file?: string;
   config?: string;
   host?: string | null;
-  status?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active" | "kept";
+  status?: "needs-yes" | "unread" | "allowed" | "changed" | "refused" | "still-active" | "kept";
   refused?: string | null;
   hash?: string;
   declaredIn?: string;
@@ -983,7 +983,7 @@ export interface McpAuditContext {
   packs: ReturnType<typeof loadPacks>;
   profiles: Profile[];
   profilesError?: string;
-  approvals: ReturnType<typeof loadApprovals>;
+  approvals: ApprovalsRead;
   inventory: Inventory;
   audited: ReturnType<typeof activeCopies>;
   takeovers: ReturnType<typeof discoverTakeovers>;
@@ -992,7 +992,7 @@ export interface McpAuditContext {
 export function createMcpAuditContext(homes: Homes, home: string): McpAuditContext {
   const packs = loadPacks(home);
   const { profiles, error: profilesError } = readProfiles(home);
-  const approvals = loadApprovals(home);
+  const approvals = readApprovals(home);
   const inventory: Inventory = new Map();
   const audited = activeCopies(home, homes, approvals, inventory);
   const takeovers = discoverTakeovers({ ...homes, inactiveAgents: [] }, packs);
@@ -1171,10 +1171,10 @@ export function scanMcpAndPartSummaries(
       if (!includeSummaries) continue;
       for (const hook of parts.hooks) {
         listed.add(hook.id);
-        const agreed = audit.approvals.some((a) => a.id === hook.id);
+        const agreed = audit.approvals.approvals.some((a) => a.id === hook.id);
         const { activeIn, oldCopies } = placesOf(active, hook.id);
         const status: RedactedPartSummary["status"] =
-          activeIn.length > 0 ? "still-active" : hook.refused ? "refused" : approvedNow(audit.approvals, hook) ? "allowed" : agreed ? "changed" : "needs-yes";
+          activeIn.length > 0 ? "still-active" : hook.refused ? "refused" : audit.approvals.error !== undefined ? "unread" : approvedNow(audit.approvals.approvals, hook) ? "allowed" : agreed ? "changed" : "needs-yes";
         partSummaries.push({
           id: hook.id,
           kind: "hook",
@@ -2430,7 +2430,7 @@ export function readMcpServerSource(homes: Homes, home: string, id: string): Mcp
     // Check library packs directly and return as soon as the matching server part is found (skipping installed config scans).
     const packs = loadPacks(home);
     const { profiles, error: profilesError } = readProfiles(home);
-    const approvals = loadApprovals(home);
+    const approvals = readApprovals(home);
     const generatedIndex = buildGeneratedMcpIndex(home, homes, profiles);
     const inventory: Inventory = new Map();
     const allowPackageRunners = packageRunnersAllowed(home);

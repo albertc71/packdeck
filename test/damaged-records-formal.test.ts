@@ -22,18 +22,13 @@ import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
-import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import type { Profile, StateFile } from "../src/types.ts";
 import { mcpStateBadgeText } from "../desktop/src/panel/hub-shared.ts";
 import { resolveMcpConfigScope, resolveMcpConfigState } from "../desktop/src/panel/mcp-guidance.ts";
 import { agents as agentCommands } from "./agent-commands.ts";
-import { except, hookedLibrary } from "./hooked-library.ts";
+import { ADVICE, damageCases, hookedLibrary, whole, type Damage } from "./hooked-library.ts";
 
-const ADVICE = "fix it or put back a working copy in the Packdeck folder";
 type Name = "profiles.json" | "state.json";
-type Damage = [what: string, text: string, error: string];
-// Damaged as a whole, not in one value inside it.
-const whole = ([what]: Damage) => /^(?:not JSON|the file is)/.test(what);
 
 // One saved file with every field Packdeck has ever saved there.
 const profiles: Profile[] = [{
@@ -64,38 +59,11 @@ const later: Record<Name, string[]> = {
   "profiles.json": ["skillName", "relativePath", "kind", "memberId", "memberName"],
   "state.json": ["wrote", "undoHeld", "restoreIfUnchanged", "emptyOriginal", "codexInstalls", "codexCopies", "antigravityCopies", "agentHomes", "codex", "gemini", "grok", "claude", "grokPlugins"],
 };
-// Kinds a value may also be: the version is not read, a backup is null for a file Packdeck made, a flag may be off, and an
+// Kinds a value may also be: a file holding null has nothing saved, a backup is null for a file Packdeck made, and an
 // Antigravity copy was once a bare hash.
-const alsoRead = (at: string[], kind: string) => at.join() === "version" || (at.at(-1) === "backup" && kind === "null") || (at.length === 2 && at[0] === "antigravityCopies" && kind === "text");
-
-const kindOf = (value: unknown) => value === null ? "null" : Array.isArray(value) ? "a list" : { object: "an object", boolean: "true", number: "a number", string: "text" }[typeof value as string]!;
-type Node = [at: string[], value: unknown];
-const nodes = (value: unknown, at: string[] = []): Node[] => [[at, value], ...(typeof value === "object" && value !== null ? Object.entries(value).flatMap(([key, item]) => nodes(item, [...at, key])) : [])];
-const changed = (file: unknown, at: string[], change: (parent: Record<string, unknown>, key: string) => void) => {
-  const copy = structuredClone(file) as Record<string, unknown>;
-  change(at.slice(0, -1).reduce((parent, key) => parent[key] as Record<string, unknown>, copy), at.at(-1)!);
-  return JSON.stringify(copy);
-};
-
-// Every value in the file swapped for each other kind of JSON value, and every field left out, split by whether the file
-// still reads; and texts that are no JSON.
-function cases(name: Name, file: unknown, what: string): { damaged: Damage[]; readable: Array<[string, string]> } {
-  const damaged: Damage[] = ["", "{", JSON.stringify(file).slice(0, -1), `<<<<<<< HEAD\n${JSON.stringify(file)}\n=======\n[]\n>>>>>>> laptop\n`]
-    .map((text) => [`not JSON: ${text.slice(0, 20)}`, text, `${name} is not valid JSON; ${ADVICE}`]);
-  const readable: Array<[string, string]> = [["as saved", JSON.stringify(file)]];
-  const add = (reads: boolean, label: string, text: string) => reads ? readable.push([label, text]) : damaged.push([label, text, `${name} is not ${what}; ${ADVICE}`]);
-  for (const [at, value] of nodes(file)) {
-    const field = at.at(-1), optional = field !== undefined && later[name].includes(field);
-    for (const [kind, other] of except(kindOf(value))) {
-      if (field === undefined) add(kind === "null", `the file is ${kind}`, JSON.stringify(other));
-      else add(alsoRead(at, kind), `${at.join(".")} is ${kind}`, changed(file, at, (parent, key) => { parent[key] = other; }));
-    }
-    // A list's or a record's own items are no fields: leaving one out is another good file.
-    const item = field === undefined || /^\d+$/.test(field) || ["files", "codexCopies", "antigravityCopies", "grokPlugins"].includes(at.at(-2) ?? "");
-    if (!item) add(optional || field === "version", `no ${at.join(".")}`, changed(file, at, (parent, key) => { delete parent[key]; }));
-  }
-  return { damaged, readable };
-}
+const also = (at: string[], kind: string) => (at.length === 0 && kind === "null") || (at.at(-1) === "backup" && kind === "null") || (at.length === 2 && at[0] === "antigravityCopies" && kind === "text");
+const records = ["files", "codexCopies", "antigravityCopies", "grokPlugins"];
+const cases = (name: Name, file: unknown, what: string) => damageCases(name, file, what, { later: later[name], records, also });
 const both: Array<{ name: Name; field: "profilesError" | "stateError"; damaged: Damage[]; readable: Array<[string, string]> }> = [
   { name: "profiles.json", field: "profilesError", ...cases("profiles.json", profiles, "a list of profiles") },
   { name: "state.json", field: "stateError", ...cases("state.json", state, "a record of changed agent settings") },
@@ -355,21 +323,9 @@ for (const { name, field, damaged, readable } of both) {
     assert.deepEqual([sent, listed()], [["claude uninstall pd-daily@packdeck"], []]);
   });
 
-  // Of the agents' own skills only the Grok Build desktop app's are on, and with Grok Build terminal gone nothing but their folders moves.
   test(`bounded check: a switch of an agent's own skills and the library's together moves no folder while ${name} is damaged`, (t) => {
-    const { engine, homes, pack, at, files } = library(t);
-    fs.rmSync(homes.grok, { recursive: true });
-    const cursorSkills = path.join(homes.cursor, "skills");
-    fs.mkdirSync(path.join(cursorSkills, "incident-report"), { recursive: true });
-    fs.writeFileSync(path.join(cursorSkills, "incident-report", "SKILL.md"), "---\nname: incident-report\ndescription: Writes up an incident from its timeline\n---\n\nRead the project's instructions first.\n");
-    // Copied from the pack, so one switch by name takes both.
-    const own = pack.skills.find((skill) => skill.name === "test-first")!;
-    fs.cpSync(own.directory, path.join(cursorSkills, "test-first"), { recursive: true });
-    engine.scan();
-    // Disable installed:claude after homes.cursor exists, since Grok Build desktop also reads ~/.claude/skills.
-    engine.packSwitch("installed:claude", false);
-    const both = ["incident-report", "test-first"], file = at(name), saved = fs.readFileSync(file, "utf8");
-    const there = () => fs.readdirSync(cursorSkills).sort();
+    const { engine, pack, at, files, onlyCursorSkills } = library(t);
+    const there = onlyCursorSkills(), both = ["incident-report", "test-first"], file = at(name), saved = fs.readFileSync(file, "utf8");
     const refused = (change: string, run: () => unknown) => {
       for (const [what, text, error] of damaged.filter(whole)) {
         fs.writeFileSync(file, text);
@@ -407,8 +363,7 @@ for (const { name, field, damaged, readable } of both) {
 
   // VISION.md: "Failures are named, never guessed".
   test(`the commands that print what needs ${name} name a damaged one on the error output and keep their JSON`, async (t) => {
-    const { engine, homes, at } = library(t);
-    const env = { ...process.env, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_AGENTS_SKILLS: at("..", "agents"), PACKDECK_GEMINI_SKILLS: at("..", "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
+    const { engine, env, at } = library(t);
     const [, text, error] = damaged.at(-1)!;
     const own: Record<string, string> = {
       hooks: engine.hooks().find((item) => item.sourceKind === "installed")!.id, mcp: engine.mcpServers().find((item) => item.sourceKind === "installed")!.id,
@@ -431,29 +386,13 @@ for (const { name, field, damaged, readable } of both) {
   });
 
   test(`an interrupted write whose yes was taken back is finished on a damaged ${name}`, (t) => {
-    const { engine, requests, homes, part, at, runs } = hookedLibrary(t);
-    const plugin = at("generated", "marketplace", "plugins", "pd-daily"), ledger = at("approvals.json"), file = at(name);
-    const blocked = { on: true };
-    const rename = fs.renameSync;
-    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-      if (blocked.on && String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
-      return rename(from, to);
-    });
-    assert.throws(() => withPluginWrites(homes.packdeck, () => {
-      const next = at("next-plugin"), empty = at("next-ledger.json");
-      fs.cpSync(plugin, next, { recursive: true });
-      replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
-      fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }));
-      replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
-      throw new Error("a later step failed");
-    }), /could not put back approvals\.json/);
-    engine.denyPart(part("Stop").id);
-    blocked.on = false;
+    const { engine, requests, at, runs, interruptWithdrawal } = hookedLibrary(t);
+    const { plugin, pending } = interruptWithdrawal(), file = at(name);
     const saved = fs.readFileSync(file, "utf8"), [, text, error] = damaged.at(-1)!;
     fs.writeFileSync(file, text);
     const shown = requests["packdeck.snapshot"]();
     assert.deepEqual([shown[field], shown.installed.length], [error, 2]);
-    assert.equal(fs.existsSync(at(".plugin-write.json")), false, "the interrupted write is finished");
+    assert.equal(fs.existsSync(pending), false, "the interrupted write is finished");
     // Without the profiles Packdeck cannot tell what the plugin should hold, so it leaves the plugin out and says so.
     const out = name === "profiles.json";
     assert.deepEqual([fs.existsSync(plugin), runs("pd-daily")], [!out, []]);

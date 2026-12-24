@@ -143,6 +143,7 @@ export type EntityStateStatus =
   | "stashed"
   | "enforced"
   | "needs-yes"
+  | "unread"
   | "allowed"
   | "changed"
   | "refused"
@@ -207,7 +208,7 @@ export interface HookRecord {
   enforced?: boolean;
   policyReason?: string;
   approvalHash?: string;
-  approvalStatus?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active";
+  approvalStatus?: "needs-yes" | "unread" | "allowed" | "changed" | "refused" | "still-active";
   // Each copy in Claude Code's cache that still holds the part without a current yes; Packdeck does not count one as active.
   oldCopies?: string[];
   refused?: string | null;
@@ -352,7 +353,7 @@ export interface McpServerRecord {
   enabled?: boolean;
   stashed?: boolean;
   approvalHash?: string;
-  approvalStatus?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active";
+  approvalStatus?: "needs-yes" | "unread" | "allowed" | "changed" | "refused" | "still-active";
   // Each copy in Claude Code's cache that still holds the part without a current yes; Packdeck does not count one as active.
   oldCopies?: string[];
   refused?: string | null;

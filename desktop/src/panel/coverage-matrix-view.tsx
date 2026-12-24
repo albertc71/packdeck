@@ -64,6 +64,7 @@ const CELL_STYLES: Record<Exclude<MatrixCellState, "not-applicable">, string> = 
   shadowed: "border-warning-border bg-warning-soft text-warning-foreground",
   drifted: "border-destructive/40 bg-destructive/10 text-destructive-foreground",
   "needs-approval": "border-warning-border bg-warning-soft text-warning-foreground",
+  "approval-unread": "border-warning-border bg-warning-soft text-warning-foreground",
   refused: "border-destructive/40 bg-destructive/10 text-destructive-foreground",
   enforced: "border-brand-border bg-brand-soft text-brand-foreground",
   "read-only": "border-border bg-muted/60 text-muted-foreground",
@@ -92,6 +93,7 @@ const STATUS_OPTIONS: Array<[MatrixStatusFilter, string]> = [
   ["shadowed", "Shadowed / Duplicate"],
   ["drifted", "Drifted"],
   ["needs-approval", "Needs approval"],
+  ["approval-unread", MATRIX_STATE_META["approval-unread"].label],
   ["refused", "Refused"],
   ["enforced", "Enforced"],
   ["read-only", "Read-only"],
@@ -105,11 +107,14 @@ function defaultKindForTab(hubTab: HubTab): MatrixKindFilter {
   return "all"
 }
 
+// The cells a press opens for review, as their item cannot be switched from here.
+const INSPECT_STATES = new Set<MatrixCellState>(["needs-approval", "approval-unread", "refused"])
+
 function CellGlyph({ state }: { state: Exclude<MatrixCellState, "not-applicable"> }) {
   if (state === "drifted" || state === "shadowed" || state === "off-external" || state === "quarantined" || state === "on-elsewhere") {
     return <TriangleAlertIcon className="size-3 shrink-0" />
   }
-  if (state === "needs-approval") return <ShieldAlertIcon className="size-3 shrink-0" />
+  if (state === "needs-approval" || state === "approval-unread") return <ShieldAlertIcon className="size-3 shrink-0" />
   if (state === "enforced" || state === "read-only") return <LockIcon className="size-3 shrink-0" />
   if (state === "refused") return <ShieldAlertIcon className="size-3 shrink-0" />
   return <i aria-hidden="true" className={`size-1.5 shrink-0 rounded-full ${state === "on" ? "bg-success" : "bg-muted-foreground/50"}`} />
@@ -150,12 +155,12 @@ function MatrixCellView({
     `${row.name} · ${harnessDisplay}: ${MATRIX_STATE_META[cell.state].label}`,
     cell.detail,
     cell.sharedFolder ? SHARED_FOLDER_WARNING : "",
-    cell.canToggle && row.toggle ? `Click to turn ${cell.nextEnabled ? "on" : "off"}` : cell.state === "needs-approval" || cell.state === "refused" ? "Click to inspect" : "",
+    cell.canToggle && row.toggle ? `Click to turn ${cell.nextEnabled ? "on" : "off"}` : INSPECT_STATES.has(cell.state) ? "Click to inspect" : "",
   ].filter(Boolean).join("\n")
 
   const ariaLabel = `${row.name} for ${harnessDisplay}: ${cell.label}${cell.sharedFolder ? `. ${SHARED_FOLDER_WARNING}` : ""}${cell.detail ? `. ${cell.detail}` : ""}`
   const isActionableToggle = Boolean(cell.canToggle && row.toggle && cell.nextEnabled !== undefined)
-  const isApprovalInspect = cell.state === "needs-approval" || cell.state === "refused"
+  const isApprovalInspect = INSPECT_STATES.has(cell.state)
   const pillClass = `inline-flex h-6 max-w-full items-center justify-center gap-1 rounded-md border px-1.5 text-[11px] font-medium whitespace-nowrap ${style}`
 
   const content = isActionableToggle ? (

@@ -137,6 +137,8 @@ Point at a skill, or reach it with Tab, to show its tick box. Tick several skill
 
 The window does the same for `profiles.json`, which holds your profiles, and `state.json`, the record of the agent settings Packdeck changed. While `profiles.json` is damaged, Packdeck shows no profiles and changes no profile, pack or skill switch. While `state.json` is damaged, it switches no profile and no skill that needs an agent's settings changed; a skill that only needs its folder moved, such as one only the Grok Build desktop app reads, still switches. Either way it leaves the file as it is, and you can still take back a yes for a hook or MCP server. Fix the file or put back a working copy, and everything shows again without a restart. Remove it only when you have no copy: without `profiles.json` you make or import your profiles again, and without `state.json` **Restore settings** cannot undo what Packdeck changed in your agents' settings before.
 
+It does the same for `approvals.json`, which holds your yeses for hooks and MCP servers, and `disabled-hooks.json`, which holds the hooks Packdeck took out of an agent's settings to switch them off. While `approvals.json` is damaged, the hooks and MCP servers of your packs read **Approval not read**, and Packdeck gives and takes back no yes, removes no pack, and switches no profile and no skill that needs an agent's settings changed. You can still switch an agent's own hooks, subagents, commands and MCP servers; after a hook or subagent, Packdeck says that it could not write your profiles again. While `disabled-hooks.json` is damaged, the hooks it holds are missing from the lists, and Packdeck switches no other hook off that way. Either way it leaves the file as it is. Remove it only when you have no copy: without `approvals.json` you review and approve each hook and MCP server again, and without `disabled-hooks.json` Packdeck cannot put the hooks it held back.
+
 ### The Inspector
 
 Open a skill to read its files, rendered, in a drawer beside the hub. If its `SKILL.md` is a link, the drawer shows the text of the file it leads to, also while the skill is switched off. It does not list other links in the skill's folder. Open an agent to see its Agent Overview, with its front matter, model, tools and raw prompt.
@@ -291,7 +293,7 @@ In your settings files, it:
 It brings back what Packdeck moved or stashed:
 
 - folders and links quarantined in `~/.packdeck/disabled` (skills, hooks, agents and commands)
-- inline hooks stashed in `~/.packdeck/disabled-hooks.json`
+- inline hooks stashed in `~/.packdeck/disabled-hooks.json`; if that file is damaged, Restore leaves it as it is, names it and does everything else
 - installed MCP server entries stashed or disabled in `~/.packdeck/disabled-mcp.json`
 
 When Restore puts back an MCP server entry, it keeps your unrelated edits elsewhere in the config file. If the entry itself was changed, removed or replaced by hand, or its flag was changed, Restore reports the conflict and leaves both the entry and its stash in place.
@@ -303,7 +305,7 @@ Restore also:
 - uninstalls the Codex profile plugins this Packdeck library installed (see [Installed plugins](#installed-plugins))
 - uninstalls the Claude Code profile plugins it has on record for the Claude home it uses now, with Claude Code's own command, and keeps what they saved. It leaves the others and names each one Claude Code still lists, with the command that removes it (see [When Restore uninstalls a Claude Code plugin](docs/agent-commands.md#when-restore-uninstalls-a-claude-code-plugin))
 - takes Packdeck's own marketplace out of the list Claude Code keeps in `plugins/known_marketplaces.json`. It leaves an entry named `packdeck` that points to another folder. It also leaves Packdeck's own entry if `settings.json` named the same folder before Packdeck changed it, because Claude Code would add it again. It names each entry it leaves, with the command that removes it: `claude plugin marketplace remove packdeck`. That command also uninstalls that marketplace's plugins and deletes what they saved. If only `settings.json` names the folder, it tells you which line to take out. If it cannot read one of the files, it names the file for you to repair.
-- takes back every yes for hooks and tool servers, and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts))
+- takes back every yes for hooks and tool servers, and removes them from the generated plugins it can verify (see [Plugin parts](#plugin-parts)). If `approvals.json` is damaged, Restore takes back no yes, leaves the file as it is and names it, but still removes the hooks and tool servers from those plugins
 - removes the generated plugin of each profile you deleted or renamed, if it still matches what Packdeck wrote, and names it if it does not
 - removes each MCP server entry that `packdeck mcp translate` wrote, as recorded in `~/.packdeck/translated-mcp.json`. If nothing else changed, it puts back the settings file's earlier bytes or removes the file it created. If you changed something else, it removes only its own entry. If you changed the entry by hand, it keeps it and names it.
 - takes away each Grok plugin folder Packdeck published, if it still matches what Packdeck left there, and puts `config.toml` back

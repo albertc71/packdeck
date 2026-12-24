@@ -206,18 +206,18 @@ export const PROFILES_FILE = "profiles.json";
 export const STATE_FILE = "state.json";
 export const SWITCHES_FILE = "switches.json";
 
-// Removing the switches only switches skills back on. The profiles and the record Restore puts settings back from exist
-// nowhere else, so for those two the advice is never to remove the file.
+// Removing the switches only switches skills back on. The profiles, the record Restore puts settings back from, the
+// yeses and the hooks switched off exist nowhere else, so for those the advice is never to remove the file.
 const FIX_OR_REMOVE = "fix or remove it in the Packdeck folder";
-const FIX_OR_PUT_BACK = "fix it or put back a working copy in the Packdeck folder";
+export const FIX_OR_PUT_BACK = "fix it or put back a working copy in the Packdeck folder";
 
-const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
-const isText = (value: unknown): value is string => typeof value === "string";
+export const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+export const isText = (value: unknown): value is string => typeof value === "string";
 const isTextOrUnset = (value: unknown) => value === undefined || value === null || isText(value);
-const isListOf = (check: (item: unknown) => boolean) => (value: unknown) => Array.isArray(value) && value.every(check);
-const isRecordOf = (check: (item: unknown) => boolean) => (value: unknown) => isObject(value) && Object.values(value).every(check);
+export const isListOf = (check: (item: unknown) => boolean) => (value: unknown) => Array.isArray(value) && value.every(check);
+export const isRecordOf = (check: (item: unknown) => boolean) => (value: unknown) => isObject(value) && Object.values(value).every(check);
 // A field that came after the file's first version. Its readers take only a missing one as unset, and Packdeck never saves null.
-const missingOr = (check: (value: unknown) => boolean) => (value: unknown) => value === undefined || check(value);
+export const missingOr = (check: (value: unknown) => boolean) => (value: unknown) => value === undefined || check(value);
 
 // Every version has saved these three fields. A member kind this version does not know is left for a later one to read.
 function isProfile(value: unknown): value is Profile {
@@ -256,7 +256,7 @@ const orNull = <T>(holds: (value: unknown) => value is T) => (value: unknown): v
 
 // For a change: it stops on a file it cannot read, because saving again would replace what the file holds. Null when
 // there is no file.
-function parseSaved<T>(file: string, text: string | null, holds: (value: unknown) => value is T, what: string, advice: string): T | null {
+export function parseSaved<T>(file: string, text: string | null, holds: (value: unknown) => value is T, what: string, advice: string): T | null {
   if (text === null) return null;
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch {
@@ -267,7 +267,7 @@ function parseSaved<T>(file: string, text: string | null, holds: (value: unknown
 }
 
 // For a view: one damaged file must not take the whole window down, so the view gets nothing and the reason to show.
-function readSaved<T>(file: string, load: () => T, nothing: T, advice: string): { value: T; error?: string } {
+export function readSaved<T>(file: string, load: () => T, nothing: T, advice: string): { value: T; error?: string } {
   try {
     return { value: load() };
   } catch (error) {
@@ -1491,7 +1491,7 @@ function readJson<T>(file: string): T | null {
   return text === null ? null : (JSON.parse(text) as T);
 }
 
-function readText(file: string): string | null {
+export function readText(file: string): string | null {
   try {
     return fs.readFileSync(file, "utf8");
   } catch (error) {

@@ -23,6 +23,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import {
+  APPROVAL_UNREAD,
   canAddHookToProfile,
   entityStateLabel,
   firstToggleableHookHarness,
@@ -52,6 +53,7 @@ function matchesHookStatus(hook: HookRecord, harness: string, status: HookStatus
   if (status === "needs-approval") return hook.sourceKind === "library" && (approval === "needs-yes" || approval === "changed")
   if (status === "quarantined-or-stashed") return Boolean(hook.quarantined || hook.stashed)
   if (status === "duplicate") return hook.duplicateStatus.status !== "unique"
+  if (approval === "unread") return false
   if (hook.sourceKind === "library") return (status === "on") === (approval === "allowed" || approval === "still-active")
   if (status === "on") return hookIsOn(hook) && (harness === "all" || relevant.some((s) => s.status === "on" || s.status === "allowed" || s.status === "enforced"))
   return !hookIsOn(hook) || relevant.some((s) => s.status === "off-packdeck" || s.status === "off-external" || s.status === "quarantined" || s.status === "stashed")
@@ -94,6 +96,9 @@ function HookApprovalBadge({ hook }: { hook: HookRecord }) {
   }
   if (hook.approvalStatus === "still-active") {
     return <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />Still active</Badge>
+  }
+  if (hook.approvalStatus === "unread") {
+    return <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />{APPROVAL_UNREAD}</Badge>
   }
   return <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />Needs approval</Badge>
 }
@@ -481,7 +486,7 @@ function HookSwitchControl({ hook }: { hook: HookRecord }) {
           onClick={() => actions.openHookInspector(hook.id, "overview")}
           className="h-6 border-warning-border bg-warning-soft px-2 text-[11px] text-warning-foreground hover:bg-warning-soft/80"
         >
-          Review &amp; approve
+          {hook.approvalStatus === "unread" ? "Review" : "Review & approve"}
         </Button>
       </div>
     )

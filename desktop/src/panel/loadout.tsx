@@ -36,6 +36,7 @@ import type {
   LoadoutResolution,
 } from "../../../src/loadout"
 import { harnessSpec, isAgentNamed } from "../../../src/harness-registry"
+import { APPROVAL_UNREAD } from "./hub-shared"
 import { count, request } from "./model"
 import { usePanel } from "./panel-state"
 
@@ -64,12 +65,12 @@ function fmtSigned(value: number, suffix = ""): string {
   return `${value > 0 ? "+" : ""}${value.toLocaleString()}${suffix}`
 }
 
-function resolutionBadge(resolution: LoadoutResolution): { label: string; variant: "success" | "warning" | "destructive" | "secondary" | "outline" } {
+function resolutionBadge(resolution: LoadoutResolution, approvalsUnread: boolean): { label: string; variant: "success" | "warning" | "destructive" | "secondary" | "outline" } {
   switch (resolution) {
     case "active": return { label: "Active", variant: "success" }
     case "duplicate": return { label: "Duplicate", variant: "destructive" }
     case "shadowed": return { label: "Shadowed", variant: "warning" }
-    case "needs-approval": return { label: "Needs approval", variant: "warning" }
+    case "needs-approval": return { label: approvalsUnread ? APPROVAL_UNREAD : "Needs approval", variant: "warning" }
     case "refused": return { label: "Refused", variant: "destructive" }
     case "disabled": return { label: "Disabled", variant: "secondary" }
   }
@@ -606,7 +607,7 @@ export function Loadout() {
                   <TableBody>
                     {filteredEntries.map((entry) => {
                       const kindMeta = KIND_META[entry.kind]
-                      const resBadge = resolutionBadge(entry.resolution)
+                      const resBadge = resolutionBadge(entry.resolution, Boolean(state.data?.approvalsError))
                       const KindIcon = kindMeta.Icon
                       return (
                         <TableRow

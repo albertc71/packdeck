@@ -5,7 +5,7 @@ import { BotIcon, ChevronDownIcon, ChevronRightIcon, CommandIcon, ServerIcon, Sh
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 
-import { summarizeContents } from "./hub-shared"
+import { APPROVAL_UNREAD, summarizeContents } from "./hub-shared"
 import { count, type AgentRecord, type HookRecord, type McpServerRecord, type PartItem, type SlashCommandRecord } from "./model"
 import { usePanel } from "./panel-state"
 
@@ -97,7 +97,7 @@ export function ContentsSummary({
                     ) : m.approvalStatus === "allowed" ? (
                       <Badge variant="success" className="h-4 px-1 py-0 text-[9.5px]">Approved</Badge>
                     ) : m.sourceKind === "library" ? (
-                      <Badge variant="warning" className="h-4 px-1 py-0 text-[9.5px]">Needs approval</Badge>
+                      <Badge variant="warning" className="h-4 px-1 py-0 text-[9.5px]">{m.approvalStatus === "unread" ? APPROVAL_UNREAD : "Needs approval"}</Badge>
                     ) : null}
                   </Button>
                 ))}
@@ -146,7 +146,7 @@ export function ContentsSummary({
                     ) : h.approvalStatus === "allowed" ? (
                       <Badge variant="success" className="h-4 px-1 py-0 text-[9.5px]">Approved</Badge>
                     ) : h.sourceKind === "library" ? (
-                      <Badge variant="warning" className="h-4 px-1 py-0 text-[9.5px]">Needs approval</Badge>
+                      <Badge variant="warning" className="h-4 px-1 py-0 text-[9.5px]">{h.approvalStatus === "unread" ? APPROVAL_UNREAD : "Needs approval"}</Badge>
                     ) : null}
                   </Button>
                 ))}

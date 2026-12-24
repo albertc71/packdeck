@@ -8,7 +8,7 @@ import { libraryCommandId } from "./commands.ts";
 import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
 import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, normalizeHookEvent, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
-import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
+import { approvedNow, loadApprovals, readApprovals, saveApprovals, type Approval, type ApprovalsRead } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
@@ -73,7 +73,7 @@ export interface ApplyOptions {
 export function clashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
   const packs = loadPacks(home);
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
-  const approvals = loadApprovals(home);
+  const { approvals } = readApprovals(home);
   const inventory: Inventory = new Map();
   const names = new Map<string, string[]>();
   const hookHolders = new Map<string, { name: string; profiles: string[] }>();
@@ -402,7 +402,7 @@ export function apply(
   }));
   const report: ApplyReport = { clashes: clashes(home, profiles, switches), effects: [...steps, ...notices, ...foreignNotices, ...grok.notices, ...still], commands: [] };
   const audit = (final = false) => report.effects.push(...(final
-    ? stillActive(home, withPresentAgents(rawOptions.homes), loadApprovals(home), undefined, loadProfiles(home))
+    ? stillActive(home, withPresentAgents(rawOptions.homes), readApprovals(home), undefined, loadProfiles(home))
     : reads.check(() => stillActive(home, options.homes, approvals, inventory, profiles))));
   const { runner } = options;
   if (options.registerWithCli && runner) {
@@ -469,7 +469,7 @@ export function apply(
 // not finish - a generated plugin it stopped in, or the whole generated plugins folder when it stopped before it had
 // looked at every plugin there - so nothing in it is said to be left as it was, and each is named whether or not the
 // audit finds anything in it.
-export function stillActive(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), profiles?: Profile[], restoring = false, unverified: string[] = [], unfinished: string[] = []): string[] {
+export function stillActive(home: string, homes: Homes, approvals: Approval[] | ApprovalsRead, inventory: Inventory = new Map(), profiles?: Profile[], restoring = false, unverified: string[] = [], unfinished: string[] = []): string[] {
   const unfinishedLines = unfinished.map((folder) => `Packdeck did not finish rewriting or checking ${folder}; parts of it may have been changed and it may still hold hooks or tool servers`);
   try {
     const items = activeCopies(home, homes, approvals, inventory, profiles);
@@ -620,30 +620,33 @@ const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: tr
 
 // A settings file Restore could not read is named apart from the yeses, which it took back before reading anything,
 // and so is all the cleanup it then left: without the file Restore cannot know which plugins and copies it may change.
-const unreadSettings = (what: string, error: unknown) =>
-  new PackdeckError(`every yes for hooks and tool servers was taken back, but Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
+const unreadSettings = (yeses: string, what: string, error: unknown) =>
+  new PackdeckError(`${yeses} Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? (error instanceof Error ? error.message : String(error))}); Packdeck did not check or clean its generated plugins or the agents' copies and settings`);
 
 export const activeLine = (item: { id: string; where: string; kept?: true; unchecked?: true; unverified?: true; unlisted?: true; antigravity?: true; claude?: true }) => item.kept ? keptLine(item) : item.unlisted ? `Packdeck did not check ${item.id}` : item.antigravity ? item.unverified ? `${item.id} at ${item.where} could not be checked, so Packdeck does not know what it holds` : `${item.id} is still in ${item.where}; Antigravity may still use it` : item.claude ? `${item.id} is still in ${item.where}; remove that copy, or uninstall the plugin in Claude Code and install it again, to take it out` : `${item.id} is still in ${item.where}; remove that copy or reinstall the plugin there to take it out`;
 
-// Returns notices for agent copies that still hold a hook or tool server, and the profiles Restore checked and worked
-// from, which the caller holds its own later steps to. optionsFor gives the homes and the places
-// Restore may write from the settings it reads under the lock, never from the ones read when Packdeck opened.
-export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): { notices: string[]; profiles: Profile[]; version: string | null } {
+// Returns notices for agent copies that still hold a hook or tool server, the profiles Restore checked and worked
+// from, which the caller holds its own later steps to, and what became of the yeses, for an error of those steps to
+// open with. optionsFor gives the homes and the places Restore may write from the settings it reads under the lock,
+// never from the ones read when Packdeck opened.
+export function restore(home: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions): { notices: string[]; profiles: Profile[]; version: string | null; yeses: string } {
   assertCommandsStopped(home);
   // Resolve Packdeck's home before publishing so a redirected home is not used as a source.
   const homePlace = placeKey(home);
   // Every yes is withdrawn on record first, before any other file is read, so neither a failure on the way nor a record
   // that cannot be read can bring a part back with a later switch; Claude Code loads Packdeck's plugins where they are,
   // so every hook and tool server leaves them next. Both touch only Packdeck's own home, so they come before the Grok
-  // refusals, which stop only the agents' settings and copies.
-  saveApprovals(home, [], "all");
+  // refusals, which stop only the agents' settings and copies. A record of the yeses that cannot be read stays as it is
+  // and stops nothing here: the plugins are written without any yes.
+  const unread = saveApprovals(home, [], "all");
+  const yeses = unread === undefined ? "every yes for hooks and tool servers was taken back, but" : `no yes for hooks and tool servers was taken back (${unread}), and`;
   // Every file the cleanup depends on is read now, under the write lock, so a file that became unreadable after
   // Packdeck opened is found before anything else is changed.
   const read = <T>(what: string, load: () => T): T => {
     try {
       return load();
     } catch (error) {
-      throw unreadSettings(what, error);
+      throw unreadSettings(yeses, what, error);
     }
   };
   const options = optionsFor(read("its settings", () => loadSettings(home)));
@@ -694,22 +697,25 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
     } finally {
       // Kept through a failing rewrite too, so no exit says the generated plugins are clean after a skipped one. Each
       // plugin named says why Packdeck stopped and, for one it had begun to change, what it had changed and what not.
-      if (skipped.length > 0) unrouted.push(`Packdeck did not finish rewriting its generated plugins ${skipped.join(", ")}; every yes was taken back, but they may still hold hooks or tool servers`);
+      if (skipped.length > 0) unrouted.push(`Packdeck did not finish rewriting its generated plugins ${skipped.join(", ")}; ${unread === undefined ? "every yes was taken back, but " : ""}they may still hold hooks or tool servers`);
     }
     if (Object.values(state.files).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
-      throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, while every yes was taken back${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : " and Packdeck's generated plugins hold no hooks or tool servers"}`);
+      const withdrawal = unread === undefined ? "while every yes was taken back" : `and no yes for hooks and tool servers was taken back (${unread})`;
+      throw new PackdeckError(`Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, ${withdrawal}${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : `${unread === undefined ? " and" : ";"} Packdeck's generated plugins hold no hooks or tool servers`}`);
     }
     // Only the settings files restore will write are checked against Grok's: one it leaves alone, such as one behind
     // a link that leads nowhere, is named by restore.
     // Grok's own journal is what the check protects, so it is left out; any other journal that leads to Grok's file is not.
     assertGrokSettingsProtected(options, Object.values(state.files).filter((journal) => !grokOwnJournal(journal, options)).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
-    return { notices: [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished)], profiles, version };
+    const notices = [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished)];
+    if (unread !== undefined) notices.unshift(`Packdeck took back no yes for hooks and tool servers: ${unread}. Once the file reads again, a hook or tool server with a yes in it comes back with the next switch of a profile that holds it`);
+    return { notices, profiles, version, yeses };
   } catch (error) {
     const left = stillActive(home, options.homes, [], new Map(), profiles, true, unverified, rewritten ? unfinished : [...unfinished, plugins]);
     const said = error instanceof Error ? [...unrouted, ...cleaned].filter((line) => !error.message.includes(line)) : [];
     if (said.length + left.length > 0 && error instanceof Error) error.message += `; ${[...said, ...left].join("; ")}`;
-    // Every yes went before anything could fail, and a failure says so apart from the cleanup it stopped.
-    if (error instanceof Error && !error.message.includes("every yes")) error.message = `every yes for hooks and tool servers was taken back, but Restore stopped before it finished: ${error.message}`;
+    // The yeses came before anything that could fail, and a failure says what became of them apart from the cleanup it stopped.
+    if (error instanceof Error && !error.message.includes(unread === undefined ? "every yes" : "no yes for hooks")) error.message = `${yeses} Restore stopped before it finished: ${error.message}`;
     throw error;
   }
 }
@@ -2833,9 +2839,10 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
 export function applyAfterHookSwitch(home: string, options: ApplyOptions): Pick<ApplyReport, "effects" | "commands"> {
   try {
     const profiles = loadProfiles(home);
+    if (profiles.length === 0) return { effects: [], commands: [] };
     const approvals = loadApprovals(home);
     // Only a yes puts a pack's hook in a plugin, so without one no plugin changes.
-    if (profiles.length === 0 || approvals.length === 0) return { effects: [], commands: [] };
+    if (approvals.length === 0) return { effects: [], commands: [] };
     if (profiles.some((profile) => profile.on)) return apply(home, options);
     const inventory: Inventory = new Map();
     return { effects: [...writeProfilePlugins(home, approvals, inventory, undefined, undefined, options.homes), ...stillActive(home, options.homes, approvals, inventory)], commands: [] };
@@ -3133,8 +3140,11 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // Without the saved switches, a copy for a profile they decide is unverified and everything it holds is named; every other
 // profile is audited in full. Without the saved profiles that goes for every copy. A row found by comparing a copy with
 // nothing, since what Packdeck writes there could not be worked out, holds the reason in uncompared. Without state.json,
-// only the homes in use now are looked in, and one row, marked unlisted, says so.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; uncompared?: string; unlisted?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
+// only the homes in use now are looked in, and one row, marked unlisted, says so. Without the saved yeses, a part has a
+// row of its own only when no yes could allow it - it is refused, or the pack no longer holds it as the copy does - and
+// every other hook or tool server found holds the reason in uncompared.
+export function activeCopies(home: string, homes: Homes, saved: Approval[] | ApprovalsRead, inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; uncompared?: string; unlisted?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
+  const { approvals, error: approvalsError }: ApprovalsRead = Array.isArray(saved) ? { approvals: saved } : saved;
   const found: ReturnType<typeof activeCopies> = [];
   const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
     const start = found.length;
@@ -3266,7 +3276,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   for (const pack of packs) {
     for (const parts of packParts(packFilesRoot(home, pack.id), pack, inventory, { allowPackageRunners: packageRunnersAllowed(home) })) {
       for (const part of [...parts.hooks, ...parts.servers]) {
-        if (!approvedNow(approvals, part)) continue;
+        if (approvalsError === undefined ? !approvedNow(approvals, part) : part.refused !== null) continue;
         eligible.add(`${part.id}\0${part.hash}`);
         agreed.add(part.id);
       }
@@ -3316,6 +3326,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       uncompared = errorMessage(error);
       found.push({ id: `what Packdeck writes for ${profile?.name ?? slug}, which it cannot work out (${uncompared})`, where: path.join(generated, slug), unverified: true, uncompared });
     }
+    if (profile) uncompared ??= approvalsError;
     // Claude Code keeps the copy its first install made while the plugin stays on, so that copy's manifest falls behind on
     // any change of skills. Only the hooks, tool servers and part files the copy
     // holds are compared, those its manifest leads to included.
@@ -3384,8 +3395,8 @@ export function placesOf(audited: { id: string; where: string; claude?: true; re
 }
 
 // A row for each thing the copies hold that no listed part accounts for, still active only where a copy other than one in
-// Claude Code's cache holds it. Copy-level rows from comparing against nothing are dropped so approved parts are not
-// blamed; the gap row with no copy stays.
+// Claude Code's cache holds it. Copy-level rows from comparing against nothing, or without the yeses, are dropped so
+// approved parts are not blamed; the gap row with no copy stays.
 export function unlistedParts(audited: { id: string; where: string; copy?: string; uncompared?: string; claude?: true }[]) {
   const checked = audited.filter((item) => item.copy === undefined || item.uncompared === undefined);
   return [...new Set(checked.map((item) => item.id))].map((id) => {

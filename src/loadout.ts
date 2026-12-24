@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scanAgents } from "./agents.ts";
-import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
+import { approvedNow, APPROVALS_FILE, readApprovals, type ApprovalsRead } from "./approvals.ts";
 import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
@@ -10,7 +10,7 @@ import { buildInstalledInventory } from "./harness-state.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
-import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { parseJsonOrJsonc, readStashedHooks, scanHooks, STASH_FILE } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
 import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE, PROFILES_FILE, readProfiles, readState, STATE_FILE } from "./store.ts";
@@ -1221,7 +1221,7 @@ function buildProfileEntriesForHarness(
   packsById: Map<string, PackRecord>,
   partsByPack: Map<string, PluginParts[]>,
   switches: readonly SkillSwitch[],
-  approvals: Approval[],
+  approvals: ApprovalsRead,
   reloadText: string,
   readSkillCost: ReturnType<typeof makeSkillCostReader>,
   warnings: LoadoutWarning[],
@@ -1314,7 +1314,7 @@ function buildProfileEntriesForHarness(
         for (const server of group.servers) {
           if (!isWhole) continue;
           if (!partTargetsHarness(server, harness)) continue;
-          const approved = approvedNow(approvals, server);
+          const approved = approvedNow(approvals.approvals, server);
           if (approved && !server.inText) {
             const key = server.key.toLowerCase();
             if (takenServer.has(key)) continue;
@@ -1399,10 +1399,10 @@ function execPartToMcpEntry(
   harness: HarnessId,
   profileName: string | undefined,
   packId: string,
-  approvals: Approval[],
+  approvals: ApprovalsRead,
   reloadText: string,
 ): RawLoadoutEntry {
-  const isApproved = approvedNow(approvals, server);
+  const isApproved = approvedNow(approvals.approvals, server);
   const isRefused = server.refused !== null;
   const meta = redactMcpMetadata(server.key, server.entry, server.host);
   return {
@@ -1419,7 +1419,7 @@ function execPartToMcpEntry(
     ...(isRefused
       ? { ineligibleResolution: "refused" as const, statusDetail: `Refused: ${server.refused}` }
       : !isApproved
-        ? { ineligibleResolution: "needs-approval" as const, statusDetail: "Needs exact-byte approval before loading" }
+        ? { ineligibleResolution: "needs-approval" as const, statusDetail: approvals.error ?? "Needs exact-byte approval before loading" }
         : {}),
     ...(profileName ? { profileName } : {}),
     packId,
@@ -1440,10 +1440,10 @@ function execPartToHookEntry(
   harness: HarnessId,
   profileName: string | undefined,
   packId: string,
-  approvals: Approval[],
+  approvals: ApprovalsRead,
   reloadText: string,
 ): RawLoadoutEntry {
-  const isApproved = approvedNow(approvals, hookPart);
+  const isApproved = approvedNow(approvals.approvals, hookPart);
   const isRefused = hookPart.refused !== null;
   const kind = hookPart.host ? "http" : "command";
   const display = safeHookDisplay({
@@ -1470,7 +1470,7 @@ function execPartToHookEntry(
     ...(isRefused
       ? { ineligibleResolution: "refused" as const, statusDetail: `Refused: ${hookPart.refused}` }
       : !isApproved
-        ? { ineligibleResolution: "needs-approval" as const, statusDetail: "Needs exact-byte approval before loading" }
+        ? { ineligibleResolution: "needs-approval" as const, statusDetail: approvals.error ?? "Needs exact-byte approval before loading" }
         : {}),
     event: hookPart.event,
     ...(hookPart.matcher ? { matcher: hookPart.matcher } : {}),
@@ -1546,14 +1546,9 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
   const packsById = new Map(packs.map((p) => [p.id, p]));
   const { profiles, error: profilesError } = readProfiles(home);
   const { switches, error: switchesError } = readSwitches(home);
-  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, readState(home).error]] as const) {
+  const approvals = readApprovals(home);
+  for (const [file, error] of [[PROFILES_FILE, profilesError], [SWITCHES_FILE, switchesError], [STATE_FILE, readState(home).error], [APPROVALS_FILE, approvals.error], [STASH_FILE, readStashedHooks(home).error]] as const) {
     if (error) warnings.push({ path: path.join(home, file), scope: "library", message: error });
-  }
-  let approvals: Approval[] = [];
-  try {
-    approvals = loadApprovals(home);
-  } catch (error) {
-    warnings.push({ scope: "library", message: `Could not read approvals.json: ${error instanceof Error ? error.message : String(error)}` });
   }
 
   const inventory: Inventory = new Map();
@@ -1746,12 +1741,12 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
         for (const group of pluginParts) {
           for (const server of group.servers) {
             if (claimed.has(server.id) || !partTargetsHarness(server, harness)) continue;
-            if (server.refused === null && approvedNow(approvals, server)) continue;
+            if (server.refused === null && approvedNow(approvals.approvals, server)) continue;
             list.push(execPartToMcpEntry(server, harness, undefined, packId, approvals, reloadDetail));
           }
           for (const hookPart of group.hooks) {
             if (claimed.has(hookPart.id) || !partTargetsHarness(hookPart, harness)) continue;
-            if (hookPart.refused === null && approvedNow(approvals, hookPart)) continue;
+            if (hookPart.refused === null && approvedNow(approvals.approvals, hookPart)) continue;
             list.push(execPartToHookEntry(hookPart, harness, undefined, packId, approvals, reloadDetail));
           }
         }

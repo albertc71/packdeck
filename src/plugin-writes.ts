@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isLedger } from "./approvals.ts";
 import { assertCommandsStopped } from "./command-records.ts";
 import { removeTree } from "./remove-tree.ts";
 import { isGone } from "./skills.ts";
@@ -326,11 +327,12 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   return marked;
 }
 
-// The one reader of a yes record: JSON whose approvals is a list of entries that each carry an id, or an error naming what it was.
+// The one reader of a yes record here: the list of yeses every other reader accepts, or an error naming what it was. A looser
+// check would have recovery replace a damaged file that no change may replace.
 function parseLedger(bytes: Buffer, what: string, file: string): { doc: Ledger; approvals: { id: string }[] } {
   try {
-    const doc = JSON.parse(bytes.toString("utf8")) as Ledger;
-    if (Array.isArray(doc.approvals) && doc.approvals.every((item) => item !== null && typeof item === "object" && typeof item.id === "string" && typeof (item as { hash?: unknown }).hash === "string")) return { doc, approvals: doc.approvals };
+    const doc: unknown = JSON.parse(bytes.toString("utf8"));
+    if (isLedger(doc)) return { doc, approvals: doc.approvals };
   } catch { /* reported below */ }
   throw new Error(`${what} ${file} cannot be read as a list of yeses; it and the recovery copy were kept`);
 }

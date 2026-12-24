@@ -40,6 +40,7 @@ import {
   type TriggerStatus,
 } from "../../../src/hook-trigger-preview"
 import {
+  APPROVAL_UNREAD,
   buildHookTestRequest,
   canAddHookToProfile,
   canApproveHook,
@@ -231,6 +232,8 @@ export function HookInspector({ hookId }: { hookId: string }) {
                         <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>Hook bytes changed since last approval</span></>
                       ) : hook.approvalStatus === "still-active" ? (
                         <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>Still active in a generated copy</span></>
+                      ) : hook.approvalStatus === "unread" ? (
+                        <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>{APPROVAL_UNREAD}</span></>
                       ) : (
                         <><ShieldAlertIcon className="size-4 text-warning-foreground" /><span>Approval required before running in profiles</span></>
                       )}

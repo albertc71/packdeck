@@ -2,7 +2,7 @@
 // Never launches an agent, probes endpoints, reads credentials, persists results, or infers live status.
 import { agentName } from "../../../src/harness-registry.ts"
 import type { HarnessId, McpServerRecord, McpTransportKind } from "../../../src/types.ts"
-import { ACTIVE_UNKNOWN, mcpForAgent } from "./hub-shared.ts"
+import { ACTIVE_UNKNOWN, APPROVAL_UNREAD, mcpForAgent } from "./hub-shared.ts"
 
 export const CONNECTION_NOT_CHECKED_LABEL = "Connection not checked" as const
 
@@ -202,6 +202,13 @@ export function resolveMcpConfigState(mcp: Pick<
         configured: false,
         label: "Approved · inactive",
         detail: "Exact bytes approved, but this server is not present in any active generated profile output.",
+      }
+    }
+    if (mcp.approvalStatus === "unread") {
+      return {
+        configured: false,
+        label: APPROVAL_UNREAD,
+        detail: "Your approvals could not be read, so Packdeck cannot tell whether you approved this server.",
       }
     }
     return {

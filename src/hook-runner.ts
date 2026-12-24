@@ -11,7 +11,7 @@ import { agentName } from "./harness-registry.ts";
 import { needsShellExecution, normalizeHookEvent, splitShellWords } from "./dedupe.ts";
 import { quoteWindowsArgument } from "./engine.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
-import { detectHookPluginRoot, loadStashedHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
+import { detectHookPluginRoot, loadStashedHooks, noSuchHook, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { DIFF_MAX_LINES, splitLines } from "./line-diff.ts";
 import { expandV6 } from "./net-guard.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink } from "./paths.ts";
@@ -1347,7 +1347,7 @@ function resolvePreviewInternal(
     throw new PackdeckError("extraEnv must be an object of string values");
   }
   const hook = scanHooks(homes, home).find((item) => item.id === id);
-  if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
+  if (!hook) throw noSuchHook(home, id);
 
   const dialect: HookDialect = options.dialect !== undefined
     ? (isHookDialect(options.dialect) ? options.dialect : (() => { throw new PackdeckError(`unsupported hook dialect "${String(options.dialect)}"; expected ${HOOK_DIALECTS.join(", ")}`); })())
@@ -1470,7 +1470,7 @@ function resolvePreviewInternal(
       }
       scriptSha256 = part.hash;
       if (hook.approvalStatus !== "allowed") {
-        warnings.push("Library hook is not permanently approved; running this test will never write approvals.json.");
+        warnings.push(`${hook.approvalStatus === "unread" ? "Packdeck could not read whether this library hook is approved" : "Library hook is not permanently approved"}; running this test will never write approvals.json.`);
       }
     }
   } else if (hook.kind === "http") {

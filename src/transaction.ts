@@ -98,10 +98,10 @@ export const LOCK_WARNING = "Packdeck could not finish releasing its write lock;
 // A write that finished keeps its result when releasing the lock fails afterwards: onReleaseTrouble then reports the
 // trouble beside the result. Without it, the release failure is thrown.
 //
-// onRecoveryTrouble is for taking back a yes or restoring settings: when finishing an interrupted plugin write fails,
-// the write that named it carries on and learns why, since the recovery records stay for a later write. A later
-// recovery restores a file only while it still holds the bytes the set wrote, so it cannot bring back what the
-// carried-on write changed.
+// onRecoveryTrouble is for taking back a yes, restoring settings, or listing the agents' skills while approvals.json cannot
+// be read: when finishing an interrupted plugin write fails, the operation that named it carries on and learns why, since
+// the recovery records stay for a later write. A later recovery restores a file only while it still holds the bytes the
+// set wrote, so it cannot bring back what the carried-on write changed.
 export function withWriteLock<T>(home: string, operation: () => T, onReleaseTrouble?: (result: T) => T, onRecoveryTrouble?: (error: unknown) => void, beforeRecovery?: () => void): T {
   return withLibraryLock(home, (candidate) => {
     beforeRecovery?.();

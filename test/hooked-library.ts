@@ -1,16 +1,54 @@
-// The library both damaged-file checks start from: two skills, a hook and a tool server of the agents' own, a pack with
+// The library the damaged-file checks start from: two skills, a hook and a tool server of the agents' own, a pack with
 // two skills, two hooks and a tool server, a profile that is on with a yes for one of the hooks, and one that is off.
+import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import type { TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // JSON has six kinds of value.
 const KINDS: Record<string, unknown> = { "an object": {}, "null": null, "true": true, "a number": 3, "text": "release-notes", "a list": [] };
 export const except = (...names: string[]) => Object.entries(KINDS).filter(([name]) => !names.includes(name));
+
+// The advice for a file that holds what exists nowhere else.
+export const ADVICE = "fix it or put back a working copy in the Packdeck folder";
+export type Damage = [what: string, text: string, error: string];
+// Damaged as a whole, not in one value inside it.
+export const whole = ([what]: Damage) => /^(?:not JSON|the file is)/.test(what);
+
+const kindOf = (value: unknown) => value === null ? "null" : Array.isArray(value) ? "a list" : { object: "an object", boolean: "true", number: "a number", string: "text" }[typeof value as string]!;
+type Node = [at: string[], value: unknown];
+const nodes = (value: unknown, at: string[] = []): Node[] => [[at, value], ...(typeof value === "object" && value !== null ? Object.entries(value).flatMap(([key, item]) => nodes(item, [...at, key])) : [])];
+const changed = (file: unknown, at: string[], change: (parent: Record<string, unknown>, key: string) => void) => {
+  const copy = structuredClone(file) as Record<string, unknown>;
+  change(at.slice(0, -1).reduce((parent, key) => parent[key] as Record<string, unknown>, copy), at.at(-1)!);
+  return JSON.stringify(copy);
+};
+
+// Every value in a saved file swapped for each other kind of JSON value, and every field left out, split by whether the
+// file still reads; and texts that are no JSON. later names the fields a file may leave out, records the values whose
+// items are no fields, and also tells the kinds a value may also be. The version is not read.
+export function damageCases(name: string, file: unknown, what: string, { later, records, also }: { later: string[]; records: string[]; also: (at: string[], kind: string) => boolean }): { damaged: Damage[]; readable: Array<[string, string]> } {
+  const damaged: Damage[] = ["", "{", JSON.stringify(file).slice(0, -1), `<<<<<<< HEAD\n${JSON.stringify(file)}\n=======\n[]\n>>>>>>> laptop\n`]
+    .map((text) => [`not JSON: ${text.slice(0, 20)}`, text, `${name} is not valid JSON; ${ADVICE}`]);
+  const readable: Array<[string, string]> = [["as saved", JSON.stringify(file)]];
+  const add = (reads: boolean, label: string, text: string) => reads ? readable.push([label, text]) : damaged.push([label, text, `${name} is not ${what}; ${ADVICE}`]);
+  for (const [at, value] of nodes(file)) {
+    const field = at.at(-1), version = at.join() === "version";
+    for (const [kind, other] of except(kindOf(value))) {
+      if (field === undefined) add(also(at, kind), `the file is ${kind}`, JSON.stringify(other));
+      else add(version || also(at, kind), `${at.join(".")} is ${kind}`, changed(file, at, (parent, key) => { parent[key] = other; }));
+    }
+    // A list's or a record's own items are no fields: leaving one out is another good file.
+    const item = field === undefined || /^\d+$/.test(field) || records.includes(at.at(-2) ?? "");
+    if (!item) add(version || later.includes(field), `no ${at.join(".")}`, changed(file, at, (parent, key) => { delete parent[key]; }));
+  }
+  return { damaged, readable };
+}
 
 export function hookedLibrary(t: TestContext) {
   const root = scratchFolder(t, "packdeck-damaged-");
@@ -69,10 +107,45 @@ export function hookedLibrary(t: TestContext) {
     return fs.existsSync(file) ? Object.keys((JSON.parse(fs.readFileSync(file, "utf8")) as { hooks: object }).hooks) : [];
   };
   // As a save of an improved skill leaves it: off for every agent until one is switched on.
-  const saveCopy = (name: string) => {
-    const file = at("library", "team", "pack.json");
+  const saveCopy = (name: string, id = pack.id) => {
+    const file = at("library", id, "pack.json");
     fs.writeFileSync(file, `${JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), disabledOnSave: [name] }, null, 2)}\n`);
-    engine.skillSwitch(name, true, pack.id);
+    engine.skillSwitch(name, true, id);
+  };
+  // Of the agents' own skills only two of the Grok Build desktop app's are left on, and with Grok Build terminal gone nothing
+  // but their folders moves. One is copied from the pack, so one switch by name takes both. Returns the skills in the app's
+  // folder.
+  const onlyCursorSkills = () => {
+    fs.rmSync(homes.grok, { recursive: true });
+    const cursorSkills = path.join(homes.cursor, "skills");
+    skill(cursorSkills, "incident-report", "Writes up an incident from its timeline");
+    fs.cpSync(pack.skills.find((item) => item.name === "test-first")!.directory, path.join(cursorSkills, "test-first"), { recursive: true });
+    engine.scan();
+    // Disable installed:claude after homes.cursor exists, since Grok Build desktop also reads ~/.claude/skills.
+    engine.packSwitch("installed:claude", false);
+    return () => fs.readdirSync(cursorSkills).sort();
+  };
+  // Leaves a write of Daily's plugin that failed before it could put approvals.json back, with the yes for the hook on Stop
+  // taken back since: the next write owes a rebuild without that yes. What blocked the file is gone again.
+  const interruptWithdrawal = () => {
+    const plugin = at("generated", "marketplace", "plugins", "pd-daily"), ledger = at("approvals.json"), pending = at(".plugin-write.json");
+    const rename = fs.renameSync;
+    const blocked = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+      return rename(from, to);
+    });
+    assert.throws(() => withPluginWrites(homes.packdeck, () => {
+      const next = at("next-plugin"), empty = at("next-ledger.json");
+      fs.cpSync(plugin, next, { recursive: true });
+      replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
+      fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }));
+      replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
+      throw new Error("a later step failed");
+    }), /could not put back approvals\.json/);
+    engine.denyPart(part("Stop").id);
+    blocked.mock.restore();
+    assert.equal(fs.existsSync(pending), true);
+    return { plugin, pending };
   };
   // Every file below the scratch home with what it holds, or where it leads.
   const files = (folder = root, found = new Map<string, string>()) => {
@@ -83,5 +156,7 @@ export function hookedLibrary(t: TestContext) {
     }
     return found;
   };
-  return { root, engine, requests: createPanelRequests(engine), pack, homes, part, hook, switches, at, runs, saveCopy, files, claudeSettings, settingsRunStop };
+  // What the packdeck command needs to work on this library and nothing else.
+  const env: NodeJS.ProcessEnv = { ...process.env, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_AGENTS_SKILLS: at("..", "agents"), PACKDECK_GEMINI_SKILLS: at("..", "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
+  return { root, engine, requests: createPanelRequests(engine), pack, homes, env, part, hook, switches, at, runs, saveCopy, onlyCursorSkills, interruptWithdrawal, files, claudeSettings, settingsRunStop };
 }

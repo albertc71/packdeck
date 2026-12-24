@@ -39,7 +39,7 @@ import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./ha
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, SkillStaysOnError, switchRoutes } from "./quarantine.ts";
-import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
+import { readHookSource, readStashedHooks, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
@@ -63,7 +63,7 @@ import {
   type TerminalTestTarget,
   type TerminalTestTargetInfo,
 } from "./terminal-launch.ts";
-import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
+import { approvedNow, loadApprovals, readApprovals, saveApprovals, type Approval, type ApprovalsRead } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { couldNotRead, gateFrontMatter, lostWith, packParts, shownEntries, unlistedFolder, unreadFor, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
@@ -603,7 +603,7 @@ export function openEngine(options: EngineOptions) {
     return kind === "import" ? validateImport(options.home, id, value) : validateMix(options.home, options.homes.skillRoots, id, value, send);
   };
   // What a change set may name besides the built-in parts, read fresh for every check.
-  const pluginLibrary = (saved: ReturnType<typeof readSwitches> = { switches: loadSwitches(options.home) }, profiles = loadProfiles(options.home)): Library => {
+  const pluginLibrary = (saved: ReturnType<typeof readSwitches> = { switches: loadSwitches(options.home) }, profiles = loadProfiles(options.home), yeses = loadApprovals(options.home)): Library => {
     const quarantine = loadQuarantine(options.home);
     const { switches } = saved;
     const packs = loadPacks(options.home);
@@ -615,7 +615,7 @@ export function openEngine(options: EngineOptions) {
       heldNames: loadHeldNames(options.home, profiles),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
       switched: new Set(switches.filter((item) => !isSavedCopy(byId.get(item.packId), item.name)).map((item) => item.packId)),
-      approved: loadApprovals(options.home).reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
+      approved: yeses.reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
       offKnown: saved.error === undefined,
@@ -814,7 +814,7 @@ export function openEngine(options: EngineOptions) {
     notices: (files) => [
       ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
-      ...stillActive(options.home, undoneHomes(), loadApprovals(options.home)),
+      ...stillActive(options.home, undoneHomes(), readApprovals(options.home)),
     ],
   });
   const crewEnv = options.crewEnv ?? process.env;
@@ -867,6 +867,11 @@ export function openEngine(options: EngineOptions) {
   const copySwitch = (packs: PackRecord[]) => {
     const byId = new Map(packs.filter((pack) => pack.disabledOnSave?.length).map((pack) => [pack.id, pack]));
     return ({ packId, name }: SkillSwitch) => isSavedCopy(byId.get(packId), name);
+  };
+  // The records apply() stops on, for a step that moves folders before it applies.
+  const assertCanApply = () => {
+    loadState(options.home);
+    loadApprovals(options.home);
   };
   // apply() filters out absent agents, so a skill switch writes only found agents' settings and names only their reload
   // steps. A library switch is still kept for every reader, so an agent installed later gets it with its first profile switch.
@@ -1797,6 +1802,8 @@ export function openEngine(options: EngineOptions) {
       const profiles = loadProfiles(options.home);
       const packs = loadPacks(options.home);
       const switches = loadSwitches(options.home);
+      // Without the yeses, every hook and tool server that has one would be left out of the saved profile.
+      loadApprovals(options.home);
       const quarantine = loadQuarantine(options.home);
       const missing = absentAgents(homes);
       // Read-only scan: rootSkills inspects folders without writing pack.json or retiring inventories.
@@ -2227,8 +2234,9 @@ export function openEngine(options: EngineOptions) {
       checkPackSlot(options.home, packId, inventory);
       const target = path.resolve(packDir(options.home, packId));
       if (path.dirname(target) !== path.resolve(options.home, "library")) throw new PackdeckError("invalid library pack path");
-      if (ownSwitches.length) saveSwitches(options.home, switches.filter((item) => item.packId !== packId));
+      // Read before the first write, so a damaged record leaves the pack and its switches as they are.
       const standing = loadApprovals(options.home);
+      if (ownSwitches.length) saveSwitches(options.home, switches.filter((item) => item.packId !== packId));
       const approvals = standing.filter((approval) => approval.packId !== packId);
       const effects: string[] = [];
       if (approvals.length !== standing.length) {
@@ -2317,8 +2325,8 @@ export function openEngine(options: EngineOptions) {
       const libraryOff = libraryPacks.flatMap((p) =>
         p.skills.filter((s) => !s.system).map((s) => ({ name: s.name, packId: p.id, enabled: false })),
       );
-      // The library half cannot be written without this file, and by then the installed half has moved its folders.
-      if (libraryOff.length > 0) loadState(options.home);
+      // The library half cannot be written without these files, and by then the installed half has moved its folders.
+      if (libraryOff.length > 0) assertCanApply();
       const lookup = switchLookup();
       const inventory = lookup.inventory();
       const installedItems = inventory
@@ -2377,8 +2385,8 @@ export function openEngine(options: EngineOptions) {
       const libraryTargets = skills.filter((skill) => !skill.packId.startsWith("installed:"));
       if (libraryTargets.length) {
         libraryReaders();
-        // As in allPacksOff: the installed half moves folders before the library half needs this file.
-        loadState(options.home);
+        // As in allPacksOff: the installed half moves folders before the library half needs these files.
+        assertCanApply();
       }
       const items = installedTargets.map((skill) => ({
         packId: skill.packId,
@@ -2497,8 +2505,8 @@ export function openEngine(options: EngineOptions) {
       const staysOn = new Map<string, { name: string; why: string; readers: HarnessId[] }>();
       let leftOn: string[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
-      // Settings cannot be written without this file, so a damaged one stops the switch before any folder is moved.
-      if (configOps.length > 0) loadState(options.home);
+      // Settings cannot be written without these files, so a damaged one stops the switch before any folder is moved.
+      if (configOps.length > 0) assertCanApply();
       let rescanned = false;
       try {
         for (const op of quarantineOps) {
@@ -2847,6 +2855,8 @@ export function openEngine(options: EngineOptions) {
       const { error: stateError } = readState(options.home);
       const held = loadHeldNames(options.home, profiles);
       const packs = held.length > 0 ? loadPacks(options.home) : [];
+      const { error: approvalsError } = readApprovals(options.home);
+      const { error: stashedHooksError } = readStashedHooks(options.home);
       return {
         profiles,
         ...(profilesError ? { profilesError } : {}),
@@ -2856,6 +2866,8 @@ export function openEngine(options: EngineOptions) {
         switches,
         ...(switchesError ? { switchesError } : {}),
         ...(stateError ? { stateError } : {}),
+        ...(approvalsError ? { approvalsError } : {}),
+        ...(stashedHooksError ? { stashedHooksError } : {}),
         tags: loadTags(options.home),
         singleSkillSwitch: settings.singleSkillSwitch,
         ...(settings.packUpdates ? { packUpdates: settings.packUpdates } : {}),
@@ -2955,9 +2967,10 @@ export function openEngine(options: EngineOptions) {
     },
     setPackageRunners(enabled: boolean): (ApplyReport | { effects: string[] }) & { packageRunners: "on" | "off" } {
       const next = enabled === true ? "on" : "off";
+      // Switched off, the setting takes yeses back, so their record is read before it is saved.
+      const approvals = next === "off" ? loadApprovals(options.home) : [];
       saveSettings(options.home, { ...loadSettings(options.home), packageRunners: next });
       if (next === "on") return { packageRunners: next, effects: [] };
-      const approvals = loadApprovals(options.home);
       const runnerPartIds = new Set<string>();
       for (const pack of loadPacks(options.home)) {
         for (const rootParts of packParts(packFilesRoot(options.home, pack.id), pack, undefined, { allowPackageRunners: false })) {
@@ -3246,7 +3259,7 @@ export function openEngine(options: EngineOptions) {
         chosen = packs.filter((pack) => candidatePackIds.has(pack.id));
         profileFilter = { wholePackIds, selectedHookIds, selectedMcpIds, selectedAgents, selectedCommands, members: profile.members };
       }
-      const approvals = loadApprovals(options.home);
+      const approvals = readApprovals(options.home);
       const inventory: Inventory = new Map();
       const audited = activeCopies(options.home, options.homes, approvals, inventory);
       const active = audited.filter((item) => !item.kept);
@@ -3354,7 +3367,7 @@ export function openEngine(options: EngineOptions) {
     // the settings and plugins; a failure in any step after the settings and plugins keeps their notices beside it.
     // The plugin list and its change sets. Reading and checking take no lock; apply and undo run in the locked wrappers below.
     plugins: {
-      list: () => listAll(options.home, pluginLibrary(readSwitches(options.home), readProfiles(options.home).profiles)),
+      list: () => listAll(options.home, pluginLibrary(readSwitches(options.home), readProfiles(options.home).profiles, readApprovals(options.home).approvals)),
       prepare: (set: unknown) => prepareLogos(parseChangeSet(set), options.network),
       check: (set: unknown) => {
         refreshAgents();
@@ -3438,7 +3451,7 @@ export function openEngine(options: EngineOptions) {
         // from; otherwise the cleanup above stands and the rest is said to be undone. The check runs once the switched-off
         // profiles are written aside, just before they replace the file, so only an edit landing between that read and
         // the replacement itself can still be lost.
-        const partial = (why: string) => new PackdeckError(`every yes for hooks and tool servers was taken back, but Restore did not switch the profiles off or put quarantined folders back: ${why}`);
+        const partial = (why: string) => new PackdeckError(`${cleaned.yeses} Restore did not switch the profiles off or put quarantined folders back: ${why}`);
         saveProfiles(options.home, profiles.map((profile) => ({ ...profile, on: false })), () => {
           // The file itself is compared, not what it reads as, so a profiles file removed since is not written back.
           let now: string | null;
@@ -3520,10 +3533,10 @@ export function openEngine(options: EngineOptions) {
   });
   const switchesWithoutPreview = (name: string, exclusive: boolean): boolean => {
     try {
-      const { profiles, clashes: active, singleSkillSwitch } = engine.status();
+      const { profiles, clashes: active, singleSkillSwitch, approvalsError } = engine.status();
       const { partSummaries, stashError } = engine.mcpSnapshot();
       const quiet = (profile: Profile | undefined) => {
-        return profile !== undefined && !declaresParts(profile) && !needsPreview({ confirmed: previewedUnchanged(options.home, profile.name, options.homes, options.allowRoots), profile, clashes: active, parts: partSummaries, partsUnknown: stashError !== undefined, singleSkillSwitch, exclusive });
+        return profile !== undefined && !declaresParts(profile) && !needsPreview({ confirmed: previewedUnchanged(options.home, profile.name, options.homes, options.allowRoots), profile, clashes: active, parts: partSummaries, partsUnknown: stashError !== undefined || approvalsError !== undefined, singleSkillSwitch, exclusive });
       };
       return quiet(profiles.find((profile) => profile.name === name))
         && (!exclusive || profiles.every((other) => other.name === name || !other.on || quiet(other)));
@@ -3620,7 +3633,11 @@ export function openEngine(options: EngineOptions) {
       recordDirectReceipt(options.home, "skill", action, report.effects, "Toggle those skills back, or use Restore agent settings.");
       return report;
     }),
-    installed: (...args: Parameters<typeof engine.installed>) => locked(() => engine.installed(...args)),
+    // The window needs this list whatever approvals.json holds, and names the file itself, so an interrupted write that needs
+    // the yeses is left for a later request instead of refusing the list.
+    installed: (...args: Parameters<typeof engine.installed>) => locked(() => engine.installed(...args), (error) => {
+      if (readApprovals(options.home).error === undefined) throw error;
+    }),
     toggleInstalledSkill: (...args: Parameters<typeof engine.toggleInstalledSkill>) => locked(() => {
       const report = engine.toggleInstalledSkill(...args);
       const [input] = args;
@@ -4158,11 +4175,11 @@ function setProfile(options: EngineOptions, name: string, on: boolean, checkedHo
   return report;
 }
 
-function describePart(part: ExecPart, approvals: Approval[], active: { id: string; where: string; claude?: true }[], native: { agent: string; pluginId: string }[], summary = false) {
+function describePart(part: ExecPart, { approvals, error: approvalsError }: ApprovalsRead, active: { id: string; where: string; claude?: true }[], native: { agent: string; pluginId: string }[], summary = false) {
   const agreed = approvals.some((approval) => approval.id === part.id);
   const { activeIn, oldCopies } = placesOf(active, part.id);
   // A copy an agent still loads outranks every other state: the part can run there whatever else this says.
-  const status = activeIn.length > 0 ? "still-active" : part.refused ? "refused" : approvedNow(approvals, part) ? "allowed" : agreed ? "changed" : "needs-yes";
+  const status = activeIn.length > 0 ? "still-active" : part.refused ? "refused" : approvalsError !== undefined ? "unread" : approvedNow(approvals, part) ? "allowed" : agreed ? "changed" : "needs-yes";
   return {
     id: part.id,
     kind: part.kind,

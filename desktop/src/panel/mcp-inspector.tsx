@@ -28,6 +28,7 @@ import { Input } from "@/components/ui/input"
 
 import {
   ACTIVE_UNKNOWN,
+  APPROVAL_UNREAD,
   canAddMcpToProfile,
   canApproveMcp,
   canDenyMcp,
@@ -204,6 +205,8 @@ export function McpInspector({ mcpId }: { mcpId: string }) {
                       <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />Changed · re-approve</Badge>
                     ) : mcp.approvalStatus === "still-active" ? (
                       <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />Still active</Badge>
+                    ) : mcp.approvalStatus === "unread" ? (
+                      <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />{APPROVAL_UNREAD}</Badge>
                     ) : (
                       <Badge variant="warning" className="gap-1"><ShieldAlertIcon className="size-3" />Needs approval</Badge>
                     )}

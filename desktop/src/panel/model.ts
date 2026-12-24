@@ -32,7 +32,7 @@ export type PartItem = {
   host?: string
   files?: string[]
   hash?: string
-  status?: "needs-yes" | "allowed" | "changed" | "refused" | "still-active" | "kept"
+  status?: "needs-yes" | "unread" | "allowed" | "changed" | "refused" | "still-active" | "kept"
   refused?: string
   activeIn?: string[]
   oldCopies?: string[]
@@ -119,6 +119,10 @@ export type Snapshot = {
   switches: Array<{ packId: string; name: string; enabled: boolean; harness?: HarnessId; relativePath?: string }>
   // Why switches is empty although Packdeck's file of saved switches is there: the file could not be read as a list.
   switchesError?: string
+  // Packdeck's record of your yeses could not be read, so each hook and tool server it covers has the status "unread".
+  approvalsError?: string
+  // Packdeck's record of the hooks it switched off could not be read, so those hooks are missing from hooks.
+  stashedHooksError?: string
   tags?: Record<string, string[]>
   clashes: Clash[]
   singleSkillSwitch?: "on" | "off"
