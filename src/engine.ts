@@ -31,7 +31,7 @@ import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
-import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
@@ -80,6 +80,7 @@ import {
   retireInventory,
   assertCanAdd,
   assertUniqueNames,
+  availableMembers,
   ensureHome,
   fileStep,
   goneHeldNames,
@@ -2779,8 +2780,14 @@ export function openEngine(options: EngineOptions) {
       const profileSkillsRead = new Map<string, string>();
       for (const profile of skills.size ? loadProfiles(options.home).filter((profile) => profile.on) : []) {
         let members;
-        try { members = librarySkills(profile, packs); } catch { continue; } // A stale profile cannot identify its published copy.
+        // The skill the profile's plugin has under each name: the first it holds that can be read.
+        const first = new Map<string, SkillRecord>();
+        try {
+          members = librarySkills(profile, packs);
+          for (const skill of profileSkills(availableMembers(profile, packs, true), packs)) if (!skill.unreadable && !first.has(skillNameKey(skill.name))) first.set(skillNameKey(skill.name), skill);
+        } catch { continue; } // A stale profile cannot identify its published copy.
         for (const skill of members) {
+          if (first.get(skillNameKey(skill.name)) !== skill) continue;
           const winner = skills.get(skillLinkName(skill.name));
           if (winner?.plugin?.id === `${pluginSlug(profile.name)}@packdeck`) profileSkillsRead.set(`${skill.packId}:${skill.relativePath ?? skill.name}`, profile.name);
         }

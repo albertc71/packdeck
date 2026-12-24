@@ -1612,7 +1612,7 @@ export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord)
     // back. A profile that is off may name packs this computer never had, so what it lacks from the library takes no name.
     const lost = profile.on ? lostMembers(profile, packs) : [];
     const { present, gone } = heldSkills({ ...profile, members: profile.members.filter((member) => !lost.includes(member)) }, packs, held, !profile.on, profile);
-    const kept = lost.flatMap((member) => (member.skillName === undefined ? [] : [{ name: member.skillName }]));
+    const kept = lost.flatMap((member) => (member.skillName === undefined ? [] : [{ name: member.skillName, packId: member.packId }]));
     assertUniqueNames([...present, ...gone, ...kept], profile.name);
   }
 }
@@ -1704,20 +1704,26 @@ function sameSkillText(skills: SkillRecord[], boundary?: string): boolean {
   return files.every((file) => fs.readFileSync(file, "utf8") === text);
 }
 
+export type NamedSkill = Pick<SkillRecord, "name" | "packId"> & Partial<Pick<SkillRecord, "directory">> & { folder?: string };
+
+// Where a skill is from, for a line that also names another of its name. An installed folder's pack id is no name the
+// person gave it, and one pack can hold both, so in those cases the line gives the skill's folder too.
+export function skillPlace(skill: NamedSkill, other: NamedSkill): string {
+  return skill.directory && (skill.packId.startsWith("installed:") || skill.packId === other.packId) ? `${skill.packId} (${skill.directory})` : skill.packId;
+}
+
 // folder is set on a gone name kept for a whole folder. The profile lists no such skill, so the refusal says where the
 // name comes from and how to free it.
-export function assertUniqueNames(skills: (Pick<SkillRecord, "name"> & { folder?: string })[], profileName: string): void {
-  const seen = new Map<string, (typeof skills)[number]>();
+export function assertUniqueNames(skills: NamedSkill[], profileName: string): void {
+  const seen = new Map<string, NamedSkill>();
   for (const skill of skills) {
     const link = skillLinkName(skill.name);
     const earlier = seen.get(link);
     if (earlier !== undefined) {
-      const named = earlier.name === skill.name ? skill.name : link;
+      const holds = earlier.name === skill.name ? `a skill named ${skill.name}` : `${earlier.name}, which links as ${link}`;
       const kept = skill.folder !== undefined ? skill : earlier.folder !== undefined ? earlier : undefined;
       throw new PackdeckError(
-        (earlier.name === skill.name
-          ? `${profileName} already holds a skill named ${named}`
-          : `${profileName} already holds ${earlier.name}, which links as ${link}`)
+        `${profileName} already holds ${holds}, from ${skillPlace(earlier, skill)}; the other is from ${skillPlace(skill, earlier)}`
         + (kept ? `. ${kept.name} is gone from ${kept.folder}, which ${profileName} holds whole; remove ${kept.name} from ${profileName} to free the name` : ""),
       );
     }

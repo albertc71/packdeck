@@ -780,7 +780,7 @@ test("a skill gone from a folder a profile holds whole keeps its name there unti
   engine.scan();
   const kept = () => engine.status().goneNames.map(({ profile, name }) => `${profile}: ${name}`).sort();
   const refused = (profile: string) => ({
-    message: `${profile} already holds a skill named release-notes. release-notes is gone from ${claude}, which ${profile} holds whole; remove release-notes from ${profile} to free the name`,
+    message: `${profile} already holds a skill named release-notes, from installed:claude; the other is from notes. release-notes is gone from ${claude}, which ${profile} holds whole; remove release-notes from ${profile} to free the name`,
   });
   assert.deepEqual(kept(), []);
 
@@ -945,7 +945,8 @@ test("a skill moved between the folders a profile holds takes one name, so a los
     for (const name of ["release-notes", "deploy-checks"]) {
       const brought = path.join(handbook, "skills", name);
       skill(brought, name);
-      assert.throws(() => engine.add(handbook), { message: `Daily already holds a skill named ${name}` }, `held by name: ${byName}`);
+      const place = name === "release-notes" ? (byName ? "installed:claude" : `installed:claude (${path.join(claude, "release-notes")})`) : packId;
+      assert.throws(() => engine.add(handbook), { message: `Daily already holds a skill named ${name}, from ${place}; the other is from handbook` }, `held by name: ${byName}`);
       fs.rmSync(brought, { recursive: true });
     }
     engine.add(handbook);

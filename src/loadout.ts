@@ -113,6 +113,8 @@ export interface RawLoadoutEntry {
   textFile?: string;
   rootId: string;
   precedenceRank: number;
+  // For a skill of a profile, its place among the skills the profile holds.
+  profileOrder?: number;
   eligible: boolean;
   ineligibleResolution?: "disabled" | "needs-approval" | "refused";
   statusDetail?: string;
@@ -375,6 +377,7 @@ function compareRawCandidates(a: RawLoadoutEntry, b: RawLoadoutEntry): number {
     a.precedenceRank - b.precedenceRank ||
     SCOPE_ORDER[a.scope] - SCOPE_ORDER[b.scope] ||
     cmpCode(a.rootId, b.rootId) ||
+    (a.profileOrder ?? 0) - (b.profileOrder ?? 0) ||
     cmpCode(a.sourcePath, b.sourcePath) ||
     cmpCode(a.id, b.id)
   );
@@ -387,6 +390,7 @@ function compareRawCandidates(a: RawLoadoutEntry, b: RawLoadoutEntry): number {
 //   A profile copy sharing a name with a non-profile winner is shadowed only when content matches
 //   (dedupe omits identical copies); different-content profile copies both load as duplicate.
 // - An agent that loads every copy has no shadowed skills: each folder in a different place loads.
+// - Of the skills of one name in one profile, only the first that would load does: apply.ts leaves the others out.
 export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): LoadoutEntry[] {
   const byKey = new Map<string, RawLoadoutEntry[]>();
   for (const item of rawEntries) {
@@ -404,6 +408,8 @@ export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): L
     if (winner) {
       resolved.push(toResolvedEntry(winner, "active", true));
       const loadedPlaces = new Set([winner.loadsBeside]);
+      const fromProfile = new Map<string, RawLoadoutEntry>();
+      if (winner.profileOrder !== undefined) fromProfile.set(winner.rootId, winner);
       for (let i = 1; i < eligible.length; i++) {
         const candidate = eligible[i];
         if (candidate.loadsBeside !== undefined) {
@@ -422,6 +428,17 @@ export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): L
           }
           continue;
         }
+        const first = candidate.profileOrder === undefined ? undefined : fromProfile.get(candidate.rootId);
+        if (first) {
+          resolved.push(
+            toResolvedEntry(candidate, "shadowed", false, {
+              winnerId: first.id,
+              shadowedBy: first.sourceLabel,
+              winnerReason: `Left out of the profile; ${first.sourceLabel} already has that name`,
+            }),
+          );
+          continue;
+        }
         if (winner.kind === "hook") {
           resolved.push(
             toResolvedEntry(candidate, "duplicate", true, {
@@ -438,6 +455,7 @@ export function resolveLoadoutEntries(rawEntries: readonly RawLoadoutEntry[]): L
           Boolean(candidate.contentHash && winner.contentHash && candidate.contentHash !== winner.contentHash);
 
         if (candidate.precedenceRank === winner.precedenceRank || profileVsNonProfileDiffers) {
+          if (candidate.profileOrder !== undefined) fromProfile.set(candidate.rootId, candidate);
           resolved.push(
             toResolvedEntry(candidate, "duplicate", true, {
               winnerId: winner.id,
@@ -1280,6 +1298,7 @@ function buildProfileEntriesForHarness(
         ...(skill.textFile ? { textFile: skill.textFile } : {}),
         rootId: `profile:${profile.name}`,
         precedenceRank: 40,
+        profileOrder: listedSkillDirs.size,
         eligible: !heldBack,
         ...(heldBack ? { ineligibleResolution: "disabled" as const, statusDetail: heldBack } : {}),
         contentHash: costs.contentHash,
