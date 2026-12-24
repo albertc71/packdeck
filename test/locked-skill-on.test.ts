@@ -1,5 +1,5 @@
-// Intent: a report that Cursor's skill suite, which holds the skill suite/lint, showed as off in the Skills list while
-// Cursor loaded it, and that Save current setup left it out without naming it. A skill its agent loads must read as on
+// Intent: a report that the Grok Build desktop app's skill suite, which holds the skill suite/lint, showed as off in the Skills list while
+// the app loaded it, and that Save current setup left it out without naming it. A skill its agent loads must read as on
 // whatever keeps Packdeck from switching it, and saving the current setup must keep it or name it as left out.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -7,6 +7,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { packSwitchState } from "../desktop/src/panel/hub-shared.ts";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 import type { HarnessId } from "../src/types.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
@@ -55,9 +56,9 @@ const layouts: Array<{ what: string; make: (skills: string, team: string) => Lis
 // can only have its folder moved.
 const places: Array<{ root: string; settings: HarnessId[]; folders: HarnessId[] }> = [
   { root: "cursor", settings: ["grok"], folders: ["cursor"] },
-  { root: "claude", settings: ["claude", "grok"], folders: ["kimi"] },
-  { root: "agents", settings: ["codex", "grok"], folders: ["kimi"] },
-  { root: "grok", settings: ["grok"], folders: [] },
+  { root: "claude", settings: ["claude", "grok"], folders: ["cursor", "kimi"] },
+  { root: "agents", settings: ["codex", "grok"], folders: ["cursor", "kimi"] },
+  { root: "grok", settings: ["grok"], folders: ["cursor"] },
 ];
 
 function lay(t: TestContext, place: typeof places[number], layout: typeof layouts[number]) {
@@ -153,11 +154,11 @@ test("a skill no switch reaches is drawn as its agents load it, and its inspecto
   nav("installed");
   await until("the skills are listed", () => card("agents:suite"));
 
-  const nested = "Contains nested skills; cannot quarantine", grokOff = "Disabled in Grok config.toml";
+  const nested = "Contains nested skills; cannot quarantine", grokOff = "Disabled in ~/.grok/config.toml";
   const locked: Array<[key: string, on: string, reasons: string[]]> = [
     ["agents:suite", "true", [nested]],
     ["agents:house-style", "true", ["Targeted by linked skill (installed:grok:house-style)"]],
-    ["agents:review", "true", [`Grok: ${grokOff}`, `Kimi: ${nested}`]],
+    ["agents:review", "true", [`${agentName("grok")}: ${grokOff}`, `Kimi: ${nested}`]],
     ["grok:deploy", "false", [grokOff]],
   ];
   for (const [key, on, reasons] of locked) {
