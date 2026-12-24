@@ -820,15 +820,18 @@ function usePanelState() {
   const commands = React.useMemo(() => state.data?.commands ?? [], [state.data?.commands])
   const parts = state.parts
   const partsError = state.partsError
-  // The Library's notices name each file and folder it could not read, so the duplicate check's warning is not a second one,
-  // and a closed folder's name covers what is in it.
+  // The Library's notices name each file and folder it could not read, and the notice above every screen names a damaged
+  // switches.json, so the duplicate check's warning is not a second one. A closed folder's name covers what is in it.
   const unopened = state.data?.unopenedFolders
+  const switchesError = state.data?.switchesError
   const dedupe = React.useMemo(() => {
     const found = state.data?.dedupe
     const unread = [...installed.filter((skill) => skill.unreadable).map(skillFile), ...(unopened ?? []).map((folder) => folder.path)]
     const covers = (name: string, path: string) => path === name || path.startsWith(name + (name.includes("\\") ? "\\" : "/"))
-    return found && unread.length ? { ...found, warnings: found.warnings.filter(({ path }) => !path || !unread.some((name) => covers(name, path))) } : found
-  }, [state.data?.dedupe, installed, unopened])
+    return found && (unread.length || switchesError)
+      ? { ...found, warnings: found.warnings.filter(({ path, message }) => !(path && unread.some((name) => covers(name, path))) && !(switchesError && message === switchesError)) }
+      : found
+  }, [state.data?.dedupe, installed, unopened, switchesError])
   const getCatalog = React.useMemo(() => {
     let catalog: CatalogSkill[] | undefined
     return () => catalog ??= buildCatalogSkills(packs, installed, enabled, tags, labels, crew, profiles)
