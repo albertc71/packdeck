@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes, resolveHarnessHomes } from "../src/paths.ts";
 import { installStandIns } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -190,7 +191,7 @@ test("a subagent's switch says a profile still gives it only when an agent gets 
   assert.ok(taken.some((line) => line.startsWith("Daily: left out the subagent reviewer.md from installed:codex")), taken.join("\n"));
   assert.deepEqual([published("pd-daily"), still(taken)], [[PLANNER, REVIEWER], []]);
 
-  // Grok Build gets it too once it is here, but not from a plugin folder of the person's own under the profile's name.
+  // The Grok Build terminal gets it too once it is here, but not from a plugin folder of the person's own under the profile's name.
   const theirs = path.join(homes.grok, "plugins", "pd-daily");
   fs.mkdirSync(theirs, { recursive: true });
   fs.writeFileSync(path.join(theirs, "notes.md"), "My own notes\n");
@@ -198,7 +199,7 @@ test("a subagent's switch says a profile still gives it only when an agent gets 
   assert.deepEqual(still(engine.toggleAgent(ids.planner, false).effects), line("Claude Code"));
   engine.toggleAgent(ids.planner, true);
   fs.rmSync(theirs, { recursive: true });
-  assert.deepEqual(still(engine.toggleAgent(ids.planner, false).effects), line("Claude Code and Grok Build"));
+  assert.deepEqual(still(engine.toggleAgent(ids.planner, false).effects), line(`Claude Code and ${agentName("grok")}`));
   engine.toggleAgent(ids.planner, true);
 
   // Codex, the only agent left here, loads no plugin's subagents.

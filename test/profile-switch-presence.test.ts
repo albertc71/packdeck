@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
-import { HARNESSES, reloadLine } from "../src/harness-registry.ts";
+import { agentName, HARNESSES, reloadLine } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder } from "./scratch-folder.ts";
@@ -97,7 +97,7 @@ test("editing members of an active profile, toggling single-skill-switch and res
 
   commands.length = 0;
   const single = engine.setSingleSkillSwitch(true);
-  assert.ok(!single.effects.some((line) => line.startsWith("Codex:") || line.startsWith("Antigravity:") || line.startsWith("Grok Build:")));
+  assert.ok(!single.effects.some((line) => line.startsWith("Codex:") || line.startsWith("Antigravity:") || line.startsWith(`${agentName("grok")}:`)));
   assert.deepEqual([...new Set(commands)], ["claude"]);
 
   for (const missing of [homes.codex, homes.gemini, homes.grok, homes.pi!]) {

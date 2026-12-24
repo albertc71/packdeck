@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { agentName } from "../src/harness-registry.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { setup } from "./panel-setup.ts";
 
@@ -38,7 +39,7 @@ test("Disable switches the picked library skill off and names each installed one
 
   const said = doc.querySelector("#messages")!.textContent!;
   assert.ok(!doc.querySelector("#messages .error"), said);
-  assert.equal(said.split(`changelog stays on for Cursor: ${taken} already exists`).length, 2, said);
+  assert.equal(said.split(`changelog stays on for ${agentName("cursor")}: ${taken} already exists`).length, 2, said);
   assert.equal(said.split(`Packdeck could not read ${unreadable} (`).length, 2, said);
   assert.deepEqual(service.status().switches.map(({ packId, name, enabled }) => ({ packId, name, enabled })), [{ packId: "matt", name: "tdd", enabled: false }]);
   const shown = (key: string) => card(key)!.querySelector('[role="switch"]')!.getAttribute("aria-checked");

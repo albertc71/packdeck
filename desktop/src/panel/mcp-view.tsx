@@ -27,6 +27,7 @@ import {
   mcpStatusLabel,
   mcpTagKey,
 } from "./hub-shared"
+import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type McpServerRecord } from "./model"
 import { usePanel, type McpSourceFilter, type McpStatusFilter, type McpTransportFilter } from "./panel-state"
 import { PanelSwitch } from "./parts"
@@ -111,6 +112,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
       ...(mcp.envKeys ?? []),
       ...(mcp.headerKeys ?? []),
       ...mcp.harnesses,
+      ...oldAgentNames(mcp.harnesses),
       ...mcp.harnesses.map((h) => labels[h] ?? h),
       ...mcpTags,
     ].join(" ").toLowerCase()
@@ -324,7 +326,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
               <EmptyDescription>
                 {active
                   ? "Adjust your search or filters to see installed or library MCP servers."
-                  : "Packdeck scans Claude, Codex, Grok Build, Cursor, Antigravity, Gemini CLI, OpenCode, Copilot, and Pi configs plus library packs without running any server."}
+                  : `Packdeck scans Claude, Codex, ${agentName("grok")}, ${agentName("cursor")}, Antigravity, Gemini CLI, OpenCode, Copilot, and Pi configs plus library packs without running any server.`}
               </EmptyDescription>
             </EmptyHeader>
             {active ? <ClearFilters onClear={clear} /> : null}

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { type TestContext } from "node:test";
+import { agentName } from "../src/harness-registry.ts";
 import { engineFromEnv, openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
@@ -51,7 +52,7 @@ test("a plugins folder that is a link into another folder Packdeck writes to is 
   fs.symlinkSync(target, path.join(homes.grok, "plugins"), process.platform === "win32" ? "junction" : "dir");
   const report = engine.on(profile);
   assert.deepEqual(fs.readdirSync(target), []);
-  assert.match(report.effects.join("\n"), /outside Grok Build's own folder/);
+  assert.match(report.effects.join("\n"), new RegExp(`outside ${agentName("grok")}'s own folder`));
 });
 
 test("when the settings cannot be written, the plugin folder a switch replaced comes back as it was", (t) => {

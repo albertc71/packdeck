@@ -1,7 +1,7 @@
 # Vision
 
 `Packdeck` exists so that a person can switch the skills and plugins of their AI coding agents on and off together, and put every change back exactly.
-It serves someone who runs several coding agents on one computer, such as Claude Code, Codex, Grok Build, Pi or Cursor.
+It serves someone who runs several coding agents on one computer, such as Claude Code, Codex, Pi or Grok Build.
 It turns their skill folders and settings into profiles, and it keeps a record of every change it made.
 It owns exactly one thing: switching agent skills and plugins on one computer, and taking those switches back.
 
@@ -10,7 +10,7 @@ It owns exactly one thing: switching agent skills and plugins on one computer, a
 Packdeck edits only the entries it added to an agent's settings, except that, through a switch plugin, it can change an existing entry after Apply and records what it wrote; Packdeck reads a settings file again just before it writes.
 A file or folder that someone edited by hand is left as it is and named, never overwritten or removed.
 Packdeck does not edit the text of a skill file a person already has; where an agent has no settings switch, it moves the whole folder to quarantine and records the move.
-For Cursor, Packdeck switches a skill through Cursor's own settings file, under the same ownership rule.
+The Grok Build desktop app, formerly Cursor, has no settings switch for a single skill, so Packdeck moves the skill's folder, under the same ownership rule.
 Packdeck removes a duplicate skill copy only after it shows that copy to the person, and never silently.
 Restore puts back the exact bytes of a settings file that held nothing else, and it undoes only Packdeck's own items.
 

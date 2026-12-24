@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { agentName } from "../src/harness-registry.ts";
 import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -232,7 +233,7 @@ test("Sidebar and Settings render offline SVG icons for Copilot, Kimi, OpenCode,
   assert.match(doc.querySelector('[data-sidebar-agent="kimi"]')!.textContent!, /\.agents/);
   assert.match(doc.querySelector('[data-sidebar-agent="opencode"]')!.textContent!, /\.agents/);
 
-  // Settings Agents panel shows Detected vs Not detected (Cursor absent), plain-English switching explanations, .agents shared, and hides Infinitary badges while crew plugin is off
+  // Settings Agents panel shows Detected vs Not detected (the Grok Build desktop app absent), plain-English switching explanations, .agents shared, and hides Infinitary badges while crew plugin is off
   nav("settings");
   const agentsPanel = doc.querySelector('[data-testid="settings-agents-panel"]')!;
   assert.ok(agentsPanel);
@@ -254,7 +255,7 @@ test("Sidebar and Settings render offline SVG icons for Copilot, Kimi, OpenCode,
   assert.match(agyRow.textContent!, /\.agents shared/);
 
   // Switch Grok deduplication mode in Settings and verify persistence
-  const grokSelect = doc.querySelector<HTMLSelectElement>('select[aria-label="Grok deduplication mode"]')!;
+  const grokSelect = doc.querySelector<HTMLSelectElement>(`select[aria-label="${agentName("grok")} deduplication mode"]`)!;
   assert.equal(grokSelect.value, "smart-omission");
   selectOption(grokSelect, "disable-compat");
   await idle();

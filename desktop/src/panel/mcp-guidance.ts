@@ -1,5 +1,6 @@
 // Pure, side-effect-free MCP connection troubleshooting guidance for the MCP Inspector.
 // Never launches an agent, probes endpoints, reads credentials, persists results, or infers live status.
+import { agentName } from "../../../src/harness-registry.ts"
 import type { HarnessId, McpServerRecord, McpTransportKind } from "../../../src/types.ts"
 import { mcpForAgent } from "./hub-shared.ts"
 
@@ -57,12 +58,12 @@ const DEFAULT_AGENT_LABELS: Partial<Record<HarnessId, string>> = {
   claude: "Claude Code",
   codex: "Codex",
   antigravity: "Antigravity",
-  grok: "Grok Build",
+  grok: agentName("grok"),
   pi: "Pi",
   copilot: "GitHub Copilot CLI",
   kimi: "Kimi Code CLI",
   opencode: "OpenCode",
-  cursor: "Cursor",
+  cursor: agentName("cursor"),
   custom: "Custom folders",
 }
 

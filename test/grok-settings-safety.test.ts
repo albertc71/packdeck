@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { agentName } from "../src/harness-registry.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 
@@ -24,7 +25,7 @@ test("Grok settings are edited in place, keeping the person's layout and CRLF, a
     engine.addToProfile("Daily mix", pack.id, skill);
     const report = engine.on("Daily mix");
     // The desktop panel reads this line by its agent name and prefix (report in desktop/src/panel/model.ts).
-    assert.match(report.effects.join("\n"), /^Grok Build: start a new session/m);
+    assert.match(report.effects.join("\n"), new RegExp(`^${agentName("grok")}: start a new session`, "m"));
     assert.equal(fs.readFileSync(config, "utf8"), original.replace("[plugins]\r\n", '[plugins]\r\nenabled = ["pd-daily-mix"]\r\n'));
     engine.off("Daily mix");
     engine.skillSwitch(skill, false, pack.id);

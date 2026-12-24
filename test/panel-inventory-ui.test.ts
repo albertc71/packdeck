@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { setup, waitForDom } from "./panel-setup.ts";
+import { agentName } from "../src/harness-registry.ts";
 
 test("Third-party plugins and Instructions tabs render read-only data, drift diffs, and palette links", async (t) => {
   const secret = "TOP_SECRET_UI_SENTINEL_12345";
@@ -41,7 +42,7 @@ test("Third-party plugins and Instructions tabs render read-only data, drift dif
         JSON.stringify({ version: 2, plugins: { "ui-helper@acme": [{ scope: "user", installPath: pluginDir, version: "1.5.0" }] } }),
       );
 
-      // Instruction files & drifted copies + .cursor/rules/*.mdc credited to Grok Build
+      // Instruction files & drifted copies + .cursor/rules/*.mdc credited to the terminal version of Grok Build
       fs.writeFileSync(path.join(homes.claude, "CLAUDE.md"), "# Rules\nAlways test.\nUse strict types.\n");
       fs.writeFileSync(path.join(homes.codex, "AGENTS.md"), "# Rules\nAlways test.\nUse loose types.\n");
       fs.mkdirSync(path.join(homes.cursor, "rules"), { recursive: true });
@@ -78,7 +79,7 @@ test("Third-party plugins and Instructions tabs render read-only data, drift dif
   await waitForDom(doc, "CLAUDE.md row", () => doc.querySelector('[data-instruction-file="global:claude:CLAUDE.md"]'));
   const cursorRow = doc.querySelector('[data-instruction-file="rule:cursor:style.mdc"]');
   assert.ok(cursorRow, ".cursor/rules/style.mdc row missing");
-  assert.match(cursorRow.textContent ?? "", /Grok Build/);
+  assert.match(cursorRow.textContent ?? "", new RegExp(agentName("grok")));
   assert.match(cursorRow.textContent ?? "", /alwaysApply: true/);
 
   await waitForDom(
