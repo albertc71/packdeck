@@ -340,6 +340,7 @@ test("a switch asked for only in a closed folder, or only for its agent, names t
       "a skill in it": () => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: false }),
       "skills in it, several at once": () => engine.toggleInstalledMany({ names: ["code-review"], pack: "installed:claude", enabled: false }),
       "skills in it by name, several at once": () => engine.toggleInstalledMany({ names: ["code-review"], enabled: false }),
+      "a skill in it, selected in the app": () => engine.toggleInstalledMany({ items: [{ packId: "installed:claude", relativePath: "code-review" }], enabled: false }),
       "another skill for its agent by name": () => engine.skillSwitch("house-style", false, undefined, { harness: "claude" }),
       "another skill for its agent": () => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", harness: "claude", enabled: false }),
     })) assert.throws(ask, (error: Error) => error.message.includes(`could not open ${at} (EACCES)`), name);
