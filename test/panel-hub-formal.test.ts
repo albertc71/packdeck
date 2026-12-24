@@ -255,9 +255,9 @@ test("bounded check: Hook Test Run gate holds across all 384 state combinations 
   assert.equal(canRunHookTest(scratchGate), true, "unused customCwd edit in scratch mode stays valid");
 });
 
-test("bounded check: library hook Approve/Deny (288 cases) and batch target selection with multi-harness fallback (48 cases)", () => {
+test("bounded check: library hook Approve/Deny (336 cases) and batch target selection with multi-harness fallback (48 cases)", () => {
   const sourceKinds = ["installed", "library", "policy"] as const;
-  const approvalStatuses = [undefined, "needs-yes", "allowed", "changed", "refused", "still-active"] as const;
+  const approvalStatuses = [undefined, "needs-yes", "allowed", "unread", "changed", "refused", "still-active"] as const;
   const hashes = [undefined, "", "not-a-sha256", VALID_HASH] as const;
   const refusedFlags = [null, "starts through a package runner"] as const;
   const busyFlags = [false, true] as const;
@@ -281,6 +281,7 @@ test("bounded check: library hook Approve/Deny (288 cases) and batch target sele
               refused === null &&
               approvalStatus !== "refused" &&
               approvalStatus !== "allowed" &&
+              approvalStatus !== "unread" &&
               approvalHash === VALID_HASH;
             const expectedDeny =
               !busy &&
@@ -294,7 +295,7 @@ test("bounded check: library hook Approve/Deny (288 cases) and batch target sele
       }
     }
   }
-  assert.equal(approvalCases, 288);
+  assert.equal(approvalCases, 336);
 
   // Batch hook target selection across sourceKind x enforced x stateShape x nextEnabled (48 cases),
   // including multi-harness hooks where states[0] is read-only and states[1] (Grok) is toggleable.

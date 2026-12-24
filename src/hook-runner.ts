@@ -2755,6 +2755,8 @@ function guardrailTarget(
     if (displaced) {
       throw new PackdeckError(`hook ${id} changed ID after its group matcher was restored; refresh the hook list and preview again.`, "CONFLICT");
     }
+    // As for noSuchHook, a hook Packdeck switched off is missing from the list while its record cannot be read.
+    loadStashedHooks(home);
     throw new PackdeckError("Could not match this hook to its current declaration. Refresh the hook list and preview again.", "NOT_FOUND");
   }
   const [target] = resolved;

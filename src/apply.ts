@@ -925,9 +925,9 @@ const unopenedLine = ({ where }: { where: string }) => `Packdeck could not check
 
 const bareLine = (item: { id: string; where: string; kept?: true; unchecked?: true }) => item.kept ? keptLine(item) : `${item.id} is still in ${item.where}; Packdeck has no verified plugin to replace that copy with, so remove it to take it out`;
 
-// A settings file Restore could not read is named apart from the yeses, which it took back before reading anything,
-// and so is all the cleanup it then left: without the file Restore cannot know which plugins and copies it may change.
-// A Restore of less than everything keeps the yeses, so yeses is null and only the file is named.
+// A settings file Restore could not read is named apart from what became of the yeses, which it saw to before reading
+// anything else, and so is all the cleanup it then left: without the file Restore cannot know which plugins and copies it
+// may change. A Restore of less than everything keeps the yeses, so yeses is null and only the file is named.
 const unreadSettings = (yeses: string | null, what: string, error: unknown) => {
   const why = `Packdeck could not read ${what} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`;
   return new PackdeckError(yeses === null
@@ -966,7 +966,7 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   // before the Grok refusals, which stop only the agents' settings and copies.
   const approved = scope.kind === "all" ? readApprovals(home) : null;
   const refused = run && approved ? loadRefusals(home) : [];
-  const unread = approved === null ? undefined : listing ? approved.error : saveApprovals(home, [], "all");
+  const unread = listing || approved === null ? undefined : saveApprovals(home, [], "all");
   if (!listing && approved) dropRefusals(home, () => true);
   // The parts are named last: naming them reads the pack records, and a read before the cleanup's own would take the
   // failure the cleanup stops on and reports.
@@ -977,12 +977,14 @@ export function restore(home: string, optionsFor: (settings: PackdeckSettings) =
   }
 }
 
-// unread is why the record of the yeses could not be read, when it could not.
-function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions, unread: string | undefined, run?: RestoreRun): ReturnType<typeof restore> {
+// unread is what saveApprovals returned for a record of the yeses it could not read. A listing saves nothing, and what it
+// returns beside its list is not shown.
+function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (settings: PackdeckSettings) => ApplyOptions, unread: ReturnType<typeof saveApprovals>, run?: RestoreRun): ReturnType<typeof restore> {
   const listing = run?.dry === true;
   const scopedAgent = run?.scope.kind === "agent" ? run.scope.agent : null;
+  const became = unread && (unread.recorded ? `every yes for hooks and tool servers will be taken back once approvals.json reads again (${unread.error})` : `no yes for hooks and tool servers was taken back (${unread.error})`);
   // null when the yeses stay as they are, in a Restore of less than everything.
-  const yeses = scopedAgent !== null ? null : unread === undefined ? "every yes for hooks and tool servers was taken back, but" : `no yes for hooks and tool servers was taken back (${unread}), and`;
+  const yeses = scopedAgent !== null ? null : became === undefined ? "every yes for hooks and tool servers was taken back, but" : `${became}, and`;
   // Every file the cleanup depends on is read now, under the write lock, so a file that became unreadable after
   // Packdeck opened is found before anything else is changed.
   const read = <T>(what: string, load: () => T): T => {
@@ -1067,7 +1069,7 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
     if (Object.values(state.files).filter(inScope).some((journal) => journal.entries.some((entry) => entry.pointer.startsWith("tarray:")))) {
       if (listing) throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits, so Restore would put no settings back", "REFUSED");
       if (yeses === null) throw new PackdeckError("Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored", "REFUSED");
-      const withdrawal = unread === undefined ? "while every yes was taken back" : `and no yes for hooks and tool servers was taken back (${unread})`;
+      const withdrawal = became === undefined ? "while every yes was taken back" : `and ${became}`;
       const base = `Grok settings restore is unavailable until it can protect concurrent edits; no settings were restored, ${withdrawal}`;
       const error = new PackdeckError(`${base}${unrouted.length > 0 ? `; ${unrouted.join("; ")}` : `${unread === undefined ? " and" : ";"} Packdeck's generated plugins hold no hooks or tool servers`}`);
       throw unrouted.length > 0 ? withRestoreDetail(error, run?.leftovers(unrouted, base)) : error;
@@ -1077,7 +1079,9 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
     // Grok's own journal is what the check protects, so it is left out; any other journal that leads to Grok's file is not.
     assertGrokSettingsProtected(options, Object.values(state.files).filter((journal) => inScope(journal) && !grokOwnJournal(journal, options)).map((journal) => journal.path).filter((file) => restoreTrouble(file, options.allowRoots) === null));
     const notices = [...unrouted, ...cleanAll(home, homePlace, options, state, inventory, kept, cleaned, unverified, profiles, unfinished, run, closedReported)];
-    if (unread !== undefined) notices.unshift(`Packdeck took back no yes for hooks and tool servers: ${unread}. Once the file reads again, a hook or tool server with a yes in it comes back with the next switch of a profile that holds it`);
+    if (unread !== undefined) notices.unshift(unread.recorded
+      ? `Packdeck took back no yes for hooks and tool servers yet: ${unread.error}. Once the file reads again, Packdeck finishes a write that was interrupted and takes back every yes`
+      : `Packdeck took back no yes for hooks and tool servers: ${unread.error}. Once the file reads again, a hook or tool server with a yes in it comes back with the next switch of a profile that holds it`);
     return { notices, profiles, version, yeses };
   } catch (error) {
     if (listing) throw error;
@@ -1101,7 +1105,7 @@ function cleanAfterWithdrawal(home: string, homePlace: string, optionsFor: (sett
       }
       if (append.length > 0) error.message += `; ${append.join("; ")}`;
       // In a full Restore the yeses came before anything that could fail, and a failure says what became of them apart from the cleanup it stopped.
-      const told = (text: string) => text.includes(unread === undefined ? "every yes" : "no yes for hooks");
+      const told = (text: string) => /every yes|no yes for hooks/.test(text);
       if (yeses !== null && !told(error.message)) {
         error.message = `${yeses} Restore stopped before it finished: ${error.message}`;
         if (headline !== undefined && !told(headline)) headline = `${yeses} Restore stopped before it finished: ${headline}`;

@@ -26,7 +26,7 @@ import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types
 
 export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
 export type LoadoutScope = "workspace" | "installed" | "profile" | "policy";
-export type LoadoutResolution = "active" | "shadowed" | "duplicate" | "comparison" | "left-out" | "disabled" | "needs-approval" | "refused";
+export type LoadoutResolution = "active" | "shadowed" | "duplicate" | "comparison" | "left-out" | "disabled" | "needs-approval" | "approval-unread" | "refused";
 export type LoadoutCostKind = "prompt-description" | "config-metadata";
 
 export const WORKSPACE_OVERRIDE_DIRS = [
@@ -122,7 +122,7 @@ export interface RawLoadoutEntry {
   // For a skill of a profile, its place among the skills the profile holds.
   profileOrder?: number;
   eligible: boolean;
-  ineligibleResolution?: "comparison" | "left-out" | "disabled" | "needs-approval" | "refused";
+  ineligibleResolution?: "comparison" | "left-out" | "disabled" | "needs-approval" | "approval-unread" | "refused";
   statusDetail?: string;
   contentHash?: string;
   // Set for an agent that loads every same-named copy: the folder's real place, since one reached twice loads once.
@@ -191,6 +191,7 @@ export interface LoadoutKindTotals {
   leftOut: number;
   disabled: number;
   needsApproval: number;
+  approvalUnread: number;
   refused: number;
   descriptionBytes: number;
   descriptionTokens: number;
@@ -323,6 +324,7 @@ function emptyKindTotals(): LoadoutKindTotals {
     leftOut: 0,
     disabled: 0,
     needsApproval: 0,
+    approvalUnread: 0,
     refused: 0,
     descriptionBytes: 0,
     descriptionTokens: 0,
@@ -369,6 +371,9 @@ export function summarizeLoadoutEntries(entries: readonly LoadoutEntry[]): Loado
     } else if (entry.resolution === "needs-approval") {
       bucket.needsApproval++;
       overall.needsApproval++;
+    } else if (entry.resolution === "approval-unread") {
+      bucket.approvalUnread++;
+      overall.approvalUnread++;
     } else if (entry.resolution === "refused") {
       bucket.refused++;
       overall.refused++;
@@ -541,9 +546,10 @@ function resolutionOrder(resolution: LoadoutResolution): number {
     case "shadowed": return 2;
     case "left-out": return 3;
     case "needs-approval": return 4;
-    case "refused": return 5;
-    case "disabled": return 6;
-    case "comparison": return 7;
+    case "approval-unread": return 5;
+    case "refused": return 6;
+    case "disabled": return 7;
+    case "comparison": return 8;
   }
 }
 
@@ -2110,6 +2116,10 @@ function buildProfileEntriesForHarness(
   return { entries: out, claimedPartIds };
 }
 
+const missingYes = ({ error }: ApprovalsRead, needed = "Needs exact-byte approval before loading") => error === undefined
+  ? { ineligibleResolution: "needs-approval" as const, statusDetail: needed }
+  : { ineligibleResolution: "approval-unread" as const, statusDetail: error };
+
 function execPartToMcpEntry(
   server: ExecPart,
   harness: HarnessId,
@@ -2135,7 +2145,7 @@ function execPartToMcpEntry(
     ...(isRefused
       ? { ineligibleResolution: "refused" as const, statusDetail: `Refused: ${server.refused}` }
       : !isApproved
-        ? { ineligibleResolution: "needs-approval" as const, statusDetail: approvals.error ?? "Needs exact-byte approval before loading" }
+        ? missingYes(approvals)
         : {}),
     ...(profileName ? { profileName } : {}),
     packId,
@@ -2203,7 +2213,7 @@ function execPartToHookEntry(
     ...(isRefused
       ? { ineligibleResolution: "refused" as const, statusDetail: `Refused: ${hookPart.refused}` }
       : !isApproved
-        ? { ineligibleResolution: "needs-approval" as const, statusDetail: approvals.error ?? (harness === "antigravity" ? "Needs exact-byte approval" : "Needs exact-byte approval before loading") }
+        ? missingYes(approvals, harness === "antigravity" ? "Needs exact-byte approval" : undefined)
         : harness === "antigravity"
           ? { ineligibleResolution: "comparison" as const }
           : {}),
@@ -2657,13 +2667,13 @@ export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): 
     }
     const cfg = agent.totals.configOnlyBytes > 0 ? ` · config-only ${agent.totals.configOnlyBytes} B` : "";
     lines.push(`${agent.display} [${agent.reloadStatus}] — ${agent.totals.loaded} loaded, ~${agent.totals.descriptionTokens} tok (${agent.totals.descriptionBytes} B prompt)${cfg}`);
-    if (agent.totals.shadowed || agent.totals.duplicate || agent.totals.leftOut || agent.totals.needsApproval || agent.totals.refused) {
+    if (agent.totals.shadowed || agent.totals.duplicate || agent.totals.leftOut || agent.totals.needsApproval || agent.totals.approvalUnread || agent.totals.refused) {
       const leftOut = agent.totals.leftOut ? `, left out: ${agent.totals.leftOut}` : "";
-      lines.push(`  shadowed: ${agent.totals.shadowed}, duplicates: ${agent.totals.duplicate}${leftOut}, needs-approval: ${agent.totals.needsApproval}, refused: ${agent.totals.refused}`);
+      lines.push(`  shadowed: ${agent.totals.shadowed}, duplicates: ${agent.totals.duplicate}${leftOut}, needs-approval: ${agent.totals.needsApproval}, ${agent.totals.approvalUnread ? `approval-unread: ${agent.totals.approvalUnread}, ` : ""}refused: ${agent.totals.refused}`);
     }
     const kindSummary = KINDS.map((k) => {
       const b = agent.totals.byKind[k];
-      if (!b.loaded && !b.shadowed && !b.leftOut && !b.needsApproval && !b.refused) return null;
+      if (!b.loaded && !b.shadowed && !b.leftOut && !b.needsApproval && !b.approvalUnread && !b.refused) return null;
       return k === "mcp" || k === "hook"
         ? `${k}: ${b.loaded} (${b.configOnlyBytes} B config)`
         : `${k}: ${b.loaded} (~${b.descriptionTokens} tok)`;

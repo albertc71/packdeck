@@ -48,6 +48,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
     "on-elsewhere",
     "enforced",
     "needs-yes",
+    "unread",
     "allowed",
     "changed",
     "refused",
@@ -115,6 +116,7 @@ test("bounded check: every combination of raw state, safety flags, duplicate sta
                   rawStatus === "refused" ||
                   rawStatus === "enforced" ||
                   rawStatus === "needs-yes" ||
+                  rawStatus === "unread" ||
                   rawStatus === "changed" ||
                   rawStatus === "still-active" ||
                   rawStatus === "not-loaded" ||
@@ -153,6 +155,7 @@ test("property test: resolveMatrixCell is strictly invariant to input state perm
     { harness: "claude", rawStatus: "stashed", canToggle: true, stashed: true, detail: "stashed" },
     { harness: "claude", rawStatus: "on-elsewhere", canToggle: true, detail: "Still loads the copy in ~/.codex/skills; this one is moved away" },
     { harness: "claude", rawStatus: "needs-yes", canToggle: false, detail: "needs exact-byte approval" },
+    { harness: "claude", rawStatus: "unread", canToggle: false, detail: "approvals.json is not valid JSON" },
     { harness: "claude", rawStatus: "refused", canToggle: false, refused: "uses env wrapper" },
     { harness: "claude", rawStatus: "enforced", canToggle: false, enforced: true, detail: "policy" },
     { harness: "claude", rawStatus: "not-loaded", canToggle: false, detail: "rejected file" },

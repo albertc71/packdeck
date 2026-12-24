@@ -4364,7 +4364,7 @@ function takeMatchingHook(remaining: DedupeItem[], expected: CanonicalIdentity, 
   return true;
 }
 
-// The agents that load a plugin holding each approved pack hook, plus every hook each loaded plugin currently holds.
+// The agents that load a plugin holding each of these pack hooks, plus every hook each loaded plugin currently holds.
 // A yes alone loads nothing: a profile leaves out a hook for an agent that already has it from its settings, and a
 // skill's hook together with the skill. Two hooks with the same words give the same text, so each text found is counted
 // once, in the order the profile wrote its parts.
@@ -4609,7 +4609,7 @@ export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", 
 function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader, unopenedPlugins?: DiscoverOptions["unopened"]): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
   const declaredEntries = new Map<string, { part: ExecPart; record: HookRecord; skill?: string }>();
-  const approved = new Map<string, { part: ExecPart; skill?: string }>();
+  const mayRun = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
   const saved = readApprovals(home);
   const { approvals } = saved;
@@ -4649,7 +4649,8 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
         const declaredIn = path.resolve(parts.root, hook.config);
         const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
         const entryInPack = { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) };
-        if (on) approved.set(hook.id, entryInPack);
+        // While the yeses cannot be read, only the written plugins tell which hooks run.
+        if (on || (saved.error !== undefined && !hook.refused)) mayRun.set(hook.id, entryInPack);
         const harnesses = [...LIBRARY_HOOK_HARNESSES];
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
         const unsupportedConditions = [
@@ -4721,7 +4722,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     if (!unclaimed.has(key)) unclaimed.set(key, read());
     return unclaimed.get(key)!;
   };
-  const copies = loadedPackHooks(home, homes, approved, declaredEntries, audited, portableHooks, unopenedPlugins);
+  const copies = loadedPackHooks(home, homes, mayRun, declaredEntries, audited, portableHooks, unopenedPlugins);
   const { loaded } = copies;
   // The audit can find an older hash or a profile's former name. Check the switches and script at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
@@ -4744,7 +4745,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
     return states.get(slug);
   };
   for (const { id, where, reader } of audited) {
-    if (reader !== "antigravity" || !declaredEntries.has(id) || approved.has(id)) continue;
+    if (reader !== "antigravity" || !declaredEntries.has(id) || mayRun.has(id)) continue;
     const slug = path.basename(where);
     if (loaded.get(id)?.some((copy) => copy.harness === "antigravity" && copy.slug === slug)) continue;
     const agentHome = path.dirname(path.dirname(where));
@@ -4896,10 +4897,12 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
 }
 
 function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, unread, uncheckedSkills, unknownSkillHook }: ReturnType<typeof scanLibraryHooks>, homes: Homes, plan?: HookDedupePlan): void {
+  // A yes alone runs nothing, one that cannot be read may stand, and a still-active copy runs the pack's current hook only
+  // while that loaded copy still holds it, so for these states a pack's hook counts only where a written plugin holds it.
+  const needsPlugin = (status: EntityStateStatus) => status === "allowed" || status === "unread" || status === "still-active";
   const isActiveStatus = (status: EntityStateStatus) =>
-    status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
+    status === "on" || needsPlugin(status) || status === "enforced";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
-  // A yes alone runs nothing, and a still-active copy runs the pack's current hook only while that loaded copy still holds it.
   // Two profiles can each hold a copy, and one that does not stand by runs whatever the other does.
   const copiesIn = (hook: HookRecord, harness: HarnessId) => (loaded.get(hook.id) ?? []).filter((copy) => copy.harness === harness);
   // Antigravity and Codex ignore a settings hook whose event name they do not take; Codex also ignores flat entries
@@ -4912,11 +4915,10 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded, held, un
     hook.states.filter((s) => isHookFile(hook) || parts.has(hook.id) || takes[s.harness]?.(hook) !== false);
   const runsIn = (hook: HookRecord) =>
     readIn(hook).filter((s) => {
-      if (s.status === "allowed" || s.status === "still-active") return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
+      if (needsPlugin(s.status)) return copiesIn(hook, s.harness).some((copy) => !copy.standsBy);
       return isActiveStatus(s.status);
     }).map((s) => s.harness);
-  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) =>
-    (s.status === "allowed" || s.status === "still-active") && unread.get(hook.id)?.includes(s.harness)).map((s) => s.harness);
+  const mayRunIn = (hook: HookRecord) => hook.states.filter((s) => needsPlugin(s.status) && unread.get(hook.id)?.includes(s.harness)).map((s) => s.harness);
   const active = records.filter(isActive);
   const oldCodexCopies = (held.get("codex") ?? []).filter((copy) => copy.stale);
   // Many loaded entries can share one plugin folder. Reuse the digest across both comparisons in this scan only.

@@ -5686,7 +5686,11 @@ function resolveProfileMemberInput(
     if (!found && !item.memberId && !item.memberName && item.packId) {
       found = hooks.find((hook) => hook.id === item.packId);
     }
-    if (!found) throw new PackdeckError(`no hook found: ${query}`, "NOT_FOUND");
+    if (!found) {
+      // As for noSuchHook, a hook Packdeck switched off is missing from the list while its record cannot be read.
+      loadStashedHooks(options.home);
+      throw new PackdeckError(`no hook found: ${query}`, "NOT_FOUND");
+    }
     const checked = profileHookMember(found);
     if (!checked.ok) throw new PackdeckError(checked.error, "REFUSED");
     return checked.member;

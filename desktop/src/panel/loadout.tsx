@@ -66,14 +66,15 @@ function fmtSigned(value: number, suffix = ""): string {
   return `${value > 0 ? "+" : ""}${value.toLocaleString()}${suffix}`
 }
 
-function resolutionBadge(resolution: LoadoutResolution, approvalsUnread: boolean): { label: string; variant: "success" | "warning" | "destructive" | "secondary" | "outline" } {
+function resolutionBadge(resolution: LoadoutResolution): { label: string; variant: "success" | "warning" | "destructive" | "secondary" | "outline" } {
   switch (resolution) {
     case "active": return { label: "Active", variant: "success" }
     case "duplicate": return { label: "Duplicate", variant: "destructive" }
     case "comparison": return { label: "Comparison", variant: "outline" }
     case "shadowed": return { label: "Shadowed", variant: "warning" }
     case "left-out": return { label: "Left out", variant: "secondary" }
-    case "needs-approval": return { label: approvalsUnread ? APPROVAL_UNREAD : "Needs approval", variant: "warning" }
+    case "needs-approval": return { label: "Needs approval", variant: "warning" }
+    case "approval-unread": return { label: APPROVAL_UNREAD, variant: "warning" }
     case "refused": return { label: "Refused", variant: "destructive" }
     case "disabled": return { label: "Disabled", variant: "secondary" }
   }
@@ -159,7 +160,7 @@ export function Loadout() {
     if (!report) return []
     if (showAllAgents) return report.agents
     const active = report.agents.filter(
-      (a) => a.folderFound || a.folderClosed || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.totals.shadowed > 0 || a.totals.comparison > 0 || a.totals.needsApproval > 0 || a.totals.refused > 0,
+      (a) => a.folderFound || a.folderClosed || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.totals.shadowed > 0 || a.totals.comparison > 0 || a.totals.needsApproval > 0 || a.totals.approvalUnread > 0 || a.totals.refused > 0,
     )
     return active.length > 0 ? active : report.agents
   }, [report, showAllAgents])
@@ -440,7 +441,7 @@ export function Loadout() {
               {ALL_KINDS.map((kind) => {
                 const bucket = activeAgent.totals.byKind[kind]
                 const { label, Icon } = KIND_META[kind]
-                const totalKnown = bucket.loaded + bucket.comparison + bucket.shadowed + bucket.leftOut + bucket.disabled + bucket.needsApproval + bucket.refused
+                const totalKnown = bucket.loaded + bucket.comparison + bucket.shadowed + bucket.leftOut + bucket.disabled + bucket.needsApproval + bucket.approvalUnread + bucket.refused
                 return (
                   <Button
                     key={kind}
@@ -613,7 +614,7 @@ export function Loadout() {
                   <TableBody>
                     {filteredEntries.map((entry) => {
                       const kindMeta = KIND_META[entry.kind]
-                      const resBadge = resolutionBadge(entry.resolution, Boolean(state.data?.approvalsError))
+                      const resBadge = resolutionBadge(entry.resolution)
                       const KindIcon = kindMeta.Icon
                       return (
                         <TableRow
