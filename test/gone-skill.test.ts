@@ -457,18 +457,21 @@ test("whatever has become of the installed skills of a profile that is on, the c
   }
 });
 
-// Bounded check of one rule on the real engine: whatever has become of the two installed skills a profile holds, before and
-// after a scan, a pack it holds can be updated once the profile is off, as Packdeck asks of every update, and added again
-// with the profile on after its library folder was lost, by either way to add one; the next switch then publishes it. One
-// added again that brings a skill under a name the profile holds is refused, as it is with that skill there, and leaves
-// nothing in the library.
-test("whatever has become of the installed skills of a profile, a pack it holds can be updated once it is off, and added again while it is on unless the pack then brings a name the profile holds", { skip: readsEverything }, async (t) => {
+// Intent: "Updating or adding again a pack never leaves a profile holding two different skills under one name because its
+// installed one was gone at that moment, whether the profile is on or off."
+// Bounded check of one rule on the real engine: whatever has become of the two installed skills a profile names, a pack it
+// holds is updated or added again exactly when it brings neither name, and a refusal leaves the library as it was. For
+// every pair of ways two skills can go, before and after a scan: by an update with the profile off, as Packdeck asks of every
+// update, and by either way to add a pack whose library folder was lost, with the profile off and on. With it off, also
+// while Packdeck's record of the skills' own folder is lost with it; with it on, no pack can be added again then.
+test("whatever has become of the installed skills a profile names, a pack it holds can be updated and added again unless it then brings one of those names, whether the profile is on or off", { skip: readsEverything }, async (t) => {
   const { root, homes, engine, skill, published, places } = dailyWithPacks(t);
   const { put, go, pairs } = movable(t, root, skill, places);
   engine.setPackUpdates(true);
   const source = path.join(root, "handbook");
-  const copy = path.join(homes.packdeck, "library", "handbook");
-  const ways = {
+  const library = (pack: string) => path.join(homes.packdeck, "library", pack);
+  const ways: Record<string, () => unknown> = {
+    update: () => engine.update("handbook"),
     add: () => engine.add(source),
     import: () => {
       const draft = engine.stageFolder(source);
@@ -481,9 +484,14 @@ test("whatever has become of the installed skills of a profile, a pack it holds 
       }
     },
   };
+  const kept = () => {
+    const file = path.join(library("handbook"), "files", "skills", "api-design", "SKILL.md");
+    return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "not in the library";
+  };
   let version = 0;
-  for (const chosen of pairs) for (const scanned of [false, true]) for (const [way, bring] of Object.entries(ways)) {
-    const label = `${way}, ${[...places.keys()].map((name, index) => `${name} ${chosen[index]}`).join(", ")}, ${scanned ? "scanned" : "not scanned"}`;
+  for (const chosen of pairs) for (const on of [false, true]) for (const looked of ["not scanned", "scanned", ...(on ? [] : ["record lost"])]) for (const [way, bring] of Object.entries(ways)) {
+    if (on && way === "update") continue;
+    const label = `${way}, Daily ${on ? "on" : "off"}, ${[...places.keys()].map((name, index) => `${name} ${chosen[index]}`).join(", ")}, ${looked}`;
     const attempt = async (what: string, run: () => unknown) => {
       try {
         await run();
@@ -493,28 +501,75 @@ test("whatever has become of the installed skills of a profile, a pack it holds 
     };
     put(chosen);
     engine.scan();
-    engine.on("Daily");
-    const reopen = go(chosen);
-    if (scanned) engine.scan();
-    const there = [...places.keys()].filter((_, index) => chosen[index] === "there");
-
-    fs.rmSync(copy, { recursive: true });
-    for (const name of places.keys()) {
-      skill(path.join(source, "skills", name), name);
-      assert.throws(bring, new RegExp(`Daily already holds a skill named ${name}`), label);
-      assert.equal(fs.existsSync(copy), false, label);
-      fs.rmSync(path.join(source, "skills", name), { recursive: true });
+    if (on) engine.on("Daily");
+    else engine.off("Daily");
+    if (way === "update") {
+      // The import before this one keeps its choice of skills, and an update of it brings no others.
+      fs.rmSync(library("handbook"), { recursive: true });
+      engine.add(source);
     }
-    await attempt("add handbook again", bring);
-    await attempt("switch after adding it", () => engine.on("Daily"));
-    assert.deepEqual(published("Daily"), ["api-design", "commit-messages", "pull-requests", ...there].sort(), label);
+    const reopen = go(chosen);
+    if (looked === "scanned") engine.scan();
+    if (looked === "record lost") fs.rmSync(library("installed--claude"), { recursive: true });
+    if (way !== "update") fs.rmSync(library("handbook"), { recursive: true });
 
-    engine.off("Daily");
+    const before = kept();
     const changed = `${text("api-design")}Version ${version += 1}.\n`;
     fs.writeFileSync(path.join(source, "skills", "api-design", "SKILL.md"), changed);
-    await attempt("update handbook", () => engine.update("handbook"));
-    assert.equal(fs.readFileSync(path.join(copy, "files", "skills", "api-design", "SKILL.md"), "utf8"), changed, label);
+    for (const name of places.keys()) {
+      skill(path.join(source, "skills", name), name);
+      await assert.rejects(async () => bring(), new RegExp(`Daily already holds a skill named ${name}`), label);
+      assert.equal(kept(), before, label);
+      fs.rmSync(path.join(source, "skills", name), { recursive: true });
+    }
+    await attempt("bring handbook without them", bring);
+    assert.equal(kept(), changed, label);
+    if (on) {
+      const there = [...places.keys()].filter((_, index) => chosen[index] === "there");
+      await attempt("switch after adding it", () => engine.on("Daily"));
+      assert.deepEqual(published("Daily"), ["api-design", "commit-messages", "pull-requests", ...there].sort(), label);
+    }
     reopen();
+  }
+  assert.equal(version, pairs.length * (3 * 3 + 2 * 2));
+});
+
+// The same intent for the skill folder of an Agent the person added, which Packdeck goes without while it is missing or a
+// link, and whose other skills it still lists while one became a link. A profile that holds the folder whole names no
+// skill of it, so there only the skills Packdeck still lists keep their names.
+test("a pack that brings the name of a skill in an added Agent's folder is refused while the folder, or another skill in it, is missing or a link, whether the profile is on or off", async (t) => {
+  for (const whole of [false, true]) for (const on of [false, true]) {
+    const { root, homes, engine, skill } = setup(t);
+    const { packId, skills } = addAgent(root, engine);
+    for (const name of ["release-notes", "sql-tuning"]) skill(path.join(skills, name), name);
+    const [source, copy, elsewhere] = [path.join(root, "handbook"), path.join(homes.packdeck, "library", "handbook"), path.join(root, "elsewhere")];
+    skill(path.join(source, "skills", "api-design"), "api-design");
+    engine.add(source);
+    engine.scan();
+    engine.setPackUpdates(true);
+    engine.createProfile("Daily");
+    if (whole) engine.addToProfile("Daily", packId);
+    else engine.addToProfile("Daily", packId, "release-notes", "release-notes");
+    engine.addToProfile("Daily", "handbook");
+    if (on) engine.on("Daily");
+    skill(path.join(source, "skills", "release-notes"), "release-notes");
+    const files = fs.readdirSync(path.join(copy, "files", "skills"));
+    for (const place of [path.join(skills, "sql-tuning"), ...(whole ? [] : [skills])]) for (const became of ["missing", "a link"]) for (const scanned of [false, true]) {
+      const label = `${place} ${became}, ${scanned ? "scanned" : "not scanned"}, Daily ${on ? "on" : "off"} and holding ${whole ? "the whole folder" : "one skill"}`;
+      fs.renameSync(place, elsewhere);
+      if (became === "a link") link(elsewhere, place);
+      if (scanned) engine.scan();
+      const refused = /Daily already holds a skill named release-notes/;
+      if (!on) await assert.rejects(engine.update("handbook"), refused, label);
+      assert.deepEqual(fs.readdirSync(path.join(copy, "files", "skills")), files, label);
+      fs.renameSync(copy, path.join(root, "copy"));
+      assert.throws(() => engine.add(source), refused, label);
+      assert.equal(fs.existsSync(copy), false, label);
+      fs.renameSync(path.join(root, "copy"), copy);
+      if (became === "a link") fs.unlinkSync(place);
+      fs.renameSync(elsewhere, place);
+      engine.scan();
+    }
   }
 });
 

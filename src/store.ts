@@ -1055,12 +1055,15 @@ export function presentSkills(profile: Profile, packs: PackRecord[], leaveOut: L
   return { profile: withoutGoneSkills(profile, usable, (name, pack, folder) => leaveOut(`the skill ${name}`, pack, "it", folder, name)), packs: usable };
 }
 
-// A skill the profile already holds takes its name even while it is gone: another one under that name would clash with it
-// once it is back.
-function heldSkills(profile: Profile, packs: PackRecord[]): { present: SkillRecord[]; gone: { packId: string; name: string }[] } {
+// An installed skill the profile names takes its name even while it is gone: another one under that name would clash with
+// it once it is back. With skipMissing, library packs and skills this computer lacks are left out as in availableMembers
+// and take no name, and an installed folder's lost record leaves its names taken; without it, a lost record is an error.
+function heldSkills(profile: Profile, packs: PackRecord[], skipMissing = false): { present: SkillRecord[]; gone: { packId: string; name: string }[] } {
   const held = presentSkills(profile, packs);
-  const gone = profile.members.flatMap((member) => (held.profile.members.includes(member) ? [] : [{ packId: member.packId, name: member.skillName! }]));
-  return { present: profileSkills(held.profile, held.packs), gone };
+  const here = skipMissing ? availableMembers(held.profile, held.packs, true) : held.profile;
+  const gone = profile.members.flatMap((member) =>
+    isSkillMember(member) && member.skillName !== undefined && member.packId.startsWith("installed:") && !here.members.includes(member) ? [{ packId: member.packId, name: member.skillName }] : []);
+  return { present: profileSkills(here, held.packs), gone };
 }
 
 // What is added has to be there.
@@ -1095,7 +1098,7 @@ export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord)
   const packs = [...loadPacks(home).filter((item) => item.id !== pack.id), pack];
   for (const profile of loadProfiles(home)) {
     if (!profile.members.some((member) => member.packId === pack.id)) continue;
-    const { present, gone } = profile.on ? heldSkills(profile, packs) : { present: profileSkills(availableMembers(profile, packs, true), packs), gone: [] };
+    const { present, gone } = heldSkills(profile, packs, !profile.on);
     assertUniqueNames([...present, ...gone], profile.name);
   }
 }
