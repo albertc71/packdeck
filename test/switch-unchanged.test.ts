@@ -11,7 +11,7 @@ import test, { type TestContext } from "node:test";
 import { canonicalSkillIdentity, createSwitchReads } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, packFilesRoot } from "../src/paths.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -125,6 +125,26 @@ test("a switch leaves a published plugin as it is while a file of one of its ski
   nextFileTime(homes.packdeck);
   assert.equal(named(flip()), 1);
   assert.deepEqual([versions(writing), fs.readFileSync(record, "utf8")], before);
+});
+
+// Intent: each switch names what a profile was written without, and so does one that leaves the plugin as it is.
+test("a switch leaves a published plugin as it is while a folder of one of its skills and a slash command cannot be read, and names both again", { skip: readsEverything }, (t) => {
+  const { homes, pack, writing, record, flip } = library(t);
+  const folder = path.join(pack, "skills", "draft", "deep");
+  const command = path.join(pack, "commands", "outline.md");
+  const named = ({ effects }: ReturnType<typeof flip>) => [folder, command].map((place) => effects.filter((line) => line.startsWith("Writing: left out ") && line.includes(`${place} (`)).length);
+  denyRead(command);
+  const reopen = denyList(folder);
+  try {
+    assert.deepEqual(named(flip()), [1, 1]);
+    assert.deepEqual(["skills/draft/deep", "commands/outline.md", "skills/draft/run.sh"].map((file) => fs.existsSync(path.join(writing, file))), [false, false, true]);
+    const before = [versions(writing), fs.readFileSync(record, "utf8")];
+    nextFileTime(homes.packdeck);
+    assert.deepEqual(named(flip()), [1, 1]);
+    assert.deepEqual([versions(writing), fs.readFileSync(record, "utf8")], before);
+  } finally {
+    reopen();
+  }
 });
 
 test("bounded check: a switch puts right every change by hand to one file or folder of a published plugin", (t) => {

@@ -421,10 +421,13 @@ export const AGENT_PATH_REFUSED = "its path is outside allowed agent folders, li
 
 // The file a saved profile reads one of the person's own subagents from: the one in its agent's folder or, while the
 // subagent is switched off, the one Packdeck moved away. why says what to tell the person when there is neither.
-export function profileAgentFile(home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[]): { file: string } | { why: string } {
+// unread, when given, receives the one in its agent's folder when Packdeck could not look at it, such as in a folder that
+// cannot be entered.
+export function profileAgentFile(home: string, homes: Homes, packId: string, relativePath: string, allowRoots?: string[], unread?: (file: string, error: unknown) => void): { file: string } | { why: string } {
   const place = installedAgentPlace(homes, packId, relativePath, allowRoots);
   if (!place) return { why: AGENT_PATH_REFUSED };
-  if (routeLeaf(place.file, place.root)?.isFile()) return { file: place.file };
+  const leaf = routeLeaf(place.file, place.root, undefined, (error) => { if (!isGone(error)) unread?.(place.file, error); });
+  if (leaf?.isFile()) return { file: place.file };
   // A link, a folder or something Packdeck cannot look at is there instead, so the switch is not why the file is missing.
   if (!missingPlainly(place.file, place.root)) return { why: AGENT_PATH_REFUSED };
   let entry: EntityQuarantineEntry | undefined;
