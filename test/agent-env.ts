@@ -46,6 +46,27 @@ export function installStandIns(...names: string[]): string | undefined {
   return folder;
 }
 
+// Agent, Packdeck folder/skill, and OS config/data/home overrides that redirect Packdeck, an agent CLI, or Electron
+// outside the caller's scratch HOME. Matched case-insensitively because Windows variable names ignore case.
+const AGENT_OVERRIDE_ENV = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|GEMINI_CLI_HOME|XDG_(?:CONFIG|STATE|DATA|CACHE)_HOME|LOCALAPPDATA|APPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|PACKDECK_(?:HOME|.*_(?:HOME|SKILLS)|GROK_SYSTEM_DIR|WIN_PATH_FILE))$/i;
+const PACKDECK_FOLDER_ENV = /^PACKDECK_(?:HOME|.*_(?:HOME|SKILLS))$/i;
+
+function isInside(target: string | undefined, parent: string): boolean {
+  if (!target || !target.trim()) return false;
+  const relative = path.relative(path.resolve(parent), path.resolve(target));
+  return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+// Drop variables that point Packdeck, an agent CLI, or Electron outside HOME while preserving unrelated and
+// test-control variables. When keepPackdeckInside is passed, PACKDECK_HOME and PACKDECK_*_{HOME,SKILLS} already
+// inside that scratch directory are kept (for launchers such as desktop/platform/journey.mjs).
+export function stripAgentEnv(base: NodeJS.ProcessEnv = process.env, keepPackdeckInside?: string): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(base).filter(([name, value]) => {
+    if (!AGENT_OVERRIDE_ENV.test(name)) return true;
+    return keepPackdeckInside !== undefined && PACKDECK_FOLDER_ENV.test(name) && isInside(value, keepPackdeckInside);
+  }));
+}
+
 // Settings-only switches still apply a whole profile, including marketplace registration by default.
 export function fileOnlyEnv(home: string): NodeJS.ProcessEnv {
   return {

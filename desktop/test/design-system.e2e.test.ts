@@ -13,6 +13,7 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium, type Browser, type Page } from "playwright-core";
+import { stripAgentEnv } from "../../test/agent-env.ts";
 import { offDesktopBus } from "./electron-cleanup.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -30,7 +31,7 @@ before(async () => {
   const electron = createRequire(import.meta.url)("electron") as string;
   // Port 0 lets this Electron pick its own port and print the address, so the test can only ever attach to
   // (and later close) the window it started, never another app listening on a port it guessed.
-  child = spawn(electron, [gallery, ...offlineArgs, `--user-data-dir=${path.join(root, "user-data")}`, "--remote-debugging-port=0"], { env: offDesktopBus(), stdio: ["ignore", "ignore", "pipe"] });
+  child = spawn(electron, [gallery, ...offlineArgs, `--user-data-dir=${path.join(root, "user-data")}`, "--remote-debugging-port=0"], { env: offDesktopBus({ ...stripAgentEnv(), HOME: root, USERPROFILE: root, PACKDECK_REGISTER_CLI: "0" }), stdio: ["ignore", "ignore", "pipe"] });
   const endpoint = await new Promise<string>((resolve, reject) => {
     let printed = "";
     const timer = setTimeout(() => reject(new Error("The gallery did not open its debugging port")), 30_000);

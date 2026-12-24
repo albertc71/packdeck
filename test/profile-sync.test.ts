@@ -22,6 +22,7 @@ import {
 } from "../src/profile-sync.ts";
 import { ensureHome, loadProfiles, loadTags, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
@@ -129,7 +130,7 @@ function runCli(args: string[], env: { userHome: string; packdeckHome: string; a
     encoding: "utf8",
     input,
     env: {
-      ...process.env,
+      ...stripAgentEnv(),
       HOME: env.userHome,
       USERPROFILE: env.userHome,
       PACKDECK_HOME: env.packdeckHome,
