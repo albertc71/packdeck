@@ -1,6 +1,7 @@
 // Records Packdeck's release media from the built desktop app: the seven intro video scenes as screencast frames,
 // the README screenshots, the teaser's frames and the stills for the banner and link image.
 // Usage, from the desktop folder after node build.mjs: node scripts/media/capture.mjs <output folder>
+// On Linux, run that under sh scripts/with-xvfb.sh, so the app never opens on the desktop.
 // It starts the app with a scratch home holding the neutral demo library (demo-library.mjs) and its own Electron
 // profile, so nothing reads or writes this computer's own Packdeck library or agent settings.
 import { spawn } from "node:child_process";

@@ -11,7 +11,7 @@ await runElectronProof(electron, [desktop, `--user-data-dir=${profile}`, `--remo
 });
 ```
 
-On Linux, `runElectronProof` keeps the app off your desktop's session bus, so a proof puts no tray icon or notification in your bar. A proof that needs a bus puts its own private bus's address in `env`. A driver that starts Electron some other way passes it `offDesktopBus(env)` from the same file.
+On Linux, run the driver on a private display, `sh desktop/scripts/with-xvfb.sh node <driver>`: `runElectronProof` refuses your desktop's display and keeps the app off your session bus, so a proof puts no tray icon or notification in your bar. A proof that needs a bus names its own private one in `PACKDECK_TEST_SESSION_BUS` in `env`. A driver that starts Electron some other way calls `requireTestDisplay(env)` and passes Electron `offDesktopBus(env)`, both from the same file.
 
 Supply the debugger wait and panel assertions in the driver. Register the connection immediately. Let failures propagate, including every error in an `AggregateError`. Report success and remove scratch data only after the helper settles (remove data in `finally`).
 

@@ -52,7 +52,7 @@ async function windowCheck(start, action, dataName = scope + '-electron') {
   const data = path.isAbsolute(dataName) ? dataName : path.join(home, dataName);
   const portFile = path.join(data, 'DevToolsActivePort');
   fs.rmSync(portFile, { force: true });
-  const { offDesktopBus, runElectronProof, watchElectron } = await import('../test/electron-cleanup.ts');
+  const { offDesktopBus, requireTestDisplay, runElectronProof, watchElectron } = await import('../test/electron-cleanup.ts');
   const executable = exe || createRequire(import.meta.url)('electron');
   const args = [
     ...(exe ? [] : [path.join(repo, 'desktop')]), `--user-data-dir=${data}`, '--remote-debugging-port=0',
@@ -106,6 +106,7 @@ async function windowCheck(start, action, dataName = scope + '-electron') {
   }
   // The direct proof helper is POSIX only; on Windows the shared cleanup stops the app's whole tree with taskkill.
   if (!exe?.endsWith('.AppImage') && !win) return runElectronProof(executable, args, options, check);
+  requireTestDisplay();
   const wrapper = spawn(executable, args, { ...options, env: offDesktopBus(), detached: !win });
   await once(wrapper, 'spawn');
   const stop = watchElectron(wrapper, () => main);
