@@ -1970,7 +1970,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // How a notice about one of the person's own files starts while that file is switched off. Restore repeats only these
     // notices, since it would otherwise take the published copy out without a word, and says was, since it tries to put the
     // file itself back next.
-    const switchedOff = (own: object) => "notMoved" in own ? `it ${unread ? "was" : "is"} switched off, and ` : "";
+    const switchedOff = (own: { movedSha256?: string }) => own.movedSha256 !== undefined ? `it ${unread ? "was" : "is"} switched off, and ` : "";
     for (const member of selectedAgentMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
       const what = `the subagent ${member.memberName ?? member.relativePath}`;
@@ -1994,11 +1994,6 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         rawBytes = fs.readFileSync(resolved.file);
       } catch (error) {
         leaveOutUnread(what, member.packId, new Map([[resolved.file, error]]), off);
-        continue;
-      }
-      const changed = resolved.notMoved?.(rawBytes);
-      if (changed) {
-        leaveOut(what, null, off + changed);
         continue;
       }
       const fallbackName = path.basename(resolved.file).replace(/\.(?:agent\.md|md)$/i, "");
@@ -2055,9 +2050,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         leaveOutUnread(what, member.packId, new Map([[resolved.file, error]]), off);
         continue;
       }
-      const changed = resolved.notMoved?.(rawBytes);
-      if (changed) {
-        leaveOut(what, null, off + changed);
+      if (off && digest(rawBytes) !== resolved.movedSha256) {
+        leaveOut(what, null, `${off}its file at ${resolved.file} does not match Packdeck's record of what it moved`);
         continue;
       }
       const subRel = member.relativePath.replaceAll("\\", "/").replace(/^(?:commands|prompts)\//, "");
