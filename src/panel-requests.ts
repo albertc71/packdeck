@@ -330,10 +330,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       const grokSkillsOff = engine.grokSkillsOff();
       const grokOff = new Set(grokSkillsOff.map(({ name }) => name));
       const antigravityOff = engine.antigravityExcludes();
-      const heldOff = (harness: string, { name }: { name: string }) =>
+      const heldOff = (harness: string, name: string) =>
         harness === "grok" ? grokOff.has(name) : harness === "antigravity" && antigravityOff.some((entry) => isExactExcludeMatch(entry, skillLinkName(name)));
-      const skillsLoaded = Object.fromEntries(harnesses.map(({ harness, activeItems, emittedProfileItems }) =>
-        [harness, [...new Set([...activeItems, ...emittedProfileItems.filter((item) => !heldOff(harness, item))].flatMap((item) => item.kind === "skill" ? [item.name] : []))].sort()]));
+      const keptByPlugin = engine.skillsKeptByPlugins();
+      const skillsLoaded = Object.fromEntries(harnesses.map(({ harness, activeItems, emittedProfileItems, publishedSkills = [] }) =>
+        [harness, [...new Set([
+          ...activeItems.flatMap((item) => item.kind === "skill" ? [item.name] : []),
+          ...[...emittedProfileItems.flatMap((item) => item.kind === "skill" ? [item.name] : []), ...publishedSkills].filter((name) => !heldOff(harness, name)),
+          ...keptByPlugin.flatMap((item) => item.harness === harness ? [item.name] : []),
+        ])].sort()]));
       return {
         packs,
         installed,
@@ -346,6 +351,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         commands,
         dedupe,
         skillsLoaded,
+        keptByPlugin,
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),
         agents: engine.harnesses(),

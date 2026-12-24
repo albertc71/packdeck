@@ -741,8 +741,8 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   await chooseFilter(doc, 'Filter by status', 'all');
   [...card('matt').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
   button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, "Packdeck's switch is not applied: profiles decide");
-  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, `Kept on for ${GROK}: another skill named tdd is in a folder ${GROK} reads, so Packdeck did not switch it off there.`);
+  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, `Packdeck switched it off, but ${GROK} still has tdd`);
+  assert.equal(doc.querySelector('.inspector-switch-notes')!.textContent, `Kept on for ${GROK}: another skill named tdd is in a folder ${GROK} reads, and ${GROK} switches by name.`);
   button('Close inspector').click(); await tick();
   // The main switch asks every agent to switch tdd off; Grok keeps it, so the card counts Grok on and the switch shows
   // Packdeck's own request, off.

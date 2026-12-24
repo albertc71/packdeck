@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
-import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
+import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
@@ -116,6 +116,9 @@ export interface HarnessDedupeSelection {
   reads: { skills: string[]; hooks: string[]; agents: string[] };
   activeItems: DedupeItem[];
   emittedProfileItems: DedupeItem[];
+  // The skills in the plugins on disk, which can hold more than the switches give until the next write: a Packdeck whose
+  // library switches did not reach profiles left the switched-off skills in them.
+  publishedSkills?: string[];
   shadowed: DedupeOverlap[];
   activeDuplicates: DedupeOverlap[];
   symlinkAliases: DedupeOverlap[];
@@ -2035,6 +2038,7 @@ export function buildProfileItems(
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
   const ledTo = linksBefore(switchedOffSkills(home, warnings));
+  const given = givenHarnesses(packs, switches);
 
   for (const rawProfile of profiles) {
     if (!includeInactive && !rawProfile.on) continue;
@@ -2057,9 +2061,7 @@ export function buildProfileItems(
       const key = path.resolve(skill.directory);
       if (seenSkills.has(key)) continue;
       seenSkills.add(key);
-      const harnesses: HarnessId[] = isSavedCopy(packsById.get(skill.packId), skill.name)
-        ? [...savedCopyHarnesses([...switches], skill.packId, skill.name)]
-        : [...COPY_HARNESSES];
+      const harnesses: HarnessId[] = [...given(skill)];
       if (harnesses.length === 0) continue;
       const identity = canonicalSkillIdentity(skill.directory, warnings, undefined, undefined, ledTo);
       if (!identity) continue;
@@ -2820,6 +2822,8 @@ export function runDedupeCheck(
       selection.activeDuplicates = selection.activeDuplicates.filter(({ kind, items }) =>
         items.some((item) => item.sourceKind === "root") || (kind !== "hook" && loadsBoth(items)));
       const publishedItems = mine.flatMap(({ folder, profile, slug }) => scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings));
+      // A command written as a skill for Codex can share a switched-off skill's name, and it is not that skill.
+      selection.publishedSkills = publishedItems.flatMap((item) => item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" ? [item.name] : []);
       const loadedHooks: DedupeItem[] = [];
       // A skill's own hooks come last and never join loadedHooks: they run while their skill is in use, beside every
       // hook that always runs but not beside another skill's.
