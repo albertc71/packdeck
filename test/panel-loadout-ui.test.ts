@@ -185,8 +185,8 @@ test("Loadout lists all an agent loads for its whole name, old ones included, an
   await search("curs", []);
 });
 
-// Two changes that met: every switch goes on beside an agent's own closed folder, and may still be refused beside a closed
-// folder of subagents. With both closed, one notice said that switches work and the next that they may be refused.
+// Every switch goes on beside an agent's own closed folder but may still be refused beside a closed folder of subagents, so
+// with both closed the first notice must not promise that switches still work.
 test("the notice of a closed agent folder says that switches still work, but not while a subagent folder is closed too", {
   skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
 }, async (t) => {
