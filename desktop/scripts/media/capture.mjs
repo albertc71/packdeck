@@ -31,14 +31,13 @@ const repositoryUrl = "github.com/albertc71/packdeck";
 if (fs.existsSync(out) && fs.readdirSync(out).length && !fs.existsSync(path.join(out, "seed.log"))) throw new Error(`${out} is not empty and holds no earlier capture`);
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(out, { recursive: true });
-const root = path.join(out, "scratch");
-const env = createDemoHome(root);
-fs.writeFileSync(path.join(out, "seed.log"), seedLibrary(env));
-// The Add pack review shows a folder's full path, so the pack the video adds sits at a short path that names no one.
+// The app shows full paths, such as an agent's folder in the command palette, so the scratch home and the pack the video
+// adds sit at a short path that names no one. Its real path is used, as /tmp is a link on macOS and Packdeck does not write through one.
 const demoFolders = process.platform === "win32" ? path.join(path.parse(desktop).root, "packdeck-demo") : "/tmp/packdeck-demo";
 if (fs.existsSync(demoFolders)) throw new Error(`${demoFolders} already exists; remove it before recording`);
 const folderPack = path.join(demoFolders, "docs-pack");
-writeFolderPack(folderPack);
+fs.mkdirSync(demoFolders);
+const root = path.join(fs.realpathSync(demoFolders), "scratch");
 
 async function freePort() {
   const server = net.createServer().listen(0, "127.0.0.1");
@@ -65,7 +64,11 @@ async function capture(app, connected) {
   await page.waitForSelector("#content button");
   await record(page);
 }
+let env;
 try {
+  env = createDemoHome(root);
+  fs.writeFileSync(path.join(out, "seed.log"), seedLibrary(env));
+  writeFolderPack(folderPack);
   if (process.platform === "win32") {
     const app = spawn(executable, args, { env, stdio: "ignore" });
     const exited = once(app, "exit");
@@ -80,7 +83,6 @@ try {
     await runElectronProof(executable, args, { env, stdio: "ignore" }, capture);
   }
 } finally {
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 10 });
   fs.rmSync(demoFolders, { recursive: true, force: true, maxRetries: 10 });
 }
 
