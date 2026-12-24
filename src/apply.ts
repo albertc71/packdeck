@@ -7358,10 +7358,15 @@ function foreignCodexCopy(book: FileJournal | undefined, codex: string, id: stri
 
 // Restore keeps a previously verified record when it cannot inspect the cache. Undo must keep that same record
 // and its backup for retry; it never promotes a different or previously unverified copy.
-export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes"> {
+export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>): Pick<StateFile, "files" | "antigravityCopies" | "agentHomes" | "grokPlugins"> {
   const current = loadState(home);
   const files: StateFile["files"] = {};
   for (const [file, book] of Object.entries(current.files)) {
+    // Undo leaves a file in a folder left out as it is, so everything on record about it still holds.
+    if (isLeftOut(file)) {
+      files[file] = book;
+      continue;
+    }
     const codexCopies: Record<string, string> = {};
     for (const id of book.codexInstalls ?? []) {
       const expected = book.codexCopies?.[id];
@@ -7378,6 +7383,7 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
   }
   const antigravityCopies = Object.fromEntries(Object.entries(current.antigravityCopies ?? {}).filter(([folder, recorded]) => {
     if (!recorded || typeof recorded !== "object" || typeof recorded.identity !== "string" || typeof recorded.hash !== "string") return false;
+    if (isLeftOut(folder)) return true;
     const home = path.dirname(path.dirname(folder));
     if (resolvedPlace(home) !== home) return true;
     if (missingPlainly(folder, home)) return false;
@@ -7392,7 +7398,7 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
   // Native copies outlive Undo. Keep auditing homes where a copy may remain, including ones Packdeck does not own.
   const mayHoldCopies = (agentHome: string, agent: "codex" | "claude" | "antigravity") => {
     // An absent cache at a redirected home says nothing about the place Packdeck recorded.
-    if (resolvedPlace(agentHome) !== agentHome) return true;
+    if (isLeftOut(agentHome) || resolvedPlace(agentHome) !== agentHome) return true;
     const folder = path.join(agentHome, "plugins", ...(agent === "antigravity" ? [] : ["cache", "packdeck"]));
     if (missingPlainly(folder, agentHome)) return false;
     if (reachedThroughLink(folder, agentHome)) return true;
@@ -7405,7 +7411,10 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
   const codex = (current.agentHomes?.codex ?? []).filter((place) => mayHoldCopies(place, "codex"));
   const gemini = (current.agentHomes?.gemini ?? []).filter((place) => mayHoldCopies(place, "antigravity"));
   const claude = (current.agentHomes?.claude ?? []).filter((place) => mayHoldCopies(place, "claude"));
-  return { files, antigravityCopies, ...(codex.length || gemini.length || claude.length ? { agentHomes: { codex, gemini, claude } } : {}) };
+  // Undo binds the Grok Build folders it puts back itself, so only those it cannot reach are carried over.
+  const grok = (current.agentHomes?.grok ?? []).filter(isLeftOut);
+  const grokPlugins = Object.fromEntries(Object.entries(current.grokPlugins ?? {}).filter(([folder]) => isLeftOut(folder)));
+  return { files, antigravityCopies, grokPlugins, ...(codex.length || gemini.length || claude.length || grok.length ? { agentHomes: { codex, gemini, claude, grok } } : {}) };
 }
 
 const CODEX_MARKETPLACE = "[marketplaces.packdeck]";

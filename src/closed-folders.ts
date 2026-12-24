@@ -161,6 +161,16 @@ export function refuseLeftOut(target: string): void {
   if (folder) throw new Error(couldNotOpen(folder));
 }
 
+// The folder left out that holds an installed hook or subagent, which no scan lists while it is closed. An id starts with
+// the name of the agent folder its file is in, and a subagent's ends with the file's place there, since the folder of
+// subagents can be closed alone.
+export function leftOutItem(homes: Homes, id: string): ClosedFolder | undefined {
+  const [root, kind, ...place] = id.split(":");
+  const name = root.replace(/-(.)/g, (_, letter: string) => letter.toUpperCase());
+  const folder = Object.entries(resolveHarnessHomes(homes)).find(([key]) => key === name)?.[1];
+  return folder ? leftOutAt(path.join(folder, kind === "agent" || kind === "persona" ? place.join(":") : "")) : undefined;
+}
+
 // The folder found empty that keeps what is in folder out of sight, if one does.
 export const emptiedWhileShowing = (folder: string): string | undefined => showing
   ? shownEmptied.find((empty) => insideClosed([empty, ...(empty.recordedAt ?? []).map((place) => ({ ...empty, path: place }))], folder))?.path

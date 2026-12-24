@@ -1300,9 +1300,10 @@ journey("a command switched off in the window stays in the saved profile that ho
 
 // Intent: a report that an agent's own folder without permission, such as ~/.claude, left the app showing only the error.
 // The app must show every other agent and name that folder. A later finding: every switch and Restore still refused for the
-// other agents too. They must go on, name the folder and keep Packdeck's record of what it wrote there.
+// other agents too, and later the same of Undo and a hook switch. They must go on, name the folder and keep Packdeck's
+// record of what it wrote there.
 journey("an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again", {
-  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 2 * SHOT_ROOM_MS,
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 4 * SHOT_ROOM_MS,
 }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
@@ -1314,6 +1315,9 @@ journey("an agent's own folder the app cannot open is named while every other ag
   }
   const codexSettings = path.join(root, "codex", "config.toml");
   fs.appendFileSync(codexSettings, '\n[mcp_servers.docs]\ncommand = "docs-server"\n');
+  const cursorHooks = path.join(root, ".cursor", "hooks.json");
+  fs.mkdirSync(path.dirname(cursorHooks));
+  fs.writeFileSync(cursorHooks, `${JSON.stringify({ version: 1, hooks: { afterFileEdit: [{ command: "npm run format" }] } }, null, 2)}\n`);
   const claudeSettings = path.join(closed, "settings.json");
   const original = [codexSettings, claudeSettings].map((file) => fs.readFileSync(file, "utf8"));
   const engine = engineFromEnv(env);
@@ -1323,6 +1327,10 @@ journey("an agent's own folder the app cannot open is named while every other ag
     engine.addToProfile(profile, pack, skill);
   }
   engine.on("Daily");
+  const daily = fs.readFileSync(codexSettings, "utf8");
+  const operations = [{ op: "add-member", profile: "profile:Daily", pack: `pack:${pack}`, skill: "grill-with-docs" }, { op: "switch", id: "profile:Review", enabled: true }];
+  engine.plugins.apply({ operations }, engine.plugins.check({ operations }).digest);
+  assert.notEqual(fs.readFileSync(codexSettings, "utf8"), daily);
   const written = fs.readFileSync(claudeSettings, "utf8");
 
   // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
@@ -1352,6 +1360,22 @@ journey("an agent's own folder the app cannot open is named while every other ag
     assert.match(await said("claude"), /Can't open its folder/);
     assert.match(await said("codex"), /\bDetected/);
     await tab(page, "Installed");
+
+    await tab(page, "Plugins");
+    await click(page, "Undo");
+    await settled(page);
+    await shot(page, "closed-agent-folder-undo");
+    await goesOn("changed", "Undo");
+    assert.equal(fs.readFileSync(codexSettings, "utf8"), daily, "Undo puts Codex's settings back");
+
+    await tab(page, "Installed");
+    await page.locator('[data-focus-key="hub-tab:hooks"]').click();
+    await page.locator(".hook-card").filter({ hasText: "npm run format" }).getByRole("switch", { name: /^Toggle hook/ }).click();
+    await settled(page);
+    await shot(page, "closed-agent-folder-hook");
+    await goesOn("changed", "a hook switch");
+    assert.doesNotMatch(fs.readFileSync(cursorHooks, "utf8"), /npm run format/);
+    await page.locator('[data-focus-key="hub-tab:skills"]').click();
 
     await skills.getByRole("switch", { name: /^Toggle deploy-checks/ }).click();
     await goesOn("changed", "a skill switch");

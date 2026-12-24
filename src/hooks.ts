@@ -16,7 +16,7 @@ import {
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { closedBy, folderEntries, isLeftOut, isShowing, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt, leftOutItem, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
 import {
   antigravityPluginEnabled,
@@ -5326,6 +5326,8 @@ function switchHook(
   mode?: HookSwitchMode,
   step?: { onUndo?: (undo: HookUndo) => void; onShared?: (shared: HookSharedReaders) => void },
 ): HookToggleResult {
+  const closed = leftOutItem(options.homes, id);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch the hooks in it`);
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
   if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
@@ -5377,6 +5379,9 @@ function switchHook(
     ? hook.states.find((s) => s.harness === harness)
     : hook.states[0];
   if (!targetState) {
+    // Grok Build's terminal version also reads other agents' hooks, but none shows as its own while its folder is left out.
+    const grok = harness === "grok" ? leftOutAt(options.homes.grok) : undefined;
+    if (grok) throw new PackdeckError(`${couldNotOpen(grok)}, so it cannot switch hooks for ${agentName("grok")}`);
     throw new PackdeckError(`hook ${hook.id} does not apply to harness ${harness}`);
   }
   if (!targetState.canToggle || targetState.mode === "read-only") {
@@ -5473,12 +5478,14 @@ export function toggleHooksMany(
   },
   mode?: { askShared: true },
 ): HooksToggleManyResult {
+  const open = items.filter((item) => !leftOutItem(options.homes, item.id));
+  const targets = open.length ? open : items;
   const collectShared = (hooks: HookRecord[]) => {
     const readBy = hookReaders(options.homes, home);
     const shared: HookSharedReaders[] = [];
     let needsAsk = false;
-    for (let index = 0; index < items.length; index += 1) {
-      const item = items[index]!;
+    for (let index = 0; index < targets.length; index += 1) {
+      const item = targets[index]!;
       if (item.harness === undefined) continue;
       const hook = hooks.find((candidate) => candidate.id === item.id);
       if (!hook || hook.enforced || hook.sourceKind === "library") continue;
@@ -5536,7 +5543,7 @@ export function toggleHooksMany(
     return { ...settled, notices: [...new Set(done.flatMap((item) => item.notices))] };
   };
   try {
-    for (const item of items) {
+    for (const item of targets) {
       const itemMode = mode?.askShared && item.harness !== undefined
         ? { askShared: true as const, ...(item.confirmedReaders !== undefined ? { confirmedReaders: item.confirmedReaders } : {}) }
         : undefined;

@@ -1040,10 +1040,15 @@ export function openEngine(options: EngineOptions) {
   };
   // Name each folder or Gemini CLI file a switch or Restore skips so that the receipt records it too.
   type Outcome = (once: string) => string;
+  const kept = "it changed nothing there and kept its record of what it wrote there.";
+  const switchAgain: Outcome = (once) => `${kept} ${once}, switch again.`;
+  // For what asking again would not repeat: a second press of one switch turns it back, and a second Undo takes back the
+  // set before.
+  const nextSwitch: Outcome = (once) => `${kept} ${once}, your next profile switch brings it up to date.`;
   const leavingClosed = <T,>(
     run: (closed: ClosedFolder[], lines: string[]) => T,
     name: (result: T, lines: string[]) => T,
-    outcome: Outcome = (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again.`,
+    outcome = switchAgain,
     subagentOutcome = outcome,
     { agents, subagents, geminiCliFiles } = closedFolders(),
     fileOutcome = "it changed nothing for Gemini CLI.",
@@ -1063,21 +1068,20 @@ export function openEngine(options: EngineOptions) {
     return name(leavingOut(closed, () => run(closed, lines), geminiCliFiles), lines);
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
-  const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
-  // A hook, subagent, command or tool server switch, and a yes given or taken back, leave out only a folder that is gone,
-  // replaced, emptied or a missing linked Grok folder: a closed one stops the work with an error that names it. A yes
-  // cannot be taken back twice, so the line says what refreshes a pack's part instead.
+  const switching = <T extends { effects: string[] },>(run: () => T, outcome?: Outcome): T => leavingClosed(run, named, outcome);
+  // A command switch or turning package runners off leaves out only a folder that is gone, replaced, emptied or a missing
+  // linked Grok folder: a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the
+  // line says what refreshes a pack's part instead.
   const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named,
     (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again or, for a pack's hook or tool server, switch its profile off and on.`,
     undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record || folder.emptied || folder.missing), subagents: [], geminiCliFiles: [] });
-  // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
-  // is refused while a folder it needs is closed.
-  const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
+  // A change to a profile that is off has no report, since it touches no agent's files.
+  const changingProfile = <T extends { report: ApplyReport | null },>(run: () => T, outcome = nextSwitch): T =>
+    leavingClosed(run, (result, lines) => (result.report ? { ...result, report: named(result.report, lines) } : result), outcome);
   const shownChecks = createShownChecks();
   const checkSet = (set: ChangeSet): Checked => {
     refreshAgents();
     const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary(), shownChecks);
-    if (!onlySwitches(set)) return check();
     return leavingClosed(check, (checked, lines) => ({ ...checked, note: [checked.note, ...lines].filter(Boolean).join("\n") }),
       (once) => `this changes nothing there and keeps its record of what it wrote there. ${once}, switch again.`,
       undefined, undefined,
@@ -1085,7 +1089,11 @@ export function openEngine(options: EngineOptions) {
   };
   const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
     const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest, shownChecks);
-    try { return watch(() => onlySwitches(set) ? switching(apply) : apply()); }
+    try { return watch(() => switching(apply)); }
+    finally { refreshAgents(); }
+  };
+  const undoSet = (id?: string) => {
+    try { return switching(() => undoNewest(options.home, pluginHost(), id), nextSwitch); }
     finally { refreshAgents(); }
   };
   // A switch asked for only inside a folder left out has nothing else to go on with.
@@ -1624,10 +1632,7 @@ export function openEngine(options: EngineOptions) {
       return withTranscripts((files) => decidePlan(files, options.home, input, (set, watched) => locked(() => applySet(set, input.digest, watched))));
     },
     changePlanUndo(input: { conversation: string; message: number }) {
-      return withTranscripts((files) => undoPlan(files, input, (history) => locked(() => {
-        try { return undoNewest(options.home, pluginHost(), history); }
-        finally { refreshAgents(); }
-      })));
+      return withTranscripts((files) => undoPlan(files, input, (history) => locked(() => undoSet(history))));
     },
     async converseSuggestion(input: Parameters<typeof decideSuggestion>[1]) {
       const check = (target: ConverseTarget) => {
@@ -3718,10 +3723,7 @@ export function openEngine(options: EngineOptions) {
       // digest, when given, is the one the person was shown; id, when given, is the History entry they pressed Undo on.
       apply: (set: unknown, digest?: string) => applySet(parseChangeSet(set), digest),
       history: () => describeHistory(options.home),
-      undo: (id?: string) => {
-        try { return undoNewest(options.home, pluginHost(), id); }
-        finally { refreshAgents(); }
-      },
+      undo: undoSet,
     },
     // Sets a coding agent staged with packdeck plugins stage. Staging and reading take no lock; Apply, Discard and Undo
     // hold it for the whole step, so two presses never apply one set twice.
@@ -3742,10 +3744,7 @@ export function openEngine(options: EngineOptions) {
         if (input.decision === "apply" && (typeof input.digest !== "string" || !/^[0-9a-f]{64}$/.test(input.digest))) throw new PackdeckError("Apply needs the digest of the check that was shown");
         return locked(() => decideStaged(options.home, input, (set) => applySet(set, input.digest)));
       },
-      undo: (input: { id: string }) => locked(() => undoStaged(options.home, input, (history) => {
-        try { return undoNewest(options.home, pluginHost(), history); }
-        finally { refreshAgents(); }
-      })),
+      undo: (input: { id: string }) => locked(() => undoStaged(options.home, input, undoSet)),
       close: (input: { id: string }) => closeStaged(options.home, input),
     },
     // The CLI and desktop drain plugin recovery notes and lock-release warnings even for results without an effects list.
@@ -3945,7 +3944,7 @@ export function openEngine(options: EngineOptions) {
   };
   const use = (name: string, opts?: { exclusive?: boolean }) => {
     const exclusive = opts?.exclusive !== false;
-    const result = leavingClosed(() => engine.useProfile(name, opts), (used, lines) => ({ ...used, report: { ...used.report, effects: [...used.report.effects, ...lines] } }));
+    const result = changingProfile(() => engine.useProfile(name, opts), switchAgain);
     const action = exclusive ? `Use profile ${name}` : `Use profile ${name} (stacked)`;
     const recovery = result.deactivated.length
       ? `Turn ${result.deactivated.join(", ")} back on to restore the previous stack, or use Restore agent settings.`
@@ -3986,11 +3985,11 @@ export function openEngine(options: EngineOptions) {
     previewCurrentStateProfile: () => engine.previewCurrentStateProfile(),
     saveCurrentStateProfile: (...args: Parameters<typeof engine.saveCurrentStateProfile>) => locked(() => engine.saveCurrentStateProfile(...args)),
     importProfiles: (...args: Parameters<typeof engine.importProfiles>) => locked(() => engine.importProfiles(...args)),
-    addToProfile: (...args: Parameters<typeof engine.addToProfile>) => locked(() => engine.addToProfile(...args)),
-    addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => locked(() => engine.addManyToProfile(...args)),
+    addToProfile: (...args: Parameters<typeof engine.addToProfile>) => locked(() => changingProfile(() => engine.addToProfile(...args))),
+    addManyToProfile: (...args: Parameters<typeof engine.addManyToProfile>) => locked(() => changingProfile(() => engine.addManyToProfile(...args))),
     setTags: (...args: Parameters<typeof engine.setTags>) => locked(() => engine.setTags(...args)),
     batchTags: (...args: Parameters<typeof engine.batchTags>) => locked(() => engine.batchTags(...args)),
-    removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => locked(() => engine.removeFromProfile(...args)),
+    removeFromProfile: (...args: Parameters<typeof engine.removeFromProfile>) => locked(() => changingProfile(() => engine.removeFromProfile(...args))),
     removePack: (...args: Parameters<typeof engine.removePack>) => locked(() => engine.removePack(...args)),
     switchReceipts: () => loadSwitchReceipts(options.home),
     on: (name: string) => locked(() => switchOn(name)),
@@ -4150,14 +4149,14 @@ export function openEngine(options: EngineOptions) {
       apply: (...args: Parameters<typeof engine.plugins.apply>) => locked(() => engine.plugins.apply(...args)),
       undo: (...args: Parameters<typeof engine.plugins.undo>) => locked(() => engine.plugins.undo(...args)),
     },
-    allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => besideLost(() => engine.allowPart(...args))),
+    allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => switching(() => engine.allowPart(...args), nextSwitch)),
     denyPart: (...args: Parameters<typeof engine.denyPart>) => {
       let trouble: string | null = null;
-      const result = locked(() => besideLost(() => engine.denyPart(...args)), (error) => { trouble = error instanceof Error ? error.message : String(error); });
+      const result = locked(() => switching(() => engine.denyPart(...args), nextSwitch), (error) => { trouble = error instanceof Error ? error.message : String(error); });
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
-      const result = besideLost(() => engine.toggleHook(...args));
+      const result = switching(() => engine.toggleHook(...args), nextSwitch);
       if (result.needsConfirmation) return { ...result, effects: [] };
       const [id, on, harness] = args;
       const action = result.notices.length ? "Restore shared hook" : `Switch hook ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`;
@@ -4165,7 +4164,7 @@ export function openEngine(options: EngineOptions) {
       return result;
     }),
     toggleHooksMany: (...args: Parameters<typeof engine.toggleHooksMany>) => locked(() => {
-      const result = besideLost(() => engine.toggleHooksMany(...args));
+      const result = switching(() => engine.toggleHooksMany(...args));
       if (result.needsConfirmation) return { ...result, effects: [] };
       recordHookSwitchReceipt(options.home, `Switch ${args[0].length} hook${args[0].length === 1 ? "" : "s"}`, result, "Toggle those hooks back, or use Restore agent settings (also clears approvals).");
       return result;
@@ -4176,25 +4175,25 @@ export function openEngine(options: EngineOptions) {
       return result;
     }),
     toggleAgent: (...args: Parameters<typeof engine.toggleAgent>) => locked(() => {
-      const result = besideLost(() => engine.toggleAgent(...args));
+      const result = switching(() => engine.toggleAgent(...args), nextSwitch);
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "subagent", `Switch subagent ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the subagent back, or use Restore agent settings.");
       return result;
     }),
     toggleAgentsMany: (...args: Parameters<typeof engine.toggleAgentsMany>) => locked(() => {
-      const result = besideLost(() => engine.toggleAgentsMany(...args));
+      const result = switching(() => engine.toggleAgentsMany(...args));
       recordDirectReceipt(options.home, "subagent", `Switch ${args[0].length} subagent${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those subagents back, or use Restore agent settings.");
       return result;
     }),
     applyMcpTranslation: (...args: Parameters<typeof engine.applyMcpTranslation>) => locked(() => engine.applyMcpTranslation(...args)),
     toggleMcpServer: (...args: Parameters<typeof engine.toggleMcpServer>) => locked(() => {
-      const result = besideLost(() => engine.toggleMcpServer(...args));
+      const result = switching(() => engine.toggleMcpServer(...args), nextSwitch);
       const [id, on, harness] = args;
       recordDirectReceipt(options.home, "mcp", `Switch MCP server ${id}${harness ? ` for ${harness}` : ""} ${on ? "on" : "off"}`, result.effects, "Toggle the MCP server back, or use Restore agent settings (also clears approvals).");
       return result;
     }),
     toggleMcpServersMany: (...args: Parameters<typeof engine.toggleMcpServersMany>) => locked(() => {
-      const result = besideLost(() => engine.toggleMcpServersMany(...args));
+      const result = switching(() => engine.toggleMcpServersMany(...args));
       recordDirectReceipt(options.home, "mcp", `Switch ${args[0].length} MCP server${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those MCP servers back, or use Restore agent settings (also clears approvals).");
       return result;
     }),

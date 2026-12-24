@@ -31,7 +31,7 @@ import { listedModWords, MOD_WARNING, modWords } from "./mods.ts";
 import { packChoiceOption, previewPartNames, unchangedButPicked } from "./preview-part-names.ts";
 import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
-import { couldNotOpen } from "./closed-folders.ts";
+import { couldNotOpen, whileShowing } from "./closed-folders.ts";
 import { STAGED_LIMITS } from "./staged-sets.ts";
 import { RestoreChanged, restorePlanLines, RestoreRun, type RestorePlan } from "./restore-plan.ts";
 
@@ -887,7 +887,8 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     }
     if (action === "on" || action === "off") {
       const id = required(positionalArgs(rest.slice(1))[0], `mcp ${action} needs an MCP server id`);
-      const existing = engine.mcpServers().find((item) => item.id === id);
+      // This only asks where the server comes from. The switch itself names an agent's folder it could not open.
+      const existing = whileShowing(() => engine.mcpServers()).find((item) => item.id === id);
       if (existing?.sourceKind === "library") {
         throw new PackdeckError(`cannot toggle library MCP server ${id} via mcp ${action}; use \`packdeck parts ${action === "on" ? "allow" : "deny"} ${id}\` instead`);
       }

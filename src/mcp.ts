@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { activeCopies, discoverTakeovers, placesOf, unlistedParts, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { approvedNow, loadApprovals } from "./approvals.ts";
-import { refuseLeftOut } from "./closed-folders.ts";
+import { couldNotOpen, leftOutAt, refuseLeftOut } from "./closed-folders.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -1863,13 +1863,12 @@ function asNowListed(done: McpToggleResult, id: string, servers: McpServerRecord
 // again right before they are used, here or by the approval handler, so one look may serve a whole set. A changed result
 // still holds the record from before the switch.
 function switchMcpServer(home: string, options: ApplyOptions, servers: McpServerRecord[], id: string, enabled: boolean, harness?: HarnessId, partActions?: McpPartActions): McpToggleResult {
+  // The look skips an agent whose folder is left out, along with its switched off servers.
+  const source = resolvedSourceFileForId(id, options.homes);
+  const closed = source && leftOutAt(source);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch the MCP servers in it`);
   const target = servers.find((item) => item.id === id);
-  if (!target) {
-    // The look skips an agent whose folder is left out, along with its switched off servers.
-    const file = resolvedSourceFileForId(id, options.homes);
-    if (file) refuseLeftOut(file);
-    throw new PackdeckError(`no MCP server found: ${id}`);
-  }
+  if (!target) throw new PackdeckError(`no MCP server found: ${id}`);
   // No server has a switch per agent: only its one entry, or a library server's one yes, can change. Passing over the
   // named agent would switch another agent's server.
   if (harness !== undefined && target.sourceKind === "library") {
