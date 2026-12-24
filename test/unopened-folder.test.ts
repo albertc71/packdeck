@@ -265,6 +265,111 @@ test("whichever agents' own folders cannot be opened, the app and packdeck blind
   }
 });
 
+// Every folder Packdeck reads subagents from, each with a subagent's file and a folder that holds another. The app lists the
+// second only where listed is true; the duplicate check reads it in all but ~/.agents/agents.
+const SUBAGENT_FOLDERS = [
+  { folder: ".claude/agents", file: "reviewer", inside: "release-notes" }, { folder: ".codex/agents", file: "sql-tuner", inside: "deploy-checker" },
+  { folder: ".gemini/config/agents", file: "screenshot-checker", inside: "layout-checker", listed: true }, { folder: ".grok/agents", file: "log-reader", inside: "incident-writer" },
+  { folder: ".grok/personas", file: "tutor", inside: "interviewer" }, { folder: ".pi/agent/agents", file: "changelog-writer", inside: "version-checker" },
+  { folder: ".copilot/agents", file: "issue-sorter", inside: "label-checker" }, { folder: ".kimi/agents", file: "translator", inside: "glossary-keeper" },
+  { folder: ".kimi-code/agents", file: "benchmarker", inside: "profiler" }, { folder: ".config/opencode/agents", file: "migration-writer", inside: "schema-checker" },
+  { folder: ".config/opencode/agent", file: "test-writer", inside: "fixture-writer" }, { folder: ".cursor/agents", file: "planner", inside: "refactorer" },
+  { folder: ".agents/agents", file: "researcher", inside: "librarian", listed: true },
+];
+
+function subagentFolders(t: TestContext) {
+  const { home, homes, snapshot } = agentFolders(t);
+  const subagent = (file: string, name: string) => {
+    fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
+    fs.writeFileSync(path.join(home, file), `---\nname: ${name}\ndescription: Works on one part of a project\n---\n\nName each file you read.\n`);
+  };
+  for (const { folder } of SUBAGENT_FOLDERS) fs.rmSync(path.join(home, folder), { recursive: true, force: true });
+  for (const { folder, file, inside } of SUBAGENT_FOLDERS) {
+    subagent(`${folder}/${file}.md`, file);
+    subagent(`${folder}/${inside}/agent.md`, inside);
+  }
+  const namedBy = (audit: ReturnType<typeof computeBlindSpots>) => audit.warnings.map((warning) => {
+    assert.equal(warning.message, "Could not open a subagent folder: EACCES: permission denied");
+    return warning.path!;
+  }).sort();
+  const audit = () => computeBlindSpots(homes, homes.packdeck);
+  return { home, snapshot, subagent, audit, namedBy };
+}
+
+// Intent: a report that a folder inside an agent's agents folder that could not be opened, such as ~/.claude/agents/reviewer,
+// stopped the app and packdeck blind-spots. Both must show everything else and name that folder.
+// Bounded check of one rule on the real scan: whichever subagent folders, or folders inside them, cannot be opened, the app
+// and packdeck blind-spots both name exactly those, one inside another only by the outer, and show everything outside them.
+// Every set of up to two of the thirteen inner folders is tried, each of the thirteen subagent folders alone and with the
+// folder inside it, and all twenty-six at once.
+test("whichever subagent folders, or folders inside them, cannot be opened, the app and packdeck blind-spots name exactly those and show everything else", { skip: readsEverything || passesThrough }, (t) => {
+  const { home, snapshot, audit, namedBy } = subagentFolders(t);
+  const inner = SUBAGENT_FOLDERS.map(({ folder, inside }) => `${folder}/${inside}`);
+  const outer = SUBAGENT_FOLDERS.map(({ folder }) => folder);
+  const sets = [
+    [], ...inner.map((folder) => [folder]), ...inner.flatMap((one, index) => inner.slice(index + 1).map((two) => [one, two])),
+    ...outer.map((folder) => [folder]), ...outer.map((folder, index) => [folder, inner[index]]), [...outer, ...inner],
+  ];
+  assert.equal(sets.length, 119);
+  const others = (app: ReturnType<typeof snapshot>, { warnings: _, generatedAt: _at, ...findings }: ReturnType<typeof audit>) => ({
+    skills: app.installed.map((item) => item.key), hooks: app.hooks.map((hook) => [hook.id, hook.harnesses]), servers: app.mcpServers.map((server) => [server.name, server.harnesses]), agents: app.agents, findings,
+  });
+  const open = others(snapshot(), audit());
+  assert.deepEqual([open.skills.length, open.hooks.length, open.servers.length], [12, 4, 2]);
+
+  for (const shut of sets) {
+    const label = `closed: ${shut.join(", ") || "none"}`;
+    const within = (folder: string) => shut.some((other) => folder === other || folder.startsWith(`${other}/`));
+    const named = shut.filter((folder) => !shut.some((other) => folder.startsWith(`${other}/`))).map((folder) => path.join(home, folder)).sort();
+    closed(shut.map((folder) => path.join(home, folder)), () => {
+      const app = snapshot();
+      const blind = audit();
+      assert.deepEqual([...app.unopenedFolders].sort((a, b) => a.path < b.path ? -1 : 1), named.map((folder) => ({ path: folder, code: "EACCES", subagentFolder: true })), `the app names, ${label}`);
+      assert.deepEqual(namedBy(blind), named, `blind-spots names, ${label}`);
+      assert.deepEqual(app.subagents.map((agent) => agent.name).sort(), SUBAGENT_FOLDERS.flatMap(({ folder, file, inside, listed }) => [
+        ...(within(folder) ? [] : [file]), ...(listed && !within(`${folder}/${inside}`) ? [inside] : []),
+      ]).sort(), `the app's subagents, ${label}`);
+      assert.deepEqual(others(app, blind), open, `everything else, ${label}`);
+    });
+  }
+});
+
+test("a subagent folder is named by its link, inside a closed agent's folder only by that folder, and not when it leads nowhere or can still be read", { skip: readsEverything || passesThrough }, (t) => {
+  const { home, snapshot, subagent, audit, namedBy } = subagentFolders(t);
+  const at = (folder: string) => path.join(home, folder);
+  subagent("team/subagents/onboarding/agent.md", "onboarding");
+  subagent("team/subagents/handbook.md", "handbook");
+  subagent(".claude/agents/.retired/agent.md", "retired");
+  fs.symlinkSync(at("team/subagents/onboarding"), at(".claude/agents/onboarding"));
+  fs.symlinkSync(at("team/subagents/handbook.md"), at(".claude/agents/handbook.md"));
+  fs.symlinkSync(at("removed"), at(".claude/agents/removed"));
+  fs.symlinkSync(at(".claude/agents/itself"), at(".claude/agents/itself"));
+  const names = () => [snapshot().unopenedFolders.map((folder) => folder.path).sort(), namedBy(audit())];
+  assert.deepEqual(names(), [[], []]);
+  for (const [shut, named] of [
+    [["team/subagents/onboarding"], [".claude/agents/onboarding"]],
+    [["team"], [".claude/agents/onboarding"]],
+    [[".claude/agents/.retired"], [".claude/agents/.retired"]],
+  ]) {
+    closed(shut.map(at), () => assert.deepEqual(names(), [named.map(at), named.map(at)], `closed: ${shut}`));
+  }
+  closed([at(".claude"), at(".claude/agents/release-notes")], () => {
+    assert.deepEqual([snapshot().unopenedFolders.map((folder) => folder.path), audit().warnings.map((warning) => warning.path)], [[at(".claude")], [at(".claude")]]);
+  });
+  // Listing and entering a folder are two permissions, and Packdeck needs each somewhere: it lists the subagent folder and
+  // only looks for agent.md in a folder inside it.
+  for (const [mode, folder, named] of [
+    [0o444, ".claude/agents", true], [0o111, ".claude/agents", true], [0o444, ".claude/agents/release-notes", true], [0o111, ".claude/agents/release-notes", false],
+  ] as const) {
+    fs.chmodSync(at(folder), mode);
+    try {
+      assert.deepEqual(names(), named ? [[at(folder)], [at(folder)]] : [[], []], `${folder} at mode ${mode.toString(8)}`);
+    } finally {
+      fs.chmodSync(at(folder), 0o755);
+    }
+  }
+});
+
 // A person adds another agent by naming its folders in a manifest. A review found that such an agent dropped out of the app
 // while its folder was closed, with nothing naming the folder.
 test("a closed folder that holds what an added agent's manifest names is named, and a folder that is gone is not", { skip: readsEverything || passesThrough }, (t) => {
@@ -295,8 +400,10 @@ test("a closed folder that holds what an added agent's manifest names is named, 
 
 // Showing what else is there must not let a switch go on without the folder: Packdeck could then drop its record of what
 // it wrote inside.
-test("with an agent's own folder closed, the app still shows a profile that holds a skill in it, and every switch refuses and changes no agent's files", { skip: readsEverything || passesThrough }, (t) => {
+test("with an agent's own folder or a folder inside its agents folder closed, the app still shows every profile, and every switch refuses and changes no agent's files", { skip: readsEverything || passesThrough }, (t) => {
   const { home, engine, snapshot } = agentFolders(t);
+  fs.mkdirSync(path.join(home, ".claude/agents/release-notes"));
+  fs.writeFileSync(path.join(home, ".claude/agents/release-notes/agent.md"), "---\nname: release-notes\ndescription: Drafts release notes\n---\n\nList each merged change.\n");
   snapshot();
   engine.createProfile("Daily");
   engine.addToProfile("Daily", "installed:claude", "code-review");
@@ -311,7 +418,7 @@ test("with an agent's own folder closed, the app still shows a profile that hold
   const before = { profiles: profiles(), files: agentFiles() };
   assert.deepEqual(before.profiles, [["Daily", true, ["code-review"]], ["Release", false, ["release-notes"]]]);
 
-  for (const folder of [".claude", ".agents", ".codex", ".config"]) {
+  for (const folder of [".claude", ".agents", ".codex", ".config", ".claude/agents/release-notes"]) {
     closed([path.join(home, folder)], () => {
       assert.deepEqual(profiles(), before.profiles, `the profiles, closed: ${folder}`);
       for (const [name, turn] of Object.entries({
@@ -448,4 +555,38 @@ test("a linked skill is still switched off while a folder it leads to holds a cl
     engine.toggleInstalledSkill({ ...target, enabled: true });
     assert.ok(fs.existsSync(path.join(linked, "SKILL.md")));
   });
+});
+
+// Intent: a review found that with one of these folders closed the app listed every hook, but opening any of them, also one
+// of another agent, showed only the error, and so did the guardrails saved for it. What the app lists must also open.
+test("with an agent's own folder or a folder inside its agents folder closed, every hook and subagent outside it opens with its text and saved guardrails, and the pack parts load", { skip: readsEverything || passesThrough }, (t) => {
+  const { home, engine } = agentFolders(t);
+  const at = (file: string) => path.join(home, file);
+  fs.mkdirSync(at(".claude/agents/release-notes"));
+  fs.writeFileSync(at(".claude/agents/release-notes/agent.md"), "---\nname: release-notes\ndescription: Drafts release notes\n---\n\nList each merged change.\n");
+  fs.mkdirSync(at(".codex/hooks"));
+  fs.writeFileSync(at(".codex/hooks/guard.mjs"), 'import fs from "node:fs";\nconst call = JSON.parse(fs.readFileSync(0, "utf8"));\nprocess.exit(call.tool_input.command === "git push --force" ? 2 : 0);\n');
+  fs.writeFileSync(at(".codex/hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `node ${JSON.stringify(at(".codex/hooks/guard.mjs"))}` }] }] } }));
+  const ask = createPanelRequests(engine);
+  const guarded = ask["packdeck.snapshot"]().hooks.find((hook) => hook.sourceFile === at(".codex/hooks.json"))!;
+  ask["packdeck.hook.guardrail.save"]({ id: guarded.id, input: { name: "Block force push", expect: "deny", stdinJson: '{"tool_name":"Bash","tool_input":{"command":"git push --force"}}' } });
+
+  const files = [
+    ".agents/agents/researcher.md", ".agents/hooks.json", ".agents/hooks/notify.sh", ".claude/agents/reviewer.md", ".claude/settings.json",
+    ".codex/hooks.json", ".codex/hooks/guard.mjs", ".cursor/agents/planner.md", ".cursor/hooks.json",
+  ];
+  const texts = files.map((file) => [file, fs.readFileSync(at(file), "utf8")]);
+  for (const folder of [".claude/agents/release-notes", ".claude", ".agents", ".codex", ".cursor", ".grok", ".gemini", ".config"]) {
+    closed([at(folder)], () => {
+      const { hooks, subagents } = ask["packdeck.snapshot"]();
+      const opened = [
+        ...hooks.map(({ id, sourceFile }) => [path.relative(home, sourceFile), ask["packdeck.hooks.read"]({ id }).content]),
+        ...subagents.map(({ id, sourceFile }) => [path.relative(home, sourceFile), ask["packdeck.agents.read"]({ id }).content]),
+      ].sort(([a], [b]) => a < b ? -1 : 1);
+      assert.deepEqual(opened, texts.filter(([file]) => !file.startsWith(`${folder}/`)), `closed: ${folder}`);
+      const saved = hooks.flatMap(({ id }) => ask["packdeck.hook.guardrails"]({ id }).map((item) => item.name));
+      assert.deepEqual(saved, folder === ".codex" ? [] : ["Block force push"], `the saved guardrails, closed: ${folder}`);
+      assert.doesNotThrow(() => ask["packdeck.parts"](), `the pack parts, closed: ${folder}`);
+    });
+  }
 });
