@@ -11,20 +11,14 @@ import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+import { onAnotherDisk } from "./two-disks.ts";
 
-// A second disk cannot be had on every computer, so the rename between the skill folders and Packdeck's folder is refused
-// the way the system refuses one between disks. Everything after that refusal is real.
 function setup(t: TestContext, ...agents: ("claude" | "codex" | "kimi" | "opencode" | "cursor")[]) {
   const root = scratchFolder(t, "packdeck-disks-");
   const homes = defaultHomes(root);
   for (const home of [homes.packdeck, ...agents.map((id) => homes[id]!)]) fs.mkdirSync(home, { recursive: true });
   const disabled = path.join(homes.packdeck, "disabled");
-  const apart = (file: string) => file.startsWith(disabled + path.sep);
-  const rename = fs.renameSync;
-  t.mock.method(fs, "renameSync", (from: string, to: string) => {
-    if (apart(from) !== apart(to) && fs.lstatSync(from).isDirectory()) throw Object.assign(new Error("Cross-device rename"), { code: "EXDEV" });
-    rename(from, to);
-  });
+  onAnotherDisk(t, homes.packdeck);
   const skill = (folder: string, name: string) => {
     fs.mkdirSync(path.join(folder, "templates"), { recursive: true });
     fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: Keeps CHANGELOG.md in order after each merge\n---\n\nStart from templates/minor.md.\n`);

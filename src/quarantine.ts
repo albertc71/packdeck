@@ -116,6 +116,17 @@ function unreadableEntries(file: string): { file: string; why: string }[] {
   }
 }
 
+function unreadableDetailIn(file: string): string | undefined {
+  const [first, ...others] = unreadableEntries(file);
+  return first && `Packdeck could not read ${first.file} (${first.why})${others.length ? ` and ${others.length} more` : ""}`;
+}
+
+function copyTree(from: string, to: string, errorOnExist = true): void {
+  // The filter keeps Node from copying folders in C++, where on some versions, such as 22.18, a folder it cannot open or
+  // create ends the whole process instead of throwing, so nothing would be undone.
+  fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist, filter: () => true });
+}
+
 // Called before a folder is copied to another disk. check throws once that folder or one above it is another one, or it
 // holds anything else, .git included, since an edit made meanwhile may be in no other place.
 function asCopied(directory: string): { check: () => void; remove: () => void } {
@@ -294,11 +305,10 @@ export function quarantineSkill(
     // Cross-device fallback: read everything, copy, verify digest, record manifest, and only then remove source.
     // The reading comes first to tell a file that cannot be read, which leaves only this skill on, from a copy that
     // cannot be written, which stops the switch.
-    const [unreadable, ...others] = unreadableEntries(skill.directory);
+    const unreadable = unreadableDetailIn(skill.directory);
     if (unreadable) {
       pruneEmptyDirs(path.dirname(quarantinePath), path.join(home, "disabled"));
-      const more = others.length ? ` and ${others.length} more` : "";
-      throw SkillStaysOnError.withCode("RUNTIME_ERROR", `Packdeck could not read ${unreadable.file} (${unreadable.why})${more}, so it could not copy the skill's folder to ${path.join(home, "disabled")}, which is on another disk`);
+      throw SkillStaysOnError.withCode("RUNTIME_ERROR", `${unreadable}, so it could not copy the skill's folder to ${path.join(home, "disabled")}, which is on another disk`);
     }
     checkWriteRoute(quarantinePath);
     checkFree();
@@ -309,9 +319,7 @@ export function quarantineSkill(
     try {
       const source = asCopied(skill.directory);
       try {
-        // The filter keeps Node from copying folders in C++, where on some versions, such as 22.18, a folder it cannot
-        // create ends the whole process instead of throwing, so nothing would be undone.
-        fs.cpSync(skill.directory, quarantinePath, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true, filter: () => true });
+        copyTree(skill.directory, quarantinePath);
       } finally {
         // A copy that stopped part way, as on a full disk, is removed below like one that does not match.
         if (fs.existsSync(quarantinePath)) copy = switchRoutes(quarantinePath);
@@ -881,6 +889,61 @@ function assertPlainAncestors(target: string, boundaryRoots: string[], label: st
   }
 }
 
+// Names the subagent, hook or command, which the system's own error does not.
+function entitySwitchError(name: string, error: unknown): PackdeckError {
+  if (error instanceof PackdeckError) return error;
+  return new PackdeckError(`Cannot switch ${name}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+}
+
+function makeParent(name: string, file: string): void {
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  } catch (error) {
+    throw entitySwitchError(name, error);
+  }
+}
+
+// Stands in for a rename between two disks, up to the removal of the original. When any of it fails, nothing of the copy
+// stays, so the next try finds the place free.
+function copyEntity(
+  home: string,
+  entry: EntityQuarantineEntry,
+  from: string,
+  to: string,
+  confirm: () => void,
+  record?: { save: () => void; undo: () => void },
+): void {
+  let copy: string | null | undefined;
+  try {
+    const unreadable = unreadableDetailIn(from);
+    if (unreadable) throw new PackdeckError(`Cannot switch ${entry.name}: ${unreadable}, so it could not copy ${path.basename(from)} to ${path.dirname(to)}, which is on another disk`);
+    confirm();
+    // A folder is made before it is filled, so that the place is Packdeck's own when an undo clears it.
+    if (entry.isDirectory) fs.mkdirSync(to);
+    else fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+    copy = entityIdentity(to);
+    if (entry.isDirectory) {
+      // On newer versions of Node, such as 24.24, errorOnExist refuses the folder made above. Without it a file someone
+      // put there meanwhile is passed over, which the digest below sees.
+      copyTree(from, to, false);
+      fs.chmodSync(to, fs.statSync(from).mode);
+    }
+    if (entry.sha256 && (entry.isDirectory ? hashSkill(to) : hashFile(to)) !== entry.sha256) {
+      throw new PackdeckError(`Cannot switch ${entry.name}: its copy at ${to} does not match ${from}, which is left as it was`);
+    }
+    record?.save();
+  } catch (error) {
+    undoOrReport(entitySwitchError(entry.name, error), `Packdeck could not clean up the copy of ${entry.name}. Check ${to}.`, () => {
+      record?.undo();
+      if (copy !== undefined) {
+        if (entityIdentity(to) !== copy) throw new PackdeckError(`${to} changed while it was being copied`);
+        removeTree(to, true);
+      }
+      pruneEmptyDirs(path.dirname(to), path.join(home, "disabled"));
+    });
+  }
+}
+
 export interface QuarantineEntityInput {
   entityKind: "hook" | "agent" | "command";
   id: string;
@@ -989,7 +1052,7 @@ export function checkEntityQuarantine(home: string, input: QuarantineEntityInput
   const symlinkTarget = rawLink && fullTarget(target, rawLink);
   const sha256 = isSymlink ? "" : isDirectory ? hashSkill(target) : hashFile(target);
   if (!isSymlink && !sha256) {
-    throw new PackdeckError(`Cannot quarantine ${input.name}: failed to compute SHA-256 digest`);
+    throw new PackdeckError(`Cannot quarantine ${input.name}: ${unreadableDetailIn(target) ?? "failed to compute SHA-256 digest"}`);
   }
 
   const entry: EntityQuarantineEntry = {
@@ -1023,7 +1086,7 @@ export function quarantineEntity(
   if (existing) return existing;
 
   const { entry, confirmTarget } = checkEntityQuarantine(home, input, allowRoots);
-  const { originalPath: target, quarantinePath, isSymlink, isDirectory, sha256 } = entry;
+  const { originalPath: target, quarantinePath, isSymlink, isDirectory } = entry;
   if (isSymlink) {
     saveEntityQuarantine(home, [...manifest, entry]);
     try {
@@ -1038,37 +1101,28 @@ export function quarantineEntity(
     return entry;
   }
 
-  fs.mkdirSync(path.dirname(quarantinePath), { recursive: true });
-  checkWriteRoute(quarantinePath);
-  confirmTarget();
+  makeParent(input.name, quarantinePath);
+  const confirm = () => {
+    checkWriteRoute(quarantinePath);
+    confirmTarget();
+  };
+  confirm();
   try {
     fs.renameSync(target, quarantinePath);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "EXDEV") throw error;
-    checkWriteRoute(quarantinePath);
-    confirmTarget();
-    if (isDirectory) {
-      fs.cpSync(target, quarantinePath, { recursive: true, verbatimSymlinks: true, force: false, errorOnExist: true });
-    } else {
-      fs.copyFileSync(target, quarantinePath, fs.constants.COPYFILE_EXCL);
-    }
-    const verifyHash = isDirectory ? hashSkill(quarantinePath) : hashFile(quarantinePath);
     let recorded = false;
-    try {
-      if (verifyHash !== sha256) {
-        throw new PackdeckError(`Quarantine copy verification failed for ${input.name}; original left intact`);
-      }
-      saveEntityQuarantine(home, [...manifest, entry]);
-      recorded = true;
-      confirmTarget();
-    } catch (innerError) {
-      undoOrReport(innerError, `Packdeck could not clean up the copy of ${input.name}. Check ${quarantinePath}.`, () => {
+    copyEntity(home, entry, target, quarantinePath, confirm, {
+      save: () => {
+        saveEntityQuarantine(home, [...manifest, entry]);
+        recorded = true;
+        confirmTarget();
+      },
+      undo: () => {
         if (recorded) saveEntityQuarantine(home, manifest);
-        if (isDirectory) removeTree(quarantinePath, true);
-        else fs.rmSync(quarantinePath, { force: true });
-      });
-    }
+      },
+    });
     try {
       if (isDirectory) removeTree(target, true);
       else fs.unlinkSync(target);
@@ -1123,7 +1177,7 @@ export function checkEntityRestore(entry: EntityQuarantineEntry, allowRoots: str
     if (entry.sha256) {
       const actual = entry.isDirectory ? hashSkill(entry.quarantinePath) : hashFile(entry.quarantinePath);
       if (actual !== entry.sha256) {
-        throw new PackdeckError(`Cannot restore ${entry.name}: quarantined copy no longer matches the recorded SHA-256 digest`, "CONFLICT");
+        throw new PackdeckError(`Cannot restore ${entry.name}: ${unreadableDetailIn(entry.quarantinePath) ?? "quarantined copy no longer matches the recorded SHA-256 digest"}`, "CONFLICT");
       }
     }
   }
@@ -1139,23 +1193,13 @@ export function restoreQuarantinedEntity(home: string, entry: EntityQuarantineEn
       entry.isDirectory ? (process.platform === "win32" ? "junction" : "dir") : "file",
     );
   } else {
-    fs.mkdirSync(path.dirname(entry.originalPath), { recursive: true });
+    makeParent(entry.name, entry.originalPath);
     try {
       fs.renameSync(entry.quarantinePath, entry.originalPath);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "EXDEV") throw error;
-      if (entry.isDirectory) {
-        fs.cpSync(entry.quarantinePath, entry.originalPath, { recursive: true, verbatimSymlinks: true });
-      } else {
-        fs.copyFileSync(entry.quarantinePath, entry.originalPath, fs.constants.COPYFILE_EXCL);
-      }
-      const restoredHash = entry.isDirectory ? hashSkill(entry.originalPath) : hashFile(entry.originalPath);
-      if (entry.sha256 && restoredHash !== entry.sha256) {
-        if (entry.isDirectory) removeTree(entry.originalPath, true);
-        else fs.rmSync(entry.originalPath, { force: true });
-        throw new PackdeckError(`Restore copy verification failed for ${entry.name}; quarantined copy left intact`);
-      }
+      copyEntity(home, entry, entry.quarantinePath, entry.originalPath, () => assertEntityRestoreRoute(entry, allowRoots));
       if (entry.isDirectory) removeTree(entry.quarantinePath, true);
       else fs.rmSync(entry.quarantinePath, { force: true });
     }
