@@ -664,12 +664,12 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       if (ids.length === 1) {
         const result = engine.toggleHook(id, action === "on", harness);
         emit(result);
-        printReport({ effects: [...result.effects, ...result.notices] });
+        printReport({ ...result, effects: [...result.effects, ...result.notices] });
         return;
       }
       const result = engine.toggleHooksMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
       emit(result);
-      printReport({ effects: [...result.effects, ...result.notices] });
+      printReport({ ...result, effects: [...result.effects, ...result.notices] });
       return;
     }
     if (action === "read") {

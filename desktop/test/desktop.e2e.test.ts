@@ -953,6 +953,56 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   assert.equal(await toggle.getAttribute("aria-checked"), "false");
 });
 
+// Intent: a report that switching off your own copy of a hook a profile also holds left the profile without it until some
+// other switch, while Packdeck called its own plugin manifest stray. A hook switched in the app must reach the profile's
+// plugin in that same step.
+journey("switching your own Codex hook off in the app gives Codex the profile's copy in the same step, and switching it on takes it away", { timeout: 90_000 + 3 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const script = path.join(root, "my-hooks", "format.js");
+  fs.mkdirSync(path.dirname(script));
+  fs.copyFileSync(path.join(fixtures, "toolkit", "hooks", "format.js"), script);
+  const own = path.join(root, "codex", "hooks.json");
+  const hooks = { PostToolUse: [{ matcher: "Edit|Write", hooks: [{ type: "command", command: `node ${JSON.stringify(script)}` }] }] };
+  fs.writeFileSync(own, JSON.stringify({ hooks }, null, 2));
+  // With a copy in Claude Code's settings too, the profile's plugin holds no hooks file and its Codex manifest names none,
+  // so a plugin the switch did not write again is listed as a stray manifest.
+  const claude = path.join(root, "claude", "settings.json");
+  fs.writeFileSync(claude, JSON.stringify({ ...JSON.parse(fs.readFileSync(claude, "utf8")), hooks }, null, 2));
+  const engine = engineFromEnv(env);
+  const pack = engine.add(path.join(fixtures, "toolkit"));
+  const part = engine.parts().find((item) => "label" in item && item.label === "hook on PostToolUse matching Edit|Write") as { id: string; hash: string };
+  engine.allowPart(part.id, part.hash);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
+  const plugin = path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-work");
+  const givesCodex = () => {
+    const manifest = JSON.parse(fs.readFileSync(path.join(plugin, ".codex-plugin", "plugin.json"), "utf8"));
+    return manifest.hooks === "./hooks/codex-hooks.json" && fs.readFileSync(path.join(plugin, "hooks", "codex-hooks.json"), "utf8").includes("format.js");
+  };
+  assert.equal(givesCodex(), false, "Codex runs your own copy, so the profile leaves its copy out");
+
+  const { page } = await launch(root, env);
+  await tab(page, "Installed");
+  await page.locator('[data-focus-key="hub-tab:hooks"]').click();
+  const card = page.locator('.hook-card[data-hook-id^="codex:hooks.json:"]');
+  const toggle = card.getByRole("switch", { name: /^Toggle hook / });
+  await toggle.waitFor();
+  await shot(page, "own-hook-on");
+  for (const [checked, given, picture] of [["false", true, "own-hook-off"], ["true", false, "own-hook-on-again"]] as const) {
+    await toggle.click();
+    await idle(page);
+    assert.equal(await toggle.getAttribute("aria-checked"), checked);
+    assert.equal(fs.readFileSync(own, "utf8").includes("format.js"), checked === "true", "the switch reaches your own Codex hooks");
+    const said = await page.locator("#messages").innerText();
+    assert.equal(await page.locator("#messages .error").count(), 0, said);
+    assert.deepEqual({ given: givesCodex(), stray: engine.parts().filter((item) => item.kind === "unknown").map((item) => item.id) }, { given, stray: [] },
+      `the profile's plugin with your own hook ${checked === "true" ? "on" : "off"}`);
+    await shot(page, picture);
+  }
+});
+
 // Intent: a report that a saved profile lost a subagent once it was switched off, stayed without it after Restore, and
 // blamed the file's path. The window must keep it published, and say that a profile that is on still gives it.
 journey("a subagent switched off in the window stays in the saved profile that holds it, through a skill's switch and Restore, and the window says the profile still gives it", { timeout: 90_000 + 2 * SHOT_ROOM_MS }, async (t) => {

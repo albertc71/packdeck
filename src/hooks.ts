@@ -4,6 +4,7 @@ import path from "node:path";
 import { loadApprovals } from "./approvals.ts";
 import {
   activeCopies,
+  applyAfterHookSwitch,
   PARTS_RECORD,
   placesOf,
   editAntigravityHookGroup,
@@ -42,6 +43,7 @@ import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunner
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
 import type {
+  ApplyReport,
   EntityStateStatus,
   EntityToggleMode,
   HarnessEntityState,
@@ -2128,9 +2130,26 @@ export interface HookToggleResult {
   changed: boolean;
   effects: string[];
   notices: string[];
+  // What the agents' own programs answered when this switch published the saved profiles again.
+  commands?: ApplyReport["commands"];
 }
 
-export function toggleHook(
+export function toggleHook(...args: Parameters<typeof switchHook>): HookToggleResult {
+  const [home, options] = args;
+  const result = switchHook(...args);
+  if (!ownHookSwitched(result)) return result;
+  return { ...result, ...withProfiles(home, options, result.effects) };
+}
+
+// A pack's hook is switched by its yes, which writes the profiles itself.
+const ownHookSwitched = ({ changed, hook }: HookToggleResult) => changed && hook.sourceKind !== "library";
+
+function withProfiles(home: string, options: ApplyOptions, effects: string[]): Pick<HookToggleResult, "effects" | "commands"> {
+  const after = applyAfterHookSwitch(home, options);
+  return { effects: [...new Set([...effects, ...after.effects])], commands: after.commands };
+}
+
+function switchHook(
   home: string,
   options: ApplyOptions,
   id: string,
@@ -2292,29 +2311,34 @@ export function toggleHooksMany(
     allowPart: (partId: string, hash: string) => { effects: string[] };
     denyPart: (partId: string) => { effects: string[] };
   },
-): { hooks: HookRecord[]; changed: boolean; effects: string[]; notices: string[] } {
-  let changed = false;
-  const effects: string[] = [];
-  const notices: string[] = [];
-  for (const item of items) {
-    const res = toggleHook(
-      home,
-      options,
-      item.id,
-      item.enabled,
-      item.harness,
-      libraryOps ? { ...libraryOps, ...(item.approvalHash ? { approvalHash: item.approvalHash } : {}) } : undefined,
-    );
-    if (res.changed) changed = true;
-    effects.push(...res.effects);
-    notices.push(...res.notices);
-  }
-  return {
-    hooks: scanHooks(options.homes, home),
-    changed,
-    effects: [...new Set(effects)],
-    notices: [...new Set(notices)],
+): { hooks: HookRecord[]; changed: boolean; effects: string[]; notices: string[]; commands?: ApplyReport["commands"] } {
+  const done: HookToggleResult[] = [];
+  const settle = () => {
+    const effects = [...new Set(done.flatMap((item) => item.effects))];
+    const settled: Pick<HookToggleResult, "effects" | "commands"> = done.some(ownHookSwitched) ? withProfiles(home, options, effects) : { effects };
+    return { ...settled, notices: [...new Set(done.flatMap((item) => item.notices))] };
   };
+  try {
+    for (const item of items) {
+      done.push(switchHook(
+        home,
+        options,
+        item.id,
+        item.enabled,
+        item.harness,
+        libraryOps ? { ...libraryOps, ...(item.approvalHash ? { approvalHash: item.approvalHash } : {}) } : undefined,
+      ));
+    }
+  } catch (error) {
+    // The hooks switched before this one stay switched, so the profiles must match them, and no report follows to say what
+    // those switches left to do.
+    const { effects, notices, commands = [] } = settle();
+    const said = [...effects, ...notices, ...commands.filter(({ code }) => code !== 0).map(({ command, stderr, stdout }) => `${command} failed: ${stderr || stdout}`)];
+    if (said.length > 0 && error instanceof Error) error.message += `; ${said.join("; ")}`;
+    throw error;
+  }
+  const settled = settle();
+  return { hooks: scanHooks(options.homes, home), changed: done.some((item) => item.changed), ...settled };
 }
 
 export interface HookSourceRead {
