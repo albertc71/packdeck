@@ -20,8 +20,9 @@ const linksLeftOut = (name: string, links: string[]) =>
   `Daily: left out ${links.join(", ")} of the skill ${name} from installed:claude; ${links.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`;
 
 // Installs a skill in Claude Code's folder for every combination of the nine ways to reach a SKILL.md, a plain or linked
-// skill folder, with or without another file, with or without a hook, to be made unreadable or not.
-function linkedSkills(t: TestContext) {
+// skill folder, with or without another file, with or without a hook, to be made unreadable or not. With extras [false],
+// only those with neither another file nor a hook.
+function linkedSkills(t: TestContext, extras = [false, true]) {
   const root = scratchFolder(t, "packdeck-linked-skill-");
   const links = canLinkFiles(t, root);
   const homes = defaultHomes(root);
@@ -89,7 +90,7 @@ function linkedSkills(t: TestContext) {
   fs.mkdirSync(dotfiles);
   for (const [way, link] of Object.entries(ways)) {
     if (way !== "plain" && !links) continue;
-    for (const linkedFolder of [false, true]) for (const script of [false, true]) for (const hook of [false, true]) for (const readable of readsEverything ? [true] : [true, false]) {
+    for (const linkedFolder of [false, true]) for (const script of extras) for (const hook of extras) for (const readable of readsEverything ? [true] : [true, false]) {
       const name = [way, linkedFolder && "folder", script && "script", hook && "hook", !readable && "locked"].filter(Boolean).join("-");
       const folder = path.join(linkedFolder ? path.join(root, "shared") : installed, name);
       fs.mkdirSync(folder, { recursive: true });
@@ -100,7 +101,7 @@ function linkedSkills(t: TestContext) {
       skills.push({ name, file: path.join(installed, name, "SKILL.md"), target, otherLink: otherLinks[way], script, hook, readable });
     }
   }
-  assert.equal(skills.length, (links ? 9 : 1) * (readsEverything ? 8 : 16));
+  assert.equal(skills.length, (links ? 9 : 1) * (readsEverything ? 2 : 4) * extras.length ** 2);
   return { root, homes, links, installed, put, text, skills };
 }
 
@@ -364,6 +365,73 @@ test("two copies of one text still answer to one name, and a confirmed profile s
   assert.equal(engine.switchPreviewed({ name: "Daily", enabled: true, exclusive: false }).switched, true);
   engine.skillSwitch("release-notes", false);
   assert.deepEqual(engine.installed().map(({ rootId, states }) => [rootId, states.some(({ status }) => status === "on")]).sort(), [["claude", false], ["codex", false]]);
+});
+
+// Intent: a report that the tray switched a confirmed profile without its preview after the file its skill's SKILL.md links
+// to was edited, though an edited plain SKILL.md brings the preview up. desktop/README.md: a profile you confirmed in its
+// preview, and whose files have not changed since, switches from the tray without the window; a changed one opens its preview.
+//
+// Bounded check of one rule on the real engine: however a skill's SKILL.md is reached, and wherever switches have put the
+// skill's folder since the preview was confirmed, the tray's switch publishes the confirmed text while that is the skill's
+// text, and asks for the preview while the text is edited, gone or taken from another file. Every combination of the nine
+// ways to reach a SKILL.md with a plain or linked skill folder, confirmed while the skill is on and while it is off, beside
+// other skills whose linked files are closed.
+test("a confirmed profile switches from the tray only while the text its skill's SKILL.md leads to is the confirmed one, wherever a switch has put the skill's folder", (t) => {
+  const { root, homes, put, text, skills } = linkedSkills(t, [false]);
+  // Where a relative link would lead if it were followed from the place its folder is moved to.
+  for (const { name } of skills) put(path.join(homes.packdeck, "dotfiles", `${name}.md`), text(name, 99));
+  // Kimi Code reads Claude Code's folder and has no skill switch of its own, so switching a skill off moves its folder.
+  fs.mkdirSync(homes.kimi!, { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  engine.scan();
+  const dotfiles = path.join(root, "dotfiles");
+  for (const { target, readable } of skills) if (!readable && target.startsWith(dotfiles + path.sep)) denyRead(target);
+  const held = skills.filter(({ readable }) => readable);
+  engine.createProfile("Daily");
+  engine.addManyToProfile("Daily", held.map(({ name }) => ({ packId: "installed:claude", skillName: name })));
+  const confirm = () => engine.markProfilePreviewed("Daily", engine.profileScope("Daily"));
+  const switchThem = (enabled: boolean) => engine.toggleInstalledMany({ items: held.map(({ name }) => ({ packId: "installed:claude", relativePath: name })), enabled });
+  const press = () => {
+    if (!engine.switchPreviewed({ name: "Daily", enabled: !engine.status().profiles[0].on, exclusive: false }).switched) return "asks for the preview";
+    return held.map(({ name }) => {
+      const file = ["skills", "codex-skills"].map((folder) => path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", folder, name, "SKILL.md")).find((file) => fs.existsSync(file));
+      return file ? fs.readFileSync(file, "utf8") : `${name} is not published`;
+    });
+  };
+  const confirmed = held.map(({ name }) => text(name, 0));
+
+  for (const [state, act] of [
+    ["confirmed while on", confirm],
+    ["then switched off", () => switchThem(false)],
+    ["confirmed while off", confirm],
+    ["then switched on", () => switchThem(true)],
+  ] as const) {
+    act();
+    assert.deepEqual(press(), confirmed, `${state}, nothing changed`);
+    for (const { name, target } of held) {
+      // A file inside a plain skill folder moves with it.
+      const file = fs.existsSync(target) ? target : path.join(homes.packdeck, "disabled", "claude", name, path.basename(target));
+      const hop = path.join(dotfiles, `${name}-current.md`);
+      const changes: Record<string, () => () => void> = {
+        edited: () => { fs.writeFileSync(file, text(name, 1)); return () => fs.writeFileSync(file, text(name, 0)); },
+        gone: () => { fs.renameSync(file, `${file}.gone`); return () => fs.renameSync(`${file}.gone`, file); },
+      };
+      // Until Packdeck scans again, a switched-off skill keeps the file its link led to at the last scan, and publishes that.
+      if (fs.lstatSync(hop, { throwIfNoEntry: false })) changes["taken from another file"] = () => {
+        const led = fs.readlinkSync(hop);
+        const lead = (to: string) => { fs.rmSync(hop); fs.symlinkSync(to, hop, "file"); engine.scan(); };
+        put(path.join(dotfiles, "another.md"), text(name, 2));
+        lead("another.md");
+        return () => lead(led);
+      };
+      for (const [what, change] of Object.entries(changes)) {
+        const undo = change();
+        assert.equal(press(), "asks for the preview", `${name}, ${state}, its text ${what}`);
+        undo();
+      }
+    }
+    assert.deepEqual(press(), confirmed, `${state}, every text put back`);
+  }
 });
 
 // Intent: a review found that a plain file in the place of a skill's folder made every switch fail, where a deleted folder
