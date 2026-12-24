@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { descriptorReader } from "./descriptor-reader.ts";
+import { realPath } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
 
 export type RouteId = "codex" | "grok";
@@ -48,25 +49,6 @@ export function accountsHomeFromEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Pla
   if (platform === "win32") return path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Packdeck", "accounts");
   if (platform === "darwin") return path.join(home, "Library", "Application Support", "Packdeck", "accounts");
   return path.join(env.XDG_STATE_HOME || path.join(home, ".local", "state"), "packdeck", "accounts");
-}
-
-// Where a path really leads: its deepest existing folder with every link and junction followed, then the
-// part not made yet. Two spellings of one folder, or a link into the library, compare as the same place.
-function realPath(value: string): string {
-  const resolved = path.resolve(value);
-  let existing = resolved;
-  const rest: string[] = [];
-  for (;;) {
-    try {
-      return path.join(fs.realpathSync.native(existing), ...rest);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      const parent = path.dirname(existing);
-      if (parent === existing) return resolved;
-      rest.unshift(path.basename(existing));
-      existing = parent;
-    }
-  }
 }
 
 export function overlaps(a: string, b: string): boolean {

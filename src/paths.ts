@@ -56,6 +56,25 @@ export function skillRootMeta(skill: { packId: string; rootId?: string; harnesse
   return { rootId, harnesses, configHarnesses };
 }
 
+// Where a path really leads: its deepest existing folder with every link and junction followed, then the
+// part not made yet. Two spellings of one folder, or a link into the library, compare as the same place.
+export function realPath(value: string): string {
+  const resolved = path.resolve(value);
+  let existing = resolved;
+  const rest: string[] = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync.native(existing), ...rest);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      const parent = path.dirname(existing);
+      if (parent === existing) return resolved;
+      rest.unshift(path.basename(existing));
+      existing = parent;
+    }
+  }
+}
+
 export function pathsOverlap(a: string, b: string): boolean {
   const fold = process.platform === "win32" || process.platform === "darwin";
   const norm = (value: string) => {
