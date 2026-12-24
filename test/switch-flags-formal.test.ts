@@ -51,7 +51,7 @@ function setup(t: TestContext) {
 }
 
 // The flags README.md gives each form, and the two profile add reads for any kind of member.
-const LISTS = { hooks: ["--harness", "--source", "--event"], agents: ["--harness", "--source", "--kind"], mcp: ["--harness", "--source", "--transport"], commands: ["--harness", "--source"], pack: [] };
+const LISTS = { hooks: ["--harness", "--source", "--event"], agents: ["--harness", "--source", "--kind"], mcp: ["--harness", "--source", "--transport"], commands: ["--harness", "--source"] };
 const FORMS: Record<string, string[]> = {
   ...LISTS,
   "hooks list": LISTS.hooks, "agents list": LISTS.agents, "mcp list": LISTS.mcp, "commands list": LISTS.commands,
@@ -59,7 +59,7 @@ const FORMS: Record<string, string[]> = {
   "hooks off": ["--harness"], "agents off": ["--harness"], "mcp off": ["--harness"], "commands off": [], "pack off": [], off: [],
   "hooks read": [], "agents read": [], "mcp read": [], "commands read": [],
   "profile add": ["--pack", "--skill", "--hook", "--agent", "--mcp", "--command", "--kind", "--member"],
-  restore: [],
+  restore: [], pack: [],
 };
 const UNKNOWN = ["--dry-run", "--help", "-harness", "--harness=codex"];
 
@@ -81,12 +81,12 @@ test("the switch commands refuse a flag they do not know wherever it stands, nam
     const [command] = form.split(" ");
     const known = [items[command], "codex", ...flags];
     const words = [...known, ...UNKNOWN];
-    // hooks <word> asks for an action of that name, so after a command that lists, the first word is a flag.
-    const lists = form in LISTS;
+    // hooks <word> and pack <word> ask for an action of that name, so after either alone the first word is a flag.
+    const alone = form in LISTS || form === "pack";
     let lines: string[][] = [[]];
     for (let length = 1; length <= 3; length += 1) {
-      lines = lines.flatMap((line) => words.slice(lists && length === 1 ? 2 : 0).map((word) => [...line, word]));
-      expected += (words.length - (lists ? 2 : 0)) * words.length ** (length - 1) - (known.length - (lists ? 2 : 0)) * known.length ** (length - 1);
+      lines = lines.flatMap((line) => words.slice(alone && length === 1 ? 2 : 0).map((word) => [...line, word]));
+      expected += (words.length - (alone ? 2 : 0)) * words.length ** (length - 1) - (known.length - (alone ? 2 : 0)) * known.length ** (length - 1);
       for (const line of lines) {
         const unknown = line.find((word) => UNKNOWN.includes(word));
         if (!unknown) continue;
@@ -108,6 +108,7 @@ test("a switch command refuses an unknown flag, or one without its value, before
   const { home, packdeck } = setup(t);
   const forms: Array<[string, string]> = [
     ["pack off installed:agents --agent codex", "pack off does not take --agent; its only flag is --json"],
+    ["pack --dry-run off installed:agents", "pack does not take --dry-run; use pack on or pack off"],
     ["hooks off some-hook --agent codex", "hooks off does not take --agent; use --harness"],
     ["hooks --agent codex off some-hook", "hooks does not take --agent; use --harness, --source or --event"],
     ["agents off reviewer --agent codex", "agents off does not take --agent; use --harness"],
