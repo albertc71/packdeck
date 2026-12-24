@@ -22,13 +22,20 @@ function exitedNormally(child: ChildProcess): boolean {
   return child.signalCode === null && child.exitCode === 0;
 }
 
-// The environment for an app a test or proof starts, so that its tray icon and notifications never reach the desktop of
-// whoever runs it. Removing the address would not do that, as D-Bus clients then connect to $XDG_RUNTIME_DIR/bus;
-// `disabled:` names no transport, so connecting fails at once. An address in env that differs from this process's own,
-// such as a stand-in bus's, was set on purpose and is kept.
+// The environment for an app a test or proof starts on Linux, so that its notifications and tray icon never reach the
+// session bus of whoever runs it. Removing the address would not do that, as D-Bus clients then connect to
+// $XDG_RUNTIME_DIR/bus; `disabled:` names no transport, so connecting fails at once. A caller with a private bus of its
+// own names it in PACKDECK_TEST_SESSION_BUS. An address already in env is not kept, as one bus can be written many ways.
 export function offDesktopBus(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const address = env.DBUS_SESSION_BUS_ADDRESS;
-  return address && address !== process.env.DBUS_SESSION_BUS_ADDRESS ? env : { ...env, DBUS_SESSION_BUS_ADDRESS: "disabled:" };
+  if (process.platform !== "linux") return env;
+  return { ...env, DBUS_SESSION_BUS_ADDRESS: env.PACKDECK_TEST_SESSION_BUS || "disabled:" };
+}
+
+// Without a session bus Electron puts its tray icon on the X display instead, so on Linux the app also has to be on a
+// display of the test's own: the one PACKDECK_TEST_DISPLAY names, as scripts/with-xvfb.sh sets it.
+export function requireTestDisplay(env: NodeJS.ProcessEnv = process.env): void {
+  if (process.platform !== "linux" || !env.DISPLAY || env.DISPLAY === process.env.PACKDECK_TEST_DISPLAY) return;
+  throw new Error(`DISPLAY ${env.DISPLAY} is not a test display, so the app could put a tray icon on your desktop. Run this with desktop/scripts/with-xvfb.sh, or name a scratch X display of your own in PACKDECK_TEST_DISPLAY.`);
 }
 
 // SIGTERM, which Electron treats as its menu's Quit, to Electron's main process.
@@ -94,6 +101,7 @@ export async function runElectronProof(
   deadline = CLEANUP_QUIT_MS,
 ): Promise<void> {
   if (process.platform === "win32") throw new Error("Use the desktop suite for Windows proofs");
+  requireTestDisplay(options.env);
   const child = spawn(executable, args, { stdio: "inherit", ...options, env: offDesktopBus(options.env), detached: true });
   await once(child, "spawn");
   const stop = watchElectron(child, () => child.pid, deadline);
