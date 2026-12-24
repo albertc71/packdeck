@@ -1,0 +1,145 @@
+// Intent: a pack's hook with an unquoted ~/ in an argument gets the person's home folder in every agent, as its author
+// wrote it, or cannot be switched on and says why, and a quoted "~/..." reaches the program as text. Before, both were
+// written as '~/...', so a hook looked in, or wrote to, a folder named ~.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { saveApprovals, type Approval } from "../src/approvals.ts";
+import { openEngine } from "../src/engine.ts";
+import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { packParts, targetEntry, type ExecPart, type Target } from "../src/plugin-parts.ts";
+import type { PackRecord } from "../src/types.ts";
+import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+const ROOT = "${CLAUDE_PLUGIN_ROOT}";
+const posixOnly = { skip: process.platform === "win32" && "needs a POSIX shell" };
+
+function write(file: string, text: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text, { mode: 0o755 });
+}
+
+function writePack(pack: string, commands: string[]): void {
+  write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: path.basename(pack), version: "1.0.0" }));
+  write(path.join(pack, "hooks", "hooks.json"), JSON.stringify({ hooks: { SessionStart: commands.map((command) => ({ hooks: [{ type: "command", command }] })) } }));
+}
+
+function hooksIn(pack: string): ExecPart[] {
+  return packParts(pack, { id: "notes", skills: [] as PackRecord["skills"] } as PackRecord).flatMap((group) => group.hooks);
+}
+
+// Empty when the hook is left out for that agent.
+function entryFor(part: ExecPart, target: Target): Record<string, unknown> {
+  const written = targetEntry(part, target);
+  return "reason" in written ? {} : written.entry;
+}
+
+// The arguments each line gives a program, as this shell reads them.
+function argumentsIn(shell: string, lines: string[], file: string): string[][] {
+  fs.writeFileSync(file, `${lines.map((line) => `set -- ${line}\nprintf '%s\\0' "$#" "$@"`).join("\n")}\n`);
+  const words = execFileSync(shell, [file], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\0");
+  const read: string[][] = [];
+  for (let at = 0; at < words.length - 1; at += Number(words[at]) + 1) read.push(words.slice(at + 1, at + 1 + Number(words[at])));
+  return read;
+}
+
+// Formal verification (bounded check). The rule: a hook Packdeck agrees to switch on gives its program, in every form
+// written for an agent, the arguments a shell gives for the pack's own command in the same home. sh runs an agent's hook
+// on macOS and Linux, and bash in its own mode, which also expands name=~/a, stands for Git Bash on Windows.
+test("bounded check: a hook that can be switched on gives its program the arguments sh and bash give for the pack's own command (every text up to 5 characters of ~ / a = : ' \" and space)", posixOnly, (t) => {
+  const root = scratchFolder(t, "packdeck-home-folder-"), home = "/people/First $& O'Last";
+  const echo = writeExecutableStandIn(path.join(root, "bin"), "echo");
+  t.after(scopeExecutableSearch(path.dirname(echo)));
+  t.after(scopeHomeFolder(home));
+  let texts = [""], all = texts;
+  for (let length = 1; length <= 5; length++) all = all.concat(texts = texts.flatMap((text) => [..."~/a=:'\" "].map((char) => text + char)));
+  assert.equal(all.length, 37_449);
+  // What each agent is given, by the text after echo. A text with no entry was refused with a reason.
+  const given = new Map<string, Record<"claude" | "codex" | "windows" | "antigravity", string | undefined>>();
+  const words = (command: unknown) => command === undefined ? undefined : `${command} `.startsWith(`${echo} `) ? `${command}`.slice(echo.length) : assert.fail(`${command}`);
+  const pack = path.join(root, "pack");
+  for (let from = 0; from < all.length; from += 1000) {
+    const some = all.slice(from, from + 1000);
+    writePack(pack, some.map((text) => `echo ${text}`));
+    const parts = hooksIn(pack);
+    assert.equal(parts.length, some.length);
+    for (const part of parts) {
+      const text = part.command.slice("echo ".length);
+      if (part.refused !== null) assert.match(part.refused, /^its command uses shell syntax Packdeck does not follow, such as /, text);
+      else given.set(text, { claude: words(entryFor(part, "claude").command), codex: words(entryFor(part, "codex").command), windows: entryFor(part, "codex").commandWindows as string | undefined, antigravity: words(entryFor(part, "antigravity").command) });
+    }
+  }
+  const kept = [...given.keys()], wanted = argumentsIn("/bin/sh", kept, path.join(root, "own.sh"));
+  const shells = ["/bin/sh", "/bin/bash"].filter((file) => fs.existsSync(file));
+  for (const agent of ["own", "claude", "codex", "antigravity"] as const) {
+    const lines = kept.map((text) => agent === "own" ? text : given.get(text)![agent]);
+    for (const shell of shells) {
+      const got = argumentsIn(shell, lines.map((line) => line ?? ""), path.join(root, "given.sh"));
+      for (const [index, text] of kept.entries()) if (lines[index] !== undefined) assert.deepEqual(got[index], wanted[index], `echo ${text}: ${agent} in ${shell}`);
+    }
+  }
+  // PowerShell reads '' inside a single-quoted word as one quote, and nothing else there as syntax.
+  for (const [index, text] of kept.entries()) {
+    const windows = given.get(text)!.windows;
+    if (windows !== undefined) assert.deepEqual([...windows.slice("& ".length).matchAll(/'((?:[^']|'')*)'(?: |$)/g)].map((word) => word[1].replaceAll("''", "'")), [echo, ...wanted[index]], `echo ${text}: Codex on Windows`);
+  }
+});
+
+test("a hook says which ~ Packdeck does not follow, and why", posixOnly, (t) => {
+  const root = scratchFolder(t, "packdeck-home-folder-"), pack = path.join(root, "pack");
+  t.after(scopeExecutableSearch(path.dirname(writeExecutableStandIn(path.join(root, "bin"), "echo"))));
+  const syntax = "its command uses shell syntax Packdeck does not follow, such as several commands, variables, redirections, ~name or name=~/folder";
+  const unknown = "its command names your home folder with ~, and Packdeck cannot tell which folder that is on this computer";
+  const refused = (home: string, commands: string[]) => {
+    writePack(pack, commands);
+    const restore = scopeHomeFolder(home);
+    try {
+      return Object.fromEntries(hooksIn(pack).map((part) => [part.command, part.refused]));
+    } finally {
+      restore();
+    }
+  };
+  assert.deepEqual(refused("/people/lee", ["echo ~", "echo ~/notes", "echo ~lee/notes", "echo ~+/notes", "echo out=~/notes", "echo PATH=/bin:~/bin", "echo --out=~/notes", "echo a~/notes", "echo '~lee/notes'"]), {
+    "echo ~": null, "echo ~/notes": null, "echo ~lee/notes": syntax, "echo ~+/notes": syntax, "echo out=~/notes": syntax, "echo PATH=/bin:~/bin": syntax, "echo --out=~/notes": null, "echo a~/notes": null, "echo '~lee/notes'": null,
+  });
+  assert.deepEqual(refused("people/lee", ["echo ~/notes", "echo '~/notes'", "echo ~lee/notes"]), { "echo ~/notes": unknown, "echo '~/notes'": null, "echo ~lee/notes": syntax });
+});
+
+// Each yes as the version before this change saved it, for a script whose first line names /bin/sh, so no hash depends on
+// the computer. A yes covers exactly what runs (docs/plugin-parts.md).
+const EARLIER: Record<string, Pick<Approval, "id" | "key" | "hash">> = {
+  "~/notes": { id: "hook-0c51aeeae496", key: "SessionStart/6891db9df580687b/0", hash: "50ec959ea1cd94e808201af8e9ed5186f3b08572893589254abe2e7e9eedcff0" },
+  '"~/notes"': { id: "hook-cab89e57459c", key: "SessionStart/502f53a1c69a4672/0", hash: "42bc3d45d13435a28b1ada840e053d9c6d4eaf3474ae77c33ea7df6311cb9676" },
+  "--out=~/notes": { id: "hook-f30a9b7e3039", key: "SessionStart/206ac2dc7dd16719/0", hash: "829337ef1957b4d5282001398fe6ea74092e56e775fb1fb6d421dea3bb331b37" },
+};
+
+test("an unquoted ~/ needs a new yes and then reaches the pack's script as the home folder from every agent and in Test Hook, while a quoted one keeps its yes and stays text", posixOnly, (t) => {
+  const root = scratchFolder(t, "packdeck-home-folder-"), home = path.join(root, "First Last"), homes = defaultHomes(home);
+  t.after(scopeHomeFolder(home));
+  for (const agent of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(agent, { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+  const pack = path.join(root, "notes-pack"), command = (words: string) => `"${ROOT}/save.sh" ${words}`;
+  writePack(pack, Object.keys(EARLIER).map(command));
+  write(path.join(pack, "save.sh"), "#!/bin/sh\nprintf '%s\\0' \"$@\"\n");
+  engine.add(pack, []);
+  saveApprovals(homes.packdeck, Object.entries(EARLIER).map(([words, yes]) => ({ ...yes, packId: "notes-pack", kind: "hook", config: "hooks/hooks.json", command: command(words), at: "2026-01-01T00:00:00.000Z" })));
+  const statuses = () => Object.fromEntries(engine.hooks({ sourceKind: "library" }).map((hook) => [Object.keys(EARLIER).find((words) => EARLIER[words].id === hook.id), hook.approvalStatus]));
+  assert.deepEqual(statuses(), { "~/notes": "changed", '"~/notes"': "allowed", "--out=~/notes": "allowed" });
+  engine.createProfile("Work");
+  engine.addToProfile("Work", "notes-pack");
+  engine.on("Work");
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work"), grok = path.join(homes.grok, "plugins", "pd-work");
+  // What the script gets when a shell runs each hook the agent is given.
+  const runs = (folder: string, file: string) => JSON.parse(fs.readFileSync(path.join(folder, "hooks", file), "utf8")).hooks.SessionStart.flatMap((group: { hooks: { command: string }[] }) => group.hooks)
+    .map((hook: { command: string }) => execFileSync("/bin/sh", ["-c", hook.command], { cwd: root, env: { ...process.env, CLAUDE_PLUGIN_ROOT: folder, PLUGIN_ROOT: folder }, encoding: "utf8" }).slice(0, -1)).sort();
+  const agents = () => ({ claude: runs(plugin, "hooks.json"), codex: runs(plugin, "codex-hooks.json"), grok: runs(grok, "hooks.json") });
+  const text = ["--out=~/notes", "~/notes"], all = [...text, `${home}/notes`].sort();
+  assert.deepEqual(agents(), { claude: text, codex: text, grok: text });
+  const changed = engine.hooks({ sourceKind: "library" }).find((hook) => hook.id === EARLIER["~/notes"].id)!;
+  engine.allowPart(changed.id, changed.approvalHash!);
+  assert.deepEqual(agents(), { claude: all, codex: all, grok: all });
+  assert.deepEqual(Object.values(EARLIER).map(({ id }) => engine.previewHookTest(id).argv.slice(1)), [[`${home}/notes`], ["~/notes"], ["--out=~/notes"]]);
+});

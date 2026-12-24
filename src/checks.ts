@@ -393,23 +393,28 @@ type Dialect = "sh" | "cmd" | "pwsh";
 
 // Splits an inline shell script into commands of words, honoring quotes. Null when it uses syntax this reader
 // does not follow: expansions, subshells, groups, redirections, escapes or globs; such a launch is unverified.
-function shellCommands(script: string, dialect: Dialect, posixBlanks = false): string[][] | null {
+// Given a home, an unquoted ~ that starts an argument is read as sh reads it, and one that names another folder, or
+// that only some shells expand (name=~/a), is syntax it does not follow. Without one, ~ stays as it is written.
+function shellCommands(script: string, dialect: Dialect, posixBlanks = false, home?: string | null): string[][] | null {
   if (/[`$%]/.test(script)) return null;
   const unsupported = dialect === "sh" ? /[(){}<>\\*?[\]\r\n]/ : dialect === "cmd" ? /[()<>^!\r\n]/ : /[(){}<>@[\]\r\n]/;
   const commands: string[][] = [];
   let current: string[] = [];
   let word: string | null = null;
   let quote: string | null = null;
+  // Where the word's first unquoted = is, or -1 when no variable name stands before it. Kept so a long word is read once.
+  let named: number | null = null;
   const endWord = () => {
     if (word !== null) current.push(word);
-    word = null;
+    word = named = null;
   };
   const endCommand = () => {
     endWord();
     if (current.length > 0) commands.push(current);
     current = [];
   };
-  for (const char of script) {
+  for (let at = 0; at < script.length; at++) {
+    const char = script[at];
     if (quote) {
       if (char === quote) quote = null;
       else word += char;
@@ -424,7 +429,16 @@ function shellCommands(script: string, dialect: Dialect, posixBlanks = false): s
     // When posixBlanks is set (hookWords), POSIX sh splits unquoted words only on ASCII space and tab
     // (CR and LF are rejected above); other callers retain /\s/ splitting.
     else if (dialect === "sh" && posixBlanks ? char === " " || char === "\t" : /\s/.test(char)) endWord();
-    else word = (word ?? "") + char;
+    else if (char === "~" && home !== undefined && current.length > 0 && word === null) {
+      const next = script[at + 1] ?? "";
+      if (next === '"' || next === "'") word = char;
+      else if (home !== null && /^[/ \t;|&]?$/.test(next)) word = home;
+      else return null;
+    } else if (char === "~" && home !== undefined && current.length > 0 && named !== null && named >= 0 && (at === named + 1 || script[at - 1] === ":")) return null;
+    else {
+      if (char === "=") named ??= /^[A-Za-z_]\w*\+?$/.test(word ?? "") ? at : -1;
+      word = (word ?? "") + char;
+    }
   }
   if (quote) return null;
   endCommand();
@@ -548,9 +562,10 @@ export function launchOf(tokens: string[]): Launch {
 }
 
 // A hook command as the words of one program, read as sh reads it, with the plugin root standing as a plain word.
-// Null when it is more than one command, sets variables first, or uses syntax this reader does not follow.
-export function hookWords(command: string, root: string, options?: { legacyWhitespace?: boolean }): string[] | null {
-  const commands = shellCommands(command.replaceAll("${CLAUDE_PLUGIN_ROOT}", root), "sh", !(options?.legacyWhitespace ?? false));
+// Null when it is more than one command, sets variables first, or uses syntax this reader does not follow. home is the
+// folder an unquoted ~ in an argument names, null when that folder is not known, and left out to keep ~ as written.
+export function hookWords(command: string, root: string, options?: { legacyWhitespace?: boolean; home?: string | null }): string[] | null {
+  const commands = shellCommands(command.replaceAll("${CLAUDE_PLUGIN_ROOT}", root), "sh", !(options?.legacyWhitespace ?? false), options?.home);
   if (!commands || commands.length !== 1) return null;
   const [only] = commands;
   return only.length === 0 || /^[A-Za-z_]\w*=/.test(only[0]) || SHELL_GRAMMAR.sh.has(only[0]) ? null : only;

@@ -1458,7 +1458,8 @@ function resolvePreviewInternal(
         ? [...part.runWith, ...part.launch]
         : part.launch.map((word, index) => (index === 0 && part.program ? part.program : word));
       argv = baseWords.map((word) => {
-        const res = expandPluginRootTokens(word, pluginRoot, userHome);
+        // Without the home folder: a ~ still in these words is one the pack quoted, so the program gets it as text.
+        const res = expandPluginRootTokens(word, pluginRoot);
         addExpansions(res.expansions);
         return res.expanded;
       });

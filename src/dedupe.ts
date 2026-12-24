@@ -1555,18 +1555,13 @@ export function resolveLocalScriptBytes(
   return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
 }
 
-// The command with the home folder in its program and its script written out, so one named through ~ or $HOME compares
-// as its full path does. The arguments after them stay as written, on both sides alike.
+// The command with each home folder it names written out, so a hook that uses ~ or $HOME compares as one that gives the
+// full path does, and as a pack's hook, whose words Packdeck writes out when it reads them.
 export function homeWrittenOut(command: string, home: HomeReader | null | undefined, options?: { posixBlanks?: boolean }): string {
   if (!home) return command;
   const words = quotedShellWords(command, options);
-  const paths = words.length >= 2 && isInterpreterName(unquoteShellWord(words[0])) ? 2 : 1;
   let at = 0;
-  return command.replace(shellWord(options), (word) => {
-    const read = at < paths ? home(words, at) : null;
-    at++;
-    return read ?? word;
-  });
+  return command.replace(shellWord(options), (word) => home(words, at++) ?? word);
 }
 
 // What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report

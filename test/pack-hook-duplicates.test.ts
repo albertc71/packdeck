@@ -11,7 +11,7 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
-import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { scopeExecutableSearch, scopeHomeFolder, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const ROOT = "${CLAUDE_PLUGIN_ROOT}";
@@ -419,12 +419,19 @@ test("of two packs with the same hook in one profile, only the one the plugin le
 });
 
 test("the Hooks list and the report tell hooks apart by the arguments and the script each one gets, also where both command lines are written alike", (t) => {
-  const { homes, bin, add, allowAll, profileOn, list, reported } = open(t);
+  const { home, homes, bin, add, allowAll, profileOn, list, reported } = open(t);
+  t.after(scopeHomeFolder(home));
   const pairs: { pack: string; own: { command: string; args?: string[] }; same: boolean }[] = [
     { pack: "echo 'a  b'", own: { command: "echo 'a b'" }, same: false },
     { pack: "echo 'one two'", own: { command: "echo", args: ["one two"] }, same: true },
     { pack: "echo three four", own: { command: "echo", args: ["three four"] }, same: false },
-    { pack: "echo ~/notes", own: { command: "echo ~/notes" }, same: false },
+    // On Windows nothing here tells Packdeck that Claude Code starts the settings hook in Git Bash, so both stay.
+    { pack: "echo ~/notes", own: { command: "echo ~/notes" }, same: process.platform !== "win32" },
+    { pack: "echo ~/notes", own: { command: 'echo "$HOME/notes"' }, same: process.platform !== "win32" },
+    { pack: "echo ~", own: { command: "echo ~" }, same: process.platform !== "win32" },
+    { pack: "echo ~/notes", own: { command: "echo '~/notes'" }, same: false },
+    { pack: "echo '~/notes'", own: { command: "echo ~/notes" }, same: false },
+    { pack: "echo '~/notes'", own: { command: 'echo "~/notes"' }, same: true },
     // Two installed programs with the same bytes, as the programs of a multi-call package are.
     { pack: `"${installed(bin, "echo")}" hi`, own: { command: `"${installed(bin, "true")}" hi` }, same: false },
   ];
@@ -434,7 +441,7 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
   write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: pairs.map(({ own }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", ...own }] })) } }));
   const packs = list("library");
   for (const [index, { pack, own, same }] of pairs.entries()) assert.equal(packs.find((hook) => hook.matcher === `Tool${index}`)!.duplicateStatus.status, same ? "active-duplicate" : "unique", `${pack} beside ${JSON.stringify(own)}`);
-  assert.deepEqual(reported().sort(), ["claude", "grok"]);
+  assert.deepEqual(reported().sort(), ["claude", "grok"].flatMap((agent) => pairs.filter(({ same }) => same).map(() => agent)));
   // Grok Build reads both files, and each agent's line names the script beside its own settings.
   for (const [agent, text] of [[homes.claude, "one\n"], [homes.grok, "two\n"]]) write(path.join(agent, "check.sh"), text);
   write(path.join(homes.claude, "settings.json"), declared([{ command: "sh ./check.sh && true" }]));

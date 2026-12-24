@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNNERS, programKind, setsRunnerEnv, setsStartupEnv } from "./checks.ts";
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
+import { shellHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { missingPlainly, reachedThroughLink, routeLeaf } from "./paths.ts";
 import { isGone, isLink } from "./skills.ts";
@@ -879,8 +880,8 @@ function namedFilesReading(part: ExecPart, context: RootContext): NamedFilesRead
 // A part's hash covers its own declaration - its event and matcher or its name, and its entry - the installed programs
 // Packdeck found for it, which are what it writes and what runs, the files it brings and which of them run directly,
 // so an edit to another entry in the same config leaves its yes standing and a program found elsewhere asks again.
-// When POSIX blank parsing changes a hook's effective launch words from legacy whitespace splitting, the hash also
-// binds those launch words so only affected hooks ask for a fresh yes.
+// When POSIX blank parsing or a ~ written out as the home folder changes a hook's effective launch words from what
+// earlier versions wrote, the hash also binds those launch words so only affected hooks ask for a fresh yes.
 function hashOf(context: RootContext, part: { kind: string; config: string; key: string; launch: string[] | null }, declared: unknown, judged: Judged, support: { files: Map<string, Buffer>; units: string[] } | null, includeLaunch = false): string {
   const hash = createHash("sha256");
   for (const item of [context.packId, context.rootName, part.kind, part.config, part.key, canonical(declared), judged.program ?? "", judged.interpreter ?? ""]) hash.update(`${item}\0`);
@@ -1041,6 +1042,7 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
   // A hook is known by its event, matcher and entry rather than its place, so adding or removing another hook keeps
   // its yes; identical hooks are told apart by their order among themselves, so each still needs its own yes.
   const occurrences = new Map<string, number>();
+  const home = shellHome();
   // Each entry, read or passed over as unreadable, checks for a stop first, so a run of entries it cannot read cannot
   // carry the walk past a stop.
   for (const [event, groups] of Object.entries(value as Record<string, unknown>)) {
@@ -1069,9 +1071,9 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         const key = `${declaration}/${seen}`;
         const label = `hook on ${event}${matcher ? ` matching ${matcher}` : ""}`;
         const command = typeof entry.command === "string" ? entry.command : typeof entry.url === "string" ? entry.url : "";
-        const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK)?.map(canonicalRoot) ?? null : null;
+        const tokens = typeof entry.command === "string" ? hookWords(entry.command, ROOT_MARK, { home })?.map(canonicalRoot) ?? null : null;
         const legacyTokens =
-          tokens !== null && typeof entry.command === "string" && /[^\S \t\r\n]/.test(entry.command)
+          tokens !== null && typeof entry.command === "string" && /[^\S \t\r\n]|~/.test(entry.command)
             ? hookWords(entry.command, ROOT_MARK, { legacyWhitespace: true })?.map(canonicalRoot) ?? null
             : tokens;
         const launchChanged =
@@ -1087,7 +1089,8 @@ function hookParts(context: RootContext, config: string, value: unknown): ExecPa
         else if (entry.type !== "command" || typeof entry.command !== "string" || !entry.command.trim()) judged = refusedAs(`it is a ${typeof entry.type === "string" ? literal(entry.type) : "untyped"} hook; Packdeck switches on only command hooks`);
         else if (entry.timeout !== undefined && !(typeof entry.timeout === "number" && entry.timeout > 0)) judged = refusedAs("its timeout is not a number of seconds");
         else if (Object.keys(entry).some((field) => !HOOK_FIELDS.has(field))) judged = refusedAs(`it sets ${Object.keys(entry).filter((field) => !HOOK_FIELDS.has(field)).map(literal).join(", ")}, which Packdeck does not write, so the hook would not run as shown`);
-        else if (!tokens) judged = refusedAs("its command uses shell syntax Packdeck does not follow, such as several commands, variables or redirections");
+        else if (!tokens && home === null && hookWords(entry.command, ROOT_MARK, { home: "/" })) judged = refusedAs("its command names your home folder with ~, and Packdeck cannot tell which folder that is on this computer");
+        else if (!tokens) judged = refusedAs("its command uses shell syntax Packdeck does not follow, such as several commands, variables, redirections, ~name or name=~/folder");
         else judged = judgeLaunch(tokens, context);
         parts.push(finish(context, base, { event, ...(matcher !== undefined ? { matcher } : {}), entry: nested ? NESTED : entry }, judged, undefined, launchChanged));
       });
