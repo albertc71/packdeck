@@ -2,7 +2,8 @@
 # Runs a command on an X display of its own. Xvfb runs in a mount namespace whose /tmp is a private folder, so its socket
 # and lock file never touch the computer's shared /tmp/.X11-unix or lock files, and it listens on no abstract socket
 # name or TCP port. Clients reach it only by its socket's full path in DISPLAY, and only with this run's cookie. The
-# command never starts unless that display is up.
+# command never starts unless that display is up. It also gets no session bus, so nothing it starts can put a tray icon
+# or a notification on the desktop.
 set -eu
 
 # Xvfb's supervision below needs GNU timeout 9.5 or later. Earlier releases can leave their command running, or signal
@@ -97,5 +98,8 @@ fi
 
 unset WAYLAND_DISPLAY
 status=0
-DISPLAY="$socket" XAUTHORITY="$dir/tmp/auth" XDG_SESSION_TYPE=x11 PACKDECK_TEST_DISPLAY="$socket" "$@" || status=$?
+# Unsetting the address would not do: D-Bus clients then connect to $XDG_RUNTIME_DIR/bus. `disabled:` names no
+# transport, so connecting fails at once.
+DISPLAY="$socket" XAUTHORITY="$dir/tmp/auth" XDG_SESSION_TYPE=x11 PACKDECK_TEST_DISPLAY="$socket" \
+  DBUS_SESSION_BUS_ADDRESS=disabled: "$@" || status=$?
 exit "$status"

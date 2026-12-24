@@ -2,7 +2,7 @@
 // every panel action, driven through the desktop window, its bridge and its engine process.
 // Set PACKDECK_DESKTOP_EXE to drive a packaged app; otherwise it runs the built dist folder.
 import { offlineArgs } from "../platform/offline.ts";
-import { exitOf, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
+import { exitOf, offDesktopBus, requireTestDisplay, signal, watchElectron, terminate, type Stop } from "./electron-cleanup.ts";
 import { stallReport } from "./stall-report.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
@@ -47,7 +47,8 @@ const QUIT_ROOM_MS = 300_000;
 // The person's own Git configuration (signing, hooks, URL rewrites) must not reach the fixture or the app:
 // every inherited GIT_ variable (a repository, inline -c settings, a template folder) is dropped,
 // and global and system configuration are replaced by an empty file.
-const inherited: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_")));
+// Nothing a test starts from it gets the person's session bus either, or a bus the outer run opted into.
+const inherited: NodeJS.ProcessEnv = offDesktopBus(Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.toUpperCase().startsWith("GIT_") && name !== "PACKDECK_TEST_SESSION_BUS")));
 delete inherited.PACKDECK_SHELL_TIMEOUT_MS;
 
 function gitIsolation(root: string): NodeJS.ProcessEnv {
@@ -252,9 +253,11 @@ async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop,
   const port = parallel ? 0 : await freePort();
   // Its own Electron profile keeps the app's single-instance lock away from a Packdeck already open.
   const userData = path.join(root, "user-data");
+  requireTestDisplay(env);
+  const appEnv = offDesktopBus(env);
   // An AppImage starts the app as a child of its own runtime, so the test stops the whole process group.
   const child = spawn(exe, [...args, ...offlineArgs, `--user-data-dir=${userData}`, `--remote-debugging-port=${port}`], {
-    env,
+    env: appEnv,
     stdio: parallel ? ["ignore", "ignore", "pipe"] : "ignore",
     detached: !windows,
   });
@@ -266,7 +269,7 @@ async function launch(root: string, env: NodeJS.ProcessEnv, appFolder = desktop,
     await browser?.close().catch(() => undefined);
     return stop();
   });
-  browser = await chromium.connectOverCDP(await debuggerAddress(child, port, env, waitMs));
+  browser = await chromium.connectOverCDP(await debuggerAddress(child, port, appEnv, waitMs));
   const named = await browserPid(browser);
   if (main !== undefined && named !== main) throw new Error(`the debugger names process ${named}, not the launched Electron ${main}, as Electron's main process`);
   main = named;
@@ -489,7 +492,7 @@ async function trayHost(t: TestContext, root: string): Promise<TrayHost> {
   const address = `unix:path=${path.join(root, "bus")}`;
   fs.writeFileSync(config, `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig><type>session</type><listen>${address}</listen><policy context="default"><allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/></policy></busconfig>\n`);
-  const env = { DBUS_SESSION_BUS_ADDRESS: address };
+  const env = { DBUS_SESSION_BUS_ADDRESS: address, PACKDECK_TEST_SESSION_BUS: address };
   const bus = spawn("dbus-daemon", [`--config-file=${config}`, "--nofork", "--nopidfile", "--print-address"], { stdio: ["ignore", "pipe", "inherit"] });
   t.after(() => { bus.kill(); });
   await once(bus.stdout, "data");
@@ -1306,7 +1309,7 @@ test("a launch that stalls before its debugging port opens names what Electron's
   const address = path.join(root, "session-bus");
   bus.listen(address);
   await once(bus, "listening");
-  const stalled = await launch(root, { ...scratch(root), DBUS_SESSION_BUS_ADDRESS: `unix:path=${address}` }, desktop, 5_000).then(() => undefined, (error: unknown) => error);
+  const stalled = await launch(root, { ...scratch(root), PACKDECK_TEST_SESSION_BUS: `unix:path=${address}` }, desktop, 5_000).then(() => undefined, (error: unknown) => error);
   assert.ok(stalled instanceof StalledLaunch, `the launch stalled: ${stalled}`);
   t.diagnostic(stalled.message);
   const lines = stalled.message.split("\n");
@@ -1319,6 +1322,35 @@ test("a launch that stalls before its debugging port opens names what Electron's
   const opened = stalled.opened(60_000);
   release();
   await opened;
+});
+
+// Intent: an app a test starts puts no tray icon or notification on the desktop of whoever runs the tests.
+test("a launched app never connects to a session bus the test did not opt into", { skip: process.platform !== "linux" && "test isolation is checked only on Linux", timeout: 120_000 }, async (t) => {
+  // A stand-in for the desktop's bus: an app that reaches it could add its icon there.
+  let clients = 0;
+  const bus = net.createServer((connection) => { clients++; connection.destroy(); });
+  // Ahead of scratchRoot's hook, which throws after an abnormal exit and would leave the listener holding the run open.
+  t.after(() => { bus.close(); });
+  const root = scratchRoot(t);
+  const address = path.join(root, "desktop-bus");
+  bus.listen(address);
+  await once(bus, "listening");
+  await quit(t, await launch(root, { ...scratch(root), DBUS_SESSION_BUS_ADDRESS: `unix:path=${address}` }));
+  assert.equal(clients, 0);
+});
+
+// Intent: a capture refused for its display leaves the recording already in its output folder.
+test("a media capture refused for its display keeps the earlier recording", { skip: process.platform !== "linux" && "test isolation is checked only on Linux", timeout: 60_000 }, (t) => {
+  const root = scratchRoot(t);
+  // capture.mjs empties a folder that holds seed.log, which is how it knows an earlier capture.
+  const out = path.join(root, "capture");
+  fs.mkdirSync(out);
+  fs.writeFileSync(path.join(out, "seed.log"), "seeded\n");
+  fs.writeFileSync(path.join(out, "cli.txt"), "$ packdeck list\n");
+  // No X server listens at this path, so a capture that got past the refusal would still reach no display.
+  const run = spawnSync(process.execPath, [path.join(desktop, "scripts", "media", "capture.mjs"), out], { env: { ...inherited, DISPLAY: path.join(root, "no-display") }, encoding: "utf8", timeout: 45_000 });
+  assert.match(run.stderr, /is not a test display/);
+  assert.deepEqual(fs.readdirSync(out).sort(), ["cli.txt", "seed.log"]);
 });
 
 // A wait given the test's signal ends when the test times out, so it cannot keep the test process running after it.
