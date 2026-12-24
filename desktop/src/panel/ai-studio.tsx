@@ -628,10 +628,12 @@ function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: stri
   const [profile, setProfile] = React.useState(profiles[0]?.name ?? "")
   const [newProfile, setNewProfile] = React.useState(saved?.id ?? "")
   const added = saved?.id ? profiles.find((p) => p.name === profile)?.members.some((m) => isWholePackMember(m) && m.packId === saved.id) : false
+  const libraryOnly = state.data?.packs.some((p) => p.id === saved?.id && p.libraryOnly)
   return (
     <Card size="sm" aria-label="Saved" className="gap-2 px-3.5 py-3 text-xs">
       <b>{text}</b>
-      {saved?.id && profiles.length ? (
+      {libraryOnly ? <Note>This pack is available in the library only.</Note> : null}
+      {saved?.id && !libraryOnly && profiles.length ? (
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => { e.preventDefault(); void run(() => request("packdeck.profile.add", { name: profile, pack: saved.id }), `Adding ${saved.id} to ${profile}`) }}>
           <NativeSelect size="sm" aria-label="Profile to add to" value={profile} onChange={(e) => setProfile(e.target.value)}>
             {profiles.map((p) => <NativeSelectOption key={p.name} value={p.name}>{p.name}</NativeSelectOption>)}
@@ -639,7 +641,7 @@ function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: stri
           <Button type="submit" size="sm" disabled={state.busy || !profile || added}>{added ? `In ${profile}` : "Add to profile"}</Button>
         </form>
       ) : null}
-      {saved?.id && !profiles.length ? (
+      {saved?.id && !libraryOnly && !profiles.length ? (
         <form className="flex flex-wrap items-center gap-2" onSubmit={(e) => {
           e.preventDefault()
           const name = newProfile.trim()
