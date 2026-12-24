@@ -1,5 +1,6 @@
 // What a Library row says about a skill, hook, subagent, tool server or command, and which rows a search or filter keeps.
 // Free of React and of the browser, so checks can run every combination against it directly.
+import { oldAgentNames } from "../../../src/harness-registry.ts"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
   agentCanDirectToggle, agentIsOn, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
@@ -62,11 +63,17 @@ function agentsShown(harnesses: HarnessId[], states: Array<{ harness: HarnessId;
   return using.length ? using : harnesses
 }
 
+// A copy Packdeck moved aside reads as off, though an agent may still load the skill from another folder.
+const stillOn = (item: CatalogSkill) => {
+  const elsewhere = item.states.find((s) => s.status === "on-elsewhere")
+  return elsewhere ? { text: "Still on from another folder", why: elsewhere.detail } : null
+}
+
 const loadsTwice = (duplicate: DuplicateStatus | undefined) =>
   duplicate?.status === "active-duplicate" ? { text: entityStateLabel(duplicate.status), why: duplicate.detail } : null
 
 const searchText = (words: Array<string | null | undefined>, harnesses: HarnessId[], labels: Record<string, string>, tags: string[]) =>
-  [...words, ...harnesses, ...harnesses.map((id) => labels[id] ?? id), ...tags].filter(Boolean).join(" ").toLowerCase()
+  [...words, ...harnesses, ...oldAgentNames(harnesses), ...harnesses.map((id) => labels[id] ?? id), ...tags].filter(Boolean).join(" ").toLowerCase()
 
 function approvalControl(part: { approvalStatus?: string; refused?: string | null }): RowControl {
   if (part.refused || part.approvalStatus === "refused") return { type: "refused", ...(part.refused ? { why: part.refused } : {}) }
@@ -122,7 +129,7 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
     agents: agentsShown(item.harnesses, item.states, on), on,
     control: { type: "switch", on: item.isOn, locked: !item.canToggle, asks: Boolean(kept), idle, ...(why ? { why } : {}) },
     waits: false,
-    trouble: item.installed?.unreadable ? { text: "Can't be read" } : loadsTwice(duplicate), duplicate,
+    trouble: item.installed?.unreadable ? { text: "Can't be read" } : stillOn(item) ?? loadsTwice(duplicate), duplicate,
     tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
     search: item.searchText,
     signature: `${item.signature}|${duplicate?.status ?? ""}|${duplicate?.detail ?? ""}`,
@@ -217,9 +224,10 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
   if (status === "duplicate") return entry.kind === "skills" ? entry.duplicate?.status === "active-duplicate" : Boolean(entry.duplicate && entry.duplicate.status !== "unique")
   if (entry.kind === "skills") {
     const { quarantined } = entry.record
-    // A moved folder is off for every agent, including when no agent Packdeck found reads it.
+    // A moved folder is itself off, including when no agent Packdeck found reads it. One agent may still load the skill
+    // from another folder, so it is asked for its own state.
     if (quarantined && (status === "quarantined" || (status === "off" && agent === "all"))) return true
-    if (status === "on") return entry.on && states.some((s) => isOnState(s.status))
+    if (status === "on") return (entry.on && states.some((s) => isOnState(s.status))) || (agent !== "all" && states.some((s) => s.status === "on-elsewhere"))
     if (status === "idle") return entry.control.type === "switch" && entry.control.idle
     if (status === "off") return states.some((s) => isOffState(s.status)) || (agent === "all" && Boolean(entry.record.savedOff))
     return states.some((s) => s.status === (status === "external-off" ? "off-external" : "quarantined"))

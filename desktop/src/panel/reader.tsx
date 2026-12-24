@@ -5,6 +5,7 @@ import { FileIcon, LockIcon, SparklesIcon, TerminalIcon } from "@/components/ico
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 
+import { agentName } from "../../../src/harness-registry"
 import { AgentInspector } from "./agent-inspector"
 import { CommandInspector } from "./command-inspector"
 import type { ClashNeed } from "./home-model"
@@ -139,7 +140,9 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const from = holders.filter((profile) => profile.on).map((profile) => profile.name)
   const idle = entry.control.type === "switch" && entry.control.idle
   const where = installed ? `Found in ${item.compactPath}` : from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : `From ${pack ? packTitle(pack) : r.pack}`
-  const [title, detail] = item.quarantined ? ["Off", "Packdeck moved its files aside. Its switch puts them back."]
+  const elsewhere = item.states.filter((s) => s.status === "on-elsewhere").map((s) => labels[s.harness] ?? s.harness)
+  const [title, detail] = elsewhere.length ? [`Still on in ${wordList(elsewhere)}`, "Packdeck moved this copy aside, but another folder still holds one. Its switch puts this copy back."]
+    : item.quarantined ? ["Off", "Packdeck moved its files aside. Its switch puts them back."]
     : unread ? ["No agent reads it", NO_READER_NOTE]
     : pack?.libraryOnly ? ["Only in your library", "No agent can use it from this pack."]
     : idle ? ["No profile that is on uses it", howToTurnOn(holders)]
@@ -148,7 +151,7 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   // Rows and this box ask the same questions, so they always offer the same switch.
   const locked = !(item.canToggle || kept) || (unread && !item.quarantined)
   return (
-    <StateBox title={title} detail={<>{detail}{reasons.length ? <span data-testid="skill-lock" className="mt-1.5 flex gap-1.5"><LockIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /><span>{reasons.map((reason) => <span key={reason} className="block">{reason}</span>)}</span></span> : null}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
+    <StateBox tone={elsewhere.length ? "warn" : "plain"} title={title} detail={<>{detail}{reasons.length ? <span data-testid="skill-lock" className="mt-1.5 flex gap-1.5"><LockIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /><span>{reasons.map((reason) => <span key={reason} className="block">{reason}</span>)}</span></span> : null}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
       <PanelSwitch size="md" checked={item.isOn} allowedOnly={idle} focusKey="panel-switch" label={switchLabel(`Switch ${r.skill}`, copies, r.pack, item.reach)} disabled={state.busy || state.readerRefreshing || locked}
         onChange={() => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !item.isOn) : actions.toggleSkill(r.pack, r.skill, r.relativePath)} />
     </StateBox>
@@ -182,7 +185,7 @@ function NameTheCopy({ busy, onName }: { busy: boolean; onName: (name: string) =
 }
 
 const STATUS_WORDS: Record<string, string> = {
-  on: "On", "custom-external": "On in the agent's settings", "off-packdeck": "Off", "off-external": "Off in the agent's settings", quarantined: "Moved aside", "read-only": "Read-only",
+  on: "On", "custom-external": "On in the agent's settings", "off-packdeck": "Off", "off-external": "Off in the agent's settings", quarantined: "Moved aside", "on-elsewhere": "Still on", "read-only": "Read-only",
 }
 
 function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
@@ -200,7 +203,9 @@ function SkillAgents({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) 
         harness: s.harness, on, idle: idle && on, warn: shared,
         // A kept skill's detail opens with what it is, so it needs no other word before it.
         text: item.kept.includes(s.harness) && s.detail ? s.detail : [words, s.detail].filter(Boolean).join(" · "),
-        label: installed
+        // This copy is already moved away, so for an agent that loads another one a switch would show the wrong state.
+        press: s.status === "on-elsewhere" ? "Put back" : undefined,
+        label: s.status === "on-elsewhere" ? `Put this copy of ${r.skill} back` : installed
           ? `Toggle ${r.skill} for ${agent}${shared ? `. ${SHARED_FOLDER_WARNING} ${s.detail ?? ""}` : ""}`
           : switchLabel(`Toggle ${r.skill} for ${agent}`, item.copies, r.pack, enabled.reach(r.pack, r.skill, [s.harness], !on)),
         onToggle: !(s.canToggle || s.offAnyway) ? null : () => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !on, s.harness) : actions.toggleSkillFor(r.pack, r.skill, s.harness, !on),
@@ -219,7 +224,7 @@ function SwitchReason({ r }: { r: SkillReaderTarget }) {
   const saved = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill && (!item.relativePath || item.relativePath === r.relativePath))
   return (
     <p data-testid="switch-reason">
-      {grokOnly(packFor(r.pack)) ? "Grok Build: switched in its config.toml"
+      {grokOnly(packFor(r.pack)) ? `${agentName("grok")}: switched in ~/.grok/config.toml`
         : (enabled.agents.length ? off.length === enabled.agents.length : !enabled(r.pack, r.skill, undefined, r.relativePath)) ? "Packdeck switched it off"
         : off.length ? `Off for ${off.map((id) => labels[id]).join(", ")}. Profiles decide for other agents.`
         : saved?.enabled ? "Packdeck switched it on"

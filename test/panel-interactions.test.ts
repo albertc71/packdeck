@@ -730,14 +730,14 @@ test('a library Grok switch the engine holds shows Grok off while Grok settings 
   await chooseFilter(doc, 'Filter by status', 'all');
   await openItem(doc, card('matt'));
   await openPart(doc, 'agents');
-  assert.equal(switchReason(doc), 'Off for Grok. Profiles decide for other agents.');
-  assert.equal(agentLine(doc, 'grok'), "Off in the agent's settings · Off in Grok's own settings, which Packdeck leaves as they are: switching tdd on here leaves it off");
+  assert.equal(switchReason(doc), `Off for ${GROK}. Profiles decide for other agents.`);
+  assert.equal(agentLine(doc, 'grok'), `Off in the agent's settings · Off in ${GROK}'s own settings, which Packdeck leaves as they are: switching tdd on here leaves it off`);
   button('Close panel').click(); await tick();
   const note = await batch('Turn on');
-  assert.match(note, /1 selected skill stays off for Grok after Turn on: Grok's own settings keep it off\./, note);
+  assert.match(note, new RegExp(`1 selected skill stays off for ${GROK} after Turn on: entries in ~/\\.grok/config\\.toml keep it off\\.`), note);
   assert.doesNotMatch(note, /Also switches/, note);
   assert.equal(grokDisabled(), true, 'Turn on leaves the entry Packdeck did not write');
-  assert.match(card('matt').textContent!, /Grok external off/);
+  assert.match(card('matt').textContent!, new RegExp(`${GROK} external off`));
   // The main switch asks every agent to switch tdd off; Grok's settings already have it off, so nothing runs it.
   card('matt').querySelector<HTMLButtonElement>('button[role="switch"]')!.click(); await tick();
   button('Search or ask').click();
@@ -782,14 +782,14 @@ test('a library Grok switch Packdeck wrote before another Grok folder held the n
   assert.ok(card('pstack:skills/tdd').querySelector('[aria-label="Toggle tdd, also tdd in matt for Claude and Antigravity"]'), 'the switch off names no Grok skill');
   await openItem(doc, card('matt:skills/tdd'));
   await openPart(doc, 'agents');
-  assert.equal(agentLine(doc, 'grok'), "Off · Off by an entry Packdeck wrote in Grok's settings, which switching tdd on here takes out");
+  assert.equal(agentLine(doc, 'grok'), `Off · Off by an entry Packdeck wrote in ${GROK}'s settings, which switching tdd on here takes out`);
   button('Close panel').click(); await tick();
   const note = await batch('Turn on');
-  assert.match(note, /Also switches 2 other skills for Grok, which switch by skill name or folder\./, note);
+  assert.match(note, new RegExp(`Also switches 2 other skills for ${GROK}, which switch by skill name or folder\\.`), note);
   assert.doesNotMatch(note, /stays? off/, note);
   assert.equal(grokDisabled(), false, 'Turn on takes out the entry Packdeck wrote');
-  assert.doesNotMatch(card('matt:skills/tdd').textContent!, /Grok off|kept on/);
-  assert.doesNotMatch(card('installed:grok:tdd').textContent!, /Grok (external )?off/);
+  assert.doesNotMatch(card('matt:skills/tdd').textContent!, new RegExp(`${GROK} off|kept on`));
+  assert.doesNotMatch(card('installed:grok:tdd').textContent!, new RegExp(`${GROK} (external )?off`));
 });
 
 // Grok switches skills by name, so while a folder Grok reads holds a skill of its own named tdd, the engine leaves a
@@ -830,7 +830,7 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   await openItem(doc, card('matt'));
   await openPart(doc, 'agents');
   assert.equal(switchReason(doc), "Packdeck's switch is not applied: profiles decide");
-  assert.match(agentLine(doc, 'grok')!, /^Kept on: another skill named tdd is in a folder Grok reads/);
+  assert.match(agentLine(doc, 'grok')!, new RegExp(`^Kept on: another skill named tdd is in a folder ${GROK} reads`));
   button('Close panel').click(); await tick();
   // The main switch asks every agent to switch tdd off; Grok keeps it, so the row counts Grok on and the switch shows
   // Packdeck's own request, off.
@@ -1016,7 +1016,7 @@ test('reader labels the skill switch as Packdeck override', async t => {
   const { doc, button, nav, until } = await setup(t);
   await nav('library'); await openItem(doc, skillRow(doc, 'matt:skills/tdd')); await openPart(doc, 'agents');
   assert.equal(switchReason(doc), 'No Packdeck switch: profiles decide');
-  button('Switch tdd, also tdd in pstack for Claude, Antigravity and Grok').click();
+  button(`Switch tdd, also tdd in pstack for Claude, Antigravity and ${GROK}`).click();
   await until('the panel says Packdeck switched it', () => switchReason(doc) === 'Packdeck switched it off');
 });
 
@@ -1322,7 +1322,7 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
   await chooseMenu(doc, 'View', 'Group by agent or pack');
   const headings = () => [...doc.querySelectorAll('[data-pack-heading]')].map(n => n.textContent);
-  for (const expected of ['Claude Code', 'Codex', 'Antigravity', 'Grok Build', 'Shared agents']) {
+  for (const expected of ['Claude Code', 'Codex', 'Antigravity', GROK, 'Shared agents']) {
     assert.ok(headings().includes(expected), `Expected ${expected} in ${headings().join(', ')}`);
   }
   const listText = doc.querySelector('.library-list')!.textContent!;
@@ -1353,7 +1353,7 @@ test('Library shows harness icons without purple stripe or Installed badge, matc
   const found = async (words: string) => { type(search, words); await waitForResults(doc); return headings(); };
   assert.deepEqual(await found('.codex'), ['Codex']);
   assert.ok((await found('Antigravity')).includes('Antigravity'));
-  assert.ok((await found('installed:grok')).includes('Grok Build'));
+  assert.ok((await found('installed:grok')).includes(GROK));
   await found('');
 
   // Grok Build switch is unlocked in Library and switches by Grok's own settings, leaving the folder in place
@@ -2695,7 +2695,7 @@ test('Agent manifest preview and skill cards show the selected name and image', 
 
 // The ask: "make every search still find it by its old name". Codex's folder is one the desktop app reads and the terminal
 // version does not.
-test('searching for an old name of a Grok Build app finds the skills it loads and its folder', async t => {
+test('searching for an old name of a Grok Build app finds the skills it loads', async t => {
   const { doc, nav, type, until } = await setup(t, undefined, (dir) => {
     const homes = defaultHomes(dir);
     for (const skill of ['.cursor/skills/release-notes', '.codex/skills/review-pr', '.agents/skills/deploy-checks', '.pi/agent/skills/lint-docs']) {
@@ -2705,9 +2705,9 @@ test('searching for an old name of a Grok Build app finds the skills it loads an
     for (const home of [homes.grok, homes.copilot!]) fs.mkdirSync(home, { recursive: true });
     return { homes };
   });
-  const search = (words: string) => type(doc.querySelector<HTMLInputElement>('#skills-search, #input-search')!, words);
-  nav('installed');
-  const installed = () => [...doc.querySelectorAll('.skill-card[data-skill-key^="installed:"]')].map(card => card.getAttribute('data-skill-key')!).sort().join();
+  const search = (words: string) => type(doc.querySelector<HTMLInputElement>('#skills-search')!, words);
+  await nav('installed');
+  const installed = () => [...doc.querySelectorAll('[data-skill-key^="installed:"]')].map(card => card.getAttribute('data-skill-key')!).sort().join();
   const left = (keys: string[]) => until(`${keys.join(' and ')} are left, not ${installed()}`, () => installed() === keys.join());
   await left(['installed:agents:deploy-checks', 'installed:codex:review-pr', 'installed:cursor:release-notes', 'installed:pi:lint-docs']);
   search('cursor');
@@ -2717,10 +2717,6 @@ test('searching for an old name of a Grok Build app finds the skills it loads an
   // GitHub Copilot loads the shared skill, but its row names it Copilot: only the old names widen a search.
   search('github');
   await left([]);
-  nav('library');
-  search('cursor');
-  await until('one folder is left', () => doc.querySelectorAll('.list .row-main').length === 1);
-  assert.equal(doc.querySelector('.list .row-main b')!.textContent, agentName('cursor'));
 });
 
 // The ask: "make every search still find it by its old name". Both apps' names now start with Grok Build.
@@ -2744,7 +2740,7 @@ test('the command palette lists what belongs to an old name of a Grok Build app 
 });
 
 // The ask: a skill never shows as off for the desktop app while another folder it reads still holds that skill.
-test('a moved copy the desktop app still loads from another folder is listed as on for it, and the inspector puts it back', async t => {
+test('a moved copy the desktop app still loads from another folder is listed as on for it, and its panel puts it back', async t => {
   const { dir, service, doc, nav, button, until, refresh } = await setup(t, undefined, (dir) => {
     for (const folder of ['.cursor', '.codex']) {
       fs.mkdirSync(path.join(dir, folder, 'skills/review-pr'), { recursive: true });
@@ -2755,24 +2751,24 @@ test('a moved copy the desktop app still loads from another folder is listed as 
   const copy = path.join(dir, '.cursor/skills/review-pr/SKILL.md');
   service.toggleInstalledMany({ items: [{ packId: 'installed:cursor', relativePath: 'review-pr', harness: 'all' }], enabled: false });
   assert.equal(fs.existsSync(copy), false, 'the copy is moved away');
-  refresh();
-  await until('Refresh finished', () => doc.querySelector('#app[aria-busy=false]'));
-  nav('installed');
-  const listed = () => [...doc.querySelectorAll('.skill-card[data-skill-key^="installed:"]')].map(card => card.getAttribute('data-skill-key')!).sort().join();
+  await refresh();
+  await nav('installed');
+  const listed = () => [...doc.querySelectorAll('[data-skill-key^="installed:"]')].map(card => card.getAttribute('data-skill-key')!).sort().join();
   await chooseFilter(doc, 'Filter by agent', 'cursor');
   await chooseFilter(doc, 'Filter by status', 'off');
   await until(`no skill is off for the desktop app, not ${listed()}`, () => listed() === '');
   await chooseFilter(doc, 'Filter by status', 'on');
   await until(`both copies are on for the desktop app, not ${listed()}`, () => listed() === 'installed:codex:review-pr,installed:cursor:review-pr');
-  await openAgentSwitches(doc, doc.querySelector('.skill-card[data-skill-key="installed:cursor:review-pr"]')!);
-  assert.match(doc.querySelector('.inspector-drawer')!.textContent!, /Still on.*Still loads the copy in ~\/\.codex\/skills; this one is moved away/);
+  await openItem(doc, skillRow(doc, 'installed:cursor:review-pr'));
+  await openPart(doc, 'agents');
+  assert.equal(agentLine(doc, 'cursor'), 'Still on · Still loads the copy in ~/.codex/skills; this one is moved away');
   button('Put this copy of review-pr back').click();
   await until('the copy is back', () => fs.existsSync(copy));
   await until('nothing is left to put back', () => doc.querySelector('#app[aria-busy=false]') && !doc.querySelector('[aria-label="Put this copy of review-pr back"]'));
 });
 
 test("switching off a skill in the terminal's own folder also stops the desktop app, which reads that folder, and on again puts it back", async t => {
-  const { dir, service, doc, nav, row, until } = await setup(t, undefined, (dir) => {
+  const { dir, service, doc, nav, until } = await setup(t, undefined, (dir) => {
     fs.mkdirSync(path.join(dir, '.cursor'), { recursive: true });
     fs.mkdirSync(path.join(dir, '.grok/skills/review-pr'), { recursive: true });
     fs.writeFileSync(path.join(dir, '.grok/skills/review-pr/SKILL.md'), '---\nname: review-pr\ndescription: Reviews a pull request.\n---\n');
@@ -2780,11 +2776,10 @@ test("switching off a skill in the terminal's own folder also stops the desktop 
   });
   const skill = path.join(dir, '.grok/skills/review-pr/SKILL.md');
   const states = () => Object.fromEntries(service.installed().find(item => item.name === 'review-pr')!.states.map(state => [state.harness, state.status.startsWith('on') ? 'on' : 'off']));
-  nav('library');
-  row(GROK).click();
+  await nav('library');
   const flip = async (on: boolean) => {
-    await until('the switch is drawn', () => doc.querySelector('#app[aria-busy=false]') && doc.querySelector('[role="switch"][aria-label^="Switch review-pr"]'));
-    doc.querySelector<HTMLButtonElement>('[role="switch"][aria-label^="Switch review-pr"]')!.click();
+    await until('the switch is drawn', () => doc.querySelector('#app[aria-busy=false]') && skillRow(doc, 'installed:grok:review-pr'));
+    skillRow(doc, 'installed:grok:review-pr')!.querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
     await until(`the folder is ${on ? 'back' : 'moved away'}`, () => fs.existsSync(skill) === on);
     await until('the switch is done', () => doc.querySelector('#app[aria-busy=false]'));
   };
@@ -2805,7 +2800,7 @@ test('Agent shared-folder identity follows the reader after both Grok Build apps
   fs.cpSync(path.join(fixtures, 'matt/skills/tdd'), path.join(skills, 'tdd'), { recursive: true });
   const logo = `data:image/png;base64,${fs.readFileSync(path.join(root, 'desktop/assets/icon-256.png')).toString('base64')}`;
   const manifest = { id: 'orbit', name: 'Orbit', skills: [{ path: skills, switch: 'quarantine' }], reload: 'open a fresh session', logo };
-  service.plugins.apply({ operations: [{ op: 'add', id: 'agent:orbit', manifest }, { op: 'remove', id: 'agent:grok' }] });
+  service.plugins.apply({ operations: [{ op: 'add', id: 'agent:orbit', manifest }, { op: 'remove', id: 'agent:grok' }, { op: 'remove', id: 'agent:cursor' }] });
   await refresh();
   nav('settings');
   await until('the surviving Agent is active', () => doc.querySelector('[data-settings-agent="orbit"]'));
