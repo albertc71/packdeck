@@ -1,5 +1,6 @@
 import { createSnapshotHolder } from "../../src/snapshot-parts.ts";
 import path from "node:path";
+import { MAX_PENDING_PATHS, type Answer } from "./requests.ts";
 
 export interface TrayProfile {
   name: string;
@@ -77,6 +78,11 @@ export function escapeMenuLabel(text: string): string {
 function activeLabel(count: number): string {
   if (count === 0) return "No profiles on";
   return count === 1 ? "1 profile on" : `${count} profiles on`;
+}
+
+// The files the menu is drawn from. A report with as many paths as one can hold may have left some out.
+export function changesTrayMenu(paths: string[]): boolean {
+  return paths.length >= MAX_PENDING_PATHS || paths.some((file) => ["profiles.json", "bindings.json"].includes(path.basename(file)));
 }
 
 export function trayTooltip(snapshot: TraySnapshot | null): string {
@@ -175,7 +181,7 @@ export function createTrayController(host: TrayControllerHost) {
   const held = createSnapshotHolder<Partial<TraySnapshot>>();
   const pending: TrayCommand[] = [];
 
-  // False when the answer builds on a version the tray does not hold, so the full snapshot must be asked for.
+  // False when the answer builds on a version the tray does not hold, so its own small state must be asked for.
   const updateSnapshot = (value: unknown): boolean => {
     if (!value || typeof value !== "object") return true;
     const candidate = held.take(value);
@@ -184,6 +190,13 @@ export function createTrayController(host: TrayControllerHost) {
     snapshot = candidate as TraySnapshot;
     host.onMenuChange();
     return true;
+  };
+
+  // The small answer the menu needs while no window reads the snapshot. The held version stays, so the window's next
+  // partial answer still has its base.
+  const updateState = (state: TraySnapshot): void => {
+    snapshot = state;
+    host.onMenuChange();
   };
 
   const open = (command: TrayCommand) => {
@@ -225,9 +238,34 @@ export function createTrayController(host: TrayControllerHost) {
   return {
     actions,
     updateSnapshot,
+    updateState,
     menuTemplate: () => buildTrayMenuTemplate(snapshot, actions),
     tooltip: () => trayTooltip(snapshot),
     takePending: (): TrayCommand[] => pending.splice(0),
     get snapshot() { return snapshot; },
+  };
+}
+
+// Keeps the menu up to date: from the window's own answers, or by a small request of its own. Never asks for a
+// snapshot: the engine takes one as what the window shows, and stays quiet about a change that one already holds.
+export function createTrayFollower(
+  tray: ReturnType<typeof createTrayController>,
+  request: (name: string, input: unknown) => Promise<Answer>,
+  onRead: (notes: string[]) => void,
+) {
+  const refresh = async (): Promise<void> => {
+    const answer = await request("packdeck.tray.state", {});
+    if (answer.ok) tray.updateState(answer.value as TraySnapshot);
+    onRead(answer.notes ?? []);
+  };
+  return {
+    refresh,
+    // Takes a snapshot the window was answered. One that does not fit is not kept, so the library kept for the next
+    // launch stays the last one that did.
+    shown(value: unknown, keep: (library: TraySnapshot) => void): void {
+      // Not awaited, so the window's own answer never waits for the tray's.
+      if (!tray.updateSnapshot(value)) void refresh();
+      else if (tray.snapshot) keep(tray.snapshot);
+    },
   };
 }
