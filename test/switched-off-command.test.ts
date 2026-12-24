@@ -202,29 +202,40 @@ test("a command's switch stands beside a saved profile that cannot be written, a
 
 // VISION.md: Packdeck names what it cannot match to its record. Restore takes a left-out command's published copy away too,
 // so it says so as a switch does.
-type Unusable = { what: string; why: (moved: string, own: string) => string; from?: string; before?: (own: string) => void; after?: (moved: string, own: string) => void; stays?: true; skip?: string | false };
+// Restore puts back only a file that is the one Packdeck moved, and only where nothing is: left is what is then in the moved
+// file's place, if not the command as it was, and in its old one, if anything.
+type Unusable = { what: string; why: (moved: string, own: string) => string; from?: string; before?: (own: string) => void; after?: (moved: string, own: string) => void | (() => void); left?: { moved?: string | null; own?: string }; stays?: true; skip?: string | false };
+const holds = (place: string): string | null => {
+  const stat = fs.lstatSync(place, { throwIfNoEntry: false });
+  if (!stat) return null;
+  if (stat.isSymbolicLink()) return `a link to ${path.basename(fs.readlinkSync(place))}`;
+  return stat.isDirectory() ? "a folder" : fs.readFileSync(place, "utf8").replace(/\0+$/, (rest) => `and ${rest.length} empty bytes`);
+};
+// The code Node gives for a file or folder that refuses to be opened.
+const DENIED = process.platform === "win32" ? "EPERM" : "EACCES";
+const ENDLESS = "---\ndescription: Used for deploy\n\nHow to do deploy\n";
 const takenPlace = (own: string) => `something else, such as a link or a folder, has taken its place at ${own}`;
 const unusable: Unusable[] = [
-  { what: "was edited", why: (moved) => `its file at ${moved} does not match Packdeck's record of what it moved`, after: (moved) => fs.writeFileSync(moved, body("something else")) },
+  { what: "was edited", why: (moved) => `its file at ${moved} does not match Packdeck's record of what it moved`, after: (moved) => fs.writeFileSync(moved, body("something else")), left: { moved: body("something else") } },
   // SOURCE_LIMITS.bytes and one more; the file takes no room on most disks.
-  { what: "is over the size limit", why: () => "its file is missing, linked, or too large", after: (moved) => fs.truncateSync(moved, SOURCE_LIMITS.bytes + 1) },
-  { what: "has a folder in its old place", why: (_, own) => takenPlace(own), after: (_, own) => fs.mkdirSync(own), stays: true },
-  { what: "has a link in its old place", why: (_, own) => takenPlace(own), after: (moved, own) => fs.symlinkSync(moved, own), stays: true, skip: process.platform === "win32" && "a link to a file needs a right there" },
-  { what: "cannot be read", why: () => "its file changed or could not be read safely", after: denyRead, skip: readsEverything },
-  { what: "has front matter that never ends", from: " from installed:claude", why: () => "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see", before: (own) => fs.writeFileSync(own, "---\ndescription: Used for deploy\n\nHow to do deploy\n") },
+  { what: "is over the size limit", why: () => "its file is missing, linked, or too large", after: (moved) => fs.truncateSync(moved, SOURCE_LIMITS.bytes + 1), left: { moved: `${body("deploy")}and ${SOURCE_LIMITS.bytes + 1 - body("deploy").length} empty bytes` } },
+  { what: "has a folder in its old place", why: (_, own) => takenPlace(own), after: (_, own) => fs.mkdirSync(own), left: { own: "a folder" }, stays: true },
+  { what: "has a link in its old place", why: (_, own) => takenPlace(own), after: (moved, own) => fs.symlinkSync(moved, own), left: { own: "a link to deploy.md" }, stays: true, skip: process.platform === "win32" && "a link to a file needs a right there" },
+  { what: "cannot be read", from: " from installed:claude", why: (moved) => `Packdeck could not read ${moved} (${DENIED}). The next skill or profile switch tries it again`, after: denyRead, skip: readsEverything },
+  { what: "has front matter that never ends", from: " from installed:claude", why: () => "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see", before: (own) => fs.writeFileSync(own, ENDLESS), left: { moved: null, own: ENDLESS } },
 ];
-for (const { what, why, from = "", before, after, stays, skip } of unusable) {
+for (const { what, why, from = "", before, after, left, stays, skip } of unusable) {
   test(`a switched-off command whose file ${what} is left out as switched off, by a switch and by Restore`, { skip }, (t) => {
     const { engine, own, ids, moved, published, switchSkill } = setup(t);
     const line = (state: string) => ["Daily", "Review"].map((profile) => `${profile}: left out the command deploy${from}; it ${state} switched off, and ${why(moved, own.deploy)}`);
     before?.(own.deploy);
     assert.deepEqual(leftOut(engine.toggleCommand(ids.deploy, false).effects), before ? line("is") : []);
-    after?.(moved, own.deploy);
+    const undo = after?.(moved, own.deploy);
     assert.deepEqual(leftOut(engine.restore()), line(stays ? "is" : "was"));
     assert.deepEqual([published("pd-daily"), published("pd-review")], [STANDUP, []]);
-    // Restore puts back only a file that is the one Packdeck moved, and only where nothing is.
-    assert.equal(fs.existsSync(moved), after !== undefined);
     if (after) assert.deepEqual(leftOut(switchSkill(false)), line("is"));
+    undo?.();
+    assert.deepEqual({ moved: holds(moved), own: holds(own.deploy) }, { moved: body("deploy"), own: null, ...left });
   });
 }
 
