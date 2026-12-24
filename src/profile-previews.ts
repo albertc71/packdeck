@@ -10,7 +10,7 @@ import { profileOwnFile } from "./quarantine.ts";
 import { isLink, skillTextFile } from "./skills.ts";
 import { loadPacks, loadProfiles, PackdeckError, packStorage } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
-import type { Homes, SkillRecord } from "./types.ts";
+import type { Homes, ProfileMember, SkillRecord } from "./types.ts";
 
 export const PROFILE_PREVIEWS_FILE = "profile-previews.json";
 
@@ -25,11 +25,10 @@ export function profileScope(home: string, name: string, homes: Homes, allowRoot
   const members = profile.members.map((m) => JSON.stringify([m.kind ?? "skill", m.packId, m.skillName ?? null, m.relativePath ?? null, m.memberId ?? null, m.memberName ?? null])).sort();
   // The pack of an installed subagent or slash command is left aside: it lists every skill in that agent's folder,
   // which holding the subagent or command does not publish, and there is none until Packdeck has scanned the folder.
-  const ownFiles = profile.members.filter(
-    (member): member is typeof member & { kind: "agent" | "command" } =>
-      (member.kind === "agent" || member.kind === "command") && member.packId.startsWith("installed:"),
-  );
-  const contents = [...new Set(profile.members.filter((member) => !ownFiles.includes(member)).map((member) => member.packId))].sort().map((id) => {
+  const isOwnFile = (member: ProfileMember): member is ProfileMember & { kind: "agent" | "command" } =>
+    (member.kind === "agent" || member.kind === "command") && member.packId.startsWith("installed:");
+  const ownFiles = profile.members.filter(isOwnFile);
+  const contents = [...new Set(profile.members.filter((member) => !isOwnFile(member)).map((member) => member.packId))].sort().map((id) => {
     const pack = packs.get(id);
     if (!pack) throw new PackdeckError(`profile ${name} names a pack that is not in the library: ${id}`);
     const skills = pack.skills.map((skill) => [skill.name, skill.relativePath ?? null]);
