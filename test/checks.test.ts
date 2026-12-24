@@ -684,30 +684,67 @@ process.stdout.write(JSON.stringify(draft.checks.findings.filter((finding) => fi
   assert.deepEqual(JSON.parse(child.stdout), ["skills/long/notes.md:2"]);
 });
 
+// Grouping the same configs into equal slices lets the whole-tree scan be compared against the sum of its slices
+// in processor time, so load on a busy computer cannot cause a timeout while matching every config against every
+// other still grows super-linearly. The step count catches locating lines more than once per kept config or past
+// the display cap, and the child deadline only stops a runaway scan.
 test("many configs are located in one pass each: kept servers carry their own lines and every server stays restricted past the display caps", async (t) => {
   const { dir } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const source = path.join(dir, "many-configs-plugin");
-  const configs = 2000;
-  const perConfig = 250;
+  const groups = 25;
+  const foldersPerGroup = 100;
+  const names = [".mcp.json", "mcp.json"];
+  const configs = groups * foldersPerGroup * names.length;
+  const perConfig = 25;
   // One server per line: server n of a config is on line n + 2.
   const config = (index: number) => `{\n"mcpServers": {\n${Array.from({ length: perConfig }, (_, server) => `"s${server + 1}": { "command": "npx", "args": ["c${index}-s${server + 1}"] }`).join(",\n")}\n}\n}\n`;
-  for (let index = 0; index < configs; index++) write(source, `c${String(index).padStart(4, "0")}/.mcp.json`, config(index));
-  // Matching every config against every server of every other config took about 35 seconds for these configs on a
-  // Windows PC, against 3 to 6 for one pass per config, so the child scanning them is killed at 20 seconds.
-  const scan = `import { scanTree } from ${JSON.stringify(new URL("../src/checks.ts", import.meta.url).href)};
-const result = scanTree(process.argv[1], []);
+  let index = 0;
+  for (let group = 0; group < groups; group++) {
+    const groupDir = `g${String(group).padStart(2, "0")}`;
+    for (let folder = 0; folder < foldersPerGroup; folder++) {
+      const folderDir = `${groupDir}/d${String(folder).padStart(3, "0")}`;
+      for (const name of names) write(source, `${folderDir}/${name}`, config(index++));
+    }
+  }
+  const scan = `import path from "node:path";
+import { scanTree } from ${JSON.stringify(new URL("../src/checks.ts", import.meta.url).href)};
+const source = process.argv[1];
+const groupDirs = Array.from({ length: ${groups} }, (_, group) => path.join(source, "g" + String(group).padStart(2, "0")));
+const measure = (run) => {
+  let steps = 0;
+  const began = process.cpuUsage();
+  const value = run(() => { steps++; });
+  const used = process.cpuUsage(began);
+  return { value, steps, ms: (used.user + used.system) / 1000 };
+};
+// Warm compilation once before timing, then scan every group first so the whole-tree scan reads warm files.
+scanTree(groupDirs[0], []);
+const grouped = measure((step) => {
+  let blocked = 0;
+  for (const group of groupDirs) blocked += scanTree(group, [], { step }).switchOnBlocked.length;
+  return blocked;
+});
+const whole = measure((step) => scanTree(source, [], { step }));
+const result = whole.value;
 const servers = result.findings.filter((finding) => finding.rule === "tool-server");
-process.stdout.write(JSON.stringify({ first: servers.filter((finding) => finding.file === "c0000/.mcp.json").map((finding) => [finding.server, finding.line]), located: servers.every((finding) => finding.line === Number(finding.server.slice(1)) + 2), shown: servers.length, blocked: result.switchOnBlocked.length, files: new Set(result.switchOnBlocked.map((block) => block.file)).size }));`;
-  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", scan, source], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
-  assert.equal(child.error, undefined, "the scan finished within 20 seconds");
+process.stdout.write(JSON.stringify({ first: servers.filter((finding) => finding.file === "g00/d000/.mcp.json").map((finding) => [finding.server, finding.line]), located: servers.every((finding) => finding.line === Number(finding.server.slice(1)) + 2), shown: servers.length, blocked: result.switchOnBlocked.length, groupedBlocked: grouped.value, files: new Set(result.switchOnBlocked.map((block) => block.file)).size, steps: whole.steps, groupedMs: grouped.ms, wholeMs: whole.ms }));`;
+  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", scan, source], { encoding: "utf8", timeout: 120_000, killSignal: "SIGKILL" });
+  assert.equal(child.error, undefined, "the scan finished before the safety deadline");
   assert.equal(child.status, 0, child.stderr);
   const result = JSON.parse(child.stdout);
   assert.deepEqual(result.first, Array.from({ length: 20 }, (_, server) => [`s${server + 1}`, server + 3]));
   assert.equal(result.located, true);
   assert.equal(result.shown, LIMITS.findings);
   assert.equal(result.blocked, configs * perConfig);
+  assert.equal(result.groupedBlocked, configs * perConfig);
   assert.equal(result.files, configs);
+  // One pass over 5,000 configs with 25 servers each plus line lookup on 100 kept configs takes ~167,000 steps;
+  // scanning kept configs once per server exceeds 400,000, and locating lines for every config exceeds 900,000.
+  assert.ok(result.steps < 280_000, `expected one pass per kept config, got ${result.steps} steps`);
+  // Under linear scanning the whole tree runs the same configs with 25x fewer line-lookup passes than the groups;
+  // matching every config against every other grows with the square of config count and pushes this ratio past 4x.
+  assert.ok(result.wholeMs <= Math.max(result.groupedMs, 1) * 2.5, `expected linear scaling: whole scan used ${result.wholeMs.toFixed(0)} ms CPU vs ${result.groupedMs.toFixed(0)} ms across ${groups} groups`);
 });
 
 // The plugin part files a manifest names are matched in one pass over the staged files, as its command and agent
