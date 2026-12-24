@@ -9,12 +9,12 @@ import { checkedLogo, logoHash, logoPath, readLogo, saveLogo } from "./agent-log
 import { parseManifest, resolveManifest, type Manifest } from "./agent-manifest.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
-import { insideRoot, packDir, pathsOverlap, pluginSlug } from "./paths.ts";
+import { packDir, pathsOverlap, pluginSlug } from "./paths.ts";
 import { forgetInstalls } from "./agent-installs.ts";
 import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, returningSkills, rootSkills, samePackSlot, scanRoot, withoutGoneSkills, type SlotCheck } from "./store.ts";
+import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, returningSkills, returnPlace, rootSkills, samePackSlot, scanRoot, withoutGoneSkills, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, SkillRoot, StateFile } from "./types.ts";
@@ -736,7 +736,10 @@ function inspectChangeSet(
     try {
       const skills = skillPreview(roots.flatMap((root) => [
         ...rootSkills(root, away, { knownName: recordedName(library.homes.packdeck, root) }),
-        ...back.filter((entry) => insideRoot(entry.originalPath, [root.path])).flatMap(returningSkills),
+        ...back.flatMap((entry) => {
+          const place = returnPlace(entry, root);
+          return place ? returningSkills(entry, place) : [];
+        }),
       ].sort((left, right) => left.name.localeCompare(right.name))));
       agent.skills = skills;
       step.text += ` · ${skills.length} skill${skills.length === 1 ? "" : "s"}${agent.logo ? "" : " · letter tile"}`;
@@ -975,10 +978,7 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     const records = [...byId.values()];
     if (refresh.size) {
       const { homes, resolved, reserved } = agentRegistry(library.homes, records);
-      // Putting a skill back is the set's own change. It can also add or hide a link to the same folder, since a scan lists
-      // a folder under one name only, so only skills elsewhere can show that someone else changed the list.
-      const back = library.held.filter((entry) => returned.has(entry.id)).map((entry) => entry.originalPath);
-      const elsewhere = (skills: AgentStep["skills"]) => JSON.stringify(skills?.filter(({ folder }) => !back.some((place) => pathsOverlap(folder, place))));
+      const back = library.held.filter((entry) => returned.has(entry.id));
       const scanned = new Map<string, SkillRecord[]>();
       const held = referenced();
       for (const rootId of refresh) {
@@ -999,6 +999,10 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
         if (!manifest) continue;
         const actual = resolved.get(manifest);
         const skills = skillPreview(actual?.roots.flatMap((root) => scanned.get(root.id) ?? rootSkills(root, loadQuarantine(home), { knownName: recordedName(home, root) })) ?? []);
+        // Putting a skill back is the set's own change. It can also add or hide a link to the same folder, since a scan lists
+        // a folder under one name only, so only skills elsewhere can show that someone else changed the list.
+        const places = (actual?.roots ?? []).flatMap((root) => back.flatMap((entry) => returnPlace(entry, root) ?? []));
+        const elsewhere = (list: AgentStep["skills"]) => JSON.stringify(list?.filter(({ folder }) => !places.some((place) => pathsOverlap(folder, place))));
         if (!actual || JSON.stringify(actual.stamps) !== JSON.stringify(agent.identities) || elsewhere(skills) !== elsewhere(agent.skills)) {
           throw new PackdeckError(`${agent.record.name} folders or skills changed during Apply; review this set again`);
         }

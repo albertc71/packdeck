@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { SKILL_MD_BYTES } from "./front-matter.ts";
-import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, skillLinkName } from "./paths.ts";
+import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, routeLeaf, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, linksBefore, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
@@ -973,13 +973,22 @@ export function rootSkills(root: Homes["skillRoots"][number], quarantine: Quaran
   );
 }
 
-// What putting a moved skill back adds to its folder. A moved folder still holds what its record says, or it is not put
+// Where a moved skill is in a skill folder once it is put back, or null when it goes elsewhere. The folder can be spelled
+// in other capitals than when the skill was moved, and its scan names every skill by the folder's own spelling.
+export function returnPlace(entry: QuarantineEntry, root: Homes["skillRoots"][number]): string | null {
+  const folder = path.resolve(root.path);
+  const start = entry.originalPath.slice(0, folder.length);
+  const rest = entry.originalPath.slice(folder.length);
+  return rest.startsWith(path.sep) && (start === folder || sameFolderSpelledPlainly(start, folder)) ? folder + rest : null;
+}
+
+// What putting a moved skill back at place adds there. A moved folder still holds what its record says, or it is not put
 // back. A moved link is only its record, and what it leads to can have changed since.
-export function returningSkills(entry: QuarantineEntry): Pick<SkillRecord, "name" | "directory">[] {
-  if (!entry.isSymlink) return [{ name: entry.name, directory: entry.originalPath }];
+export function returningSkills(entry: QuarantineEntry, place: string): Pick<SkillRecord, "name" | "directory">[] {
+  if (!entry.isSymlink) return [{ name: entry.name, directory: place }];
   return discoverSkills(entry.symlinkTarget!, entry.packId, INSTALLED_AUTHOR, true, undefined, {
     keepUnreadable: true,
-    place: entry.originalPath,
+    place,
     knownName: (relativePath) => (relativePath === "." ? entry.name : undefined),
   });
 }

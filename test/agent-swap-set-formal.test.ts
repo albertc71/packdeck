@@ -175,3 +175,20 @@ test("a swap applies when the skill it puts back and a link beside it are one fo
     assert.deepEqual(listed(), ["changelog"], `${linkName} ${linkedLater ? "linked while it was away" : "linked before"}: ${swap.join(", ")}`);
   }
 });
+
+// Where the disk ignores letter case, the new agent can name the removed agent's own folder otherwise than its skill's record does.
+test("a swap applies as reviewed when the new agent spells the folder in other capitals", (t) => {
+  const { root, engine, skills, steps, switchOff } = setup(t, FOLDERS["Comet's own"]);
+  const spelled = path.join(root, ".Comet", "Skills");
+  if (!fs.existsSync(spelled)) return t.skip("this volume tells letter case apart");
+  for (const name of ["changelog", "code-review"]) write(path.join(skills, name), name);
+  switchOff("changelog", "comet");
+  const orbit = steps["add Orbit"] as { manifest: { skills: { path: string }[] } };
+  orbit.manifest.skills[0].path = spelled;
+  const set = { operations: [steps["remove Comet"], orbit] };
+  const review = engine.plugins.check(set);
+  const expected = [`changelog in ${path.join(spelled, "changelog")}`, `code-review in ${path.join(spelled, "code-review")}`];
+  assert.deepEqual(sorted(review.steps[1].agent!.skills!), expected);
+  engine.plugins.apply(set, review.digest);
+  assert.deepEqual(sorted(engine.installed({ harness: "orbit" }).map(({ name, directory }) => ({ name, folder: directory }))), expected);
+});
