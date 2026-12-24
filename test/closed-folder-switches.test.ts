@@ -9,7 +9,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { homesFromEnv } from "../src/paths.ts";
+import { homesFromEnv, withCustomSkillRoots } from "../src/paths.ts";
 import { loadProfiles, loadSwitches } from "../src/store.ts";
 import { agents, readJson, source, writeJson } from "./agent-commands.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
@@ -428,6 +428,32 @@ test("a skill moved out of a closed folder and asked for by name for one agent i
     engine.toggleInstalledMany({ names: [other], harness, enabled: true });
     engine.toggleInstalledSkill({ ...skillInIt, enabled: true });
   }
+});
+
+// Intent: a ruling that packdeck skill on with several names, one of them moved out of a folder that is closed now, switches
+// nothing and says why. A person can add a skills folder of their own inside a subagent's folder, so it holds there too.
+test("several names switched on beside a closed folder of subagents go on, unless one of them was moved out of it", { skip }, (t) => {
+  const { home, homes, skill } = agentFolders(t);
+  const at = path.join(home, ".claude/agents", subagent);
+  skill(`.claude/agents/${subagent}/skills/audit`, "Checks a release before it goes out");
+  const engine = openEngine({ home: homes.packdeck, homes: withCustomSkillRoots(homes, [{ id: "release-team", path: path.join(at, "skills") }]), allowRoots: [home], registerWithCli: false });
+  const isOn = (folder: string) => fs.existsSync(path.join(home, folder, "SKILL.md"));
+  const elsewhere = [".copilot/skills/issue-triage", ".cursor/skills/refactor"];
+  const others = elsewhere.map((folder) => path.basename(folder));
+  createPanelRequests(engine)["packdeck.snapshot"]();
+  engine.toggleInstalledMany({ names: ["audit", ...others], enabled: false });
+  closed([at], () => {
+    assert.throws(() => engine.toggleInstalledMany({ names: ["audit", ...others], enabled: true }), { message: `audit cannot be switched: Packdeck could not open ${at} (EACCES); nothing was switched` });
+    // Cursor reads refactor and never reads audit, so for it the closed folder is not the reason, nor is audit off already.
+    for (const enabled of [true, false]) {
+      assert.throws(() => engine.toggleInstalledMany({ names: ["audit", "refactor"], harness: "cursor", enabled }), /^PackdeckError: audit is not loaded by cursor; nothing was switched$/);
+    }
+    assert.deepEqual(elsewhere.filter(isOn), []);
+    assert.ok(engine.toggleInstalledMany({ names: others, enabled: true }).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.switch}`));
+    assert.deepEqual(elsewhere.filter(isOn), elsewhere);
+  });
+  engine.toggleInstalledMany({ names: ["audit"], enabled: true });
+  assert.equal(isOn(`.claude/agents/${subagent}/skills/audit`), true);
 });
 
 // Asked for alone, a skill that has to stay on is an error. Beside one in a closed folder it is reported, so that both are named.
