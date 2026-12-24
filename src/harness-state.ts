@@ -324,13 +324,14 @@ function quarantineState(
       canToggle: false,
     };
   }
-  // Said before the other reasons, because what the closed folder holds is not known. The agent still loads the skill.
+  // Every lock below keeps the folder where it is, so the agent loads the skill and it is on, though no switch moves it.
+  // Said before the other reasons, because what the closed folder holds is not known.
   const held = unopenedInsideDetail(skill);
   if (held) return { harness, status: "on", detail: held, canToggle: false };
   if (linkedBy?.length) {
     return {
       harness,
-      status: "read-only",
+      status: "on",
       detail: `Targeted by linked skill (${linkedBy[0]})`,
       canToggle: false,
     };
@@ -338,7 +339,7 @@ function quarantineState(
   if (hasNested) {
     return {
       harness,
-      status: "read-only",
+      status: "on",
       detail: "Contains nested skills; cannot quarantine",
       canToggle: false,
     };
