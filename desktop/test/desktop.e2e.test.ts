@@ -1056,7 +1056,7 @@ journey("a saved profile holding a skill, a skill's file, a skill's folder, a su
   fs.rmSync(path.dirname(notes), { recursive: true });
   missing.set("the skill release-notes", `Packdeck could not find or open it in ${path.dirname(notes)}.`);
   await tab(page, "Installed");
-  await click(page, "Refresh");
+  await rescan(page);
   await toggle.click();
   await shot(page, "deleted-skill-switch");
   await leftOut("switching another skill off beside a deleted one");
@@ -6543,7 +6543,10 @@ test("a relaunch shows the last library locked, then the library as it is on dis
   const switches = page.getByRole("switch");
   assert.ok(await switches.count() >= 3, "the last library's switches are drawn");
   for (const each of await switches.all()) assert.equal(await each.isDisabled(), true);
-  assert.equal(await page.getByRole("button", { name: "Refresh", exact: true }).isDisabled(), true);
+  await page.locator("#library-view").click();
+  assert.equal(await page.getByRole("menuitem", { name: "Refresh", exact: true }).getAttribute("aria-disabled"), "true");
+  await page.keyboard.press("Escape");
+  await page.getByRole("menu").waitFor({ state: "detached" });
   await row("code-review").getByRole("switch").first().click({ force: true });
   await shot(page, "last-library-checking");
 
