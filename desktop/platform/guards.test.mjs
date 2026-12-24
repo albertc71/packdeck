@@ -75,6 +75,7 @@ test('Linux accepts only the matching OS and source-only skips, and missing tool
       'ok 701 - restore writes nothing through a settings file that became a link # SKIP this account cannot make file links',
       'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',
       'ok 560 - a plugin that cannot be taken out of the marketplace stays whole and named, and the next try removes it # SKIP needs a folder its owner cannot write to',
+      "ok 5 - an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again # SKIP Windows lets a path pass through a folder it may not list",
     ],
   };
   for (const { target, suite, pass, exe } of suites) {
@@ -178,7 +179,9 @@ test('macOS accepts only its Windows-only, Linux-only, volume-case and source-on
       "ok 839 - the CLI shows a route's choice from the real worker and sends only to that destination # SKIP the isolated worker is not built",
       'ok 916 - a wrapper exit does not signal the live Electron group # SKIP',
       'ok 502 - a command record holding a file Packdeck did not write outlasts its command # SKIP the watcher runs only on macOS and Linux',
+      'ok 701 - restore writes nothing through a settings file that became a link # SKIP this account cannot make file links',
       'ok 560 - a plugin that cannot be taken out of the marketplace stays whole and named, and the next try removes it # SKIP needs a folder its owner cannot write to',
+      "ok 5 - an agent's own folder the app cannot open is named while every other agent shows, and it comes back once it opens again # SKIP Windows lets a path pass through a folder it may not list",
     ],
   };
   for (const { target, suite, pass } of suites) {
