@@ -695,7 +695,7 @@ Every import or mix starts as a draft, so you can inspect it before you save. Dr
 2. Inspect it with `packdeck inspect <draft-id>`, or in the desktop review, where **Capability reach** shows what the files could do (see below).
 3. Ask your AI. `request` produces a prompt that works with any provider, for you to copy into your own AI app. Review the request before you share it. Packdeck sends it only when you run `send` (see [AI routes and Send](#ai-routes-and-send)). An import's own request has no prompt and is for copying.
 4. Save the response as a JSON file with a `selection` array of the offered codes. For a mix, an optional `name` changes the new profile name.
-5. Validate the response before you confirm. Validation rejects unknown choices, conflicts and changed previews.
+5. Validate the response before you confirm. Validation rejects unknown choices, conflicts and changed previews. An import that holds no skill, such as a plugin with only hooks, has nothing to choose, so you can confirm it as soon as nothing blocks it.
 6. Confirm it with `packdeck confirm <draft-id>`.
 
 **Capability reach** explains clues about hook events, commands, files, private data, content controlled by others, network access and references that can change. Packdeck warns when private data, outside content and network access appear together. This static scan does not run code, predict every behavior or approve any part. The skill, hook and MCP inspectors show clues for the part you opened. The Skill Inspector also shows a declared `context: fork` and `agent` binding.
