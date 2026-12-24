@@ -24,3 +24,9 @@ export function ignoresCase(t: TestContext, folder: string): void {
     return lstat(found ? path.join(beside, found) : file, options);
   });
 }
+
+// Has Packdeck take a disk for one without modes, as exFAT is: the file it finds that out with can be read.
+export function withoutModes(t: TestContext): void {
+  const { openSync } = fs;
+  t.mock.method(fs, "openSync", (file: string, flags: string, mode?: number) => openSync(file, flags, path.basename(file).startsWith(".packdeck-move-") && mode === 0o300 ? 0o600 : mode));
+}

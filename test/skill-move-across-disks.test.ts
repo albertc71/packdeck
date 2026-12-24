@@ -12,7 +12,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { loadQuarantine } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { onAnotherDisk } from "./two-disks.ts";
+import { onAnotherDisk, withoutModes } from "./two-disks.ts";
 
 function setup(t: TestContext, ...agents: ("claude" | "codex" | "kimi" | "opencode" | "cursor")[]) {
   const root = scratchFolder(t, "packdeck-disks-");
@@ -223,29 +223,64 @@ test("a skill switched off keeps its folder when something goes from the copy ju
 });
 
 // Intent: VISION.md, "A file or folder that someone edited by hand is left as it is and named, never overwritten or
-// removed", for a skill as for a subagent: here a link takes the place of a folder in the hidden copy as soon as that is made.
-test("a link put in the copy of a skill being switched off stays and is named, and a later try works", (t) => {
+// removed", and the ruling that Packdeck protects replacements in its hidden copy, for a skill as for a subagent. Each kind of
+// entry is replaced as soon as Packdeck made it: a folder by a link, and every one by another that looks just like it.
+for (const { what, entry, link } of [
+  { what: "the hidden copy itself", entry: "", link: false },
+  { what: "a folder in it", entry: "templates", link: false },
+  { what: "a folder in it by a link", entry: "templates", link: true },
+  { what: "a file in it", entry: "SKILL.md", link: false },
+]) test(`what somebody puts in place of ${what} while a skill is switched off stays and is named, and a later try works`, (t) => {
   const { root, engine, disabled, skill, skillRoot } = setup(t, "cursor");
   const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog"), theirs = path.join(root, "Notes");
   skill(from, "changelog");
   fs.mkdirSync(theirs);
   fs.writeFileSync(path.join(theirs, "notes.md"), "Kept by hand");
   engine.scan();
-  const { mkdirSync } = fs;
-  let place = "";
+  const { copyFileSync, mkdirSync } = fs;
+  let copy = "", place = "";
+  const made = (file: string, again: () => void) => {
+    if (place || !copy || path.relative(copy, file) !== entry) return;
+    place = file;
+    // The folder around the copy lets nobody see the copy's name before it is opened up.
+    if (path.dirname(copy) !== path.dirname(to)) fs.chmodSync(path.dirname(copy), 0o700);
+    fs.rmSync(file, { recursive: true });
+    if (link) fs.symlinkSync(theirs, file, "junction");
+    else again();
+  };
   t.mock.method(fs, "mkdirSync", (folder: string, options?: fs.MakeDirectoryOptions) => {
     const first = mkdirSync(folder, options);
-    if (!place && path.basename(folder) === "templates") {
-      place = folder;
-      fs.rmdirSync(folder);
-      fs.symlinkSync(theirs, folder, "junction");
-    }
+    if (path.basename(folder).startsWith(".packdeck-move-") && options?.mode === 0o700) copy = folder;
+    made(folder, () => mkdirSync(folder, options));
     return first;
+  });
+  t.mock.method(fs, "copyFileSync", (source: string, file: string, mode?: number) => {
+    copyFileSync(source, file, mode);
+    made(file, () => copyFileSync(source, file, mode));
   });
   const off = () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false });
   assert.throws(off, (error: Error) => { assert.ok(error.message.endsWith(`Packdeck could not clean up its copy of changelog. Check ${place}.`), error.message); return true; });
-  const kept = () => [fs.realpathSync(place), under(theirs)];
-  assert.deepEqual([kept(), under(from), fs.existsSync(to)], [[fs.realpathSync(theirs), ["notes.md"]], whole, false]);
+  const kept = () => { const { ino, ctimeNs } = fs.lstatSync(place, { bigint: true }); return [ino, ctimeNs, fs.realpathSync(place), under(theirs)]; };
+  const theirsNow = kept();
+  assert.equal(theirsNow[2] === fs.realpathSync(theirs), link);
+  assert.deepEqual([under(from), fs.existsSync(to), theirsNow[3]], [whole, false, ["notes.md"]]);
   off();
-  assert.deepEqual([kept(), fs.existsSync(from), under(to)], [[fs.realpathSync(theirs), ["notes.md"]], false, whole]);
+  assert.deepEqual([kept(), fs.existsSync(from), under(to)], [theirsNow, false, whole]);
+});
+
+// Intent: the same ruling, "refuse only moves Packdeck cannot verify", with "All off and other switches still go through, name
+// the skill they left on": here on a disk that neither keeps modes nor reports every change of a name.
+if (process.platform === "linux") test("All off names each skill it leaves on because its copy could not be told from somebody else's, and a later one works", (t) => {
+  const { engine, disabled, skill, skillRoot } = setup(t, "cursor"), skills = skillRoot("cursor"), names = ["changelog", "release-notes"];
+  for (const name of names) skill(path.join(skills, name), name);
+  engine.scan();
+  withoutModes(t);
+  const { statfsSync } = fs;
+  const { mock } = t.mock.method(fs, "statfsSync", (at: string) => Object.assign(statfsSync(at), { type: 0x65735546 }));
+  const { effects } = engine.allPacksOff();
+  for (const name of names) assert.deepEqual(effects.filter((line) => line.startsWith(`${name} `)), [`${name} stays on for Cursor: Packdeck could not make sure that nobody else changes its copy in ${path.join(disabled, "cursor")} (no folder there can be closed to others, and not every change there is reported), so it moved nothing.`]);
+  assert.deepEqual([names.map((name) => under(path.join(skills, name))), under(disabled)], [[whole, whole], []]);
+  mock.restore();
+  engine.allPacksOff();
+  assert.deepEqual([fs.readdirSync(skills), names.map((name) => under(path.join(disabled, "cursor", name)))], [[], [whole, whole]]);
 });
