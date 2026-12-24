@@ -898,14 +898,14 @@ export function openEngine(options: EngineOptions) {
   const switchedOffInPlugins = (harness: HarnessId) => new PackdeckError(`agent:${harness} is switched off in Plugins`);
   // Said before any skill is looked for: a mistyped agent reads no skill, so the refusal would blame the skill's name.
   const assertSwitchesFor = (harness: HarnessId) => {
-    if (options.homes.inactiveAgents?.includes(harness)) throw switchedOffInPlugins(harness);
     const missing = absentAgents(options.homes);
-    const known = registry().specs.map((spec) => spec.id);
+    const known = registry().specs.filter((spec) => spec.reads.length).map((spec) => spec.id);
     // Skills in a folder the person added are listed for "custom", which the registry leaves out as it is no agent.
     if (harness !== "custom" && !known.includes(harness)) {
       const usable = known.filter((id) => !missing.has(id) && !options.homes.inactiveAgents?.includes(id));
-      throw new PackdeckError(`no agent Packdeck can switch for is called ${harness}; agents here: ${usable.join(", ") || "none"}`);
+      throw new PackdeckError(`no agent Packdeck can switch skills for is called ${harness}; agents here: ${usable.join(", ") || "none"}`);
     }
+    if (options.homes.inactiveAgents?.includes(harness)) throw switchedOffInPlugins(harness);
     if (missing.has(harness)) throw notFound(harness);
   };
   const noReader = (name: string) => new PackdeckError(`no agent Packdeck found on this computer reads ${name}, so there is nothing to switch`);
@@ -934,6 +934,7 @@ export function openEngine(options: EngineOptions) {
   // every name as switched, and a word left over, such as the codex in tidy codex, can mean the switch was meant for one
   // agent and not for all.
   const namedItems = (inventory: InstalledSkillView[], input: { names: string[]; pack?: string; path?: string; harness?: HarnessId | "all"; enabled: boolean }) => {
+    if (!input.names.length || input.names.includes("")) throw new PackdeckError("skill needs a name");
     const agent = input.harness === "all" ? undefined : input.harness;
     if (agent) assertSwitchesFor(agent);
     const items = inventory.filter((item) =>
