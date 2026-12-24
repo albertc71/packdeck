@@ -139,7 +139,7 @@ test("other skills, profiles and All off still switch beside a SKILL.md that can
   engine.on("Daily");
   engine.off("Daily");
 
-  assert.equal(names(engine.toggleInstalledMany({ names: ["code-review", "release-notes"], enabled: false })), 1);
+  assert.equal(names(engine.toggleInstalledMany({ items: [{ packId: "installed:claude", relativePath: "code-review" }, { packId: "installed:claude", relativePath: "release" }], enabled: false })), 1);
   assert.equal(claudeSkills()["code-review"], "off");
   assert.equal(names(engine.packSwitch("installed:claude", true)), 1);
   assert.equal(claudeSkills()["code-review"], undefined);
