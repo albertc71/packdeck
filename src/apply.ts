@@ -4111,6 +4111,30 @@ function copyTreeInto(from: string, to: string, grok?: GrokProjection, relative 
   }
 }
 
+// Writes Grok Build's copy of a generated plugin at a new folder, as a switch would publish it from the profiles, yeses and
+// agents' own skills as they stand now. Returns the hash that copy has in Packdeck's record of the folders it owns.
+export function grokCopies(home: string, homes: Homes): (source: string, to: string) => string {
+  const profiles = loadProfiles(home);
+  const packs = loadPacks(home);
+  const approvals = loadApprovals(home);
+  const switches = loadSwitches(home);
+  const inventory: Inventory = new Map();
+  const plan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, loadSettings(home).grokDedupeMode ?? "smart-omission");
+  const overrides = new Map<string, GrokPluginOverrides>();
+  for (const profile of profiles) {
+    const slug = pluginSlug(profile.name);
+    writeProfilePlugin(home, profile, packs, approvals, inventory, new Map(), undefined, undefined, home, undefined, switches, undefined, plan.bySlug.get(slug), overrides, homes);
+  }
+  return (source, to) => {
+    const own = overrides.get(path.basename(source));
+    const grok: GrokProjection = { hash: createHash("sha256"), ...(own ? { overrides: own } : {}) };
+    if (wholeCopyHash(source, grok) === null) throw new PackdeckError(`${source} could not be read whole, or holds a link`);
+    fs.mkdirSync(to);
+    copyTreeInto(source, to, grok);
+    return grok.hash.digest("hex");
+  };
+}
+
 // null when the plugin is published and owned; otherwise the reason Packdeck published nothing. Only a folder a record
 // made when Packdeck published it still matches is replaced: one a person put there, even with the same bytes, stays.
 function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile, slug: string, changes: GrokChanges, expectedHash?: string, overrides?: GrokPluginOverrides): string | null {

@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -35,7 +35,7 @@ import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForI
 import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
-import { HARNESSES, absentAgents, harnessReports } from "./harnesses.ts";
+import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, SkillStaysOnError, switchRoutes } from "./quarantine.ts";
@@ -719,6 +719,9 @@ export function openEngine(options: EngineOptions) {
     saveProfiles(options.home, profiles);
     return { profile, report };
   };
+  // Undo asks only after it has put the plugin list back, so its plugins suit the agents that list names and, as in a switch,
+  // only those found on this computer.
+  const undoneHomes = () => withPresentAgents(effectiveHomes().homes);
   const pluginHost = (): Host => ({
     targets: pluginTargets,
     profiles: () => loadProfiles(options.home),
@@ -753,7 +756,8 @@ export function openEngine(options: EngineOptions) {
       const saved = engine.confirmDraft(draftId) as { cleanupWarning?: string };
       return saved.cleanupWarning ? [saved.cleanupWarning] : [];
     },
-    refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output, false, undefined, options.homes),
+    refreshUndoPlugins: (output) => refreshUndoPlugins(options.home, output, false, undefined, undoneHomes()),
+    grokCopies: () => grokCopies(options.home, undoneHomes()),
     grokCustody: (dest) => grokCustodyOf(options.home, dest),
     undoOwnership: (reverting) => undoNativeOwnership(options.home, reverting),
     safeUndoAgentSettings: (agent, file, text) => safeUndoAgentSettings(options.home, options.homes, agent, file, text),
