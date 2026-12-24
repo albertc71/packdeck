@@ -21,6 +21,9 @@ const command = (place: string, name: string): [string, string][] => [
   [`command-skills/${place.replaceAll("/", "-")}/SKILL.md`, `---\nname: ${place.replaceAll("/", "-")}\ndescription: "Used for ${name}"\n---\nHow to do ${name}\n`],
   [`commands/${place}.md`, body(name)],
 ];
+// The words for a file Packdeck cannot read or look at, with the code Node gives for the refusal.
+const closed = (file: string) => `Packdeck could not read ${file} (${process.platform === "win32" ? "EPERM" : "EACCES"}). The next skill or profile switch tries it again`;
+const NO_CLOSED_FOLDER = process.platform === "win32" ? "there a file in a folder that refuses its listing can still be looked at" : readsEverything;
 const inOrder = (files: [string, string][]) => files.sort(([one], [other]) => (one < other ? -1 : 1));
 
 function write(file: string, text: string): string {
@@ -157,6 +160,12 @@ test("a switched-off command whose moved file cannot be used is left out by name
   fs.mkdirSync(own.deploy);
   unread(engine.off("Review").effects, "its path is outside allowed command folders, linked, or not a plain markdown file");
   fs.rmdirSync(own.deploy);
+  if (!NO_CLOSED_FOLDER) {
+    const open = denyRead(path.dirname(own.deploy));
+    const said = leftOut(engine.on("Review").effects);
+    open();
+    assert.deepEqual(said.map((line) => line.replace(/ \(.*\), and /, ", and ")), ["Daily", "Review"].map((profile) => `${profile}: left out the command deploy from installed:claude; Packdeck could not read its record of switched-off files, and ${closed(own.deploy)}`));
+  }
   fs.writeFileSync(record, entries);
 
   // Switched on again, the command is back in each profile that had to leave it out, without another switch.
@@ -211,8 +220,6 @@ const holds = (place: string): string | null => {
   if (stat.isSymbolicLink()) return `a link to ${path.basename(fs.readlinkSync(place))}`;
   return stat.isDirectory() ? "a folder" : fs.readFileSync(place, "utf8").replace(/\0+$/, (rest) => `and ${rest.length} empty bytes`);
 };
-// The code Node gives for a file or folder that refuses to be opened.
-const DENIED = process.platform === "win32" ? "EPERM" : "EACCES";
 const ENDLESS = "---\ndescription: Used for deploy\n\nHow to do deploy\n";
 const takenPlace = (own: string) => `something else, such as a link or a folder, has taken its place at ${own}`;
 const dropDigest = (moved: string) => {
@@ -228,7 +235,8 @@ const unusable: Unusable[] = [
   { what: "is over the size limit", why: () => "its file is missing, linked, or too large", after: (moved) => fs.truncateSync(moved, SOURCE_LIMITS.bytes + 1), left: { moved: `${body("deploy")}and ${SOURCE_LIMITS.bytes + 1 - body("deploy").length} empty bytes` } },
   { what: "has a folder in its old place", why: (_, own) => takenPlace(own), after: (_, own) => fs.mkdirSync(own), left: { own: "a folder" }, stays: true },
   { what: "has a link in its old place", why: (_, own) => takenPlace(own), after: (moved, own) => fs.symlinkSync(moved, own), left: { own: "a link to deploy.md" }, stays: true, skip: process.platform === "win32" && "a link to a file needs a right there" },
-  { what: "cannot be read", from: " from installed:claude", why: (moved) => `Packdeck could not read ${moved} (${DENIED}). The next skill or profile switch tries it again`, after: denyRead, skip: readsEverything },
+  { what: "has an old place in a folder that cannot be entered", from: " from installed:claude", why: (_, own) => closed(own), after: (_, own) => denyRead(path.dirname(own)), stays: true, skip: NO_CLOSED_FOLDER },
+  { what: "cannot be read", from: " from installed:claude", why: closed, after: denyRead, skip: readsEverything },
   { what: "has front matter that never ends", from: " from installed:claude", why: () => "its front matter is in a form Packdeck does not read, so it could declare hooks or tool servers Packdeck cannot see", before: (own) => fs.writeFileSync(own, ENDLESS), left: { moved: null, own: ENDLESS } },
 ];
 for (const { what, why, from = "", before, after, left, on, stays, skip } of unusable) {

@@ -9,6 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes, resolveHarnessHomes } from "../src/paths.ts";
 import { installStandIns } from "./agent-env.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 installStandIns("node", "sh");
@@ -279,6 +280,23 @@ test("a switched-off subagent whose old place holds a folder or a link is left o
   assert.deepEqual(leftOut(engine.restore()), lines);
   assert.deepEqual([moved, path.join(homes.packdeck, "disabled", "agents", "agents", "agents", "planner", "agent.md")].map((file) => fs.readFileSync(file, "utf8")), [body("reviewer"), body("planner")]);
   assert.deepEqual([fs.readdirSync(own.reviewer), fs.lstatSync(path.dirname(own.planner)).isSymbolicLink(), fs.readFileSync(path.join(elsewhere, "agent.md"), "utf8")], [[], true, "---\nname: planner\n---\n\nHow to do something else\n"]);
+});
+
+// VISION.md: "Failures are named, never guessed". While Packdeck cannot look at the subagent's old place, the notice says both
+// that the subagent is switched off and that Packdeck could not read that place.
+test("a switched-off subagent whose old folder cannot be entered is left out as switched off, by a switch and by Restore", { skip: process.platform === "win32" ? "there a file in a folder that refuses its listing can still be looked at" : readsEverything }, (t) => {
+  const { engine, own, ids, moved, published, switchSkill } = setup(t);
+  engine.toggleAgent(ids.reviewer, false);
+  const open = denyRead(path.dirname(own.reviewer));
+  const lines = ["Daily", "Review"].map((profile) => `${profile}: left out the subagent reviewer from installed:claude; it is switched off, and Packdeck could not read ${own.reviewer} (EACCES). The next skill or profile switch tries it again`);
+  const leftOut = (said: string[]) => said.filter((item) => item.includes("left out"));
+  const said = [switchSkill(false), engine.restore()].map(leftOut);
+  open();
+  assert.deepEqual(said, [lines, lines]);
+  assert.deepEqual([fs.readFileSync(moved, "utf8"), fs.existsSync(own.reviewer)], [body("reviewer"), false]);
+  // Once the folder opens, the next switch has the subagent in its profiles again.
+  assert.deepEqual(leftOut(switchSkill(false)), []);
+  assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER, REVIEWER], [REVIEWER]]);
 });
 
 // An earlier version published the profiles without a switched-off subagent. Restore adds no file to a published plugin
