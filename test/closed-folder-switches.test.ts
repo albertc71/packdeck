@@ -345,6 +345,52 @@ test("a skill moved out of a closed folder does not stop the others selected wit
   }
 });
 
+// Intent: README.md, "It does the same when a name matches no skill it can switch". A moved skill's closed folder is why it
+// stays off only for an agent that reads that folder; for any other agent the name matches nothing it loads.
+test("a skill moved out of a closed folder and asked for by name for one agent is taken as off only if that agent reads its folder", { skip }, (t) => {
+  const { home, engine, skill, snapshot } = agentFolders(t);
+  // Claude Code has a copy of house-style that Codex does not read. Codex loads library skills and Copilot does not.
+  skill(".claude/skills/house-style", "Applies the team's writing style");
+  skill(".agents/skills/glossary", "Explains the project's terms");
+  skill("team/skills/glossary", "Explains the project's terms");
+  engine.add(path.join(home, "team"));
+  snapshot();
+  const reached = {
+    codex: () => !/deploy-checks/.test(fs.readFileSync(path.join(home, ".codex/config.toml"), "utf8")),
+    copilot: () => fs.existsSync(path.join(home, ".copilot/skills/issue-triage/SKILL.md")),
+  };
+  const others = { codex: "deploy-checks", copilot: "issue-triage" };
+  const library = "glossary is a library skill, switched only by itself and without --harness all";
+  for (const [folder, moved, harness, refusal] of [
+    [".copilot", "issue-triage", "codex", { off: "issue-triage is not loaded by codex", on: "issue-triage is not loaded by codex" }],
+    [".agents", "house-style", "codex", { on: "house-style cannot be switched for codex" }],
+    [".agents", "glossary", "copilot", { on: "glossary cannot be switched for copilot" }],
+    [".agents", "glossary", "codex", { off: library, on: library }],
+  ] as Array<[string, string, "codex" | "copilot", { off?: string; on: string }]>) {
+    const at = path.join(home, folder);
+    const skillInIt = { packId: `installed:${folder.slice(1)}`, relativePath: moved };
+    const other = others[harness];
+    engine.toggleInstalledSkill({ ...skillInIt, enabled: false });
+    for (const which of ["off", "on"] as const) {
+      const said = `${moved} and ${other} ${which} for ${harness}`;
+      engine.toggleInstalledMany({ names: [other], harness, enabled: which === "off" });
+      closed([at], () => {
+        const ask = (names: string[]) => engine.toggleInstalledMany({ names, harness, enabled: which === "on" });
+        const why = refusal[which];
+        if (!why) assert.ok(ask([moved, other]).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.switch}`), said);
+        else {
+          const message = `${why}${why.includes("cannot be switched") ? ":" : ";"} Packdeck could not open ${at} (EACCES); nothing was switched`;
+          assert.throws(() => ask([moved, other]), { message }, said);
+          if (why.includes("not loaded")) assert.throws(() => ask([moved]), { message }, `${said}, alone`);
+        }
+        assert.equal(reached[harness](), why ? which === "off" : which === "on", said);
+      });
+    }
+    engine.toggleInstalledMany({ names: [other], harness, enabled: true });
+    engine.toggleInstalledSkill({ ...skillInIt, enabled: true });
+  }
+});
+
 // Asked for alone, a skill that has to stay on is an error. Beside one in a closed folder it is reported, so that both are named.
 test("a skill that has to stay on and the closed folder of another asked for with it are both named", { skip }, (t) => {
   const selected = { items: [["installed:agents", "house-style"], ["installed:kimi", "translate"]].map(([packId, relativePath]) => ({ packId, relativePath, harness: "all" as const })) };
