@@ -7,6 +7,7 @@ import { insideSource, pathsOverlap, routeLeaf } from "./paths.ts";
 import { loadPlugins } from "./plugins.ts";
 import { PackdeckError, rootSkills } from "./store.ts";
 import { editTomlStringArray, readTomlValue, tomlArrayValueItems, tomlStatements } from "./toml-edit.ts";
+import { atomicWrite } from "./transaction.ts";
 import type { Homes } from "./types.ts";
 
 // The host's reviewed adapters. A plugin names one; it never supplies a file, a key or bytes.
@@ -288,15 +289,7 @@ export function switchRecord(binding: Binding, skill: string, enabled: boolean, 
 }
 
 function replace(file: string, text: string, mode: number, confirm: () => void) {
-  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
-  try {
-    fs.writeFileSync(temporary, text, { flag: "wx", mode, flush: true });
-    fs.chmodSync(temporary, mode);
-    confirm();
-    fs.renameSync(temporary, file);
-  } finally {
-    fs.rmSync(temporary, { force: true });
-  }
+  atomicWrite(file, text, confirm, undefined, mode);
 }
 
 // Restore's part, under the write lock. It needs no plugin, grant or Agent record: newest first, each switch is put back

@@ -3232,8 +3232,8 @@ test("a pack whose plugin has a generated plugin's name leaves an Antigravity co
   assert.equal(fs.readFileSync(path.join(copy, "mine.txt"), "utf8"), "put here by hand");
 });
 
-// Restore reads each settings file again just before writing it, so an edit made in between, by a person or another
-// program, is kept: that restore stops without writing the file, and a later one puts back Packdeck's changes around it.
+// Restore reads each settings file again just before writing or removing it, so an edit made in between, by a person or another
+// program, is kept: that restore stops without touching the file, and a later one puts back Packdeck's changes around it.
 test("restore keeps an edit made to a settings file while it runs", (t) => {
   const { homes } = withRunner(t, () => undefined);
   const settings = path.join(homes.claude, "settings.json");
@@ -3250,7 +3250,7 @@ test("restore keeps an edit made to a settings file while it runs", (t) => {
       fs.writeFileSync(settings, JSON.stringify({ ...JSON.parse(fs.readFileSync(settings, "utf8")), theme: "dark" }));
     },
   });
-  assert.throws(() => hooked.restore(), /settings\.json changed while Packdeck was reading it; settings\.json was not written/);
+  assert.throws(() => hooked.restore(), /settings\.json changed while Packdeck was reading it; settings\.json was not removed/);
   assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).theme, "dark");
   openEngine({ home: homes.packdeck, homes, allowRoots: [path.dirname(homes.packdeck)], registerWithCli: false }).restore();
   const restored = JSON.parse(fs.readFileSync(settings, "utf8"));
@@ -3370,7 +3370,7 @@ test("an edit made to Antigravity's settings while its copy is checked is kept",
   assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).theme, "dark");
 });
 
-// Restore removes a settings file Packdeck created only while it still holds what restore wrote to it.
+// Restore removes a settings file Packdeck created only while it still holds what it held when Restore read it.
 test("restore keeps an edit made to a settings file it is about to remove", (t) => {
   const root = plainFolder("packdeck-plugin-parts-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -3383,13 +3383,16 @@ test("restore keeps an edit made to a settings file it is about to remove", (t) 
   engine.on("Work");
   const codex = path.join(homes.codex, "config.toml");
   assert.ok(fs.existsSync(codex), "Packdeck created Codex's settings");
-  const write = fs.writeFileSync;
-  t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, data: string, ...rest: []) => {
-    write(file, data, ...rest);
-    // A person's edit lands right after restore empties the file.
-    if (typeof file === "string" && path.resolve(file) === path.resolve(codex) && String(data).trim() === "") write(codex, 'model = "mine"\n');
+  const hooked = openEngine({
+    home: homes.packdeck,
+    homes,
+    allowRoots: [root],
+    registerWithCli: false,
+    beforeWrite: (file) => {
+      if (path.resolve(file) === path.resolve(codex)) fs.writeFileSync(codex, 'model = "mine"\n');
+    },
   });
-  assert.throws(() => engine.restore(), /config\.toml changed while Packdeck was reading it; config\.toml was not removed/);
+  assert.throws(() => hooked.restore(), /config\.toml changed while Packdeck was reading it; config\.toml was not removed/);
   assert.equal(fs.readFileSync(codex, "utf8"), 'model = "mine"\n');
 });
 
