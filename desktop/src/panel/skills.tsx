@@ -48,6 +48,7 @@ import {
   count,
   followsSwitch,
   hubTabShown,
+  keptByLink,
   keptInPlace,
   packSwitchState,
   NO_READER_NOTE,
@@ -428,8 +429,8 @@ function BatchToolbar({
   const restoreTargets = activeHarness ? [] : selectedItems
     .filter((item) => item.installed && !item.system && restorable(item))
     .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath }))
-  // Nothing switches these; they are sent along so the report names each one it left out. A skill that a closed folder
-  // keeps in place is named by Disable alone, since Enable moves nothing.
+  // Nothing switches these; they are sent along so the report names each one it left out. A skill that a closed folder or
+  // a link to another skill keeps in place is named by Disable alone, since Enable moves nothing.
   const leftOutTargets = selectedItems
     .filter((item) => item.installed && !item.system && !installedItems.includes(item) && (keptInPlace(item.installed, activeHarness) ||
       (item.installed.unreadable && item.states.some((s) => !activeHarness || s.harness === activeHarness))))
@@ -647,6 +648,7 @@ function SkillTitle({ item, latestActions }: SkillProps) {
 
 function SkillSwitch({ item, latestActions }: SkillProps) {
   const busy = React.useContext(SkillBusy)
+  const kept = item.installed && keptByLink(item.installed)
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1.5">
       <span className={`text-xs font-medium ${item.isOn && (item.installed || item.activeInProfile) ? "text-success-foreground" : "text-muted-foreground"}`}>
@@ -656,8 +658,8 @@ function SkillSwitch({ item, latestActions }: SkillProps) {
         checked={item.isOn}
         allowedOnly={!item.installed && item.isOn && !item.activeInProfile}
         focusKey={`skill-switch:${item.key}`}
-        label={item.canToggle ? switchLabel(`Toggle ${item.name}`, item.copies, item.packId, item.reach) : `Toggle ${item.name}`}
-        disabled={busy || !item.canToggle}
+        label={item.canToggle ? switchLabel(`Toggle ${item.name}`, item.copies, item.packId, item.reach) : `Toggle ${item.name}${kept ? `. ${kept.detail}` : ""}`}
+        disabled={busy || !(item.canToggle || kept)}
         onChange={() => {
           if (item.installed) latestActions.current.toggleInstalled(item.packId, item.installed.relativePath, !item.isOn)
           else latestActions.current.toggleSkill(item.packId, item.name, item.relativePath)

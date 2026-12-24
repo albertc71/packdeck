@@ -251,7 +251,9 @@ Two switches do not need a found agent:
 - A skill in a custom folder you added is still switched by moving its folder, since you named that folder yourself.
 - A library skill can be switched for every agent even when none is found. Packdeck keeps the switch for every agent but writes it only into the settings of the agents it found, so an agent you install later follows it from the next profile switch. Switching a library skill for one named agent is refused if that agent has no folder or is switched off in Plugins.
 
-Before Packdeck moves a skill or removes its link, it checks that the skill and its parent folders still match the ones it found during the switch. If a folder was replaced or a parent is a link, the switch stops. Refresh the list and check the folder before you try again. Packdeck also refuses to move a system skill, a folder that contains other skills, or the target of an active skill link.
+Before Packdeck moves a skill or removes its link, it checks that the skill and its parent folders still match the ones it found during the switch. If a folder was replaced or a parent is a link, the switch stops. Refresh the list and check the folder before you try again. Packdeck also refuses to move a system skill, a folder that contains another skill, or the target of an active skill link.
+
+A skill whose folder only links to another skill is locked too, and stays on when you switch several skills off together. You can still switch it off by itself. Packdeck first warns you that links in that folder, and links that lead through it, may not work until you switch the skill on again. In the app, press its switch and choose **Switch off anyway**. With the command, add `--anyway` to `packdeck skill off`.
 
 When `~/.packdeck` is on another disk than the skill, Packdeck copies the folder there and then removes the original, so it first checks that it can read everything in the folder. If it cannot, the skill stays on for the agents that needed the move. The same happens when something is already at the skill's place in `~/.packdeck/disabled`. The switch still goes through for everything else and names the skill, those agents and what was in the way. If you switch a single skill and nothing could be switched, Packdeck stops with that message instead. A copy that cannot be finished, for example on a full disk, is removed again and the switch is undone.
 
@@ -437,7 +439,7 @@ packdeck off <name>
 packdeck pack on <pack>
 packdeck pack off <pack>
 packdeck skill on <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>]
-packdeck skill off <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>]
+packdeck skill off <skill> [--pack <pack>] [--harness <id|all>] [--path <relpath>] [--anyway]
 packdeck hooks [list] [--harness <id>] [--source installed|library|policy] [--event <event>]
 packdeck hooks on|off <hook-id> [...] [--harness <id>]
 packdeck hooks read <hook-id>
@@ -519,7 +521,7 @@ packdeck account list
 packdeck account disconnect codex|grok
 ```
 
-`packdeck skill on|off` accepts several skill names before the flags, so you can switch them together. It also takes `--harness all` and `--path <relpath>`. If you give it a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing.
+`packdeck skill on|off` accepts several skill names before the flags, so you can switch them together. It also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. If you give either command a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing.
 
 ### Finding skills an agent does not see
 

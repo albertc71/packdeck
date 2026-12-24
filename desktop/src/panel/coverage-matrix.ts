@@ -454,7 +454,7 @@ function skillRow(
     pushInput(perHarness, s.harness, {
       harness: s.harness,
       rawStatus: s.status,
-      canToggle: Boolean(item.installed && s.canToggle),
+      canToggle: Boolean(item.installed && (s.canToggle || s.offAnyway)),
       mode: s.mode,
       detail: s.detail,
       duplicateStatus: duplicate,

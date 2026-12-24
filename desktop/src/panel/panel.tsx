@@ -21,6 +21,7 @@ import { Live } from "./live-reply"
 import { PanelSidebar, TopBar } from "./shell"
 import { Skills } from "./skills"
 import { useFreshCheck } from "./set-checks"
+import { SwitchOffAnyway } from "./switch-off-anyway"
 
 declare const INLINE_PANEL: boolean
 
@@ -262,9 +263,9 @@ function ProfileImpact() {
 }
 
 // All entry points, including command palette actions, confirm the same library-wide scope.
-function ConfirmOff() {
+function ConfirmOff({ what }: { what: "skills" | "profiles" }) {
   const { state, set, run } = usePanel()
-  const skills = state.confirmOff === "skills"
+  const skills = what === "skills"
   const cancel = () => set({ confirmOff: null })
   const confirm = () => {
     cancel()
@@ -277,7 +278,7 @@ function ConfirmOff() {
     <Dialog open onOpenChange={(open) => { if (!open) cancel() }}>
       <DialogContent showCloseButton={false}>
         <DialogHeader>
-          <DialogTitle className="font-semibold">Turn off all {state.confirmOff}?</DialogTitle>
+          <DialogTitle className="font-semibold">Turn off all {what}?</DialogTitle>
           <DialogDescription>
             {skills
               ? "This affects every switchable skill in your packs and installed folders, including skills hidden by filters. System skills stay on."
@@ -286,7 +287,7 @@ function ConfirmOff() {
         </DialogHeader>
         <DialogFooter>
           <Button variant="outline" onClick={cancel}>Cancel</Button>
-          <Button variant="destructive" disabled={state.busy} onClick={confirm}>Turn off {state.confirmOff}</Button>
+          <Button variant="destructive" disabled={state.busy} onClick={confirm}>Turn off {what}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -326,7 +327,7 @@ function Panel() {
             <AddPackReview />
           </DialogContent>
         </Dialog> : null}
-        {state.confirmOff ? <ConfirmOff /> : null}
+        {typeof state.confirmOff === "string" ? <ConfirmOff what={state.confirmOff} /> : state.confirmOff && !state.reader ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
         {state.profileImpact ? <ProfileImpact /> : null}
         <ZoomHud />
       </div>
