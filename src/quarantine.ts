@@ -154,6 +154,15 @@ function removeMoved(target: string, beforeRetry?: (error: unknown) => void): vo
   }
 }
 
+// Every entry of a copy as the disk lists it, to see whether someone changed one since: the saved digest passes over .git,
+// links and empty folders. A rename changes the change time of what it moves, so that of the copy itself is left out.
+function entriesOf(copy: string, file = copy): string {
+  const info = fs.lstatSync(file, { bigint: true });
+  const names = info.isDirectory() ? fs.readdirSync(file).sort() : [];
+  const own = JSON.stringify([path.relative(copy, file), `${info.ino}:${info.mode}:${info.size}:${info.mtimeNs}:${file === copy ? "" : info.ctimeNs}`]);
+  return [own, ...names.map((name) => entriesOf(copy, path.join(file, name)))].join("\n");
+}
+
 interface DiskCopy {
   name: string;
   confirm: () => void;
@@ -162,14 +171,14 @@ interface DiskCopy {
   explain?: (error: unknown) => unknown;
 }
 
-// Stands in for a rename between two disks, up to the removal of the original. The copy is made under a hidden name beside
-// its place, so an undo removes only what Packdeck wrote, whatever someone else put at the place meanwhile, and is recorded
-// once it is at its place. When the undo itself fails, the error names the copy that is left.
+// Stands in for a rename between two disks, up to the removal of the original. A folder is copied under a hidden name beside
+// its place, so an undo removes only what Packdeck wrote, whatever someone else put at the place meanwhile. The copy is
+// recorded once it is at its place. When the undo itself fails, the error names the copy that is left.
 function copyToOtherDisk(home: string, from: string, to: string, { name, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
   const staged = path.join(path.dirname(to), `.packdeck-move-${randomUUID()}`);
   let recorded = false;
   let copy = staged;
-  let made: string | null | undefined;
+  let made: string | null | undefined, written: string | undefined;
   const confirmCopy = () => {
     checkWriteRoute(copy);
     if (!made || entityIdentity(copy) !== made) throw new PackdeckError(`${copy} was moved or replaced, or could not be checked`);
@@ -177,35 +186,38 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, confirm
   try {
     confirm();
     const folder = fs.lstatSync(from).isDirectory();
+    if (!folder) copy = to;
     if (folder) fs.mkdirSync(staged, { mode: 0o700 });
-    else fs.copyFileSync(from, staged, fs.constants.COPYFILE_EXCL);
-    made = entityIdentity(staged);
+    else fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+    made = entityIdentity(copy);
     confirmCopy();
     if (folder) {
       copyTree(from, staged);
+      confirmCopy();
       fs.chmodSync(staged, fs.lstatSync(from).mode);
     }
-    verify(staged);
+    written = entriesOf(copy);
+    verify(copy);
     confirm();
     confirmCopy();
-    if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} already exists`);
-    // A rename would replace a file or an empty folder without a word, so the place is taken by a step that fails when
-    // something is there. Windows and some network disks rename nothing onto a folder, not even an empty one. There a file
-    // someone makes at the place between the last two steps is replaced, as Node has no rename that refuses it.
     if (folder) {
+      if (fs.lstatSync(to, { throwIfNoEntry: false })) throw new Error(`${to} already exists`);
+      // A rename would replace a file or an empty folder without a word, so the place is taken by a step that fails when
+      // something is there. Windows and some network disks rename nothing onto a folder, not even an empty one, so there
+      // that folder goes first and one someone else makes is refused. A file someone makes at the place between the last
+      // two steps is replaced there, as Node has no rename that refuses it.
       fs.mkdirSync(to);
+      const taken = entityIdentity(to);
       try {
         fs.renameSync(staged, to);
-      } catch {
+      } catch (error) {
+        if (!taken || entityIdentity(to) !== taken) throw error;
         fs.rmdirSync(to);
+        if (!["EPERM", "EACCES", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
         fs.renameSync(staged, to);
       }
-    } else {
-      fs.copyFileSync(staged, to, fs.constants.COPYFILE_EXCL);
-      made = entityIdentity(to);
-      fs.rmSync(staged);
+      copy = to;
     }
-    copy = to;
     record?.save();
     recorded = true;
     confirm();
@@ -215,7 +227,8 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, confirm
       if (recorded) record?.undo();
       if (made !== undefined) {
         confirmCopy();
-        // At its place someone may have edited it.
+        if (written !== undefined && entriesOf(copy) !== written) throw new PackdeckError(`${copy} was changed`);
+        // Its entries look the same after an edit within one tick of the disk's clock.
         if (copy === to) verify(copy);
         removeMoved(copy, confirmCopy);
       }
