@@ -115,7 +115,7 @@ async function launch(version) {
       connected(browser);
       const page = browser.contexts()[0].pages()[0];
       page.setDefaultTimeout(LIMIT_MS);
-      await page.locator("#nav").getByRole("button", { name: "Skills" }).click();
+      await page.locator('#nav [data-focus-key="nav:skills"]').click();
       await page.getByRole("switch", { name: new RegExp(`^Toggle ${SWITCHED}`) }).waitFor();
       await quiet();
       await sent();
