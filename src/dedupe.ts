@@ -1557,7 +1557,7 @@ export function resolveLocalScriptBytes(
 
 // The command with the home folder in its program and its script written out, so one named through ~ or $HOME compares
 // as its full path does. The arguments after them stay as written, on both sides alike.
-function homeWrittenOut(command: string, home: HomeReader | null | undefined, options?: { posixBlanks?: boolean }): string {
+export function homeWrittenOut(command: string, home: HomeReader | null | undefined, options?: { posixBlanks?: boolean }): string {
   if (!home) return command;
   const words = quotedShellWords(command, options);
   const paths = words.length >= 2 && isInterpreterName(unquoteShellWord(words[0])) ? 2 : 1;

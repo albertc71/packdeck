@@ -26,6 +26,7 @@ import {
   normalizeHookEvent,
   readGrokCompatState,
   readGrokDisabledHookNames,
+  homeWrittenOut,
   localScriptPlace,
   resolveLocalScriptBytes,
   resolveLocalScriptBytesFromTokens,
@@ -37,7 +38,7 @@ import {
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
-import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
+import { isPlainFile, readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
@@ -1875,7 +1876,7 @@ export function scanHooks(homes: Homes, home: string, { unopened }: Pick<Discove
 
 // The commands found in the agents' settings, taken where a scan would otherwise read and hash each script to build its
 // record. The live watcher asks around every refresh, and needs only where the scripts are.
-type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "sourceFile">;
+type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "shell" | "sourceFile">;
 class FoundCommands {
   readonly inSettings: FoundCommand[] = [];
   readonly scriptFiles: string[] = [];
@@ -1884,14 +1885,18 @@ class FoundCommands {
 // What a refresh looks up for the hooks in the agents' settings and those Packdeck took out of them, to tell equal hooks
 // apart, and what the open hook's screen reads again. scripts: each file one would start, whether or not it is there.
 // markers: the plugin manifests that, by being there, decide where that screen looks for one named without a full path.
-// programFolders: where a program named by its full path is, whose links are resolved.
-export function hookReads(homes: Homes, home: string): { scripts: string[]; markers: string[]; programFolders: string[] } {
+// programFolders: where a program named by its full path is, whose links are resolved. shells: the files that tell whether
+// Git Bash is there to start Claude Code's hooks on Windows.
+export function hookReads(homes: Homes, home: string): { scripts: string[]; markers: string[]; programFolders: string[]; shells: string[] } {
   const found = new FoundCommands();
   scanInstalledHooks(homes, home, found);
   const takenOut = loadStashedHooks(home).map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile }));
   const scripts = new Set(found.scriptFiles);
   const markers = new Set<string>();
   const programFolders = new Set<string>();
+  const shells = new Set<string>();
+  const hookHome = readHookHome(homes, (file) => { shells.add(file); return isPlainFile(file); });
+  const blanks = { posixBlanks: process.platform !== "win32" };
   // One settings file can hold many hooks, and what is around it is looked up once for all of them.
   const around = oncePerFile(manifestsAround);
   const realOf = oncePerFile((file) => safeRealPath(file) ?? file);
@@ -1900,7 +1905,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
     // The hook list and the lookup of overlaps each split the same command in their own way.
     const ways = [
       splitShellWords(hook.command.trim()),
-      splitShellWords(hook.command, { posixBlanks: process.platform !== "win32" }),
+      ...[null, hookHome.everywhere, hookHome.claude(hook.shell)].map((reader) => splitShellWords(homeWrittenOut(hook.command!, reader, blanks), blanks)),
       ...(hook.explicitArgv && hook.argv ? [hook.argv] : []),
     ];
     for (const words of ways) {
@@ -1916,7 +1921,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
     }
   }
-  return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders] };
+  return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders], shells: [...shells] };
 }
 
 function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], unopened: DiscoverOptions["unopened"]): HookRecord[];
