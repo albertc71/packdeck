@@ -6,7 +6,7 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
-import { chooseMenu, confirmButton, confirmProfileImpact, openProfile, panelWindow, profileSwitch, reloadSteps, setup, waitForDom, type Answer } from "./panel-setup.ts";
+import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, waitForDom, type Answer } from "./panel-setup.ts";
 
 // The approved plan for a calmer app gives the intent of every test here: its new Home, its two-press first minute, and
 // its list of where each feature goes.
@@ -526,14 +526,19 @@ test("a whole pack that brings nothing still has a row that can remove it", asyn
 
 // Intent: the last library shows at launch, locked while the files are checked, and a failed check takes it away. The
 // person can still look around meanwhile, and Home says nothing about a library it could not read.
-test("while the files are checked New profile and Restore can be closed, and a failed check is not called an empty library", async (t) => {
+test("while the files are checked New profile, Restore and a clash's choice can be closed, and a failed check is not called an empty library", async (t) => {
   let endCheck!: () => void;
   const checked = new Promise<void>((resolve) => { endCheck = resolve; });
   t.after(() => endCheck());
   const { dir, dom, mount } = panelWindow(t);
   const homes = { ...defaultHomes(path.join(dir, "home")), packdeck: path.join(dir, "packdeck") };
   const requests = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [dir], registerWithCli: false }));
-  requests["packdeck.profile.create"]({ name: "Daily" });
+  for (const [name, source] of [["Daily", "matt"], ["Review", "pstack"]]) {
+    requests["packdeck.add"]({ source: path.join(fixtures, source), folders: [] });
+    requests["packdeck.profile.create"]({ name });
+    requests["packdeck.profile.add"]({ name, pack: source });
+    requests["packdeck.profile.switch"]({ name, enabled: true });
+  }
   const text = JSON.stringify(requests["packdeck.snapshot"]());
   (dom.window as any).packdeckLastLibrary = async () => text;
   let failing = true;
@@ -552,6 +557,13 @@ test("while the files are checked New profile and Restore can be closed, and a f
     inDialog("Cancel")!.click();
     await waitForDom(doc, `${act}'s dialog closes`, () => !doc.querySelector('[role="dialog"]'));
   }
+  doc.querySelector<HTMLButtonElement>('[aria-label="Choose a version of tdd"]')!.click();
+  await waitForDom(doc, "the versions to choose from", () => inDialog("Use this"));
+  const versions = [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].filter((node) => node.textContent === "Use this");
+  assert.deepEqual(versions.map((node) => node.disabled), [true, true], "choosing waits for the check");
+  assert.equal(inDialog("Decide later")!.disabled, false);
+  inDialog("Decide later")!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+  await waitForDom(doc, "the versions close", () => !doc.querySelector('[role="dialog"]'));
 
   endCheck();
   await waitForDom(doc, "the failed check", () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector("#messages")?.textContent?.includes("The scan failed"));

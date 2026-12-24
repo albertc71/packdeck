@@ -8,7 +8,7 @@ import { DedupeDetails } from "./dedupe-details"
 import { clashChoice, nameList, type ClashNeed, type Need } from "./home-model"
 import { ReloadSteps, Refusal, Sheet, SheetEnd, SheetRow, SMALL } from "./home-parts"
 import { isWholePackMember, packTitle } from "./model"
-import { applyChecked, useDescription, usePanel, viewOn } from "./panel-state"
+import { acting, applyChecked, useDescription, usePanel, viewOn } from "./panel-state"
 
 const ICONS = { clash: TriangleAlertIcon, approval: ShieldCheckIcon, duplicates: GitCompareIcon, reload: RefreshCwIcon }
 
@@ -79,7 +79,7 @@ function ClashDialog({ need: { clash, versions: different }, onClose }: { need: 
   }
   const held = clash.profiles.find((name) => profiles.find((item) => item.name === name)?.members.some((member) => isWholePackMember(member) && holdsOtherParts(member.packId)))
   return (
-    <Sheet title={same ? `Which profile should keep ${clash.name}?` : `Which ${clash.name} should your agents use?`} description={same ? `${nameList(clash.profiles)} hold the same skill, and your agents need it once.` : undefined} onClose={onClose} busy={state.busy}>
+    <Sheet title={same ? `Which profile should keep ${clash.name}?` : `Which ${clash.name} should your agents use?`} description={same ? `${nameList(clash.profiles)} hold the same skill, and your agents need it once.` : undefined} onClose={onClose} busy={acting(state)}>
       <ul className="mt-3.5 list-none p-0">
         {versions.map(({ name, skill }) => {
           const choice = choices.get(name)!
@@ -106,7 +106,7 @@ function ClashDialog({ need: { clash, versions: different }, onClose }: { need: 
         {split.size ? ` A profile that lets go of it keeps the pack's other skills, but no longer gets new ones: ${nameList([...split].map(([title, names]) => `${title} in ${nameList(names)}`))}.` : ""}
         {held ? ` ${held} holds ${clash.name} inside a whole pack that also brings hooks, tool servers, subagents or commands, so you change it there.` : ""}
       </p>
-      <SheetEnd><Button variant="outline" className="h-9 rounded-[9px] px-3.5" disabled={state.busy} onClick={onClose}>Decide later</Button></SheetEnd>
+      <SheetEnd><Button variant="outline" className="h-9 rounded-[9px] px-3.5" disabled={acting(state)} onClick={onClose}>Decide later</Button></SheetEnd>
     </Sheet>
   )
 }
