@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { activeLinkTargets, liesInside } from "./harness-state.ts";
@@ -269,7 +269,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
   if (reviewed !== undefined && reviewed !== stamp) throw new PackdeckError(`the checked quarantine restore for ${entry.name} changed; review the set again`);
   ensurePluginDirectory(path.dirname(entry.originalPath));
   if (pluginWriteActive()) {
-    const staged = preparePluginCopy(entry.originalPath);
+    const staged = preparePluginCopy(path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`));
     try {
       if (entry.isSymlink) fs.symlinkSync(entry.symlinkTarget!, staged, process.platform === "win32" ? "junction" : "dir");
       else {

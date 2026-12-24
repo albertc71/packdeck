@@ -266,12 +266,12 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   }
 }
 
-const PREPARED = /^\.packdeck-restore-[0-9a-f-]{36}$/;
+const PREPARED = /^(?:\.packdeck-(?:directory|restore|undo)-[0-9a-f-]{36}|\..+\.packdeck-[0-9a-f]{12}|\..+\.[0-9a-f-]{36}\.tmp|.+\.[0-9a-f]{16}\.next)$/;
 
-// Names the place for a copy that a set is about to prepare beside file. An agent reads what stands in its skill folder, so
-// the place is recorded before the copy is made, and recovery is not over while the copy is still there.
-export function preparePluginCopy(file: string): string {
-  const copy = path.join(path.dirname(path.resolve(file)), `.packdeck-restore-${randomUUID()}`);
+// Records the place, under a new random name, where a set is about to prepare a copy before it moves the copy into use. An
+// agent reads what stands in its folders, so the place is recorded first, and recovery is not over while the copy is there.
+export function preparePluginCopy(copy: string): string {
+  copy = path.resolve(copy);
   if (current) {
     (current.pending.prepared ??= []).push(copy);
     save(current.home, current.pending);
@@ -279,13 +279,18 @@ export function preparePluginCopy(file: string): string {
   return copy;
 }
 
-function removePrepared(pending: Pending): void {
+// Returns what kept a copy from being removed, so that the steps are still put back before recovery refuses.
+function removePrepared(pending: Pending): { error: unknown } | undefined {
+  let stuck: { error: unknown } | undefined;
   for (const copy of pending.prepared ?? []) {
     if (!path.isAbsolute(copy) || !PREPARED.test(path.basename(copy))) throw new Error("Packdeck cannot locate a copy that a pending plugin write prepared");
-    if (!stat(copy)) continue;
-    checkWriteRoute(copy);
-    removeTree(copy, true);
+    try {
+      if (!stat(copy)) continue;
+      checkWriteRoute(copy);
+      removeTree(copy, true);
+    } catch (error) { stuck ??= { error }; }
   }
+  return stuck;
 }
 
 type Ledger = { version?: number; approvals?: { id: string }[] };
@@ -414,7 +419,8 @@ export function ensurePluginDirectory(directory: string): void {
   if (stat(directory)) return;
   const parent = path.dirname(directory);
   ensurePluginDirectory(parent);
-  const staging = fs.mkdtempSync(path.join(parent, ".packdeck-directory-"));
+  const staging = preparePluginCopy(path.join(parent, `.packdeck-directory-${randomUUID()}`));
+  fs.mkdirSync(staging, { mode: 0o700 });
   try {
     replacePluginPath(directory, staging, { expected: ABSENT });
   } finally {
@@ -752,6 +758,8 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
   const kept = hold ? refreshers.get(home) : undefined;
   const managed = kept?.managed;
   let withdrew = false;
+  // Before the steps: a copy left inside a folder the set made would make that folder read as changed by someone else.
+  const stuck = removePrepared(pending);
   while (pending.steps.length > 0) {
     const step = pending.steps.at(-1)!;
     const historyCopy = (place: string) => /^plugin-history[\\/]set-[a-z0-9]+-[a-z0-9]+[\\/]before[\\/]generated$/.test(path.relative(home, place));
@@ -806,6 +814,7 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
     pending.steps.pop();
     save(home, pending);
   }
+  if (stuck) throw stuck.error;
   return withdrew;
 }
 
@@ -853,7 +862,6 @@ export function recoverPluginWrites(home: string): boolean {
   if (pending.version !== 1 || !["writing", "committed"].includes(pending.phase) || !Array.isArray(pending.steps)) throw new Error("Packdeck cannot read its pending plugin writes");
   announceRecorded(pending);
   finishSteps(home, pending, refreshers.has(home) && (pending.refresh === true || pending.steps.some((step) => step.withdrawn !== undefined)));
-  removePrepared(pending);
   const refresh = pending.refresh ? refreshers.get(home)?.refresh : undefined;
   if (!refresh) {
     rebindHistory(home, pending);
