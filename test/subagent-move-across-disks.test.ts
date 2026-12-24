@@ -6,7 +6,6 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { isDeepStrictEqual } from "node:util";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadEntityQuarantine } from "../src/store.ts";
@@ -319,8 +318,10 @@ for (const on of [false, true]) test(`nothing someone puts in the way of a subag
     fs.rmSync(to, { recursive: true });
   }
   put = () => fs.mkdirSync(to);
-  try { turn(on); } catch (error) { assert.match((error as Error).message, /^Cannot switch planner: \S+release-notes already exists$/); }
-  assert.deepEqual([put, [from, to].filter((place) => isDeepStrictEqual(stand(place), original)).length, beside(to)], [undefined, 1, [path.basename(to)]]);
+  // Only Windows keeps an empty folder, so there the subagent stays where it was.
+  if (windows) assert.throws(() => turn(on), /^PackdeckError: Cannot switch planner: \S+release-notes already exists$/);
+  else turn(on);
+  assert.deepEqual([put, stand(windows ? from : to), beside(to)], [undefined, original, [path.basename(to)]]);
 });
 
 // Intent: "leaves no partial copy behind, and a later try works" when the program that gives the folder its place on Windows
