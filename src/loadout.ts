@@ -13,6 +13,7 @@ import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
 import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, loadSwitches, profileSkills, recordedName, rootSkills } from "./store.ts";
+import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord, SkillSwitch } from "./types.ts";
 
 export type LoadoutItemKind = "skill" | "hook" | "agent" | "mcp" | "command";
@@ -93,6 +94,7 @@ export interface RawLoadoutEntry {
   scope: LoadoutScope;
   sourceLabel: string;
   sourcePath: string;
+  textFile?: string;
   rootId: string;
   precedenceRank: number;
   eligible: boolean;
@@ -122,6 +124,8 @@ export interface LoadoutEntry {
   scope: LoadoutScope;
   sourceLabel: string;
   sourcePath: string;
+  // Where a switched-off skill's SKILL.md led while the skill was on, as in SkillRecord.
+  textFile?: string;
   rootId: string;
   precedenceRank: number;
   resolution: LoadoutResolution;
@@ -144,6 +148,11 @@ export interface LoadoutEntry {
   commandSummary?: string;
   reloadStatus: string;
   activeOnSession: boolean;
+}
+
+// The file that holds a listed skill's text.
+export function entryTextFile(entry: LoadoutEntry): string {
+  return skillTextFile({ directory: entry.sourcePath, textFile: entry.textFile });
 }
 
 export interface LoadoutKindTotals {
@@ -455,6 +464,7 @@ function toResolvedEntry(
     scope: raw.scope,
     sourceLabel: raw.sourceLabel,
     sourcePath: raw.sourcePath,
+    ...(raw.textFile ? { textFile: raw.textFile } : {}),
     rootId: raw.rootId,
     precedenceRank: raw.precedenceRank,
     resolution,
@@ -1222,7 +1232,7 @@ function buildProfileEntriesForHarness(
       if (listedSkillDirs.has(dirKey)) continue;
       listedSkillDirs.add(dirKey);
       const rel = skill.relativePath ?? path.basename(skill.directory);
-      const costs = readSkillCost(path.join(skill.directory, "SKILL.md"), skill.name, "library");
+      const costs = readSkillCost(skillTextFile(skill), skill.name, "library");
       // A profile is written without a skill whose SKILL.md cannot be read, so that skill keeps no command's name either.
       if (!costs.unreadable) profileSkillNames.add(costs.name.toLowerCase());
       const switchedOff = disabledBySwitch(skill.packId, skill.name, skill.relativePath);
@@ -1235,6 +1245,7 @@ function buildProfileEntriesForHarness(
         scope: "profile",
         sourceLabel: `profile:${profile.name} (${skill.packId})`,
         sourcePath: skill.directory,
+        ...(skill.textFile ? { textFile: skill.textFile } : {}),
         rootId: `profile:${profile.name}`,
         precedenceRank: 40,
         eligible: !heldBack,
@@ -1578,7 +1589,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       const state = skill.states.find((s) => s.harness === harness);
       if (!state) continue;
       const rootIdx = rootOrder.get(skill.rootId) ?? 5;
-      const costs = readSkillCost(path.join(skill.directory, "SKILL.md"), skill.name, "user");
+      const costs = readSkillCost(skillTextFile(skill), skill.name, "user");
       const eligible = !skill.unreadable && (state.status === "on" || state.status === "custom-external" || (state.status === "read-only" && !skill.quarantined));
       baseRaw.push({
         id: `installed:${harness}:skill:${skill.key}`,
@@ -1588,6 +1599,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
         scope: "installed",
         sourceLabel: `${skill.rootId === "agents" ? "~/.agents/skills" : skill.rootId}/${skill.relativePath}`,
         sourcePath: skill.directory,
+        ...(skill.textFile ? { textFile: skill.textFile } : {}),
         rootId: skill.rootId,
         precedenceRank: installedSkillRank(harness, rootIdx),
         eligible,

@@ -66,7 +66,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { gateFrontMatter, packParts, shownEntries, unlistedFolder, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, listSkillFiles, readSkillFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -105,6 +105,7 @@ import {
   saveTagsYielding,
   presentSkills,
   profileSkills,
+  readableQuarantine,
   recordedName,
   rootSkills,
   saveProfiles,
@@ -2656,8 +2657,7 @@ export function openEngine(options: EngineOptions) {
         files.sort();
       }
       if (!file) return { files };
-      const switchedOff = () => loadQuarantine(options.home).find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath);
-      return { files, text: readSkillFile(skill.directory, file, switchedOff) };
+      return { files, text: readSkillFile(skill.directory, file, linksBefore(readableQuarantine(options.home))) };
     },
     status() {
       const settings = loadSettings(options.home);
@@ -3306,7 +3306,7 @@ export function openEngine(options: EngineOptions) {
   // Whether a skill the profile uses declares hooks or tool servers in its own front matter, or hides that in a form
   // Packdeck does not read. Commands and subagents are left out: no agent runs what theirs declare.
   const declaresParts = (profile: Profile): boolean => profileSkills(profile, loadPacks(options.home)).some((skill) => {
-    const gated = gateFrontMatter(fs.readFileSync(path.join(skill.directory, "SKILL.md")));
+    const gated = gateFrontMatter(fs.readFileSync(skillTextFile(skill)));
     return !gated || gated.removed.length > 0;
   });
   const switchesWithoutPreview = (name: string, exclusive: boolean): boolean => {
@@ -4059,7 +4059,7 @@ function refreshWithdrawnApprovals(
 }
 
 function fileHash(skill: SkillRecord): string {
-  const file = path.join(skill.directory, "SKILL.md");
+  const file = skillTextFile(skill);
   return !skill.unreadable && fs.existsSync(file) ? fs.readFileSync(file, "utf8") : skill.directory;
 }
 
