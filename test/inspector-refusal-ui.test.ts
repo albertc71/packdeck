@@ -1,10 +1,10 @@
 // The defect: Packdeck refused a change made in the open inspector, such as a switch, an approval or an add to a profile,
-// and wrote the reason only on the page, which the inspector's backdrop blurs.
+// and wrote the reason only on the page, where a person looking at the inspector does not see it.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { setup } from './panel-setup.ts';
+import { openPart, setup } from './panel-setup.ts';
 
 function write(file: string, text: string) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -28,10 +28,10 @@ async function open(t: import('node:test').TestContext, answer?: Parameters<type
   fs.appendFileSync(config, '\n[mcp_servers.docs]\ncommand = "echo"\nargs = ["docs"]\n');
   requests['packdeck.profile.create']({ name: 'Daily' });
   const idle = () => until('the panel is idle', () => doc.querySelector('#app[aria-busy=false]'));
-  panel.refresh();
+  await panel.refresh();
   await idle();
-  nav('skills');
-  const drawer = () => doc.querySelector('.inspector-drawer');
+  await nav('skills');
+  const drawer = () => doc.querySelector('[data-item-panel]');
   const inspect = async (tab: string, item: string) => {
     doc.querySelector<HTMLElement>(`[data-focus-key="hub-tab:${tab}"]`)!.click();
     await until(`${item} is listed`, () => doc.querySelector(item));
@@ -62,27 +62,27 @@ test('the inspector says why a change made in it was refused', async t => {
   const { requests, files, doc, button, inspect, press, alerts } = await open(t);
 
   await inspect('hooks', '[data-focus-key^="hook-review:"]');
-  await press('Approve', () => fs.appendFileSync(files.script, '// changed\n'));
+  await press('Allow this file', () => fs.appendFileSync(files.script, '// changed\n'));
   assert.match(alerts(), /changed since it was shown; list it again/);
-  button('Close inspector').click();
+  button('Close panel').click();
 
   await inspect('agents', '[data-focus-key^="agent-inspect:"][title="code-reviewer"]');
   await press('Switch agent code-reviewer', () => fs.rmSync(files.agent));
   assert.match(alerts(), /no agent found with id/);
-  button('Close inspector').click();
+  button('Close panel').click();
 
-  await inspect('commands', '[data-command-id="claude:command:review.md"]');
+  await inspect('commands', '[data-focus-key="command-inspect:claude:command:review.md"]');
   await press('Switch command /review', () => fs.rmSync(files.command));
   assert.match(alerts(), /no slash command found/);
-  button('Close inspector').click();
+  button('Close panel').click();
 
-  await inspect('mcp', '[data-mcp-id="codex:mcp:docs"]');
-  await press('Switch MCP server docs', () => fs.writeFileSync(files.config, ''));
+  await inspect('mcp', '[data-focus-key="mcp-inspect:codex:mcp:docs"]');
+  await press('Switch tool server docs', () => fs.writeFileSync(files.config, ''));
   assert.match(alerts(), /no MCP server found/);
-  button('Close inspector').click();
+  button('Close panel').click();
 
   await inspect('skills', '[data-focus-key="skill-inspect:matt:skills/grill-with-docs"]');
-  doc.querySelector<HTMLElement>('[data-focus-key="inspector-tab:agents"]')!.click();
+  await openPart(doc, 'profiles');
   await press('Add to Daily', () => requests['packdeck.profile.delete']({ name: 'Daily' }));
   assert.match(alerts(), /no profile Daily/);
   await press('Switch grill-with-docs', () => requests['packdeck.pack.remove']({ pack: 'matt' }));
@@ -95,7 +95,7 @@ test('a refused change keeps its reason to its own inspector and only until the 
   t.after(() => release());
   const { requests, doc, button, tick, until, inspect, press, alerts } = await open(t, (name, result) => name === 'packdeck.profile.add' && held ? held.then(() => result) : result);
   const refuse = async () => {
-    doc.querySelector<HTMLElement>('[data-focus-key="inspector-tab:agents"]')!.click();
+    await openPart(doc, 'profiles');
     await press('Add to Daily', () => requests['packdeck.profile.delete']({ name: 'Daily' }));
     requests['packdeck.profile.create']({ name: 'Daily' });
     assert.match(alerts(), /no profile Daily/);
@@ -103,7 +103,7 @@ test('a refused change keeps its reason to its own inspector and only until the 
 
   await inspect('skills', '[data-focus-key="skill-inspect:matt:skills/grill-with-docs"]');
   await refuse();
-  button('Close inspector').click();
+  button('Close panel').click();
   await inspect('skills', '[data-focus-key="skill-inspect:pstack:skills/blast-radius"]');
   assert.match(doc.querySelector('#messages .error')?.textContent ?? '', /no profile Daily/, 'the page still shows the earlier refusal');
   assert.equal(alerts(), '', 'another item opens without the earlier refusal');

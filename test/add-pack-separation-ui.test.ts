@@ -10,11 +10,11 @@ test('reviewing a folder leaves the selected AI Studio thread intact', async t =
   const { dir, doc, button, nav, type, until } = await setup(t);
   const folder = path.join(dir, 'extra-pack');
   fs.cpSync(path.join(dir, 'matt'), folder, { recursive: true });
-  nav('studio');
+  await nav('studio');
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('the original request opens', () => doc.querySelector('[aria-label="Request"]'));
-  nav('skills');
+  await nav('skills');
   button('Add link or folder').click();
   await until('Add pack opens', () => doc.querySelector('[role="dialog"] #input-source'));
   type(doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source')!, folder);
@@ -26,7 +26,7 @@ test('reviewing a folder leaves the selected AI Studio thread intact', async t =
   assert.equal(close.textContent?.trim(), 'Close');
   close.click();
   await until('Add pack closes', () => !doc.querySelector('[role="dialog"]'));
-  nav('studio');
+  await nav('studio');
   await until('the original request remains selected', () => doc.querySelector('[aria-label="Request"]'));
   assert.match(doc.querySelector('[aria-label="Request"]')?.textContent ?? '', /release notes/i);
 });

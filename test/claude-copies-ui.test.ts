@@ -1,13 +1,14 @@
 // The hook's and the tool server's page after a yes is taken back while Claude Code keeps an old copy. Source: the choice
-// made when that change was reviewed: "Show Needs approval, and name the old copy on the hook's page".
+// made when that change was reviewed: "Show Needs approval, and name the old copy on the hook's page". The approved plan
+// for the new Library words that state "Off until you say yes" and offers "Take back my yes" only while there is one.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fixtures, setup, waitForDom } from "./panel-setup.ts";
+import { fixtures, openItem, setup, waitForDom } from "./panel-setup.ts";
 
-for (const [page, tab, label] of [["hook", "hooks", "hook on PostToolUse matching Edit|Write"], ["mcp", "mcp", "tool server notes"]] as const) test(`the ${page} page shows Needs approval and names Claude Code's old copy`, async (t) => {
-  const { dir, service, doc, button, nav, refresh } = await setup(t);
+for (const [page, tab, label] of [["hook", "hooks", "hook on PostToolUse matching Edit|Write"], ["mcp", "mcp", "tool server notes"]] as const) test(`the ${page} panel says it is off until a yes and names Claude Code's old copy`, async (t) => {
+  const { dir, service, doc, nav, refresh } = await setup(t);
   const pack = service.add(path.join(fixtures, "toolkit"));
   service.createProfile("Work");
   service.addToProfile("Work", pack.id);
@@ -18,13 +19,13 @@ for (const [page, tab, label] of [["hook", "hooks", "hook on PostToolUse matchin
   fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), copy, { recursive: true });
 
   const find = (selector: string) => doc.querySelector<HTMLButtonElement>(selector);
-  const row = page === "hook" ? `[data-focus-key="hook-inspect:${part.id}"]` : `[data-mcp-id="${part.id}"]`;
-  nav("skills");
-  refresh();
+  const row = () => [...doc.querySelectorAll<HTMLElement>("[data-item]")].find((node) => node.dataset.item === part.id);
+  await nav("skills");
+  await refresh();
   await waitForDom(doc, "the tab", () => find(`[data-focus-key="hub-tab:${tab}"]`));
   find(`[data-focus-key="hub-tab:${tab}"]`)!.click();
-  await waitForDom(doc, "the part", () => [...doc.querySelectorAll("[data-focus-key], [data-mcp-id]")].some((node) => node.matches(row)));
-  [...doc.querySelectorAll<HTMLButtonElement>("[data-focus-key], [data-mcp-id]")].find((node) => node.matches(row))!.click();
+  await waitForDom(doc, "the part", row);
+  await openItem(doc, row()!);
   await waitForDom(doc, "the yes shown", () => find(`[data-focus-key="${page}-deny"]:not([disabled])`));
   assert.ok(!find('[data-testid="old-copies"]'), "a part with a yes has no old copy to name");
 
@@ -32,8 +33,8 @@ for (const [page, tab, label] of [["hook", "hooks", "hook on PostToolUse matchin
   await waitForDom(doc, "the old copy's line", () => find('[data-testid="old-copies"]'));
   assert.ok(find('[data-testid="old-copies"]')!.textContent!.includes(copy));
   const panel = find(`[data-testid="${page}-approval-panel"]`)!.textContent!;
-  assert.match(panel, page === "hook" ? /Approval required/ : /Needs approval/);
-  assert.doesNotMatch(panel, /Still active/);
+  assert.match(panel, /Off until you say yes/);
+  assert.doesNotMatch(panel, /On without your yes/);
   assert.ok(!find(`[data-focus-key="${page}-approve"]`)!.disabled);
-  assert.ok(find(`[data-focus-key="${page}-deny"]`)!.disabled);
+  assert.ok(!find(`[data-focus-key="${page}-deny"]`), "there is no yes left to take back");
 });
