@@ -1260,12 +1260,15 @@ export function presentSkills(profile: Profile, packs: PackRecord[], leaveOut: L
 // another one under that name would clash with it once it is back. With skipMissing, library packs and skills this
 // computer lacks are left out as in availableMembers and take no name, and an installed folder's lost record leaves its
 // names taken; without it, a lost record is an error.
-function heldSkills(profile: Profile, packs: PackRecord[], held: HeldNames[], skipMissing = false): { present: SkillRecord[]; gone: { packId: string; name: string; folder?: string }[] } {
+// all is the whole profile where profile leaves out the members of lost packs: a name kept for a folder held whole counts once
+// beside any member of all that holds it. Which names of a folder with no record are gone is not known, so none is called gone.
+function heldSkills(profile: Profile, packs: PackRecord[], held: HeldNames[], skipMissing = false, all = profile): { present: SkillRecord[]; gone: { packId: string; name: string; folder?: string }[] } {
   const usable = presentSkills(profile, packs);
   const here = skipMissing ? availableMembers(usable.profile, usable.packs, true) : usable.profile;
   const gone = profile.members.flatMap((member) =>
     isSkillMember(member) && member.skillName !== undefined && member.packId.startsWith("installed:") && !here.members.includes(member) ? [{ packId: member.packId, name: member.skillName }] : []);
-  return { present: profileSkills(here, usable.packs), gone: [...gone, ...goneHeldNames(profile, usable.packs, held)] };
+  const kept = goneHeldNames(all, usable.packs, held).map((skill) => (usable.packs.some((pack) => pack.id === skill.packId) ? skill : { packId: skill.packId, name: skill.name }));
+  return { present: profileSkills(here, usable.packs), gone: [...gone, ...kept] };
 }
 
 // What is added has to be there.
@@ -1305,10 +1308,8 @@ export function assertProfilesCompatibleWithPack(home: string, pack: PackRecord)
     // name from one of those keeps its name, as a gone one does; what a whole library pack brought is not known until it is
     // back. A profile that is off may name packs this computer never had, so what it lacks from the library takes no name.
     const lost = profile.on ? lostMembers(profile, packs) : [];
-    const { present, gone } = heldSkills({ ...profile, members: profile.members.filter((member) => !lost.includes(member)) }, packs, held, !profile.on);
-    // A lost record of a folder held whole leaves its kept names known. Which of them are gone is not, so none is called gone.
-    const unrecorded = goneHeldNames({ ...profile, members: lost.filter(isWholePackMember) }, packs, held).map(({ name }) => ({ name }));
-    const kept = [...lost.flatMap((member) => (member.skillName === undefined ? [] : [{ name: member.skillName }])), ...unrecorded];
+    const { present, gone } = heldSkills({ ...profile, members: profile.members.filter((member) => !lost.includes(member)) }, packs, held, !profile.on, profile);
+    const kept = lost.flatMap((member) => (member.skillName === undefined ? [] : [{ name: member.skillName }]));
     assertUniqueNames([...present, ...gone, ...kept], profile.name);
   }
 }

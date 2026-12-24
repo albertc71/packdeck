@@ -912,6 +912,46 @@ test("a change set that takes a whole folder out of a profile frees its names, a
   }
 });
 
+// Intent: "each lost pack can be added again", and "that skill's name stays taken until it is removed from the profile":
+// a skill moved between two folders of a profile is one name, also while the record of the folder it left or reached is
+// lost with the library.
+test("a skill moved between the folders a profile holds takes one name, so a lost library pack can be added again beside it", (t) => {
+  for (const byName of [false, true]) {
+    const { root, homes, engine, skill } = setup(t);
+    const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
+    const { packId, skills } = addAgent(root, engine);
+    skill(path.join(skills, "deploy-checks"), "deploy-checks");
+    skill(path.join(claude, "sql-tuning"), "sql-tuning");
+    // Held by name, the skill moves from Claude Code's folder to the Agent's; with both folders whole, the other way.
+    const [from, to] = byName ? [claude, skills] : [skills, claude];
+    skill(path.join(from, "release-notes"), "release-notes");
+    const handbook = path.join(root, "handbook");
+    skill(path.join(handbook, "skills", "api-design"), "api-design");
+    engine.add(handbook);
+    engine.scan();
+    engine.createProfile("Daily");
+    if (byName) engine.addToProfile("Daily", "installed:claude", "release-notes", "release-notes");
+    else engine.addToProfile("Daily", "installed:claude");
+    engine.addToProfile("Daily", packId);
+    engine.addToProfile("Daily", "handbook");
+    engine.on("Daily");
+    fs.renameSync(path.join(from, "release-notes"), path.join(to, "release-notes"));
+    engine.scan();
+    // No scan writes the record of a missing Agent's folder again.
+    fs.rmSync(skills, { recursive: true });
+    fs.rmSync(path.join(homes.packdeck, "library"), { recursive: true });
+    engine.scan();
+    // The moved name, and one only the missing folder had, which is not called gone while its record is lost.
+    for (const name of ["release-notes", "deploy-checks"]) {
+      const brought = path.join(handbook, "skills", name);
+      skill(brought, name);
+      assert.throws(() => engine.add(handbook), { message: `Daily already holds a skill named ${name}` }, `held by name: ${byName}`);
+      fs.rmSync(brought, { recursive: true });
+    }
+    engine.add(handbook);
+  }
+});
+
 // Intent: "The same clash also comes from putting such a skill in the folder by hand", which this does not stop: deleting
 // the copy put there stays the way out of it.
 test("a skill put by hand into a folder a profile holds whole, under a name its pack has, leaves no name behind once deleted", (t) => {
