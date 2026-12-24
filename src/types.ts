@@ -448,6 +448,9 @@ export interface QuarantineEntry {
   isSymlink: boolean;
   symlinkTarget?: string;
   sha256: string;
+  // POSIX paths relative to originalPath of inner skills already quarantined when this folder moved,
+  // so restoring this folder after one of them comes back can merge around only Packdeck's own entries.
+  heldInside?: string[];
 }
 
 export interface JournalEntry {
