@@ -7,7 +7,7 @@ import test from 'node:test';
 import { setup } from './panel-setup.ts';
 
 test('Profiles names a skill gone from a folder held whole under that folder, and removing it there lets its name go', async t => {
-  const { dir, service, doc, button, nav, row, until } = await setup(t, undefined, dir => {
+  const { dir, service, doc, button, nav, row, tick, until } = await setup(t, undefined, dir => {
     const claude = path.join(dir, 'claude', 'skills');
     for (const name of ['release-notes', 'sql-tuning']) {
       fs.mkdirSync(path.join(claude, name), { recursive: true });
@@ -25,13 +25,18 @@ test('Profiles names a skill gone from a folder held whole under that folder, an
   fs.rmSync(path.join(dir, 'claude', 'skills', 'release-notes'), { recursive: true });
   service.scan();
 
+  const idle = () => doc.querySelector('#app[aria-busy=false]');
   button('Refresh').click();
+  await tick();
+  await until('the refresh finishes', idle);
   nav('profiles');
+  await until('the profile is listed', () => [...doc.querySelectorAll('.list .row-main b')].some(node => node.textContent === 'Daily'));
+  row('Daily').click();
   const remove = () => doc.querySelector<HTMLButtonElement>('button[aria-label="Remove release-notes from Daily"]');
-  await until('the gone name is listed', () => { row('Daily').click(); return remove(); });
+  await until('the gone name is listed', remove);
   assert.match(doc.querySelector('#content')!.textContent!, /Gone from this folder, name still taken:release-notes/);
   remove()!.click();
-  await until('the row goes', () => doc.querySelector('#app[aria-busy=false]') && !remove());
+  await until('the row goes', () => idle() && !remove());
   assert.doesNotMatch(doc.querySelector('#content')!.textContent!, /name still taken/);
   assert.deepEqual(service.status().goneNames, []);
   assert.deepEqual(service.status().profiles[0].members.map(member => member.packId), ['installed:claude']);

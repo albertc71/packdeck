@@ -791,6 +791,11 @@ test("a skill gone from a folder a profile holds whole keeps its name there unti
   assert.throws(() => engine.addToProfile("Daily", "notes"), refused("Daily"));
   // A skill the folder still has is held with the folder, so it cannot be let go.
   assert.throws(() => engine.removeFromProfile("Daily", "installed:claude", "sql-tuning"), /does not contain that member/);
+  // A name the profile never saw is refused without a scan, so the refusal changes nothing.
+  skill(path.join(claude, "changelog"), "changelog");
+  assert.throws(() => engine.removeFromProfile("Daily", "installed:claude", "changelog"), /does not contain that member/);
+  assert.deepEqual(loadPacks(homes.packdeck).find((pack) => pack.id === "installed:claude")!.skills.map((item) => item.name), ["sql-tuning"]);
+  fs.rmSync(path.join(claude, "changelog"), { recursive: true });
 
   engine.duplicateProfile("Daily", "Review");
   engine.renameProfile("Daily", "Work");
@@ -817,20 +822,94 @@ test("a skill gone from a folder a profile holds whole keeps its name there unti
   engine.createProfile("Work");
   engine.addToProfile("Work", "installed:claude");
   assert.deepEqual(kept(), ["Review: sql-tuning"]);
+  // Nothing stays saved for a profile that was renamed or deleted, or a folder one let go of.
+  engine.renameProfile("Review", "Later");
+  engine.removeFromProfile("Work", "installed:claude");
+  const saved = JSON.parse(fs.readFileSync(path.join(homes.packdeck, "held-names.json"), "utf8")) as { profile: string; packId: string }[];
+  assert.deepEqual(saved.map((entry) => `${entry.profile} ${entry.packId}`), ["Later installed:claude"]);
 });
 
-// The same intent for a profile that held the folder before Packdeck kept names, which has none saved.
-test("a profile saved before names were kept keeps the name of a skill the folder had at the last scan", (t) => {
-  const { homes, engine, skill } = setup(t);
+// The same intent for a profile that held a folder before Packdeck kept names, which has none saved: for a folder that is
+// scanned again and for an added Agent's that is missing, which no scan reads.
+test("a profile saved before names were kept keeps the names its folder's record lists, also while an Agent's folder is missing", (t) => {
+  const { root, homes, engine, skill } = setup(t);
   const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  const { packId, skills } = addAgent(root, engine);
   for (const name of ["release-notes", "sql-tuning"]) skill(path.join(claude, name), name);
+  skill(path.join(skills, "deploy-checks"), "deploy-checks");
+  const notes = path.join(root, "notes");
+  skill(path.join(notes, "skills", "deploy-checks"), "deploy-checks");
+  engine.add(notes);
   engine.scan();
   engine.createProfile("Daily");
   engine.addToProfile("Daily", "installed:claude");
+  engine.addToProfile("Daily", packId);
   fs.rmSync(path.join(homes.packdeck, "held-names.json"));
   fs.rmSync(path.join(claude, "release-notes"), { recursive: true });
+  fs.renameSync(skills, path.join(root, "elsewhere"));
+  const kept = () => engine.status().goneNames.map(({ name }) => name).sort();
+
+  assert.deepEqual(kept(), ["deploy-checks"]);
+  assert.throws(() => engine.addToProfile("Daily", "notes"), /Daily already holds a skill named deploy-checks/);
   engine.scan();
-  assert.deepEqual(engine.status().goneNames, [{ profile: "Daily", packId: "installed:claude", name: "release-notes" }]);
+  assert.deepEqual(kept(), ["deploy-checks", "release-notes"]);
+  engine.removeFromProfile("Daily", packId, "deploy-checks");
+  assert.deepEqual(kept(), ["release-notes"]);
+  engine.addToProfile("Daily", "notes");
+});
+
+// Names that link alike take one folder name in a plugin, so they are one name: here the same skill put into two folders
+// the profile holds, under two spellings.
+test("letting a gone name go frees it in every whole folder the profile holds, however each spelled it", (t) => {
+  const { homes, engine, skill } = setup(t);
+  const [claude, codex] = ["claude", "codex"].map((id) => homes.skillRoots.find((item) => item.id === id)!.path);
+  engine.createProfile("Daily");
+  skill(path.join(claude, "code-review"), "code-review");
+  skill(path.join(codex, "sql-tuning"), "sql-tuning");
+  engine.scan();
+  engine.addToProfile("Daily", "installed:claude");
+  engine.addToProfile("Daily", "installed:codex");
+  skill(path.join(claude, "release"), "ops:release");
+  skill(path.join(codex, "release"), "ops-release");
+  engine.scan();
+  fs.rmSync(path.join(claude, "release"), { recursive: true });
+  fs.rmSync(path.join(codex, "release"), { recursive: true });
+  engine.scan();
+  assert.equal(engine.status().goneNames.length, 1);
+
+  assert.deepEqual(engine.removeFromProfile("Daily", "installed:codex", "ops:release").report.effects, [
+    `Daily no longer keeps the name ops:release. A skill of that name put back in ${codex} is part of the profile again`,
+  ]);
+  assert.deepEqual(engine.status().goneNames, []);
+});
+
+// Intent: the project's "put every change back exactly", for the names a change set ends by taking a folder out of a
+// profile, and the goal's "until it is removed from the profile" within one set.
+test("a change set that takes a whole folder out of a profile frees its names, and Undo brings them back", (t) => {
+  const { root, homes, engine, skill } = setup(t);
+  const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  for (const name of ["release-notes", "sql-tuning"]) skill(path.join(claude, name), name);
+  const notes = path.join(root, "notes");
+  skill(path.join(notes, "skills", "release-notes"), "release-notes");
+  engine.add(notes);
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", "installed:claude");
+  fs.rmSync(path.join(claude, "release-notes"), { recursive: true });
+  engine.scan();
+  const kept = () => engine.status().goneNames.map(({ profile, name }) => `${profile}: ${name}`);
+  const folder = { profile: "profile:Daily", pack: "pack:installed:claude" };
+  const addAgain = [{ op: "add-member", ...folder }, { op: "add-member", profile: "profile:Daily", pack: "pack:notes" }];
+
+  for (const operations of [
+    [{ op: "remove-member", ...folder }, ...addAgain],
+    [{ op: "remove", id: "profile:Daily" }, { op: "add", id: "profile:Daily" }, ...addAgain],
+  ]) {
+    engine.plugins.apply({ operations });
+    assert.deepEqual(kept(), []);
+    engine.plugins.undo();
+    assert.deepEqual(kept(), ["Daily: release-notes"]);
+  }
 });
 
 // Intent: "The same clash also comes from putting such a skill in the folder by hand", which this does not stop: deleting
