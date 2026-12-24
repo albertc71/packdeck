@@ -32,6 +32,10 @@ function declared(hooks: Hook[]): string {
 // The full path of a stand-in program, whose file has an ending on Windows.
 const installed = (bin: string, name: string) => path.join(bin, fs.readdirSync(bin).find((file) => path.parse(file).name === name)!);
 
+// node:test runs after hooks in the order they were added, so a home that saved the PATH of the home before it would put that
+// one back last, for every later test. Each home therefore puts the computer's own PATH back first.
+let restoreSearch = () => {};
+
 // The home's name holds a space, as a Windows account's often does, and "$&", which a text replacement reads as its match.
 // Given variables, it is a Windows computer that starts Packdeck with them.
 function open(t: TestContext, name = "First $& Last", windows?: (home: string) => Record<string, string>) {
@@ -39,7 +43,9 @@ function open(t: TestContext, name = "First $& Last", windows?: (home: string) =
   const home = path.join(root, name);
   const bin = path.join(root, "bin");
   for (const name of ["sh", "node", "echo", "true"]) writeExecutableStandIn(bin, name);
-  t.after(scopeExecutableSearch(bin));
+  restoreSearch();
+  restoreSearch = scopeExecutableSearch(bin);
+  t.after(restoreSearch);
   const env = windows?.(home);
   const homes = !env ? defaultHomes(home) : process.platform === "win32" ? homesFromEnv(env, home) : { ...defaultHomes(home), windowsEnv: shellVariables(env) };
   for (const agent of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(agent, { recursive: true });
