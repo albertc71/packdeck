@@ -311,7 +311,7 @@ test("a skill with an identical copy in a closed folder is switched by name at o
 
 // The app and the command line still offer a skill Packdeck moved out of a folder, so it can be asked for beside others
 // once that folder is closed.
-test("a skill moved out of a closed folder does not stop the others asked for with it, and is refused by name alone", { skip }, (t) => {
+test("a skill moved out of a closed folder does not stop the others selected with it, and by name is taken as off and cannot be put back", { skip }, (t) => {
   // With ~/.copilot closed, no agent found here reads issue-triage. Other agents still read ~/.agents.
   for (const [pack, moved, folder] of [["installed:agents", "house-style", ".agents"], ["installed:copilot", "issue-triage", ".copilot"]]) {
     const { home, engine, snapshot } = agentFolders(t);
@@ -327,7 +327,13 @@ test("a skill moved out of a closed folder does not stop the others asked for wi
       engine.toggleInstalledSkill({ packId: pack, relativePath: moved, enabled: false });
       closed([at], () => {
         for (const enabled of [false, true]) {
-          assert.ok(ask(enabled).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.switch}`), said);
+          // Off already, so switching it off is done. Putting it back is not, and a name not switched as asked stops the others.
+          const others = how === "several names" && enabled ? () => {
+            assert.throws(() => ask(enabled), { message: `${moved} cannot be switched: Packdeck could not open ${at} (EACCES); nothing was switched` }, said);
+            assert.equal(isOn(".cursor/skills/refactor"), false, said);
+            return engine.toggleInstalledMany({ names: ["refactor"], enabled });
+          } : () => ask(enabled);
+          assert.ok(others().effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.switch}`), said);
           assert.equal(isOn(".cursor/skills/refactor"), enabled, said);
           assert.throws(() => engine.toggleInstalledMany({ names: [moved], harness: "all", enabled }), { message: `Packdeck could not open ${at} (EACCES), so it cannot switch the skills in it` });
         }

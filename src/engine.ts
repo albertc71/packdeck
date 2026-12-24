@@ -1073,8 +1073,9 @@ export function openEngine(options: EngineOptions) {
       const inLibrary = library.filter((skill) => skill.name === name);
       const listed = items.filter((item) => item.name === name);
       const copies = listed.filter((item) => !closedRoot(item.packId));
-      // One that Packdeck moved out of a folder that is closed now is left out and that folder named, so it stops no other name.
-      if (listed.length && !copies.length && !inLibrary.length) return [];
+      // Packdeck moved this one out of a folder that is closed now: it is off already and cannot be put back until that folder opens.
+      const folder = !copies.length && !inLibrary.length && listed.map((item) => closedRoot(item.packId)).find(Boolean);
+      if (folder) return input.enabled ? `${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${couldNotOpen(folder)}` : [];
       const asked = copies.flatMap((item) => item.states.filter((state) => !agent || state.harness === agent).map((state) => ({ item, state })));
       // A folder Packdeck moved can be put back even when no agent found here reads it.
       if (!asked.length && (agent || !input.enabled || !copies.some((item) => item.quarantined))) {
