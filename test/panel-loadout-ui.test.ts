@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { denyRead, readsEverything } from "./deny-read.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { setup, waitForDom } from "./panel-setup.ts";
 
 test("Loadout view stays hidden behind a default-off Settings switch and renders per-agent cost, profile deltas, and workspace badges when enabled", async (t) => {
@@ -151,4 +152,81 @@ test("the matrix and the Loadout keep an agent whose folder cannot be opened and
   } finally {
     reopen();
   }
+});
+
+// Intent: Loadout view shows an Antigravity pack hook with Antigravity's tool name and marks it Duplicate
+// against run_command in Antigravity's settings, not against Bash.
+test("Loadout view Antigravity tab matches a pack's Bash hook with run_command in settings and not with Bash", async (t) => {
+  const { dir, doc, nav, requests } = await setup(t);
+  const bin = path.join(dir, "stand-in-bin");
+  writeExecutableStandIn(bin, "echo");
+  const restorePath = scopeExecutableSearch(bin);
+  t.after(restorePath);
+
+  const packDir = path.join(dir, "guard");
+  fs.mkdirSync(path.join(packDir, ".claude-plugin"), { recursive: true });
+  fs.mkdirSync(path.join(packDir, "hooks"), { recursive: true });
+  fs.writeFileSync(path.join(packDir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }), "utf8");
+  fs.writeFileSync(
+    path.join(packDir, "hooks", "hooks.json"),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo hi" }] }] } }),
+    "utf8",
+  );
+  const added = requests["packdeck.add"]({ source: packDir, folders: [] }) as { id: string };
+  const [hook] = requests["packdeck.hooks.list"]({ sourceKind: "library" }).filter((h) => h.packId === added.id);
+  assert.ok(hook?.approvalHash);
+  requests["packdeck.part.allow"]({ id: hook.id, hash: hook.approvalHash });
+  requests["packdeck.profile.create"]({ name: "Work" });
+  requests["packdeck.profile.add"]({ name: "Work", pack: added.id });
+  requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
+
+  const agyHooksPath = path.join(dir, "gemini", "hooks.json");
+  const writeAgyMatcher = (matcher: string) => {
+    fs.writeFileSync(
+      agyHooksPath,
+      JSON.stringify({ hooks: { PreToolUse: [{ matcher, hooks: [{ type: "command", command: "echo hi" }] }] } }),
+      "utf8",
+    );
+  };
+  writeAgyMatcher("run_command");
+
+  nav("settings");
+  await waitForDom(doc, "Loadout view switch renders", () => doc.querySelector('[aria-label="Loadout view"]'));
+  doc.querySelector<HTMLElement>('[aria-label="Loadout view"]')!.click();
+  await waitForDom(doc, "Loadout nav appears", () => Boolean(doc.querySelector('[data-focus-key="nav:loadout"]')));
+  nav("loadout");
+  await waitForDom(doc, "Antigravity tab appears", () => doc.querySelector('[data-testid="loadout-agent-tab:antigravity"]'));
+  doc.querySelector<HTMLButtonElement>('[data-testid="loadout-agent-tab:antigravity"]')!.click();
+  await waitForDom(doc, "Antigravity panel renders two hook rows", () =>
+    Boolean(doc.querySelector('[data-testid="loadout-agent-panel:antigravity"]')) &&
+    doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]').length === 2,
+  );
+
+  const hookRows = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]')];
+  assert.ok(doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("1 dup"));
+  const runCmdRows = hookRows();
+  const profileDupRow = runCmdRows.find((row) => row.textContent?.includes("profile:Work"));
+  const installedRunCmdRow = runCmdRows.find((row) => row.textContent?.includes("gemini/hooks.json"));
+  assert.ok(profileDupRow);
+  assert.ok(installedRunCmdRow);
+  assert.equal(profileDupRow.getAttribute("data-testid"), "loadout-entry:hook:PreToolUse (run_command) · echo");
+  assert.equal(profileDupRow.getAttribute("data-resolution"), "duplicate");
+  assert.ok(profileDupRow.textContent?.includes("gemini/hooks.json"));
+  assert.equal(installedRunCmdRow.getAttribute("data-resolution"), "active");
+
+  writeAgyMatcher("Bash");
+  doc.querySelector<HTMLButtonElement>('[aria-label="Reload loadout preview"]')!.click();
+  await waitForDom(doc, "Antigravity panel reloads with Bash settings hook", () =>
+    hookRows().some((row) => row.textContent?.includes("gemini/hooks.json") && row.getAttribute("data-testid") === "loadout-entry:hook:PreToolUse (Bash) · echo"),
+  );
+
+  assert.ok(!doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("dup"));
+  const bashRows = hookRows();
+  const profileActiveRow = bashRows.find((row) => row.textContent?.includes("profile:Work"));
+  const installedBashRow = bashRows.find((row) => row.textContent?.includes("gemini/hooks.json"));
+  assert.ok(profileActiveRow);
+  assert.ok(installedBashRow);
+  assert.equal(profileActiveRow.getAttribute("data-testid"), "loadout-entry:hook:PreToolUse (run_command) · echo");
+  assert.equal(profileActiveRow.getAttribute("data-resolution"), "active");
+  assert.equal(installedBashRow.getAttribute("data-resolution"), "active");
 });

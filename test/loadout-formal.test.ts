@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import fs from "node:fs";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
 import {
+  computeLoadout,
   computeProfileImpact,
   estimateTokens,
   resolveLoadoutEntries,
@@ -9,6 +13,10 @@ import {
   type LoadoutScope,
   type RawLoadoutEntry,
 } from "../src/loadout.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 
 // Deterministic Mulberry32 PRNG for reproducible property checks (no external dependency).
 function rng(seed: number): () => number {
@@ -355,4 +363,353 @@ test("different-content profile skill sharing a name with an installed skill sta
   assert.equal(resolved.find((e) => e.id === "prof:diff")?.resolution, "duplicate");
   assert.equal(resolved.find((e) => e.id === "prof:diff")?.activeOnSession, true);
   assert.equal(summarizeLoadoutEntries(resolved).loaded, 2);
+});
+
+// Intent: Loadout view compares a pack's hook with Antigravity's settings hooks by Antigravity's own tool names,
+// so run_command matches the pack's Bash and Bash does not.
+// Rule: for Antigravity in Loadout, while its folder can be opened, an approved pack hook from an active profile is included
+// only when Packdeck would write it for Antigravity, carries the matcher Packdeck writes for Antigravity (translated tool
+// names on PreToolUse and PostToolUse, and no matcher on SessionStart and Stop), and is marked Duplicate exactly when an
+// active hook in Antigravity's settings or an earlier approved active-profile hook shares its normalized event, command text,
+// and Antigravity matcher (treating * and no matcher alike).
+type FixtureHook = { event?: string; matcher?: string; command: string };
+
+let restoreLoadoutPath = () => {};
+
+function openLoadoutFixture(t: TestContext) {
+  const root = scratchFolder(t, "packdeck-loadout-agy-");
+  const home = path.join(root, "home");
+  const bin = path.join(root, "bin");
+  for (const name of ["echo", "sh", "node", "true"]) writeExecutableStandIn(bin, name);
+  restoreLoadoutPath();
+  const restore = scopeExecutableSearch(bin);
+  restoreLoadoutPath = () => {
+    restore();
+    restoreLoadoutPath = () => {};
+  };
+  t.after(() => restoreLoadoutPath());
+  const homes = defaultHomes(home);
+  for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(dir, { recursive: true });
+  const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, "utf8");
+  };
+  const declared = (hooks: FixtureHook[]) => {
+    const events: Record<string, unknown[]> = {};
+    for (const { event = "PreToolUse", matcher, command } of hooks) {
+      (events[event] ??= []).push({ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] });
+    }
+    return JSON.stringify({ hooks: events }, null, 2);
+  };
+  return {
+    homes,
+    plugin,
+    panel,
+    write,
+    declared,
+    add(name: string, hooks: FixtureHook[]) {
+      const pack = path.join(root, name);
+      write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name, version: "1.0.0" }));
+      write(path.join(pack, "hooks", "hooks.json"), declared(hooks));
+      panel["packdeck.add"]({ source: pack, folders: [] });
+    },
+    allowAll(skip?: (hook: { command?: string }) => boolean) {
+      for (const hook of panel["packdeck.hooks.list"]({ sourceKind: "library" })) {
+        if (skip?.(hook)) continue;
+        panel["packdeck.part.allow"]({ id: hook.id, hash: hook.approvalHash! });
+      }
+    },
+    profileOn(name = "Work") {
+      panel["packdeck.profile.create"]({ name });
+      for (const pack of new Set(panel["packdeck.hooks.list"]({ sourceKind: "library" }).map((h) => h.packId!))) {
+        panel["packdeck.profile.add"]({ name, pack });
+      }
+      panel["packdeck.profile.switch"]({ name, enabled: true });
+    },
+  };
+}
+
+test("bounded check: Antigravity Loadout carries the matcher Packdeck writes and marks a pack hook duplicate against Antigravity settings exactly when the matchers match (every one or two of 10 tools and both wildcards across 3 settings naming modes)", (t) => {
+  const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
+  // NotebookEdit has no Antigravity tool name, so Packdeck leaves every hook naming it out for Antigravity.
+  const tools = ["Bash", "Edit", "MultiEdit", "Write", "Read", "Grep", "Glob", "WebFetch", "Task", "NotebookEdit"];
+  const matchers = ["", "*", ...tools, ...tools.flatMap((first, index) => tools.slice(index + 1).map((second) => `${first}|${second}`))];
+  add("guard", matchers.map((matcher, index) => ({ matcher, command: `echo hook${index}` })));
+  allowAll();
+  profileOn();
+
+  // Derive every expected Antigravity matcher from the plugin hooks.json Packdeck wrote with empty settings.
+  const written = new Map<string, string>();
+  const rawPluginHooks = JSON.parse(fs.readFileSync(path.join(plugin, "hooks.json"), "utf8")) as Record<string, { PreToolUse: { matcher?: string; hooks: { command: string }[] }[] }>;
+  for (const [partId, entry] of Object.entries(rawPluginHooks)) {
+    const first = entry.PreToolUse[0];
+    written.set(partId, first.matcher ?? "");
+  }
+  const idByIndex = new Map<number, string>();
+  for (const record of panel["packdeck.hooks.list"]({ sourceKind: "library" })) {
+    const idx = Number(record.command!.split("hook").at(-1));
+    idByIndex.set(idx, record.id);
+  }
+  assert.equal(idByIndex.size, matchers.length);
+  const known = (matcher: string) => !matcher.includes("NotebookEdit");
+  assert.equal(written.size, matchers.filter(known).length);
+
+  const modes: Array<{
+    label: string;
+    settingsMatcher: (packMatcher: string, writtenMatcher: string | undefined) => string;
+    matches: (packMatcher: string) => boolean;
+  }> = [
+    {
+      label: "Antigravity tool names with swapped * and empty",
+      settingsMatcher: (packMatcher, writtenMatcher) => {
+        if (writtenMatcher === undefined) return packMatcher;
+        if (writtenMatcher === "") return "*";
+        if (writtenMatcher === "*") return "";
+        return writtenMatcher;
+      },
+      matches: known,
+    },
+    {
+      label: "Claude Code tool names",
+      settingsMatcher: (packMatcher) => packMatcher,
+      matches: (packMatcher) => packMatcher === "" || packMatcher === "*",
+    },
+    {
+      label: "wrong-case Antigravity tool names",
+      settingsMatcher: (packMatcher, writtenMatcher) => (writtenMatcher ?? packMatcher).toUpperCase(),
+      matches: (packMatcher) => packMatcher === "" || packMatcher === "*",
+    },
+  ];
+
+  let checked = 0;
+  for (const mode of modes) {
+    write(
+      path.join(homes.gemini, "hooks.json"),
+      declared(matchers.map((matcher, index) => ({
+        matcher: mode.settingsMatcher(matcher, written.get(idByIndex.get(index)!)),
+        command: `echo hook${index}`,
+      }))),
+    );
+    const report = computeLoadout(homes, homes.packdeck);
+    const agy = report.agents.find((agent) => agent.harness === "antigravity")!;
+    const profileHooks = agy.entries.filter((entry) => entry.kind === "hook" && entry.scope === "profile");
+    const installedHooks = agy.entries.filter((entry) => entry.kind === "hook" && entry.scope === "installed");
+
+    assert.equal(profileHooks.length, written.size, `included profile hooks (${mode.label})`);
+    assert.equal(installedHooks.length, matchers.length, `installed hooks (${mode.label})`);
+    assert.ok(installedHooks.every((entry) => entry.resolution === "active"), `installed hooks stay active (${mode.label})`);
+
+    const byPartId = new Map(profileHooks.map((entry) => [entry.id.split(":").at(-1)!, entry]));
+    let expectedDuplicates = 0;
+    for (let index = 0; index < matchers.length; index++) {
+      const packMatcher = matchers[index];
+      const partId = idByIndex.get(index)!;
+      const entry = byPartId.get(partId);
+      if (!known(packMatcher)) {
+        assert.equal(entry, undefined, `unwritten hook ${packMatcher} must be absent (${mode.label})`);
+      } else {
+        const expectedMatcher = written.get(partId)!;
+        const shouldDup = mode.matches(packMatcher);
+        if (shouldDup) expectedDuplicates++;
+        assert.ok(entry, `written hook ${packMatcher} must be present (${mode.label})`);
+        assert.equal(entry.matcher ?? "", expectedMatcher, `matcher for ${packMatcher} (${mode.label})`);
+        assert.equal(
+          entry.name,
+          `PreToolUse${expectedMatcher ? ` (${expectedMatcher})` : ""} · echo`,
+          `display name for ${packMatcher} (${mode.label})`,
+        );
+        assert.equal(
+          entry.commandSummary,
+          `PreToolUse${expectedMatcher ? ` [${expectedMatcher}]` : ""} echo`,
+          `command summary for ${packMatcher} (${mode.label})`,
+        );
+        assert.equal(entry.resolution, shouldDup ? "duplicate" : "active", `resolution for ${packMatcher} (${mode.label})`);
+        if (shouldDup) assert.match(entry.winnerReason ?? "", /gemini\/hooks\.json/);
+      }
+      checked++;
+    }
+    assert.equal(agy.totals.duplicate, expectedDuplicates, `duplicate total (${mode.label})`);
+  }
+  assert.equal(checked, 3 * (2 + 10 + 45));
+});
+
+test("bounded check: Antigravity Loadout handles grouped tool events, bare SessionStart/Stop, unwritten hooks, unapproved hooks, disabled settings groups, same-profile Bash|Bash collapse, and leaves other agents unchanged (12 hooks across 4 settings states)", (t) => {
+  const { homes, plugin, panel, write, add, allowAll, profileOn } = openLoadoutFixture(t);
+
+  type HookCase = {
+    tag: string;
+    pack: "guard" | "twin";
+    event: string;
+    matcher?: string;
+    command: string;
+    writtenForAntigravity: boolean;
+    unapproved?: true;
+    sameProfileTwin?: true;
+    claudeMatchesAntigravity: boolean;
+    settingsMatcherOnAgyPass?: string;
+  };
+  const cases: HookCase[] = [
+    { tag: "pre-bash", pack: "guard", event: "PreToolUse", matcher: "Bash", command: "echo pre-bash", writtenForAntigravity: true, claudeMatchesAntigravity: false },
+    { tag: "pre-bash-twin", pack: "twin", event: "PreToolUse", matcher: "Bash|Bash", command: "echo pre-bash", writtenForAntigravity: true, sameProfileTwin: true, claudeMatchesAntigravity: false },
+    { tag: "pre-bash-unapproved", pack: "guard", event: "PreToolUse", matcher: "Bash", command: "echo pre-unapproved", writtenForAntigravity: true, unapproved: true, claudeMatchesAntigravity: false },
+    { tag: "post-bash", pack: "guard", event: "PostToolUse", matcher: "Bash", command: "echo post-bash", writtenForAntigravity: true, claudeMatchesAntigravity: false },
+    { tag: "post-edit", pack: "guard", event: "PostToolUse", matcher: "Edit", command: "echo post-edit", writtenForAntigravity: true, claudeMatchesAntigravity: false },
+    { tag: "session-plain", pack: "guard", event: "SessionStart", command: "echo session-plain", writtenForAntigravity: true, claudeMatchesAntigravity: true },
+    { tag: "session-bash", pack: "guard", event: "SessionStart", matcher: "Bash", command: "echo session-bash", writtenForAntigravity: true, claudeMatchesAntigravity: false },
+    { tag: "stop-plain", pack: "guard", event: "Stop", command: "echo stop-plain", writtenForAntigravity: true, claudeMatchesAntigravity: true },
+    { tag: "stop-bash", pack: "guard", event: "Stop", matcher: "Bash", command: "echo stop-bash", writtenForAntigravity: true, claudeMatchesAntigravity: false },
+    { tag: "pre-notebook", pack: "guard", event: "PreToolUse", matcher: "NotebookEdit", command: "echo pre-notebook", writtenForAntigravity: false, claudeMatchesAntigravity: false },
+    { tag: "prompt-unsupported", pack: "guard", event: "UserPromptSubmit", command: "echo prompt-unsupported", writtenForAntigravity: false, claudeMatchesAntigravity: false },
+    { tag: "glob-quoted", pack: "guard", event: "PreToolUse", matcher: "Glob", command: `echo 'say "hi"'`, writtenForAntigravity: false, claudeMatchesAntigravity: false, settingsMatcherOnAgyPass: "find_by_name" },
+  ];
+
+  add("guard", cases.filter((c) => c.pack === "guard").map(({ event, matcher, command }) => ({ event, ...(matcher !== undefined ? { matcher } : {}), command })));
+  add("twin", cases.filter((c) => c.pack === "twin").map(({ event, matcher, command }) => ({ event, ...(matcher !== undefined ? { matcher } : {}), command })));
+  allowAll((hook) => hook.command?.includes("pre-unapproved") ?? false);
+
+  const idByTag = new Map<string, string>();
+  for (const record of panel["packdeck.hooks.list"]({ sourceKind: "library" })) {
+    const found = cases.find((c) => {
+      if (record.packId !== c.pack || record.rawEvent !== c.event || (record.matcher ?? "") !== (c.matcher ?? "")) return false;
+      if (c.tag === "glob-quoted") return record.command?.includes('say "hi"');
+      if (c.tag === "pre-bash-twin") return record.command?.endsWith(" pre-bash");
+      if (c.tag === "pre-bash-unapproved") return record.command?.endsWith(" pre-unapproved");
+      return record.command?.endsWith(` ${c.tag}`);
+    });
+    assert.ok(found, `could not match library hook ${record.id}`);
+    idByTag.set(found.tag, record.id);
+  }
+  assert.equal(idByTag.size, cases.length);
+
+  profileOn();
+
+  // Derive expected Antigravity event/matcher for each written approved hook from generated plugin hooks.json.
+  const written = new Map<string, { event: string; matcher: string }>();
+  const rawPluginHooks = JSON.parse(fs.readFileSync(path.join(plugin, "hooks.json"), "utf8")) as Record<string, Record<string, unknown[]>>;
+  for (const [partId, eventMap] of Object.entries(rawPluginHooks)) {
+    const [[event, entries]] = Object.entries(eventMap);
+    const first = entries[0] as { matcher?: string; hooks?: unknown[] };
+    written.set(partId, { event, matcher: Array.isArray(first.hooks) ? (first.matcher ?? "") : "" });
+  }
+  const matcherFor = (c: HookCase): string => {
+    if (c.sameProfileTwin || c.unapproved) return written.get(idByTag.get("pre-bash")!)!.matcher;
+    return written.get(idByTag.get(c.tag)!)!.matcher;
+  };
+
+  // Put Claude-form Bash hooks in Claude Code, Codex, and Grok Build settings to verify non-Antigravity agents stay unchanged.
+  const bashSettingsJson = JSON.stringify({
+    hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo pre-bash" }] }] },
+  }, null, 2);
+  write(path.join(homes.claude, "settings.json"), bashSettingsJson);
+  write(path.join(homes.codex, "hooks.json"), bashSettingsJson);
+  write(path.join(homes.grok, "config.toml"), '[[hooks.PreToolUse]]\nmatcher = "Bash"\ncommand = "echo pre-bash"\n');
+
+  const writeAgySettings = (doc: Record<string, unknown>) => {
+    write(path.join(homes.gemini, "hooks.json"), JSON.stringify(doc, null, 2));
+  };
+  const buildHooksDoc = (entries: Array<{ event: string; matcher?: string; command: string }>) => {
+    const grouped: Record<string, unknown[]> = {};
+    for (const { event, matcher, command } of entries) {
+      (grouped[event] ??= []).push(
+        matcher === undefined && (event === "SessionStart" || event === "Stop")
+          ? { type: "command", command }
+          : { ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] },
+      );
+    }
+    return { hooks: grouped };
+  };
+
+  const settingsCases = cases.filter((c) => !c.sameProfileTwin);
+  const states: Array<{
+    label: string;
+    doc: Record<string, unknown>;
+    expectedDuplicate: (c: HookCase) => boolean;
+  }> = [
+    {
+      label: "Antigravity settings names",
+      doc: buildHooksDoc(
+        settingsCases.map((c) => {
+          if (c.writtenForAntigravity) {
+            const m = matcherFor(c);
+            return { event: c.event, ...(m ? { matcher: m } : {}), command: c.command };
+          }
+          return { event: c.event, ...(c.settingsMatcherOnAgyPass ?? c.matcher ? { matcher: c.settingsMatcherOnAgyPass ?? c.matcher } : {}), command: c.command };
+        }),
+      ),
+      expectedDuplicate: (c) => c.writtenForAntigravity && !c.unapproved,
+    },
+    {
+      label: "Claude Code settings names",
+      doc: buildHooksDoc(
+        settingsCases.map((c) => ({
+          event: c.event,
+          ...(c.tag === "stop-bash" ? { matcher: "run_command" } : c.matcher !== undefined ? { matcher: c.matcher } : {}),
+          command: c.command,
+        })),
+      ),
+      expectedDuplicate: (c) => c.writtenForAntigravity && !c.unapproved && (c.claudeMatchesAntigravity || Boolean(c.sameProfileTwin)),
+    },
+    {
+      label: "empty Antigravity settings",
+      doc: { hooks: {} },
+      expectedDuplicate: (c) => Boolean(c.sameProfileTwin),
+    },
+    {
+      label: "disabled Antigravity settings group",
+      doc: {
+        "disabled-group": {
+          enabled: false,
+          PreToolUse: [{ matcher: matcherFor(cases[0]), hooks: [{ type: "command", command: "echo pre-bash" }] }],
+        },
+      },
+      expectedDuplicate: (c) => Boolean(c.sameProfileTwin),
+    },
+  ];
+
+  let checked = 0;
+  for (const state of states) {
+    writeAgySettings(state.doc);
+    const report = computeLoadout(homes, homes.packdeck);
+    const agy = report.agents.find((agent) => agent.harness === "antigravity")!;
+    const agyProfileHooks = agy.entries.filter((entry) => entry.kind === "hook" && entry.scope === "profile");
+    const byPartId = new Map(agyProfileHooks.map((entry) => [entry.id.split(":").at(-1)!, entry]));
+
+    let expectedDuplicates = 0;
+    for (const c of cases) {
+      const entry = byPartId.get(idByTag.get(c.tag)!);
+      if (!c.writtenForAntigravity) {
+        assert.equal(entry, undefined, `unwritten hook ${c.tag} must stay absent (${state.label})`);
+      } else {
+        assert.ok(entry, `written hook ${c.tag} must be present (${state.label})`);
+        assert.equal(entry.matcher ?? "", matcherFor(c), `matcher for ${c.tag} (${state.label})`);
+        const shouldDup = !c.unapproved && state.expectedDuplicate(c);
+        if (shouldDup) expectedDuplicates++;
+        const expectedRes = c.unapproved ? "needs-approval" : shouldDup ? "duplicate" : "active";
+        assert.equal(entry.resolution, expectedRes, `resolution for ${c.tag} (${state.label})`);
+        if (c.sameProfileTwin && (state.label === "empty Antigravity settings" || state.label === "disabled Antigravity settings group")) {
+          assert.match(entry.winnerReason ?? "", /profile:Work \(guard\)/, `twin duplicates earlier profile hook (${state.label})`);
+        }
+      }
+      checked++;
+    }
+    assert.equal(agy.totals.duplicate, expectedDuplicates, `duplicate total (${state.label})`);
+
+    if (state.label === "disabled Antigravity settings group") {
+      const disabledInstalled = agy.entries.filter((entry) => entry.kind === "hook" && entry.scope === "installed");
+      assert.equal(disabledInstalled.length, 1);
+      assert.equal(disabledInstalled[0].resolution, "disabled");
+      assert.equal(disabledInstalled[0].activeOnSession, false);
+    }
+
+    for (const other of ["claude", "codex", "grok"] as const) {
+      const agent = report.agents.find((a) => a.harness === other)!;
+      const bashEntry = agent.entries.find((e) => e.kind === "hook" && e.scope === "profile" && e.id.endsWith(`:${idByTag.get("pre-bash")}`));
+      assert.ok(bashEntry, `${other} must include pre-bash (${state.label})`);
+      assert.equal(bashEntry.matcher, "Bash", `${other} keeps Claude matcher (${state.label})`);
+      assert.equal(bashEntry.resolution, "duplicate", `${other} matches Bash settings hook (${state.label})`);
+    }
+  }
+  assert.equal(checked, 4 * cases.length);
 });
