@@ -249,7 +249,11 @@ export function keptPartKinds(home: string, draft: ImportDraft): string[] {
 export function runChecks(home: string, draft: ImportDraft, retained?: Retained, step?: () => void): CheckReport {
   const declared = retained ?? (draft.keepsAll ? retainedOf(home, draft, step) : undefined);
   const { files, manifests, scan } = scanDraft(home, draft, step, declared?.embedded);
-  const library = loadPacks(home).flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
+  // Exclude the pack being restored from library clash checks so recovery never warns about clashing with itself
+  // (or masks a real clash with another pack); build drafts keep checking every existing pack.
+  const library = loadPacks(home)
+    .filter((pack) => draft.keepsAll || pack.id !== draft.packId)
+    .flatMap((pack) => pack.skills.map((skill) => ({ name: skill.name, packId: pack.id })));
   // Confirm always copies the license, and copies the manifests when the source has no skills.
   const kept = draft.keepsAll
     ? new Set(listTree(files))
