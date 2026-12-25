@@ -642,8 +642,9 @@ for (const on of [false, true]) for (const how of Object.keys(LAST_LOOKS) as (ke
   if (!windows && how === "others") assert.equal(fs.readFileSync(`${awaited}:notes`, "utf8"), "Kept by hand");
 });
 
-// Intent: the same, for a second hard link (BY_HANDLE_FILE_INFORMATION link count at byte 40) given to a file of the copy on
-// Windows as Packdeck removes it: Packdeck leaves it with its access list intact and names it.
+// Intent: the same, for end-to-end refusal when a second hard link appears on a copy file on Windows before removal:
+// Packdeck leaves both names with their access list intact and names the file; the direct removeEntries test below
+// exercises Discard's byte-40 link-count check.
 for (const on of [false, true]) for (const name of ["planner", "reviewer"]) moveTest(`a file of the copy of ${name} switched ${on ? "back on" : "off"} on Windows stays and is named when it gets a second hard link as Packdeck removes it`, (t) => {
   const { live, file, planner, turn, entries } = single(t), folder = name === "planner", switchTo = folder ? planner : turn, at = folder ? live : file;
   let going: ((entry: string) => void) | undefined;
@@ -733,7 +734,8 @@ if (windows) for (const [how, why] of Object.entries(LAST_LOOKS) as [keyof typeo
 });
 
 // Intent: scenario windows-nothing-at-the-place-replaced — restored Windows access rights (SDDL including inheritance flags) for
-// both inherited and explicit DACLs, ReadOnly restoration when Mark fails at SetFileInformationByHandle, and second hard links.
+// both inherited and explicit DACLs, ReadOnly restoration when Mark fails at SetFileInformationByHandle, and Discard's byte-40
+// link-count check on a second hard link.
 if (windows) for (const acl of ["inherited", "explicit"] as const) for (const kind of ["file", "folder"] as const) for (const how of [...(Object.keys(LAST_LOOKS) as (keyof typeof LAST_LOOKS)[]), ...(kind === "file" ? ["second-link" as const] : [])]) test(`a Windows ${acl} ${kind} keeps its exact security descriptor and read-only attribute when removal stops (${how})`, (t) => {
   const root = scratchFolder(t, "packdeck-acl-"), entry = path.join(root, kind === "file" ? "object.bin" : "sub"), second = path.join(root, "second.bin");
   if (kind === "file") fs.writeFileSync(entry, "blob 27");
@@ -753,7 +755,10 @@ if (windows) for (const acl of ["inherited", "explicit"] as const) for (const ki
   if (kind === "file") assert.equal(fs.lstatSync(entry).mode & 0o200, 0);
   if (how === "second-link") {
     assert.deepEqual([stand(second), windowsAccess(second)], [kept, accessBefore]);
+    // Windows refuses to unlink a read-only hard link; clear ReadOnly to drop the extra link, then restore it for removeEntries.
+    fs.chmodSync(second, 0o666);
     fs.unlinkSync(second);
+    fs.chmodSync(entry, 0o444);
     removeEntries([{ file: entry, which: `${dev}:${ino}` }]);
     assert.equal(fs.existsSync(entry), false);
   }
