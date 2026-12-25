@@ -802,21 +802,46 @@ function resolvableSkillClashError(
   localPackMap: ReadonlyMap<string, PackRecord>,
   held: HeldNames[],
 ): string | null {
+  const packs = [...localPackMap.values()];
+  // A whole folder with no library record keeps its names without calling them gone, since only the record is missing.
+  const keptByPack = new Map<string, { name: string; folder?: string }[]>();
+  for (const skill of goneHeldNames({ name: profileName, members, on: false }, packs, held)) {
+    const list = keptByPack.get(skill.packId) ?? [];
+    list.push(localPackMap.has(skill.packId) ? { name: skill.name, folder: skill.folder } : { name: skill.name });
+    keptByPack.set(skill.packId, list);
+  }
   const skills: (Pick<SkillRecord, "name"> & { folder?: string })[] = [];
   for (const member of members) {
     if (member.kind !== undefined && member.kind !== "skill") continue;
+    const installed = isInstalledPackId(member.packId);
     const pack = localPackMap.get(member.packId);
-    if (!pack || pack.libraryOnly) continue;
-    if (!member.skillName) {
-      skills.push(...pack.skills);
+    // An added Agent's folder marked libraryOnly still lists the safe skills it can read.
+    const readablePack = pack && (!pack.libraryOnly || Boolean(pack.manifestHome)) ? pack : undefined;
+    if (member.skillName === undefined) {
+      if (readablePack) skills.push(...readablePack.skills);
+      // Emit kept names where the profile's whole folder sits so clash messages name the profile's existing spelling first.
+      if (installed) {
+        const kept = keptByPack.get(member.packId);
+        if (kept) {
+          skills.push(...kept);
+          keptByPack.delete(member.packId);
+        }
+      }
       continue;
     }
-    const matches = pack.skills.filter(
-      (skill) => skill.name === member.skillName && (!member.relativePath || (skill.relativePath ?? "").replace(/\\/g, "/") === member.relativePath),
-    );
-    if (matches.length > 0) skills.push(matches[0]);
+    if (readablePack) {
+      const memberRel = member.relativePath?.replace(/\\/g, "/");
+      const matches = readablePack.skills.filter(
+        (skill) => skill.name === member.skillName && (!memberRel || (skill.relativePath ?? "").replace(/\\/g, "/") === memberRel),
+      );
+      if (matches.length > 0) {
+        skills.push(matches[0]);
+        continue;
+      }
+    }
+    // An installed skill the profile names keeps its name while it is gone, its folder is unavailable or its record is lost.
+    if (installed) skills.push({ name: member.skillName });
   }
-  skills.push(...goneHeldNames({ name: profileName, members, on: false }, [...localPackMap.values()], held));
   try {
     assertUniqueNames(skills, profileName);
     return null;
