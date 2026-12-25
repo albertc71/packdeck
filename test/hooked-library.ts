@@ -142,9 +142,12 @@ export function hookedLibrary(t: TestContext) {
         });
     const write = () => withPluginWrites(homes.packdeck, () => {
       const next = at("next-plugin"), nextLedger = at("next-ledger.json");
-      fs.cpSync(plugin, next, { recursive: true });
-      replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
-      // Halfway tests rollback (live ledger emptied, backup holds Stop); committed tests cleanup (live ledger adds PreToolUse).
+      if (halfway) {
+        fs.cpSync(plugin, next, { recursive: true });
+        replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
+      }
+      // Halfway tests rollback (live ledger emptied, backup holds Stop); committed keeps pd-daily's published custody record
+      // intact while committing PreToolUse alongside Stop so recovery rebuilds pd-daily without Stop.
       const saved = JSON.parse(fs.readFileSync(ledger, "utf8")) as { version: number; approvals: Record<string, unknown>[] };
       const pre = part("PreToolUse");
       const approvals = halfway ? [] : [...saved.approvals, { ...saved.approvals[0], id: pre.id, key: "PreToolUse:0:0", hash: pre.hash }];
