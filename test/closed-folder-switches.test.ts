@@ -754,9 +754,11 @@ test("a switch names no closed folder of subagents for what it never looks in", 
   });
 });
 
-// Two library packs in a profile each, both off, and every file before Packdeck writes one.
+// Two library packs in a profile each, both off, and every file before Packdeck writes one. Restore gives the list in
+// Grok Build's settings back byte for byte only while the record keeps its entries in the order Packdeck wrote them.
 function profilesOff(t: TestContext) {
-  const { home, engine, skill, snapshot } = agentFolders(t);
+  const { home, engine, write, skill, snapshot } = agentFolders(t);
+  write(".grok/config.toml", "[plugins]\nenabled = [\n  'notes' # used every day\n]\n");
   skill("team/skills/sprint-notes", "Writes the notes of a sprint");
   skill("bugs/skills/triage", "Sorts new bugs by area");
   for (const [profile, pack] of [["Daily", "team"], ["Release", "bugs"]]) {
