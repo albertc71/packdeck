@@ -11,7 +11,7 @@ import { checkWriteRoute, replacePluginPath, withPluginWrites } from "./plugin-w
 import { reviewInstalledServerLaunch } from "./plugin-parts.ts";
 import { packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { formatTomlKey, tomlMcpNameTaken, tomlMcpServerDefinition, tomlStatements } from "./toml-edit.ts";
-import { atomicWrite } from "./transaction.ts";
+import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 
 const JOURNAL = "translated-mcp.json";
 const SETTINGS_LIMIT = 2 * 1024 * 1024;
@@ -327,7 +327,7 @@ function publish(before: Snapshot, next: string | null, options: Options): void 
   options.beforeWrite?.(before.file);
   check();
   if (next === null) replacePluginPath(before.file, undefined, { expected: `f:${before.sha256}`, confirm: check });
-  else atomicWrite(before.file, next, check, () => checkWriteRoute(before.file), process.platform === "win32" ? undefined : before.stat ? Number(before.stat.mode & 0o777n) : 0o600);
+  else atomicWriteSettings(before.file, next, { confirm: check, checkFolder: () => checkWriteRoute(before.file), createMode: process.platform === "win32" ? undefined : 0o600 });
 }
 
 export function applyMcpTranslation(bytes: Buffer, approved: string, options: Options) {
