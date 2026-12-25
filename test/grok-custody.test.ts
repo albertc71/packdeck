@@ -182,15 +182,11 @@ function events(t: TestContext, config: string): string[] {
   const seen: string[] = [];
   const tag = (place: fs.PathLike) => path.basename(String(place)).replace(/.packdeck-[0-9a-f]+/, ".packdeck-TAG");
   const renameSync = fs.renameSync;
-  const writeFileSync = fs.writeFileSync;
   const rmSync = fs.rmSync;
   t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
     if (String(from).includes(".packdeck-") || String(to).includes(".packdeck-")) seen.push(`move ${tag(from)} -> ${tag(to)}`);
+    if (path.resolve(String(to)) === path.resolve(config)) seen.push("write Grok settings");
     return renameSync(from, to);
-  });
-  t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-    if (path.resolve(String(file)) === path.resolve(config)) seen.push("write Grok settings");
-    return (writeFileSync as (...args: unknown[]) => void)(file, ...rest);
   });
   t.mock.method(fs, "rmSync", (place: fs.PathLike, ...rest: unknown[]) => {
     if (String(place).endsWith(".old")) seen.push(`delete ${tag(place)}`);
@@ -594,13 +590,13 @@ function runOrder(t: TestContext, order: Step[], trace?: string[]): number {
     const grok = () => ({ settings: fs.readFileSync(file, "utf8"), folders: folders(), record: state().grokPlugins ?? {}, journal: book()?.entries ?? [] });
     // Refuses a write that is really attempted, once: a switch that leaves the settings as they are meets no refusal.
     let refuse = false;
-    const writeFileSync = fs.writeFileSync;
-    const writer = t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
-      if (refuse && path.resolve(String(target)) === path.resolve(file)) {
+    const renameSync = fs.renameSync;
+    const writer = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      if (refuse && path.resolve(String(to)) === path.resolve(file)) {
         refuse = false;
         throw new Error("settings write refused");
       }
-      return (writeFileSync as (...args: unknown[]) => void)(target, ...rest);
+      return renameSync(from, to);
     });
     const seen = trace ? events(t, file) : [];
     for (const [at, step] of order.entries()) {

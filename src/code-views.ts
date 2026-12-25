@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
-import { atomicWrite, LOCK_WARNING, withLibraryLock, withWriteLock } from "./transaction.ts";
+import { atomicWrite, atomicWriteSettings, LOCK_WARNING, withLibraryLock, withWriteLock } from "./transaction.ts";
 import { pluginRecoveryPending } from "./plugin-writes.ts";
 import { applyFileSet, loadPlugins } from "./plugins.ts";
 import { affected, assertHarnessOn, bindHarness, harnessSkills, readRecords, readSettings, RECORD_FILE, recordText, switchEntry, switchRecord, templates, type Binding, type Template } from "./harness-switch.ts";
@@ -267,7 +267,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
             const record = path.join(home, RECORD_FILE);
             const set = applyFileSet(home, `Switch ${row.name} ${enabled ? "on" : "off"} for ${binding.name} in ${binding.file}`, [record, binding.file], () => {
               atomicWrite(record, recordText([...records, switchRecord(binding, row.name, enabled, settings.text, next)]));
-              atomicWrite(binding.file, next, unchanged);
+              atomicWriteSettings(binding.file, next, { confirm: unchanged });
             });
             return { set, skill: row.name, agent: binding.name, enabled, reload: binding.reload };
           }, released, undefined, () => {
