@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { packDir } from "./paths.ts";
 import { removeTree } from "./remove-tree.ts";
+import { bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, type PackSlotBinding } from "./pack-recovery.ts";
 import { checkPackSlot, describePack, ensureHome, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { PackRecord } from "./types.ts";
@@ -170,7 +171,13 @@ export function addBuiltinPack(home: string, id: string): PackRecord & { updated
   ensureHome(home);
   const version = builtinVersion(files);
   const existing = loadPacks(home).find((pack) => pack.id === id);
-  if (existing && existing.version === version && existing.source === BUILTIN_SOURCE) return existing;
+  let restoreBinding: PackSlotBinding | null = null;
+  if (existing && existing.version === version && existing.source === BUILTIN_SOURCE) {
+    const state = inspectCopyFiles(home, existing);
+    if (state.kind === "present") return existing;
+    if (state.kind !== "gone") throw copyFilesProblem(existing.id, state);
+    restoreBinding = bindLostCopySlot(home, existing);
+  }
   const target = packDir(home, id);
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".builtin-"));
   let retired: string | null = null;
@@ -189,6 +196,10 @@ export function addBuiltinPack(home: string, id: string): PackRecord & { updated
       version,
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
+    if (restoreBinding) {
+      commitRecoveredPack(home, id, temporary, restoreBinding);
+      return { ...pack, updated: true };
+    }
     // Last before the library changes. The copy found above was read past any linked library or pack folder, so a
     // link there, made before the command or while the new copy was staged, is refused before anything moves.
     checkPackSlot(home, id);
