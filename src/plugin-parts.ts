@@ -165,6 +165,8 @@ const PART_KINDS: readonly PartKind[] = ["command", "agent", "hook", "server"];
 // linked folder inside or leading to one. kinds are the parts a plugin can lose with it. error is the system's own, or
 // for a file or folder Packdeck does not use, the reason in words. The words hold no path outside the pack.
 export type UnreadConfig = { place: string; is: "config" | "manifest" | "folder" | "part-folder"; kinds: readonly PartKind[]; error: unknown };
+// Those that may take a hook or tool server with them.
+export type UnreadSettings = UnreadConfig & { is: Exclude<UnreadConfig["is"], "part-folder"> };
 
 export const PART_WORDS: Record<PartKind, string> = { command: "command", agent: "subagent", hook: "hook", server: "tool server" };
 const wordList = new Intl.ListFormat("en-GB");
@@ -177,7 +179,7 @@ export function lostWith({ place, is, kinds }: Pick<UnreadConfig, "place" | "is"
 export const couldNotRead = ({ place, error }: Pick<UnreadConfig, "place" | "error">): string => `could not read ${place} (${(error as NodeJS.ErrnoException).code ?? String(error)})`;
 
 // The files among these that may hold parts of the kinds wanted, each with those kinds alone.
-export const unreadFor = (configs: readonly UnreadConfig[], wanted: (kind: PartKind) => boolean): UnreadConfig[] =>
+export const unreadFor = <T extends UnreadConfig>(configs: readonly T[], wanted: (kind: PartKind) => boolean): T[] =>
   configs.map((found) => ({ ...found, kinds: found.kinds.filter(wanted) })).filter(({ kinds }) => kinds.length > 0);
 
 // Whether an entry in unreadConfigs may hold a picked library member of this kind. A command's libraryCommandId names
@@ -198,8 +200,8 @@ export function unreadMayHold(found: UnreadConfig, kind: PartKind, packId: strin
 
 // One entry for each place: one file can declare both hooks and tool servers, one linked folder can be declared for both
 // commands and subagents, and one closed folder can hide several files.
-export function onePerPlace(configs: readonly UnreadConfig[]): UnreadConfig[] {
-  const byPlace = new Map<string, UnreadConfig>();
+export function onePerPlace<T extends UnreadConfig>(configs: readonly T[]): T[] {
+  const byPlace = new Map<string, T>();
   for (const found of configs) {
     const prior = byPlace.get(found.place);
     const kinds = prior?.kinds ?? [];
@@ -1457,7 +1459,7 @@ export function unsearchedHides(folder: string, root: string, config: string): b
   return within(at, folder) || within(path.posix.join(at, posix(config)), folder) || MANIFEST_FOLDERS.some((name) => folder === path.posix.join(at, name));
 }
 
-export type UnreadConfigScope = Pick<UnreadConfig, "place" | "is" | "kinds">;
+export type UnreadConfigScope = Pick<UnreadSettings, "place" | "is" | "kinds">;
 
 function manifestRoot(place: string): string {
   const dir = path.posix.dirname(posix(place));

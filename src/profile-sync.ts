@@ -5,7 +5,7 @@ import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
-import { canonical, couldNotRead, lostWith, namedFilesDigests, onePerPlace, packParts, readUnderAnyManifest, unreadConfigHides, unreadFor, unreadManifestAdds, unsearchedFolders, unsearchedHides, within, type ExecPart, type PartKind, type TextPart, type UnreadConfig } from "./plugin-parts.ts";
+import { canonical, couldNotRead, lostWith, namedFilesDigests, onePerPlace, packParts, readUnderAnyManifest, unreadConfigHides, unreadFor, unreadManifestAdds, unsearchedFolders, unsearchedHides, within, type ExecPart, type PartKind, type TextPart, type UnreadConfig, type UnreadSettings } from "./plugin-parts.ts";
 import { frontmatter } from "./skills.ts";
 import {
   PackdeckError,
@@ -522,7 +522,7 @@ interface PackPartsRead {
   texts: Array<{ root: string; part: TextPart }>;
   unsearched: string[];
   // Every unreadable file or closed folder that may declare one of the pack's parts, front matter files included.
-  unreadConfigs: UnreadConfig[];
+  unreadConfigs: UnreadSettings[];
 }
 
 // Export reads parts under the default rules, so a bundle never depends on this computer's package-runner setting;
@@ -542,7 +542,9 @@ function safePackParts(home: string, pack: PackRecord, allowPackageRunners = fal
         return [...group.commands, ...group.agents].map((part) => ({ root, part }));
       }),
       unsearched: read.unsearched,
-      unreadConfigs: onePerPlace([...read.unreadConfigs, ...unreadTexts]),
+      // A linked commands or agents folder holds slash commands and subagents, not settings, so a bundle does not carry it
+      // and an import still calls one picked from it missing.
+      unreadConfigs: onePerPlace([...read.unreadConfigs, ...unreadTexts].filter((found): found is UnreadSettings => found.is !== "part-folder")),
     };
   } catch {
     return { parts: [], texts: [], unsearched: [], unreadConfigs: [] };
@@ -920,7 +922,7 @@ const UNREAD_KINDS: readonly PortableUnreadKind[] = ["hook", "server"];
 
 // OS read errors inside a folder already recorded in unsearched are explained by that folder's own notice, so keeping
 // them out of unread avoids reporting one closed folder twice.
-function unreadOutsideUnsearched(configs: readonly UnreadConfig[], unsearched: readonly string[]): UnreadConfig[] {
+function unreadOutsideUnsearched(configs: readonly UnreadSettings[], unsearched: readonly string[]): UnreadSettings[] {
   return configs.filter((found) => !(typeof found.error !== "string" && unsearched.some((folder) => within(found.place, folder))));
 }
 
@@ -951,7 +953,7 @@ function sortUnread(entries: readonly PortableUnreadConfig[]): PortableUnreadCon
 }
 
 function toPortableUnread(
-  configs: readonly UnreadConfig[],
+  configs: readonly UnreadSettings[],
   unsearched: readonly string[],
   machinePaths: readonly string[],
 ): PortableUnreadConfig[] {
@@ -1807,12 +1809,12 @@ function computeImportPreview(
     const hiders = (folders: readonly string[] | undefined, part: { root: string; config: string }) =>
       (folders ?? []).filter((folder) => folder === UNSHARED_FOLDER || unsearchedHides(folder, part.root, part.config));
     type Shape = { kind: ExecPart["kind"]; root: string; config: string; embedded?: true };
-    const unreadHiders = (configs: readonly UnreadConfig[], part: Shape) =>
+    const unreadHiders = (configs: readonly UnreadSettings[], part: Shape) =>
       configs.filter((found) =>
         found.kinds.includes(part.kind) &&
         (found.place === UNSHARED_FILE || found.place === UNSHARED_FOLDER || unreadConfigHides(found, part.kind, part.root, part.config)));
     // The manifests that the side listing a part could not read, when the part may be listed only because of that.
-    const unreadAdders = (configs: readonly UnreadConfig[], part: Shape) =>
+    const unreadAdders = (configs: readonly UnreadSettings[], part: Shape) =>
       configs.filter((found) =>
         found.is === "manifest" && found.place === UNSHARED_FILE
           ? found.kinds.includes(part.kind) && (part.embedded === true || !readUnderAnyManifest(part.config, false))
