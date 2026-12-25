@@ -79,22 +79,26 @@ export function Sheet({ title, description, onClose, busy, wide, children, testI
   )
 }
 
-// Where the keyboard goes once a menu has closed: into the form or question the menu opened, or else back to the menu's
-// button. The menu asks for a place while it closes, before some forms are drawn, and a place named then takes the
-// keyboard from the form after it, so what is typed next would reach no field. So the menu is given none, and this
-// decides once the form is there.
+// Where the keyboard goes once something is chosen from a menu: into the form or question the menu opened, or else back
+// to the menu's button. The library puts the keyboard back on the pressed item after the form has taken it, and keeps it
+// there until the menu has faded out, so what is typed meanwhile would reach no field. onOpenChange therefore hands it
+// back in the same press. finalFocus is asked when the menu is gone, for a form drawn later; a place named there would
+// take the keyboard from the form after it, so it names none.
 export function useMenuFocus() {
   const trigger = React.useRef<HTMLButtonElement>(null)
+  const toForm = React.useCallback(() => {
+    const dialog = [...document.querySelectorAll<HTMLElement>("[role=dialog]")].at(-1)
+    if (dialog && !dialog.contains(document.activeElement)) (dialog.querySelector<HTMLElement>("input:enabled, textarea:enabled, button:enabled") ?? dialog).focus()
+    return Boolean(dialog)
+  }, [])
+  const onOpenChange = React.useCallback((open: boolean) => { if (!open) queueMicrotask(toForm) }, [toForm])
   const finalFocus = React.useCallback(() => {
     setTimeout(() => {
-      const now = document.activeElement
-      const dialog = [...document.querySelectorAll<HTMLElement>("[role=dialog]")].at(-1)
-      if (dialog) { if (!dialog.contains(now)) (dialog.querySelector<HTMLElement>("input:enabled, textarea:enabled, button:enabled") ?? dialog).focus() }
-      else if (!now || now === document.body) trigger.current?.focus()
+      if (!toForm() && (!document.activeElement || document.activeElement === document.body)) trigger.current?.focus()
     })
     return false
-  }, [])
-  return { trigger, finalFocus }
+  }, [toForm])
+  return { trigger, onOpenChange, finalFocus }
 }
 
 export const SheetEnd = ({ children }: { children: React.ReactNode }) => <div className="mt-5 flex flex-wrap justify-end gap-2">{children}</div>

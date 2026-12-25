@@ -638,3 +638,37 @@ test("a form opened from a menu keeps the keyboard in its field once the menu ha
   await until("the menu closes with nothing chosen", () => !doc.querySelector('[role="menu"]'));
   await until("the keyboard is back at the menu's button", () => doc.activeElement === more);
 });
+
+// The live check of the new Home gives the intent: a name typed as soon as New profile was chosen reached no field.
+test("a form opened from a menu has the keyboard at once, while the menu is still fading out", async (t) => {
+  const { doc, requests, refresh, until } = await setup(t);
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  refresh();
+  await until("Home is drawn", () => doc.querySelector('[data-focus-key="home-new"]'));
+  // jsdom runs no animations, so the menu's fade is held open here until the keyboard has been read.
+  const view = doc.defaultView!;
+  let fade: Promise<void>;
+  Object.assign(view.Element.prototype, {
+    getAnimations(this: Element) {
+      return this.matches('[role="menu"][data-closed]') ? [{ playState: "running", effect: { getTiming: () => ({ duration: 100, iterations: 1 }) }, finished: fade }] : [];
+    },
+  });
+  const atOnce = async (menu: string, choice: string, field: string) => {
+    let faded = () => {};
+    fade = new Promise((done) => { faded = done; });
+    await chooseMenu(doc, menu, choice);
+    const at = doc.activeElement === doc.querySelector(field) ? field : doc.activeElement?.textContent;
+    const fading = Boolean(doc.querySelector('[role="menu"][data-closed]'));
+    faded();
+    await until(`the menu closes behind ${choice}`, () => !doc.querySelector('[role="menu"]'));
+    doc.querySelector(field)!.dispatchEvent(new view.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await until(`${choice} closes`, () => !doc.querySelector(field));
+    return { choice, at, fading };
+  };
+  const [rename, copy] = ['[aria-label="New profile name"]', '[aria-label="Name of copy"]'];
+  assert.deepEqual([await atOnce("New", "New profile", "#input-name"), await atOnce("New", "Add a link or folder", "#input-source")],
+    [{ choice: "New profile", at: "#input-name", fading: true }, { choice: "Add a link or folder", at: "#input-source", fading: true }]);
+  await openProfile(doc, "Daily");
+  assert.deepEqual([await atOnce("More for this profile", "Rename", rename), await atOnce("More for this profile", "Duplicate", copy)],
+    [{ choice: "Rename", at: rename, fading: true }, { choice: "Duplicate", at: copy, fading: true }]);
+});
