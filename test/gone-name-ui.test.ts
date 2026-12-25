@@ -7,7 +7,7 @@ import test from 'node:test';
 import { openProfile, setup } from './panel-setup.ts';
 
 test("A profile's page names a skill gone from a folder held whole, and removing it there lets its name go", async t => {
-  const { dir, service, doc, button, nav, tick, until } = await setup(t, undefined, dir => {
+  const { dir, service, doc, refresh, until } = await setup(t, undefined, dir => {
     const claude = path.join(dir, 'claude', 'skills');
     for (const name of ['release-notes', 'sql-tuning']) {
       fs.mkdirSync(path.join(claude, name), { recursive: true });
@@ -26,10 +26,7 @@ test("A profile's page names a skill gone from a folder held whole, and removing
   service.scan();
 
   const idle = () => doc.querySelector('#app[aria-busy=false]');
-  nav('skills');
-  await until('Refresh is shown in the Library', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Refresh'));
-  button('Refresh').click();
-  await tick();
+  await refresh();
   await until('the refresh finishes', idle);
   await openProfile(doc, 'Daily');
   const remove = () => doc.querySelector<HTMLButtonElement>('button[aria-label="Remove release-notes from Daily"]');
