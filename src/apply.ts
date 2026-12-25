@@ -2975,7 +2975,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
       for (const harness of COPY_HARNESSES) if (!had.has(harness)) omitFor(skill, harness);
     }
     if (group.length > 1) {
-      // Two copies ending up in the same folder root would fail createFile with EEXIST and abort withdrawal.
+      // Of two copies in one folder root the writer keeps the first, which need not be the one published.
       const claimedRoots = new Set<string>();
       for (const skill of group) {
         const omitted = omitSkills.get(path.resolve(skill.directory));
