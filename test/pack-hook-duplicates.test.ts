@@ -450,6 +450,27 @@ test("a settings hook keeps its id for each spelling of its program, its words a
   assert.deepEqual(list("installed").map((hook) => hook.id), ["240c6a28", "85d16425", "b6eb86ee", "b6eb86ee:1"].map((hash) => `claude:settings.json:PreToolUse:${hash}`));
 });
 
+// Intent: as above. These were read with the version that still split the joined command, with no file at the cut path.
+test("a settings hook written with separate arguments keeps its id, also when its script or a file at the path cut at its space changes", (t) => {
+  const { homes, list } = open(t);
+  const known: [args: string[], hash: string][] = [
+    [["my checks/guard.mjs"], "e5ec5614"],
+    [["my checks/guard.mjs", "--strict"], "ed92aee0"],
+    [["checks/guard.mjs", "my rules.txt"], "a30228d8"],
+    [["checks/guard.mjs", 'say "two words"'], "64902018"],
+  ];
+  const script = path.join(homes.claude, "my checks", "guard.mjs");
+  for (const file of [script, path.join(homes.claude, "checks", "guard.mjs")]) write(file, "process.exit(0);\n");
+  write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: known.map(([args], index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command: "/usr/bin/node", args }] })) } }));
+  const ids = () => list("installed").map((hook) => hook.id);
+  const saved = known.map(([, hash]) => `claude:settings.json:PreToolUse:${hash}`);
+  assert.deepEqual(ids(), saved);
+  write(path.join(homes.claude, "my"), "other\n");
+  assert.deepEqual(ids(), saved, "with a file at the cut path");
+  write(script, "edited\n");
+  assert.deepEqual(ids(), saved, "with the script edited");
+});
+
 test("a hook a pack's skill declares runs twice for Claude Code alone, and only while the plugin gives Claude Code that skill", (t) => {
   const { homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
   const skill = "---\nname: ship\ndescription: Ships a release.\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: echo hi\n---\nShip it.\n";
