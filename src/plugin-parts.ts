@@ -35,7 +35,9 @@ function canonicalRoot(token: string): string {
   return relative === null || relative === "." ? token : `${token.slice(0, at)}${ROOT_MARK}/${relative}`;
 }
 
-export const MANIFESTS = [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"];
+// The first one that can be read says what a plugin holds, so a new agent's manifest goes last: a pack that also has one
+// of the others is then read as it was before.
+export const MANIFESTS = [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json", ".grok-plugin/plugin.json"];
 // Every hook and tool server of one plugin root together brings at most this much from the pack.
 export const SUPPORT_LIMITS = { files: 1000, bytes: 20 * 1024 * 1024 };
 // A copy of a generated plugin is read up to this much: a pack's own files are imported under the same limits.

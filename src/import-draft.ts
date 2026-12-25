@@ -322,7 +322,7 @@ function findManifests(root: string, selected: string, totals?: SourceTotals): s
   let current = selected;
   while (current !== root) {
     current = path.dirname(current);
-    for (const relative of ["plugin.json", ".claude-plugin/plugin.json", ".cursor-plugin/plugin.json", ".codex-plugin/plugin.json"]) {
+    for (const relative of MANIFESTS) {
       const file = path.join(current, relative);
       if (fs.existsSync(file) && fs.statSync(file).isFile()) found.push(path.relative(root, file));
     }
@@ -1287,7 +1287,7 @@ export function reviewFilesOfImport(home: string, id: string) {
 // convention, whether or not the checks found a manifest: licenses, plugin manifests, tool server settings, and
 // commands, subagents and hooks. A plugin folder such as .claude-plugin belongs to its plugin wherever it sits.
 const SOURCE_PART = /^(?:(?:licen[cs]e|copying|notice)(?:[.-][^/]*)?|plugin\.json|\.mcp\.json|\.lsp\.json)$|^(?:commands|agents|hooks)\//i;
-const PLUGIN_FOLDER = /(?:^|\/)\.(?:claude|codex|cursor)-plugin(?:\/|$)/i;
+const PLUGIN_FOLDER = /(?:^|\/)\.(?:claude|codex|cursor|grok)-plugin(?:\/|$)/i;
 
 // True when the file sits in a chosen skill's folder and is not a plugin part; a file of a nested skill belongs to
 // that nested skill only. parts are the files the checks read as plugin parts (partFilesOf), wherever they sit; the
@@ -1323,7 +1323,9 @@ export function studioOwnership(root: string, boundary: string, pack?: StudioSou
   let remaining = 128 * 1024;
   const config = (file: string) => {
     if (seen.has(file)) return;
-    if (seen.size >= 2048) throw refused;
+    // Every folder passed is asked for each manifest, so the limit grows with their list: a pack does not stop fitting
+    // because Packdeck learned another agent's manifest.
+    if (seen.size >= 512 * MANIFESTS.length) throw refused;
     const stat = routeLeaf(file, boundary);
     seen.set(file, stat);
     if (!stat && missingPlainly(file, boundary)) return;
