@@ -377,6 +377,7 @@ test("scanNativePlugins handles empty home, IPC parity, and CLI parity without i
       PACKDECK_GROK_HOME: homes.grok,
       PACKDECK_GEMINI_HOME: homes.gemini,
       HOME: seededRoot,
+      USERPROFILE: seededRoot,
     },
   });
   assert.equal(res.status, 0, res.stderr);
@@ -766,6 +767,7 @@ test("closed plugin folders are named across all four agents, permission modes, 
         env: {
           ...stripAgentEnv(),
           HOME: root,
+          USERPROFILE: root,
           PACKDECK_HOME: homes.packdeck,
           PACKDECK_CLAUDE_HOME: homes.claude,
           PACKDECK_CODEX_HOME: homes.codex,
@@ -827,6 +829,7 @@ test("closed plugin folders are named across all four agents, permission modes, 
         env: {
           ...stripAgentEnv(),
           HOME: root,
+          USERPROFILE: root,
           PACKDECK_HOME: homes.packdeck,
           PACKDECK_CLAUDE_HOME: homes.claude,
           PACKDECK_CODEX_HOME: homes.codex,
