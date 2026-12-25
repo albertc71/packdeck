@@ -465,8 +465,19 @@ test("built-in packs and 0-skill plugin packs restore lost files, concurrent bui
     engine.add(cmdPack);
     assert.match(fs.readFileSync(path.join(cmdFiles, "commands", "deploy.md"), "utf8"), /Run deploy\./);
   }
+  // Deleting deploy.md while keeping .claude-plugin/plugin.json and an empty commands/ folder refuses plainly.
   fs.rmSync(cmdFiles, { recursive: true });
-  for (const entry of fs.readdirSync(cmdPack)) fs.rmSync(path.join(cmdPack, entry), { recursive: true });
+  fs.unlinkSync(path.join(cmdPack, "commands", "deploy.md"));
+  assert.throws(() => engine.add(cmdPack), /no longer holds any verifiable commands/i);
+  assert.equal(fs.existsSync(cmdFiles), false);
+
+  // Removing .claude-plugin so only an empty commands/ subdirectory remains also refuses plainly (not only an empty root).
+  fs.rmSync(path.join(cmdPack, ".claude-plugin"), { recursive: true });
+  assert.throws(() => engine.add(cmdPack), /cannot be restored because the source has no files to put back/i);
+  assert.equal(fs.existsSync(cmdFiles), false);
+
+  // Removing commands/ as well (empty root) also refuses plainly.
+  fs.rmSync(path.join(cmdPack, "commands"), { recursive: true });
   assert.throws(() => engine.add(cmdPack), /cannot be restored because the source has no files to put back/i);
   assert.equal(fs.existsSync(cmdFiles), false);
 
@@ -721,7 +732,139 @@ test("refuses linked, non-file or unreadable entries without following or hangin
     assert.deepEqual(loadPacks(aliasHomes.packdeck).map((p) => p.id), ["handbook"], "redirected source creates no new pack");
   }
 
-  // 8. Files reappearing between stage/validate and confirm are not overwritten.
+  // 8. A pack.json that changes between classification and slot binding is never replaced from the stale decision.
+  {
+    const bindBase = fs.realpathSync(scratchFolder(t, "packdeck-bind-race-"));
+    const bindHomes = defaultHomes(bindBase);
+    const bindEngine = openEngine({ home: bindHomes.packdeck, homes: bindHomes, allowRoots: [bindBase, root], registerWithCli: false });
+    bindEngine.add(source);
+    const slot = packDir(bindHomes.packdeck, "handbook");
+    const recordPath = path.join(slot, "pack.json");
+    fs.rmSync(packFilesRoot(bindHomes.packdeck, "handbook"), { recursive: true });
+    const replacementRecord = JSON.stringify({
+      ...JSON.parse(fs.readFileSync(recordPath, "utf8")),
+      source: path.join(bindBase, "other-source", "handbook"),
+    }, null, 2) + "\n";
+
+    // Mutate pack.json right after inspectCopyFiles's readdirSync(slot) and before bindLostCopySlot reads pack.json.
+    const realReaddir = fs.readdirSync;
+    let mutated = false;
+    t.mock.method(fs, "readdirSync", function (this: unknown, dir: fs.PathLike, ...rest: unknown[]) {
+      const result = (realReaddir as (...a: unknown[]) => unknown).call(this, dir, ...rest);
+      if (!mutated && path.resolve(String(dir)) === path.resolve(slot)) {
+        mutated = true;
+        fs.writeFileSync(recordPath, replacementRecord);
+      }
+      return result;
+    });
+    assert.throws(() => bindEngine.add(source), /changed before Packdeck could restore it/);
+    t.mock.restoreAll();
+    assert.equal(mutated, true);
+    assert.equal(fs.readFileSync(recordPath, "utf8"), replacementRecord, "changed pack.json stays untouched");
+    assert.equal(fs.existsSync(packFilesRoot(bindHomes.packdeck, "handbook")), false);
+  }
+
+  // 9. A newly created empty directory occupying the vacated slot after parking is never overwritten by rename.
+  {
+    const occBase = fs.realpathSync(scratchFolder(t, "packdeck-occupied-slot-"));
+    const occHomes = defaultHomes(occBase);
+    const occEngine = openEngine({ home: occHomes.packdeck, homes: occHomes, allowRoots: [occBase, root], registerWithCli: false });
+    occEngine.add(source);
+    const slot = packDir(occHomes.packdeck, "handbook");
+    fs.rmSync(packFilesRoot(occHomes.packdeck, "handbook"), { recursive: true });
+    const older = contents(slot);
+
+    const realRename = fs.renameSync;
+    let occupied = false;
+    t.mock.method(fs, "renameSync", function (this: unknown, from: fs.PathLike, to: fs.PathLike) {
+      const res = realRename.call(this, from, to);
+      if (!occupied && path.resolve(String(from)) === path.resolve(slot)) {
+        occupied = true;
+        fs.mkdirSync(slot);
+      }
+      return res;
+    });
+    assert.throws(() => occEngine.add(source), /changed while Packdeck replaced it/);
+    t.mock.restoreAll();
+    assert.equal(occupied, true);
+    assert.deepEqual(fs.readdirSync(slot), [], "newly created empty directory in vacated slot was not overwritten");
+    assert.equal(fs.existsSync(path.join(occHomes.packdeck, ".plugin-write.json")), true, "recovery journal kept older pack.json");
+    fs.rmdirSync(slot);
+    recoverPluginWrites(occHomes.packdeck);
+    assert.deepEqual(contents(slot), older, "recovery restored older pack.json once occupied slot was cleared");
+  }
+
+  // 10. Distinct case-only-differing folders stay distinct (no blind whole-path case folding), while genuine aliases match.
+  {
+    const caseBase = fs.realpathSync(scratchFolder(t, "packdeck-case-identity-"));
+    const caseParent = path.join(caseBase, "parent");
+    const upper = path.join(caseParent, "Handbook");
+    const lower = path.join(caseParent, "handbook");
+    writeSkill(path.join(upper, "skills", "api-design"), "api-design", "Capital Handbook.");
+    writeSkill(path.join(lower, "skills", "api-design"), "api-design", "Lowercase handbook.");
+    const caseHomes = defaultHomes(caseBase);
+    const caseEngine = openEngine({ home: caseHomes.packdeck, homes: caseHomes, allowRoots: [caseBase], registerWithCli: false });
+    const upperPack = caseEngine.add(upper);
+    const upperFiles = packFilesRoot(caseHomes.packdeck, upperPack.id);
+    fs.rmSync(upperFiles, { recursive: true });
+
+    // Only assert distinct folders when the host volume actually created two distinct directories (case-sensitive).
+    if (fs.lstatSync(upper, { bigint: true }).ino !== fs.lstatSync(lower, { bigint: true }).ino) {
+      const lowerDraft = caseEngine.stageFolder(lower);
+      assert.equal(lowerDraft.packId, "handbook", "stageFolder treats lowercase folder as distinct from capitalized Handbook");
+      caseEngine.cancelDraft(lowerDraft.id);
+      caseEngine.add(lower);
+      assert.equal(fs.existsSync(upperFiles), false, "adding lowercase folder never fills Handbook's lost slot");
+    }
+    const genuineAlias = path.join(caseBase, "alias-handbook");
+    fs.symlinkSync(upper, genuineAlias, process.platform === "win32" ? "junction" : "dir");
+    caseEngine.add(genuineAlias);
+    assert.equal(fs.readFileSync(path.join(upperFiles, "skills", "api-design", "SKILL.md"), "utf8"), skillText("api-design", "Capital Handbook."));
+  }
+
+  // 11. Ordinary fresh desktop save uses replacePluginPath directly without creating a plugin-write journal.
+  {
+    const freshBase = fs.realpathSync(scratchFolder(t, "packdeck-fresh-save-"));
+    const freshHomes = defaultHomes(freshBase);
+    const freshEngine = openEngine({ home: freshHomes.packdeck, homes: freshHomes, allowRoots: [freshBase, root], registerWithCli: false });
+    const draft = freshEngine.stageFolder(source);
+    freshEngine.validateDraft(draft.id, { selection: draft.choices.map((c) => c.code) });
+    const journalWrites: string[] = [];
+    const realWrite = fs.writeFileSync;
+    t.mock.method(fs, "writeFileSync", function (this: unknown, ...args: Parameters<typeof fs.writeFileSync>) {
+      const target = String(args[0]);
+      if (target.includes(".plugin-write-")) journalWrites.push(target);
+      return realWrite.apply(this, args);
+    });
+    freshEngine.confirmDraft(draft.id);
+    t.mock.restoreAll();
+    assert.deepEqual(journalWrites, [], "ordinary fresh desktop save does not open a plugin-write journal");
+  }
+
+  // 12. Undo replacing an owned Grok Build plugin folder with earlier bytes succeeds (before-park confirm contract preserved).
+  {
+    const grokBase = fs.realpathSync(scratchFolder(t, "packdeck-grok-undo-"));
+    const grokHomes = defaultHomes(grokBase);
+    for (const dir of [grokHomes.packdeck, grokHomes.claude, grokHomes.codex, grokHomes.grok]) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(grokHomes.grok, "config.toml"), "# grok config\n");
+    const grokSource = path.join(grokBase, "grok-pack");
+    writeSkill(path.join(grokSource, "skills", "api-design"), "api-design");
+    writeSkill(path.join(grokSource, "skills", "commit-messages"), "commit-messages");
+    const grokEngine = openEngine({ home: grokHomes.packdeck, homes: grokHomes, allowRoots: [grokBase], registerWithCli: false });
+    grokEngine.add(grokSource);
+    grokEngine.createProfile("Daily");
+    grokEngine.addToProfile("Daily", "grok-pack", "api-design");
+    grokEngine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
+    const grokFolder = path.join(grokHomes.grok, "plugins", "pd-daily");
+    const beforeSkills = fs.readdirSync(path.join(grokFolder, "skills")).sort();
+    assert.deepEqual(beforeSkills, ["api-design"]);
+    const updated = grokEngine.plugins.apply({ operations: [{ op: "add-member", profile: "profile:Daily", pack: "pack:grok-pack", skill: "commit-messages" }] });
+    assert.deepEqual(fs.readdirSync(path.join(grokFolder, "skills")).sort(), ["api-design", "commit-messages"]);
+    grokEngine.plugins.undo(updated.id);
+    assert.deepEqual(fs.readdirSync(path.join(grokFolder, "skills")).sort(), ["api-design"], "Undo restored the earlier owned Grok Build plugin folder");
+  }
+
+  // 13. Files reappearing between stage/validate and confirm are not overwritten.
   const raceBase = fs.realpathSync(scratchFolder(t, "packdeck-race-restore-"));
   const raceHomes = defaultHomes(raceBase);
   const raceEngine = openEngine({ home: raceHomes.packdeck, homes: raceHomes, allowRoots: [raceBase, root], registerWithCli: false });

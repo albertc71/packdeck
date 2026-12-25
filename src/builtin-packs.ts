@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { packDir } from "./paths.ts";
 import { removeTree } from "./remove-tree.ts";
-import { capturePackSlot, checkPackSlot, copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, PackdeckError, replacePackDirectory, type PackSlotBinding } from "./store.ts";
+import { bindLostCopySlot, checkPackSlot, copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, PackdeckError, replacePackDirectory, type PackSlotBinding } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -175,7 +175,7 @@ export function addBuiltinPack(home: string, id: string): PackRecord & { updated
     const state = inspectCopyFiles(home, existing);
     if (state.kind === "present") return existing;
     if (state.kind !== "gone") throw copyFilesProblem(existing.id, state);
-    restoreBinding = capturePackSlot(home, id);
+    restoreBinding = bindLostCopySlot(home, existing);
   }
   const target = packDir(home, id);
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".builtin-"));
