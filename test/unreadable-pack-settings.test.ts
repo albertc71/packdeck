@@ -78,6 +78,8 @@ const row = (what: string, file: string, why = "") => ({
   kind: what.endsWith("closed folder") ? "unsearched" : "unread", packId: "team-pack", [what.endsWith("closed folder") ? "folder" : "file"]: file,
   reason: `${what} cannot be shown; Packdeck could not read ${file}${why}`,
 });
+// What an export leaves out; the version that cannot import it is test/profile-import-unread-settings.test.ts's to check.
+const leavesOut = (warnings: string[]) => warnings.filter((line) => !line.startsWith("Packdeck 0.3.0 ")).map(withoutReason).sort();
 const warning = (what: string, file: string, tags = "") => `This export leaves out ${what} from team-pack${tags}; this computer could not read ${file}.`;
 
 const EVERY_PART = {
@@ -252,7 +254,7 @@ test("bounded check: whichever of a pack's plugin.json, hooks.json and .mcp.json
     assert.deepEqual(engine.parts("Reader"), [], label);
     for (const [profiles, tags] of [[undefined, ""], [["Daily"], ", and may leave out their tags"]] as const) {
       const { bundle, warnings } = engine.exportProfiles(profiles && { profiles: [...profiles] });
-      assert.deepEqual(warnings.map(withoutReason).sort(), lines(closed, "hooks and tool servers", [hooks, servers], (what, file) => warning(what, file, tags)).sort(), `export of ${profiles ?? "all"}, ${label}`);
+      assert.deepEqual(leavesOut(warnings), lines(closed, "hooks and tool servers", [hooks, servers], (what, file) => warning(what, file, tags)).sort(), `export of ${profiles ?? "all"}, ${label}`);
       assert.deepEqual(bundle.packs[0].parts.map((part) => part.label).sort(), readable.flatMap(({ exported }) => exported ?? []).sort(), `export of ${profiles ?? "all"}, ${label}`);
       // Which tags each export then holds, as the warning says.
       const held = Object.keys(tagged).filter((key) => !profiles || readable.some(({ member }) => key.startsWith(`${member}:`)));
@@ -297,7 +299,7 @@ test("a closed folder, a file the manifest names and a pack without skills are n
     const parts = says.filter(([what]) => !what.startsWith("the skill "));
     try {
       assert.deepEqual(notShown(engine.parts() as Row[]), parts.map(([what, file]) => row(what, file)).sort((a, b) => a.reason.localeCompare(b.reason)), `${shape}, the parts list`);
-      assert.deepEqual(engine.exportProfiles().warnings.map(withoutReason).sort(), parts.map(([what, file]) => warning(what.replace(EVERY_KIND, "hooks and tool servers"), file)).sort(), `${shape}, an export`);
+      assert.deepEqual(leavesOut(engine.exportProfiles().warnings), parts.map(([what, file]) => warning(what.replace(EVERY_KIND, "hooks and tool servers"), file)).sort(), `${shape}, an export`);
       assert.deepEqual(leftOut(engine.restore()), expected, `${shape}, Restore`);
       assert.deepEqual(leftOut(switchSkill()), expected, `${shape}, a switch`);
     } finally {
@@ -364,7 +366,7 @@ test("a settings file whose JSON is broken, or that a link leads to, is named wh
     change(at, outside);
     const reasons = says.map(([what, file, why]) => ({ what, file, why: ` (${typeof why === "string" ? why : `its folder ${why.folder} is a link, which Packdeck does not follow`})` }));
     assert.deepEqual(notShown(engine.parts() as Row[]), reasons.map(({ what, file, why }) => row(what, file, why)).sort((a, b) => a.reason.localeCompare(b.reason)), `${shape}, the parts list`);
-    assert.deepEqual(engine.exportProfiles().warnings.sort(), reasons.map(({ what, file, why }) => warning(what.replace(EVERY_KIND, "hooks and tool servers"), file + why)).sort(), `${shape}, an export`);
+    assert.deepEqual(leavesOut(engine.exportProfiles().warnings), reasons.map(({ what, file, why }) => warning(what.replace(EVERY_KIND, "hooks and tool servers"), file + why)).sort(), `${shape}, an export`);
     const expected = reasons.map(({ what, file, why }) => message("Daily", what, at(file) + why)).sort();
     assert.deepEqual(leftOut(switchSkill()), expected, `${shape}, a switch`);
     assert.deepEqual(leftOut(engine.restore()), expected, `${shape}, Restore`);

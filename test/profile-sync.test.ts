@@ -2806,10 +2806,12 @@ test("CLI profile import preview prints not-compared rows, not-read status and u
     assert.match(localPreview.stderr, /warning: Any hooks declared in hooks\/hooks\.json from acme\/cli-unread could not be compared; this computer could not read hooks\/hooks\.json \((?:EACCES|EPERM)\)\./);
 
     reopen = denyRead(path.join(packFilesRoot(src.packdeckHome, spec.id), "hooks", "hooks.json"));
-    const partial = src.engine.exportProfiles().json;
+    const partial = runCli(["profile", "export"], src);
     reopen();
     reopen = null;
-    const remotePreview = runCli(["profile", "import", "-", "--preview"], dst, partial);
+    assert.equal(partial.status, 0, partial.stderr);
+    assert.match(partial.stderr, /^warning: Packdeck 0\.3\.0 and older cannot import this export\./m);
+    const remotePreview = runCli(["profile", "import", "-", "--preview"], dst, partial.stdout);
     assert.equal(remotePreview.status, 0, remotePreview.stderr);
     assert.doesNotMatch(remotePreview.stdout, /extra parts:/);
     assert.match(remotePreview.stdout, /^  - acme\/cli-unread not compared hook on PostToolUse matching Write: the exporting computer could not read hooks\/hooks\.json \((?:EACCES|EPERM)\)$/m);

@@ -5,7 +5,7 @@ import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
-import { canonical, couldNotRead, lostWith, manifestSplitsEmbedded, namedFilesDigests, packParts, unreadConfigHides, unreadFor, unsearchedFolders, unsearchedHides, type ExecPart, type PartKind, type TextPart, type UnreadConfig } from "./plugin-parts.ts";
+import { canonical, couldNotRead, lostWith, namedFilesDigests, onePerPlace, packParts, readUnderAnyManifest, unreadConfigHides, unreadFor, unreadManifestAdds, unsearchedFolders, unsearchedHides, within, type ExecPart, type PartKind, type TextPart, type UnreadConfig } from "./plugin-parts.ts";
 import { frontmatter } from "./skills.ts";
 import {
   PackdeckError,
@@ -297,7 +297,7 @@ const ALLOWED_MEMBER_KEYS = new Set(["packId", "kind", "skillName", "relativePat
 const ALLOWED_OMITTED_KEYS = new Set(["installedPackCount", "installedMembers", "localPackSources", "localTagKeys", "localTagValues"]);
 
 const FORBIDDEN_TOP_KEY_HINT = /approvals|history|state|code[-_]?views|accounts?|credentials?|tokens?|secrets?|switches|quarantine|settings/i;
-const SENSITIVE_MARKER_RE = /(?:^|[\s\\/._:-])(?:approvals\.json|plugin-history\.json|state\.json|\.code-views|accounts\.json|credentials\.json)(?:$|[\s\\/._:-])/i;
+const SENSITIVE_MARKER_RE = /(?:^|[\\/._:-])(?:approvals\.json|plugin-history\.json|state\.json|\.code-views|accounts\.json|credentials\.json)(?:$|[\\/._:-])/i;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const SHA_OR_NULL_RE = /^[0-9a-f]{7,64}$/i;
 
@@ -380,6 +380,12 @@ export function isLocalMachinePath(value: string, machinePaths: readonly string[
 
 function containsSensitiveMarker(value: string): boolean {
   return SENSITIVE_MARKER_RE.test(value);
+}
+
+// Why a file was not read is a sentence that can name a file, so each of its words is checked. Other exported text keeps
+// the check older versions wrote and accept.
+function reasonNamesLocalState(reason: string): boolean {
+  return reason.split(/\s+/).some(containsSensitiveMarker);
 }
 
 function isUnsafePortableText(value: string, machinePaths: readonly string[]): boolean {
@@ -515,6 +521,7 @@ interface PackPartsRead {
   // Slash commands and subagents, each with the plugin root it was found under, relative to the pack's files.
   texts: Array<{ root: string; part: TextPart }>;
   unsearched: string[];
+  // Every unreadable file or closed folder that may declare one of the pack's parts, front matter files included.
   unreadConfigs: UnreadConfig[];
 }
 
@@ -525,6 +532,9 @@ function safePackParts(home: string, pack: PackRecord, allowPackageRunners = fal
   try {
     const filesRoot = packFilesRoot(home, pack.id);
     const read = packParts(filesRoot, pack, undefined, { allowPackageRunners });
+    // A closed folder is named once, not again for each front matter file it hides.
+    const closed = read.unreadConfigs.filter((found) => found.is === "folder");
+    const unreadTexts = read.flatMap((group) => group.unreadTexts).filter((found) => !closed.some((folder) => within(found.place, folder.place)));
     return {
       parts: read.flatMap((group) => [...group.hooks, ...group.servers]),
       texts: read.flatMap((group) => {
@@ -532,7 +542,7 @@ function safePackParts(home: string, pack: PackRecord, allowPackageRunners = fal
         return [...group.commands, ...group.agents].map((part) => ({ root, part }));
       }),
       unsearched: read.unsearched,
-      unreadConfigs: read.unreadConfigs,
+      unreadConfigs: onePerPlace([...read.unreadConfigs, ...unreadTexts]),
     };
   } catch {
     return { parts: [], texts: [], unsearched: [], unreadConfigs: [] };
@@ -567,10 +577,10 @@ function memberFound(member: PortableProfileMember, read: PackPartsRead): boolea
 
 // Where in a pack's files a member's part sits, when the bundle says: a hook or MCP server by the part the exporting
 // computer listed, a slash command by its id. A subagent's id names no folder.
-function memberPlace(member: PortableProfileMember, exported: PortablePackSource | undefined): { root: string; config: string; embedded?: true } | null {
+function memberPlace(member: PortableProfileMember, exported: PortablePackSource | undefined): { root: string; config: string } | null {
   if (member.kind === "hook" || member.kind === "mcp") {
     const listed = exported?.parts.find((part) => part.id === member.memberId);
-    return listed ? { root: listed.root, config: listed.config, ...(listed.embedded ? { embedded: true as const } : {}) } : null;
+    return listed ? { root: listed.root, config: listed.config } : null;
   }
   const prefix = `library:${member.packId}:`;
   if (member.kind === "command" && member.memberId?.startsWith(prefix)) {
@@ -908,21 +918,17 @@ function sortParts(parts: PortablePartSummary[]): PortablePartSummary[] {
 
 const UNREAD_KINDS: readonly PortableUnreadKind[] = ["hook", "server"];
 
-function coveredByUnsearched(place: string, unsearched: readonly string[]): boolean {
-  return unsearched.some((folder) => folder === "." || place === folder || place.startsWith(`${folder}/`));
-}
-
 // OS read errors inside a folder already recorded in unsearched are explained by that folder's own notice, so keeping
 // them out of unread avoids reporting one closed folder twice.
 function unreadOutsideUnsearched(configs: readonly UnreadConfig[], unsearched: readonly string[]): UnreadConfig[] {
-  return configs.filter((found) => !(typeof found.error !== "string" && coveredByUnsearched(found.place, unsearched)));
+  return configs.filter((found) => !(typeof found.error !== "string" && unsearched.some((folder) => within(found.place, folder))));
 }
 
 function sanitizeUnreadReason(error: unknown, machinePaths: readonly string[]): string {
   const code = typeof error === "string" ? null : (error as NodeJS.ErrnoException | null | undefined)?.code;
   const raw = (typeof error === "string" ? error : typeof code === "string" && code.trim() !== "" ? code : String(error)).trim();
   if (!raw) return "could not be read";
-  if (!isUnsafePortableText(raw, machinePaths)) return raw;
+  if (!isLocalMachinePath(raw, machinePaths) && !reasonNamesLocalState(raw)) return raw;
   if (/^its folder .+ is a link, which Packdeck does not follow$/.test(raw)) {
     return "its folder is a link, which Packdeck does not follow";
   }
@@ -1149,6 +1155,11 @@ export function exportPortableProfiles(
       ...(unsearched.length > 0 ? { unsearched } : {}),
       ...(unread.length > 0 ? { unread } : {}),
     });
+  }
+
+  // 0.3.0 refuses a whole file whose pack holds a field it does not know, such as unread.
+  if (portablePacks.some((pack) => pack.unread)) {
+    warnings.push("Packdeck 0.3.0 and older cannot import this export. To make one they can import, fix each file or folder named here and export again.");
   }
 
   portablePacks.sort((a, b) => compareText(a.id, b.id));
@@ -1436,7 +1447,8 @@ export function parsePortableProfileBundle(input: string | unknown): PortablePro
         });
         const reason = expectString(entry.reason, `packs[${idx}].unread[${uIdx}].reason`);
         if (!reason.trim()) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].reason must not be empty`);
-        assertPortableText(reason, `packs[${idx}].unread[${uIdx}].reason`);
+        if (isLocalMachinePath(reason)) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].reason must not contain a local machine path`);
+        if (reasonNamesLocalState(reason)) throw new PackdeckError(`packs[${idx}].unread[${uIdx}].reason must not reference local-only state files`);
         return { place, is, kinds, reason };
       });
     }
@@ -1702,7 +1714,7 @@ function computeImportPreview(
   const capitalize = (text: string) => (text ? text[0].toUpperCase() + text.slice(1) : text);
   const unreadNotice = (
     packId: string,
-    found: { place: string; is: "config" | "manifest" | "folder"; kinds: readonly PartKind[]; error: unknown },
+    found: UnreadConfig,
     side: "exporting" | "local",
     installed: boolean,
   ): string => {
@@ -1791,42 +1803,32 @@ function computeImportPreview(
     const packUnread = (pack.unread ?? []).map((found) => ({ ...found, error: found.reason }));
     // A side that could not list a folder or read a settings file of the pack may hold parts there it could not read,
     // so a part only the other side holds is not compared, rather than called missing or extra, when that folder or
-    // file could hide it there (or when an unreadable manifest changed an embedded skill part's plugin root).
+    // file could hide it there, or when the side that holds it lists it only because it could not read a manifest.
     const hiders = (folders: readonly string[] | undefined, part: { root: string; config: string }) =>
       (folders ?? []).filter((folder) => folder === UNSHARED_FOLDER || unsearchedHides(folder, part.root, part.config));
-    const unreadHiders = (
-      configs: readonly { place: string; is: "config" | "manifest" | "folder"; kinds: readonly PartKind[]; error: unknown }[],
-      part: { kind: "hook" | "server"; root: string; config: string; embedded?: true },
-    ) =>
+    type Shape = { kind: ExecPart["kind"]; root: string; config: string; embedded?: true };
+    const unreadHiders = (configs: readonly UnreadConfig[], part: Shape) =>
       configs.filter((found) =>
         found.kinds.includes(part.kind) &&
-        (found.place === UNSHARED_FILE ||
-          found.place === UNSHARED_FOLDER ||
-          unreadConfigHides(found, part.kind, part.root, part.config, part.embedded === true)),
-      );
-    const sameSideSplit = (
-      configs: readonly { place: string; is: "config" | "manifest" | "folder"; kinds: readonly PartKind[]; error: unknown }[],
-      part: { kind: "hook" | "server"; root: string; config: string; embedded?: true },
-    ) =>
-      part.embedded === true
-        ? configs.filter((found) =>
-            found.is === "manifest" &&
-            found.kinds.includes(part.kind) &&
-            (found.place === UNSHARED_FILE || manifestSplitsEmbedded(found, part.kind, part.root, part.config)),
-          )
-        : [];
+        (found.place === UNSHARED_FILE || found.place === UNSHARED_FOLDER || unreadConfigHides(found, part.kind, part.root, part.config)));
+    // The manifests that the side listing a part could not read, when the part may be listed only because of that.
+    const unreadAdders = (configs: readonly UnreadConfig[], part: Shape) =>
+      configs.filter((found) =>
+        found.is === "manifest" && found.place === UNSHARED_FILE
+          ? found.kinds.includes(part.kind) && (part.embedded === true || !readUnderAnyManifest(part.config, false))
+          : unreadManifestAdds(found, part.kind, part.root, part.config, part.embedded === true));
     const hiddenHere = (part: PortablePartSummary): { reason: string; status: "not-searched" | "not-read" } | null => {
       const folders = hiders(localRead.unsearched, part);
       const unread = unreadHiders(localUnreadExec, part);
-      const split = sameSideSplit(packUnread, part);
+      const adders = unreadAdders(packUnread, part);
       const reasons = [
         ...(folders.length > 0 ? [`this computer ${unsearchedFolders(folders)}`] : []),
         ...unread.map((found) => `this computer ${couldNotRead(found)}`),
-        ...split.map((found) => `the exporting computer ${couldNotRead(found)}`),
+        ...adders.map((found) => `the exporting computer ${couldNotRead(found)}`),
       ];
       if (reasons.length === 0) return null;
       const status =
-        folders.length > 0 || (split.length === 0 && unread.length > 0 && unread.every((found) => found.is === "folder" && typeof found.error !== "string"))
+        folders.length > 0 || (adders.length === 0 && unread.length > 0 && unread.every((found) => found.is === "folder" && typeof found.error !== "string"))
           ? "not-searched"
           : "not-read";
       return { reason: reasons.join("; "), status };
@@ -1835,11 +1837,11 @@ function computeImportPreview(
       const shape = { kind: part.kind, root: part.root, config: part.config, ...(part.inText ? { embedded: true as const } : {}) };
       const folders = hiders(pack.unsearched, part);
       const unread = unreadHiders(packUnread, shape);
-      const split = sameSideSplit(localUnreadExec, shape);
+      const adders = unreadAdders(localUnreadExec, shape);
       const reasons = [
         ...(folders.length > 0 ? [`the exporting computer ${unsearchedFolders(folders)}`] : []),
         ...unread.map((found) => `the exporting computer ${couldNotRead(found)}`),
-        ...split.map((found) => `this computer ${couldNotRead(found)}`),
+        ...adders.map((found) => `this computer ${couldNotRead(found)}`),
       ];
       return reasons.length > 0 ? reasons.join("; ") : null;
     };
@@ -1993,7 +1995,7 @@ function computeImportPreview(
       const localUnread = unreadOutsideUnsearched(read.unreadConfigs, read.unsearched);
       const hiding = localUnread.filter((found) =>
         found.kinds.includes(kind) &&
-        (place === null || unreadConfigHides(found, kind, place.root, place.config, place.embedded === true)),
+        (place === null || unreadConfigHides(found, kind, place.root, place.config)),
       );
       if (hiding.length > 0) {
         if (hiding.every((found) => found.is === "folder" && typeof found.error !== "string")) uncheckedPartRefs.add(label);
