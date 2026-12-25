@@ -6,7 +6,7 @@ import type { CrewBadge, CrewSource, CrewState } from "../../../src/crew-reader-
 import type { DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview, HookTestResult } from "../../../src/hook-runner"
 import type { TerminalTestTarget } from "../../../src/terminal-command"
-import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, UnopenedFolder } from "../../../src/types"
+import type { AgentRecord, DuplicateStatus, GrokDedupeMode, HookRecord, KeptByPlugin, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, UnopenedFolder } from "../../../src/types"
 import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES, oldAgentNames } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
@@ -110,6 +110,7 @@ export type Snapshot = {
   commands?: SlashCommandRecord[]
   dedupe?: Omit<DedupeReport, "harnesses">
   skillsLoaded?: Partial<Record<HarnessId, string[]>>
+  keptByPlugin?: KeptByPlugin[]
   drift?: SnapshotDrift
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
@@ -308,6 +309,12 @@ const wordList = (words: string[]) =>
 
 export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
 
+// Why an agent still has a skill its library switch is off for: its own installed plugin, when one is named, or another
+// skill of that name.
+export const keptWhy = (name: string, agent: string, plugin?: string) => plugin
+  ? `${agent}'s own plugin ${plugin} gives ${name}, and Packdeck switches an installed plugin only as a whole`
+  : `another skill named ${name} is in a folder ${agent} reads, and ${agent} switches by name`
+
 // Another skill as a person reads it: its name and the pack it is in.
 export const skillIn = (where: { packId: string; pack?: Pack; name: string }) => `${where.name} in ${packName(where)}`
 
@@ -493,7 +500,7 @@ export function buildCatalogSkills(
           ...(!on && holders.length ? { detail: `Off by the switch of ${holders.join(", ")}: switching ${skill.name} on here leaves it off for ${HARNESS_LABELS[h]}` }
             : settings === "off-external" ? { detail: `Off in ${HARNESS_LABELS[h]}'s own settings, which Packdeck leaves as they are: switching ${skill.name} on here leaves it off` }
             : settings === "off-packdeck" ? { detail: `Off by an entry Packdeck wrote in ${HARNESS_LABELS[h]}'s settings, which switching ${skill.name} on here takes out` }
-            : kept.includes(h) ? { detail: `Kept on: another skill named ${skill.name} is in a folder ${HARNESS_LABELS[h]} reads, and ${HARNESS_LABELS[h]} switches by name` }
+            : kept.includes(h) ? { detail: `Kept on: ${keptWhy(skill.name, HARNESS_LABELS[h], enabled.keptPlugin(pack.id, skill.name, h))}` }
             : {}),
           canToggle: !pack.libraryOnly && !skill.system,
           mode: "config",

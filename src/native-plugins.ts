@@ -5,11 +5,12 @@
 // returned or shown.
 import fs from "node:fs";
 import path from "node:path";
+import { givenHarnesses } from "./copy-switches.ts";
 import { agentName } from "./harness-registry.ts";
 import { insideRoot, isPluginSlug, resolveHarnessHomes } from "./paths.ts";
 import { loadPacks, loadProfiles, loadState } from "./store.ts";
 import { assignmentValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
-import type { AgentId, Homes, PackRecord, Profile, StateFile } from "./types.ts";
+import type { AgentId, Homes, KeptByPlugin, PackRecord, Profile, SkillSwitch, StateFile } from "./types.ts";
 
 export type NativePluginAgent = AgentId;
 export type NativePluginState = "on" | "off" | "unknown";
@@ -1073,4 +1074,29 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
     },
     warnings,
   };
+}
+
+// The library skills a switch took from Claude Code or Codex that the agent loads all the same, because their pack is also
+// installed there as the agent's own plugin and that plugin is on. Claude Code has no setting for one skill of a plugin, and
+// Packdeck switches an installed plugin only as a whole, so it can only name them. Antigravity's setting goes by the skill's
+// folder, whoever brings it.
+export function skillsKeptByPlugins(homes: Homes, packs: PackRecord[], switches: SkillSwitch[], takeovers: StateFile["takeovers"], state: StateFile): KeptByPlugin[] {
+  const taken = takeovers.filter(({ agent }) => (agent === "claude" || agent === "codex") && !homes.inactiveAgents?.includes(agent));
+  if (taken.length === 0) return [];
+  const given = givenHarnesses(packs, switches);
+  const off = taken.flatMap(({ agent, pluginId, packId }) =>
+    (packs.find((pack) => pack.id === packId)?.skills ?? []).filter((skill) => !given(skill).includes(agent)).map((skill) => ({ agent, pluginId, skill })));
+  // The plugins' folders are read only once a switch leaves something to look for.
+  if (off.length === 0) return [];
+  const resolved = resolveHarnessHomes(homes);
+  const wanted = new Set(off.map(({ agent }) => agent));
+  const plugins = [
+    ...(wanted.has("claude") ? scanClaudePlugins(resolved.claude, resolved.userHome, []) : []),
+    ...(wanted.has("codex") ? scanCodexPlugins(resolved.codex, resolved.userHome, state, []) : []),
+  ].filter((plugin) => plugin.state === "on");
+  return off.flatMap(({ agent, pluginId, skill }) => {
+    const folder = skill.folderName ?? path.basename(skill.directory);
+    const plugin = plugins.find((item) => item.agent === agent && item.pluginId === pluginId);
+    return plugin?.parts.skills.some((name) => name === folder || name === skill.name) ? [{ harness: agent, pluginId, packId: skill.packId, name: skill.name }] : [];
+  });
 }
