@@ -5,16 +5,17 @@ import os from "node:os";
 import path from "node:path";
 
 const POSIX = process.platform !== "win32";
-export const ACL_HELPER_TIMEOUT_MS = 5_000;
+export const ACL_HELPER_TIMEOUT_MS = process.platform === "win32" ? 15_000 : 5_000;
 
 export interface SettingsAccess {
   uid?: number;
   gid?: number;
   mode?: number;
-  // Linux: numeric POSIX ACL text when extended, or null when confirmed plain.
-  // macOS: normalized ls -led ACL text when extended, or null when confirmed plain.
-  // Windows: exact full DACL SDDL from icacls /save (never collapsed to null).
+  // Linux: numeric POSIX ACL text or null when confirmed plain.
+  // macOS: normalized ls -led ACL text or null when confirmed plain.
+  // Windows: exact full DACL SDDL (D:..., never collapsed to null).
   acl: string | null;
+  // Windows owner SID or well-known SDDL alias (e.g. S-1-5-21-...-1001 or LA); undefined on POSIX.
   winOwner?: string;
 }
 
@@ -24,6 +25,18 @@ export interface OwnedFileHandle {
   parentReal: string;
   cleanup: (checkFolder?: () => void) => void;
 }
+
+export interface DarwinAclInfo {
+  canonical: string | null;
+  explicitRules: string[];
+  inheritedRules: string[];
+  hasAllowRule: boolean;
+  extended: boolean;
+}
+
+export type DarwinApplyPlan =
+  | { action: "noop" | "refuse" }
+  | { action: "insert-explicit" | "reset-then-insert"; rules: string[] };
 
 export function assertPlainWritableSettingsTarget(file: string, stat: fs.Stats | fs.BigIntStats | undefined): void {
   if (!stat) return;
@@ -37,14 +50,9 @@ export function sameParentDirectory(parent: string, before: fs.BigIntStats | und
   const now = fs.statSync(parent, { bigint: true, throwIfNoEntry: false });
   if (!before || !now?.isDirectory() || !parentRealBefore) return false;
   let real: string;
-  try {
-    real = fs.realpathSync.native(parent);
-  } catch {
-    return false;
-  }
+  try { real = fs.realpathSync.native(parent); } catch { return false; }
   const sameReal = process.platform === "win32" ? real.toLowerCase() === parentRealBefore.toLowerCase() : real === parentRealBefore;
-  if (!sameReal) return false;
-  return before.ino === 0n || (now.dev === before.dev && now.ino === before.ino);
+  return sameReal && (before.ino === 0n || (now.dev === before.dev && now.ino === before.ino));
 }
 
 export function assertOwnedTemp(
@@ -56,13 +64,10 @@ export function assertOwnedTemp(
   const now = fs.lstatSync(targetPath, { bigint: true, throwIfNoEntry: false });
   const sameInode = !now || expected.ino === 0n || (now.dev === expected.dev && now.ino === expected.ino);
   const metaOk = !options.checkMetadata || (
-    now !== undefined &&
-    now.size === expected.size &&
+    now !== undefined && now.size === expected.size &&
     (!POSIX || (now.uid === expected.uid && now.gid === expected.gid && (now.mode & 0o777n) === (expected.mode & 0o777n) && now.ctimeNs === expected.ctimeNs))
   );
-  if (!now || !now.isFile() || now.nlink !== 1n || !sameInode || (options.expectZero && now.size !== 0n) || !metaOk) {
-    throw new Error(message);
-  }
+  if (!now || !now.isFile() || now.nlink !== 1n || !sameInode || (options.expectZero && now.size !== 0n) || !metaOk) throw new Error(message);
   return now;
 }
 
@@ -109,89 +114,124 @@ export function parseLinuxLsMarker(stdout: string): "plain" | "extended" | "unkn
   return "unknown";
 }
 
-export function parseDarwinLsAcl(stdout: string): { canonical: string | null; explicitRules: string[]; hasAllowRule: boolean; extended: boolean } | null {
-  const lines = stdout.split(/\r?\n/).filter((line) => line.length > 0);
+export function parseDarwinLsAcl(stdout: string): DarwinAclInfo | null {
+  const lines = stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
   const modeToken = lines[0]?.trim().split(/\s+/)[0] ?? "";
   if (!/^-[rwxstST-]{9}[+@]?$/.test(modeToken)) return null;
-  const rules = lines.slice(1).flatMap((line) => {
-    const match = /^\s*\d+:\s+(.+)$/.exec(line);
-    return match ? [match[1].trim()] : [];
-  });
-  if (!modeToken.endsWith("+") && rules.length === 0) {
-    return { canonical: null, explicitRules: [], hasAllowRule: false, extended: false };
+  const rules: string[] = [], explicitRules: string[] = [], inheritedRules: string[] = [];
+  let hasAllowRule = false;
+  for (const line of lines.slice(1)) {
+    const match = /^\s*\d+:\s+(\S+\s+(inherited\s+)?(allow|deny)\s+.+)$/.exec(line);
+    if (!match) return null;
+    const rule = match[1].trim();
+    rules.push(rule);
+    (match[2] ? inheritedRules : explicitRules).push(rule);
+    if (match[3] === "allow") hasAllowRule = true;
   }
-  return {
-    canonical: rules.join("\n"),
-    explicitRules: rules.filter((rule) => !/\binherited\b/.test(rule)),
-    hasAllowRule: rules.some((rule) => /\ballow\b/.test(rule)),
-    extended: true,
-  };
+  if (modeToken.endsWith("+") && rules.length === 0) return null;
+  return { canonical: rules.length ? rules.join("\n") : null, explicitRules, inheritedRules, hasAllowRule, extended: rules.length > 0 };
 }
 
-export function parseWindowsIcaclsSddl(content: string): { sddl: string; nontrivial: boolean } | null {
-  const lines = content.replace(/^\uFEFF/, "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const sddl = lines[1];
-  if (!sddl?.startsWith("D:")) return null;
-  const protectedDacl = /^D:[^(\r\n]*P/.test(sddl);
-  const hasExplicitAce = [...sddl.matchAll(/\(([^)]*)\)/g)].some((match) => !(match[1].split(";")[1] ?? "").includes("ID"));
-  return { sddl, nontrivial: protectedDacl || hasExplicitAce };
+export function planDarwinAclApply(current: DarwinAclInfo, desiredAcl: string | null): DarwinApplyPlan {
+  if (current.canonical === desiredAcl) return { action: "noop" };
+  const desiredExplicit: string[] = [], desiredInherited: string[] = [];
+  for (const rule of desiredAcl ? desiredAcl.split("\n").filter(Boolean) : []) {
+    (/^\S+\s+inherited\s+(?:allow|deny)\s+/.test(rule) ? desiredInherited : desiredExplicit).push(rule);
+  }
+  const sameInherited = current.inheritedRules.length === desiredInherited.length && current.inheritedRules.every((r, i) => r === desiredInherited[i]);
+  if (sameInherited && current.explicitRules.length === 0) return { action: "insert-explicit", rules: desiredExplicit };
+  if (desiredInherited.length === 0) return { action: "reset-then-insert", rules: desiredExplicit };
+  return { action: "refuse" };
+}
+
+export function sameWindowsPrincipal(left: string, right: string): boolean {
+  const a = left.toUpperCase(), b = right.toUpperCase();
+  if (a === b) return true;
+  const alias = (sid: string) =>
+    sid === "S-1-5-18" ? "SY" : sid === "S-1-5-19" ? "LS" : sid === "S-1-5-20" ? "NS" :
+    sid === "S-1-5-32-544" ? "BA" : sid === "S-1-5-32-545" ? "BU" :
+    /^S-1-5-21-[0-9-]+-500$/.test(sid) ? "LA" : /^S-1-5-21-[0-9-]+-501$/.test(sid) ? "LG" : null;
+  return alias(a) === b || alias(b) === a;
+}
+
+function extractDaclSection(rest: string): string | null {
+  if (!rest.startsWith("D:")) return null;
+  let depth = 0, end = rest.length;
+  for (let i = 2; i < rest.length; i++) {
+    if (rest[i] === "(") depth++;
+    else if (rest[i] === ")") { if (--depth < 0) return null; }
+    else if (depth === 0 && rest[i] === "S" && rest[i + 1] === ":") { end = i; break; }
+  }
+  return depth === 0 ? rest.slice(0, end) : null;
+}
+
+// Extracts exact owner (SID or well-known SDDL alias) and DACL (D:..., without trailing SACL S:...) from Get-Acl SDDL.
+export function parseWindowsSecuritySddl(sddl: string): { owner: string; dacl: string } | null {
+  const head = /^O:(S-1-[0-9-]+|[A-Z]{2})(?:G:(?:S-1-[0-9-]+|[A-Z]{2}))?(D:.*)$/.exec(sddl.trim());
+  const dacl = head ? extractDaclSection(head[2]) : null;
+  return head && dacl ? { owner: head[1], dacl } : null;
+}
+
+export function parseWindowsIcaclsDacl(content: string): string | null {
+  const lines = content.replace(/^\uFEFF/, "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  return lines[1] ? extractDaclSection(lines[1]) : null;
 }
 
 export function isWindowsOwnerOnlyProtectedSddl(sddl: string, ownerSid: string): boolean {
-  if (!/^D:[^(\r\n]*P/.test(sddl)) return false;
-  const aces = [...sddl.matchAll(/\(([^)]*)\)/g)];
-  return aces.length > 0 && aces.every((match) => {
-    const fields = match[1].split(";");
-    return fields.length >= 6 && fields[0] === "A" && fields[5].toUpperCase() === ownerSid.toUpperCase();
+  const dacl = sddl.startsWith("O:") ? parseWindowsSecuritySddl(sddl)?.dacl : sddl.trim();
+  if (!dacl || !/^D:[^(\r\n]*P/.test(dacl) || !/^D:[A-Z]*(?:\([^()]+\))+$/.test(dacl)) return false;
+  return [...dacl.matchAll(/\(([^)]*)\)/g)].every((m) => {
+    const f = m[1].split(";");
+    return f.length === 6 && f[0] === "A" && sameWindowsPrincipal(f[5], ownerSid);
   });
 }
 
-export function parseWindowsDirOwner(stdout: string, basename: string): string | null {
-  const target = basename.toLowerCase();
-  for (const raw of stdout.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || !line.toLowerCase().endsWith(target)) continue;
-    const beforeName = line.slice(0, line.length - basename.length).trimEnd();
-    const match = /^\S+\s+\S+(?:\s+[AP]M)?\s+\d+\s+(.+)$/i.exec(beforeName);
-    const owner = match?.[1].trim();
-    // Reject truncated "..." owners so distinct truncated owners never compare equal.
-    if (owner && owner.includes("\\") && !owner.startsWith("...") && !owner.endsWith("...")) return owner;
-  }
-  return null;
-}
+export const formatWindowsIcaclsRestore = (basename: string, dacl: string): Buffer => Buffer.from(`\uFEFF${basename}\r\n${dacl}\r\n`, "utf16le");
+export const windowsPrivateLockArgs = (target: string, sid: string): string[] => [target, "/inheritance:r", "/grant:r", `*${sid}:(F)`, "/L", "/q"];
+export const windowsResetAclArgs = (target: string): string[] => [target, "/reset", "/L", "/q"];
+export const windowsRestoreAclArgs = (parentDir: string, savedPath: string): string[] => [parentDir, "/restore", savedPath, "/L", "/q"];
 
-export function formatWindowsIcaclsRestore(basename: string, sddl: string): Buffer {
-  return Buffer.from(`\uFEFF${basename}\r\n${sddl}\r\n`, "utf16le");
+// Mirrors src/accounts.ts: built-in Get-Acl works under Constrained Language Mode on every supported Node version
+// without .ps1 files, .NET calls, or cmd.exe, and passes paths strictly through the environment.
+export function windowsSecurityCommand(targets: string[]): { file: string; args: string[]; env: NodeJS.ProcessEnv } {
+  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+  const script = "$ErrorActionPreference = 'Stop'; foreach ($target in $env:PACKDECK_SECURITY_PATHS -split \"`n\") { (Get-Acl -LiteralPath $target).Sddl }";
+  return {
+    file: path.join(systemRoot, "System32", "WindowsPowerShell\\v1.0\\powershell.exe"),
+    args: ["-NoProfile", "-NonInteractive", "-Command", script],
+    env: { SystemRoot: systemRoot, PACKDECK_SECURITY_PATHS: targets.join("\n") },
+  };
 }
 
 let cachedPathKey = "";
 const resolvedTools = new Map<string, string | null>();
 let cachedWindowsSid: string | undefined;
+let cachedWindowsCreatedOwner: string | undefined;
 
-function winTool(exe: string): string[] {
+const winTool = (exe: string) => {
   const base = exe.replace(/\.exe$/i, "");
   return process.env.SystemRoot ? [path.join(process.env.SystemRoot, "System32", exe), exe, base] : [exe, base];
-}
+};
 
-function runTool(toolKey: string, candidates: string[], args: string[], input?: string) {
+function runTool(toolKey: string, candidates: string[], args: string[], input?: string, env?: NodeJS.ProcessEnv) {
   const key = process.env.PATH ?? "";
-  if (key !== cachedPathKey) {
-    cachedPathKey = key;
-    resolvedTools.clear();
-  }
+  if (key !== cachedPathKey) { cachedPathKey = key; resolvedTools.clear(); }
   const cached = resolvedTools.get(toolKey);
   if (cached === null) {
     return { status: null, signal: null, stdout: "", stderr: "", error: Object.assign(new Error(`spawnSync ${toolKey} ENOENT`), { code: "ENOENT" }) };
   }
   let last: ReturnType<typeof spawnSync> | undefined;
   for (const command of cached ? [cached] : candidates) {
-    const result = spawnSync(command, args, { encoding: "utf8", timeout: settingsAclOps.timeoutMs, ...(input !== undefined ? { input } : {}) });
-    if ((result.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
-      last = result;
-      continue;
-    }
+    const res = spawnSync(command, args, {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: settingsAclOps.timeoutMs,
+      ...(input !== undefined ? { input } : {}),
+      ...(env !== undefined ? { env } : {}),
+    });
+    if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") { last = res; continue; }
     resolvedTools.set(toolKey, command);
-    return result;
+    return res;
   }
   resolvedTools.set(toolKey, null);
   return last!;
@@ -200,8 +240,8 @@ function runTool(toolKey: string, candidates: string[], args: string[], input?: 
 const isTimeout = (res: { error?: Error; signal?: NodeJS.Signals | null }) =>
   (res.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT" || res.signal === "SIGTERM";
 
-function execTool(toolKey: string, candidates: string[], args: string[], action: string, file: string, input?: string): string {
-  const res = runTool(toolKey, candidates, args, input);
+function execTool(toolKey: string, candidates: string[], args: string[], action: string, file: string, input?: string, env?: NodeJS.ProcessEnv): string {
+  const res = runTool(toolKey, candidates, args, input, env);
   if (isTimeout(res)) throw new Error(`Packdeck timed out ${action} for ${file}`);
   if (res.error || res.status !== 0) {
     const detail = String(res.stderr ?? res.stdout ?? "").trim() || (res.error ? res.error.message : `exit ${res.status}`);
@@ -215,43 +255,41 @@ function readLinuxAcl(file: string): string | null {
   if (isTimeout(res)) throw new Error(`Packdeck timed out reading access rules for ${file}`);
   const stderr = String(res.stderr ?? "").trim();
   if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT" || (res.status !== 0 && /operation not supported|not supported|enotsup|eopnotsupp/i.test(stderr))) {
-    const stdout = execTool("ls", ["ls", "/usr/bin/ls", "/bin/ls"], ["-ld", "--", file], "checking access rules", file);
-    const marker = parseLinuxLsMarker(stdout);
+    const marker = parseLinuxLsMarker(execTool("ls", ["ls", "/usr/bin/ls", "/bin/ls"], ["-ld", "--", file], "checking access rules", file));
     if (marker === "plain") return null;
     if (marker === "extended") throw new Error(`${file} has custom access rules, and Packdeck needs getfacl and setfacl to preserve them`);
     throw new Error(`Packdeck could not verify whether ${file} has custom access rules`);
   }
   if (res.error || res.status !== 0) {
-    const detail = stderr || (res.error ? res.error.message : `exit ${res.status}`);
-    throw new Error(`Packdeck could not read access rules for ${file}: ${detail}`);
+    throw new Error(`Packdeck could not read access rules for ${file}: ${stderr || (res.error ? res.error.message : `exit ${res.status}`)}`);
   }
   const parsed = parseLinuxPosixAcl(String(res.stdout ?? ""));
   if (!parsed) throw new Error(`Packdeck could not read access rules for ${file}`);
   return parsed.extended ? parsed.canonical : null;
 }
 
+function runSetfacl(args: string[], action: string, file: string, enoentMsg: string, input?: string): void {
+  const res = runTool("setfacl", ["setfacl", "/usr/bin/setfacl", "/bin/setfacl"], args, input);
+  if (isTimeout(res)) throw new Error(`Packdeck timed out ${action} ${file}`);
+  if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") throw new Error(enoentMsg);
+  if (res.error || res.status !== 0) {
+    throw new Error(`Packdeck could not ${action} ${file}: ${String(res.stderr ?? "").trim() || (res.error ? res.error.message : `exit ${res.status}`)}`);
+  }
+}
+
 function applyLinuxAcl(file: string, target: string, access: SettingsAccess): void {
   if (access.acl === null) {
     // Check once whether the parent directory's default ACL leaked onto target before applying plain POSIX mode bits.
     let hasInherited = false;
-    try {
-      hasInherited = settingsAclOps.readAcl(target) !== null;
-    } catch (error) {
+    try { hasInherited = settingsAclOps.readAcl(target) !== null; } catch (error) {
       if (error instanceof Error && /needs getfacl and setfacl/.test(error.message)) {
         throw new Error(`Packdeck could not clear inherited access rules on replacement for ${file}; install setfacl or remove the directory default ACL`);
       }
       throw error;
     }
     if (hasInherited) {
-      const clear = runTool("setfacl", ["setfacl", "/usr/bin/setfacl", "/bin/setfacl"], ["-P", "-b", "--", target]);
-      if (isTimeout(clear)) throw new Error(`Packdeck timed out clearing inherited access rules on replacement for ${file}`);
-      if ((clear.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
-        throw new Error(`Packdeck could not clear inherited access rules on replacement for ${file}; install setfacl or remove the directory default ACL`);
-      }
-      if (clear.error || clear.status !== 0) {
-        const detail = String(clear.stderr ?? "").trim() || (clear.error ? clear.error.message : `exit ${clear.status}`);
-        throw new Error(`Packdeck could not clear inherited access rules on replacement for ${file}: ${detail}`);
-      }
+      runSetfacl(["-P", "-b", "--", target], "clearing inherited access rules on replacement for", file,
+        `Packdeck could not clear inherited access rules on replacement for ${file}; install setfacl or remove the directory default ACL`);
       if (settingsAclOps.readAcl(target) !== null) throw new Error(`Packdeck could not verify cleared access rules on replacement for ${file}`);
     }
     if (access.mode !== undefined) {
@@ -261,47 +299,41 @@ function applyLinuxAcl(file: string, target: string, access: SettingsAccess): vo
     return;
   }
   // Apply the complete POSIX ACL directly onto the 0o600 temp file so group bits never widen before the ACL mask applies.
-  const apply = runTool("setfacl", ["setfacl", "/usr/bin/setfacl", "/bin/setfacl"], ["-P", "--set-file=-", "--", target], `${access.acl}\n`);
-  if (isTimeout(apply)) throw new Error(`Packdeck timed out preserving custom access rules on ${file}`);
-  if ((apply.error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") {
-    throw new Error(`${file} has custom access rules, and Packdeck needs setfacl to preserve them`);
-  }
-  if (apply.error || apply.status !== 0) {
-    const detail = String(apply.stderr ?? "").trim() || (apply.error ? apply.error.message : `exit ${apply.status}`);
-    throw new Error(`Packdeck could not preserve custom access rules on ${file}: ${detail}`);
-  }
+  runSetfacl(["-P", "--set-file=-", "--", target], "preserving custom access rules on", file,
+    `${file} has custom access rules, and Packdeck needs setfacl to preserve them`, `${access.acl}\n`);
   if (settingsAclOps.readAcl(target) !== access.acl || (access.mode !== undefined && (fs.lstatSync(target).mode & 0o777) !== access.mode)) {
     throw new Error(`Packdeck could not verify preserved permissions, owner, or access rules on ${file}`);
   }
 }
 
-function readDarwinAcl(file: string): string | null {
-  const parsed = parseDarwinLsAcl(execTool("ls", ["ls", "/bin/ls", "/usr/bin/ls"], ["-led", "--", file], "reading access rules", file));
-  if (!parsed) throw new Error(`Packdeck could not read access rules for ${file}`);
-  return parsed.extended ? parsed.canonical : null;
+function readDarwinParsed(file: string, action = "reading access rules", label = file): DarwinAclInfo {
+  const parsed = parseDarwinLsAcl(execTool("ls", ["/bin/ls", "ls", "/usr/bin/ls"], ["-led", "--", file], action, label));
+  if (!parsed) throw new Error(`Packdeck could not ${action} for ${label}`);
+  return parsed;
 }
 
 function ensureDarwinPrivateStaging(sourceFile: string, target: string): void {
-  const probe = () => parseDarwinLsAcl(execTool("ls", ["ls", "/bin/ls", "/usr/bin/ls"], ["-led", "--", target], "verifying private staging access", sourceFile));
-  let parsed = probe();
-  if (!parsed) throw new Error(`Packdeck could not verify private staging access for ${sourceFile}`);
-  if (parsed.extended) {
-    const clear = runTool("chmod", ["chmod", "/bin/chmod", "/usr/bin/chmod"], ["-N", "--", target]);
-    if (isTimeout(clear)) throw new Error(`Packdeck timed out clearing staging access rules for ${sourceFile}`);
-    parsed = probe();
-    if (!parsed || parsed.hasAllowRule) {
-      throw new Error(`Packdeck could not ensure private staging access for ${sourceFile} because inherited allow rules apply to the folder`);
-    }
+  // Inherited deny rules do not grant access to other users, so leave them intact instead of stripping them with chmod -N.
+  if (!readDarwinParsed(target, "verifying private staging access", sourceFile).hasAllowRule) return;
+  const clear = runTool("chmod", ["/bin/chmod", "chmod", "/usr/bin/chmod"], ["-N", path.resolve(target)]);
+  if (isTimeout(clear)) throw new Error(`Packdeck timed out clearing staging access rules for ${sourceFile}`);
+  if (readDarwinParsed(target, "verifying private staging access", sourceFile).hasAllowRule) {
+    throw new Error(`Packdeck could not ensure private staging access for ${sourceFile} because inherited allow rules apply to the folder`);
   }
 }
 
 function applyDarwinAcl(file: string, target: string, access: SettingsAccess): void {
-  if (settingsAclOps.readAcl(target) !== null) {
-    execTool("chmod", ["chmod", "/bin/chmod", "/usr/bin/chmod"], ["-N", "--", target], "resetting access rules on replacement", file);
+  const absTarget = path.resolve(target);
+  const plan = planDarwinAclApply(readDarwinParsed(target, "reading access rules", file), access.acl);
+  if (plan.action === "refuse") throw new Error(`Packdeck could not preserve inherited access rules on ${file}`);
+  if (plan.action === "reset-then-insert") {
+    execTool("chmod", ["/bin/chmod", "chmod", "/usr/bin/chmod"], ["-N", absTarget], "resetting access rules on replacement", file);
   }
-  const explicitRules = access.acl ? access.acl.split("\n").filter((rule) => rule.length > 0 && !/\binherited\b/.test(rule)) : [];
-  if (explicitRules.length > 0) {
-    execTool("chmod", ["chmod", "/bin/chmod", "/usr/bin/chmod"], ["-E", "--", target], "preserving custom access rules", file, `${explicitRules.join("\n")}\n`);
+  if (plan.action === "insert-explicit" || plan.action === "reset-then-insert") {
+    // Use chmod +a# per explicit entry (with absolute path, no -- after mode operand) so inherited ACEs stay intact.
+    for (let i = 0; i < plan.rules.length; i++) {
+      execTool("chmod", ["/bin/chmod", "chmod", "/usr/bin/chmod"], ["+a#", String(i), plan.rules[i], absTarget], "preserving custom access rules", file);
+    }
   }
   if (access.mode !== undefined) fs.chmodSync(target, access.mode);
   if (settingsAclOps.readAcl(target) !== access.acl || (access.mode !== undefined && (fs.lstatSync(target).mode & 0o777) !== access.mode)) {
@@ -311,55 +343,68 @@ function applyDarwinAcl(file: string, target: string, access: SettingsAccess): v
 
 function currentWindowsUserSid(): string {
   if (cachedWindowsSid) return cachedWindowsSid;
-  const stdout = execTool("whoami", winTool("whoami.exe"), ["/user", "/fo", "csv", "/nh"], "determining current user SID", "settings");
-  const match = /"(S-1-[0-9-]+)"/i.exec(stdout);
+  const match = /"(S-1-[0-9-]+)"/i.exec(execTool("whoami", winTool("whoami.exe"), ["/user", "/fo", "csv", "/nh"], "determining current user SID", "settings"));
   if (!match) throw new Error("Packdeck could not parse the current Windows user SID for private staging");
   return (cachedWindowsSid = match[1]);
 }
 
-function readWindowsAcl(file: string): string {
+function readWindowsSecurityMany(targets: string[]): { owner: string; dacl: string }[] {
+  const cmd = windowsSecurityCommand(targets);
+  const stdout = execTool("powershell", [cmd.file], cmd.args, "reading access rules", targets[0] ?? "settings", undefined, cmd.env);
+  const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.startsWith("O:"));
+  if (lines.length !== targets.length) throw new Error(`Packdeck could not read access rules for ${targets[0] ?? "settings"}`);
+  return lines.map((line, i) => {
+    const parsed = parseWindowsSecuritySddl(line);
+    if (!parsed) throw new Error(`Packdeck could not read access rules for ${targets[i]}`);
+    return parsed;
+  });
+}
+
+// Fast native icacls /save /L read for DACL-only checks (staging lock, reset verify, post-restore verify, final confirm)
+// so brand-new files invoke zero PowerShell processes and existing files need Get-Acl only once for owner + DACL.
+function readWindowsDaclIcacls(file: string): string {
   const saved = path.join(os.tmpdir(), `.packdeck-acl-${randomUUID()}.sddl`);
   try {
-    execTool("icacls", winTool("icacls.exe"), [file, "/save", saved], "reading access rules", file);
-    const parsed = parseWindowsIcaclsSddl(fs.readFileSync(saved, "utf16le"));
-    if (!parsed) throw new Error(`Packdeck could not read access rules for ${file}`);
-    // Return exact full SDDL (never collapsing inherited-only DACLs to null) so different inherited grants never compare equal.
-    return parsed.sddl;
+    execTool("icacls", winTool("icacls.exe"), [file, "/save", saved, "/L", "/q"], "reading access rules", file);
+    const dacl = parseWindowsIcaclsDacl(fs.readFileSync(saved, "utf16le"));
+    if (!dacl) throw new Error(`Packdeck could not read access rules for ${file}`);
+    return dacl;
   } finally {
     fs.rmSync(saved, { force: true });
   }
-}
-
-function readWindowsOwner(file: string): string {
-  const stdout = execTool("cmd", winTool("cmd.exe"), ["/d", "/c", "dir", "/q", "/-c", file], "reading owner", file);
-  const owner = parseWindowsDirOwner(stdout, path.basename(file));
-  if (!owner) throw new Error(`Packdeck could not read owner for ${file}`);
-  return owner;
 }
 
 function ensureWindowsPrivateStaging(sourceFile: string, target: string): void {
   const sid = settingsAclOps.currentWindowsSid();
-  execTool("icacls", winTool("icacls.exe"), [target, "/inheritance:r", "/grant:r", `*${sid}:(F)`], "locking private staging access", sourceFile);
-  const sddl = settingsAclOps.readAcl(target);
-  if (!sddl || !isWindowsOwnerOnlyProtectedSddl(sddl, sid)) {
+  execTool("icacls", winTool("icacls.exe"), windowsPrivateLockArgs(target, sid), "locking private staging access", sourceFile);
+  if (!isWindowsOwnerOnlyProtectedSddl(readWindowsDaclIcacls(target), sid)) {
     throw new Error(`Packdeck could not verify private staging access for ${sourceFile}`);
   }
 }
 
-function applyWindowsAcl(file: string, target: string, access: SettingsAccess): void {
-  if (access.winOwner !== undefined && settingsAclOps.readWindowsOwner(target).toLowerCase() !== access.winOwner.toLowerCase()) {
-    throw new Error(`${file} belongs to another owner, so Packdeck cannot replace it while keeping its owner`);
+function resetWindowsNewFileAcl(file: string, target: string): void {
+  execTool("icacls", winTool("icacls.exe"), windowsResetAclArgs(target), "restoring default access rules", file);
+  if (/^D:[^(\r\n]*P/.test(readWindowsDaclIcacls(target))) {
+    throw new Error(`Packdeck could not verify default inherited access rules on new settings file ${file}`);
   }
+}
+
+function applyWindowsAcl(file: string, target: string, access: SettingsAccess): void {
   if (access.acl === null) throw new Error(`Packdeck is missing saved access rules for ${file}`);
+  if (access.winOwner !== undefined) {
+    cachedWindowsCreatedOwner ??= settingsAclOps.readWindowsSecurity([target])[0].owner;
+    if (!sameWindowsPrincipal(cachedWindowsCreatedOwner, access.winOwner)) {
+      throw new Error(`${file} belongs to another owner, so Packdeck cannot replace it while keeping its owner`);
+    }
+  }
   const saved = path.join(os.tmpdir(), `.packdeck-acl-${randomUUID()}.sddl`);
   try {
     fs.writeFileSync(saved, formatWindowsIcaclsRestore(path.basename(target), access.acl), { flag: "wx", mode: 0o600 });
-    execTool("icacls", winTool("icacls.exe"), [path.dirname(target), "/restore", saved], "preserving custom access rules", file);
+    execTool("icacls", winTool("icacls.exe"), windowsRestoreAclArgs(path.dirname(target), saved), "preserving custom access rules", file);
   } finally {
     fs.rmSync(saved, { force: true });
   }
-  const afterOwner = access.winOwner !== undefined ? settingsAclOps.readWindowsOwner(target) : undefined;
-  if (settingsAclOps.readAcl(target) !== access.acl || (access.winOwner !== undefined && afterOwner?.toLowerCase() !== access.winOwner.toLowerCase())) {
+  if (readWindowsDaclIcacls(target) !== access.acl) {
     throw new Error(`Packdeck could not verify preserved permissions, owner, or access rules on ${file}`);
   }
 }
@@ -367,14 +412,17 @@ function applyWindowsAcl(file: string, target: string, access: SettingsAccess): 
 export const settingsAclOps = {
   timeoutMs: ACL_HELPER_TIMEOUT_MS,
   readAcl: (file: string): string | null =>
-    process.platform === "linux" ? readLinuxAcl(file) : process.platform === "darwin" ? readDarwinAcl(file) : process.platform === "win32" ? readWindowsAcl(file) : null,
-  readWindowsOwner,
+    process.platform === "linux" ? readLinuxAcl(file) :
+    process.platform === "darwin" ? readDarwinParsed(file).canonical :
+    process.platform === "win32" ? readWindowsDaclIcacls(file) : null,
+  readWindowsSecurity: readWindowsSecurityMany,
   currentWindowsSid: currentWindowsUserSid,
+  resetNewFileAcl(file: string, target: string): void {
+    if (process.platform === "win32") resetWindowsNewFileAcl(file, target);
+  },
   ensurePrivateStaging(sourceFile: string, target: string, identity: fs.BigIntStats): void {
     const now = assertOwnedTemp(target, identity, `Packdeck could not verify private staging file for ${sourceFile}`, { expectZero: true });
-    if (POSIX && (now.mode & 0o777n) !== 0o600n) {
-      throw new Error(`Packdeck could not verify private 0o600 staging permissions for ${sourceFile}`);
-    }
+    if (POSIX && (now.mode & 0o777n) !== 0o600n) throw new Error(`Packdeck could not verify private 0o600 staging permissions for ${sourceFile}`);
     if (process.platform === "darwin") ensureDarwinPrivateStaging(sourceFile, target);
     else if (process.platform === "win32") ensureWindowsPrivateStaging(sourceFile, target);
   },
@@ -405,16 +453,12 @@ export function createPrivateOwnedFile(
     if (POSIX) fs.fchmodSync(fd, 0o600);
   } catch (error) {
     try { fs.closeSync(fd); } catch { /* report original error */ }
-    if (identity) {
-      try { cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, checkFolder); } catch { /* report original error */ }
-    }
+    if (identity) { try { cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, checkFolder); } catch { /* report original error */ } }
     throw error;
   }
   fs.closeSync(fd);
-
   const cleanup = (overrideCheckFolder?: () => void) =>
     cleanupOwnedFile(parent, targetPath, parentStat, parentReal, identity, overrideCheckFolder ?? checkFolder);
-
   try {
     settingsAclOps.ensurePrivateStaging(sourceFile, targetPath, identity);
     assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true });
@@ -430,16 +474,12 @@ export function createPrivateOwnedFile(
         const buf = typeof contents === "string" ? Buffer.from(contents, "utf8") : contents;
         for (let offset = 0; offset < buf.length; ) offset += fs.writeSync(writeFd, buf, offset, buf.length - offset);
         fs.fsyncSync(writeFd);
-      } finally {
-        fs.closeSync(writeFd);
-      }
+      } finally { fs.closeSync(writeFd); }
     }
     assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed after writing bytes`);
     return { identity, parentStat, parentReal, cleanup };
   } catch (error) {
-    try {
-      cleanup();
-    } catch (cleanupError) {
+    try { cleanup(); } catch (cleanupError) {
       if (error instanceof Error) {
         error.message += `; ${path.basename(targetPath)} was left beside ${path.basename(sourceFile)}: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
       }
@@ -449,9 +489,12 @@ export function createPrivateOwnedFile(
 }
 
 export function captureSettingsAccess(file: string, stat: fs.Stats | fs.BigIntStats = fs.lstatSync(file)): SettingsAccess {
+  if (process.platform === "win32") {
+    const { owner, dacl } = settingsAclOps.readWindowsSecurity([file])[0];
+    return { acl: dacl, winOwner: owner };
+  }
   const acl = settingsAclOps.readAcl(file);
-  if (!POSIX) return { acl, ...(process.platform === "win32" ? { winOwner: settingsAclOps.readWindowsOwner(file) } : {}) };
-  return { uid: Number(stat.uid), gid: Number(stat.gid), mode: Number(stat.mode) & 0o777, acl };
+  return POSIX ? { uid: Number(stat.uid), gid: Number(stat.gid), mode: Number(stat.mode) & 0o777, acl } : { acl };
 }
 
 function preserveOwner(file: string, target: string, access: SettingsAccess): void {
@@ -459,9 +502,7 @@ function preserveOwner(file: string, target: string, access: SettingsAccess): vo
   const created = fs.lstatSync(target);
   if (access.uid === created.uid && access.gid === created.gid) return;
   const diffUser = access.uid !== created.uid;
-  try {
-    fs.chownSync(target, diffUser ? access.uid : -1, access.gid);
-  } catch (error) {
+  try { fs.chownSync(target, diffUser ? access.uid : -1, access.gid); } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "EPERM" || code === "EACCES") {
       throw new Error(`${file} belongs to another ${diffUser ? "user" : "group"}, so Packdeck cannot replace it while keeping its ${diffUser ? "owner" : "group"}`);
@@ -474,7 +515,7 @@ function preserveOwner(file: string, target: string, access: SettingsAccess): vo
 
 export function settingsAccessEqual(left: SettingsAccess, right: SettingsAccess): boolean {
   const ownerEqual = left.winOwner === right.winOwner ||
-    (left.winOwner !== undefined && right.winOwner !== undefined && left.winOwner.toLowerCase() === right.winOwner.toLowerCase());
+    (left.winOwner !== undefined && right.winOwner !== undefined && sameWindowsPrincipal(left.winOwner, right.winOwner));
   return left.uid === right.uid && left.gid === right.gid && left.mode === right.mode && left.acl === right.acl && ownerEqual;
 }
 
@@ -487,8 +528,24 @@ export function verifySettingsAclExternal(file: string, expected: SettingsAccess
   if (settingsAclOps.readAcl(file) !== expected.acl) {
     throw new Error(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
   }
-  if (process.platform === "win32" && expected.winOwner !== undefined && settingsAclOps.readWindowsOwner(file).toLowerCase() !== expected.winOwner.toLowerCase()) {
-    throw new Error(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
+}
+
+// Durable recovery can run in a fresh process after a crash without a prior ctimeNs baseline, so Windows verifies
+// both owner and DACL together in one batched Get-Acl call.
+export function verifySettingsAclExternalMany(items: Array<{ file: string; expected: SettingsAccess; errorMessage: string }>): void {
+  if (items.length === 0) return;
+  if (process.platform === "win32") {
+    const results = settingsAclOps.readWindowsSecurity(items.map((item) => item.file));
+    for (let i = 0; i < items.length; i++) {
+      const { expected, errorMessage } = items[i];
+      if (results[i].dacl !== expected.acl || (expected.winOwner !== undefined && !sameWindowsPrincipal(results[i].owner, expected.winOwner))) {
+        throw new Error(errorMessage);
+      }
+    }
+    return;
+  }
+  for (const { file, expected, errorMessage } of items) {
+    if (settingsAclOps.readAcl(file) !== expected.acl) throw new Error(errorMessage);
   }
 }
 
@@ -503,12 +560,11 @@ export function verifySettingsFastStat(
   if (expectedStat && expectedStat.ino !== 0n && (now.dev !== expectedStat.dev || now.ino !== expectedStat.ino)) {
     throw new Error(`${file} was replaced while Packdeck was preparing to write it`);
   }
-  if (POSIX && (
-    Number(now.uid) !== expected.uid ||
-    Number(now.gid) !== expected.gid ||
-    (Number(now.mode) & 0o777) !== expected.mode ||
-    (expectedStat !== undefined && now.ctimeNs !== expectedStat.ctimeNs)
-  )) {
+  // NTFS ChangeTime (ctimeNs) updates on any Owner or DACL change, just as POSIX ctime updates on chmod/chown/setfacl.
+  if (expectedStat !== undefined && now.ctimeNs !== expectedStat.ctimeNs) {
+    throw new Error(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
+  }
+  if (POSIX && (Number(now.uid) !== expected.uid || Number(now.gid) !== expected.gid || (Number(now.mode) & 0o777) !== expected.mode)) {
     throw new Error(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
   }
 }
