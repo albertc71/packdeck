@@ -465,6 +465,7 @@ function extractHookDetails(record: Record<string, unknown>): {
   command?: string;
   argv?: string[];
   explicitArgv?: boolean;
+  prompt?: true;
   shell?: string;
   url?: string;
   timeout?: number;
@@ -501,6 +502,7 @@ function extractHookDetails(record: Record<string, unknown>): {
     kind,
     ...(fullCommand !== undefined ? { command: fullCommand } : {}),
     ...(explicitArgs && command ? { argv: [command, ...explicitArgs], explicitArgv: true } : {}),
+    ...(command && (rawType === "agent" || typeof record.command !== "string") ? { prompt: true } : {}),
     ...(typeof record.shell === "string" ? { shell: record.shell } : {}),
     ...(url !== undefined ? { url } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
@@ -1049,6 +1051,7 @@ function scanStandardJsonHookFile(
           ...(details.command !== undefined ? { command: details.command } : {}),
           ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
           ...(details.explicitArgv ? { explicitArgv: true } : {}),
+          ...(details.prompt ? { prompt: true } : {}),
           ...(details.shell !== undefined ? { shell: details.shell } : {}),
           ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
           ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
@@ -1150,6 +1153,8 @@ function scanAntigravityHooksJson(
             ...(details.command !== undefined ? { command: details.command } : {}),
             ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
             ...(details.explicitArgv ? { explicitArgv: true } : {}),
+            ...(details.prompt ? { prompt: true } : {}),
+            ...(details.shell !== undefined ? { shell: details.shell } : {}),
             ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
             ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
             ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
@@ -1914,7 +1919,7 @@ export function scanHooks(homes: Homes, home: string, { unopened }: Pick<Discove
 
 // The commands found in the agents' settings, taken where a scan would otherwise read and hash each script to build its
 // record. The live watcher asks around every refresh, and needs only where the scripts are.
-type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "shell" | "sourceFile">;
+type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "prompt" | "shell" | "env" | "stashed" | "sourceFile">;
 class FoundCommands {
   readonly inSettings: FoundCommand[] = [];
   readonly scriptFiles: string[] = [];
@@ -1928,7 +1933,7 @@ class FoundCommands {
 export function hookReads(homes: Homes, home: string): { scripts: string[]; markers: string[]; programFolders: string[]; shells: string[] } {
   const found = new FoundCommands();
   scanInstalledHooks(homes, home, found);
-  const takenOut = loadStashedHooks(home).map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile }));
+  const takenOut = loadStashedHooks(home).map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile, stashed: true }));
   const scripts = new Set(found.scriptFiles);
   const markers = new Set<string>();
   const programFolders = new Set<string>();
@@ -1939,6 +1944,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
   const around = oncePerFile(manifestsAround);
   const realOf = oncePerFile((file) => safeRealPath(file) ?? file);
   const roots = shownSourceRoots(homes, home);
+  const shownHome = homeInShownCommand(homes, hookHome.everywhere);
   for (const hook of [...found.inSettings, ...takenOut]) {
     if (hook.kind !== "command" || hook.command === undefined) continue;
     // The hook list and the lookup of overlaps each split a one-line command in their own way.
@@ -1951,7 +1957,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
       if (script) scripts.add(script.file);
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
     }
-    for (const word of Object.values(shownScriptWords(hook, hookHome.everywhere))) {
+    for (const word of Object.values(shownScriptWords(hook, shownHome(hook)))) {
       const file = path.isAbsolute(word) ? word : path.resolve(shownScriptBase(hook, realOf, around), word);
       // The screen refuses a file outside the agents' folders, such as the installed node a command names by its path.
       if (!fs.existsSync(file) || insideRoot(realOf(file), roots)) scripts.add(file);
@@ -2575,6 +2581,32 @@ function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "c
   return process.platform === "win32" ? path.dirname(realOf(hook.sourceFile)) : (detectHookPluginRoot(hook, around) ?? path.dirname(hook.sourceFile));
 }
 
+// sh refuses a command with a quote left open, and quotedShellWords drops such a quote. A comment may hold an apostrophe.
+const quotesClose = (command: string) =>
+  !/['"]/.test(command.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?<![^ \t\n;&|()])#.*/g, ""));
+
+// How the open hook's screen, and the watcher that follows the script it shows, read the home folder in a hook's command: as
+// sh does, or null to take it as written where sh does not read it or may be given another home, since showing no script
+// is safer than showing one that does not run.
+function homeInShownCommand(homes: Homes, sh: HomeReader | null) {
+  const claudeSettings = ["settings.json", "settings.local.json"].map((name) => path.join(homes.claude, name));
+  const keepsHome = (env: unknown) => env === undefined || (isRecord(env) && (env.HOME === undefined || env.HOME === homes.userHome));
+  // Claude Code gives its hooks the variables that either of its settings files sets.
+  const settingsKeepHome = oncePerFile((file) => {
+    const text = safeReadText(file);
+    if (text === null) return !fs.existsSync(file);
+    const settings = parseJsonOrJsonc(text.trim() || "{}")?.value;
+    return isRecord(settings) && keepsHome(settings.env);
+  });
+  return (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">): HomeReader | null => {
+    // A switched-off hook's screen shows its entry, never its script.
+    const shCommand = hook.kind === "command" && !hook.prompt && hook.sourceKind !== "library" && !hook.stashed
+      && (hook.shell === undefined || hook.shell === "bash") && quotesClose(hook.command ?? "");
+    const sameHome = keepsHome(hook.env) && (!claudeSettings.includes(hook.sourceFile) || claudeSettings.every(settingsKeepHome));
+    return shCommand && sameHome ? sh : null;
+  };
+}
+
 // The words of a settings hook's command that the open hook's screen looks up as its script. own comes first: a script the
 // command starts by its path is what runs, also when it is named like an interpreter. A compiled program there, as in a
 // Python environment, is the interpreter itself, and a bare name is looked up on PATH.
@@ -2648,7 +2680,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
 
   let script: ReturnType<typeof readScript> = null;
   if (hook.command && hook.storage !== "standalone-file") {
-    const { own, named } = shownScriptWords(hook, readHookHome(homes).everywhere);
+    const { own, named } = shownScriptWords(hook, homeInShownCommand(homes, readHookHome(homes).everywhere)(hook));
     const baseDir = shownScriptBase(hook, () => resolved);
     const read = (word: string | undefined, startsItself = false) => word ? readScript(path.resolve(baseDir, word), allowRoots, startsItself) : null;
     script = read(own, true) ?? read(named);

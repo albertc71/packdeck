@@ -14,13 +14,14 @@ import { scriptWordIndex } from "../src/script-word.ts";
 import type { Homes } from "../src/types.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-type SettingsHook = { command: string; args?: string[] };
+type SettingsHook = { type?: string; command?: string; prompt?: string; args?: string[]; shell?: string; env?: Record<string, string> };
 
 // What the open hook's screen shows for each hook of Claude Code's settings. Its matcher is its place in the list, which
-// finds it again.
-function readEach(homes: Homes, hooks: SettingsHook[]) {
+// finds it again. env holds the variables those settings give every hook.
+function readEach(homes: Homes, hooks: SettingsHook[], env?: Record<string, string>) {
   fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
-    hooks: { PreToolUse: hooks.map(({ command, args }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command, args }] })) },
+    env,
+    hooks: { PreToolUse: hooks.map(({ type = "command", command, prompt, args, shell, env }, index) => ({ matcher: `Tool${index}`, hooks: [{ type, command, prompt, args, shell, env }] })) },
   }));
   const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
   const listed = panel["packdeck.hooks.list"]({});
@@ -136,12 +137,16 @@ test("Source and Capability reach read the script a settings hook runs, behind i
 // Intent: on macOS and Linux Source and packdeck hooks read show the script of a settings hook that names it through ~/ or
 // "$HOME/…", as they do for its full path. Rule: the script shown is the one sh starts for that command, and none is shown
 // when sh starts none or the script is outside the agents' folders. sh itself is asked, not the reader under test.
-test("bounded check: Source shows the script a settings hook names through the home folder exactly when sh starts it from the agents' folders (2 homes, 47 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
+test("bounded check: Source shows the script a settings hook names through the home folder exactly when sh starts it from the agents' folders (2 homes, 56 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
   const at = ".claude/hooks/check.sh", other = "~/.claude/hooks/other.sh";
   const words = [
     `~/${at}`, `~/"${at}"`, `"$HOME/${at}"`, `"\${HOME}"/${at}`, `$HOME/${at}`, `"~/${at}"`, `'$HOME/${at}'`, "~/.claude/hooks/missing.sh", "~/elsewhere/check.sh",
+    `"$HOME/${at}`,
   ];
-  const hooks: SettingsHook[] = [
+  // sh runs the first three, whose quotes all close, and refuses the last.
+  const endings = [" # don't stop", " it\\'s", ' "a\\" b"', ' "a\\"'];
+  const hooks: (SettingsHook & { command: string })[] = [
+    ...endings.map((ending) => ({ command: `sh ~/${at}${ending}` })),
     ...["", "sh ", "sh -e ", "sh -o errexit ", "sh -- "].flatMap((start) => words.map((word) => ({ command: `${start}${word} ${other}` }))),
     { command: "sh", args: [`~/${at}`, other] }, { command: "sh", args: ["-e", `$HOME/${at}`, other] },
   ];
@@ -167,5 +172,38 @@ test("bounded check: Source shows the script a settings hook names through the h
   });
   // Each of the five starts shows the first five words, and only four in a home whose name holds a space, which splits a
   // bare $HOME.
-  assert.deepEqual(shown, [5 * 5, 5 * 4]);
+  assert.deepEqual(shown, [3 + 5 * 5, 3 + 5 * 4]);
+});
+
+// Intent: showing no script is safer than showing one the hook does not run. Claude Code's hook documentation: a prompt or
+// agent hook gives its text to a model, "shell": "powershell" starts the command in PowerShell, where a quoted path is a
+// piece of text, and the env of its settings reaches every hook.
+test("Source shows no script for a home path that sh does not read, or that a hook given another HOME reads as another folder", { skip: process.platform === "win32" && "Packdeck reads the home folder in Source on macOS and Linux only" }, (t) => {
+  const homes = defaultHomes(scratchFolder(t, "packdeck-hook-home-")), home = homes.userHome!, away = path.join(home, "away");
+  const script = path.join(homes.claude, "hooks", "check.sh"), local = path.join(homes.claude, "settings.local.json");
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, "#!/bin/sh\n");
+  const spellings = ["~/.claude/hooks/check.sh", '"$HOME/.claude/hooks/check.sh"'];
+  const shows = (hook: (text: string) => SettingsHook, env?: Record<string, string>) =>
+    readEach(homes, spellings.map(hook), env).map(({ scriptPath }) => scriptPath);
+  const both = [script, script], none = [undefined, undefined];
+  assert.deepEqual(shows((command) => ({ command, shell: "bash", env: { HOME: home, MODE: "strict" } }), { HOME: home, MODE: "strict" }), both);
+  assert.deepEqual(shows((command) => ({ command, shell: "powershell" })), none, "PowerShell");
+  assert.deepEqual(shows((prompt) => ({ type: "prompt", prompt })), none, "a prompt hook");
+  assert.deepEqual(shows((prompt) => ({ type: "agent", prompt })), none, "an agent hook");
+  assert.deepEqual(shows((command) => ({ command, env: { HOME: away } })), none, "HOME in the hook's own env");
+  assert.deepEqual(shows((command) => ({ command }), { HOME: away }), none, "HOME in settings.json");
+  for (const [text, expected] of [
+    [JSON.stringify({ env: { HOME: away } }), none], ['{ "env": { "HOME": ', none], ['{ "env": { "MODE": "strict" } } // mine\n', both], ["", both],
+  ] as const) {
+    fs.writeFileSync(local, text);
+    assert.deepEqual(shows((command) => ({ command })), expected, `settings.local.json holding ${text}`);
+  }
+  // Antigravity keeps its hooks in a file of another shape.
+  const [command] = spellings, entries = [{ type: "command", command }, { type: "command", command, shell: "powershell" }, { type: "agent", prompt: command }];
+  fs.mkdirSync(homes.gemini, { recursive: true });
+  fs.writeFileSync(path.join(homes.gemini, "hooks.json"), JSON.stringify({ mine: { PreToolUse: entries.map((entry, index) => ({ matcher: `tool${index}`, hooks: [entry] })) } }));
+  const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
+  const listed = panel["packdeck.hooks.list"]({ harness: "antigravity" });
+  assert.deepEqual(entries.map((_, index) => panel["packdeck.hooks.read"]({ id: listed.find((hook) => hook.matcher === `tool${index}`)!.id }).scriptPath), [script, undefined, undefined]);
 });

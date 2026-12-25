@@ -482,14 +482,21 @@ test("a script behind its program's options, or named like a program, is reporte
       { matcher: "WebFetch", hook: { command: 'node --no-warnings "$HOME/.codex/checks/variable.mjs"' }, shows: at("variable.mjs") },
     ]),
   ];
-  for (const file of [...cases.map(({ shows }) => shows), at("next.mjs"), at(".env"), node]) put(file, "first\n");
-  put(path.join(codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: cases.map(({ matcher, hook }) => ({ matcher, hooks: [{ type: "command", ...hook }] })) } }));
+  // The screen shows no script for a home path that a shell other than sh reads, nor for a hook that is switched off.
+  const inPowerShell = { matcher: "Agent", hook: { shell: "powershell", command: 'node --no-warnings "$HOME/.codex/checks/powershell.mjs"' } };
+  const switchedOff = { matcher: "Skill", hook: { command: 'node --no-warnings "$HOME/.codex/checks/off.mjs"' } };
+  const notShown = [at(".env"), node, at("powershell.mjs"), at("off.mjs")];
+  for (const file of [...cases.map(({ shows }) => shows), at("next.mjs"), ...notShown]) put(file, "first\n");
+  put(path.join(codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [...cases, inPowerShell, switchedOff].map(({ matcher, hook }) => ({ matcher, hooks: [{ type: "command", ...hook }] })) } }));
   fs.mkdirSync(path.join(home, ".packdeck"));
   const requests = createPanelRequests(engineFromEnv(env));
-  const shown = (matcher: string) => requests["packdeck.hooks.read"]({ id: requests["packdeck.hooks.list"]().find((hook) => hook.matcher === matcher)!.id });
+  const idOf = (matcher: string) => requests["packdeck.hooks.list"]().find((hook) => hook.matcher === matcher)!.id;
+  const shown = (matcher: string) => requests["packdeck.hooks.read"]({ id: idOf(matcher) });
+  requests["packdeck.hooks.toggle"]({ id: idOf(switchedOff.matcher), enabled: false });
   const { watcher, reported, arrive } = watching(t, () => readsForWatchEnv(env));
   watcher.start();
-  for (const file of [at(".env"), node]) fs.writeFileSync(file, "edited\n");
+  for (const file of notShown) fs.writeFileSync(file, "edited\n");
+  for (const { matcher } of [inPowerShell, switchedOff]) assert.equal(shown(matcher).scriptPath, undefined, matcher);
   for (const { matcher, shows } of cases) {
     assert.equal(shown(matcher).scriptPath, fs.realpathSync(shows), matcher);
     fs.writeFileSync(shows, "edited\n");
