@@ -230,11 +230,12 @@ test("a library skill switched off leaves the Grok Build terminal with only the 
 test("a yes taken back while switches.json is damaged leaves each skill with the agents that had it", (t) => {
   const { scratch, homes, engine, addPack, given } = setup(t);
   for (const [folder, file, text] of [
-    ["hooks", "hooks.json", JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "npm run lint" }] }] } })],
+    ["hooks", "hooks.json", JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/check.sh" }] }] } })],
+    ["hooks", "check.sh", "#!/bin/sh\nexit 0\n"],
     [".claude-plugin", "plugin.json", JSON.stringify({ name: "alpha", version: "1.0.0" })],
   ]) {
     fs.mkdirSync(path.join(scratch, "alpha", folder), { recursive: true });
-    fs.writeFileSync(path.join(scratch, "alpha", folder, file), text);
+    fs.writeFileSync(path.join(scratch, "alpha", folder, file), text, { mode: 0o755 });
   }
   const pack = addPack("alpha", { "skills/plan-first": "plan-first", "skills/code-review": "code-review", "skills/changelog": "changelog" });
   engine.createProfile("Daily");

@@ -2792,15 +2792,15 @@ class RouteChanged extends PackdeckError {
 // Which agents each skill in a profile's generated plugin goes to while the saved switches cannot be read, error saying why:
 // the ones that had it in the plugin Packdeck's record says it published last, so a plugin written again for a yes taken
 // back does not bring a switched-off skill back. unknown is the error when Packdeck cannot work that out: the profile holds a
-// saved copy, whose agents only the switches choose, or there is no record.
-function withoutSwitches(home: string, profile: Profile | undefined, packs: PackRecord[], error: string | undefined, plan: ProfilePluginDedupe | undefined): { dedupe?: ProfilePluginDedupe; unknown?: string } {
+// saved copy, whose agents only the switches choose, or there is no record, which unrecorded says.
+function withoutSwitches(home: string, profile: Profile | undefined, packs: PackRecord[], error: string | undefined, plan: ProfilePluginDedupe | undefined): { dedupe?: ProfilePluginDedupe; unknown?: string; unrecorded?: true } {
   if (profile === undefined || error === undefined) return { dedupe: plan };
   const skills = profileSkills(profile.on ? profile : availableMembers(profile, packs, true), packs);
   if (skills.length === 0) return { dedupe: plan };
   if (skills.some((skill) => isSavedCopy(packs.find((pack) => pack.id === skill.packId), skill.name))) return { unknown: error };
   let record: Published | null = null;
   try { record = loadPublished(home, pluginSlug(profile.name), plainUnder(home)); } catch { /* A record that cannot be reached is none. */ }
-  if (record === null) return { unknown: error };
+  if (record === null) return { unknown: error, unrecorded: true };
   const { files } = record;
   const omitSkills = new Map(skills.map((skill) => [path.resolve(skill.directory), new Set(COPY_HARNESSES.filter((harness) =>
     !["skills", `${harness}-skills`].some((folder) => files.has(`${folder}/${skillLinkName(skill.name)}/SKILL.md`))))]));
@@ -3336,14 +3336,17 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     const nothing = readPayload(filesSource(new Map()));
     let expected = { plugin: nothing, grok: nothing };
     let whole = expected;
+    let unsure: (typeof found)[number] | undefined;
+    let unrecorded = false;
     try {
-      const { dedupe, unknown } = withoutSwitches(home, profile, packs, switchesError, dedupePlan.bySlug.get(slug));
+      const { dedupe, unknown, unrecorded: missing } = withoutSwitches(home, profile, packs, switchesError, dedupePlan.bySlug.get(slug));
+      unrecorded = missing === true;
       if (unknown !== undefined) throw new PackdeckError(unknown);
       const now = payloads(dedupe);
       whole = dedupe?.omitHooks.size ? payloads({ ...dedupe, omitHooks: new Map() }) : now;
       expected = now;
     } catch (error) {
-      found.push({ id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true });
+      unsure = { id: `what Packdeck writes for ${profile!.name}, which it cannot work out (${error instanceof Error ? error.message : String(error)})`, where: path.join(generated, slug), unverified: true };
     }
     // Claude Code keeps the copy its first install made while the plugin stays on, so that copy's manifest falls behind on
     // any change of skills. Only the hooks, tool servers and part files the copy
@@ -3372,6 +3375,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
       }
       if (there(recorded, within)) folders.push({ folder: recorded, reader: "grok", moved: false, grok: true });
     }
+    // A profile that was never written has no record either, and no copy to name.
+    if (unsure !== undefined && !(unrecorded && folders.length === 0)) found.push(unsure);
     for (const { folder, reader, moved, grok: isGrok, claude } of folders) {
       const agent = moved ? { antigravity: true as const } : claude ? { claude: true as const } : {};
       // What the copy holds is checked whatever its list says, since an agent runs the files, not the list.
