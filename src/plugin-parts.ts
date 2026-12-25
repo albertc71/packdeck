@@ -1598,7 +1598,7 @@ export function antigravityMatcher(matcher: string | undefined): string | null |
   return [...new Set(names.flatMap((item) => ANTIGRAVITY_TOOLS[item]))].join("|");
 }
 
-// Antigravity groups tool events under a matcher and writes lifecycle events (SessionStart, Stop) as bare entries.
+// Packdeck writes Antigravity's tool events grouped under a matcher and lifecycle events (SessionStart, Stop) as bare entries.
 export function antigravityHookGrouped(event: string | undefined): boolean {
   return event === "PreToolUse" || event === "PostToolUse";
 }

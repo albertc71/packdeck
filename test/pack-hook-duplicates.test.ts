@@ -606,10 +606,11 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
 
 // Intent: beside Antigravity's settings the list, packdeck dedupe omissions and generated Antigravity hooks.json
 // compare a pack's hook by Antigravity's own tool names, as packdeck dedupe does with a copy installed there. Rule:
-// a settings hook there is the pack's hook (and omits it from generated hooks.json and packdeck dedupe omissions)
-// exactly when its matcher is the one Packdeck writes for Antigravity, never when Packdeck leaves the hook out for
-// Antigravity. The settings are given the matchers in that copy, not ones a table here repeats.
-test("bounded check: a hook in Antigravity's settings matches a pack's hook in the list, packdeck dedupe omissions and generated hooks.json exactly when it names the tools as Packdeck writes them for Antigravity (every one or two of 10 tools, both ways to name every tool, 2 ways to name the tools, with and without a copy in Antigravity)", (t) => {
+// a settings hook there is the pack's hook (leaving it out of generated hooks.json and listing it as an Antigravity
+// omission in packdeck dedupe) exactly when its matcher is the one Packdeck writes for Antigravity, never when
+// Packdeck leaves the hook out for Antigravity. The settings are given the matchers in that copy, not ones a table
+// here repeats.
+test("bounded check: a hook in Antigravity's settings matches a pack's hook in the list, lists it as an Antigravity omission in packdeck dedupe and leaves it out of generated hooks.json exactly when it names the tools as Packdeck writes them for Antigravity (every one or two of 10 tools, both ways to name every tool, 2 ways to name the tools, with and without a copy in Antigravity)", (t) => {
   const { homes, plugin, panel, add, allowAll, profileOn } = open(t);
   // Packdeck knows no Antigravity name for the last one, so it writes Antigravity no hook that names it.
   const tools = ["Bash", "Edit", "MultiEdit", "Write", "Read", "Grep", "Glob", "WebFetch", "Task", "NotebookEdit"];
@@ -661,13 +662,15 @@ test("bounded check: a hook in Antigravity's settings matches a pack's hook in t
 });
 
 // Intent: profile hook deduplication and packdeck dedupe omissions compare a pack's hook with Antigravity's settings by
-// Antigravity's own tool names, collapse same-profile hooks that translate to the same Antigravity hook, and leave
-// hooks Packdeck does not write for Antigravity out of Antigravity omissions.
-// Rule: for Antigravity, profile hook deduplication omits an approved pack hook from generated hooks.json and lists an
-// Antigravity omission in packdeck dedupe exactly when Packdeck writes that hook for Antigravity and either
-// Antigravity's settings already run the same hook with the matcher Packdeck writes for Antigravity or an earlier hook
-// in the same profile is written identically for Antigravity.
-test("bounded check: profile hook deduplication omits an Antigravity hook from generated hooks.json and packdeck dedupe omissions exactly when covered by Antigravity settings or an earlier hook in the same profile (PreToolUse, PostToolUse, SessionStart, Stop, UserPromptSubmit, unknown tool, quoted command, pack scripts and same-profile Bash|Bash collapse across 3 settings states)", (t) => {
+// Antigravity's own tool names, omit a later same hook in the same profile, and leave hooks Packdeck does not write
+// for Antigravity out of Antigravity omissions.
+// Rule: for a profile that is on, while Antigravity is present and not paused, an approved pack hook is left out of the
+// generated Antigravity hooks.json and listed as an Antigravity omission in packdeck dedupe exactly when Packdeck would
+// write it for Antigravity and the same hook is already active in Antigravity's settings or comes earlier in the same
+// profile. Two hooks are the same when they have the same event, the same matcher as Packdeck writes it for
+// Antigravity, and start the same program, or a script with the same bytes through the same interpreter, with the same
+// arguments. Timeouts are not compared.
+test("bounded check: profile hook deduplication leaves an Antigravity hook out of generated hooks.json and lists it as an Antigravity omission in packdeck dedupe exactly when the same hook is active in Antigravity settings or comes earlier in the same profile (PreToolUse, PostToolUse, SessionStart, Stop, UserPromptSubmit, unknown tool, quoted command, pack scripts and same-profile Bash|Bash collapse across 3 settings states)", (t) => {
   const { homes, plugin, panel, add, allowAll, profileOn, held } = open(t);
   const script = "#!/bin/sh\nexit 0\n";
   const ownScript = path.join(homes.userHome!, "own", "check.sh");
