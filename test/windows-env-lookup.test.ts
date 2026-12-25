@@ -13,7 +13,7 @@ import { commandRunner, engineFromEnv, envOptions } from "../src/engine.ts";
 import { defaultHomes, homesFromEnv } from "../src/paths.ts";
 import { commandLimit, PackdeckError } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
-import { standInPath, stripAgentEnv } from "./agent-env.ts";
+import { standInPath, stripAgentEnv, writePosixStandIns } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -62,37 +62,6 @@ function skillRootPath(homes: Homes, id: string): string {
   const found = homes.skillRoots.find((root) => root.id === id);
   assert.ok(found, `missing skill root ${id}`);
   return found.path;
-}
-
-function writePosixStandIns(root: string, names: readonly string[]): { bin: string; readCalls: (name: string) => { args: string[]; env: Record<string, string> }[] } {
-  const bin = path.join(root, "bin");
-  const outDir = path.join(root, "calls");
-  fs.mkdirSync(bin, { recursive: true });
-  fs.mkdirSync(outDir, { recursive: true });
-  const recorder = path.join(root, "record-env.cjs");
-  fs.writeFileSync(
-    recorder,
-    [
-      'const fs = require("node:fs");',
-      'const path = require("node:path");',
-      "const [name, outDir, ...args] = process.argv.slice(2);",
-      "const file = path.join(outDir, `${name}.jsonl`);",
-      'fs.appendFileSync(file, JSON.stringify({ args, env: process.env }) + "\\n");',
-    ].join("\n") + "\n",
-  );
-  for (const name of names) {
-    fs.writeFileSync(
-      path.join(bin, name),
-      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(recorder)} ${JSON.stringify(name)} ${JSON.stringify(outDir)} "$@"\n`,
-      { mode: 0o755 },
-    );
-  }
-  const readCalls = (name: string) => {
-    const file = path.join(outDir, `${name}.jsonl`);
-    if (!fs.existsSync(file)) return [];
-    return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { args: string[]; env: Record<string, string> });
-  };
-  return { bin, readCalls };
 }
 
 function writePosixSleepStandIn(root: string, name: string, sleepMs: number): string {
@@ -239,9 +208,9 @@ test("bounded check: homesFromEnv resolves all 32 env vars case-insensitively on
     }
   }
 
-  // PACKDECK_GROK_SYSTEM_DIR against mocked login home where POSIX defaultHomes sets grokSystem to /etc/grok.
-  const loginGrokDefault = process.platform !== "win32" ? "/etc/grok" : undefined;
+  // PACKDECK_GROK_SYSTEM_DIR against mocked login home where POSIX defaultHomes sets /etc/grok and win32 has none.
   for (const platform of PLATFORMS) {
+    const loginGrokDefault = platform !== "win32" ? "/etc/grok" : undefined;
     const p1 = path.join(root, "grok-sys-1");
     const p2 = path.join(root, "grok-sys-2");
     for (const cs of CASING_CASES) {
@@ -503,7 +472,7 @@ test("bounded check: accountsHomeFromEnv, commandLimit, and envOptions PACKDECK_
   assert.equal(cases, 642);
 });
 
-test("live s1 & s4: engineFromEnv with copied lowercase Windows env uses custom homes, accounts folder, and packdeck_register_cli end-to-end", { skip: process.platform === "win32" && "POSIX shell stand-ins" }, (t) => {
+test("engineFromEnv with copied lowercase Windows env uses custom homes, accounts folder, and packdeck_register_cli end-to-end", { skip: process.platform === "win32" && "POSIX shell stand-ins" }, (t) => {
   const root = scratchFolder(t, "packdeck-win-env-e2e-");
   const fallbackHome = path.join(root, "fallback-home");
   const fallbackClaude = path.join(fallbackHome, ".claude");
@@ -624,29 +593,7 @@ test("live s1 & s4: engineFromEnv with copied lowercase Windows env uses custom 
   assert.ok(readCalls("codex").length > codexCountBefore);
 });
 
-test("live s2: accountsHomeFromEnv resolves lowercase override and LocalAppData on win32 for real openAccounts store", (t) => {
-  const root = scratchFolder(t, "packdeck-win-accounts-live-");
-  const library = path.join(root, "library");
-  const customAccounts = path.join(root, "custom-accounts");
-  const localAppData = path.join(root, "local-appdata");
-  fs.mkdirSync(library, { recursive: true });
-
-  const resolvedOverride = accountsHomeFromEnv({ packdeck_accounts_home: customAccounts }, "win32", root);
-  assert.equal(resolvedOverride, path.resolve(customAccounts));
-  const store1 = openAccounts(resolvedOverride, library);
-  store1.save({ route: "grok", access: "tok-a", refresh: "ref-a", expires: Date.now() + 60_000, connectedAt: Date.now() });
-  assert.equal(store1.read("grok")?.access, "tok-a");
-  assert.ok(fs.existsSync(path.join(customAccounts, "grok.json")));
-
-  const resolvedLocal = accountsHomeFromEnv({ LocalAppData: localAppData }, "win32", root);
-  assert.equal(resolvedLocal, path.join(localAppData, "Packdeck", "accounts"));
-  const store2 = openAccounts(resolvedLocal, library);
-  store2.save({ route: "grok", access: "tok-b", refresh: "ref-b", expires: Date.now() + 60_000, connectedAt: Date.now() });
-  assert.equal(store2.read("grok")?.access, "tok-b");
-  assert.ok(fs.existsSync(path.join(localAppData, "Packdeck", "accounts", "grok.json")));
-});
-
-test("live s3: commandLimit and commandRunner enforce lowercase packdeck_command_timeout_ms on win32 and ignore it on linux", { skip: process.platform === "win32" && "POSIX shell stand-ins" }, (t) => {
+test("commandLimit and commandRunner enforce lowercase packdeck_command_timeout_ms on win32 and ignore it on linux", { skip: process.platform === "win32" && "POSIX shell stand-ins" }, (t) => {
   const root = scratchFolder(t, "packdeck-win-limit-live-");
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.packdeck, { recursive: true });

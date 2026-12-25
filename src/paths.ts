@@ -95,7 +95,7 @@ export function pathsOverlap(a: string, b: string): boolean {
   }
 }
 
-export function defaultHomes(home = os.homedir()): Homes {
+export function defaultHomes(home = os.homedir(), platform: NodeJS.Platform = process.platform): Homes {
   const isRealHome = path.resolve(home) === path.resolve(os.homedir());
   return {
     userHome: home,
@@ -105,7 +105,7 @@ export function defaultHomes(home = os.homedir()): Homes {
     gemini: path.join(home, ".gemini", "config"),
     geminiCli: path.join(home, ".gemini"),
     grok: path.join(home, ".grok"),
-    ...(process.platform !== "win32" && isRealHome ? { grokSystem: "/etc/grok" } : {}),
+    ...(platform !== "win32" && isRealHome ? { grokSystem: "/etc/grok" } : {}),
     pi: path.join(home, ".pi", "agent"),
     copilot: path.join(home, ".copilot"),
     kimi: path.join(home, ".kimi"),
@@ -135,7 +135,7 @@ export function envValue(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.
 }
 
 export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir(), platform: NodeJS.Platform = process.platform): Homes {
-  const base = defaultHomes(fallback);
+  const base = defaultHomes(fallback, platform);
   const read = (name: string) => envValue(env, name, platform);
   const claude = read("PACKDECK_CLAUDE_HOME") || read("CLAUDE_CONFIG_DIR") || base.claude;
   const codex = read("PACKDECK_CODEX_HOME") || read("CODEX_HOME") || base.codex;
