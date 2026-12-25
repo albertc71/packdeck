@@ -10,7 +10,7 @@ import { denyRead, readsEverything } from "./deny-read.ts";
 import { setup } from "./panel-setup.ts";
 
 test("Disable switches the picked library skill off and names each installed one that has to stay on", { skip: readsEverything }, async (t) => {
-  const { dir, service, doc, button, nav, until } = await setup(t, undefined, (dir) => {
+  const { dir, service, doc, nav, refresh, until } = await setup(t, undefined, (dir) => {
     const skills = path.join(dir, "cursor", "skills");
     for (const [name, description] of [["changelog", "Keeps CHANGELOG.md in order after each merge"], ["release-notes", "Drafts release notes from merged pull requests"]]) {
       fs.mkdirSync(path.join(skills, name), { recursive: true });
@@ -27,7 +27,7 @@ test("Disable switches the picked library skill off and names each installed one
   const unreadable = path.join(dir, "cursor", "skills", "release-notes", "SKILL.md");
   denyRead(unreadable);
 
-  button("Refresh").click();
+  refresh();
   await until("Refresh finishes", () => doc.querySelector("#app[aria-busy=false]"));
   nav("installed");
   const card = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`);

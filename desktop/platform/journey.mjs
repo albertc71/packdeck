@@ -80,11 +80,12 @@ async function windowCheck(start, action, dataName = scope + '-electron') {
     await page.locator('#content button').first().waitFor();
     step(`${start}-profile`);
     const nav = page.getByRole('navigation', { name: 'Packdeck sections' });
-    await nav.getByRole('button', { name: /^Profiles/ }).click();
-    const toggle = page.locator('.list').getByRole('switch', { name: 'Switch Daily' });
+    await nav.getByRole('button', { name: /^Home/ }).click();
+    await page.locator(`[data-focus-key="profile:${profile}"]`).click();
+    await page.getByRole('list', { name: `In ${profile}`, exact: true }).getByRole('listitem').first().waitFor();
+    await nav.getByRole('button', { name: /^Home/ }).click();
+    const toggle = page.locator('[data-focus-key="profile-switch:Daily"]');
     await toggle.waitFor();
-    await page.locator('.list .row-main').filter({ has: page.getByText(profile, { exact: true }) }).click();
-    assert.match(await page.locator('.detail').innerText(), /WHOLE PACKS\s+matt\b/i);
     await action(page, nav, toggle);
     step(`${start}-close`);
     if (mac) {
@@ -217,9 +218,9 @@ async function run() {
     step('first-switch');
     await toggle.click();
     step('first-confirm');
-    await page.getByRole('button', { name: 'Confirm switch', exact: true }).click();
+    await page.locator('[role="dialog"] [data-focus-key="confirm-switch"]').click();
     step('first-turned-on');
-    await page.locator('[data-slot=packdeck-brand] [data-slot=badge]', { hasText: '1 profile on' }).waitFor();
+    await page.getByRole('heading', { name: '1 profile on', exact: true }).waitFor();
     step('first-saved');
     assert.equal(JSON.parse(fs.readFileSync(settings)).enabledPlugins['pd-daily@packdeck'], true);
     assert.notEqual(fs.readFileSync(codex, 'utf8'), before);
@@ -238,7 +239,8 @@ async function run() {
     await nav.getByRole('button', { name: /^Settings/ }).click();
     for (const name of ['Restore settings', 'Confirm restore']) await page.getByRole('button', { name, exact: true }).click();
     step('second-turned-off');
-    await page.locator('[data-slot=packdeck-brand] [data-slot=badge]', { hasText: 'No profiles on' }).waitFor();
+    await nav.getByRole('button', { name: /^Home/ }).click();
+    await page.getByRole('heading', { name: 'Nothing is on', exact: true }).waitFor();
     step('second-saved');
     restore(settings, original);
     if (!win) assert.equal(fs.statSync(settings).mode & 0o077, 0);

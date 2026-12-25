@@ -7,7 +7,7 @@ import test from "node:test";
 import { fixtures, setup, waitForDom } from "./panel-setup.ts";
 
 for (const [page, tab, label] of [["hook", "hooks", "hook on PostToolUse matching Edit|Write"], ["mcp", "mcp", "tool server notes"]] as const) test(`the ${page} page shows Needs approval and names Claude Code's old copy`, async (t) => {
-  const { dir, service, doc, button, nav } = await setup(t);
+  const { dir, service, doc, button, nav, refresh } = await setup(t);
   const pack = service.add(path.join(fixtures, "toolkit"));
   service.createProfile("Work");
   service.addToProfile("Work", pack.id);
@@ -20,7 +20,7 @@ for (const [page, tab, label] of [["hook", "hooks", "hook on PostToolUse matchin
   const find = (selector: string) => doc.querySelector<HTMLButtonElement>(selector);
   const row = page === "hook" ? `[data-focus-key="hook-inspect:${part.id}"]` : `[data-mcp-id="${part.id}"]`;
   nav("skills");
-  button("Refresh").click();
+  refresh();
   await waitForDom(doc, "the tab", () => find(`[data-focus-key="hub-tab:${tab}"]`));
   find(`[data-focus-key="hub-tab:${tab}"]`)!.click();
   await waitForDom(doc, "the part", () => [...doc.querySelectorAll("[data-focus-key], [data-mcp-id]")].some((node) => node.matches(row)));

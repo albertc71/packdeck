@@ -51,11 +51,11 @@ test("a switches.json that is no list of switches is named above every screen, a
     write(text);
     await waitForDom(doc, `${text} is named`, () => notice().includes("switches.json is not a list of skill switches"));
     await shown("Skills", "code-review");
-    assert.ok(!doc.querySelector('[data-testid="dedupe-banner"]'), "the duplicate check does not name the file a second time");
     for (const [view, words] of [["profiles", "Daily"], ["settings", "Restore"], ["studio", "Your drafts and replies will appear here."], ["skills", "sql-review"]]) {
       nav(view);
       await shown(view, words);
       assert.ok(notice(), `${view} keeps the error in sight`);
+      if (view === "profiles") assert.ok(!doc.querySelector('[data-need="duplicates"]'), "Home's duplicate check does not name the file a second time");
     }
     write(saved);
     await waitForDom(doc, "the error goes once the list is back", () => notice() === "");

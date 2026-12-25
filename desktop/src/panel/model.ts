@@ -11,7 +11,7 @@ import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES, oldAgentNames } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
-import { followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
+import { count, followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText } from "./hub-shared"
 export { followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, packSwitchState, readerless, restorable, skillSwitchText }
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
@@ -74,6 +74,8 @@ export type InstalledSkill = {
   unopenedInside?: UnopenedFolder[]
   linkedParent?: string
 }
+export const skillFile = (skill: Pick<InstalledSkill, "directory">) =>
+  `${skill.directory}${skill.directory.includes("\\") ? "\\" : "/"}SKILL.md`
 export type CustomSkillRoot = { id: string; path: string }
 
 export type Skill = { studioKey?: string; name: string; packId: string; directory?: string; relativePath?: string; folderName?: string; system?: boolean; isSymlink?: boolean }
@@ -107,6 +109,7 @@ export type Snapshot = {
   mcpStashError?: string
   commands?: SlashCommandRecord[]
   dedupe?: Omit<DedupeReport, "harnesses">
+  skillsLoaded?: Partial<Record<HarnessId, string[]>>
   drift?: SnapshotDrift
   crew?: { state: CrewState; source: CrewSource; badges: Record<string, CrewBadge> }
   profiles: Profile[]
@@ -125,7 +128,7 @@ export type Snapshot = {
   withdrawBeforeRemoval?: "on" | "off"
   packageRunners?: "on" | "off"
   grokDedupeMode?: GrokDedupeMode
-  // Where Ask Packdeck opens: docked beside every view, the default, or as a thread in AI Studio.
+  // Where Ask Packdeck opens: docked beside every view, the default, or as a thread in Create.
   askPanel?: "dock" | "studio"
   liveReply?: "thread" | "tab"
   loadoutView?: "on" | "off"
@@ -137,7 +140,7 @@ export type Snapshot = {
 }
 export type Reload = { agent: string; step: string }
 
-// One row of AI Studio's threads, as packdeck.draft.list answers it.
+// One row of Create's threads, as packdeck.draft.list answers it.
 export type DraftSummary = {
   id: string
   kind: "build" | "import" | "mix"
@@ -209,15 +212,19 @@ export async function requestWithNotes(name: string, input?: unknown): Promise<{
 }
 export const notesOf = (error: unknown): string[] => (error as { notes?: string[] } | null)?.notes ?? []
 
-export const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`
+export { count }
+
+// "Daily: omitted skill plan-first for claude (claude already loads it)": a copy the engine left alone on purpose.
+const LEFT_ALONE = /^.+: omitted \S+ .+ for \S+ \(.+\)$/
 
 // Match the complete hint: warnings that also start with an agent name need room to wrap.
-export function report(result: any, agents: AgentIdentity[] = HARNESSES): { reload: Reload[]; notice: string } {
+export function report(result: any, agents: AgentIdentity[] = HARNESSES): { reload: Reload[]; notice: string; skipped: string[] } {
   const value = result?.report ?? result
-  const reload: Reload[] = [], lines: string[] = []
+  const reload: Reload[] = [], lines: string[] = [], skipped: string[] = []
   for (const effect of (value?.effects ?? []) as string[]) {
     const agent = agents.find(({ display, reload }) => effect === `${display}: ${reload}`)
     if (agent) reload.push({ agent: agent.display, step: agent.reload })
+    else if (LEFT_ALONE.test(effect)) skipped.push(effect)
     else lines.push(effect)
   }
   for (const item of (value?.commands ?? []) as Array<{ code: number; command: string; stderr?: string; stdout?: string }>) {
@@ -227,9 +234,8 @@ export function report(result: any, agents: AgentIdentity[] = HARNESSES): { relo
     if (typeof err === "string") lines.push(err)
     else if (err?.error) lines.push(err.id ? `${err.id}: ${err.error}` : err.error)
   }
-  return { reload, notice: lines.join("\n") }
+  return { reload, notice: lines.join("\n"), skipped }
 }
-export const shortStep = (step: string) => step.replace(/^run /, "").replace(/^start a /, "")
 
 export const grokOnly = (pack?: Pack) => pack?.id === "installed:grok" && (pack.sourceHarness ?? "grok") === "grok"
 

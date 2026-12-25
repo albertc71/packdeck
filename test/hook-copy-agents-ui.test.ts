@@ -11,7 +11,7 @@ import { agentName } from "../src/harness-registry.ts";
 const GROK = agentName("grok");
 
 test("the Hooks view says Still active only beside the agent whose copy holds the hook, and its filters agree", async (t) => {
-  const { dir, service, doc, button, nav } = await setup(t);
+  const { dir, service, doc, button, nav, refresh } = await setup(t);
   const pack = service.add(path.join(fixtures, "toolkit"));
   service.createProfile("Work");
   service.addToProfile("Work", pack.id);
@@ -24,7 +24,7 @@ test("the Hooks view says Still active only beside the agent whose copy holds th
   const find = (selector: string) => doc.querySelector<HTMLElement>(selector);
   const expected = ["Claude Needs approval", "Codex Still active", "Antigravity Needs approval", `${GROK} Needs approval`];
   nav("skills");
-  button("Refresh").click();
+  refresh();
   await waitForDom(doc, "the Hooks tab", () => find('[data-focus-key="hub-tab:hooks"]'));
   find('[data-focus-key="hub-tab:hooks"]')!.click();
   await waitForDom(doc, "the hook's card", () => find(`.hook-card[data-hook-id="${hook.id}"]`));

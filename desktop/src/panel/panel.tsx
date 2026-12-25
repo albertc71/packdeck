@@ -1,4 +1,4 @@
-// The desktop panel: Packdeck's sidebar, top bar, notices and its screens, built from the design system in src/ui.
+// The desktop panel: Packdeck's sidebar, notices and its screens, built from the design system in src/ui.
 import * as React from "react"
 import { createRoot } from "react-dom/client"
 
@@ -12,15 +12,17 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 import { TooltipProvider } from "@/components/ui/tooltip"
 
 import type { PaletteResultsProps } from "./command-palette"
-import { count, isWholePackMember, request } from "./model"
+import { Home } from "./home"
+import { CreateProfileDialog, RestoreDialog } from "./home-dialogs"
+import { request } from "./model"
 import { Notices } from "./notices"
-import { markProfileImpactSeen, PanelProvider, usePanel, shownView, viewOn, type State as PanelState } from "./panel-state"
+import { acting, PanelProvider, usePanel, shownView, viewOn, type State as PanelState } from "./panel-state"
 import { Plugins } from "./plugins"
-import { Profiles } from "./profiles"
+import { ProfileImpact } from "./profile-impact"
 import { Live } from "./live-reply"
-import { PanelSidebar, TopBar } from "./shell"
+import { PanelSidebar, ViewHead } from "./shell"
 import { Skills } from "./skills"
-import { useFreshCheck } from "./set-checks"
+import { BottomMessage } from "./undo"
 import { SwitchOffAnyway } from "./switch-off-anyway"
 
 declare const INLINE_PANEL: boolean
@@ -88,10 +90,8 @@ function PaletteDialog() {
 
   return (
     <Dialog open onOpenChange={(open) => set({ paletteOpen: open })}>
-      {/* Software rendering would blur the whole window again on each keystroke. */}
       <DialogContent
         showCloseButton={false}
-        overlayClassName="supports-backdrop-filter:backdrop-blur-none"
         aria-label="Command palette"
         className="command-palette top-[12vh] max-w-[560px] translate-y-0 gap-0 overflow-hidden p-0 shadow-2xl sm:max-w-[560px]"
       >
@@ -205,63 +205,6 @@ function ZoomHud() {
   )
 }
 
-function ProfileImpact() {
-  const { state, set, run, memberSkills, clashes, parts } = usePanel()
-  const impact = state.profileImpact!
-  const profile = state.data?.profiles.find((item) => item.name === impact.name)
-  const others = impact.exclusive ? (state.data?.profiles ?? []).filter((item) => item.name !== impact.name && item.on) : []
-  const change = {
-    operations: [
-      ...others.map((item) => ({ op: "switch" as const, id: `profile:${item.name}`, enabled: false })),
-      { op: "switch" as const, id: `profile:${impact.name}`, enabled: impact.enabled },
-    ],
-  }
-  const { fresh, checking, checkError } = useFreshCheck(true, "packdeck.plugins.check", { set: change, profile: impact.name })
-  const profileClashes = impact.exclusive ? [] : clashes.filter((clash) => clash.profiles.includes(impact.name))
-  const wholePacks = new Set(profile?.members.filter(isWholePackMember).map((member) => member.packId) ?? [])
-  const profileParts = parts.filter((part) => (part.packId && wholePacks.has(part.packId)) || profile?.members.some((member) => (member.kind === "hook" || member.kind === "mcp") && member.memberId === part.id))
-  const needApproval = profileParts.filter((part) => part.status === "needs-yes" || part.status === "changed").length
-  const refusedParts = profileParts.filter((part) => part.status === "refused").length
-  // Not the page's error, which can be older than this preview or come from another action.
-  const [refused, setRefused] = React.useState<{ impact: typeof impact; reason: string } | null>(null)
-  const cancel = () => set({ profileImpact: null })
-  return <Dialog open onOpenChange={(open) => { if (!open && !state.busy) cancel() }}>
-    <DialogContent className="max-h-[90vh] overflow-y-auto">
-      <DialogHeader>
-        <DialogTitle>{impact.exclusive && others.length ? `Switch to ${impact.name} only?` : `${impact.enabled ? "Turn on" : "Turn off"} ${impact.name}?`}</DialogTitle>
-        <DialogDescription>{impact.exclusive && others.length ? `Turns off ${others.map((item) => item.name).join(", ")} and turns on ${impact.name}. Read-only preview. Nothing is written until you press Confirm switch.` : "Read-only preview. Nothing is written until you press Confirm switch."}</DialogDescription>
-      </DialogHeader>
-      {/* In the preview, as it covers the notice line and Confirm switch clears that line. */}
-      {impact.notes?.length ? <Alert><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{impact.notes.join("\n")}</AlertDescription></Alert> : null}
-      <div className="space-y-2 text-sm">
-        <p>{profile ? `${count(memberSkills(profile).length, "skill")} and ${count(profile.members.filter((member) => member.kind && member.kind !== "skill").length, "other item")} in this profile.` : "This profile is no longer available."}</p>
-        {profileClashes.length ? <p className="text-warning-foreground">{`${count(profileClashes.length, "active clash")} with another turned-on profile: ${profileClashes.map((c) => c.name).join(", ")}.`}</p> : null}
-        {needApproval || refusedParts ? <p className="text-warning-foreground">{[needApproval ? `${count(needApproval, "executable part")} still need exact-byte approval` : "", refusedParts ? `${count(refusedParts, "part")} refused` : ""].filter(Boolean).join(" · ")}.</p> : null}
-        <p>Detected agents may need a new session. Existing approvals remain subject to their exact-byte checks, and Undo or Restore agent settings can reverse this change.</p>
-        {fresh?.destinations?.flatMap((destination) => destination.agents).length ? <p>Agents: {[...new Set(fresh.destinations.flatMap((destination) => destination.agents))].map((id) => state.data?.agents?.find((agent) => agent.id === id)?.display ?? id).join(", ")}</p> : null}
-        {fresh?.destinations?.flatMap((destination) => destination.files).length ? <details><summary>Settings files checked</summary><ul className="list-disc break-all pl-5">{[...new Set(fresh.destinations.flatMap((destination) => destination.files))].map((file) => <li key={file}>{file}</li>)}</ul></details> : null}
-        {checking ? <p role="status">Checking impact…</p> : checkError ? <p role="alert">{checkError}</p> : fresh?.refusals.length ? <p role="alert">{fresh.refusals.map((refusal) => refusal.text).join("; ")}</p> : <ul className="list-disc pl-5">{fresh?.steps.map((step, index) => <li key={index}>{step.text}</li>)}</ul>}
-      </div>
-      {refused?.impact === impact ? <Alert variant="destructive"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{refused.reason}</AlertDescription></Alert> : null}
-      <DialogFooter>
-        <Button variant="outline" onClick={cancel}>Cancel</Button>
-        <Button variant="brand" disabled={!profile || state.busy || checking || !fresh?.ok || !fresh.digest} onClick={() => void run(async () => {
-          setRefused(null)
-          const result = await request("packdeck.plugins.apply", { set: fresh!.prepared ?? change, digest: fresh!.digest }).catch((error: unknown) => {
-            setRefused({ impact, reason: (error as Error)?.message || String(error) })
-            throw error
-          })
-          markProfileImpactSeen(impact.name, profile)
-          // The switch itself is done. Without this record the tray only shows the preview once more.
-          if (fresh!.scope) await request("packdeck.profile.previewed", { name: impact.name, scope: fresh!.scope }).catch(() => undefined)
-          set({ profileImpact: null })
-          return result
-        }, `Switching ${impact.name}`)}>Confirm switch</Button>
-      </DialogFooter>
-    </DialogContent>
-  </Dialog>
-}
-
 // All entry points, including command palette actions, confirm the same library-wide scope.
 function ConfirmOff({ what }: { what: "skills" | "profiles" }) {
   const { state, set, run } = usePanel()
@@ -303,16 +246,16 @@ function Panel() {
   return (
     <SidebarProvider id="app" open={!narrow} keyboardShortcut={false} aria-busy={state.busy || state.readerRefreshing} className="h-svh min-h-0 overflow-hidden">
       <PanelSidebar />
-      {/* Not SidebarInset, which is a main element: the top bar is the page's banner and only the screen is its main
-          content, as in the hand-built panel. */}
+      {/* Not SidebarInset, which is a main element: a view's heading is the page's banner and only the screen is its main
+          content. */}
       <div className="relative flex h-svh w-full min-w-0 flex-1 flex-col bg-background">
-        <TopBar />
+        <ViewHead />
         <Notices />
-        <div className="relative flex min-h-0 flex-1 border-t">
+        <div className="relative flex min-h-0 flex-1">
           <main id="content" className="flex min-h-0 min-w-0 flex-1">
             {state.busy && !state.data ? (
               <div className="m-auto flex items-center gap-2 text-sm text-muted-foreground"><Spinner />Loading library…</div>
-            ) : shown === "profiles" ? <Profiles /> : shown === "skills" ? <Skills /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
+            ) : shown === "profiles" ? <Home /> : shown === "skills" ? <Skills /> : shown === "loadout" ? <Loadout /> : shown === "studio" ? <Studio /> : shown === "live" ? <Live /> : shown === "plugins" ? <Plugins /> : <Settings />}
           </main>
           {docked && state.data ? <AskDock /> : null}
         </div>
@@ -320,7 +263,7 @@ function Panel() {
         {/* Nested inside Reader's Dialog while the Inspector is open so Base UI transfers focus and Escape cleanly. */}
         {state.terminalTarget && !state.reader ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
         <CommandPalette />
-        {state.addOpen ? <Dialog open onOpenChange={(open) => { if (!open && !state.busy) set({ addOpen: false, addThread: "" }) }}>
+        {state.addOpen ? <Dialog open onOpenChange={(open) => { if (!open && !acting(state)) set({ addOpen: false, addThread: "" }) }}>
           <DialogContent className="flex max-h-[90vh] max-w-[760px] flex-col overflow-auto">
             <DialogHeader><DialogTitle>Add pack</DialogTitle><DialogDescription>Review a link or folder before saving it to your library.</DialogDescription></DialogHeader>
             {state.error ? <Alert variant="destructive"><AlertDescription>{state.error}</AlertDescription></Alert> : null}
@@ -329,6 +272,9 @@ function Panel() {
         </Dialog> : null}
         {typeof state.confirmOff === "string" ? <ConfirmOff what={state.confirmOff} /> : state.confirmOff && !state.reader ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
         {state.profileImpact ? <ProfileImpact /> : null}
+        {state.create ? <CreateProfileDialog /> : null}
+        {state.restoreOpen ? <RestoreDialog /> : null}
+        <BottomMessage />
         <ZoomHud />
       </div>
     </SidebarProvider>

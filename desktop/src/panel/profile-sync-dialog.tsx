@@ -29,9 +29,9 @@ const STATUS_BADGE: Record<
   "already-approved-locally": { label: "Approved locally", variant: "success" },
 }
 
-function ExportPane({ onClose }: { onClose: () => void }) {
+function ExportPane({ onClose, first }: { onClose: () => void; first?: string }) {
   const { profiles, set } = usePanel()
-  const [selected, setSelected] = React.useState<string[]>([])
+  const [selected, setSelected] = React.useState<string[]>(first ? [first] : [])
   const [result, setResult] = React.useState<ExportProfilesResult | null>(null)
   const [loading, setLoading] = React.useState(false)
   const [error, setError] = React.useState("")
@@ -534,11 +534,12 @@ function ImportPane({ onClose }: { onClose: () => void }) {
   )
 }
 
-export function ProfileSyncDialog({ mode, onClose }: { mode: ProfileSyncMode; onClose: () => void }) {
+// first is the profile an export starts with; without it every profile is included.
+export function ProfileSyncDialog({ mode, onClose, first }: { mode: ProfileSyncMode; onClose: () => void; first?: string }) {
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
       <DialogContent className="flex max-h-[calc(100vh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-2xl">
-        {mode === "export" ? <ExportPane onClose={onClose} /> : <ImportPane onClose={onClose} />}
+        {mode === "export" ? <ExportPane onClose={onClose} first={first} /> : <ImportPane onClose={onClose} />}
       </DialogContent>
     </Dialog>
   )
