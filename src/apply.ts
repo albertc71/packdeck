@@ -2792,18 +2792,180 @@ class RouteChanged extends PackdeckError {
 // Which agents each skill in a profile's generated plugin goes to while the saved switches cannot be read, error saying why:
 // the ones that had it in the plugin Packdeck's record says it published last, so a plugin written again for a yes taken
 // back does not bring a switched-off skill back. unknown is the error when Packdeck cannot work that out: the profile holds a
-// saved copy, whose agents only the switches choose, or there is no record, which unrecorded says.
-function withoutSwitches(home: string, profile: Profile | undefined, packs: PackRecord[], error: string | undefined, plan: ProfilePluginDedupe | undefined): { dedupe?: ProfilePluginDedupe; unknown?: string; unrecorded?: true } {
+// saved copy, whose agents only the switches choose, there is no record (which unrecorded says), or a recorded skill file
+// cannot be matched back to one skill in the profile.
+function withoutSwitches(home: string, profile: Profile | undefined, packs: PackRecord[], error: string | undefined, plan: ProfilePluginDedupe | undefined, inventory?: Inventory): { dedupe?: ProfilePluginDedupe; unknown?: string; unrecorded?: true } {
   if (profile === undefined || error === undefined) return { dedupe: plan };
-  const skills = profileSkills(profile.on ? profile : availableMembers(profile, packs, true), packs);
+  const active = profile.on ? profile : availableMembers(profile, packs, true);
+  const skills: SkillRecord[] = [];
+  const seenDirs = new Set<string>();
+  for (const skill of profileSkills(active, packs)) {
+    const key = path.resolve(skill.directory);
+    if (seenDirs.has(key)) continue;
+    seenDirs.add(key);
+    skills.push(skill);
+  }
   if (skills.length === 0) return { dedupe: plan };
   if (skills.some((skill) => isSavedCopy(packs.find((pack) => pack.id === skill.packId), skill.name))) return { unknown: error };
+  const slug = pluginSlug(profile.name);
   let record: Published | null = null;
-  try { record = loadPublished(home, pluginSlug(profile.name), plainUnder(home)); } catch { /* A record that cannot be reached is none. */ }
+  try { record = loadPublished(home, slug, plainUnder(home)); } catch { /* A record that cannot be reached is none. */ }
   if (record === null) return { unknown: error, unrecorded: true };
   const { files } = record;
-  const omitSkills = new Map(skills.map((skill) => [path.resolve(skill.directory), new Set(COPY_HARNESSES.filter((harness) =>
-    !["skills", `${harness}-skills`].some((folder) => files.has(`${folder}/${skillLinkName(skill.name)}/SKILL.md`))))]));
+  const wroteAt = (rel: string): Wrote[] => (files.get(rel) ?? []).filter(isWrote);
+
+  // Translated command-skills can sit in codex-skills/ or antigravity-skills/ under a switched-off skill's name.
+  // Verify the plugin's command record against the published digest so only Packdeck's own list is trusted.
+  let commandSkillFiles: Set<string> | null = null;
+  const commandRecordWrote = wroteAt(COMMANDS_RECORD);
+  if (commandRecordWrote.length === 0) {
+    commandSkillFiles = new Set();
+  } else {
+    try {
+      const recordFile = path.join(home, "generated", "marketplace", "plugins", slug, COMMANDS_RECORD);
+      const seen = fs.lstatSync(recordFile, { bigint: true, throwIfNoEntry: false });
+      if (seen?.isFile() && seen.size <= BigInt(RECORD_LIMIT)) {
+        const bytes = readPlain(recordFile, home, seen, (fd) => fs.readFileSync(fd));
+        if (commandRecordWrote.some((one) => one.sum === digest(bytes))) {
+          const parsed = JSON.parse(bytes.toString("utf8")) as { commands?: unknown };
+          if (Array.isArray(parsed.commands)) {
+            commandSkillFiles = new Set(parsed.commands.flatMap((item) =>
+              item && typeof item === "object" && typeof (item as { skillFile?: unknown }).skillFile === "string"
+                ? [(item as { skillFile: string }).skillFile]
+                : []));
+          }
+        }
+      }
+    } catch { /* Withheld or unreadable plugin folder; fall back to matching offered command-skill digests below. */ }
+  }
+
+  let commandSumsCache: Map<string, Set<string>> | null = null;
+  const commandSums = (): Map<string, Set<string>> => {
+    if (commandSumsCache !== null) return commandSumsCache;
+    commandSumsCache = new Map();
+    const wholePackIds = new Set(active.members.filter(isWholePackMember).map((member) => member.packId));
+    const selectedCommandMembers = active.members.filter((member) => member.kind === "command");
+    const candidatePackIds = [...new Set([...wholePackIds, ...selectedCommandMembers.filter((member) => !member.packId.startsWith("installed:")).map((member) => member.packId)])];
+    const allowPackageRunners = packageRunnersAllowed(home);
+    const inv = inventory ?? new Map();
+    for (const packId of candidatePackIds) {
+      const pack = packs.find((item) => item.id === packId);
+      if (!pack) continue;
+      const filesRoot = packFilesRoot(home, pack.id);
+      const isWhole = wholePackIds.has(pack.id);
+      for (const parts of packParts(filesRoot, pack, inv, { allowPackageRunners })) {
+        const rootRel = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
+        for (const found of parts.commands) {
+          const selected = isWhole || selectedCommandMembers.some((member) =>
+            member.packId === pack.id && (member.memberId
+              ? member.memberId === libraryCommandId(pack.id, rootRel, found.file)
+              : member.memberName?.toLowerCase() === found.name.replace(/\.md$/i, "").toLowerCase()));
+          if (!selected || !found.written) continue;
+          const offered = commandSkill({ ...found, bytes: found.written });
+          if (!offered) continue;
+          const set = commandSumsCache.get(offered.name) ?? new Set<string>();
+          set.add(digest(offered.text));
+          commandSumsCache.set(offered.name, set);
+        }
+      }
+    }
+    return commandSumsCache;
+  };
+
+  const skillSumsCache = new Map<string, Set<string> | null>();
+  const skillSums = (skill: SkillRecord): Set<string> | null => {
+    const key = path.resolve(skill.directory);
+    if (skillSumsCache.has(key)) return skillSumsCache.get(key)!;
+    try {
+      const raw = fs.readFileSync(skillTextFile(skill));
+      const sums = new Set([digest(raw)]);
+      const gated = gateFrontMatter(raw);
+      if (gated) sums.add(digest(gated.bytes));
+      skillSumsCache.set(key, sums);
+      return sums;
+    } catch {
+      skillSumsCache.set(key, null);
+      return null;
+    }
+  };
+
+  // Keep dedupe omissions already planned for this profile so damaged switches never re-introduce shadowed copies.
+  const omitSkills = new Map([...(plan?.omitSkills ?? [])].map(([key, set]) => [key, new Set(set)]));
+  const omitFor = (skill: SkillRecord, harness: (typeof COPY_HARNESSES)[number]) => {
+    const key = path.resolve(skill.directory);
+    const set = omitSkills.get(key) ?? new Set<(typeof COPY_HARNESSES)[number]>();
+    set.add(harness);
+    omitSkills.set(key, set);
+  };
+
+  const byLink = new Map<string, SkillRecord[]>();
+  for (const skill of skills) {
+    const fold = skillLinkName(skill.name).toLowerCase();
+    const group = byLink.get(fold) ?? [];
+    group.push(skill);
+    byLink.set(fold, group);
+  }
+
+  for (const [fold, group] of byLink) {
+    const kept = new Map(group.map((skill) => [path.resolve(skill.directory), new Set<(typeof COPY_HARNESSES)[number]>()]));
+    const links = [...new Set(group.map((skill) => skillLinkName(skill.name)))];
+    for (const harness of COPY_HARNESSES) {
+      for (const link of links) {
+        const candidates = group.filter((skill) => skillLinkName(skill.name) === link);
+        for (const folder of ["skills", `${harness}-skills`]) {
+          const rel = `${folder}/${link}/SKILL.md`;
+          const entries = wroteAt(rel);
+          if (entries.length === 0) continue;
+          const scopedCommandSlot = folder !== "skills" && (harness === "codex" || harness === "antigravity");
+          if (scopedCommandSlot) {
+            if (commandSkillFiles !== null) {
+              if (commandSkillFiles.has(rel)) continue;
+            } else {
+              const cmdDigests = commandSums().get(link.toLowerCase());
+              const isCmd = cmdDigests !== undefined && entries.some((one) => cmdDigests.has(one.sum));
+              const matchingSkills = candidates.filter((skill) => {
+                const sums = skillSums(skill);
+                return sums !== null && entries.some((one) => sums.has(one.sum));
+              });
+              if (isCmd && matchingSkills.length === 0) continue;
+              if (isCmd || matchingSkills.length !== 1) return { unknown: error };
+              kept.get(path.resolve(matchingSkills[0].directory))!.add(harness);
+              continue;
+            }
+          }
+          if (group.length === 1) {
+            kept.get(path.resolve(candidates[0].directory))!.add(harness);
+            continue;
+          }
+          const matching = candidates.filter((skill) => {
+            const sums = skillSums(skill);
+            return sums !== null && entries.some((one) => sums.has(one.sum));
+          });
+          if (matching.length !== 1) return { unknown: error };
+          kept.get(path.resolve(matching[0].directory))!.add(harness);
+        }
+      }
+    }
+    for (const skill of group) {
+      const had = kept.get(path.resolve(skill.directory))!;
+      for (const harness of COPY_HARNESSES) if (!had.has(harness)) omitFor(skill, harness);
+    }
+    if (group.length > 1) {
+      // Two copies ending up in the same folder root would fail createFile with EEXIST and abort withdrawal.
+      const claimedRoots = new Set<string>();
+      for (const skill of group) {
+        const omitted = omitSkills.get(path.resolve(skill.directory));
+        const finalHarnesses = COPY_HARNESSES.filter((harness) => !omitted?.has(harness));
+        if (finalHarnesses.length === 0) continue;
+        const roots = finalHarnesses.length === COPY_HARNESSES.length ? ["skills"] : finalHarnesses.map((h) => `${h}-skills`);
+        for (const root of roots) {
+          const slot = `${root}/${fold}`;
+          if (claimedRoots.has(slot)) return { unknown: error };
+          claimedRoots.add(slot);
+        }
+      }
+    }
+  }
   return { dedupe: { omitHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills } };
 }
 
@@ -2839,7 +3001,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
         route.skipped.push(`${slug} (${ROUTE_CAUSES[refused]})`);
         return [];
       }
-      const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan?.bySlug.get(slug));
+      const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan?.bySlug.get(slug), inventory);
       if (unknown !== undefined) return [`Packdeck left ${path.join(home, "generated", "marketplace", "plugins", slug)} as it is: ${unknown}`];
       const files = kept ? new Map<string, Buffer | string>() : undefined;
       if (files) kept?.set(slug, files);
@@ -3017,7 +3179,7 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
     }
     const slug = path.basename(file);
     const profile = profiles.find((item) => pluginSlug(item.name) === slug);
-    const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan.bySlug.get(slug));
+    const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan.bySlug.get(slug), inventory);
     if (unknown !== undefined) left.push(`Packdeck left ${file} out: ${unknown}, and the next switch writes it again`);
     else if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupe, grokOverrides, options.homes, options.allowRoots);
   }
@@ -3082,7 +3244,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       effects.push(`Packdeck left ${folder} as it is: nothing shows Packdeck wrote it`);
       continue;
     }
-    const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan?.bySlug.get(slot.name));
+    const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan?.bySlug.get(slot.name), inventory);
     if (unknown !== undefined) {
       effects.push(`Packdeck left ${folder} as it is: ${unknown}`);
       continue;
@@ -3339,7 +3501,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     let unsure: (typeof found)[number] | undefined;
     let unrecorded = false;
     try {
-      const { dedupe, unknown, unrecorded: missing } = withoutSwitches(home, profile, packs, switchesError, dedupePlan.bySlug.get(slug));
+      const { dedupe, unknown, unrecorded: missing } = withoutSwitches(home, profile, packs, switchesError, dedupePlan.bySlug.get(slug), inventory);
       unrecorded = missing === true;
       if (unknown !== undefined) throw new PackdeckError(unknown);
       const now = payloads(dedupe);
