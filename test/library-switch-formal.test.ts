@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { indexSkillSwitches } from "../desktop/src/panel/skill-switches.ts";
 import { clashes } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { agentName } from "../src/harness-registry.ts";
@@ -81,6 +82,53 @@ for (const [shares, folder, name] of [["its name", "planning", "plan-first"], ["
     const pairs = new Set<string>();
     walk(0, () => walk(1, () => pairs.add(off.map((agents) => AGENTS.filter((agent) => agents.has(agent)).join("+")).join(" / "))));
     assert.equal(pairs.size, 256);
+  });
+}
+
+// Bounded check of one rule on the real engine and the window's own switch code. README.md says that with your own copy of a
+// skill switched off, Claude Code and Codex get the copy of a profile that is on, so the window shows a library skill on in
+// each of them exactly when no library switch that is off reaches it there, and names no own copy's switch as holding it off.
+// Every state of seven switches is met: the library skill's for each agent, another pack's of its name for Claude Code, and
+// those of the person's own copies in Claude Code's and Codex's folders, saved for every agent or for that agent alone.
+for (const [saved, alone] of [["every agent", false], ["its agent alone", true]] as const) {
+  test(`the window shows a library skill on in Claude Code and Codex by library switches alone, with own copies switched for ${saved}`, (t) => {
+    const { scratch, homes, engine, addPack, given } = setup(t);
+    const [alpha, beta] = ["alpha", "beta"].map((id) => addPack(id, { "plan-first": "plan-first" }));
+    for (const home of [homes.claude, homes.codex]) fs.cpSync(path.join(scratch, alpha, "plan-first"), path.join(home, "skills", "plan-first"), { recursive: true });
+    engine.scan();
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", alpha);
+    engine.on("Daily");
+    const requests = createPanelRequests(engine);
+    const switches: Array<{ pack: string; harness?: Agent }> = [
+      ...AGENTS.map((harness) => ({ pack: alpha, harness })),
+      { pack: beta, harness: "claude" },
+      ...(["claude", "codex"] as const).map((harness) => ({ pack: `installed:${harness}`, ...(alone ? { harness } : {}) })),
+    ];
+    const off = new Set<number>();
+    const isOff = (pack: string, harness?: Agent) => [...off].some((at) => switches[at].pack === pack && (!harness || switches[at].harness === harness));
+    const states = new Set<string>();
+    for (let step = 1; ; step += 1) {
+      const label = `off: ${[...off].map((at) => `${switches[at].pack} for ${switches[at].harness ?? "every agent"}`).join(", ") || "none"}`;
+      const snapshot = requests["packdeck.snapshot"]();
+      const enabled = indexSkillSwitches(snapshot);
+      const has = (agent: Agent) => snapshot.skillsLoaded[agent]?.includes("plan-first") === true;
+      const claude = !isOff(alpha, "claude") && !isOff(beta), codex = !isOff(alpha, "codex");
+      assert.equal(enabled(alpha, "plan-first", "claude"), claude, `the window for Claude Code, ${label}`);
+      assert.equal(enabled(alpha, "plan-first", "codex"), codex, `the window for Codex, ${label}`);
+      assert.deepEqual(enabled.offElsewhere(alpha, "plan-first").filter(({ agents }) => agents.includes("claude")).map(({ packId }) => packId), isOff(beta) ? [beta] : [], `the switches named for Claude Code, ${label}`);
+      // A library switch goes by name in Claude Code's settings and so takes the own copy too; in Codex it leaves that copy on.
+      assert.equal(has("claude"), claude, `what Claude Code has, ${label}`);
+      assert.equal(has("codex"), codex || !isOff("installed:codex"), `what Codex has, ${label}`);
+      if (isOff("installed:claude")) assert.equal(given("pd-daily", "plan-first").includes("claude"), claude, `the profile's plugin for Claude Code, ${label}`);
+      if (isOff("installed:codex")) assert.equal(given("pd-daily", "plan-first").includes("codex"), codex, `the profile's plugin for Codex, ${label}`);
+      states.add([...off].sort().join());
+      const at = Math.log2(step & -step);
+      if (at === switches.length) break;
+      engine.skillSwitch("plan-first", off.has(at), switches[at].pack, { harness: switches[at].harness });
+      if (!off.delete(at)) off.add(at);
+    }
+    assert.equal(states.size, 2 ** 7);
   });
 }
 
