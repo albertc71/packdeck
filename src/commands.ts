@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { applyAfterMove, COMMANDS_RECORD, type ApplyOptions } from "./apply.ts";
+import { applyAfterMove, type ApplyOptions } from "./apply.ts";
 import { AGENTS, PACKDECK_WRITES_FOR, RULES } from "./compatibility.ts";
 import { folderEntries } from "./closed-folders.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
 import { entityAllowRoots, harnessesForRoot, installedCommandRoots, packFilesRoot, pluginSlug, readPlain, resolveInstalledCommandFile, routeLeaf } from "./paths.ts";
-import { packParts, type Inventory } from "./plugin-parts.ts";
+import { COMMANDS_RECORD, packParts, type Inventory } from "./plugin-parts.ts";
 import { assertEntityRestoreRoute, quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";

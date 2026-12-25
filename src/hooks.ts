@@ -20,8 +20,8 @@ import { closedBy, folderEntries, outermostClosed, reportClosedEntry } from "./c
 import {
   canonicalHookIdentity,
   comparableMatcher,
+  hookClashName,
   isGrokHookDisabled,
-  isInterpreterName,
   loadedPlugins,
   normalizeHookEvent,
   readGrokCompatState,
@@ -41,6 +41,7 @@ import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import { scriptWordIndex } from "./script-word.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
@@ -1655,6 +1656,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): { 
           rawEvent: hook.event,
           matcher,
           ...(command !== undefined ? { command } : {}),
+          clashName: hookClashName(hook),
           ...(hook.launch || argv.length > 0 ? { argv } : {}),
           ...(url !== undefined ? { url, host: hook.host } : {}),
           sourceFile: path.join(parts.root, hook.config),
@@ -1888,6 +1890,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
   // One settings file can hold many hooks, and what is around it is looked up once for all of them.
   const around = oncePerFile(manifestsAround);
   const realOf = oncePerFile((file) => safeRealPath(file) ?? file);
+  const roots = shownSourceRoots(homes, home);
   for (const hook of [...found.inSettings, ...takenOut]) {
     if (hook.kind !== "command" || hook.command === undefined) continue;
     // The hook list and the lookup of overlaps each split the same command in their own way.
@@ -1898,15 +1901,14 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
     ];
     for (const words of ways) {
       const script = localScriptPlace(words, path.dirname(hook.sourceFile));
-      if (script) {
-        scripts.add(script.file);
-        const named = words[script.scriptIndex];
-        if (!path.isAbsolute(named)) {
-          scripts.add(path.resolve(shownScriptBase(hook, realOf, around), named));
-          if (process.platform !== "win32") for (const manifest of around(hook.sourceFile).lookedFor) markers.add(manifest);
-        }
-      }
+      if (script) scripts.add(script.file);
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
+    }
+    for (const word of Object.values(shownScriptWords(hook))) {
+      const file = path.isAbsolute(word) ? word : path.resolve(shownScriptBase(hook, realOf, around), word);
+      // The screen refuses a file outside the agents' folders, such as the installed node a command names by its path.
+      if (!fs.existsSync(file) || insideRoot(realOf(file), roots)) scripts.add(file);
+      if (!path.isAbsolute(word) && process.platform !== "win32") for (const manifest of around(hook.sourceFile).lookedFor) markers.add(manifest);
     }
   }
   return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders] };
@@ -2227,6 +2229,10 @@ function withProfiles(home: string, options: ApplyOptions, effects: string[]): P
   return { effects: [...new Set([...effects, ...after.effects])], commands: after.commands };
 }
 
+function libraryHookHarnessError(id: string, harness: HarnessId): PackdeckError {
+  return new PackdeckError(`library hook ${id} has one yes for every agent, so it cannot be switched for ${harness} alone; nothing was changed`);
+}
+
 function switchHook(
   home: string,
   options: ApplyOptions,
@@ -2251,6 +2257,10 @@ function switchHook(
 
   // Library hooks enforce PACK-37 hash-bound approvals strictly.
   if (hook.sourceKind === "library") {
+    // A library hook has one hash-bound yes across all agents; passing over a named agent would change every agent.
+    if (harness !== undefined) {
+      throw libraryHookHarnessError(hook.id, harness);
+    }
     if (enabled) {
       if (hook.refused) {
         throw new PackdeckError(`the ${hook.name} cannot be switched on: ${hook.refused}`);
@@ -2390,6 +2400,17 @@ export function toggleHooksMany(
     denyPart: (partId: string) => { effects: string[] };
   },
 ): { hooks: HookRecord[]; changed: boolean; effects: string[]; notices: string[]; commands?: ApplyReport["commands"] } {
+  // Refuse a single-agent switch on any pack hook before mutating earlier items, so a batch naming one changes nothing.
+  if (items.some((item) => item.harness !== undefined)) {
+    const hooks = scanHooks(options.homes, home);
+    for (const item of items) {
+      if (item.harness === undefined) continue;
+      const hook = hooks.find((candidate) => candidate.id === item.id);
+      if (hook?.sourceKind === "library") {
+        throw libraryHookHarnessError(hook.id, item.harness);
+      }
+    }
+  }
   const done: HookToggleResult[] = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];
@@ -2474,13 +2495,16 @@ export function detectHookPluginRoot(hook: Pick<HookRecord, "pluginRoot" | "sour
   return hook.command && HOOK_PLUGIN_ROOT_VARS.some((token) => hook.command!.includes(token)) ? usual : null;
 }
 
-// The file of its own pack that a library hook runs: its program, or the file that program is given first. It is read
-// from the pack's own words, since the record's command names the folder an approval copies the file to.
+// The file of its own pack that a library hook runs: its program, the script its interpreter runs, or the file another
+// program is given first. It is read from the pack's own words, since the record's command names the folder an approval
+// copies the file to.
 function packScript(hook: HookRecord): { file: string; root: string; startsItself: boolean } | null {
   const root = hook.sourceKind === "library" && hook.pluginRoot ? safeRealPath(hook.pluginRoot) : null;
-  const words = hook.argv?.slice(0, 2) ?? [];
-  const at = words.findIndex((item) => item.startsWith(`${ROOT_WORD}/`));
-  return root && at >= 0 ? { file: path.join(root, words[at].slice(ROOT_WORD.length)), root, startsItself: at === 0 } : null;
+  const words = hook.argv ?? [];
+  const inPack = (at: number) => words[at]?.startsWith(`${ROOT_WORD}/`) ?? false;
+  // The pack's own file is what runs, also when the pack names it like an interpreter, as in bin/python.
+  const at = inPack(0) ? 0 : scriptWordIndex(words) || 1;
+  return root && inPack(at) ? { file: path.join(root, words[at].slice(ROOT_WORD.length)), root, startsItself: at === 0 } : null;
 }
 
 function readScript(file: string, allowRoots: string[], startsItself = false): { scriptPath: string; scriptContent: string } | null {
@@ -2504,6 +2528,29 @@ function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "c
   return process.platform === "win32" ? path.dirname(realOf(hook.sourceFile)) : (detectHookPluginRoot(hook, around) ?? path.dirname(hook.sourceFile));
 }
 
+// The words of a settings hook's command that the open hook's screen looks up as its script. own comes first: a script the
+// command starts by its path is what runs, also when it is named like an interpreter. A compiled program there, as in a
+// Python environment, is the interpreter itself, and a bare name is looked up on PATH.
+function shownScriptWords(hook: Pick<HookRecord, "command" | "argv" | "explicitArgv" | "pluginRoot">): { own?: string; named?: string } {
+  const { pluginRoot } = hook;
+  const expand = (text: string) => pluginRoot
+    ? text.replaceAll("${CLAUDE_PLUGIN_ROOT}", () => pluginRoot).replaceAll("${PLUGIN_ROOT}", () => pluginRoot)
+    : text;
+  // A hook written with a list of arguments keeps them there; its command has them joined, where a space splits a path.
+  const words = hook.explicitArgv && hook.argv
+    ? hook.argv.map(expand)
+    : splitShellWords(expand(hook.command ?? ""), { posixBlanks: process.platform !== "win32" });
+  const named = words[scriptWordIndex(words)];
+  return { ...(/[\\/]/.test(words[0] ?? "") ? { own: words[0] } : {}), ...(named ? { named } : {}) };
+}
+
+const shownSourceRoots = (homes: Homes, home: string) => [
+  ...entityAllowRoots(homes),
+  path.join(home, "disabled"),
+  path.join(home, "library"),
+  ...(homes.grokSystem ? [homes.grokSystem] : []),
+];
+
 export function readHookSource(homes: Homes, home: string, id: string): HookSourceRead {
   const hook = scanHooks(homes, home).find((item) => item.id === id);
   if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
@@ -2514,12 +2561,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
     return { hook, content };
   }
 
-  const allowRoots = [
-    ...entityAllowRoots(homes),
-    path.join(home, "disabled"),
-    path.join(home, "library"),
-    ...(homes.grokSystem ? [homes.grokSystem] : []),
-  ];
+  const allowRoots = shownSourceRoots(homes, home);
 
   let targetFile = hook.sourceFile;
   if (hook.quarantined) {
@@ -2557,17 +2599,10 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
 
   let script: ReturnType<typeof readScript> = null;
   if (hook.command && hook.storage !== "standalone-file") {
-    const expanded = hook.pluginRoot
-      ? hook.command
-          .replaceAll("${CLAUDE_PLUGIN_ROOT}", hook.pluginRoot)
-          .replaceAll("${PLUGIN_ROOT}", hook.pluginRoot)
-      : hook.command;
-    const tokens = splitShellWords(expanded, { posixBlanks: process.platform !== "win32" });
-    const candidate = tokens.length >= 2 && isInterpreterName(tokens[0]) ? tokens[1] : tokens[0];
-    if (candidate && !candidate.startsWith("-")) {
-      const fullScript = path.isAbsolute(candidate) ? candidate : path.resolve(shownScriptBase(hook, () => resolved), candidate);
-      script = readScript(fullScript, allowRoots);
-    }
+    const { own, named } = shownScriptWords(hook);
+    const baseDir = shownScriptBase(hook, () => resolved);
+    const read = (word: string | undefined, startsItself = false) => word ? readScript(path.resolve(baseDir, word), allowRoots, startsItself) : null;
+    script = read(own, true) ?? read(named);
   }
 
   return { hook, content, ...(script ?? {}) };

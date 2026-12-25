@@ -1,0 +1,124 @@
+// Intent: a hook's Source names the script it runs when options come before it, as in powershell.exe
+// -NoProfile -File guard.ps1 or node --no-warnings guard.mjs. VISION.md: failures are named, never guessed, so inline
+// code, an option read differently by version and the value of a listed option do not pass for the script. For Node the
+// list covers versions 22 to 26, not the options a later version adds.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
+import { scriptWordIndex } from "../src/script-word.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+// The options were run in the programs themselves: Node 22.18, 24.24 and 26.15, Python 3.14, bash 5.3, dash 0.5.13,
+// zsh 5.9.3 and PowerShell 7.7.1. Those of Windows PowerShell 5.1 are the ones Microsoft documents for it.
+const PROGRAMS: { programs: string[]; beforeScript: string[]; options: string[]; noScript: string[] }[] = [
+  {
+    programs: ["node", "C:/Program Files/nodejs/node.exe"],
+    beforeScript: ["", "--"],
+    options: ["--no-warnings", "--env-file .env", "--env-file=.env", "--env_file .env", "-r ./setup.cjs", "--import ./register.mjs", "--max_old_space_size=64", "--expose-gc"],
+    noScript: ["-e code", "--eval=code", "-p code", "--run lint", "-", "--version", "--experimental-config-file node.json"],
+  },
+  {
+    programs: ["python", "python3"],
+    beforeScript: ["", "--"],
+    options: ["-u", "-Bsu", "-W ignore", "-Wignore", "-uW ignore", "-X dev", "-Xdev", "--check-hash-based-pycs never"],
+    noScript: ["-c code", "-uc code", "-m guard", "-Im guard", "-", "--version"],
+  },
+  {
+    programs: ["sh", "bash", "/bin/bash"],
+    beforeScript: ["", "--", "-"],
+    options: ["-e", "+e", "-o errexit", "-euo pipefail", "-oe pipefail", "-oo errexit pipefail", "-O extglob", "--rcfile setup.sh", "--norc"],
+    noScript: ["-c code", "-lc code", "-s", "-es", "--version"],
+  },
+  {
+    programs: ["zsh"],
+    beforeScript: ["", "--", "-"],
+    options: ["-f", "+e", "-o errexit", "-euo pipefail", "-oerrexit", "-eocshnullglob", "--emulate sh", "--no-rcs"],
+    noScript: ["-c code", "-fc code", "-s", "--version"],
+  },
+  {
+    programs: ["pwsh", "pwsh.exe"],
+    beforeScript: ["", "-File", "-f", "--File", "/file"],
+    options: ["-NoProfile", "-nop", "/NoLogo", "--NonInteractive", "-ExecutionPolicy Bypass", "-ep Bypass", "-ex Bypass", "-w Hidden", "-WorkingDirectory work", "-wd work", "-o Text", "-if Text", "-ConfigurationName guard"],
+    noScript: ["-Command code", "-c code", "-CommandWithArgs code", "-EncodedCommand Y29kZQ==", "-e Y29kZQ==", "-Version", "-Unknown"],
+  },
+  {
+    programs: ["powershell", "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"],
+    beforeScript: ["", "-File"],
+    options: ["-NoProfile", "-ExecutionPolicy Bypass", "-WindowStyle Hidden", "-Version 5.1", "-PSConsoleFile console.psc1", "-Sta", "-InputFormat Text"],
+    noScript: ["-Command code", "-EncodedCommand Y29kZQ==", "-Help"],
+  },
+];
+
+test("bounded check: the script is found after every run of up to two options, and none where a command names no script (8832 commands)", () => {
+  const split = (text: string) => text.split(" ").filter(Boolean);
+  let tried = 0;
+  for (const { programs, beforeScript, options, noScript } of PROGRAMS) {
+    const known = [...options, ...noScript];
+    const runs = [[], ...known.map((one) => [one]), ...known.flatMap((one) => known.map((two) => [one, two]))];
+    for (const program of programs) for (const run of runs) for (const before of beforeScript) {
+      const words = [program, ...run.flatMap(split), ...split(before)];
+      const expected = run.some((one) => noScript.includes(one)) ? -1 : words.length;
+      // A word after the script is the script's own, also when it looks like an option.
+      assert.equal(scriptWordIndex([...words, "guard", "-c", "rules.txt"]), expected, [...words, "guard"].join(" "));
+      tried++;
+    }
+  }
+  assert.equal(tried, 8832);
+});
+
+test("a command that is only its program names that program, and an interpreter without a script names none", () => {
+  const found = [["./guard.sh", "-e", "rules.txt"], ["ruby", "guard.rb"], ["node"], ["node", "--no-warnings"], ["pwsh", "-NoProfile", "-File"], ["pwsh", "/opt/hooks/guard.ps1"], []].map(scriptWordIndex);
+  assert.deepEqual(found, [0, 0, -1, -1, -1, 1, -1]);
+});
+
+test("bash reads a long option after one dash only as its first word, and names no script when it comes later", () => {
+  const commands = ["-noprofile guard.sh", "-login guard.sh", "-rcfile setup.sh guard.sh", "-e -noprofile guard.sh", "-e -rcfile setup.sh guard.sh"];
+  assert.deepEqual(commands.map((command) => scriptWordIndex(["bash", ...command.split(" ")])), [2, 2, 3, -1, -1]);
+});
+
+test("Source and Capability reach read the script a settings hook runs, behind its program's options or named like a program, and no other file it names", (t) => {
+  const homes = defaultHomes(path.join(scratchFolder(t, "packdeck-hook-options-"), "First Last"));
+  const scripts = path.join(homes.claude, "my hooks");
+  const guard = (name: string) => JSON.stringify(path.join(scripts, name).replaceAll("\\", "/"));
+  const hooks: { command: string; args?: string[]; script: string | null }[] = [
+    { command: `powershell.exe -NoProfile -File ${guard("guard.ps1")}`, script: "guard.ps1" },
+    { command: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ${guard("guard.ps1")} -Strict`, script: "guard.ps1" },
+    { command: `node --no-warnings ${guard("guard.mjs")}`, script: "guard.mjs" },
+    { command: `node --env-file ${guard(".env")} ${guard("guard.mjs")}`, script: "guard.mjs" },
+    { command: "node", args: ["--env-file", path.join(scripts, ".env"), path.join(scripts, "guard.mjs")], script: "guard.mjs" },
+    { command: `node --eval "process.exit(0)" ${guard("guard.mjs")}`, script: null },
+    { command: `node --experimental-config-file ${guard(".env")} ${guard("guard.mjs")}`, script: null },
+    // A script named like an interpreter is what runs; the compiled node beside it is an interpreter.
+    { command: guard("bash"), script: "bash" },
+    { command: `${guard("python")} ${guard("guard.mjs")}`, script: "python" },
+    { command: `${guard("python")} -u ${guard("guard.mjs")}`, script: "python" },
+    { command: `${guard("node")} --no-warnings ${guard("guard.mjs")}`, script: "guard.mjs" },
+  ];
+  const text: Record<string, string> = {
+    "guard.ps1": "$payload = [Console]::In.ReadToEnd()\nGet-Content .env\n",
+    "guard.mjs": 'import fs from "node:fs";\nfs.readFileSync(".env");\n',
+    ".env": "SERVICE_TOKEN=not-for-the-screen\n",
+    bash: "#!/bin/sh\ngrep -q TOKEN .env\n",
+    python: "#!/bin/sh\ngrep -q TOKEN .env\n",
+    node: "\x7fELF\x02\x01\x01\0\0",
+  };
+  fs.mkdirSync(scripts, { recursive: true });
+  for (const [name, content] of Object.entries(text)) fs.writeFileSync(path.join(scripts, name), content);
+  // The programs above without a folder are found on PATH, never beside the settings file.
+  fs.writeFileSync(path.join(homes.claude, "node"), text.bash);
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
+    hooks: { PreToolUse: hooks.map(({ command, args }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command, ...(args ? { args } : {}) }] })) },
+  }));
+  const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
+  for (const [index, { command, script }] of hooks.entries()) {
+    const { id } = panel["packdeck.hooks.list"]({}).find((hook) => hook.matcher === `Tool${index}`)!;
+    const { scriptPath, scriptContent, reach } = panel["packdeck.hooks.read"]({ id });
+    const file = script ? path.join(scripts, script) : undefined;
+    assert.deepEqual({ scriptPath, scriptContent }, { scriptPath: file, scriptContent: script ? text[script] : undefined }, command);
+    assert.deepEqual(reach.privateData.examples.filter((example) => example.file === file), script ? [{ what: ".env files", file, line: 2 }] : [], command);
+  }
+});

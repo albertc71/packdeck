@@ -23,6 +23,7 @@ import {
 import { ensureHome, loadProfiles, loadTags, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
 import { stripAgentEnv } from "./agent-env.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
@@ -2766,5 +2767,58 @@ test("confirmImport refuses a staged pack that causes a duplicate skill clash in
     assert.equal(fs.existsSync(packDir(env.packdeckHome, "staged-clash-pack")), false);
   } finally {
     env.cleanup();
+  }
+});
+
+test("CLI profile import preview prints not-compared rows, not-read status and unread picked-part notice when hooks/hooks.json cannot be read on either computer", { skip: readsEverything }, () => {
+  // Intent: PACK-890 goal on the real packdeck CLI: naming an unreadable settings file in import preview instead of
+  // calling its hooks missing or extra.
+  const src = makeTempEnv("packdeck-cli-unread-src-");
+  const dst = makeTempEnv("packdeck-cli-unread-dst-");
+  const spec = {
+    id: "acme/cli-unread",
+    source: "https://github.com/acme/cli-unread",
+    commit: "abcdef0123456789abcdef0123456789abcdef01",
+    skills: ["ship"],
+    hookCommand: "node ${CLAUDE_PLUGIN_ROOT}/check.js",
+  };
+  let reopen: (() => void) | null = null;
+  try {
+    writeHookPack(src.packdeckHome, spec);
+    writeHookPack(dst.packdeckHome, spec);
+    const hook = src.engine.hooks().find((item) => item.packId === spec.id)!;
+    saveProfiles(src.packdeckHome, [{
+      name: "Shipping",
+      on: false,
+      members: [{ packId: spec.id, kind: "hook", memberId: hook.id, memberName: hook.name }],
+    }]);
+
+    const clean = src.engine.exportProfiles().json;
+    reopen = denyRead(path.join(packFilesRoot(dst.packdeckHome, spec.id), "hooks", "hooks.json"));
+    const localPreview = runCli(["profile", "import", "-", "--preview"], dst, clean);
+    reopen();
+    reopen = null;
+    assert.equal(localPreview.status, 0, localPreview.stderr);
+    assert.match(localPreview.stdout, /^      not checked, a settings file could not be read: acme\/cli-unread hook on PostToolUse matching Write$/m);
+    assert.doesNotMatch(localPreview.stdout, /missing parts:/);
+    assert.match(localPreview.stdout, /^  - acme\/cli-unread not compared hook on PostToolUse matching Write: this computer could not read hooks\/hooks\.json \((?:EACCES|EPERM)\)$/m);
+    assert.match(localPreview.stdout, /hook on PostToolUse matching Write \[not-read\]/);
+    assert.match(localPreview.stderr, /warning: Any hooks declared in hooks\/hooks\.json from acme\/cli-unread could not be compared; this computer could not read hooks\/hooks\.json \((?:EACCES|EPERM)\)\./);
+
+    reopen = denyRead(path.join(packFilesRoot(src.packdeckHome, spec.id), "hooks", "hooks.json"));
+    const partial = runCli(["profile", "export"], src);
+    reopen();
+    reopen = null;
+    assert.equal(partial.status, 0, partial.stderr);
+    assert.match(partial.stderr, /^warning: Packdeck 0\.3\.0 and older cannot import this export\./m);
+    const remotePreview = runCli(["profile", "import", "-", "--preview"], dst, partial.stdout);
+    assert.equal(remotePreview.status, 0, remotePreview.stderr);
+    assert.doesNotMatch(remotePreview.stdout, /extra parts:/);
+    assert.match(remotePreview.stdout, /^  - acme\/cli-unread not compared hook on PostToolUse matching Write: the exporting computer could not read hooks\/hooks\.json \((?:EACCES|EPERM)\)$/m);
+    assert.match(remotePreview.stderr, /warning: Any hooks declared in hooks\/hooks\.json from acme\/cli-unread could not be compared; the exporting computer could not read hooks\/hooks\.json \((?:EACCES|EPERM)\)\./);
+  } finally {
+    reopen?.();
+    src.cleanup();
+    dst.cleanup();
   }
 });

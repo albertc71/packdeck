@@ -42,7 +42,7 @@ import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pr
 import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
-import { scanNativePlugins, type NativePluginReport } from "./native-plugins.ts";
+import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import { createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
 import { applyMcpTranslation, previewMcpTranslation, restoreMcpTranslations } from "./mcp-translate.ts";
@@ -65,7 +65,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { couldNotRead, gateFrontMatter, lostWith, packParts, shownEntries, unlistedFolder, unreadFor, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { couldNotRead, gateFrontMatter, lostWith, packParts, shownEntries, unlistedFolder, unreadMayHold, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
@@ -127,7 +127,7 @@ import {
   type PackdeckSettings,
   type SwitchReceiptKind,
 } from "./store.ts";
-import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
+import type { AgentId, AgentRecord, ApplyReport, AskPerson, GrokDedupeMode, OnText, HarnessId, HarnessSkillState, Homes, HookRecord, KeptByPlugin, McpServerRecord, PackRecord, Profile, ProfileMember, ProfileMemberKind, QuarantineEntry, SkillRecord, SkillSwitch, SlashCommandRecord } from "./types.ts";
 import { atomicWrite, LOCK_WARNING, withWriteLock, withWriteLockYielding } from "./transaction.ts";
 import { assertMixCurrent, cancelMix, checkMix, confirmMix, inspectMix, stageMix, validateMix } from "./mix-draft.ts";
 import { cancelImport, checkImport, confirmImport, inspectImport, listTree, previewImport, reviewFilesOfImport, stageFolder, stageImport, validateImport } from "./import-draft.ts";
@@ -3236,6 +3236,10 @@ export function openEngine(options: EngineOptions) {
     toggleAgentsMany(items: Array<{ id: string; enabled: boolean; harness?: HarnessId }>) {
       return toggleAgentsMany(options.home, options, items);
     },
+    skillsKeptByPlugins(): KeptByPlugin[] {
+      const packs = loadPacks(options.home);
+      return skillsKeptByPlugins(options.homes, packs, readSwitches(options.home).switches, discoverTakeovers(options.homes, packs), loadState(options.home));
+    },
     nativePlugins(): NativePluginReport {
       return scanNativePlugins(options.homes, options.home);
     },
@@ -3434,12 +3438,18 @@ export function openEngine(options: EngineOptions) {
           }));
           return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
         });
-        // A manifest or config it could not read is listed too, unless every part picked that the file may hold is shown.
-        const lost = new Set(profileFilter?.members.filter((member) => member.packId === pack.id && !met.has(member) && !listed.has(member.memberId ?? "")).map(({ kind }) => (kind === "mcp" ? "server" : kind)));
-        const unread = unreadFor(read.unreadConfigs, (kind) => isWhole || lost.has(kind)).map((found) => ({
-          ...(found.is === "folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.place } : { kind: "unread" as const, packId: pack.id, file: found.place }),
-          reason: `${lostWith(found)} cannot be shown; Packdeck ${couldNotRead(found)}`,
-        }));
+        // A manifest, config or linked folder it could not read is listed too, unless every part picked that it may hold is shown.
+        const missing = profileFilter?.members.filter((member) => member.packId === pack.id && !met.has(member) && !listed.has(member.memberId ?? "")) ?? [];
+        const unread = read.unreadConfigs
+          .map((found) => ({
+            ...found,
+            kinds: found.kinds.filter((kind) => isWhole || missing.some((member) => (member.kind === "mcp" ? "server" : member.kind) === kind && unreadMayHold(found, kind, pack.id, member.memberId))),
+          }))
+          .filter(({ kinds }) => kinds.length > 0)
+          .map((found) => ({
+            ...(found.is === "folder" || found.is === "part-folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.place } : { kind: "unread" as const, packId: pack.id, file: found.place }),
+            reason: `${lostWith(found)} cannot be shown; Packdeck ${couldNotRead(found)}`,
+          }));
         return [...partRows, ...unsearched, ...unread];
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
@@ -3983,7 +3993,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
 
 // The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
 // skill folders are added, so Restore can add the folders the settings name when it reads them under its lock.
-function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network: NetworkOptions | undefined, worker: () => Promise<Invoke>): EngineOptions {
+export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network: NetworkOptions | undefined, worker: () => Promise<Invoke>, platform: NodeJS.Platform = process.platform): EngineOptions {
   const allowRootsOf = (homes: Homes) => [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((root) => root.path)])];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
   return {
@@ -3991,7 +4001,7 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
     crewEnv: env,
     accountsHome: accountsHomeFromEnv(env),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
-    claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
+    claude: installedClaude(env, envValue(env, "PACKDECK_CLAUDE_HOME", platform) ? path.resolve(homes.claude) : undefined),
     agy: () => findAgy(env),
     homes,
     allowRoots: allowRootsOf(homes),
@@ -4000,7 +4010,7 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
       return { homes: now, allowRoots: allowRootsOf(now) };
     },
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
-    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
+    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes, platform),
     ...(network ? { network } : {}),
     worker,
   };
@@ -4233,13 +4243,43 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 
-export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
-  const homeEnv = (override: string, native: string, home: string) =>
-    env[override] ? { ...env, [native]: path.resolve(home) } : env;
-  const agentEnvs = new Map([
-    ["claude", homeEnv("PACKDECK_CLAUDE_HOME", "CLAUDE_CONFIG_DIR", homes.claude)],
-    ["codex", homeEnv("PACKDECK_CODEX_HOME", "CODEX_HOME", homes.codex)],
-  ]);
+// On Windows, a copied environment keeps each variable's original spelling, while Windows treats names without
+// case and passes a child the first spelling in sorted order when two differ only in case.
+function envValue(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform !== "win32") return Object.hasOwn(env, name) ? env[name] : undefined;
+  const target = name.toUpperCase();
+  for (const key of Object.keys(env).sort()) {
+    if (key.toUpperCase() === target && env[key] !== undefined) return env[key];
+  }
+  return undefined;
+}
+
+// Windows keeps only one of two variables whose names differ only in case, so every spelling of an overridden
+// or stripped variable is removed before the canonical uppercase key is set.
+function replaceEnv(env: NodeJS.ProcessEnv, native: string, value: string, alsoStrip: readonly string[] = []): NodeJS.ProcessEnv {
+  const drop = new Set([native, ...alsoStrip].map((name) => name.toUpperCase()));
+  const kept = Object.fromEntries(Object.entries(env).filter(([name]) => !drop.has(name.toUpperCase())));
+  return { ...kept, [native]: value };
+}
+
+export function commandEnv(env: NodeJS.ProcessEnv, homes: Homes, command: string, home?: string, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  if (command === "codex" && home) return replaceEnv(env, "CODEX_HOME", home);
+  if (command === "claude") {
+    // Stripping CLAUDE_SECURESTORAGE_CONFIG_DIR keeps a custom Claude home from reading credentials from another
+    // Claude home, matching claudeEnv in src/claude-code.ts.
+    return envValue(env, "PACKDECK_CLAUDE_HOME", platform)
+      ? replaceEnv(env, "CLAUDE_CONFIG_DIR", path.resolve(homes.claude), ["CLAUDE_SECURESTORAGE_CONFIG_DIR"])
+      : env;
+  }
+  if (command === "codex") {
+    return envValue(env, "PACKDECK_CODEX_HOME", platform)
+      ? replaceEnv(env, "CODEX_HOME", path.resolve(homes.codex))
+      : env;
+  }
+  return env;
+}
+
+export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes, platform: NodeJS.Platform = process.platform) {
   // The folder each agent's command writes its settings in.
   const agentHomes = new Map([["claude", homes.claude], ["codex", homes.codex]]);
   return {
@@ -4250,7 +4290,7 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
       const run = process.platform === "win32" ? runInJob : runInGroup;
       // A Codex command given the home Packdeck checked is pointed at that place, so a home spelling that leads
       // elsewhere by now cannot send it to another home, and a command left running is known by that place.
-      const agentEnv = command === "codex" && home ? { ...env, CODEX_HOME: home } : agentEnvs.get(command) ?? process.env;
+      const agentEnv = commandEnv(env, homes, command, home, platform);
       return run(command, args, agentEnv, commandLimit(env), (command === "codex" && home) || (agentHomes.get(command) ?? homes.gemini), homes.packdeck);
     },
   };
