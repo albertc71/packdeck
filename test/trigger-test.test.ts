@@ -56,13 +56,13 @@ test("trigger test names each agent's best-matching skill with the words that ma
   const text = run(home, ["test", "please draft the release notes"]);
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, /^Claude Code: release-notes \(\d+% match on draft, release, notes\)$/m);
-  assert.match(text.stdout, /^Codex: changelog \(\d+% match on release\)$/m);
+  assert.match(text.stdout, /^Codex: no skill matches\n  names and locations only \(Codex omits descriptions unless \[features\] omit_skill_descriptions = false in config\.toml\)$/m);
   assert.match(text.stdout, /no model was asked/);
 
   const json = run(home, ["test", "reviewing my code changes", "--agent", "claude", "--json"]);
   const report = JSON.parse(json.stdout) as TriggerReport;
-  assert.deepEqual(report.agents.map(({ harness, outcome, skills, considered }) => ({ harness, outcome, skills, considered })), [
-    { harness: "claude", outcome: "routed", skills: ["code-review"], considered: 2 },
+  assert.deepEqual(report.agents.map(({ harness, outcome, skills, considered, descriptionsOmitted }) => ({ harness, outcome, skills, considered, descriptionsOmitted })), [
+    { harness: "claude", outcome: "routed", skills: ["code-review"], considered: 2, descriptionsOmitted: undefined },
   ]);
 
   // Three of these words are in one skill and two in the other.
@@ -71,6 +71,79 @@ test("trigger test names each agent's best-matching skill with the words that ma
 
   const unrelated = JSON.parse(run(home, ["test", "what is the weather in Paris", "--json"]).stdout) as TriggerReport;
   assert.deepEqual(unrelated.agents.map(({ outcome, skills }) => ({ outcome, skills })), [{ outcome: "none", skills: [] }, { outcome: "none", skills: [] }]);
+});
+
+// Intent: PACK-1050 — Codex 0.176.0+ shows its model skill names and locations by default, omitting descriptions
+// unless [features] omit_skill_descriptions = false is set in Codex config.toml.
+test("Codex compares names and relative locations by default, and includes descriptions only when Codex settings turn them on", (t) => {
+  const home = scratch(t);
+  fs.mkdirSync(path.join(home, ".codex"));
+  skill(home, ".agents", "changelog", CHANGELOG);
+  const nestedDir = path.join(home, ".agents", "skills", "release-notes", "draft");
+  fs.mkdirSync(nestedDir, { recursive: true });
+  fs.writeFileSync(path.join(nestedDir, "SKILL.md"), "---\nname: draft\ndescription: Prepare a weekly summary\n---\nSteps.\n");
+
+  // Default: descriptions are omitted, so changelog does not match "release" from its description,
+  // while draft matches its name and relative folder location "release-notes/draft".
+  const defaultMiss = run(home, ["test", "please draft the release notes", "--agent", "codex", "--expect", "changelog"]);
+  assert.equal(defaultMiss.status, 2);
+  assert.match(defaultMiss.stdout, /^Codex: draft \(\d+% match on draft, release, notes\)$/m);
+  assert.match(defaultMiss.stdout, /^  names and locations only \(Codex omits descriptions unless \[features\] omit_skill_descriptions = false in config\.toml\)$/m);
+  assert.match(defaultMiss.stdout, /^Expected changelog: no; Codex picks draft$/m);
+
+  const defaultHit = run(home, ["test", "please draft the release notes", "--agent", "codex", "--expect", "draft"]);
+  assert.equal(defaultHit.status, 0, defaultHit.stderr);
+
+  // Boilerplate root/file words (home, agents, skills, SKILL.md) and omitted description words must not match.
+  const noBoilerplate = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "prepare weekly summary from agents skills", { agent: "codex" });
+  assert.deepEqual(noBoilerplate.agents.map(({ outcome, skills, descriptionsOmitted }) => ({ outcome, skills, descriptionsOmitted })), [
+    { outcome: "none", skills: [], descriptionsOmitted: true },
+  ]);
+
+  // Removing draft leaves only changelog; without descriptions, --expect changelog fails.
+  fs.rmSync(path.join(home, ".agents", "skills", "release-notes"), { recursive: true, force: true });
+  const onlyChangelogDefault = run(home, ["test", "please draft the release notes", "--agent", "codex", "--expect", "changelog"]);
+  assert.equal(onlyChangelogDefault.status, 2);
+  assert.match(onlyChangelogDefault.stdout, /^Expected changelog: no; Codex matches no skill$/m);
+
+  // Turning descriptions back on in ~/.codex/config.toml restores description matching.
+  fs.writeFileSync(path.join(home, ".codex", "config.toml"), "[features]\nomit_skill_descriptions = false\n");
+  const descriptionsOn = run(home, ["test", "please draft the release notes", "--agent", "codex", "--expect", "changelog"]);
+  assert.equal(descriptionsOn.status, 0, descriptionsOn.stderr);
+  assert.match(descriptionsOn.stdout, /^Codex: changelog \(\d+% match on release\)$/m);
+  assert.doesNotMatch(descriptionsOn.stdout, /names and locations only/);
+  assert.match(descriptionsOn.stdout, /^Expected changelog: yes$/m);
+
+  const onJson = JSON.parse(run(home, ["test", "please draft the release notes", "--agent", "codex", "--json"]).stdout) as TriggerReport;
+  assert.equal(onJson.agents[0].descriptionsOmitted, undefined);
+});
+
+test("Codex skips the unreadable-YAML description warning while descriptions are omitted, and warns once enabled", (t) => {
+  const home = scratch(t);
+  fs.mkdirSync(path.join(home, ".codex"));
+  skill(home, ".agents", "code-review", "Reviews code: bugs and regressions");
+
+  const omitted = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "find regressions", { agent: "codex" });
+  assert.deepEqual(omitted.warnings, []);
+
+  fs.writeFileSync(path.join(home, ".codex", "config.toml"), "[features]\nomit_skill_descriptions = false\n");
+  const enabled = computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "find regressions", { agent: "codex" });
+  assert.deepEqual(enabled.warnings, [
+    "~/.agents/skills/code-review has no description that reads as YAML text, so code-review was compared by its name and location only",
+  ]);
+});
+
+test("an unreadable or non-UTF-8 Codex config.toml is named in warnings and fails --expect for Codex", (t) => {
+  const home = scratch(t);
+  fs.mkdirSync(path.join(home, ".codex"));
+  skill(home, ".agents", "release-notes", RELEASE_NOTES);
+  fs.writeFileSync(path.join(home, ".codex", "config.toml"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("\n[features]\nomit_skill_descriptions = false\n")]));
+
+  const result = run(home, ["test", "draft the release notes", "--agent", "codex", "--expect", "release-notes"]);
+  assert.equal(result.status, 2);
+  assert.match(result.stdout, /^Codex: .*\n  not compared, because it could not be read: config\.toml$/m);
+  assert.match(result.stdout, /^Expected release-notes: no; Codex could not be checked, because config\.toml could not be read$/m);
+  assert.match(result.stdout, /^warning: \S+config\.toml: Could not read config\.toml: not valid UTF-8$/m);
 });
 
 test("--expect exits 0 only when the skill is the route, and names what was found instead", (t) => {
@@ -225,6 +298,7 @@ test("the extra trigger phrases each agent documents are compared, and another a
   const matches = (agent: string, key: string): boolean => {
     const home = scratch(t);
     for (const folder of [".codex", ".grok", ".kimi"]) fs.mkdirSync(path.join(home, folder));
+    if (agent === "codex") fs.writeFileSync(path.join(home, ".codex", "config.toml"), "[features]\nomit_skill_descriptions = false\n");
     skill(home, agent === "codex" ? ".agents" : ".claude", "changelog", "Keep the project history tidy", `${key}: When someone asks to announce a new version\n`);
     return computeTriggerTest(defaultHomes(home), path.join(home, ".packdeck"), "announce the new version", { agent }).agents[0].outcome === "routed";
   };

@@ -3,18 +3,20 @@ import { readHead } from "./blind-spots.ts";
 import { tokens } from "./doctor.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
-import { readClaudeOverrides } from "./harness-state.ts";
-import { computeLoadout, entryTextFile } from "./loadout.ts";
+import { readClaudeOverrides, readCodexSkillDescriptions } from "./harness-state.ts";
+import { computeLoadout, entryTextFile, type LoadoutEntry } from "./loadout.ts";
 import { insideSource } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
 // Estimates, with no model, which skill each agent would pick for a request, by comparing the request's words with the
-// name and description the agent is shown for each skill it loads.
+// skill metadata the agent shows its model (names and locations for Codex by default, unless its settings enable descriptions).
 
 export interface TriggerSkill {
   name: string;
   description: string;
+  // Extra location words the agent shows its model beside the name (for Codex, the skill's folder path under its skill root).
+  location?: string;
   // False when the skill's own settings keep the agent from picking it; call says whether typing its name still runs it.
   automatic: boolean;
   // What a person types to run it, such as /name; null when its agent documents no such call or the skill refuses one.
@@ -41,6 +43,8 @@ export interface TriggerAgent extends TriggerRoute {
   harness: HarnessId;
   display: string;
   considered: number;
+  // True when the agent omits skill descriptions from its initial list (Codex unless [features] omit_skill_descriptions = false).
+  descriptionsOmitted?: true;
   // Skills or skill folders of this agent that could not be read, so its route may be another one.
   unread: string[];
 }
@@ -60,7 +64,7 @@ export interface TriggerReport {
   warnings: string[];
 }
 
-export const TRIGGER_METHOD = "Offline estimate from the words of skill names and descriptions; no model was asked, and an agent's model may choose differently.";
+export const TRIGGER_METHOD = "Offline estimate from the words each agent is shown for its skills; no model was asked, and an agent's model may choose differently.";
 
 const CLOSEST = 3;
 // A match needs two of the request's words, or this share of their weight, so one common word is not a route.
@@ -93,7 +97,7 @@ function calledAt(request: string, call: string | null): number {
 export function routeRequest(request: string, skills: readonly TriggerSkill[]): TriggerRoute {
   const automatic = skills.filter((skill) => skill.automatic);
   const wanted = stems(request);
-  const documents = automatic.map((skill) => ({ skill, words: stems(`${skill.name} ${skill.description}`) }));
+  const documents = automatic.map((skill) => ({ skill, words: stems(`${skill.name} ${skill.location ?? ""} ${skill.description}`) }));
   const frequency = new Map<string, number>();
   for (const { words } of documents) for (const word of words.keys()) frequency.set(word, (frequency.get(word) ?? 0) + 1);
   const weight = (word: string): number => Math.log(1 + documents.length / (frequency.get(word) ?? 1));
@@ -186,7 +190,23 @@ const RULES: Partial<Record<HarnessId, SkillRules>> = {
   cursor: { call: "/", typedOnly: [DISABLED], uncallable: [] },
 };
 
-function readSkill(harness: HarnessId, folder: string, file: string, name: string, override: unknown): (TriggerSkill & { undescribed: boolean }) | null {
+// Codex shows each skill's location beside its name and aliases shared roots. Keeping only the folder path under the
+// skill's own root lets location words count without matching boilerplate segments such as home, skills or SKILL.md.
+function codexSkillLocation(entry: LoadoutEntry, rootPaths: Map<string, string>): string {
+  if (entry.scope !== "installed") return "";
+  const root = rootPaths.get(entry.rootId);
+  if (!root) return "";
+  const rel = path.relative(root, entry.sourcePath);
+  return rel && rel !== "." && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel : "";
+}
+
+function readSkill(
+  harness: HarnessId,
+  folder: string,
+  file: string,
+  name: string,
+  options: { override?: unknown; omitDescriptions?: boolean; location?: string } = {},
+): (TriggerSkill & { undescribed: boolean }) | null {
   const text = readHead(file, SKILL_MD_BYTES);
   if (text === null) return null;
   const matter = readFrontMatter(text);
@@ -203,14 +223,16 @@ function readSkill(harness: HarnessId, folder: string, file: string, name: strin
     if (own) typedOnly = own === "false";
   }
   const described = ["description", ...(rules.phrases ?? [])].map((key) => frontMatterText(matter, key));
-  // Claude Code hides a user-invocable-only skill from the model and lists a name-only one without its description.
-  const nameOnly = override === "name-only";
+  // Claude Code hides a user-invocable-only skill from the model and lists a name-only one without its description;
+  // Codex omits descriptions by default unless [features] omit_skill_descriptions = false in config.toml.
+  const omitDescriptions = options.override === "name-only" || Boolean(options.omitDescriptions);
   return {
     name,
-    description: nameOnly ? "" : described.filter(Boolean).join(" "),
-    automatic: !typedOnly && override !== "user-invocable-only",
+    description: omitDescriptions ? "" : described.filter(Boolean).join(" "),
+    ...(options.location ? { location: options.location } : {}),
+    automatic: !typedOnly && options.override !== "user-invocable-only",
     call: rules.call === null || rules.uncallable.some(has) ? null : `${rules.call}${name}`,
-    undescribed: !nameOnly && described[0] === null,
+    undescribed: !omitDescriptions && described[0] === null,
   };
 }
 
@@ -224,6 +246,7 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     throw new PackdeckError(`${known ? `${options.agent} is not set up here, or is paused` : `no agent is called ${options.agent}`}; agents to test here: ${usable.map((agent) => agent.harness).join(", ") || "none"}`);
   }
   const overrides = readClaudeOverrides(path.join(homes.claude, "settings.json"));
+  const rootPaths = new Map(homes.skillRoots.map((root) => [root.id, root.path]));
   const warnings = new Set(loadout.warnings.map(({ path: at, message }) => (at === undefined || message.includes(at) ? message : `${at}: ${message}`)));
   const failedIn = (root: string): string[] => loadout.warnings.flatMap(({ path: at }) => at !== undefined && (insideSource(at, root) || insideSource(root, at)) ? [at] : []);
   const agents: TriggerAgent[] = [];
@@ -235,19 +258,44 @@ export function computeTriggerTest(homes: Homes, home: string, request: string, 
     // A listed skill whose file failed is named by itself, also when it is not active: the name that decided so may be out of date.
     const listed = new Map(entries.map((entry) => [entryTextFile(entry), entry.sourceLabel]));
     const unread = new Set(agent.folderClosed ? ["its own folder"] : homes.skillRoots.filter((root) => root.harnesses?.includes(agent.harness)).flatMap((root) => failedIn(root.path).map((at) => listed.get(at) ?? `the ${root.id} skill folder`)));
+    let omitDescriptions = false;
+    if (agent.harness === "codex" && !agent.folderClosed) {
+      const codexSetting = readCodexSkillDescriptions(homes.codex);
+      omitDescriptions = !codexSetting.showDescriptions;
+      if (codexSetting.warning) {
+        warnings.add(`${codexSetting.warning.path}: ${codexSetting.warning.message}`);
+        unread.add("config.toml");
+      }
+    }
     for (const entry of entries) {
       if (!entry.activeOnSession) continue;
-      const skill = readSkill(agent.harness, entry.sourcePath, entryTextFile(entry), entry.name, agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined);
+      const skill = readSkill(agent.harness, entry.sourcePath, entryTextFile(entry), entry.name, {
+        override: agent.harness === "claude" && entry.scope === "installed" ? overrides[entry.name] : undefined,
+        omitDescriptions,
+        location: agent.harness === "codex" ? codexSkillLocation(entry, rootPaths) : undefined,
+      });
       if (skill) {
         skills.push(skill);
-        if (skill.undescribed) warnings.add(`${entry.sourceLabel} has no description that reads as YAML text, so ${entry.name} was compared by ${skill.description ? "its other words" : "its name"} only`);
+        if (skill.undescribed) {
+          const basis = skill.description ? "its other words" : skill.location ? "its name and location" : "its name";
+          warnings.add(`${entry.sourceLabel} has no description that reads as YAML text, so ${entry.name} was compared by ${basis} only`);
+        }
       } else {
         unread.add(entry.sourceLabel);
         warnings.add(`${entry.sourceLabel} could not be read, so ${entry.name} was not compared`);
       }
     }
     const route = routeRequest(request, skills);
-    if (entries.length > 0 || unread.size > 0) agents.push({ harness: agent.harness, display: agent.display, considered: skills.length, unread: [...unread], ...route });
+    if (entries.length > 0 || unread.size > 0) {
+      agents.push({
+        harness: agent.harness,
+        display: agent.display,
+        considered: skills.length,
+        ...(omitDescriptions ? { descriptionsOmitted: true as const } : {}),
+        unread: [...unread],
+        ...route,
+      });
+    }
     if (options.expect === undefined) continue;
     const loaded = skills.filter((skill) => sameName(skill.name, options.expect!));
     const away = entries.find((entry) => sameName(entry.name, options.expect!));
@@ -286,6 +334,7 @@ export function formatTriggerText(report: TriggerReport): string {
     const next = agent.closest.filter((match) => !agent.skills.includes(match.skill));
     if (agent.unread.length > 0) lines.push(`  not compared, because it could not be read: ${agent.unread.join(", ")}`);
     if (next.length > 0) lines.push(`  next closest: ${next.map((match) => `${match.skill} ${percent(match.score)}`).join(", ")}`);
+    if (agent.descriptionsOmitted) lines.push("  names and locations only (Codex omits descriptions unless [features] omit_skill_descriptions = false in config.toml)");
   }
   if (report.expected) {
     const { skill, passed, reasons } = report.expected;

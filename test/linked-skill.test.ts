@@ -328,6 +328,9 @@ test("the trigger test and the blind-spot report read a switched-off skill's tex
   engine.toggleInstalledMany({ items: skills.map(({ name }) => ({ packId: "installed:claude", relativePath: name })), enabled: false });
   engine.on("Daily");
 
+  // Codex omits skill descriptions by default (0.176.0+); enabling them here exercises reading each moved linked
+  // SKILL.md's description text where the link originally led.
+  put(path.join(homes.codex, "config.toml"), "[features]\nomit_skill_descriptions = false\n");
   const { agents, warnings } = computeTriggerTest(homes, homes.packdeck, "draft release notes from merged pull requests", { agent: "codex" });
   // Every skill has the same description, so those with a name of one word match best.
   const best = skills.map(({ name }) => name).filter((name) => !name.includes("-")).sort();
@@ -336,7 +339,13 @@ test("the trigger test and the blind-spot report read a switched-off skill's tex
   const description = /^description: (.*)$/m.exec(text("any", 0))![1];
   // A window this small makes every listing longer than its budget, so the report gives the listing's length.
   const listing = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 1000 }).listingBudgets.find((budget) => budget.harness === "codex");
-  assert.equal(listing?.totalChars, skills.reduce((sum, { name }) => sum + name.length + description.length, 0));
+  assert.equal(
+    listing?.totalChars,
+    skills.reduce(
+      (sum, { name }) => sum + name.length + path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily", "codex-skills", name, "SKILL.md").length + description.length,
+      0,
+    ),
+  );
 });
 
 // Intent: a report that a skill switched off by moving its folder made two questions come up that nothing calls for:
