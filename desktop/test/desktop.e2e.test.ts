@@ -4246,6 +4246,15 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
 
   // 4. Same-name sources across ~/.claude.json, settings.json, and ~/.codex/config.toml.
+  const closeBeforeSameName = page.getByRole("button", { name: "Close inspector" });
+  if (await closeBeforeSameName.count()) {
+    await closeBeforeSameName.click();
+    await closeBeforeSameName.waitFor({ state: "detached" });
+  }
+  assert.match(await page.locator('[data-mcp-id="claude-json:mcp:shared-tool"]').innerText(), /Duplicate load/);
+  assert.match(await page.locator('[data-mcp-id="claude-settings:mcp:shared-tool"]').innerText(), /Duplicate load/);
+  assert.doesNotMatch(await page.locator('[data-mcp-id="codex:mcp:shared-tool"]').innerText(), /Shadowed|Duplicate load/);
+
   await openMcp("claude-json:mcp:shared-tool");
   assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
   assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
@@ -4259,6 +4268,7 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
   assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /User scope \(~\/\.claude\.json\)/);
   assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
+  assert.doesNotMatch(await page.getByTestId("mcp-overview").innerText(), /Same server name also appears in/);
   await settled(page);
   await assertNoHorizontalOverflow("light 760x560 codex same-name");
   await shot(page, "after-mcp-same-name-codex-light-760x560");
