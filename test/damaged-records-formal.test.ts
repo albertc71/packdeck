@@ -27,6 +27,7 @@ import type { Profile, StateFile } from "../src/types.ts";
 import { mcpStateBadgeText } from "../desktop/src/panel/hub-shared.ts";
 import { resolveMcpConfigScope, resolveMcpConfigState } from "../desktop/src/panel/mcp-guidance.ts";
 import { agents as agentCommands } from "./agent-commands.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import { except, hookedLibrary } from "./hooked-library.ts";
 
 const ADVICE = "fix it or put back a working copy in the Packdeck folder";
@@ -416,7 +417,7 @@ for (const { name, field, damaged, readable } of both) {
   // VISION.md: "Failures are named, never guessed".
   test(`the commands that print what needs ${name} name a damaged one on the error output and keep their JSON`, async (t) => {
     const { engine, homes, at } = library(t);
-    const env = { ...process.env, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_AGENTS_SKILLS: at("..", "agents"), PACKDECK_GEMINI_SKILLS: at("..", "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
+    const env = { ...stripAgentEnv(), PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_AGENTS_SKILLS: at("..", "agents"), PACKDECK_GEMINI_SKILLS: at("..", "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
     const [, text, error] = damaged.at(-1)!;
     const own: Record<string, string> = {
       hooks: engine.hooks().find((item) => item.sourceKind === "installed")!.id, mcp: engine.mcpServers().find((item) => item.sourceKind === "installed")!.id,
