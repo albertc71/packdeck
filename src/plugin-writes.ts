@@ -269,6 +269,11 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     throw new Error(`${file} or its replacement changed before it could be written`);
   }
   if (parked) fs.renameSync(file, backup);
+  if (parked && source !== undefined) {
+    // A link placed in the emptied slot or its parent before the replacement moves in must never receive it.
+    checkWriteRoute(file);
+    options.confirm?.();
+  }
   if (source !== undefined) fs.renameSync(source, file);
   if (prepared) current.pending.prepared = current.pending.prepared!.filter((copy) => copy !== prepared);
   step.phase = "applied";

@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { packDir } from "./paths.ts";
 import { removeTree } from "./remove-tree.ts";
-import { copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, PackdeckError, replacePackDirectory } from "./store.ts";
+import { capturePackSlot, checkPackSlot, copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, PackdeckError, replacePackDirectory, type PackSlotBinding } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -170,13 +170,16 @@ export function addBuiltinPack(home: string, id: string): PackRecord & { updated
   ensureHome(home);
   const version = builtinVersion(files);
   const existing = loadPacks(home).find((pack) => pack.id === id);
+  let restoreBinding: PackSlotBinding | null = null;
   if (existing && existing.version === version && existing.source === BUILTIN_SOURCE) {
     const state = inspectCopyFiles(home, existing);
     if (state.kind === "present") return existing;
     if (state.kind !== "gone") throw copyFilesProblem(existing.id, state);
+    restoreBinding = capturePackSlot(home, id);
   }
   const target = packDir(home, id);
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".builtin-"));
+  let retired: string | null = null;
   try {
     const output = path.join(temporary, "files");
     for (const [relative, text] of Object.entries(files)) {
@@ -192,9 +195,49 @@ export function addBuiltinPack(home: string, id: string): PackRecord & { updated
       version,
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
-    replacePackDirectory(home, id, temporary, ".builtin-retired-");
+    if (restoreBinding) {
+      // Re-check after staging so a copy repaired concurrently is never overwritten, and swap through the
+      // recoverable write journal bound to the inspected slot.
+      const latest = loadPacks(home).find((item) => item.id === id);
+      if (!latest) throw new PackdeckError(`${id} changed while staging; try again`);
+      const again = inspectCopyFiles(home, latest);
+      if (again.kind !== "gone") throw again.kind === "present" ? new PackdeckError(`${id} already exists`) : copyFilesProblem(id, again);
+      replacePackDirectory(home, id, temporary, restoreBinding);
+      return { ...pack, updated: true };
+    }
+    // Last before the library changes. The copy found above was read past any linked library or pack folder, so a
+    // link there, made before the command or while the new copy was staged, is refused before anything moves.
+    checkPackSlot(home, id);
+    try {
+      // An older copy moves aside before the new one takes its place, so the library never holds a half-written
+      // pack; skills keep their names, so profiles that hold it stay valid.
+      if (fs.existsSync(target)) {
+        const aside = path.join(path.resolve(home), `.builtin-retired-${randomUUID()}`);
+        fs.renameSync(target, aside);
+        retired = aside;
+        // A link put in the emptied slot, or in place of the library, must not receive the new copy.
+        checkPackSlot(home, id);
+      }
+      fs.renameSync(temporary, target);
+    } catch (error) {
+      if (retired) retired = putBack(home, id, retired, error);
+      throw error;
+    }
     return existing ? { ...pack, updated: true } : pack;
   } finally {
     removeTree(temporary, true);
+    if (retired) removeTree(retired, true);
   }
+}
+
+// A failed update puts the older copy back only into a slot that is still plain: moving it back through a link would
+// hand it to another tree. Otherwise it stays where it was moved aside, and the error names it.
+function putBack(home: string, id: string, retired: string, error: unknown): null {
+  try {
+    checkPackSlot(home, id);
+    fs.renameSync(retired, packDir(home, id));
+  } catch (cleanup) {
+    if (error instanceof Error) error.message += `; Packdeck kept the older copy of ${id} as ${path.basename(retired)} in its own folder: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
+  }
+  return null;
 }
