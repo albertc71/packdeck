@@ -4,7 +4,7 @@ import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillQuarantineRoots } from "./paths.ts";
-import { discoverSkills, isDeletedSkill, isGone, linksBefore, readHead, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
+import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readHead, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -835,10 +835,61 @@ function authorsFromSkills(
   return { author, pluginNames: [...new Set(names)], skills: next };
 }
 
-// Every switch resolves the skills each profile holds by name, so a second, different copy of one would stop them all, and
-// a skill gone from the path its profile recorded would stop that profile. A path the pack already lacked, as an imported
-// profile can hold, is not lost here.
+function sameSkillFolder(left: string, right: string): boolean {
+  return path.resolve(left) === path.resolve(right) || sameFolderSpelledPlainly(left, right);
+}
+
+// Two library skill folders are the same copy only when SKILL.md and every published file and link entry match byte for
+// byte inside filesRoot. A missing, linked or unreadable file leaves that unconfirmed, so it is not treated as the same.
+function sameSkillCopy(filesRoot: string, left: SkillRecord, right: SkillRecord): boolean {
+  const read = (skill: SkillRecord): { files: string[]; links: [string, string][]; bytes: Map<string, Buffer> } | null => {
+    if (!routeLeaf(skill.directory, filesRoot)?.isDirectory()) return null;
+    let unopened = false;
+    const rawLinks: string[] = [];
+    let files: string[];
+    try {
+      files = listSkillFiles(skill.directory, rawLinks, () => { unopened = true; });
+    } catch {
+      return null;
+    }
+    if (unopened || !files.includes("SKILL.md")) return null;
+    const bytes = new Map<string, Buffer>();
+    for (const file of files) {
+      try {
+        bytes.set(file, fs.readFileSync(path.join(skill.directory, file)));
+      } catch {
+        return null;
+      }
+    }
+    const links: [string, string][] = [];
+    for (const link of rawLinks.sort()) {
+      try {
+        links.push([link, fs.readlinkSync(path.join(skill.directory, link))]);
+      } catch {
+        return null;
+      }
+    }
+    return { files, links, bytes };
+  };
+  const first = read(left);
+  const second = read(right);
+  if (!first || !second) return false;
+  if (first.files.length !== second.files.length || first.links.length !== second.links.length) return false;
+  if (first.links.some(([name, target], index) => name !== second.links[index][0] || target !== second.links[index][1])) return false;
+  return first.files.every((file, index) => file === second.files[index] && first.bytes.get(file)!.equals(second.bytes.get(file)!));
+}
+
+function packRelative(root: string, directory: string): string {
+  return path.relative(root, directory).split(path.sep).join("/") || ".";
+}
+
+// Every switch resolves the skills each profile holds by name, so a second, different copy of one would stop them all, a
+// skill gone from the path its profile recorded would stop that profile, and leaving out the held skill's folder for a
+// different copy of the same name would swap it silently. A path the pack already lacked, as an imported profile can hold,
+// is not lost here.
 function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord): void {
+  const filesRoot = packFilesRoot(home, after.id);
+  const root = path.join(filesRoot, after.sourceSubpath ?? "");
   for (const profile of loadProfiles(home)) {
     for (const member of profile.members) {
       if (member.packId !== after.id || !isSkillMember(member)) continue;
@@ -848,17 +899,36 @@ function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord): v
       }
       const held = (skill: SkillRecord) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath);
       if (after.skills.some(held)) {
+        let next: SkillRecord;
         try {
-          copiesOf(after, skillName, undefined, relativePath);
+          [next] = copiesOf(after, skillName, undefined, relativePath);
         } catch (error) {
           throw new PackdeckError(`${profile.name} holds ${skillName}, but ${(error as Error).message}`, { cause: error });
         }
-        continue;
+        const prior = before.skills.filter(held);
+        if (prior.length === 0) continue;
+        // Narrowing an already-ambiguous pack to one of its existing copies resolves it; replacing with another copy swaps.
+        let resolved: SkillRecord[] = prior;
+        try {
+          resolved = copiesOf(before, skillName, undefined, relativePath);
+        } catch (error) {
+          if (!(error instanceof PackdeckError)) throw error;
+        }
+        if (resolved.some((prev) => sameSkillFolder(prev.directory, next.directory) || sameSkillCopy(filesRoot, prev, next))) continue;
+        const to = packRelative(root, next.directory);
+        const keepFolder = (skill: SkillRecord) => {
+          const folder = packRelative(root, skill.directory);
+          if (!relativePath) return folder;
+          const candidate = packRelative(root, path.join(skill.directory, path.posix.relative(relativePath, ".")));
+          return candidate === ".." || candidate.startsWith("../") || path.isAbsolute(candidate) ? folder : candidate;
+        };
+        const froms = [...new Set(resolved.map((skill) => packRelative(root, skill.directory)))].join(" or ");
+        const keeps = [...new Set(resolved.map(keepFolder))].join(" or ");
+        throw new PackdeckError(`${profile.name} holds ${skillName} from ${froms}, not ${to}; keep ${keeps} with --skills, or remove ${skillName} from ${profile.name} first`);
       }
       const lost = before.skills.find(held);
       if (!lost || !relativePath) continue;
-      const root = path.join(packFilesRoot(home, after.id), after.sourceSubpath ?? "");
-      const folder = path.relative(root, path.join(lost.directory, path.relative(relativePath, "."))).split(path.sep).join("/") || ".";
+      const folder = packRelative(root, path.join(lost.directory, path.posix.relative(relativePath, ".")));
       throw new PackdeckError(`${profile.name} holds ${skillName} by its path in ${folder}; name ${folder} with --skills, or remove ${skillName} from ${profile.name}`);
     }
   }

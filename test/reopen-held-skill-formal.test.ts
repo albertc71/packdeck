@@ -1,22 +1,32 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
 import { loadProfiles, PackdeckError } from "../src/store.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
+import { localGitTransport } from "./local-git-transport.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-// README Adding packs: re-adding a pack with --skills keeps every profile's held named skill switchable. Every switch
-// resolves all profiles' named skills, so an ambiguous copy breaks switching an unrelated profile (Other) as well as the
-// holding one (Writing).
+// README Adding packs: re-adding a pack with --skills keeps every profile's held named skill switchable and never
+// silently swaps it for a different skill of the same name. Every switch resolves all profiles' named skills, so an
+// ambiguous copy breaks switching an unrelated profile (Other) as well as the holding one (Writing).
 
 const API = "---\nname: api-design\ndescription: Design HTTP endpoints for the billing service.\n---\n\nUse plural nouns in paths.\n";
 const GRAPHQL = "---\nname: api-design\ndescription: Design GraphQL schemas for the web app.\n---\n\nPrefer connections over lists.\n";
+const GRPC = "---\nname: api-design\ndescription: Design gRPC protobuf services for internal RPCs.\n---\n\nVersion every package.\n";
 const NOTES = "---\nname: release-notes\ndescription: Write release notes from merged changes.\n---\n\nLead with what people notice.\n";
 const RULES = "---\nname: house-rules\ndescription: House rules for every change.\n---\n\nSmall commits.\n";
+const REST_SCRIPT = "#!/usr/bin/env sh\necho rest-check\n";
+const GRAPHQL_SCRIPT = "#!/usr/bin/env sh\necho graphql-check\n";
 
-function setup(t: TestContext, second: string) {
+function setup(
+  t: TestContext,
+  second: string,
+  options: { scriptA?: string; scriptB?: string; third?: string; extraA?: string } = {},
+) {
   const root = scratchFolder(t, "packdeck-reopen-held-");
   const write = (file: string, text: string) => {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
@@ -25,6 +35,10 @@ function setup(t: TestContext, second: string) {
   write("team-pack/set-a/api-design/SKILL.md", API);
   write("team-pack/set-b/api-design/SKILL.md", second);
   write("team-pack/set-b/release-notes/SKILL.md", NOTES);
+  if (options.scriptA !== undefined) write("team-pack/set-a/api-design/scripts/check.sh", options.scriptA);
+  if (options.scriptB !== undefined) write("team-pack/set-b/api-design/scripts/check.sh", options.scriptB);
+  if (options.extraA !== undefined) write("team-pack/set-a/api-design/references/rest.md", options.extraA);
+  if (options.third !== undefined) write("team-pack/set-c/api-design/SKILL.md", options.third);
   write("house/house-rules/SKILL.md", RULES);
   const homes = defaultHomes(root);
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
@@ -32,7 +46,17 @@ function setup(t: TestContext, second: string) {
   engine.add(path.join(root, "house"));
   engine.createProfile("Other");
   engine.addToProfile("Other", "house");
-  return { engine, source, home: homes.packdeck, record: path.join(packDir(homes.packdeck, "team-pack"), "pack.json") };
+  const published = (profileSlug: string, relative = "SKILL.md") =>
+    path.join(homes.packdeck, "generated", "marketplace", "plugins", profileSlug, "skills", "api-design", relative);
+  return {
+    root,
+    engine,
+    source,
+    home: homes.packdeck,
+    record: path.join(packDir(homes.packdeck, "team-pack"), "pack.json"),
+    filesRoot: path.join(packDir(homes.packdeck, "team-pack"), "files"),
+    published,
+  };
 }
 
 const refusal = (message: string) => (error: unknown) => {
@@ -77,11 +101,190 @@ test("adding a pack again is refused when a held skill leaves the path its profi
   }
 });
 
+test("adding a pack again is refused when it drops the held skill's folder and another folder brings a different skill of the same name", (t) => {
+  const { engine, source, record, published } = setup(t, GRAPHQL);
+  for (const { first, profile, recorded, active, next, keep } of [
+    { first: ["set-a"], profile: "Writing", recorded: undefined, active: false, next: ["set-b"], keep: "set-a/api-design" },
+    { first: ["set-a"], profile: "Writing", recorded: undefined, active: false, next: ["set-b/api-design"], keep: "set-a/api-design" },
+    { first: ["set-a"], profile: "Saved", recorded: "api-design", active: true, next: ["set-b"], keep: "set-a" },
+    { first: ["set-a/api-design"], profile: "Saved", recorded: ".", active: true, next: ["set-b/api-design"], keep: "set-a/api-design" },
+    { first: ["set-a"], profile: "Saved", recorded: "api-design", active: true, next: ["set-a/api-design", "set-b"], keep: "set-a" },
+  ]) {
+    engine.add(source, first);
+    engine.createProfile(profile);
+    engine.addToProfile(profile, "team-pack", "api-design", recorded);
+    if (active) engine.on(profile);
+    const before = fs.readFileSync(record, "utf8");
+    assert.throws(() => engine.add(source, next),
+      refusal(`${profile} holds api-design from set-a/api-design, not set-b/api-design; keep ${keep} with --skills, or remove api-design from ${profile} first`));
+    assert.equal(fs.readFileSync(record, "utf8"), before);
+    engine.on("Other");
+    if (!active) engine.on(profile);
+    const slug = `pd-${profile.toLowerCase()}`;
+    assert.equal(fs.readFileSync(published(slug), "utf8"), API);
+    engine.off("Other");
+    engine.off(profile);
+    engine.deleteProfile(profile);
+    engine.removePack("team-pack");
+  }
+
+  // Removing the held skill first lets the person deliberately pick the other folder.
+  engine.add(source, ["set-a"]);
+  engine.createProfile("Saved");
+  engine.addToProfile("Saved", "team-pack", "api-design", "api-design");
+  engine.removeFromProfile("Saved", "team-pack", "api-design");
+  engine.add(source, ["set-b"]);
+  engine.addToProfile("Saved", "team-pack", "api-design", "api-design");
+  engine.on("Saved");
+  assert.equal(fs.readFileSync(published("pd-saved"), "utf8"), GRAPHQL);
+});
+
+test("adding a pack again refuses a swap when SKILL.md matches but supporting files differ, and allows byte-identical copies", (t) => {
+  const diffScript = setup(t, API, { scriptA: REST_SCRIPT, scriptB: GRAPHQL_SCRIPT });
+  diffScript.engine.add(diffScript.source, ["set-a"]);
+  diffScript.engine.createProfile("Writing");
+  diffScript.engine.addToProfile("Writing", "team-pack", "api-design");
+  const before = fs.readFileSync(diffScript.record, "utf8");
+  const expected = "Writing holds api-design from set-a/api-design, not set-b/api-design; keep set-a/api-design with --skills, or remove api-design from Writing first";
+  assert.throws(() => diffScript.engine.add(diffScript.source, ["set-b"]), refusal(expected));
+  assert.equal(fs.readFileSync(diffScript.record, "utf8"), before);
+  // Putting set-b first changes which copy copiesOf publishes, so it is refused too.
+  assert.throws(() => diffScript.engine.add(diffScript.source, ["set-b", "set-a"]), refusal(expected));
+  assert.equal(fs.readFileSync(diffScript.record, "utf8"), before);
+  // Keeping set-a first keeps set-a/api-design as the published copy.
+  diffScript.engine.add(diffScript.source, ["set-a", "set-b"]);
+  diffScript.engine.on("Writing");
+  assert.equal(fs.readFileSync(diffScript.published("pd-writing", "scripts/check.sh"), "utf8"), REST_SCRIPT);
+
+  const extraFile = setup(t, API, { extraA: "REST notes.\n" });
+  extraFile.engine.add(extraFile.source, ["set-a"]);
+  extraFile.engine.createProfile("Saved");
+  extraFile.engine.addToProfile("Saved", "team-pack", "api-design", "api-design");
+  assert.throws(() => extraFile.engine.add(extraFile.source, ["set-b"]),
+    refusal("Saved holds api-design from set-a/api-design, not set-b/api-design; keep set-a with --skills, or remove api-design from Saved first"));
+
+  const identical = setup(t, API, { scriptA: REST_SCRIPT, scriptB: REST_SCRIPT });
+  identical.engine.add(identical.source, ["set-a"]);
+  identical.engine.createProfile("Saved");
+  identical.engine.addToProfile("Saved", "team-pack", "api-design", "api-design");
+  identical.engine.add(identical.source, ["set-b"]);
+  identical.engine.on("Saved");
+  assert.equal(fs.readFileSync(identical.published("pd-saved"), "utf8"), API);
+  assert.equal(fs.readFileSync(identical.published("pd-saved", "scripts/check.sh"), "utf8"), REST_SCRIPT);
+});
+
+test("adding a pack again refuses switching folders when the previously held copy cannot be read to confirm it matches", (t) => {
+  const gone = setup(t, API);
+  gone.engine.add(gone.source, ["set-a"]);
+  gone.engine.createProfile("Writing");
+  gone.engine.addToProfile("Writing", "team-pack", "api-design");
+  fs.rmSync(path.join(gone.filesRoot, "set-a", "api-design", "SKILL.md"));
+  const beforeGone = fs.readFileSync(gone.record, "utf8");
+  assert.throws(() => gone.engine.add(gone.source, ["set-b"]),
+    refusal("Writing holds api-design from set-a/api-design, not set-b/api-design; keep set-a/api-design with --skills, or remove api-design from Writing first"));
+  assert.equal(fs.readFileSync(gone.record, "utf8"), beforeGone);
+
+  if (readsEverything) return;
+  const closed = setup(t, API);
+  closed.engine.add(closed.source, ["set-a"]);
+  closed.engine.createProfile("Writing");
+  closed.engine.addToProfile("Writing", "team-pack", "api-design");
+  const restore = denyRead(path.join(closed.filesRoot, "set-a", "api-design", "SKILL.md"));
+  try {
+    const beforeClosed = fs.readFileSync(closed.record, "utf8");
+    assert.throws(() => closed.engine.add(closed.source, ["set-b"]),
+      refusal("Writing holds api-design from set-a/api-design, not set-b/api-design; keep set-a/api-design with --skills, or remove api-design from Writing first"));
+    assert.equal(fs.readFileSync(closed.record, "utf8"), beforeClosed);
+  } finally {
+    restore();
+  }
+});
+
+test("narrowing an already-ambiguous pack to one of its copies is allowed, while swapping to a third different copy is refused", (t) => {
+  const { engine, source, home, record, published } = setup(t, GRAPHQL, { third: GRPC });
+  engine.add(source, ["set-a", "set-b"]);
+  engine.createProfile("Writing");
+  const profiles = loadProfiles(home).map((profile) =>
+    profile.name === "Writing" ? { ...profile, members: [{ packId: "team-pack", skillName: "api-design" }] } : profile);
+  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n");
+  const before = fs.readFileSync(record, "utf8");
+  assert.throws(() => engine.add(source, ["set-c"]),
+    refusal("Writing holds api-design from set-a/api-design or set-b/api-design, not set-c/api-design; keep set-a/api-design or set-b/api-design with --skills, or remove api-design from Writing first"));
+  assert.equal(fs.readFileSync(record, "utf8"), before);
+  // Naming set-a/api-design would drop the recorded path, so the refusal names set-a or set-b instead.
+  const recordedProfiles = loadProfiles(home).map((profile) =>
+    profile.name === "Writing" ? { ...profile, members: [{ packId: "team-pack", skillName: "api-design", relativePath: "api-design" }] } : profile);
+  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify(recordedProfiles, null, 2) + "\n");
+  assert.throws(() => engine.add(source, ["set-c"]),
+    refusal("Writing holds api-design from set-a/api-design or set-b/api-design, not set-c/api-design; keep set-a or set-b with --skills, or remove api-design from Writing first"));
+  fs.writeFileSync(path.join(home, "profiles.json"), JSON.stringify(profiles, null, 2) + "\n");
+  engine.add(source, ["set-b"]);
+  engine.on("Writing");
+  assert.equal(fs.readFileSync(published("pd-writing"), "utf8"), GRAPHQL);
+});
+
+test("a GitHub subfolder pack swap refusal names folders relative to the pack's subfolder", (t) => {
+  const root = scratchFolder(t, "packdeck-reopen-subpath-");
+  const repo = path.join(root, "repo");
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(repo, file)), { recursive: true });
+    fs.writeFileSync(path.join(repo, file), text);
+  };
+  write("catalog/set-a/api-design/SKILL.md", API);
+  write("catalog/set-b/api-design/SKILL.md", GRAPHQL);
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Packdeck",
+    GIT_AUTHOR_EMAIL: "packdeck@example.com",
+    GIT_COMMITTER_NAME: "Packdeck",
+    GIT_COMMITTER_EMAIL: "packdeck@example.com",
+  };
+  execFileSync("git", ["init", "-b", "main"], { cwd: repo, env: gitEnv, stdio: "pipe" });
+  execFileSync("git", ["add", "."], { cwd: repo, env: gitEnv, stdio: "pipe" });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repo, env: gitEnv, stdio: "pipe" });
+  const transport = localGitTransport(repo);
+  const previous = {
+    protocol: process.env.GIT_ALLOW_PROTOCOL,
+    count: process.env.GIT_CONFIG_COUNT,
+    key: process.env.GIT_CONFIG_KEY_0,
+    value: process.env.GIT_CONFIG_VALUE_0,
+  };
+  process.env.GIT_ALLOW_PROTOCOL = transport.protocol;
+  process.env.GIT_CONFIG_COUNT = "1";
+  process.env.GIT_CONFIG_KEY_0 = `url.${transport.url}.insteadOf`;
+  process.env.GIT_CONFIG_VALUE_0 = "https://github.com/acme/repo.git";
+  t.after(() => {
+    if (previous.protocol === undefined) delete process.env.GIT_ALLOW_PROTOCOL;
+    else process.env.GIT_ALLOW_PROTOCOL = previous.protocol;
+    if (previous.count === undefined) delete process.env.GIT_CONFIG_COUNT;
+    else process.env.GIT_CONFIG_COUNT = previous.count;
+    if (previous.key === undefined) delete process.env.GIT_CONFIG_KEY_0;
+    else process.env.GIT_CONFIG_KEY_0 = previous.key;
+    if (previous.value === undefined) delete process.env.GIT_CONFIG_VALUE_0;
+    else process.env.GIT_CONFIG_VALUE_0 = previous.value;
+  });
+  const homes = defaultHomes(root);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const link = "https://github.com/acme/repo/tree/main/catalog";
+  const pack = engine.add(link, ["set-a"]);
+  engine.createProfile("Saved");
+  engine.addToProfile("Saved", pack.id, "api-design", "api-design");
+  assert.throws(() => engine.add(link, ["set-b"]),
+    refusal("Saved holds api-design from set-a/api-design, not set-b/api-design; keep set-a with --skills, or remove api-design from Saved first"));
+  engine.deleteProfile("Saved");
+  engine.createProfile("Writing");
+  engine.addToProfile("Writing", pack.id, "api-design");
+  assert.throws(() => engine.add(link, ["set-b"]),
+    refusal("Writing holds api-design from set-a/api-design, not set-b/api-design; keep set-a/api-design with --skills, or remove api-design from Writing first"));
+});
+
 // Rule: adding a pack again with --skills is refused, with the pack's record left byte for byte as it was, when a skill a
-// profile holds by name would be gone, would have two different copies, or would leave the path the profile recorded; any
-// other is accepted, and then every profile whose skills the pack has can be turned on.
+// profile holds by name would be gone, would have two different copies, would leave the path the profile recorded, or would
+// be replaced by a different skill from another folder; any other is accepted, every profile whose skills the pack has can
+// be turned on, and a profile that held a single skill before still publishes that same skill.
 // Bounded check: every start and every new choice of one or two of these six folders, a profile with no recorded path and
-// with each path a copy can have, and a second copy that differs and one that is the same.
+// with each path a copy can have, and a second copy with different SKILL.md, identical SKILL.md with a different script,
+// or byte-identical files.
 
 // Where each folder named with --skills puts the pack's two api-design copies, typed from how the files lie.
 const COPIES: Record<string, { copy: "a" | "b"; at: string }[]> = {
@@ -96,9 +299,16 @@ const FOLDERS = Object.keys(COPIES);
 const CHOICES = FOLDERS.flatMap((first, index) => [[first], ...FOLDERS.slice(index + 1).map((second) => [first, second])]);
 const PATHS = [undefined, "set-a/api-design", "set-b/api-design", "api-design", "."];
 
-for (const same of [false, true]) {
-  test(`every way to add a pack again keeps the skills profiles hold by name, or is refused: ${same ? "the same" : "a different"} second copy`, (t) => {
-    const { engine, source, home, record } = setup(t, same ? API : GRAPHQL);
+type CopyMode = "different-text" | "different-script" | "identical";
+const MODES: { mode: CopyMode; label: string; second: string; scriptB: string }[] = [
+  { mode: "different-text", label: "a different SKILL.md", second: GRAPHQL, scriptB: GRAPHQL_SCRIPT },
+  { mode: "different-script", label: "identical SKILL.md with a different script", second: API, scriptB: GRAPHQL_SCRIPT },
+  { mode: "identical", label: "byte-identical files", second: API, scriptB: REST_SCRIPT },
+];
+
+for (const { mode, label, second, scriptB } of MODES) {
+  test(`every way to add a pack again keeps each held named skill unchanged or is refused: ${label}`, (t) => {
+    const { engine, source, home, record, published } = setup(t, second, { scriptA: REST_SCRIPT, scriptB });
     engine.add(source);
     const starts = CHOICES.map((folders) => {
       engine.add(source, folders);
@@ -107,19 +317,27 @@ for (const same of [false, true]) {
     engine.createProfile("Writing");
     const profiles = loadProfiles(home);
     const outcomes = { accepted: 0, refused: 0 };
-    const switched = new Set<string>();
+    const switched = new Map<string, { text: string; script: string }>();
     for (const at of PATHS) {
       const member = { packId: "team-pack", skillName: "api-design", ...(at === undefined ? {} : { relativePath: at }) };
       const saved = JSON.stringify(profiles.map((profile) => (profile.name === "Writing" ? { ...profile, members: [member] } : profile)));
       const found = (folders: string[]) => folders.flatMap((folder) => COPIES[folder]).filter((copy) => at === undefined || copy.at === at);
       for (const start of starts) {
+        const prior = found(start.folders);
+        const priorCopies = new Set(prior.map(({ copy }) => copy));
+        // A start with two differing SKILL.md files is already ambiguous; any other non-empty start resolves to its first copy.
+        const priorResolved = prior.length === 0 || (priorCopies.size === 2 && mode === "different-text") ? null : prior[0].copy;
         for (const next of CHOICES) {
           const says = `${start.folders.join(" + ")} to ${next.join(" + ")}, recorded path ${at ?? "none"}`;
           fs.writeFileSync(record, start.text);
           fs.writeFileSync(path.join(home, "profiles.json"), saved);
-          const copies = new Set(found(next).map(({ copy }) => copy));
+          const after = found(next);
+          const afterCopies = new Set(after.map(({ copy }) => copy));
           const gone = next.every((folder) => COPIES[folder].length === 0);
-          const refused = gone || (copies.size === 2 && !same) || (copies.size === 0 && found(start.folders).length > 0);
+          const ambiguous = afterCopies.size === 2 && mode === "different-text";
+          const lostPath = afterCopies.size === 0 && prior.length > 0;
+          const swapped = !ambiguous && after.length > 0 && priorResolved !== null && mode !== "identical" && after[0].copy !== priorResolved;
+          const refused = gone || ambiguous || lostPath || swapped;
           if (refused) {
             assert.throws(() => engine.add(source, next), (error) => error instanceof PackdeckError && error.message.startsWith("Writing holds api-design"), says);
             assert.equal(fs.readFileSync(record, "utf8"), start.text, says);
@@ -130,10 +348,25 @@ for (const same of [false, true]) {
           outcomes.accepted++;
           // A switch reads the pack's record and the profiles, so each pair of them is switched once, not once a start.
           const state = `${at}\n${fs.readFileSync(record, "utf8")}`;
-          if (switched.has(state)) continue;
-          switched.add(state);
-          assert.doesNotThrow(() => engine.on("Other"), says);
-          if (copies.size > 0) assert.doesNotThrow(() => engine.on("Writing"), says);
+          let got = switched.get(state);
+          if (!got) {
+            assert.doesNotThrow(() => engine.on("Other"), says);
+            if (afterCopies.size > 0) {
+              assert.doesNotThrow(() => engine.on("Writing"), says);
+              got = {
+                text: fs.readFileSync(published("pd-writing"), "utf8"),
+                script: fs.readFileSync(published("pd-writing", "scripts/check.sh"), "utf8"),
+              };
+            } else {
+              got = { text: "", script: "" };
+            }
+            switched.set(state, got);
+          }
+          if (after.length > 0) {
+            const expectedCopy = priorResolved !== null && mode !== "identical" ? priorResolved : after[0].copy;
+            assert.equal(got.text, expectedCopy === "a" ? API : second, says);
+            assert.equal(got.script, expectedCopy === "a" ? REST_SCRIPT : scriptB, says);
+          }
         }
       }
     }
