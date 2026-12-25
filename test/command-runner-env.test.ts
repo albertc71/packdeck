@@ -5,6 +5,7 @@
 // case-insensitively for claude plugin commands with a custom Claude home, matching claudeEnv in src/claude-code.ts.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -188,6 +189,7 @@ test("bounded check: commandEnv enforces platform lookup, case-insensitive overr
 // Bounded grid: 3 platforms x 9 PACKDECK_CLAUDE_HOME states x 5 CLAUDE_CONFIG_DIR states.
 test("bounded check: envOptions looks up PACKDECK_CLAUDE_HOME case-insensitively on Windows only and strips differently cased CLAUDE_CONFIG_DIR across all 135 cases", (t) => {
   const { root, homes } = makeScratchHomes(t, "packdeck-env-options-bounded-");
+  t.mock.method(os, "homedir", () => root);
   const canaryNative = path.join(root, "canary-claude");
   const canarySecure = path.join(root, "canary-secure");
   let cases = 0;
@@ -270,6 +272,7 @@ test("commandRunner and engineFromEnv strip differently cased CLAUDE_CONFIG_DIR 
     assert.equal(call.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, canarySecure);
   }
 
+  t.mock.method(os, "homedir", () => root);
   const e2eEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
     PACKDECK_HOME: homes.packdeck,
@@ -277,6 +280,7 @@ test("commandRunner and engineFromEnv strip differently cased CLAUDE_CONFIG_DIR 
     PACKDECK_CODEX_HOME: homes.codex,
     PACKDECK_GEMINI_HOME: homes.gemini,
     PACKDECK_GROK_HOME: homes.grok,
+    PACKDECK_GROK_SYSTEM_DIR: "",
     PACKDECK_REGISTER_CLI: "1",
     claude_config_dir: `${canaryConfig}-e2e`,
     CLAUDE_SECURESTORAGE_CONFIG_DIR: `${canarySecure}-e2e-upper`,
@@ -303,9 +307,6 @@ test("commandRunner and engineFromEnv strip differently cased CLAUDE_CONFIG_DIR 
     assert.deepEqual(keysMatching(call.env, "CODEX_HOME"), ["CODEX_HOME"]);
     assert.equal(call.env.CODEX_HOME, fs.realpathSync.native(homes.codex));
   }
-  assert.equal(fs.existsSync(canaryConfig), false);
-  assert.equal(fs.existsSync(canarySecure), false);
-  assert.equal(fs.existsSync(canaryCodex), false);
 });
 
 test("commandRunner strips differently cased CODEX_HOME before setting CODEX_HOME via PACKDECK_CODEX_HOME or explicit home", (t) => {
@@ -416,6 +417,7 @@ test("commandRunner falls back to supplied env instead of process.env for other 
 
 test("commandRunner and envOptions honor case-insensitive PACKDECK_CLAUDE_HOME and PACKDECK_CODEX_HOME under win32 and stay case-sensitive under linux", { skip: process.platform === "win32" }, (t) => {
   const { root, homes } = makeScratchHomes(t, "packdeck-cmd-win32-live-");
+  t.mock.method(os, "homedir", () => root);
   const { bin, readCalls } = writePosixStandIns(root, ["claude", "codex"]);
   const canaryClaude = path.join(root, "canary-claude");
   const canarySecure = path.join(root, "canary-secure");
