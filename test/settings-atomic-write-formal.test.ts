@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { editGrokDisabledHook } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
-import { recoverPluginWrites, replacePluginPath, withPluginWrites } from "../src/plugin-writes.ts";
+import { recoverPluginWrites, replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import {
   formatWindowsIcaclsRestore,
   isWindowsOwnerOnlyProtectedSddl,
@@ -866,9 +866,9 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     assert.deepEqual(strayTemps([homes.claude]), []);
   }
 
-  // ACL probe count bound on plain existing settings: <= 3 for direct write, <= 4 for durable Apply.
-  {
-    const { files, engine } = makeHomes(t, true);
+  // Linux ACL probe count bound on plain existing settings: <= 3 for direct write, <= 4 for durable Apply.
+  if (process.platform === "linux") {
+    const { files } = makeHomes(t, true);
     let probes = 0;
     const origRead = settingsAclOps.readAcl;
     t.mock.method(settingsAclOps, "readAcl", (target: string) => {
@@ -883,7 +883,7 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
       () => {
         atomicWriteSettings(files.claude, '{"theme":"dark","n":2}\n');
       },
-      [[files.claude, `f:${spawnSync("sha256sum", [files.claude], { encoding: "utf8" }).stdout.trim().split(/\s+/)[0]}`]],
+      [[files.claude, writeDigest(files.claude)]],
     );
     t.mock.restoreAll();
     assert.ok(probes <= 4, `durable plain settings write made ${probes} ACL probes (expected <= 4)`);
@@ -997,7 +997,7 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     if (nonRootPosix) {
       const tightened = makeHomes(t, true);
       fs.chmodSync(tightened.files.claude, 0o644);
-      const beforeDigest = `f:${spawnSync("sha256sum", [tightened.files.claude], { encoding: "utf8" }).stdout.trim().split(/\s+/)[0]}`;
+      const beforeDigest = writeDigest(tightened.files.claude);
       assert.throws(() => {
         withPluginWrites(
           tightened.homes.packdeck,
@@ -1327,7 +1327,7 @@ test("bounded check: late chmod during final ACL probe, mid-journaling mutations
   // Failed durable backup write in replacePluginPath cleans up its unjournaled backup file cleanly.
   {
     const { homes, files, v } = makeHomes(t, true);
-    const beforeDigest = `f:${spawnSync("sha256sum", [files.claude], { encoding: "utf8" }).stdout.trim().split(/\s+/)[0]}`;
+    const beforeDigest = writeDigest(files.claude);
     const origWriteSync = fs.writeSync;
     let failedBackup = false;
     t.mock.method(fs, "writeSync", ((...args: unknown[]) => {
@@ -1442,6 +1442,50 @@ test("bounded check: late chmod during final ACL probe, mid-journaling mutations
       /parent folder changed/,
     );
     assert.equal(fs.readFileSync(decoyPath, "utf8"), "decoy");
+  }
+
+  // Symlinked parent directory cleans up staged temps on failed writes and still refuses if the symlink is retargeted.
+  for (const [label, writer] of [
+    ["atomicWrite", (file: string, text: string, confirm: () => void) => atomicWrite(file, text, confirm)],
+    ["atomicWriteSettings", (file: string, text: string, confirm: () => void) => atomicWriteSettings(file, text, { confirm })],
+  ] as const) {
+    const root = plainFolder("packdeck-sym-parent-");
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const realDir = path.join(root, "real");
+    const otherDir = path.join(root, "other");
+    const linkDir = path.join(root, "link");
+    fs.mkdirSync(realDir);
+    fs.mkdirSync(otherDir);
+    fs.symlinkSync(realDir, linkDir, process.platform === "win32" ? "junction" : "dir");
+    const target = path.join(linkDir, "settings.json");
+    fs.writeFileSync(target, '{"theme":"dark"}\n');
+
+    assert.throws(
+      () => writer(target, '{"theme":"light"}\n', () => { throw new Error("abort in symlinked parent"); }),
+      (error: unknown) => {
+        assert.match(String(error), /abort in symlinked parent/);
+        assert.doesNotMatch(String(error), /parent folder changed|was left beside/);
+        return true;
+      },
+      label,
+    );
+    assert.deepEqual(strayTemps([realDir]), [], `${label} left temp file in symlinked parent`);
+
+    let decoyPath = "";
+    assert.throws(
+      () =>
+        writer(target, '{"theme":"light"}\n', () => {
+          const tempName = fs.readdirSync(realDir).find((name) => name.endsWith(".tmp"))!;
+          fs.unlinkSync(linkDir);
+          fs.symlinkSync(otherDir, linkDir, process.platform === "win32" ? "junction" : "dir");
+          decoyPath = path.join(otherDir, tempName);
+          fs.writeFileSync(decoyPath, "decoy");
+          throw new Error("abort after symlink retarget");
+        }),
+      /parent folder changed/,
+      label,
+    );
+    assert.equal(fs.readFileSync(decoyPath, "utf8"), "decoy", `${label} deleted decoy after symlink retarget`);
   }
 });
 
