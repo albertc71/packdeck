@@ -11,7 +11,7 @@ import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/in
 
 import { CoverageMatrixView } from "./coverage-matrix-view"
 import { contentsOf } from "./home-model"
-import { MEDIUM, MENU, MENU_ITEM, ScreenHeading } from "./home-parts"
+import { MEDIUM, MENU, MENU_ITEM, ScreenHeading, useMenuFocus } from "./home-parts"
 import { agentTagKey, commandTagKey, hookTagKey, mcpForAgent, mcpTagKey } from "./hub-shared"
 import { InstructionsView } from "./instructions-view"
 import { SelectionBar } from "./library-batch"
@@ -178,16 +178,17 @@ const LAYOUTS: Array<[SkillsLayout, string, React.ComponentType]> = [["list", "L
 
 function ViewMenu({ kind, anyPackOn }: { kind: LibraryKind | null; anyPackOn: () => boolean }) {
   const { state, set, actions } = usePanel()
+  const menu = useMenuFocus()
   const toFilters = React.useRef(false)
   const rows = kind !== null && state.skillsLayout !== "matrix"
   const check = (label: string, checked: boolean, patch: Partial<State>, disabled = !rows) => (
     <DropdownMenuCheckboxItem className={MENU_ITEM} checked={checked} disabled={disabled} onCheckedChange={() => set(patch)}>{label}</DropdownMenuCheckboxItem>
   )
   return (
-    <DropdownMenu>
-      <DropdownMenuTrigger render={<Button id="library-view" variant="outline" className={MEDIUM} data-focus-key="library-view" />}><SlidersHorizontalIcon data-icon="inline-start" />View</DropdownMenuTrigger>
+    <DropdownMenu onOpenChange={menu.onOpenChange}>
+      <DropdownMenuTrigger ref={menu.trigger} render={<Button id="library-view" variant="outline" className={MEDIUM} data-focus-key="library-view" />}><SlidersHorizontalIcon data-icon="inline-start" />View</DropdownMenuTrigger>
       <DropdownMenuContent align="end" className={MENU} finalFocus={() => {
-        if (!toFilters.current) return true
+        if (!toFilters.current) return menu.finalFocus()
         toFilters.current = false
         return document.querySelector<HTMLElement>('[data-focus-key="library-filter:tag"]')
       }}>

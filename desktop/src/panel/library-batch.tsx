@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Input } from "@/components/ui/input"
 
-import { MENU, MENU_ITEM, SMALL } from "./home-parts"
+import { MENU, MENU_ITEM, SMALL, useMenuFocus } from "./home-parts"
 import { canAddAgentToProfile, canAddCommandToProfile, canAddHookToProfile, canAddMcpToProfile, firstToggleableAgentHarness, selectBatchHookTargets, switchesSharedFolder } from "./hub-shared"
 import type { LibraryEntry, LibraryKind } from "./library-model"
 import { agentList, count, grokOnly, keptInPlace, restorable, type HarnessId, type Profile, type ProfileMemberKind } from "./model"
@@ -149,6 +149,7 @@ function batchOf(kind: LibraryKind, picked: LibraryEntry[], all: LibraryEntry[],
 
 export function SelectionBar({ kind, entries, shown }: { kind: LibraryKind; entries: LibraryEntry[]; shown: LibraryEntry[] }) {
   const panel = usePanel()
+  const menu = useMenuFocus()
   const { state, set, profiles, actions, labels } = panel
   const { busy, selectedKeys, filters: { agent } } = state
   const bar = React.useRef<HTMLElement>(null)
@@ -201,9 +202,9 @@ export function SelectionBar({ kind, entries, shown }: { kind: LibraryKind; entr
                 <Button variant="brand" className={SMALL} disabled={busy || !batch.members(goal).length} onClick={() => add(goal)}><span className="max-w-40 truncate">{`Add to ${goal.name}`}</span></Button>
               </>
             ) : (
-              <DropdownMenu>
-                <DropdownMenuTrigger render={<Button variant="outline" className={SMALL} disabled={busy || !picked.length} />}>Add to profile</DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className={MENU}>
+              <DropdownMenu onOpenChange={menu.onOpenChange}>
+                <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="outline" className={SMALL} disabled={busy || !picked.length} />}>Add to profile</DropdownMenuTrigger>
+                <DropdownMenuContent align="end" finalFocus={menu.finalFocus} className={MENU}>
                   {profiles.map((profile) => <DropdownMenuItem key={profile.name} className={MENU_ITEM} disabled={!batch.members(profile).length} onClick={() => add(profile)}><span className="truncate">{profile.name}</span></DropdownMenuItem>)}
                   {profiles.length ? null : <DropdownMenuItem className={MENU_ITEM} onClick={actions.startCreate}>New profile</DropdownMenuItem>}
                 </DropdownMenuContent>
