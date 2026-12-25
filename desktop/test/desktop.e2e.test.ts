@@ -1411,9 +1411,10 @@ journey("a subagent folder the app cannot open is named beside every type while 
     await opensWith(page, page.locator("[data-agent-id]", { hasText: "planner" }), "says", "Name each file you read.");
     await closeInspector(page);
     await hubTab(page, "mcp").click();
-    await page.locator("#content").getByText("docs-server").first().waitFor();
+    const server = page.locator("[data-mcp-id]", { has: page.getByText("docs", { exact: true }) });
+    await server.waitFor();
     await namesClosed(page, "Subagent", reviewer, "its tool servers");
-    await opensWith(page, page.locator("[data-mcp-id]", { hasText: "docs-server" }), "says", '"command": "docs-server"');
+    await opensWith(page, server, "says", '"command": "docs-server"');
     await closeInspector(page);
 
     reopen();
