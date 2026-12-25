@@ -2227,6 +2227,10 @@ function withProfiles(home: string, options: ApplyOptions, effects: string[]): P
   return { effects: [...new Set([...effects, ...after.effects])], commands: after.commands };
 }
 
+function libraryHookHarnessError(id: string, harness: HarnessId): PackdeckError {
+  return new PackdeckError(`library hook ${id} has one yes for every agent, so it cannot be switched for ${harness} alone; nothing was changed`);
+}
+
 function switchHook(
   home: string,
   options: ApplyOptions,
@@ -2251,6 +2255,10 @@ function switchHook(
 
   // Library hooks enforce PACK-37 hash-bound approvals strictly.
   if (hook.sourceKind === "library") {
+    // A library hook has one hash-bound yes across all agents; passing over a named agent would change every agent.
+    if (harness !== undefined) {
+      throw libraryHookHarnessError(hook.id, harness);
+    }
     if (enabled) {
       if (hook.refused) {
         throw new PackdeckError(`the ${hook.name} cannot be switched on: ${hook.refused}`);
@@ -2390,6 +2398,17 @@ export function toggleHooksMany(
     denyPart: (partId: string) => { effects: string[] };
   },
 ): { hooks: HookRecord[]; changed: boolean; effects: string[]; notices: string[]; commands?: ApplyReport["commands"] } {
+  // Refuse a single-agent switch on any pack hook before mutating earlier items, so a batch naming one changes nothing.
+  if (items.some((item) => item.harness !== undefined)) {
+    const hooks = scanHooks(options.homes, home);
+    for (const item of items) {
+      if (item.harness === undefined) continue;
+      const hook = hooks.find((candidate) => candidate.id === item.id);
+      if (hook?.sourceKind === "library") {
+        throw libraryHookHarnessError(hook.id, item.harness);
+      }
+    }
+  }
   const done: HookToggleResult[] = [];
   const settle = () => {
     const effects = [...new Set(done.flatMap((item) => item.effects))];
