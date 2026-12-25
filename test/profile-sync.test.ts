@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import tls from "node:tls";
 import { saveApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
-import { confirmImport, stageFolder, validateImport } from "../src/import-draft.ts";
+import { confirmImport, stageFolder, stageImport, validateImport } from "../src/import-draft.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, packDir, packFilesRoot, pluginSlug } from "../src/paths.ts";
 import { namedFilesDigests, PackReader, packParts, SUPPORT_LIMITS } from "../src/plugin-parts.ts";
@@ -25,6 +27,7 @@ import type { PackRecord } from "../src/types.ts";
 import { stripAgentEnv } from "./agent-env.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { answer, fixture, githubAddress, githubCertificate, gitArchive, plainRepository, refList, runGit, serveRepository, stubNetwork } from "./local-git.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 function makeTempEnv(prefix = "packdeck-sync-") {
@@ -384,6 +387,247 @@ test("sanitizeRemoteSource and isLocalMachinePath block local paths and strip cr
     sanitizeRemoteSource("acme/tools"),
     { source: "acme/tools", sourceKind: "github" },
   );
+});
+
+test("sanitizeRemoteSource keeps owner/repo@skill, pinned refs, archive pins, well-known filters, and marketplace entries while stripping non-pin fragments and rejecting unsafe suffixes", () => {
+  // Intent: goal — exported profile keeps where each pack came from when added as owner/repo@skill or with a pinned version, without leaking secrets or local paths.
+  const digest = "0123456789abcdef".repeat(4);
+  const upperDigest = digest.toUpperCase();
+  const commitSha = "0123456789abcdef0123456789abcdef01234567";
+
+  for (const [input, expected] of [
+    ["acme/skills@tdd", { source: "acme/skills@tdd", sourceKind: "github" }],
+    ["acme/skills@v1.2.3", { source: "acme/skills@v1.2.3", sourceKind: "github" }],
+    ["acme/skills@release/v1.2", { source: "acme/skills@release/v1.2", sourceKind: "github" }],
+    ["acme/skills@refs/tags/v1.2", { source: "acme/skills@refs/tags/v1.2", sourceKind: "github" }],
+    [`acme/skills@${commitSha}`, { source: `acme/skills@${commitSha}`, sourceKind: "github" }],
+    ["acme/skills.git@v1.2", { source: "acme/skills.git@v1.2", sourceKind: "github" }],
+    ["acme/skills@skill:v1", { source: "acme/skills@skill:v1", sourceKind: "github" }],
+    ["https://github.com/acme/skills@tdd", { source: "https://github.com/acme/skills@tdd", sourceKind: "github" }],
+    ["https://gitlab.com/group/skills@v1.2", { source: "https://gitlab.com/group/skills@v1.2", sourceKind: "git" }],
+    [`https://example.com/skills.zip#sha256=${upperDigest}`, { source: `https://example.com/skills.zip#sha256=${digest}`, sourceKind: "git" }],
+    [`https://example.com/skills.tar.gz#sha256:${digest}`, { source: `https://example.com/skills.tar.gz#sha256=${digest}`, sourceKind: "git" }],
+    ["https://example.com/skills.tgz#@tdd", { source: "https://example.com/skills.tgz#@tdd", sourceKind: "git" }],
+    [`https://example.com/skills.zip#@tdd&sha256=${upperDigest}`, { source: `https://example.com/skills.zip#sha256=${digest}&@tdd`, sourceKind: "git" }],
+    [`https://github.com/acme/repo/archive/refs/tags/v1.0.tar.gz#sha256=${digest}`, { source: `https://github.com/acme/repo/archive/refs/tags/v1.0.tar.gz#sha256=${digest}`, sourceKind: "github" }],
+    [`https://user:secret@example.com/skills.zip?token=xyz#sha256=${digest}&@tdd`, { source: `https://example.com/skills.zip#sha256=${digest}&@tdd`, sourceKind: "git" }],
+    ["https://example.com#@tdd", { source: "https://example.com#@tdd", sourceKind: "git" }],
+    ["https://example.com/#@tdd", { source: "https://example.com#@tdd", sourceKind: "git" }],
+    ["https://example.com/.well-known/agent-skills/index.json#@tdd", { source: "https://example.com/.well-known/agent-skills/index.json#@tdd", sourceKind: "git" }],
+    ["https://example.com/.well-known/skills/index.json#@tdd", { source: "https://example.com/.well-known/skills/index.json#@tdd", sourceKind: "git" }],
+    ["https://example.com/team/.well-known/agent-skills/index.json#@tdd", { source: "https://example.com/team/.well-known/agent-skills/index.json#@tdd", sourceKind: "git" }],
+    ["https://github.com/acme/catalog/blob/v1.0/.claude-plugin/marketplace.json#tools-a", { source: "https://github.com/acme/catalog/blob/v1.0/.claude-plugin/marketplace.json#tools-a", sourceKind: "github" }],
+    ["https://user:secret@catalog.example.org/marketplace.json?token=xyz#tools-a", { source: "https://catalog.example.org/marketplace.json#tools-a", sourceKind: "git" }],
+    // Non-pin fragments on plain repo URLs, non-https URLs, or malformed/secret fragments must still be stripped.
+    ["https://github.com/acme/repo#v1", { source: "https://github.com/acme/repo", sourceKind: "github" }],
+    ["https://github.com/acme/repo#access_token=secret", { source: "https://github.com/acme/repo", sourceKind: "github" }],
+    [`http://example.com/skills.zip#sha256=${digest}`, { source: "http://example.com/skills.zip", sourceKind: "git" }],
+    ["https://example.com/skills.zip#token=secret", { source: "https://example.com/skills.zip", sourceKind: "git" }],
+    [`https://example.com/skills.zip#sha256=${digest}&token=secret`, { source: "https://example.com/skills.zip", sourceKind: "git" }],
+    [`https://example.com/skills.zip#sha256=${digest}&sha256=${"f".repeat(64)}`, { source: "https://example.com/skills.zip", sourceKind: "git" }],
+    ["https://example.com/skills.zip#@a&@b", { source: "https://example.com/skills.zip", sourceKind: "git" }],
+    ["https://example.com#token=secret", { source: "https://example.com", sourceKind: "git" }],
+    ["https://github.com#@tdd", { source: "https://github.com", sourceKind: "github" }],
+    ["https://skills.sh#@tdd", { source: "https://skills.sh", sourceKind: "git" }],
+    ["https://catalog.example.org/marketplace.json#token=secret", { source: "https://catalog.example.org/marketplace.json", sourceKind: "git" }],
+    ["https://catalog.example.org/marketplace.json#../etc/passwd", { source: "https://catalog.example.org/marketplace.json", sourceKind: "git" }],
+  ] as const) {
+    assert.deepEqual(sanitizeRemoteSource(input), expected, input);
+  }
+
+  for (const rejected of [
+    "acme/skills#v1.2",
+    "acme/skills@",
+    "acme/skills@a@b",
+    "acme/skills@-v1",
+    "acme/skills@/home/alice/secret",
+    "acme/skills@v1/",
+    "acme/skills@a//b",
+    "acme/skills@../secret",
+    "acme/skills@./v1",
+    "acme/skills@C:/Users/alice",
+    "acme/skills@file:foo",
+    "acme/skills@approvals.json",
+    "../..",
+    "./repo",
+    "acme/..",
+  ]) {
+    assert.equal(sanitizeRemoteSource(rejected), null, rejected);
+  }
+});
+
+test("exported profile keeps owner/repo@skill, owner/repo@ref, pinned archives, well-known filters, and marketplace entries so another computer fetches the same pack", async () => {
+  // Intent: goal — end-to-end two-computer export/preview/refetch for every remote source form with a skill selector or pin.
+  const workRoot = plainFolder("packdeck-sync-remote-e2e-");
+  const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+  const stageAndConfirm = async (packdeckHome: string, source: string, network: Parameters<typeof stageImport>[3]["network"], entry?: string) => {
+    const draft = await stageImport(packdeckHome, source, undefined, { network, ...(entry ? { entry } : {}) });
+    assert.equal(draft.kind, "import");
+    validateImport(packdeckHome, draft.id, { selection: draft.choices.map((c) => c.code) });
+    return confirmImport(packdeckHome, draft.id, () => []);
+  };
+
+  try {
+    const repo = plainRepository(workRoot);
+    const v1Commit = runGit(repo, ["rev-parse", "HEAD"]);
+    const v1Zip = gitArchive(repo, "zip");
+    const v1Tar = gitArchive(repo, "tar.gz");
+    runGit(repo, ["tag", "v1.0"]);
+    runGit(repo, ["branch", "release/1.0"]);
+    const extraSkillDir = path.join(repo, "skills", "extra-v2");
+    fs.mkdirSync(extraSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(extraSkillDir, "SKILL.md"), "---\nname: extra-v2\ndescription: Added after v1.0\n---\n# extra-v2\n");
+    runGit(repo, ["add", "."]);
+    runGit(repo, ["commit", "--quiet", "-m", "v2 on main"]);
+    const mainCommit = runGit(repo, ["rev-parse", "HEAD"]);
+    const v2Zip = gitArchive(repo, "zip");
+    assert.notEqual(v1Commit, mainCommit);
+
+    const served = await serveRepository(repo, { sent: 0 });
+    const gitNetwork = {
+      lookup: async () => [githubAddress],
+      transport: async (url: URL) => (url.href === refList ? answer(200) : answer(404)),
+      connect: (_address: unknown, _port: number, servername?: string) =>
+        tls.connect({ host: "127.0.0.1", port: served.port, servername, ca: githubCertificate().cert }),
+    };
+
+    try {
+      for (const tc of [
+        { source: "example/skills@tdd", commit: mainCommit, skills: ["tdd"] },
+        { source: "example/skills@v1.0", commit: v1Commit, skills: ["grill-with-docs", "tdd"] },
+        { source: `example/skills@${v1Commit}`, commit: v1Commit, skills: ["grill-with-docs", "tdd"] },
+        { source: "example/skills@release/1.0", commit: v1Commit, skills: ["grill-with-docs", "tdd"] },
+      ]) {
+        const homeA = makeTempEnv("packdeck-e2e-git-a-");
+        const homeB = makeTempEnv("packdeck-e2e-git-b-");
+        try {
+          const packA = await stageAndConfirm(homeA.packdeckHome, tc.source, gitNetwork);
+          assert.equal(packA.commit, tc.commit);
+          saveProfiles(homeA.packdeckHome, [{ name: "Daily", on: false, members: [{ packId: packA.id }] }]);
+
+          const exported = homeA.engine.exportProfiles();
+          assert.equal(exported.bundle.packs[0].source, tc.source);
+          assert.equal(exported.bundle.packs[0].sourceKind, "github");
+          assert.equal(exported.bundle.omitted, undefined);
+
+          const previewBefore = homeB.engine.previewProfileImport(exported.json);
+          assert.equal(previewBefore.missingPacks.length, 1);
+          assert.equal(previewBefore.missingPacks[0].reason, "not-installed");
+          assert.equal(previewBefore.missingPacks[0].source, tc.source);
+
+          const packB = await stageAndConfirm(homeB.packdeckHome, previewBefore.missingPacks[0].source!, gitNetwork);
+          assert.equal(packB.commit, tc.commit);
+          assert.deepEqual(packB.skills.map((s) => s.name).sort(), tc.skills);
+
+          const previewAfter = homeB.engine.previewProfileImport(exported.json);
+          assert.deepEqual(previewAfter.missingPacks, []);
+          assert.deepEqual(previewAfter.commitDifferences, []);
+          assert.deepEqual(previewAfter.skillDifferences, []);
+        } finally {
+          homeA.cleanup();
+          homeB.cleanup();
+        }
+      }
+    } finally {
+      await served.close();
+    }
+
+    const v1ZipSha = sha(v1Zip);
+    const v1TarSha = sha(v1Tar);
+    const tddMd = fs.readFileSync(path.join(fixture, "skills", "tdd", "SKILL.md"));
+    const grillMd = fs.readFileSync(path.join(fixture, "skills", "grill-with-docs", "SKILL.md"));
+    const wkIndex = Buffer.from(JSON.stringify({
+      skills: [
+        { name: "tdd", type: "skill-md", url: "/skills/tdd/SKILL.md", digest: `sha256:${sha(tddMd)}` },
+        { name: "grill-with-docs", type: "skill-md", url: "/skills/grill-with-docs/SKILL.md", digest: `sha256:${sha(grillMd)}` },
+      ],
+    }));
+    const archiveUrl = "https://files.example.org/bundles/team.zip";
+    const pinnedArchiveSource = `${archiveUrl}#sha256=${v1ZipSha}&@tdd`;
+    const ghArchiveUrl = "https://github.com/acme/tools/archive/refs/tags/v1.0.tar.gz";
+    const ghArchiveSource = `${ghArchiveUrl}#sha256=${v1TarSha}`;
+    const wkSiteSource = "https://index.example.org#@tdd";
+    const wkIndexSource = "https://index2.example.org/.well-known/agent-skills/index.json#@grill-with-docs";
+    const catalogUrl = "https://catalog.example.org/marketplace.json";
+    const catalogArchiveUrl = "https://catalog.example.org/packs/tools.zip";
+
+    let serveTampered = false;
+    const stub = stubNetwork({
+      [archiveUrl]: { body: v1Zip },
+      [ghArchiveUrl]: { body: v1Tar },
+      "https://index.example.org/.well-known/agent-skills/index.json": { body: wkIndex },
+      "https://index.example.org/skills/tdd/SKILL.md": { body: tddMd },
+      "https://index.example.org/skills/grill-with-docs/SKILL.md": { body: grillMd },
+      "https://index2.example.org/.well-known/agent-skills/index.json": { body: wkIndex },
+      "https://index2.example.org/skills/tdd/SKILL.md": { body: tddMd },
+      "https://index2.example.org/skills/grill-with-docs/SKILL.md": { body: grillMd },
+      [catalogUrl]: {
+        body: JSON.stringify({
+          name: "catalog",
+          plugins: [{ name: "tools-a", description: "Tools A", source: { source: "archive", url: catalogArchiveUrl, sha256: v1ZipSha } }],
+        }),
+      },
+      [catalogArchiveUrl]: { body: v1Zip },
+    });
+    const linkNetwork = {
+      ...stub.network,
+      transport: async (url: URL, address: { address: string; family: 4 | 6 }, signal?: AbortSignal) => {
+        if (serveTampered && url.href === archiveUrl) return answer(200, v2Zip);
+        return stub.network.transport!(url, address, signal);
+      },
+    };
+
+    const homeA = makeTempEnv("packdeck-e2e-link-a-");
+    const homeB = makeTempEnv("packdeck-e2e-link-b-");
+    try {
+      const pArch = await stageAndConfirm(homeA.packdeckHome, pinnedArchiveSource, linkNetwork);
+      const pGhArch = await stageAndConfirm(homeA.packdeckHome, ghArchiveSource, linkNetwork);
+      const pWkSite = await stageAndConfirm(homeA.packdeckHome, wkSiteSource, linkNetwork);
+      const pWkIdx = await stageAndConfirm(homeA.packdeckHome, wkIndexSource, linkNetwork);
+      const pCat = await stageAndConfirm(homeA.packdeckHome, catalogUrl, linkNetwork, "tools-a");
+
+      saveProfiles(homeA.packdeckHome, [{
+        name: "Pinned",
+        on: false,
+        members: [pArch, pGhArch, pWkSite, pWkIdx, pCat].map((p) => ({ packId: p.id })),
+      }]);
+
+      const exported = homeA.engine.exportProfiles();
+      assert.equal(exported.bundle.omitted, undefined);
+      const preview = homeB.engine.previewProfileImport(exported.json);
+      const missingById = new Map(preview.missingPacks.map((p) => [p.id, p]));
+      assert.equal(missingById.get(pArch.id)?.source, pinnedArchiveSource);
+      assert.equal(missingById.get(pArch.id)?.reason, "not-installed");
+      assert.equal(missingById.get(pGhArch.id)?.source, ghArchiveSource);
+      assert.equal(missingById.get(pGhArch.id)?.sourceKind, "github");
+      assert.equal(missingById.get(pWkSite.id)?.source, wkSiteSource);
+      assert.equal(missingById.get(pWkIdx.id)?.source, wkIndexSource);
+      assert.equal(missingById.get(pCat.id)?.source, `${catalogUrl}#tools-a`);
+
+      // A tampered archive must be refused when computer B fetches using the exported source.
+      serveTampered = true;
+      await assert.rejects(
+        stageImport(homeB.packdeckHome, missingById.get(pArch.id)!.source!, undefined, { network: linkNetwork }),
+        /not the pinned/,
+      );
+      serveTampered = false;
+
+      const bArch = await stageAndConfirm(homeB.packdeckHome, missingById.get(pArch.id)!.source!, linkNetwork);
+      assert.deepEqual(bArch.skills.map((s) => s.name), ["tdd"]);
+      assert.equal(bArch.version, `sha256:${v1ZipSha}`);
+      const bGhArch = await stageAndConfirm(homeB.packdeckHome, missingById.get(pGhArch.id)!.source!, linkNetwork);
+      assert.equal(bGhArch.version, `sha256:${v1TarSha}`);
+      const bWkSite = await stageAndConfirm(homeB.packdeckHome, missingById.get(pWkSite.id)!.source!, linkNetwork);
+      assert.deepEqual(bWkSite.skills.map((s) => s.name), ["tdd"]);
+      const bWkIdx = await stageAndConfirm(homeB.packdeckHome, missingById.get(pWkIdx.id)!.source!, linkNetwork);
+      assert.deepEqual(bWkIdx.skills.map((s) => s.name), ["grill-with-docs"]);
+    } finally {
+      homeA.cleanup();
+      homeB.cleanup();
+    }
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
 });
 
 test("import preview reports missing packs, commit/skill/part differences, and fresh approval requirements without fetching or approving", () => {

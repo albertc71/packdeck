@@ -408,6 +408,67 @@ function portableFolderProblem(folder: string, machinePaths: readonly string[] =
   return null;
 }
 
+const ARCHIVE_PATH_RE = /\.(zip|tar\.gz|tgz)$/i;
+const WELL_KNOWN_PATH_RE = /\/\.well-known\/(agent-)?skills\/index\.json$/;
+const ARCHIVE_SHA256_RE = /^sha256[=:]([0-9a-fA-F]{64})$/;
+const FRAGMENT_SKILL_RE = /^@[A-Za-z0-9_.:-]+$/;
+const MARKETPLACE_ENTRY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const GITHUB_SHORTHAND_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:@([A-Za-z0-9_.:/-]+))?$/;
+
+// Keep only the https fragments that Packdeck's importer reads as integrity pins, single-skill filters or marketplace
+// entries, dropping every other fragment so OAuth tokens or arbitrary hashes never leave this computer.
+function sanitizeUrlFragment(parsed: URL, rawHash: string, machinePaths: readonly string[]): string {
+  if (parsed.protocol !== "https:" || !rawHash || rawHash === "#") return "";
+  const fragment = rawHash.slice(1);
+  if (ARCHIVE_PATH_RE.test(parsed.pathname)) {
+    let sha256: string | undefined;
+    let skill: string | undefined;
+    for (const piece of fragment.split("&")) {
+      const pin = ARCHIVE_SHA256_RE.exec(piece);
+      if (pin && sha256 === undefined) {
+        sha256 = pin[1].toLowerCase();
+      } else if (!pin && FRAGMENT_SKILL_RE.test(piece) && skill === undefined) {
+        const name = piece.slice(1);
+        if (name === "." || name === ".." || isUnsafePortableText(name, machinePaths)) return "";
+        skill = name;
+      } else {
+        return "";
+      }
+    }
+    const kept = [
+      ...(sha256 !== undefined ? [`sha256=${sha256}`] : []),
+      ...(skill !== undefined ? [`@${skill}`] : []),
+    ];
+    return kept.length > 0 ? `#${kept.join("&")}` : "";
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (
+    WELL_KNOWN_PATH_RE.test(parsed.pathname) ||
+    ((parsed.pathname === "/" || parsed.pathname === "") && host !== "github.com" && host !== "skills.sh" && host !== "www.skills.sh")
+  ) {
+    if (FRAGMENT_SKILL_RE.test(fragment) && fragment !== "@." && fragment !== "@.." && !isUnsafePortableText(fragment.slice(1), machinePaths)) {
+      return `#${fragment}`;
+    }
+    return "";
+  }
+  const segments = parsed.pathname.split("/").filter(Boolean);
+  let lastSegment = "";
+  if (segments.length > 0) {
+    try {
+      lastSegment = decodeURIComponent(segments.at(-1)!).toLowerCase();
+    } catch {
+      lastSegment = "";
+    }
+  }
+  if (lastSegment === "marketplace.json") {
+    if (MARKETPLACE_ENTRY_RE.test(fragment) && !isUnsafePortableText(fragment, machinePaths)) {
+      return `#${fragment}`;
+    }
+    return "";
+  }
+  return "";
+}
+
 export function sanitizeRemoteSource(
   raw: string,
   machinePaths: readonly string[] = [],
@@ -423,13 +484,15 @@ export function sanitizeRemoteSource(
       return null;
     }
     if (parsed.protocol === "file:") return null;
-    // Strip any embedded credentials and query/hash tokens so secrets never leave this computer.
+    const preservedHash = sanitizeUrlFragment(parsed, parsed.hash, machinePaths);
+    // Strip embedded credentials, queries, and unrecognized hash tokens so secrets never leave this computer.
     parsed.username = "";
     parsed.password = "";
     parsed.search = "";
     parsed.hash = "";
-    const cleaned = parsed.toString().replace(/\/+$/, "");
-    if (!cleaned || isUnsafePortableText(cleaned, machinePaths)) return null;
+    const cleanedBase = parsed.toString().replace(/\/+$/, "");
+    const cleaned = `${cleanedBase}${preservedHash}`;
+    if (!cleanedBase || isUnsafePortableText(cleaned, machinePaths)) return null;
     const isGithub = parsed.hostname.toLowerCase() === "github.com";
     return { source: cleaned, sourceKind: isGithub ? "github" : "git" };
   }
@@ -442,8 +505,20 @@ export function sanitizeRemoteSource(
     return { source: cleaned, sourceKind: scp[1].toLowerCase() === "github.com" ? "github" : "git" };
   }
 
-  // GitHub owner/repo shorthand.
-  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed)) {
+  // GitHub owner/repo shorthand, including @<ref-or-skill> as accepted by stageImport.
+  const shorthand = trimmed.match(GITHUB_SHORTHAND_RE);
+  if (shorthand) {
+    const [, owner, repo, at] = shorthand;
+    if (owner === "." || owner === ".." || repo === "." || repo === "..") return null;
+    if (at !== undefined) {
+      if (
+        at.startsWith("-") ||
+        at.split("/").some((part) => !part || part === "." || part === "..") ||
+        isUnsafePortableText(at, machinePaths)
+      ) {
+        return null;
+      }
+    }
     return { source: trimmed, sourceKind: "github" };
   }
 

@@ -4,10 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { saveApprovals } from "../src/approvals.ts";
+import { parseLink } from "../src/link-source.ts";
 import {
+  PORTABLE_PROFILE_FORMAT,
+  PORTABLE_PROFILE_VERSION,
   applyPortableProfileImport,
   exportPortableProfiles,
+  parsePortableProfileBundle,
   previewPortableProfileImport,
+  sanitizeRemoteSource,
 } from "../src/profile-sync.ts";
 import { packFilesRoot } from "../src/paths.ts";
 import { ensureHome, loadProfiles, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
@@ -23,6 +28,12 @@ import type { PackRecord, Profile, ProfileMember } from "../src/types.ts";
 //         imported profiles, and flags every unapproved executable part as requiring fresh local approval.
 // Rule 4: Round-tripping export -> import into an empty home (with matching portable packs) -> export
 //         preserves identical portable packs, profiles, and tags (excluding source-machine omitted counts).
+// Rule 5: Every supported remote pack source (owner/repo, owner/repo@<ref-or-skill>, GitHub/Git HTTPS
+//         URLs, archive #sha256/#@skill, well-known #@skill, marketplace #<entry>) exports as a non-null
+//         remote source that survives parsePortableProfileBundle unchanged and parses back in parseLink to
+//         the same target, pin, and skill selector (or retains the marketplace entry).
+// Rule 6: URL credentials, query strings, arbitrary/malformed fragments, local machine paths, traversal
+//         segments, and local-only state markers never survive sanitizeRemoteSource, even with @ or #.
 
 const SCALE = Math.max(1, Number(process.env.PACKDECK_PROPERTY_SCALE ?? 1));
 const CASES = 60 * SCALE;
@@ -94,10 +105,15 @@ function createPackOnDisk(packdeckHome: string, id: string, source: string, comm
 }
 
 const REMOTE_TEMPLATES = [
-  (slug: string, secret: string) => `https://github.com/org/${slug}`,
-  (slug: string, secret: string) => `https://u:${secret}@github.com/org/${slug}?token=${secret}`,
-  (slug: string, secret: string) => `git@github.com:org/${slug}.git`,
-  (slug: string, secret: string) => `https://git.example.com/org/${slug}`,
+  (slug: string, _secret: string) => `https://github.com/org/${slug}`,
+  (slug: string, secret: string) => `https://u:${secret}@github.com/org/${slug}?token=${secret}#frag`,
+  (slug: string, _secret: string) => `git@github.com:org/${slug}.git`,
+  (slug: string, _secret: string) => `https://git.example.com/org/${slug}`,
+  (slug: string, _secret: string) => `org/${slug}@skill-a`,
+  (slug: string, _secret: string) => `org/${slug}@release/v1.2`,
+  (slug: string, secret: string) => `https://u:${secret}@files.example.org/${slug}.zip?token=${secret}#sha256=${"a".repeat(64)}&@skill-a`,
+  (_slug: string, _secret: string) => `https://index.example.org/.well-known/agent-skills/index.json#@skill-a`,
+  (slug: string, _secret: string) => `https://github.com/org/${slug}/blob/main/.claude-plugin/marketplace.json#entry-1`,
 ];
 
 const LOCAL_PATHS = [
@@ -232,6 +248,14 @@ test(`property: determinism, zero leakage, import safety, and round-trip (${CASE
       assert.equal(exportA.json, exportB.json, `case ${i}: export order mismatch`);
       assert.equal(exportA.digest, exportB.digest, `case ${i}: digest mismatch`);
 
+      // Non-local remote packs must keep a non-null remote source (never silently downgraded to local).
+      for (const spec of portableSpecs) {
+        if (spec.id.startsWith("local-")) continue;
+        const exportedPack = exportA.bundle.packs.find((pack) => pack.id === spec.id);
+        assert.ok(exportedPack?.source, `case ${i}: remote pack ${spec.id} (${spec.source}) lost its source`);
+        assert.notEqual(exportedPack.sourceKind, "local", `case ${i}: remote pack ${spec.id} became local`);
+      }
+
       // Rule 2: Zero local-only leakage.
       assert.equal(exportA.json.includes(secret), false, `case ${i}: leaked secret canary`);
       assert.equal(exportA.json.includes(a.userHome), false, `case ${i}: leaked userHome`);
@@ -281,6 +305,145 @@ test(`property: determinism, zero leakage, import safety, and round-trip (${CASE
       a.cleanup();
       b.cleanup();
       c.cleanup();
+    }
+  }
+});
+
+const SOURCE_CASES = 200 * SCALE;
+const SOURCE_SEED = 0x5041434c;
+
+test(`property: remote source preservation, parseLink equivalence, idempotence, and secret/path rejection (${SOURCE_CASES} cases, seed 0x${SOURCE_SEED.toString(16)})`, () => {
+  const rng = makeRng(SOURCE_SEED);
+  const chars = "abcdefghijklmnopqrstuvwxyz0123456789-_";
+  const hexChars = "0123456789abcdefABCDEF";
+  const token = (min: number, max: number) => {
+    const len = min + rng.int(max - min + 1);
+    let out = chars[rng.int(26)];
+    for (let k = 1; k < len; k += 1) out += chars[rng.int(chars.length)];
+    return out;
+  };
+  const hex = (len: number) => Array.from({ length: len }, () => hexChars[rng.int(hexChars.length)]).join("");
+  const archiveExts = [".zip", ".tar.gz", ".tgz", ".ZIP", ".TAR.GZ"] as const;
+  const wkPaths = ["", "/", "/.well-known/agent-skills/index.json", "/.well-known/skills/index.json", "/team/.well-known/agent-skills/index.json"] as const;
+
+  for (let i = 0; i < SOURCE_CASES; i += 1) {
+    const owner = token(2, 8);
+    const repo = token(2, 8);
+    const skill = `${token(2, 8)}${rng.chance(0.3) ? `:v${rng.int(9)}` : ""}`;
+    const refSegs = Array.from({ length: 1 + rng.int(3) }, () => token(2, 6)).join("/");
+    const sha40 = hex(40).toLowerCase();
+    const sha64 = hex(64);
+    const secret = `CANARY_${i}_${rng.int(1_000_000)}`;
+    const host = `${token(3, 7)}.example.org`;
+    const kind = i % 6;
+
+    if (kind === 0) {
+      // GitHub owner/repo and owner/repo@<ref-or-skill>
+      const at = rng.pick([undefined, skill, `v${rng.int(9)}.${rng.int(9)}`, refSegs, `refs/tags/v${rng.int(9)}`, sha40]);
+      const raw = `${owner}/${repo}${rng.chance(0.2) ? ".git" : ""}${at ? `@${at}` : ""}`;
+      const sanitized = sanitizeRemoteSource(raw);
+      assert.ok(sanitized, `case ${i}: shorthand ${raw} returned null`);
+      assert.equal(sanitized.sourceKind, "github");
+      assert.deepEqual(sanitizeRemoteSource(sanitized.source), sanitized, `case ${i}: not idempotent`);
+      assert.deepEqual(parseLink(sanitized.source), parseLink(raw), `case ${i}: parseLink mismatch for ${raw}`);
+      const bundle = parsePortableProfileBundle({
+        format: PORTABLE_PROFILE_FORMAT,
+        version: PORTABLE_PROFILE_VERSION,
+        packs: [{ id: `${owner}/${repo}`, source: sanitized.source, sourceKind: sanitized.sourceKind, commit: sha40, branch: "main", defaultBranch: "main", author: owner, skills: [], parts: [] }],
+        profiles: [],
+        tags: {},
+      });
+      assert.equal(bundle.packs[0].source, sanitized.source);
+    } else if (kind === 1) {
+      // GitHub/Git HTTPS links with @ref-or-skill or /tree/<ref>, wrapped with credentials, query, and non-pin #frag
+      const isGh = rng.chance(0.5);
+      const baseHost = isGh ? "github.com" : host;
+      const tail = rng.chance(0.5)
+        ? `@${rng.pick([skill, `v${rng.int(9)}.${rng.int(9)}`, sha40])}`
+        : isGh ? `/tree/${refSegs}` : `/-/tree/${refSegs}`;
+      const cleanRaw = `https://${baseHost}/${owner}/${repo}${tail}`;
+      const dirty = `https://user:${secret}@${baseHost}/${owner}/${repo}${tail}?token=${secret}#frag_${secret}`;
+      const sanitized = sanitizeRemoteSource(dirty);
+      assert.ok(sanitized, `case ${i}: git URL ${dirty} returned null`);
+      assert.equal(sanitized.sourceKind, isGh ? "github" : "git");
+      assert.equal(sanitized.source.includes(secret), false, `case ${i}: leaked secret in ${sanitized.source}`);
+      assert.deepEqual(sanitizeRemoteSource(sanitized.source), sanitized);
+      assert.deepEqual(parseLink(sanitized.source), parseLink(cleanRaw), `case ${i}: parseLink mismatch for ${cleanRaw}`);
+    } else if (kind === 2) {
+      // Archive URLs with #sha256, #@skill, or both (either order, = or :, uppercase or lowercase), plus creds/query
+      const ext = rng.pick(archiveExts);
+      const isGh = rng.chance(0.35);
+      const base = isGh
+        ? `https://github.com/${owner}/${repo}/archive/refs/tags/v1${ext}`
+        : `https://${host}/bundles/${repo}${ext}`;
+      const sep = rng.chance(0.5) ? "=" : ":";
+      const hasPin = rng.chance(0.7);
+      const hasSkill = !hasPin || rng.chance(0.6);
+      const pieces = [
+        ...(hasPin ? [`sha256${sep}${sha64}`] : []),
+        ...(hasSkill ? [`@${skill}`] : []),
+      ];
+      const ordered = rng.chance(0.5) ? pieces : [...pieces].reverse();
+      const cleanRaw = `${base}#${ordered.join("&")}`;
+      const dirty = base.replace("https://", `https://u:${secret}@`) + `?token=${secret}#${ordered.join("&")}`;
+      const sanitized = sanitizeRemoteSource(dirty);
+      assert.ok(sanitized, `case ${i}: archive ${dirty} returned null`);
+      assert.equal(sanitized.sourceKind, isGh ? "github" : "git");
+      assert.equal(sanitized.source.includes(secret), false, `case ${i}: leaked secret`);
+      assert.deepEqual(sanitizeRemoteSource(sanitized.source), sanitized);
+      assert.deepEqual(parseLink(sanitized.source), parseLink(cleanRaw), `case ${i}: archive parseLink mismatch`);
+      // Malformed/secret-bearing archive fragments must never leak.
+      const leaky = sanitizeRemoteSource(`${base}#sha256=${sha64}&token=${secret}`);
+      assert.ok(leaky);
+      assert.equal(leaky.source.includes(secret), false, `case ${i}: leaked archive fragment secret`);
+      assert.equal(leaky.source.includes("#"), false);
+    } else if (kind === 3) {
+      // Well-known site / index URLs with #@skill
+      const wkPath = rng.pick(wkPaths);
+      const cleanRaw = `https://${host}${wkPath}#@${skill}`;
+      const dirty = `https://u:${secret}@${host}${wkPath}?token=${secret}#@${skill}`;
+      const sanitized = sanitizeRemoteSource(dirty);
+      assert.ok(sanitized, `case ${i}: well-known ${dirty} returned null`);
+      assert.equal(sanitized.sourceKind, "git");
+      assert.equal(sanitized.source.includes(secret), false);
+      assert.deepEqual(sanitizeRemoteSource(sanitized.source), sanitized);
+      assert.deepEqual(parseLink(sanitized.source), parseLink(cleanRaw), `case ${i}: well-known parseLink mismatch`);
+      const leaky = sanitizeRemoteSource(`https://${host}${wkPath}#token=${secret}`);
+      assert.ok(leaky);
+      assert.equal(leaky.source.includes(secret), false);
+    } else if (kind === 4) {
+      // Marketplace catalog entry URLs
+      const entry = token(2, 12);
+      const isGh = rng.chance(0.5);
+      const base = isGh
+        ? `https://github.com/${owner}/${repo}/blob/main/.claude-plugin/marketplace.json`
+        : `https://${host}/marketplace.json`;
+      const dirty = base.replace("https://", `https://u:${secret}@`) + `?token=${secret}#${entry}`;
+      const sanitized = sanitizeRemoteSource(dirty);
+      assert.ok(sanitized, `case ${i}: marketplace ${dirty} returned null`);
+      assert.equal(sanitized.source, `${base}#${entry}`);
+      assert.equal(sanitized.sourceKind, isGh ? "github" : "git");
+      assert.equal(sanitized.source.includes(secret), false);
+      assert.deepEqual(sanitizeRemoteSource(sanitized.source), sanitized);
+      const leaky = sanitizeRemoteSource(`${base}#token=${secret}`);
+      assert.ok(leaky);
+      assert.equal(leaky.source, base);
+    } else {
+      // Unsafe shorthand / local paths / state markers must always be rejected as null
+      const bad = rng.pick([
+        `${owner}/${repo}@/home/alice/${secret}`,
+        `${owner}/${repo}@../${secret}`,
+        `${owner}/${repo}@C:/Users/${secret}`,
+        `${owner}/${repo}@-${token(2, 5)}`,
+        `${owner}/${repo}@approvals.json`,
+        `${owner}/${repo}#v${rng.int(9)}`,
+        `${owner}/${repo}@${token(2, 5)}//${token(2, 5)}`,
+        `../${repo}`,
+        `${owner}/..`,
+        `/home/alice/${secret}`,
+        `file:///tmp/${secret}`,
+      ]);
+      assert.equal(sanitizeRemoteSource(bad, [`/home/alice/${secret}`]), null, `case ${i}: expected null for ${bad}`);
     }
   }
 });
