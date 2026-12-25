@@ -470,11 +470,11 @@ async function clickSwitch(panel: LargePanel, row: HTMLElement, agent: boolean) 
 // approved plan: faster lists. Reordering and recycling must preserve the identity and scope advertised by each label.
 test("seeded browsing and sorting send each switch request for the displayed skill at its labelled scope and no other target", async (t) => {
   const panel = await largePanel(t);
-  const { nav, doc, button, skills, rows, requests, idle, search, scroll } = panel;
+  const { nav, doc, button, skills, rows, requests, idle, search, scroll, refresh } = panel;
   const random = randomIndex(0x5464af);
   const tagged = new Set(["installed:codex:audit-005", "installed:codex:second-copy", "matt:skills/tdd"]);
   requests["packdeck.tags.batch"]({ keys: [...tagged], add: ["review"] });
-  button("Refresh").click();
+  refresh();
   await idle();
   nav("skills");
   let grid = true;
@@ -516,7 +516,7 @@ test("seeded browsing and sorting send each switch request for the displayed ski
   const installed = skills.filter((s) => s.installed);
   installed.sort((a, b) => a.name.localeCompare(b.name) || a.folder.localeCompare(b.folder));
   skills.splice(0, installed.length, ...installed);
-  button("Refresh").click();
+  refresh();
   await idle();
   assert.deepEqual(retained(), ["installed:codex:audit-028", "installed:codex:audit-026", "installed:codex:audit-027"]);
   verify("refreshed names and order");
@@ -628,7 +628,7 @@ test("both layouts mount a window, expose visual row numbers and reach every ski
 
 // approved plan: faster lists. A taller card outside the viewport must leave a partially visible row in place.
 test("refreshing the first tag preserves the first visible skill and its partial row offset", async (t) => {
-  const { nav, scroll, results, requests, button, idle } = await largePanel(t);
+  const { nav, scroll, results, requests, button, idle, refresh } = await largePanel(t);
   nav("skills");
   await scroll(21, 37);
   function firstVisible() {
@@ -643,7 +643,7 @@ test("refreshing the first tag preserves the first visible skill and its partial
   assert.deepEqual(firstVisible(), { key: "installed:codex:audit-040", offset: 37 });
   const before = results().scrollTop;
   requests["packdeck.tags.set"]({ key: "matt:skills/grill-with-docs", tags: ["review"] });
-  button("Refresh").click();
+  refresh();
   await idle();
   assert.equal(results().scrollTop - before, 20 * (20 + 6));
   assert.deepEqual(firstVisible(), { key: "installed:codex:audit-040", offset: 37 });
@@ -684,7 +684,7 @@ test("grid reflow keeps the exact focused control and anchors the focused or ins
   assert.equal(results().scrollTop - 14 - parseFloat(row.style.top), 23);
 
   // Opening from the palette leaves no list control focused. On returning to two columns, 034 splits from 033.
-  const opener = button("Open command palette");
+  const opener = button("Search or ask");
   opener.focus();
   opener.click();
   const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
@@ -701,10 +701,10 @@ test("grid reflow keeps the exact focused control and anchors the focused or ins
 
 // approved plan: faster lists. At these widths a card gives each badge a 20px line, and a row fits them on two, 4px apart.
 test("narrow cards and compact cells wrap all tags and reserve their full height", async (t) => {
-  const { nav, rows, requests, button, idle, table } = await largePanel(t);
+  const { nav, rows, requests, button, idle, table, refresh } = await largePanel(t);
   const tags = ["documentation-review", "cross-platform-tests", "backward-compatibility", "deployment-readiness"];
   requests["packdeck.tags.set"]({ key: "installed:codex:audit-000", tags });
-  button("Refresh").click();
+  refresh();
   await idle();
   nav("skills");
   const wrapped = 4 * 20 + 3 * 4;
@@ -762,7 +762,7 @@ test("focus, adjacent tab stops and the inspector trigger survive distant scroll
   }
 
   // A palette result has no focused row to keep it mounted. Only the inspector key identifies this copy.
-  const opener = button("Open command palette");
+  const opener = button("Search or ask");
   opener.focus();
   opener.click();
   const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
@@ -874,7 +874,7 @@ test("an independent switch renders one row and inspecting it leaves other rows 
 // approved plan: faster lists. Enter before the deferred commit must never activate an earlier command.
 test("palette caps broad matches and immediate Enter opens the newly typed skill", async (t) => {
   const { doc, button, type, idle, calls } = await largePanel(t);
-  button("Open command palette").click();
+  button("Search or ask").click();
   const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
   const options = () => [...doc.querySelectorAll('.command-palette [role="option"]')];
   assert.equal(options().length, 20);
@@ -897,7 +897,7 @@ test("palette caps broad matches and immediate Enter opens the newly typed skill
 // approved plan: faster lists. An empty previous ranking would swallow the first arrow if it supplied the count.
 test("typing, ArrowDown and Enter in one turn opens the second current palette match", async (t) => {
   const { doc, button, type, idle } = await largePanel(t);
-  button("Open command palette").click();
+  button("Search or ask").click();
   const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
   type(input, "no-such-command");
   await waitForResults(doc);
@@ -912,7 +912,7 @@ test("typing, ArrowDown and Enter in one turn opens the second current palette m
 // approved plan: faster lists. The pointer can still be over the previous results when the input changes.
 test("a stale palette option cannot change the new highlight or activate its old command", async (t) => {
   const { doc, button, type } = await largePanel(t);
-  button("Open command palette").click();
+  button("Search or ask").click();
   const input = doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!;
   type(input, "audit");
   await waitForResults(doc);
@@ -966,7 +966,7 @@ test("report Skills, query and palette times with 400 skills", async (t) => {
   start = performance.now();
   requests["packdeck.snapshot"]();
   record("snapshot request", start);
-  const shortcut = button("Open command palette");
+  const shortcut = button("Search or ask");
   start = performance.now();
   shortcut.click();
   record("palette", start);
@@ -1161,7 +1161,7 @@ test("after any seeded run of skill and record changes, a scan shows and saves w
 
 // approved plan: faster lists. Filtering out the tallest skill must not change the row geometry.
 test("a seven-agent folder reserves space for every agent it names in both layouts", async (t) => {
-  const { doc, nav, button, requests } = await setup(t, undefined, (dir) => {
+  const { doc, nav, button, requests, refresh } = await setup(t, undefined, (dir) => {
     const root = path.join(dir, "shared");
     writeSkill(path.join(root, "check-api-compatibility-before-release"), "check-api-compatibility-before-release");
     for (const agent of ["pi", "copilot", "kimi", "opencode"]) fs.mkdirSync(path.join(dir, agent));
@@ -1176,7 +1176,7 @@ test("a seven-agent folder reserves space for every agent it names in both layou
   // User request (fewer controls on Skills): only agents that do not follow the skill's main switch are named on it.
   const off = ["codex", "grok", "pi"];
   for (const harness of off) requests["packdeck.installed.toggle"]({ pack: "installed:agents", path: "check-api-compatibility-before-release", enabled: false, harness });
-  button("Refresh").click();
+  refresh();
   nav("skills");
   const results = doc.querySelector<HTMLElement>(".skill-results")!;
   Object.defineProperties(results, {

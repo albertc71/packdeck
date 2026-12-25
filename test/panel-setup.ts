@@ -116,7 +116,7 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
   const button = (text: string) => { const found = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === text || node.getAttribute('aria-label') === text); assert.ok(found, `Button ${text} exists`); return found; };
   const nav = (view: string): void | Promise<void> => {
     if (view === 'plugins') return (async () => {
-      button('Open command palette').click();
+      button('Search or ask').click();
       await waitForDom(doc, 'the command palette opens', () => doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]'));
       type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, 'Go to Plugins');
       await tick();
@@ -135,6 +135,13 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
       const allBtn = [...doc.querySelectorAll('button')].find(node => node.textContent?.trim() === 'All Skills');
       allBtn?.click();
     }
+  };
+  // Refresh stands in the Library's heading. From Home, which has none, a test goes there and back.
+  const refresh = () => {
+    const back = [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Refresh') ? null : doc.querySelector('#nav [aria-current=page]')?.getAttribute('data-focus-key');
+    if (back) nav('skills');
+    button('Refresh').click();
+    if (back) doc.querySelector<HTMLButtonElement>(`#nav [data-focus-key="${back}"]`)!.click();
   };
   const row = (name: string) => { const found = [...doc.querySelectorAll<HTMLButtonElement>('.list .row-main')].find(node => node.querySelector('b')?.textContent === name); assert.ok(found, `Row ${name} exists`); return found; };
   // React wraps each input's value setter to track changes, so a test types through the prototype's setter, as the
@@ -159,12 +166,22 @@ export async function setup(t: import('node:test').TestContext, answer: Answer =
     button('Stage for review').click();
     await until('the staged folder shows its review', () => [...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Save to library'));
   };
-  return { dir, service, requests, doc, dom, button, nav, row, tick, holdSnapshot, type, until, stage };
+  return { dir, service, requests, doc, dom, button, nav, refresh, row, tick, holdSnapshot, type, until, stage };
 }
 
+// A profile's own switch, on its deck or its page. Its name says what a press does, so it is found by its key.
+export function profileSwitch(doc: Document, name: string) {
+  const found = [...doc.querySelectorAll<HTMLButtonElement>('button[role="switch"]')].find(node => node.dataset.focusKey === `profile-switch:${name}`);
+  assert.ok(found, `The switch of ${name} exists`);
+  return found;
+}
+
+// The preview's last button, named after the direction of its switch.
+export const confirmButton = (doc: Document) => doc.querySelector<HTMLButtonElement>('[role="dialog"] [data-focus-key="confirm-switch"]');
+
 export async function confirmProfileImpact(doc: Document, until: (what: string, ready: () => unknown) => Promise<void>) {
-  await until('profile impact preview is ready', () => [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].some(b => b.textContent?.trim() === 'Confirm switch' && !b.disabled));
-  [...doc.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent?.trim() === 'Confirm switch')!.click();
+  await until('profile impact preview is ready', () => confirmButton(doc)?.disabled === false);
+  confirmButton(doc)!.click();
   await until('profile switch finishes', () => doc.querySelector('#app[aria-busy=false]') && !doc.querySelector('[role="dialog"]'));
 }
 
@@ -235,4 +252,46 @@ export async function waitForResults(doc: Document) {
   await Promise.resolve();
   await waitForDom(doc, 'Skills and palette results to catch up', () =>
     !doc.querySelector('#skills-search[aria-busy=true], .command-palette [role=listbox][aria-busy=true]'));
+}
+
+// Opens a profile's own page from Home.
+export async function openProfile(doc: Document, name: string) {
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:profiles"]')!.click();
+  const deck = () => [...doc.querySelectorAll<HTMLButtonElement>('button')].find(node => node.dataset.focusKey === `profile:${name}`);
+  await waitForDom(doc, `the deck of ${name}`, deck);
+  deck()!.click();
+  await waitForDom(doc, `the page of ${name}`, () => profileTitle(doc) === name);
+}
+export const profileTitle = (doc: Document) => doc.querySelector('[data-testid="profile-page"] h1')?.textContent;
+
+// Opens a menu by the words or the label of its button and presses one item.
+export async function chooseMenu(doc: Document, trigger: string, item: string) {
+  const found = [...doc.querySelectorAll<HTMLButtonElement>('button')].find(node => node.textContent?.trim() === trigger || node.getAttribute('aria-label') === trigger);
+  assert.ok(found, `Menu ${trigger} exists`);
+  found.click();
+  const choice = () => [...doc.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(node => node.textContent?.trim() === item);
+  await waitForDom(doc, `${item} in the menu ${trigger}`, choice);
+  choice()!.click();
+  await tick();
+}
+
+// Goes Home and reads the reload steps in Needs you, each as its agent and what to do.
+export async function reloadSteps(doc: Document) {
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:profiles"]')!.click();
+  await tick();
+  const need = doc.querySelector('[data-need="reload"]');
+  if (!need) return [];
+  if (!need.querySelector('ul')) need.querySelector<HTMLButtonElement>('button')!.click();
+  await waitForDom(doc, 'the reload steps', () => doc.querySelector('[data-need="reload"] ul'));
+  return [...doc.querySelectorAll('[data-need="reload"] li span')].filter(node => node.querySelector('span')).map(node => `${node.firstChild!.textContent}: ${node.querySelector('span')!.textContent}`);
+}
+
+// Names a new profile in its dialog and presses Create there; the sidebar has a Create of its own.
+export async function nameProfile(doc: Document, name: string) {
+  await waitForDom(doc, 'the new profile dialog', () => doc.querySelector('#input-name'));
+  const input = doc.querySelector<HTMLInputElement>('#input-name')!;
+  Object.getOwnPropertyDescriptor(doc.defaultView!.HTMLInputElement.prototype, 'value')!.set!.call(input, name);
+  input.dispatchEvent(new doc.defaultView!.Event('input', { bubbles: true }));
+  doc.querySelector<HTMLButtonElement>('form[aria-label="Create profile"] button[type="submit"]')!.click();
+  await tick();
 }

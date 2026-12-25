@@ -9,10 +9,10 @@ import { BINDINGS_FILE } from "../src/bindings.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import type { TrayCommand } from "../desktop/src/tray.ts";
-import { confirmProfileImpact, fixtures, markProfileConfirmed, panelWindow, setup, tick, waitForResults } from "./panel-setup.ts";
+import { chooseMenu, openProfile, profileTitle, confirmProfileImpact, fixtures, markProfileConfirmed, panelWindow, setup, tick, waitForResults } from "./panel-setup.ts";
 
 test("Profiles manages folder bindings without writing to bound repos, handles reassignment and delete warning, and exposes quick switching", async (t) => {
-  const { dir, doc, dom, button, type, until, requests } = await setup(t);
+  const { dir, doc, dom, button, type, until, requests, refresh } = await setup(t);
   const alpha = path.join(dir, "alpha-api");
   const beta = path.join(dir, "beta-web");
   fs.mkdirSync(alpha, { recursive: true });
@@ -23,12 +23,10 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   requests["packdeck.profile.add"]({ name: "Daily", pack: "matt", skill: "tdd" });
   requests["packdeck.profile.create"]({ name: "Review" });
   requests["packdeck.profile.add"]({ name: "Review", pack: "matt", skill: "grill-with-docs" });
-  button("Refresh").click();
-  await until("profiles render with Folder bindings section", () =>
-    doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="profile-folder-bindings"]'),
-  );
-  assert.match(doc.querySelector('[data-testid="profile-folder-bindings"]')!.textContent!, /bindings\.json/);
-  assert.match(doc.querySelector('[data-testid="profile-folder-bindings"]')!.textContent!, /No folders bound yet/);
+  refresh();
+  await openProfile(doc, "Daily");
+  assert.match(doc.querySelector('[data-testid="profile-folder-bindings"]')!.textContent!, /Use this profile in a project folder/);
+  assert.match(doc.querySelector('[data-testid="profile-folder-bindings"]')!.textContent!, /Nothing is written in the folder/);
 
   // Bind alpha by typing its path into Daily.
   const input = doc.querySelector<HTMLInputElement>('[aria-label="Directory to bind to Daily"]')!;
@@ -39,8 +37,8 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   );
   assert.deepEqual(fs.readdirSync(alpha), []);
 
-  // Browse folder fills beta and binds it to Daily too.
-  button("Browse folder").click();
+  // Choose folder fills beta and binds it to Daily too.
+  button("Choose folder").click();
   await until("picker populates input", () => doc.querySelector<HTMLInputElement>('[aria-label="Directory to bind to Daily"]')?.value === beta);
   button("Bind folder").click();
   await until("beta appears under Daily", () =>
@@ -48,9 +46,7 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   );
 
   // Switch to Review and rebind alpha from Daily to Review.
-  const reviewRow = [...doc.querySelectorAll<HTMLButtonElement>(".list .row-main")].find((node) => node.querySelector("b")?.textContent === "Review")!;
-  reviewRow.click();
-  await until("Review opens", () => doc.querySelector(".detail h2")?.textContent === "Review");
+  await openProfile(doc, "Review");
   const reviewInput = doc.querySelector<HTMLInputElement>('[aria-label="Directory to bind to Review"]')!;
   type(reviewInput, alpha);
   button("Bind folder").click();
@@ -62,28 +58,27 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
 
   // Missing folder badge shows when a bound folder is removed from disk.
   fs.rmSync(beta, { recursive: true, force: true });
-  button("Refresh").click();
-  const dailyRow = [...doc.querySelectorAll<HTMLButtonElement>(".list .row-main")].find((node) => node.querySelector("b")?.textContent === "Daily")!;
+  refresh();
   await until("Daily refreshed", () => doc.querySelector("#app[aria-busy=false]"));
-  dailyRow.click();
+  await openProfile(doc, "Daily");
   await until("Missing folder badge renders for beta", () =>
-    doc.querySelector(".detail h2")?.textContent === "Daily" &&
+    profileTitle(doc) === "Daily" &&
     /Missing folder/.test(doc.querySelector('[data-testid="profile-folder-bindings"]')!.textContent ?? ""),
   );
 
   // Delete confirmation warns about removing bound folders.
-  button("Delete").click();
+  await chooseMenu(doc, "More for this profile", "Delete");
   await until("delete warning mentions folder binding", () =>
-    /1 folder binding will be removed/.test(doc.querySelector(".detail form")?.textContent ?? ""),
+    /1 folder binding will be removed/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
   );
   button("Confirm delete").click();
-  await until("Daily deleted and Review selected", () =>
-    doc.querySelector("#app[aria-busy=false]") && doc.querySelector(".detail h2")?.textContent === "Review",
+  await until("Daily is gone and Home shows Review", () =>
+    doc.querySelector("#app[aria-busy=false]") && !doc.querySelector('[data-focus-key="profile:Daily"]') && doc.querySelector('[data-focus-key="profile:Review"]'),
   );
   assert.deepEqual(requests["packdeck.bindings.list"]().map((b) => path.basename(b.directory)), ["alpha-api"]);
 
   // Command palette shows the bound folder; under the single preview rule its first switch opens ProfileImpact.
-  button("Open command palette").click();
+  button("Search or ask").click();
   await until("palette opens", () => doc.querySelector('[aria-label="Command palette search"]'));
   type(doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]')!, "alpha-api");
   await waitForResults(doc);
@@ -92,23 +87,21 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   option.click();
   await tick();
   await until("first palette switch opens preview dialog", () =>
-    /Switch to Review only\?|Turn on Review\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
+    /Use only Review\?|Turn on Review\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
   );
   await confirmProfileImpact(doc, until);
   assert.equal(requests["packdeck.snapshot"]().profiles.find((p: { name: string }) => p.name === "Review")?.on, true);
 
-  // First Switch to Solo only opens the exclusive ProfileImpact dialog and switches atomically.
+  // The first Use only this profile opens the exclusive ProfileImpact dialog and switches atomically.
   requests["packdeck.profile.create"]({ name: "Solo" });
   requests["packdeck.profile.add"]({ name: "Solo", pack: "matt", skill: "tdd" });
-  button("Refresh").click();
+  refresh();
   await until("Solo ready", () => doc.querySelector("#app[aria-busy=false]"));
-  const soloRow = [...doc.querySelectorAll<HTMLButtonElement>(".list .row-main")].find((node) => node.querySelector("b")?.textContent === "Solo")!;
-  soloRow.click();
-  await until("Solo detail opens", () => doc.querySelector(".detail h2")?.textContent === "Solo");
-  button("Switch to Solo only").click();
+  await openProfile(doc, "Solo");
+  await chooseMenu(doc, "More for this profile", "Use only this profile");
   await until("exclusive preview opens for Solo", () =>
-    /Switch to Solo only\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
-    /Turns off Review and turns on Solo/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
+    /Use only Solo\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
+    /Turns Review off\./.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
   );
   await confirmProfileImpact(doc, until);
   {
@@ -117,11 +110,9 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
     assert.equal(snap.profiles.find((p: { name: string }) => p.name === "Review")?.on, false);
   }
 
-  // Once both low-risk profiles are confirmed, repeating Switch to Review only runs directly with no dialog.
-  const reviewRowSwitch = [...doc.querySelectorAll<HTMLButtonElement>(".list .row-main")].find((node) => node.querySelector("b")?.textContent === "Review")!;
-  reviewRowSwitch.click();
-  await until("Review detail opens", () => doc.querySelector(".detail h2")?.textContent === "Review");
-  button("Switch to Review only").click();
+  // Once both low-risk profiles are confirmed, repeating Use only this profile runs directly with no dialog.
+  await openProfile(doc, "Review");
+  await chooseMenu(doc, "More for this profile", "Use only this profile");
   await until("Review switches back directly", () => {
     const snap = requests["packdeck.snapshot"]();
     return doc.querySelector("#app[aria-busy=false]") &&
@@ -131,18 +122,17 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
   assert.ok(!doc.querySelector('[role="dialog"]'));
 
   // Unbind button removes alpha-api.
-  const reviewRow2 = [...doc.querySelectorAll<HTMLButtonElement>(".list .row-main")].find((node) => node.querySelector("b")?.textContent === "Review")!;
-  reviewRow2.click();
-  await until("Review shows Unbind", () => doc.querySelector(".detail h2")?.textContent === "Review" && [...doc.querySelectorAll("button")].some((b) => b.textContent?.trim() === "Unbind"));
-  button("Unbind").click();
+  await openProfile(doc, "Review");
+  doc.querySelector<HTMLButtonElement>('button[aria-label^="Unbind "]')!.click();
   await until("alpha-api removed", () =>
     doc.querySelector("#app[aria-busy=false]") && requests["packdeck.bindings.list"]().length === 0,
   );
 
-  // Corrupt bindings.json shows an error alert inside Folder bindings without blanking Profiles.
+  // Corrupt bindings.json shows an error alert inside the profile's folders without blanking its page.
   const bindingsFile = path.join(dir, "packdeck", BINDINGS_FILE);
   fs.writeFileSync(bindingsFile, "{corrupt");
-  button("Refresh").click();
+  refresh();
+  await openProfile(doc, "Review");
   await until("corrupt bindings error renders cleanly", () =>
     doc.querySelector("#app[aria-busy=false]") &&
     /not valid JSON/.test(doc.querySelector('[data-testid="profile-folder-bindings"] [role="alert"]')?.textContent ?? ""),
@@ -150,26 +140,23 @@ test("Profiles manages folder bindings without writing to bound repos, handles r
 });
 
 test("exclusive ProfileImpact dialog previews multi-profile switches and switches atomically", async (t) => {
-  const { doc, button, until, requests } = await setup(t);
+  const { doc, button, until, requests, refresh } = await setup(t);
   requests["packdeck.profile.create"]({ name: "First" });
   requests["packdeck.profile.add"]({ name: "First", pack: "matt", skill: "tdd" });
   requests["packdeck.profile.create"]({ name: "Second" });
   requests["packdeck.profile.add"]({ name: "Second", pack: "matt", skill: "tdd" });
   requests["packdeck.profile.switch"]({ name: "First", enabled: true });
-  button("Refresh").click();
-  await until("both profiles loaded", () => doc.querySelector("#app[aria-busy=false]") && [...doc.querySelectorAll(".list .row-main b")].some((n) => n.textContent === "Second"));
-  const secondRow = [...doc.querySelectorAll<HTMLButtonElement>(".list .row-main")].find((node) => node.querySelector("b")?.textContent === "Second")!;
-  secondRow.click();
-  await until("Second selected", () => doc.querySelector(".detail h2")?.textContent === "Second");
+  refresh();
 
-  // Turn on single-skill takeover so Switch to Second only opens the exclusive ProfileImpact dialog.
+  // Turn on single-skill takeover so Use only this profile opens the exclusive ProfileImpact dialog.
   requests["packdeck.setting"]({ enabled: true });
-  button("Refresh").click();
+  refresh();
   await until("takeover active", () => doc.querySelector("#app[aria-busy=false]") && requests["packdeck.snapshot"]().singleSkillSwitch === "on");
-  button("Switch to Second only").click();
+  await openProfile(doc, "Second");
+  await chooseMenu(doc, "More for this profile", "Use only this profile");
   await until("exclusive preview dialog opens", () =>
-    /Switch to Second only\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
-    /Turns off First and turns on Second/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
+    /Use only Second\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
+    /Turns First off\./.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
   );
   await confirmProfileImpact(doc, until);
   const profiles = requests["packdeck.snapshot"]().profiles as Array<{ name: string; on: boolean }>;
@@ -257,8 +244,8 @@ test("tray bridge drains queued commands after load, previews risky exclusive ta
   // Once the snapshot finishes, the queued exclusive switch previews because active WithExec holds an executable part.
   await until("queued tray switch opens ProfileImpact after load", () =>
     doc.querySelector("#app[aria-busy=false]") &&
-    /Switch to Safe only\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
-    /Turns off WithExec and turns on Safe/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
+    /Use only Safe\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
+    /Turns WithExec off\./.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
   );
   await confirmProfileImpact(doc, until);
   assert.deepEqual(
@@ -277,7 +264,7 @@ test("tray bridge drains queued commands after load, previews risky exclusive ta
   send?.({ kind: "toggle", name: "WithExec", enabled: true });
   await until("WithExec toggle opens ProfileImpact", () =>
     /Turn on WithExec\?/.test(doc.querySelector('[role="dialog"]')?.textContent ?? "") &&
-    /executable part/.test(doc.querySelector('[role="dialog"]')?.textContent ?? ""),
+    doc.querySelector('[role="dialog"] [aria-label="Parts that run code"] li'),
   );
 
   // PACK-586: a tray switch that needs the preview shows what Packdeck left alone where the person reads before confirming.

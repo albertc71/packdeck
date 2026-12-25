@@ -1,4 +1,4 @@
-// AI Studio: threads that build a skill or plugin with AI, review a link or folder, or mix profiles. Every request is
+// Create: threads that build a skill or plugin with AI, review a link or folder, or mix profiles. Every request is
 // shown whole before it is copied, every reply is pasted back and checked by the engine, and nothing is saved while a
 // blocker stands. The panel itself reaches no network: a link is fetched by the engine through the request table.
 import { joinNotices } from "./notice-rule"
@@ -119,7 +119,7 @@ export function AddPackReview() {
 function Composer({ addOnly = false }: { addOnly?: boolean }) {
   const { state, set, run, profiles } = usePanel()
   const mixOn = viewOn(state.data, "mix-with-ai")
-  // Ask Packdeck is a thread here only when Settings chose AI Studio for it; otherwise it docks beside every view.
+  // Ask Packdeck is a thread here only when Settings chose Create for it; otherwise it docks beside every view.
   const planOn = state.data?.askPanel === "studio" && viewOn(state.data, "ask-packdeck")
   const busy = state.busy, mode = addOnly ? "review" : (state.compose === "mix" && !mixOn) || (state.compose === "plan" && !planOn) ? "build-skill" : state.compose
   const [words, setWords] = React.useState("")
@@ -648,7 +648,7 @@ function SavedCard({ saved, text, addOnly }: { saved: { id?: string; name?: stri
           void run(async () => {
             await request("packdeck.profile.create", { name })
             await request("packdeck.profile.add", { name, pack: saved.id })
-            set({ view: "profiles", selected: name, target: name, create: false, ...(addOnly ? { addOpen: false, addThread: "" } : { thread: "" }), reader: null })
+            set({ view: "profiles", profileOpen: name, selected: name, target: name, create: false, ...(addOnly ? { addOpen: false, addThread: "" } : { thread: "" }), reader: null })
           }, `Creating profile ${name}`)
         }}>
           <Input aria-label="New profile name" placeholder="Profile name" className="h-8 max-w-48 text-xs" value={newProfile} disabled={state.busy} onChange={(e) => setNewProfile(e.target.value)} />
