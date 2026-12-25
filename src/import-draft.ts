@@ -5,7 +5,7 @@ import { AGENT_PLUGIN_MCP_FILE, agentPluginMcpSchema } from "./agent-plugin-form
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
-import { assertProfilesCompatibleWithPack, checkImportSlot, checkPackSlot, copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, packageRunnersAllowed, packStorage, PackdeckError, replacePackDirectory, sameLocalSource } from "./store.ts";
+import { assertProfilesCompatibleWithPack, assertRestoredSkills, capturePackSlot, checkImportSlot, checkPackSlot, copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, packageRunnersAllowed, packStorage, PackdeckError, replacePackDirectory, sameLocalSource } from "./store.ts";
 import { pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -481,7 +481,8 @@ function sameImportTarget(existing: import("./types.ts").PackRecord, check: Impo
   if (check.kind === "link") return existing.source === check.source;
   if (existing.source === check.source) {
     if ((existing.sourceSubpath ?? "") !== check.subpath) return false;
-    if (existing.branch && check.label && existing.branch !== check.label) return false;
+    if (existing.branch) return check.label === existing.branch || (Boolean(check.sha) && check.sha === existing.branch);
+    if (existing.commit) return Boolean((check.sha && check.sha === existing.commit) || check.ref === existing.commit);
     return true;
   }
   if (check.parser || check.skillFilter) return false;
@@ -498,20 +499,29 @@ function sameImportTarget(existing: import("./types.ts").PackRecord, check: Impo
   return Boolean(existing.commit && ((check.sha && check.sha === existing.commit) || check.ref === existing.commit));
 }
 
-function assertCanImportPack(home: string, packId: string, check: ImportSourceCheck): void {
+function assertCanImportPack(home: string, packId: string, check: ImportSourceCheck): import("./types.ts").PackRecord | null {
   const existing = loadPacks(home).find((pack) => pack.id === packId);
-  if (!existing) return;
+  if (!existing) return null;
   if (packStorage(home, existing) !== "copy") throw new PackdeckError("pack already exists");
   const state = inspectCopyFiles(home, existing);
   if (state.kind === "present") throw new PackdeckError("pack already exists");
   if (state.kind !== "gone") throw copyFilesProblem(existing.id, state);
   if (!sameImportTarget(existing, check)) {
     if (existing.builtWithAi) throw new PackdeckError(`${existing.id} was built with AI and its files are gone; Packdeck cannot put them back from ${check.source}`);
+    if (check.kind === "git") {
+      const prev = existingGitRemote(existing.source);
+      if (prev && sameGitRemote(prev.remote, check.remote) && (existing.sourceSubpath ?? "") === check.subpath && check.parser === (existing.refresh?.kind === "parser") && (check.entry ?? undefined) === (existing.refresh?.entry ?? undefined)) {
+        const recorded = existing.branch ? `branch ${existing.branch}` : `commit ${existing.commit ?? "unknown"}`;
+        const incoming = check.label ? `branch ${check.label}` : `commit ${check.sha ?? check.ref}`;
+        throw new PackdeckError(`${existing.id} is already in the library from ${existing.source} (${recorded}), and its files are gone; ${check.source} resolves to ${incoming}, so Packdeck did not replace it`);
+      }
+    }
     throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
   }
+  return existing;
 }
 
-function assertCanImportDraft(home: string, draft: ImportDraft): void {
+function assertCanImportDraft(home: string, draft: ImportDraft): import("./types.ts").PackRecord | null {
   const gitInfo = draft.publicSource && draft.sourceKind === "git" ? existingGitRemote(draft.source) : null;
   const check: ImportSourceCheck = !draft.publicSource
     ? { kind: "folder", source: draft.source }
@@ -534,7 +544,7 @@ function assertCanImportDraft(home: string, draft: ImportDraft): void {
           ...(draft.catalogEntry === undefined ? {} : { entry: draft.catalogEntry }),
           parser: Boolean(draft.parserSource),
         };
-  assertCanImportPack(home, draft.packId, check);
+  return assertCanImportPack(home, draft.packId, check);
 }
 
 // Every Git command runs with these settings. Git speaks only http, and only to Packdeck's
@@ -1102,6 +1112,8 @@ export async function stageImport(home: string, source: string, started?: (id: s
     const draft = await resolveStage(context, parsed, options.entry);
     if (chosen) draft.parserSource = true;
     if (options.entry !== undefined) draft.catalogEntry = options.entry;
+    const existing = assertCanImportDraft(home, draft);
+    if (existing) assertRestoredSkills(home, existing, draft.choices, files);
     const retained = withRetention(home, draft, () => inTime(context.totals));
     draft.checks = runChecks(home, draft, retained, () => inTime(context.totals));
     cancelled();
@@ -1126,12 +1138,20 @@ export async function stageImport(home: string, source: string, started?: (id: s
 
 export function stageFolder(home: string, source: string, started?: (id: string) => void) {
   cleanExpiredDrafts(home);
-  const original = fs.realpathSync(source);
+  const original = fs.realpathSync.native(source);
   if (!fs.statSync(original).isDirectory()) throw new PackdeckError("choose a folder");
   const homePath = fs.realpathSync(home);
   if (insideSource(homePath, original)) throw new PackdeckError("the library cannot be inside the source folder");
-  const packId = path.basename(original);
-  assertCanImportPack(home, packId, { kind: "folder", source: original });
+  const packs = loadPacks(home);
+  const rawResolved = path.resolve(source);
+  const samePath = (a: string, b: string) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
+  const matched = packs.find((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, original))
+    ?? packs.find((pack) => packStorage(home, pack) === "copy" && path.isAbsolute(pack.source) && samePath(path.resolve(pack.source), rawResolved))
+    ?? (samePath(rawResolved, original)
+      ? undefined
+      : packs.find((pack) => packStorage(home, pack) === "copy" && pack.id === path.basename(rawResolved) && inspectCopyFiles(home, pack).kind !== "present"));
+  const packId = matched?.id ?? path.basename(original);
+  const existing = assertCanImportPack(home, packId, { kind: "folder", source: original });
   const id = randomUUID();
   const dir = directory(home, id);
   fs.mkdirSync(dir, { recursive: true });
@@ -1143,6 +1163,7 @@ export function stageFolder(home: string, source: string, started?: (id: string)
     if (treeHash(original) !== before) throw new PackdeckError("source changed; stage again");
     const draft = describeTree(home, id, original, false, before, packId, packId, null, null, null, "");
     if (draft.hash !== before) throw new PackdeckError("source changed; stage again");
+    if (existing) assertRestoredSkills(home, existing, draft.choices, path.join(dir, "files"));
     draft.checks = runChecks(home, draft, withRetention(home, draft));
     save(home, draft);
     fs.rmSync(path.join(dir, "running"));
@@ -1219,7 +1240,8 @@ function validated(home: string, id: string, value: unknown, write = true): { dr
   })) throw new PackdeckError("links are not allowed inside selected skills");
   const names = selected.map((choice) => skillLinkName(choice.name).toLowerCase());
   if (new Set(names).size !== names.length) throw new PackdeckError("selected skills have conflicting names");
-  assertCanImportDraft(home, draft);
+  const existing = assertCanImportDraft(home, draft);
+  if (existing) assertRestoredSkills(home, existing, selected, undefined, draft.choices);
   checkPackSlot(home, draft.packId);
   draft.selection = selection;
   const retained = withRetention(home, draft);
@@ -1483,6 +1505,9 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
   const target = packDir(home, valid.packId);
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
   if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");
+  checkPackSlot(home, valid.packId);
+  assertCanImportDraft(home, valid);
+  const binding = capturePackSlot(home, valid.packId);
   const selected = valid.choices.filter((choice) => valid.selection!.includes(choice.code));
   const pack: import("./types.ts").PackRecord = importRecord(valid, dir, target);
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
@@ -1523,9 +1548,10 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
     checkPackSlot(home, valid.packId);
-    assertCanImportDraft(home, valid);
+    const existing = assertCanImportDraft(home, valid);
+    if (existing) assertRestoredSkills(home, existing, selected, output, valid.choices);
     assertProfilesCompatibleWithPack(home, pack);
-    replacePackDirectory(home, valid.packId, temporary);
+    replacePackDirectory(home, valid.packId, temporary, binding);
   } finally {
     removeTree(temporary, true);
   }

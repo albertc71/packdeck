@@ -1,11 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillQuarantineRoots } from "./paths.ts";
+import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, readPlain, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, readHead, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
-import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
+import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, watchPluginCopy, withPluginWrites, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
 export { removeTree } from "./remove-tree.ts";
@@ -1031,15 +1031,35 @@ export function inspectCopyFiles(home: string, existing: PackRecord): CopyFilesS
   const missing: string[] = [];
   for (const skill of existing.skills) {
     const file = path.join(skill.directory, "SKILL.md");
-    try {
-      const fd = fs.openSync(file, "r");
-      try {
-        if (!fs.fstatSync(fd).isFile() && !missing.includes(skill.name)) missing.push(skill.name);
-      } finally {
-        fs.closeSync(fd);
+    let routeError: unknown;
+    // routeLeaf walks with lstat only inside files/, refusing links or paths outside the pack before opening anything,
+    // and readPlain opens with O_NOFOLLOW|O_NONBLOCK so a special file (such as a FIFO) cannot hang the check.
+    const leaf = routeLeaf(file, files, undefined, (error) => { routeError = error; });
+    if (!leaf) {
+      if (routeError !== undefined) {
+        if (isGone(routeError)) {
+          if (!missing.includes(skill.name)) missing.push(skill.name);
+          continue;
+        }
+        return { kind: "unreadable", code: (routeError as NodeJS.ErrnoException).code ?? "ERR" };
       }
-    } catch {
-      if (!missing.includes(skill.name)) missing.push(skill.name);
+      return { kind: "invalid", reason: `${existing.id} is not a plain pack folder` };
+    }
+    if (!leaf.isFile()) {
+      return { kind: "invalid", reason: `${existing.id} has a non-file entry at ${skill.name}/SKILL.md; Packdeck did not replace it` };
+    }
+    try {
+      readPlain(file, files, leaf, () => undefined);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code) {
+        if (isGone(error)) {
+          if (!missing.includes(skill.name)) missing.push(skill.name);
+          continue;
+        }
+        return { kind: "unreadable", code };
+      }
+      return { kind: "invalid", reason: `${existing.id} is not a plain pack folder` };
     }
   }
   if (missing.length > 0) return { kind: "partial", missing };
@@ -1053,61 +1073,102 @@ export function copyFilesProblem(id: string, state: Exclude<CopyFilesState, { ki
   return new PackdeckError(`${id} is missing files for ${state.missing.join(", ")} in the library, while other files remain in its files folder; Packdeck did not overwrite them`);
 }
 
-function canonicalLocalPath(target: string): string {
-  try {
-    return fs.realpathSync.native(target);
-  } catch {
-    return path.resolve(target);
-  }
+function samePlatformPath(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 export function sameLocalSource(existing: PackRecord, localFolder: string): boolean {
   if (!path.isAbsolute(existing.source) || existing.commit !== null || existing.builtWithAi || existing.manifestHome || existing.refresh?.kind === "parser" || existing.refresh?.entry !== undefined) {
     return false;
   }
-  const left = canonicalLocalPath(existing.source);
-  const right = canonicalLocalPath(localFolder);
-  return process.platform === "win32" ? left.toLowerCase() === right.toLowerCase() : left === right;
+  // Resolve only the incoming folder; comparing against the recorded path without re-following links on it
+  // rejects a recorded path that was later redirected to another folder while still accepting an alias to it.
+  let incoming: string;
+  try {
+    incoming = fs.realpathSync.native(localFolder);
+  } catch {
+    return false;
+  }
+  return samePlatformPath(path.resolve(existing.source), incoming);
 }
 
-// Replaces an existing plain pack folder in the library with a staged copy, or moves the staged copy into an
-// empty slot. Moving the older copy aside first keeps the library free of half-written packs, and re-checking
-// the slot afterward ensures a link placed there cannot receive the new copy.
-export function replacePackDirectory(home: string, id: string, sourceDir: string, retiredPrefix = ".pack-retired-"): void {
-  const target = packDir(home, id);
-  if (pluginWriteActive()) {
-    replacePluginPath(target, sourceDir);
+function skillRelFolder(root: string, directory: string): string | null {
+  if (!insideSource(directory, root)) return null;
+  return path.relative(root, directory).split(path.sep).join("/");
+}
+
+export function assertRestoredSkills(
+  home: string,
+  existing: PackRecord,
+  candidateSkills: ReadonlyArray<{ name: string; folder: string }>,
+  candidateFilesDir?: string,
+  sourceChoices?: ReadonlyArray<{ name: string; folder: string }>,
+): void {
+  const existingFiles = packFilesRoot(home, existing.id);
+  if (existing.skills.length === 0) {
+    if (candidateFilesDir !== undefined && packHadFiles(existing) && writeDigest(candidateFilesDir) === EMPTY_DIR_DIGEST) {
+      throw new PackdeckError(`${existing.id} cannot be restored because the source has no files to put back; Packdeck left the library copy alone`);
+    }
     return;
   }
-  let retired: string | null = null;
-  try {
-    checkPackSlot(home, id);
-    if (fs.lstatSync(target, { throwIfNoEntry: false })) {
-      const aside = path.join(path.resolve(home), `${retiredPrefix}${randomUUID()}`);
-      fs.renameSync(target, aside);
-      retired = aside;
-      // A link put in the emptied slot, or in place of the library, must not receive the new copy.
-      checkPackSlot(home, id);
+  const have = new Set(candidateSkills.map((skill) => `${skill.name}\0${skill.folder}`));
+  const sourceHas = sourceChoices ? new Set(sourceChoices.map((choice) => `${choice.name}\0${choice.folder}`)) : null;
+  const unselected: string[] = [];
+  const missing: string[] = [];
+  for (const skill of existing.skills) {
+    const rel = skillRelFolder(existingFiles, skill.directory);
+    if (rel === null) {
+      throw new PackdeckError(`${existing.id} records a skill path outside its files folder; Packdeck left the library copy alone`);
     }
-    fs.renameSync(sourceDir, target);
-  } catch (error) {
-    if (retired) retired = putBackPack(home, id, retired, error);
-    throw error;
-  } finally {
-    if (retired) removeTree(retired, true);
+    const key = `${skill.name}\0${rel}`;
+    if (have.has(key)) continue;
+    if (sourceHas?.has(key)) {
+      if (!unselected.includes(skill.name)) unselected.push(skill.name);
+    } else if (!missing.includes(skill.name)) {
+      missing.push(skill.name);
+    }
+  }
+  if (missing.length > 0) {
+    throw new PackdeckError(`${existing.id} cannot be restored because the source no longer has ${missing.join(", ")} in its recorded folder; Packdeck left the library copy alone`);
+  }
+  if (unselected.length > 0) {
+    throw new PackdeckError(`cannot restore ${existing.id} without its recorded skill${unselected.length === 1 ? "" : "s"} ${unselected.join(", ")}; select ${unselected.length === 1 ? "it" : "them"} or remove ${existing.id} first`);
   }
 }
 
-// A failed replacement puts the older copy back only into a slot that is still plain: moving it back through a
-// link would hand it to another tree. Otherwise it stays where it was moved aside, and the error names it.
-function putBackPack(home: string, id: string, retired: string, error: unknown): null {
+export interface PackSlotBinding {
+  expected: string;
+  expectedNode: string | null;
+}
+
+export function capturePackSlot(home: string, id: string): PackSlotBinding {
+  const target = packDir(home, id);
+  return { expected: writeDigest(target), expectedNode: writeNode(target) };
+}
+
+// Replaces an existing plain pack folder in the library (or populates an empty slot) through the durable
+// plugin-write journal, bound to the exact digest and inode inspected before staging so concurrent repairs
+// are never clobbered and an interruption cannot strand pack.json.
+export function replacePackDirectory(home: string, id: string, sourceDir: string, binding: PackSlotBinding): void {
+  const target = packDir(home, id);
+  checkPackSlot(home, id);
+  const prepared = writeDigest(sourceDir);
+  const swap = () => replacePluginPath(target, sourceDir, {
+    expected: binding.expected,
+    expectedNode: binding.expectedNode,
+    confirm: () => checkPackSlot(home, id),
+  });
   try {
-    checkPackSlot(home, id);
-    fs.renameSync(retired, packDir(home, id));
-  } catch (cleanup) {
-    if (error instanceof Error) error.message += `; Packdeck kept the older copy of ${id} as ${path.basename(retired)} in its own folder: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
+    if (pluginWriteActive()) {
+      watchPluginCopy(sourceDir, prepared);
+      swap();
+    } else {
+      withPluginWrites(home, swap, [[sourceDir, prepared]]);
+    }
+  } catch (error) {
+    if (error instanceof PackdeckError) throw error;
+    throw new PackdeckError(error instanceof Error ? error.message : String(error));
   }
-  return null;
 }
 
 function tryParseSource(source: string): ReturnType<typeof parseSource> | null {
@@ -1118,14 +1179,32 @@ function tryParseSource(source: string): ReturnType<typeof parseSource> | null {
   }
 }
 
-function sameGitAddSource(existing: PackRecord, parsed: ReturnType<typeof parseSource>, locatedSource: ReturnType<typeof located>): boolean {
-  if (!locatedSource.git || existing.builtWithAi || existing.manifestHome || existing.refresh?.kind === "parser" || existing.refresh?.entry !== undefined) return false;
-  if (existing.refresh?.kind === "import" && /#@/.test(existing.source)) return false;
+function isReviewedImport(existing: PackRecord): boolean {
+  if (existing.refresh) return existing.refresh.kind === "import" || existing.refresh.kind === "parser" || existing.refresh.entry !== undefined;
+  return existing.libraryOnly !== undefined;
+}
+
+function checkGitAddSource(existing: PackRecord, source: string, parsed: ReturnType<typeof parseSource>, locatedSource: ReturnType<typeof located>): void {
+  if (!locatedSource.git || existing.builtWithAi || existing.manifestHome || existing.refresh?.kind === "parser" || existing.refresh?.entry !== undefined) {
+    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+  }
   const prev = tryParseSource(existing.source);
-  if (!prev?.git || prev.git.toLowerCase() !== locatedSource.git.toLowerCase()) return false;
-  if (existing.sourceSubpath !== undefined && existing.sourceSubpath !== (locatedSource.subpath ?? "")) return false;
-  if (existing.branch) return sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit);
-  return Boolean(existing.commit && locatedSource.commit && locatedSource.branch === existing.commit);
+  if (!prev?.git || prev.git.toLowerCase() !== locatedSource.git.toLowerCase()) {
+    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+  }
+  if (existing.sourceSubpath !== undefined && existing.sourceSubpath !== (locatedSource.subpath ?? "")) {
+    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+  }
+  if (existing.branch) {
+    if (!sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
+      const requested = locatedSource.branch ? (locatedSource.commit ? `commit ${locatedSource.branch}` : `branch ${locatedSource.branch}`) : "the default branch";
+      throw new PackdeckError(`${existing.id} is already in the library from ${existing.source} (branch ${existing.branch}), and its files are gone; ${source} asks for ${requested}, so Packdeck did not replace it`);
+    }
+    return;
+  }
+  if (!(existing.commit && locatedSource.commit && locatedSource.branch === existing.commit)) {
+    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source} (commit ${existing.commit ?? "unknown"}), and its files are gone; Packdeck did not replace it from a different revision`);
+  }
 }
 
 function restorePackFiles(
@@ -1135,29 +1214,54 @@ function restorePackFiles(
   parsed: ReturnType<typeof parseSource>,
   locatedSource: ReturnType<typeof located>,
   skillFolders: string[],
+  binding: PackSlotBinding,
 ): PackRecord {
   if (existing.builtWithAi) throw new PackdeckError(`${existing.id} was built with AI and its files are gone; Packdeck cannot put them back from ${source}`);
   if (existing.source === "built into Packdeck") throw new PackdeckError(`${existing.id} is a built-in pack and its files are gone; run packdeck add ${existing.id} to put them back`);
-  if (existing.refresh?.kind === "parser" || existing.refresh?.entry !== undefined || (existing.refresh?.kind === "import" && /#@/.test(existing.source))) {
-    throw new PackdeckError(`${existing.id} was added through Add link or folder from ${existing.source}, and its files are gone; add it again from that same source through Add link or folder`);
-  }
-  const same = parsed.local ? sameLocalSource(existing, parsed.local) : sameGitAddSource(existing, parsed, locatedSource);
-  if (!same) {
-    throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+  if (parsed.local) {
+    if (!sameLocalSource(existing, parsed.local)) {
+      throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+    }
+    if (isReviewedImport(existing)) {
+      throw new PackdeckError(`${existing.id} was added through Add link or folder from ${existing.source}, and its files are gone; add it again from that same source through Add link or folder`);
+    }
+  } else {
+    const prev = tryParseSource(existing.source);
+    const sameRepo = Boolean(locatedSource.git && prev?.git && prev.git.toLowerCase() === locatedSource.git.toLowerCase());
+    if (sameRepo && isReviewedImport(existing)) {
+      throw new PackdeckError(`${existing.id} was added through Add link or folder from ${existing.source}, and its files are gone; add it again from that same source through Add link or folder`);
+    }
+    checkGitAddSource(existing, source, parsed, locatedSource);
+    if (isReviewedImport(existing)) {
+      throw new PackdeckError(`${existing.id} was added through Add link or folder from ${existing.source}, and its files are gone; add it again from that same source through Add link or folder`);
+    }
   }
   const effectiveFolders = skillFolders.length > 0 ? skillFolders : (existing.refresh?.kind === "add" ? (existing.refresh.folders ?? []) : []);
   const staging = fs.mkdtempSync(path.join(path.resolve(home), ".import-"));
   try {
-    const candidate = addPack(staging, source, effectiveFolders, locatedSource);
-    if (candidate.id !== existing.id) {
-      throw new PackdeckError(`${existing.id} is already in the library from ${existing.source}, and its files are gone; Packdeck did not replace it from a different source`);
+    const candidate = stagePackCopy(staging, existing.id, source, parsed, locatedSource, effectiveFolders);
+    if (locatedSource.git) {
+      if (existing.branch) {
+        if (locatedSource.commit ? candidate.commit !== existing.commit && candidate.branch !== existing.branch : candidate.branch !== existing.branch) {
+          throw new PackdeckError(`${existing.id} is already in the library from ${existing.source} (branch ${existing.branch}), and its files are gone; ${source} now resolves to branch ${candidate.branch ?? "unknown"}, so Packdeck did not replace it`);
+        }
+      } else if (existing.commit && candidate.commit !== existing.commit) {
+        throw new PackdeckError(`${existing.id} is already in the library from ${existing.source} (commit ${existing.commit}), and its files are gone; ${source} resolved to ${candidate.commit ?? "unknown"}, so Packdeck did not replace it`);
+      }
     }
     const from = packDir(staging, candidate.id);
+    const fromFiles = path.join(from, "files");
     const to = packDir(home, existing.id);
+    const candidatePairs = candidate.skills.flatMap((skill) => {
+      const folder = skillRelFolder(fromFiles, skill.directory);
+      return folder === null ? [] : [{ name: skill.name, folder }];
+    });
+    assertRestoredSkills(home, existing, candidatePairs, fromFiles);
     const pack: PackRecord = {
       ...candidate,
+      id: existing.id,
       source: existing.source,
-      skills: candidate.skills.map((skill) => ({ ...skill, directory: path.join(to, path.relative(from, skill.directory)) })),
+      skills: candidate.skills.map((skill) => ({ ...skill, packId: existing.id, directory: path.join(to, path.relative(from, skill.directory)) })),
       ...(existing.libraryOnly !== undefined ? { libraryOnly: existing.libraryOnly } : {}),
     };
     if (skillFolders.length > 0) keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
@@ -1165,11 +1269,10 @@ function restorePackFiles(
     atomicWrite(path.join(from, "pack.json"), packText(pack));
     // Re-check before swapping so files created or linked while staging are never clobbered.
     const latest = loadPacks(home).find((item) => item.id === existing.id);
-    if (latest) {
-      const again = inspectCopyFiles(home, latest);
-      if (again.kind !== "gone") throw again.kind === "present" ? new PackdeckError(`${existing.id} already exists`) : copyFilesProblem(existing.id, again);
-    }
-    replacePackDirectory(home, existing.id, from);
+    if (!latest) throw new PackdeckError(`${existing.id} changed while staging; try again`);
+    const again = inspectCopyFiles(home, latest);
+    if (again.kind !== "gone") throw again.kind === "present" ? new PackdeckError(`${existing.id} already exists`) : copyFilesProblem(existing.id, again);
+    replacePackDirectory(home, existing.id, from, binding);
     return pack;
   } finally {
     removeTree(staging, true);
@@ -1185,31 +1288,35 @@ function existingPack(
   skillFolders: string[],
   reopenSubpath: string | null,
 ): PackRecord {
-  if (packStorage(home, existing) !== "copy") return reopen(home, existing, skillFolders, reopenSubpath);
-  const filesState = inspectCopyFiles(home, existing);
-  if (filesState.kind === "present") return reopen(home, existing, skillFolders, reopenSubpath);
-  if (filesState.kind !== "gone") throw copyFilesProblem(existing.id, filesState);
   const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
-  if (locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
-    throw new PackdeckError(`${existing.id} is already added`);
+  if (packStorage(home, existing) !== "copy") {
+    if (locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
+      throw new PackdeckError(`${existing.id} is already added`);
+    }
+    return reopen(home, existing, skillFolders, reopenSubpath);
   }
-  return restorePackFiles(home, existing, source, parsed, locatedSource, skillFolders);
+  const filesState = inspectCopyFiles(home, existing);
+  if (filesState.kind === "present") {
+    if (locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
+      throw new PackdeckError(`${existing.id} is already added`);
+    }
+    return reopen(home, existing, skillFolders, reopenSubpath);
+  }
+  if (filesState.kind !== "gone") throw copyFilesProblem(existing.id, filesState);
+  const binding = capturePackSlot(home, existing.id);
+  return restorePackFiles(home, existing, source, parsed, locatedSource, skillFolders, binding);
 }
 
-export function addPack(home: string, source: string, skillFolders: string[] = [], resolved?: ReturnType<typeof located>): PackRecord {
-  ensureHome(home);
-  const parsed = parseSource(source);
-  const packs = loadPacks(home);
-  const sameSource = packs.find((pack) => pack.source === source);
-  if (sameSource) return existingPack(home, sameSource, source, parsed, resolved, skillFolders, storedSubpath(parsed, sameSource.branch));
-  const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
-  const existing = packs.find((pack) => pack.id === locatedSource.id);
-  if (existing && locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
-    throw new PackdeckError(`${existing.id} is already added`);
-  }
-  if (existing) return existingPack(home, existing, source, parsed, locatedSource, skillFolders, locatedSource.subpath);
-  checkPackSlot(home, locatedSource.id);
-  const directory = path.join(packDir(home, locatedSource.id), "files");
+function stagePackCopy(
+  home: string,
+  id: string,
+  source: string,
+  parsed: ReturnType<typeof parseSource>,
+  locatedSource: ReturnType<typeof located>,
+  skillFolders: string[],
+): PackRecord {
+  checkPackSlot(home, id);
+  const directory = path.join(packDir(home, id), "files");
   fs.mkdirSync(directory, { recursive: true });
   let commit: string | null = null;
   if (locatedSource.git) {
@@ -1221,24 +1328,43 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
       }
     } catch (error) {
       // The cause keeps Git's exit status and error output for whoever reads the stack, not the panel.
-      throw discardAdded(home, locatedSource.id, error instanceof PackdeckError ? error : new PackdeckError(`cannot add ${source}`, { cause: error }));
+      throw discardAdded(home, id, error instanceof PackdeckError ? error : new PackdeckError(`cannot add ${source}`, { cause: error }));
     }
     commit = execFileSync("git", ["rev-parse", "HEAD"], { ...commandLimit(), cwd: directory, encoding: "utf8" }).trim();
   } else if (parsed.local) {
-    fs.cpSync(parsed.local, directory, { recursive: true });
+    // Resolve only the root folder itself so a folder given through a direct symlink copies its contents
+    // into files/ rather than failing with EEXIST trying to copy the symlink over the directory.
+    fs.cpSync(fs.realpathSync(parsed.local), directory, { recursive: true });
   }
   const refs = locatedSource.git ? checkedOut(directory, locatedSource.branch, locatedSource.commit, Boolean(locatedSource.branch)) : { branch: null, defaultBranch: null };
-  const fallback = locatedSource.id.split("/")[0] ?? locatedSource.id;
+  const fallback = id.split("/")[0] ?? id;
   try {
-    const pack = describePack(directory, locatedSource.id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
+    const pack = describePack(directory, id, source, fallback, commit, refs.branch, refs.defaultBranch, skillFolders, locatedSource.subpath);
     if (parsed.local) pack.source = fs.realpathSync(parsed.local);
     pack.refresh = { kind: "add", digest: writeDigest(directory), folders: skillFolders, gitTrees: gitSkillTrees(directory, pack) };
     assertProfilesCompatibleWithPack(home, pack);
     savePack(home, pack);
     return pack;
   } catch (error) {
-    throw discardAdded(home, locatedSource.id, error);
+    throw discardAdded(home, id, error);
   }
+}
+
+export function addPack(home: string, source: string, skillFolders: string[] = [], resolved?: ReturnType<typeof located>): PackRecord {
+  ensureHome(home);
+  const parsed = parseSource(source);
+  const packs = loadPacks(home);
+  const sameSource = packs.find((pack) => pack.source === source
+    || (parsed.local !== null && path.isAbsolute(pack.source) && samePlatformPath(path.resolve(pack.source), parsed.local)));
+  if (sameSource) return existingPack(home, sameSource, source, parsed, resolved, skillFolders, storedSubpath(parsed, sameSource.branch));
+  if (parsed.local) {
+    const byLocal = packs.find((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local!));
+    if (byLocal) return existingPack(home, byLocal, source, parsed, resolved, skillFolders, null);
+  }
+  const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
+  const existing = packs.find((pack) => pack.id === locatedSource.id);
+  if (existing) return existingPack(home, existing, source, parsed, locatedSource, skillFolders, locatedSource.subpath);
+  return stagePackCopy(home, locatedSource.id, source, parsed, locatedSource, skillFolders);
 }
 
 // A failed add removes the folder it made only while that folder is still plain in the library: after a swap the same
@@ -1258,13 +1384,21 @@ export function addPackAtomic(home: string, source: string, skillFolders: string
   ensureHome(home);
   const parsed = parseSource(source);
   const packs = loadPacks(home);
-  if (packs.some((pack) => pack.source === source)) return addPack(home, source, skillFolders);
+  if (packs.some((pack) => pack.source === source
+    || (parsed.local !== null && path.isAbsolute(pack.source) && samePlatformPath(path.resolve(pack.source), parsed.local)))) {
+    return addPack(home, source, skillFolders);
+  }
+  if (parsed.local && packs.some((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local!))) {
+    return addPack(home, source, skillFolders);
+  }
   const locatedSource = parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed);
   if (packs.some((pack) => pack.id === locatedSource.id)) return addPack(home, source, skillFolders, locatedSource);
   const staging = fs.mkdtempSync(path.join(home, ".import-"));
   try {
     const candidate = addPack(staging, source, skillFolders, locatedSource);
-    const existing = loadPacks(home).find((pack) => pack.id === candidate.id || pack.source === source);
+    const latestPacks = loadPacks(home);
+    const existing = latestPacks.find((pack) => pack.id === candidate.id || pack.source === source
+      || (parsed.local !== null && packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local)));
     if (existing) return addPack(home, source, skillFolders);
     const from = packDir(staging, candidate.id);
     const to = packDir(home, candidate.id);

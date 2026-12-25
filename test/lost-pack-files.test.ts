@@ -3,7 +3,7 @@
 // VISION.md: Packdeck changes only what it can match to its own record, never overwrites hand-edited files or follows
 // a link in the library, and one engine serves both the packdeck command and the desktop app.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -13,11 +13,12 @@ import { builtinPackFiles, PACKDECK_TOOLS_ID } from "../src/builtin-packs.ts";
 import { openEngine } from "../src/engine.ts";
 import type { NetworkOptions } from "../src/net-guard.ts";
 import { defaultHomes, libraryRoot, packDir, packFilesRoot } from "../src/paths.ts";
-import { PackdeckError } from "../src/store.ts";
+import { recoverPluginWrites } from "../src/plugin-writes.ts";
+import { loadPacks, PackdeckError } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { answer, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
 import { localGitTransport } from "./local-git-transport.ts";
-import { contents, redirector } from "./link-swap.ts";
+import { canLinkFiles, contents, redirector } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/cli.ts");
@@ -47,10 +48,11 @@ function setup(t: TestContext) {
   };
   const bringing = {
     add: (source: string) => engine.add(source),
-    import: (source: string) => {
+    import: (source: string, pick?: (choices: Array<{ code: string; name: string }>) => string[]) => {
       const draft = engine.stageFolder(source);
       try {
-        engine.validateDraft(draft.id, { selection: draft.choices.map((choice) => choice.code) });
+        const selection = pick ? pick(draft.choices) : draft.choices.map((choice) => choice.code);
+        engine.validateDraft(draft.id, { selection });
         return engine.confirmDraft(draft.id);
       } catch (error) {
         try { engine.cancelDraft(draft.id); } catch {}
@@ -68,9 +70,9 @@ type SiblingState = "intact" | "files deleted" | "whole pack lost";
 // folder is gone (missing, empty, or holding only empty directories), adding it again from the same source—by packdeck
 // add or through Add link or folder, with its profile off or on, and while another pack is intact, missing its files or
 // wholly lost—puts its files back and the next switch publishes every skill, unless the source brings a name the
-// profile holds elsewhere or drops a skill an active profile holds by name. Adding from a different folder with the
-// same name, or when files remain beside a missing skill or unexpected entries sit beside pack.json, is refused plainly
-// and leaves the library unchanged.
+// profile holds elsewhere or no longer holds every recorded skill in its recorded folder. Adding from a different
+// folder with the same name, or when files remain beside a missing skill or unexpected entries sit beside pack.json, is
+// refused plainly and leaves the library unchanged.
 test("bounded check: restoring a pack whose record is there and files are gone across loss shapes, profile states, sibling losses and both add paths", (t) => {
   const { root, homes, engine, published, bringing } = setup(t);
   const claude = homes.skillRoots.find((item) => item.id === "claude")!.path;
@@ -95,7 +97,10 @@ test("bounded check: restoring a pack whose record is there and files are gone a
 
   const shapes: LossShape[] = ["files deleted", "files emptied", "empty subfolders", "partial loss", "unexpected sibling"];
   const siblings: SiblingState[] = ["intact", "files deleted", "whole pack lost"];
-  const ways = Object.entries(bringing);
+  const ways: Array<["add" | "import", (source: string) => ReturnType<typeof engine.add>]> = [
+    ["add", (source) => bringing.add(source)],
+    ["import", (source) => bringing.import(source)],
+  ];
   const packFolder = (id: string) => packDir(homes.packdeck, id);
   const filesFolder = (id: string) => packFilesRoot(homes.packdeck, id);
 
@@ -173,30 +178,75 @@ test("bounded check: restoring a pack whose record is there and files are gone a
     const { effects } = engine.on("Daily");
     assert.deepEqual(published("Daily"), ["api-design", "commit-messages", "pull-requests", "release-notes"], `${label}: published`);
     assert.deepEqual(effects.filter((line) => line.includes(": left out ")), [], `${label}: no left-out notices`);
-    assert.deepEqual(fs.readdirSync(homes.packdeck).filter((name) => name.startsWith(".pack-retired-") || name.startsWith(".import-") || name.startsWith(".publish-")), [], `${label}: no scratch left behind`);
+    assert.deepEqual(
+      fs.readdirSync(homes.packdeck).filter((name) =>
+        name.startsWith(".plugin-backup-") || name === ".plugin-write.json" || name.startsWith(".import-") || name.startsWith(".publish-"),
+      ),
+      [],
+      `${label}: no scratch left behind`,
+    );
   }
   assert.equal(cases, 60);
 
-  // An active profile holding a skill by name refuses restoration when the source no longer has that skill.
+  // Restoring when the source dropped or moved a recorded skill refuses plainly—whether held by name, held whole, or unprofiled.
+  const standalone = path.join(root, "sources", "standalone");
+  writeSkill(path.join(standalone, "skills", "lint-rules"), "lint-rules");
+  writeSkill(path.join(standalone, "skills", "style-guide"), "style-guide");
   fs.rmSync(packFolder("handbook"), { recursive: true, force: true });
   fs.rmSync(packFolder("house-rules"), { recursive: true, force: true });
   engine.add(handbook);
   engine.add(houseRules);
+  engine.add(standalone);
   engine.on("Daily");
+
+  // 1. Named skill removed from source (house-rules).
   fs.rmSync(filesFolder("house-rules"), { recursive: true });
-  const beforeMissing = contents(packFolder("house-rules"));
+  const beforeNamed = contents(packFolder("house-rules"));
   fs.rmSync(path.join(houseRules, "skills", "pull-requests"), { recursive: true });
   writeSkill(path.join(houseRules, "skills", "issue-triage"), "issue-triage");
   for (const [way, bring] of ways) {
-    assert.throws(() => bring(houseRules), /no skill pull-requests in house-rules/, `missing held skill via ${way}`);
-    assert.deepEqual(contents(packFolder("house-rules")), beforeMissing, `missing held skill via ${way} leaves library unchanged`);
+    assert.throws(() => bring(houseRules), /cannot be restored because the source no longer has pull-requests in its recorded folder/, `missing named skill via ${way}`);
+    assert.deepEqual(contents(packFolder("house-rules")), beforeNamed, `missing named skill via ${way} leaves library unchanged`);
+  }
+
+  // 2. Whole-pack member loses one skill in the source (handbook).
+  fs.rmSync(filesFolder("handbook"), { recursive: true });
+  const beforeWhole = contents(packFolder("handbook"));
+  fs.rmSync(path.join(handbook, "skills", "commit-messages"), { recursive: true });
+  for (const [way, bring] of ways) {
+    assert.throws(() => bring(handbook), /cannot be restored because the source no longer has commit-messages in its recorded folder/, `missing whole-pack skill via ${way}`);
+    assert.deepEqual(contents(packFolder("handbook")), beforeWhole, `missing whole-pack skill via ${way} leaves library unchanged`);
+  }
+  // Moving the skill to a different folder in the source is also refused plainly.
+  writeSkill(path.join(handbook, "moved", "commit-messages"), "commit-messages");
+  for (const [way, bring] of ways) {
+    assert.throws(() => bring(handbook), /cannot be restored because the source no longer has commit-messages in its recorded folder/, `moved skill via ${way}`);
+    assert.deepEqual(contents(packFolder("handbook")), beforeWhole, `moved skill via ${way} leaves library unchanged`);
+  }
+  fs.rmSync(path.join(handbook, "moved"), { recursive: true });
+  writeSkill(path.join(handbook, "skills", "commit-messages"), "commit-messages");
+
+  // 3. Unselected recorded skill during Add link or folder validation refuses plainly.
+  assert.throws(
+    () => bringing.import(handbook, (choices) => choices.filter((c) => c.name === "api-design").map((c) => c.code)),
+    /cannot restore handbook without its recorded skill commit-messages; select it or remove handbook first/,
+  );
+  assert.deepEqual(contents(packFolder("handbook")), beforeWhole, "unselected skill leaves library unchanged");
+
+  // 4. Unprofiled pack loses a skill in the source (standalone).
+  fs.rmSync(filesFolder("standalone"), { recursive: true });
+  const beforeStandalone = contents(packFolder("standalone"));
+  fs.rmSync(path.join(standalone, "skills", "style-guide"), { recursive: true });
+  for (const [way, bring] of ways) {
+    assert.throws(() => bring(standalone), /cannot be restored because the source no longer has style-guide in its recorded folder/, `unprofiled missing skill via ${way}`);
+    assert.deepEqual(contents(packFolder("standalone")), beforeStandalone, `unprofiled missing skill via ${way} leaves library unchanged`);
   }
 });
 
-// Intent: restoring a GitHub pack whose files folder was deleted works for both packdeck add and Add link or folder
-// (including cross-way restore, branches, pinned commits, subpaths and --skills), while a mismatched branch or partial
-// loss is refused plainly.
-test("GitHub packs restore lost files across branches, pinned commits, subpaths, --skills and both add paths, and refuse mismatched versions or partial loss", async (t) => {
+// Intent: restoring a GitHub pack whose files folder was deleted works across branches, pinned commits, subpaths and
+// --skills, refuses moved default branches and mismatched revisions naming the mismatch, and never lets CLI add widen
+// a pack that was reviewed through Add link or folder.
+test("GitHub packs restore lost files across branches, pinned commits, subpaths and --skills, refuse moved default branch and partial loss, and preserve reviewed selections", async (t) => {
   const root = fs.realpathSync(scratchFolder(t, "packdeck-lost-git-"));
   const repo = plainRepository(root);
   runGit(repo, ["config", "uploadpack.allowReachableSHA1InWant", "true"]);
@@ -211,6 +261,10 @@ test("GitHub packs restore lost files across branches, pinned commits, subpaths,
   writeSkill(path.join(repo, "skills", "branch-only"), "branch-only", "Feature branch skill.");
   runGit(repo, ["add", "."]);
   runGit(repo, ["commit", "-qm", "Add feature branch skill"]);
+  runGit(repo, ["checkout", "-q", defaultBranch]);
+  runGit(repo, ["checkout", "-qb", "trunk"]);
+  writeSkill(path.join(repo, "skills", "pdf"), "pdf", "Trunk branch pdf.");
+  runGit(repo, ["commit", "-qam", "Diverge trunk branch"]);
   runGit(repo, ["checkout", "-q", defaultBranch]);
 
   const transport = localGitTransport(repo);
@@ -239,7 +293,7 @@ test("GitHub packs restore lost files across branches, pinned commits, subpaths,
     for (const dir of [homes.packdeck, homes.claude, homes.codex]) fs.mkdirSync(dir, { recursive: true });
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], network, registerWithCli: false });
 
-    // 1. Direct add on default branch -> delete files/ -> restore via shorthand, URL, and tree/main, and reject wrong branch.
+    // Direct add on default branch -> restore via shorthand, URL, and tree/<defaultBranch>; wrong branch names the mismatch.
     const added = engine.add("example/skills");
     engine.createProfile("GitDaily");
     engine.addToProfile("GitDaily", added.id);
@@ -247,7 +301,7 @@ test("GitHub packs restore lost files across branches, pinned commits, subpaths,
     const files = packFilesRoot(homes.packdeck, added.id);
     for (const source of ["example/skills", "https://github.com/example/skills", `https://github.com/example/skills/tree/${defaultBranch}`]) {
       fs.rmSync(files, { recursive: true });
-      assert.throws(() => engine.add("https://github.com/example/skills/tree/feature/name"), /already added/);
+      assert.throws(() => engine.add("https://github.com/example/skills/tree/feature/name"), new RegExp(`branch ${defaultBranch}.*branch feature/name`));
       assert.equal(fs.existsSync(files), false);
       const restored = engine.add(source);
       assert.equal(restored.id, "example/skills");
@@ -256,41 +310,96 @@ test("GitHub packs restore lost files across branches, pinned commits, subpaths,
       assert.deepEqual(effects.filter((line) => line.includes(": left out ")), []);
     }
 
-    // 2. Partial loss inside Git pack refuses plainly without overwriting remaining files.
+    // Moved default branch: moving remote HEAD to trunk refuses unqualified URL in both CLI and desktop, while explicit tree/<defaultBranch> still restores.
+    fs.rmSync(files, { recursive: true });
+    runGit(repo, ["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    try {
+      assert.throws(() => engine.add("example/skills"), new RegExp(`branch ${defaultBranch}.*resolves to branch trunk`));
+      assert.throws(() => engine.add("https://github.com/example/skills"), new RegExp(`branch ${defaultBranch}.*resolves to branch trunk`));
+      await assert.rejects(engine.stageImport("https://github.com/example/skills"), new RegExp(`branch ${defaultBranch}.*resolves to branch trunk`));
+      assert.equal(fs.existsSync(files), false);
+      engine.add(`https://github.com/example/skills/tree/${defaultBranch}`);
+      assert.match(fs.readFileSync(path.join(files, "skills", "pdf", "SKILL.md"), "utf8"), /Second commit pdf/);
+    } finally {
+      runGit(repo, ["symbolic-ref", "HEAD", `refs/heads/${defaultBranch}`]);
+    }
+
+    // Partial loss inside Git pack refuses plainly without overwriting remaining files.
     fs.rmSync(path.join(files, "skills", "tdd"), { recursive: true });
     const keptPdf = fs.readFileSync(path.join(files, "skills", "pdf", "SKILL.md"), "utf8");
     assert.throws(() => engine.add("example/skills"), /missing files for tdd.*did not overwrite/i);
     assert.equal(fs.readFileSync(path.join(files, "skills", "pdf", "SKILL.md"), "utf8"), keptPdf);
 
-    // 3. Cross-way restore: added via packdeck add, restored via Add link or folder (stageImport), refusing wrong branch.
+    // Pack added via CLI can be restored via Add link or folder (refusing wrong branch by name).
     fs.rmSync(files, { recursive: true });
-    await assert.rejects(engine.stageImport("https://github.com/example/skills/tree/feature/name"), /different source/i);
+    await assert.rejects(engine.stageImport("https://github.com/example/skills/tree/feature/name"), new RegExp(`branch ${defaultBranch}.*resolves to branch feature/name`));
     const draft = await engine.stageImport("https://github.com/example/skills");
     assert.equal(draft.kind, "import");
     engine.validateDraft(draft.id, { selection: draft.choices.map((choice) => choice.code) });
     engine.confirmDraft(draft.id);
     assert.equal(fs.existsSync(path.join(files, "skills", "tdd", "SKILL.md")), true);
 
-    // 4. Reverse cross-way restore: restored via packdeck add after stageImport.
-    fs.rmSync(files, { recursive: true });
-    engine.add("https://github.com/example/skills");
-    assert.equal(fs.existsSync(path.join(files, "skills", "tdd", "SKILL.md")), true);
+    // Reviewed import (only one skill chosen out of two) must NEVER be widened by CLI add; Add link or folder restores only the chosen skill.
+    const revHomes = defaultHomes(path.join(root, "reviewed-git"));
+    for (const dir of [revHomes.packdeck, revHomes.claude, revHomes.codex]) fs.mkdirSync(dir, { recursive: true });
+    const revEngine = openEngine({ home: revHomes.packdeck, homes: revHomes, allowRoots: [root], network, registerWithCli: false });
+    const firstDraft = await revEngine.stageImport("https://github.com/example/skills");
+    assert.equal(firstDraft.kind, "import");
+    const onlyTdd = firstDraft.choices.filter((choice) => choice.name === "tdd").map((choice) => choice.code);
+    revEngine.validateDraft(firstDraft.id, { selection: onlyTdd });
+    revEngine.confirmDraft(firstDraft.id);
+    revEngine.createProfile("Narrow");
+    revEngine.addToProfile("Narrow", "example/skills");
+    revEngine.on("Narrow");
+    const revFiles = packFilesRoot(revHomes.packdeck, "example/skills");
+    fs.rmSync(revFiles, { recursive: true });
+    assert.throws(() => revEngine.add("https://github.com/example/skills"), /added through Add link or folder.*through Add link or folder/i);
+    assert.equal(fs.existsSync(revFiles), false);
+    const restoreDraft = await revEngine.stageImport("https://github.com/example/skills");
+    assert.equal(restoreDraft.kind, "import");
+    revEngine.validateDraft(restoreDraft.id, { selection: restoreDraft.choices.filter((c) => c.name === "tdd").map((c) => c.code) });
+    revEngine.confirmDraft(restoreDraft.id);
+    revEngine.on("Narrow");
+    const narrowSkills = fs.readdirSync(path.join(revHomes.packdeck, "generated", "marketplace", "plugins", "pd-narrow", "skills"));
+    assert.deepEqual(narrowSkills, ["tdd"]);
 
-    // 5. Pinned commit with subpath restores that exact commit's bytes.
+    // Reviewed folder import (one skill selected out of two) is also refused by CLI add so excluded skills are never widened into a whole-pack profile.
+    const reviewedFolder = path.join(root, "reviewed-local");
+    writeSkill(path.join(reviewedFolder, "skills", "kept"), "kept");
+    writeSkill(path.join(reviewedFolder, "skills", "excluded"), "excluded");
+    const folderDraft = revEngine.stageFolder(reviewedFolder);
+    revEngine.validateDraft(folderDraft.id, { selection: folderDraft.choices.filter((c) => c.name === "kept").map((c) => c.code) });
+    revEngine.confirmDraft(folderDraft.id);
+    revEngine.addToProfile("Narrow", "reviewed-local");
+    revEngine.on("Narrow");
+    const reviewedFolderFiles = packFilesRoot(revHomes.packdeck, "reviewed-local");
+    fs.rmSync(reviewedFolderFiles, { recursive: true });
+    assert.throws(() => revEngine.add(reviewedFolder), /added through Add link or folder.*through Add link or folder/i);
+    assert.equal(fs.existsSync(reviewedFolderFiles), false);
+    const folderRestore = revEngine.stageFolder(reviewedFolder);
+    revEngine.validateDraft(folderRestore.id, { selection: folderRestore.choices.filter((c) => c.name === "kept").map((c) => c.code) });
+    revEngine.confirmDraft(folderRestore.id);
+    revEngine.on("Narrow");
+    assert.deepEqual(
+      fs.readdirSync(path.join(revHomes.packdeck, "generated", "marketplace", "plugins", "pd-narrow", "skills")).sort(),
+      ["kept", "tdd"],
+    );
+
+    // Pinned commit with subpath restores that exact commit's bytes and refuses default branch naming mismatch.
     const pinned = engine.add(`https://github.com/example/skills/tree/${firstSha}/skills/pdf`);
     const pinnedFiles = packFilesRoot(homes.packdeck, pinned.id);
     fs.rmSync(pinnedFiles, { recursive: true });
-    assert.throws(() => engine.add(`https://github.com/example/skills/tree/${defaultBranch}/skills/pdf`), /already added/);
+    assert.throws(() => engine.add(`https://github.com/example/skills/tree/${defaultBranch}/skills/pdf`), new RegExp(`branch ${firstSha}.*branch ${defaultBranch}`));
     engine.add(`https://github.com/example/skills/tree/${firstSha}/skills/pdf`);
     assert.match(fs.readFileSync(path.join(pinnedFiles, "skills", "pdf", "SKILL.md"), "utf8"), /First commit pdf/);
 
-    // 6. Slashed branch restores that exact branch and preserves --skills narrowing.
+    // Slashed branch restores that exact branch and preserves --skills narrowing.
     const narrowedHomes = defaultHomes(path.join(root, "narrowed"));
     const narrowed = openEngine({ home: narrowedHomes.packdeck, homes: narrowedHomes, allowRoots: [root], registerWithCli: false });
     const branchPack = narrowed.add("https://github.com/example/skills/tree/feature/name", ["skills/branch-only"]);
     const branchFiles = packFilesRoot(narrowedHomes.packdeck, branchPack.id);
     fs.rmSync(branchFiles, { recursive: true });
-    assert.throws(() => narrowed.add(`https://github.com/example/skills/tree/${defaultBranch}`), /already added/);
+    assert.throws(() => narrowed.add(`https://github.com/example/skills/tree/${defaultBranch}`), new RegExp(`branch feature/name.*branch ${defaultBranch}`));
     const restoredBranch = narrowed.add("https://github.com/example/skills/tree/feature/name");
     assert.deepEqual(restoredBranch.skills.map((skill) => skill.name), ["branch-only"]);
     assert.match(fs.readFileSync(path.join(branchFiles, "skills", "branch-only", "SKILL.md"), "utf8"), /Feature branch skill/);
@@ -299,12 +408,11 @@ test("GitHub packs restore lost files across branches, pinned commits, subpaths,
   }
 });
 
-// Intent: built-in packs and 0-skill plugin packs also restore lost files, while AI-built packs refuse a folder with
-// the same id and partial loss on built-in packs refuses plainly.
-test("built-in packs and 0-skill plugin packs restore lost files, and AI-built packs refuse local folders", (t) => {
+// Intent: built-in packs and 0-skill plugin packs restore lost files, same-version built-in packs re-check before
+// swapping so concurrently restored files are never clobbered, and AI-built packs refuse local folders.
+test("built-in packs and 0-skill plugin packs restore lost files, concurrent built-in repairs are preserved, and AI-built packs refuse local folders", (t) => {
   const { root, homes, engine, published } = setup(t);
 
-  // Built-in pack: missing files and emptied files restore; partial loss refuses plainly.
   engine.add(PACKDECK_TOOLS_ID);
   engine.createProfile("Tools");
   engine.addToProfile("Tools", PACKDECK_TOOLS_ID);
@@ -322,7 +430,28 @@ test("built-in packs and 0-skill plugin packs restore lost files, and AI-built p
   fs.rmSync(path.join(builtinFiles, "packdeck-build"), { recursive: true });
   assert.throws(() => engine.add(PACKDECK_TOOLS_ID), /missing files for packdeck-build.*did not overwrite/i);
 
-  // 0-skill plugin pack (command only): deleting or emptying files/ restores the command file.
+  // If files reappear while same-version addBuiltinPack is staging, it must refuse and preserve the repaired files.
+  fs.rmSync(builtinFiles, { recursive: true });
+  const originalWrite = fs.writeFileSync;
+  let injected = false;
+  t.mock.method(fs, "writeFileSync", function (this: unknown, ...args: Parameters<typeof fs.writeFileSync>) {
+    const out = originalWrite.apply(this, args);
+    const file = String(args[0]);
+    if (!injected && file.includes(".builtin-") && path.basename(file).startsWith(".pack.json.")) {
+      injected = true;
+      for (const name of ["packdeck-build", "packdeck-change"]) {
+        fs.mkdirSync(path.join(builtinFiles, name), { recursive: true });
+        originalWrite.call(fs, path.join(builtinFiles, name, "SKILL.md"), skillText(name, "Hand-repaired concurrently."));
+      }
+    }
+    return out;
+  });
+  assert.throws(() => engine.add(PACKDECK_TOOLS_ID), /already exists/);
+  t.mock.restoreAll();
+  assert.equal(injected, true);
+  assert.equal(fs.readFileSync(path.join(builtinFiles, "packdeck-build", "SKILL.md"), "utf8"), skillText("packdeck-build", "Hand-repaired concurrently."));
+
+  // 0-skill plugin pack (command only): deleting or emptying files/ restores, while an emptied source is refused plainly.
   const cmdPack = path.join(root, "ops-commands");
   fs.mkdirSync(path.join(cmdPack, ".claude-plugin"), { recursive: true });
   fs.writeFileSync(path.join(cmdPack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "ops-commands" }));
@@ -336,6 +465,10 @@ test("built-in packs and 0-skill plugin packs restore lost files, and AI-built p
     engine.add(cmdPack);
     assert.match(fs.readFileSync(path.join(cmdFiles, "commands", "deploy.md"), "utf8"), /Run deploy\./);
   }
+  fs.rmSync(cmdFiles, { recursive: true });
+  for (const entry of fs.readdirSync(cmdPack)) fs.rmSync(path.join(cmdPack, entry), { recursive: true });
+  assert.throws(() => engine.add(cmdPack), /cannot be restored because the source has no files to put back/i);
+  assert.equal(fs.existsSync(cmdFiles), false);
 
   // AI-built pack: deleting files/ refuses a local folder that collides with its id.
   if (process.platform !== "win32") {
@@ -356,9 +489,10 @@ test("built-in packs and 0-skill plugin packs restore lost files, and AI-built p
   }
 });
 
-// VISION.md: Packdeck never follows a link or overwrites a non-directory or unreadable files entry, and never swaps
-// through a library or pack folder that becomes a link mid-restore.
-test("refuses linked, non-directory or unreadable files entries and refuses symlink swaps during restore", (t) => {
+// VISION.md: Packdeck never follows a link or hangs on a special file inside files/, never loses pack.json on an
+// interrupted swap, refuses mid-restore symlink swaps, restores alias-added folders into their original slot, and
+// refuses a recorded folder path redirected to another destination.
+test("refuses linked, non-file or unreadable entries without following or hanging, recovers interrupted swaps, and enforces folder slot identity", (t) => {
   const { root, homes, engine, bringing } = setup(t);
   const source = path.join(root, "handbook");
   writeSkill(path.join(source, "skills", "api-design"), "api-design");
@@ -386,7 +520,46 @@ test("refuses linked, non-directory or unreadable files entries and refuses syml
   }
   fs.unlinkSync(files);
 
-  // 3. files unreadable (chmod 000).
+  // 3. Nested symlink directory, symlinked SKILL.md, FIFO at SKILL.md, and escaped pack.json skill path.
+  engine.add(source);
+  const outsideSkill = path.join(root, "outside-skill");
+  writeSkill(outsideSkill, "api-design", "Outside secret.");
+  fs.rmSync(path.join(files, "skills", "api-design"), { recursive: true });
+  fs.symlinkSync(outsideSkill, path.join(files, "skills", "api-design"), process.platform === "win32" ? "junction" : "dir");
+  for (const [way, bring] of Object.entries(bringing)) {
+    assert.throws(() => bring(source), /not a plain pack folder/, `nested dir symlink via ${way}`);
+  }
+  fs.unlinkSync(path.join(files, "skills", "api-design"));
+
+  if (canLinkFiles(t, root)) {
+    fs.mkdirSync(path.join(files, "skills", "api-design"), { recursive: true });
+    fs.symlinkSync(path.join(outsideSkill, "SKILL.md"), path.join(files, "skills", "api-design", "SKILL.md"), "file");
+    for (const [way, bring] of Object.entries(bringing)) {
+      assert.throws(() => bring(source), /not a plain pack folder/, `symlinked SKILL.md via ${way}`);
+    }
+    fs.unlinkSync(path.join(files, "skills", "api-design", "SKILL.md"));
+  }
+
+  if (process.platform !== "win32") {
+    const skillDir = path.join(files, "skills", "api-design");
+    fs.mkdirSync(skillDir, { recursive: true });
+    execFileSync("mkfifo", [path.join(skillDir, "SKILL.md")]);
+    for (const [way, bring] of Object.entries(bringing)) {
+      assert.throws(() => bring(source), /non-file entry at api-design\/SKILL\.md/, `FIFO SKILL.md via ${way}`);
+    }
+    fs.unlinkSync(path.join(skillDir, "SKILL.md"));
+
+    // Also confirm FIFO on same-version built-in pack refuses promptly without hanging.
+    engine.add(PACKDECK_TOOLS_ID);
+    const biSkillMd = path.join(packFilesRoot(homes.packdeck, PACKDECK_TOOLS_ID), "packdeck-build", "SKILL.md");
+    fs.unlinkSync(biSkillMd);
+    execFileSync("mkfifo", [biSkillMd]);
+    assert.throws(() => engine.add(PACKDECK_TOOLS_ID), /non-file entry at packdeck-build\/SKILL\.md/);
+    fs.unlinkSync(biSkillMd);
+  }
+  fs.rmSync(files, { recursive: true });
+
+  // 4. files unreadable (chmod 000).
   if (!readsEverything) {
     fs.mkdirSync(files);
     const reopen = denyRead(files);
@@ -400,7 +573,7 @@ test("refuses linked, non-directory or unreadable files entries and refuses syml
     fs.rmSync(files, { recursive: true });
   }
 
-  // 4. Mid-restore symlink swaps at library and pack levels for both add and import.
+  // 5. Mid-restore symlink swaps at library and pack levels for both add and import, with durable journal recovery.
   for (const level of ["library", "pack"] as const) {
     for (const way of ["add", "import"] as const) {
       for (const stage of ["before the command", "after staging the record", "after the older copy moved aside"] as const) {
@@ -446,15 +619,109 @@ test("refuses linked, non-directory or unreadable files entries and refuses syml
         assert.deepEqual(contents(moved), held(), `${label}: nothing changed behind link`);
         assert.ok(failure instanceof PackdeckError, `${label}: threw PackdeckError: ${String(failure)}`);
         if (stage === "after the older copy moved aside") {
-          const kept = /; Packdeck kept the older copy of handbook as (\.pack-retired-[0-9a-f-]+) in its own folder: /.exec(failure.message);
-          assert.ok(kept, `${label}: names retired copy: ${failure.message}`);
-          assert.deepEqual(contents(path.join(swapHomes.packdeck, kept[1])), older, `${label}: retired copy intact`);
+          // Once the injected link is cleared, the durable journal puts the older pack.json right back into its slot.
+          assert.equal(fs.existsSync(path.join(swapHomes.packdeck, ".plugin-write.json")), true, `${label}: recovery journal saved`);
+          fs.unlinkSync(linkTarget);
+          if (level === "library") fs.mkdirSync(libraryRoot(swapHomes.packdeck));
+          recoverPluginWrites(swapHomes.packdeck);
+          assert.deepEqual(contents(swapSlot), older, `${label}: recovery restored older pack.json`);
+          assert.equal(fs.existsSync(path.join(swapHomes.packdeck, ".plugin-write.json")), false, `${label}: journal cleared`);
         }
       }
     }
   }
 
-  // 5. Files reappearing between stage/validate and confirm are not overwritten.
+  // 6. Failure between parking old slot and moving new copy in rolls pack.json back cleanly across add, import, and built-in restore.
+  for (const kind of ["add", "import", "builtin"] as const) {
+    const crashBase = fs.realpathSync(scratchFolder(t, `packdeck-crash-${kind}-`));
+    const crashHomes = defaultHomes(crashBase);
+    const crashEngine = openEngine({ home: crashHomes.packdeck, homes: crashHomes, allowRoots: [crashBase, root], registerWithCli: false });
+    const id = kind === "builtin" ? PACKDECK_TOOLS_ID : "handbook";
+    crashEngine.add(kind === "builtin" ? PACKDECK_TOOLS_ID : source);
+    const slot = packDir(crashHomes.packdeck, id);
+    fs.rmSync(packFilesRoot(crashHomes.packdeck, id), { recursive: true });
+    const older = contents(slot);
+    const draftId = kind === "import" ? (() => {
+      const d = crashEngine.stageFolder(source);
+      crashEngine.validateDraft(d.id, { selection: d.choices.map((c) => c.code) });
+      return d.id;
+    })() : undefined;
+
+    const realRename = fs.renameSync;
+    let parked = false;
+    t.mock.method(fs, "renameSync", function (this: unknown, from: fs.PathLike, to: fs.PathLike) {
+      if (parked && path.resolve(String(to)) === path.resolve(slot)) {
+        parked = false;
+        throw new Error("simulated crash between renames");
+      }
+      const res = realRename.call(this, from, to);
+      if (path.resolve(String(from)) === path.resolve(slot)) parked = true;
+      return res;
+    });
+    assert.throws(() => {
+      if (kind === "add") crashEngine.add(source);
+      else if (kind === "import") crashEngine.confirmDraft(draftId!);
+      else crashEngine.add(PACKDECK_TOOLS_ID);
+    }, /simulated crash between renames/);
+    t.mock.restoreAll();
+    assert.deepEqual(contents(slot), older, `${kind}: pack.json restored after interrupted swap`);
+    assert.equal(fs.existsSync(path.join(crashHomes.packdeck, ".plugin-write.json")), false, `${kind}: journal cleaned after rollback`);
+  }
+
+  // 7. Folder added through a different-basename alias recovers into its original slot, and a redirected source path is refused.
+  {
+    const aliasBase = fs.realpathSync(scratchFolder(t, "packdeck-alias-slot-"));
+    const aliasHomes = defaultHomes(aliasBase);
+    const aliasEngine = openEngine({ home: aliasHomes.packdeck, homes: aliasHomes, allowRoots: [aliasBase], registerWithCli: false });
+    const realFolder = path.join(aliasBase, "sources", "team-handbook");
+    const firstLink = path.join(aliasBase, "links", "handbook");
+    const secondLink = path.join(aliasBase, "links", "renamed-link");
+    const replacementFolder = path.join(aliasBase, "other", "replacement-handbook");
+    writeSkill(path.join(realFolder, "skills", "api-design"), "api-design", "Canonical folder.");
+    writeSkill(path.join(replacementFolder, "skills", "api-design"), "api-design", "Redirected folder.");
+    fs.mkdirSync(path.dirname(firstLink), { recursive: true });
+    fs.symlinkSync(realFolder, firstLink, process.platform === "win32" ? "junction" : "dir");
+    fs.symlinkSync(realFolder, secondLink, process.platform === "win32" ? "junction" : "dir");
+
+    const initial = aliasEngine.add(firstLink);
+    assert.equal(initial.id, "handbook");
+    assert.equal(initial.source, realFolder);
+    const slotFiles = packFilesRoot(aliasHomes.packdeck, "handbook");
+
+    // CLI restores via canonical path (different basename) and via a second alias, always into slot "handbook".
+    for (const arg of [realFolder, secondLink, firstLink]) {
+      fs.rmSync(slotFiles, { recursive: true });
+      const restored = aliasEngine.add(arg);
+      assert.equal(restored.id, "handbook", `CLI restore via ${arg} keeps slot handbook`);
+      assert.equal(fs.existsSync(path.join(slotFiles, "skills", "api-design", "SKILL.md")), true);
+      assert.deepEqual(loadPacks(aliasHomes.packdeck).map((p) => p.id), ["handbook"], `CLI restore via ${arg} creates no duplicate pack`);
+    }
+
+    // Desktop stageFolder via canonical path and via alias both target slot "handbook", creating no second pack.
+    for (const arg of [realFolder, firstLink]) {
+      fs.rmSync(slotFiles, { recursive: true });
+      const d = aliasEngine.stageFolder(arg);
+      assert.equal(d.packId, "handbook", `stageFolder via ${arg} targets existing slot handbook`);
+      aliasEngine.validateDraft(d.id, { selection: d.choices.map((c) => c.code) });
+      aliasEngine.confirmDraft(d.id);
+      assert.equal(fs.existsSync(path.join(slotFiles, "skills", "api-design", "SKILL.md")), true);
+      assert.deepEqual(loadPacks(aliasHomes.packdeck).map((p) => p.id), ["handbook"], `stageFolder via ${arg} creates no duplicate pack`);
+    }
+
+    // Redirecting the recorded canonical folder path to another folder is refused by both CLI and Add link or folder.
+    fs.rmSync(slotFiles, { recursive: true });
+    fs.rmSync(realFolder, { recursive: true });
+    fs.symlinkSync(replacementFolder, realFolder, process.platform === "win32" ? "junction" : "dir");
+    assert.throws(() => aliasEngine.add(realFolder), /different source/i);
+    assert.throws(() => aliasEngine.add(`${realFolder}${path.sep}`), /different source/i);
+    assert.throws(() => aliasEngine.add(firstLink), /different source/i);
+    assert.throws(() => aliasEngine.stageFolder(realFolder), /different source/i);
+    assert.throws(() => aliasEngine.stageFolder(firstLink), /different source/i);
+    assert.equal(fs.existsSync(slotFiles), false);
+    assert.deepEqual(loadPacks(aliasHomes.packdeck).map((p) => p.id), ["handbook"], "redirected source creates no new pack");
+  }
+
+  // 8. Files reappearing between stage/validate and confirm are not overwritten.
   const raceBase = fs.realpathSync(scratchFolder(t, "packdeck-race-restore-"));
   const raceHomes = defaultHomes(raceBase);
   const raceEngine = openEngine({ home: raceHomes.packdeck, homes: raceHomes, allowRoots: [raceBase, root], registerWithCli: false });
@@ -468,7 +735,7 @@ test("refuses linked, non-directory or unreadable files entries and refuses syml
   assert.throws(() => raceEngine.confirmDraft(racedDraft.id), /pack already exists/);
   assert.equal(fs.readFileSync(path.join(raceFiles, "skills", "api-design", "SKILL.md"), "utf8"), skillText("api-design", "Restored manually."));
 
-  // 6. Intact pack with local edit stays untouched by add and refused with "pack already exists" by stageFolder.
+  // 9. Intact pack with local edit stays untouched by add and refused with "pack already exists" by stageFolder.
   const intactBase = fs.realpathSync(scratchFolder(t, "packdeck-intact-"));
   const intactHomes = defaultHomes(intactBase);
   const intactEngine = openEngine({ home: intactHomes.packdeck, homes: intactHomes, allowRoots: [intactBase, root], registerWithCli: false });
@@ -514,18 +781,15 @@ test("packdeck CLI restores lost files from the same folder and refuses differen
   const files = packFilesRoot(env.PACKDECK_HOME!, "handbook");
   fs.rmSync(files, { recursive: true });
 
-  // Confirm switch names the missing file before restore.
   const beforeSwitch = run("on", "Daily", "--json");
   assert.equal(beforeSwitch.status, 0, beforeSwitch.stderr);
   assert.match(beforeSwitch.stdout, /left out the skill api-design from handbook; Packdeck could not read .*ENOENT/);
 
-  // Adding a different folder with the same name refuses plainly.
   const wrong = run("add", other);
   assert.notEqual(wrong.status, 0);
   assert.match(wrong.stderr, /different source/i);
   assert.equal(fs.existsSync(files), false);
 
-  // Adding the same folder puts the files back and the next switch publishes both skills cleanly.
   const restored = run("add", handbook, "--json");
   assert.equal(restored.status, 0, restored.stderr);
   assert.equal(fs.existsSync(path.join(files, "skills", "api-design", "SKILL.md")), true);
@@ -536,7 +800,6 @@ test("packdeck CLI restores lost files from the same folder and refuses differen
   const pluginSkills = path.join(env.PACKDECK_HOME!, "generated", "marketplace", "plugins", "pd-daily", "skills");
   assert.deepEqual(fs.readdirSync(pluginSkills).sort(), ["api-design", "commit-messages"]);
 
-  // Partial loss: deleting one skill while another remains refuses plainly without overwriting.
   fs.rmSync(path.join(files, "skills", "api-design"), { recursive: true });
   const partial = run("add", handbook);
   assert.notEqual(partial.status, 0);
