@@ -1752,7 +1752,7 @@ journey("shared hook files do not show as running or make a personal hook look d
 });
 
 // A closed hook or command folder can hide entries, so the app must name the closed folder and still show the rest.
-journey("a hook or command folder the app cannot open is named on every tab while everything else shows and opens, and it is no longer named once it opens again", {
+journey("a hook or command folder the app cannot open is named beside every type while everything else shows and opens, and it is no longer named once it opens again", {
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 4 * SHOT_ROOM_MS,
 }, async (t) => {
   const root = scratchRoot(t);
@@ -1775,14 +1775,14 @@ journey("a hook or command folder the app cannot open is named on every tab whil
   let reopen = denyRead(hooks);
   try {
     const { page } = await launch(root, env);
-    // Each tab with an item it shows whichever of these folders is closed.
-    const tabs = { skills: "ub-mode", hooks: "npm run check-command", agents: "planner", mcp: "docs-server" };
+    // Each type with an item it shows whichever of these folders is closed.
+    const types = { skills: "ub-mode", hooks: "npm run check-command", agents: "planner", mcp: "docs" };
     const names = async (kind: "Hook" | "Command", folder: string) => {
-      for (const [id, item] of Object.entries(tabs)) {
+      for (const [id, item] of Object.entries(types)) {
         await hubTab(page, id).click();
         await page.locator("#content").getByText(item).first().waitFor();
-        await namesClosed(page, kind, folder, `the ${id} tab, closed: ${folder}`);
-        assert.equal(await page.getByRole("region", { name: /could not open$/ }).count(), 1, `the ${id} tab shows no other notice, closed: ${folder}`);
+        await namesClosed(page, kind, folder, `its ${id}, closed: ${folder}`);
+        assert.equal(await page.getByRole("region", { name: /could not open$/ }).count(), 1, `its ${id} shows no other notice, closed: ${folder}`);
         assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the folder a second time as a duplicate check's warning");
       }
     };
@@ -1798,7 +1798,7 @@ journey("a hook or command folder the app cannot open is named on every tab whil
     const closeInstead = async (folder: string) => {
       reopen();
       reopen = denyRead(folder);
-      await click(page, "Refresh");
+      await rescan(page);
       await closedNotice(page, "Command").getByText(`${folder} (`).waitFor();
     };
 
@@ -1807,29 +1807,29 @@ journey("a hook or command folder the app cannot open is named on every tab whil
     await names("Hook", hooks);
     assert.deepEqual(await shownHooks(), ["npm run check-command"]);
     await shot(page, "closed-hook-folder-hooks");
-    await opensWith(page, page.locator('[data-hook-id] [data-focus-key^="hook-inspect:"]'), "Source", '"matcher":"Bash"');
+    await opensWith(page, page.locator("[data-hook-id]"), "says", '"matcher":"Bash"');
     await closeInspector(page);
     assert.deepEqual(await shownCommands(), ["/release", "/git:commit"]);
-    await namesClosed(page, "Hook", hooks, "the Commands tab");
-    await opensWith(page, page.locator("[data-command-id]", { hasText: "/release" }), "Source", "List each merged change.");
+    await namesClosed(page, "Hook", hooks, "its commands");
+    await opensWith(page, page.locator("[data-command-id]", { hasText: "/release" }), "says", "List each merged change.");
     await closeInspector(page);
 
     await closeInstead(git);
     await names("Command", git);
     assert.deepEqual(await shownHooks(), ["npm run check-command", "npm run deploy-check"], "the hook folder opens again");
     assert.deepEqual(await shownCommands(), ["/release"]);
-    await namesClosed(page, "Command", git, "the Commands tab");
+    await namesClosed(page, "Command", git, "its commands");
     await shot(page, "closed-command-folder-commands");
 
-    // With no command left to list, the hub has no Commands tab to name the folder on.
+    // With no command left to list, the Library has no Commands button, so the folder is named beside the other types.
     await hubTab(page, "hooks").click();
     await closeInstead(commands);
     assert.equal(await hubTab(page, "commands").count(), 0);
     await names("Command", commands);
-    await shot(page, "closed-command-folder-without-its-tab");
+    await shot(page, "closed-command-folder-without-its-button");
 
     reopen();
-    await click(page, "Refresh");
+    await rescan(page);
     await closedNotice(page, "Command").waitFor({ state: "detached" });
     assert.deepEqual(await shownCommands(), ["/release", "/git:commit"]);
   } finally {
