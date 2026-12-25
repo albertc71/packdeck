@@ -47,15 +47,11 @@ export function ignoresCase(t: TestContext, folder: string): () => void {
   return () => { ignoring = false; };
 }
 
-// What a disk that keeps no time of the last change of a file gives for it: Linux the time of the last writing, which anybody
-// can set, and Windows the start of its calendar.
-export const changeTimes: { disk: string; changed: (info: fs.BigIntStats) => bigint }[] = [
-  { disk: " on a disk that gives the modification time for the change time", changed: (info) => info.mtimeNs },
-  { disk: " on a disk that gives no change time", changed: () => -11_644_473_600_000_000_000n },
-];
-export function withChangeTime(t: TestContext, folder: string, changed: (info: fs.BigIntStats) => bigint): void {
+// Has every file in a folder show the same time of its last change, as when somebody who changes one sets that back, which Windows
+// lets them do. Packdeck asks Windows itself as well, so this is for a stand-in for Windows only.
+export function withoutChangeTime(t: TestContext, folder: string): void {
   const { fstatSync, lstatSync, openSync } = fs, there = new Set<number>(), inside = isIn(folder);
-  const given = <Info extends fs.Stats | fs.BigIntStats | undefined>(info: Info) => typeof info?.mtimeMs === "bigint" ? Object.assign(info, { ctimeNs: changed(info as fs.BigIntStats) }) : info;
+  const given = <Info extends fs.Stats | fs.BigIntStats | undefined>(info: Info) => typeof info?.mtimeMs === "bigint" ? Object.assign(info, { ctimeNs: 0n }) : info;
   t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => {
     const handle = openSync(file, flags ?? "r", mode);
     there[inside(file) ? "add" : "delete"](handle);
@@ -67,7 +63,7 @@ export function withChangeTime(t: TestContext, folder: string, changed: (info: f
 
 // What a move between disks asks PowerShell: what a copy of a file or folder would lose, or for src/windows-entries.ts the kind
 // of the disk a folder is on, or to make, name or remove entries, with the fields that go with each.
-export type Asked = { what: "extras" | "disks" | "make" | "name" | "remove"; rows: string[][] };
+export type Asked = { what: "extras" | "disk" | "make" | "name" | "remove"; rows: string[][] };
 function askedOf({ env, input }: SpawnSyncOptions): Asked {
   if (!input) return { what: "extras", rows: [[env!.PACKDECK_MOVE_FROM!]] };
   const [, what, ...rows] = String(input).split("\n"), text = (field: string) => Buffer.from(field, "base64").toString().replace("\\\\?\\", "");
@@ -90,6 +86,22 @@ export function forPowerShell(t: TestContext, answer: (asked: Asked) => string |
   standInForPowerShell(t, (options, start) => {
     const stdout = answer(askedOf(options));
     return stdout === undefined ? start() : { pid: 0, status: 0, signal: null, output: [], stdout, stderr: "" };
+  });
+}
+
+// Has the C# that goes to PowerShell to remove entries find other streams, or none that it can read, when it looks at those of one
+// entry for the second time, which is once that is about to go. Of so many entries it looks at all, and then again from the last to
+// the first. Windows lets nobody add a stream from then on, so that this is the way to see what follows on Windows itself.
+export function streamsFail(t: TestContext, entry: (rows: string[][]) => number, how: "others" | "unread"): void {
+  standInForPowerShell(t, (options, start) => {
+    const { what, rows } = askedOf(options);
+    if (what !== "remove") return start();
+    const [csharp, ...rest] = String(options.input).split("\n"), looked = "static string StreamsOf(SafeFileHandle entry) {";
+    const text = Buffer.from(csharp, "base64").toString();
+    assert.ok(text.includes(looked));
+    const then = how === "others" ? 'return ":notes:$DATA\\n";' : "throw new Win32Exception(234);";
+    options.input = [Buffer.from(text.replace(looked, `static int looks;\n  ${looked}\n    if (++looks == ${2 * rows.length - entry(rows)}) ${then}`)).toString("base64"), ...rest].join("\n");
+    return start();
   });
 }
 
@@ -195,9 +207,10 @@ export function lookAlikes(t: TestContext, folder: string, look: (file: string) 
 // Has a move take the steps it takes on Windows, on any computer. The streams of a file are kept here for each file, wherever it
 // goes, and a path with a colon leads to one. PowerShell passes most texts on as the numbers of their letters. A folder has to be
 // one that can be written to, since on Windows its mode keeps nothing from being removed. What Packdeck has a handle do on
-// Windows happens here in one go, with the calls as they are by now, since nobody comes in between there. kept tells what else
-// Windows keeps with a file.
-export function asOnWindows(t: TestContext, kept = (_file: string): string | undefined => undefined): void {
+// Windows happens here in one go, with the calls as they are by now. Nobody comes in between there but for a stream of an entry
+// that Packdeck has looked at and is about to remove: going runs then, and throws where Windows would not list the streams again.
+// kept tells what else Windows keeps with a file.
+export function asOnWindows(t: TestContext, kept = (_file: string): string | undefined => undefined, going = (_file: string): void => {}): void {
   if (process.platform === "win32") return;
   asOn(t, "win32");
   const { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, utimesSync, writeFileSync } = fs;
@@ -233,19 +246,20 @@ export function asOnWindows(t: TestContext, kept = (_file: string): string | und
   });
   const extras = (file: string): [string, string][] => lstatSync(file).isDirectory() ? (readdirSync(file) as string[]).flatMap((name) => extras(path.join(file, name)))
     : [kept(file), ...[...streams(file).keys()].filter((stream) => stream !== "Zone.Identifier").map((stream) => `the stream ${stream}`)].flatMap((what): [string, string][] => what ? [[what, file]] : []);
-  const isLeft = ([file, ino, left, sum, mark]: string[]) => {
+  const which = (info: fs.BigIntStats) => `${info.dev}:${info.ino}`;
+  const isLeft = ([file, it, left, sum, mark]: string[]) => {
     const info = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-    if (String(info?.ino) !== ino || (left && left !== [info!.size, info!.mtimeNs, info!.ctimeNs, info!.mode & 0o200n ? 0 : 1].join("/"))) return false;
+    if (!info || which(info) !== it || (left && left !== [info.size, info.mtimeNs, info.ctimeNs, info.mode & 0o200n ? 0 : 1].join("/"))) return false;
     return (!sum || sum === createHash("sha256").update(readFileSync(file)).digest("hex"))
       && [...streams(file)].every(([stream, text]) => stream === "Zone.Identifier" && mark !== "-" && Buffer.from(mark, "base64").indexOf(text) === 0);
   };
   forPowerShell(t, ({ what, rows }) => {
-    const told: (string | bigint)[] = [], stopped = (at: number, code = 0) => `${[...told, ["stopped", at, code, Buffer.from("refused").toString("base64")].join("\t")].join("\r\n")}\r\n`;
+    const told: string[] = [], stopped = (at: number, code = 0) => `${[...told, ["stopped", at, code, Buffer.from("refused").toString("base64")].join("\t")].join("\r\n")}\r\n`;
     if (what === "extras") return [...extras(rows[0][0]), ["", ""]].map((told) => `${told.map((text) => [...text].map((letter) => letter.charCodeAt(0)).join(" ")).join("|")}\r\n`).join("");
-    if (what === "disks") told.push(...rows.map(() => "NTFS"));
+    if (what === "disk") told.push("NTFS");
     if (what === "make") {
-      const [[folder, ino], ...folders] = rows, places = [folder];
-      if (String(about(folder).ino) !== ino) return stopped(0);
+      const [[folder, it], ...folders] = rows, places = [folder];
+      if (which(about(folder)) !== it) return stopped(0);
       for (const [into, name] of folders) {
         const place = path.join(places[Number(into)], name);
         if (lstatSync(place, { throwIfNoEntry: false })) {
@@ -254,22 +268,30 @@ export function asOnWindows(t: TestContext, kept = (_file: string): string | und
         }
         mkdirSync(place);
         places.push(place);
-        told.push(about(place).ino);
+        told.push(which(about(place)));
       }
     }
     if (what === "name") {
-      const [file, ino, to] = rows[0];
-      if (String(about(file).ino) !== ino) return stopped(0);
+      const [file, it, to] = rows[0];
+      if (which(about(file)) !== it) return stopped(0);
       if (lstatSync(to, { throwIfNoEntry: false })) return stopped(0, 183);
       renameSync(file, to);
     }
     if (what === "remove") {
       const other = rows.findIndex((row) => !isLeft(row));
       if (other >= 0) return stopped(other);
+      const seen = rows.map(([file]) => [...streams(file).keys()].join());
       for (const [at, [file]] of [...rows.entries()].reverse()) {
-        if (!lstatSync(file).isDirectory()) unlinkSync(file);
-        else if ((readdirSync(file) as string[]).length) return stopped(at, 145);
-        else rmdirSync(file);
+        const folder = lstatSync(file).isDirectory();
+        if (folder && (readdirSync(file) as string[]).length) return stopped(at, 145);
+        try {
+          going(file);
+        } catch {
+          return stopped(at, 234);
+        }
+        if ([...streams(file).keys()].join() !== seen[at]) return stopped(at);
+        if (folder) rmdirSync(file);
+        else unlinkSync(file);
       }
     }
     return `${[...told, "done"].join("\r\n")}\r\n`;
@@ -277,9 +299,14 @@ export function asOnWindows(t: TestContext, kept = (_file: string): string | und
 }
 
 // Packdeck names what it writes in a copy from the folder that is the current one by then, so a stand-in that waits for one entry
-// looks at the whole path. On Linux the hidden entry is a closed folder and the copy is in it, under a name nobody can find out.
-export const isHidden = (file: string) => path.basename(path.resolve(file)).startsWith(".packdeck-move-");
-export const isCopy = (file: string) => process.platform === "linux" ? isHidden(path.dirname(path.resolve(file))) : isHidden(file);
+// looks at the whole path. On Windows the copy is hidden beside its place. On Linux it is in a closed folder, under a name nobody
+// can find out, and the closed folder is in one beside that place where Packdeck leaves all of them, empty.
+const ALL = ".packdeck-move";
+export const isHidden = (file: string) => {
+  const at = path.resolve(file);
+  return process.platform === "linux" ? path.basename(path.dirname(at)) === ALL : path.basename(at).startsWith(`${ALL}-`);
+};
+export const isCopy = (file: string) => isHidden(process.platform === "linux" ? path.dirname(path.resolve(file)) : file);
 
 // Runs something as soon as Packdeck has made what is hidden beside a place, and tells which entry that is.
 export function whenHidden(t: TestContext, to: string, run: (shown: string) => void): void {
@@ -287,10 +314,43 @@ export function whenHidden(t: TestContext, to: string, run: (shown: string) => v
   const { mkdirSync } = fs;
   t.mock.method(fs, "mkdirSync", (file: string, options?: fs.MakeDirectoryOptions) => {
     const first = mkdirSync(file, options), at = path.resolve(file);
-    if (isHidden(file) && path.dirname(at) === path.dirname(to)) run(at);
+    if (isHidden(file) && path.dirname(path.dirname(at)) === path.dirname(to)) run(at);
     return first;
   });
 }
+
+const isEmpty = (folder: string) => {
+  try {
+    return (fs.lstatSync(folder).mode & 0o777) === 0o700 && !fs.readdirSync(folder).length;
+  } catch {
+    return false;
+  }
+};
+
+// Everything beside a place and that itself, from the folder both are in, but for the empty folders Packdeck leaves on Linux.
+export function beside(place: string): string[] {
+  const folder = path.dirname(place);
+  if (!fs.existsSync(folder)) return [];
+  return fs.readdirSync(folder).flatMap((name) => {
+    const at = path.join(folder, name);
+    return name === ALL && fs.lstatSync(at).isDirectory() ? fs.readdirSync(at).filter((one) => !isEmpty(path.join(at, one))).map((one) => path.join(name, one)) : [name];
+  });
+}
+
+// What Packdeck says of a move that failed, without the empty folders it left, which have to be there.
+export function reason(message: string): string {
+  return message.replace(/\.? Packdeck left (an empty folder|empty folders) at (.+?)(\.?)$/, (_, many: string, at: string, end: string) => {
+    const folders = at.split(" and ");
+    assert.deepEqual([folders.length > 1, folders.filter((folder) => !isHidden(folder) || !isEmpty(folder))], [many === "empty folders", []]);
+    return end;
+  });
+}
+
+// Which entry stands at a place and when it last changed, with all that stands there.
+export const exactly = (file: string): unknown => {
+  const { ino, birthtimeNs, ctimeNs } = fs.lstatSync(file, { bigint: true });
+  return [ino, birthtimeNs, ctimeNs, stand(file)];
+};
 
 // All that stands at a place, with its modes and times and as much of it as can be read.
 export const stand = (file: string): unknown => {

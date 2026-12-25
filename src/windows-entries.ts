@@ -25,11 +25,12 @@ export class WindowsEntryError extends Error {
 
 export const ALREADY_EXISTS = 183;
 
-// An entry as Packdeck left it: its number, unless it is a folder that is still being filled what Windows told about it, for a
-// file the digest of its text, and the mark that it came from the web.
+// An entry as Packdeck left it: which one it is, unless it is a folder that is still being filled what Windows told about it, for
+// a file the digest of its text, and the mark that it came from the web. An entry goes by the numbers of its volume and of its
+// own on it, "volume:number", since other volumes use the same number.
 export interface LeftEntry {
   file: string;
-  ino: bigint;
+  which: string;
   left?: { size: bigint; mtimeNs: bigint; ctimeNs: bigint; readOnly: boolean };
   sum?: string;
   mark?: Buffer;
@@ -40,7 +41,7 @@ export interface LeftEntry {
 const text = (value: string | Buffer) => Buffer.from(value as string).toString("base64");
 const place = (file: string) => text(path.toNamespacedPath(file));
 
-function ask(what: string, rows: (string | number | bigint)[][]): string[] {
+function ask(what: string, rows: (string | number)[][]): string[] {
   const { error, stdout } = runPowerShell(SCRIPT, { input: [[text(ENTRIES)], [what], ...rows].map((row) => row.join("\t")).join("\n"), timeout: 600_000 });
   const told = (stdout ?? "").trimEnd().split(/\r?\n/), [end, at, code, why] = told.pop()!.split("\t");
   if (end === "done") return told;
@@ -49,23 +50,23 @@ function ask(what: string, rows: (string | number | bigint)[][]): string[] {
   throw error ?? new Error("PowerShell did not answer");
 }
 
-// The kind of disk each folder is on, such as NTFS.
-export const diskKinds = (folders: string[]): string[] => ask("disks", folders.map((folder) => [place(folder)]));
+// The kind of disk a folder is on, such as NTFS. There it also tries out in the folder whether Windows calls a removal off again.
+export const diskKind = (folder: string): string => ask("disk", [[place(folder)]])[0];
 
 // Makes folders, each in the one its row names, where 0 is the folder there already and 1 the first new one. It makes all of
-// them or none, and returns their numbers.
-export function makeFolders(folder: string, ino: bigint, made: { into: number; name: string }[]): bigint[] {
-  return ask("make", [[place(folder), ino], ...made.map(({ into, name }) => [into, text(name)])]).map(BigInt);
+// them or none, and returns which ones they are.
+export function makeFolders(folder: string, which: string, made: { into: number; name: string }[]): string[] {
+  return ask("make", [[place(folder), which], ...made.map(({ into, name }) => [into, text(name)])]);
 }
 
 // Gives an entry a new path on its disk where nothing is yet.
-export function giveName(file: string, ino: bigint, to: string): void {
-  ask("name", [[place(file), ino, place(to)]]);
+export function giveName(file: string, which: string, to: string): void {
+  ask("name", [[place(file), which, place(to)]]);
 }
 
 // Removes the entries of a folder, each folder ahead of what is in it, or none when one of them is not as it was left.
 export function removeEntries(entries: LeftEntry[]): void {
-  ask("remove", entries.map(({ file, ino, left, sum, mark }) => [place(file), ino, left ? [left.size, left.mtimeNs, left.ctimeNs, left.readOnly ? 1 : 0].join("/") : "", sum ?? "", mark ? mark.toString("base64") : "-"]));
+  ask("remove", entries.map(({ file, which, left, sum, mark }) => [place(file), which, left ? [left.size, left.mtimeNs, left.ctimeNs, left.readOnly ? 1 : 0].join("/") : "", sum ?? "", mark ? mark.toString("base64") : "-"]));
 }
 
 // The C# comes with the rest of the input, since a command line on Windows has no room for it.
@@ -122,7 +123,8 @@ public static class PackdeckEntries {
   }
 
   static byte[] About(SafeFileHandle entry) {
-    // BY_HANDLE_FILE_INFORMATION holds the size at byte 32 and the number of the entry at byte 44, the higher half first.
+    // BY_HANDLE_FILE_INFORMATION holds the number of the volume at byte 28, and with the higher half first the size at byte 32 and
+    // the number of the entry at byte 44.
     byte[] info = new byte[52];
     Check(GetFileInformationByHandle(entry, info));
     return info;
@@ -134,7 +136,7 @@ public static class PackdeckEntries {
     return info;
   }
   static long Joined(byte[] info, int start) { return (long)BitConverter.ToUInt32(info, start) << 32 | BitConverter.ToUInt32(info, start + 4); }
-  static long NumberOf(SafeFileHandle entry) { return Joined(About(entry), 44); }
+  static string Which(byte[] about) { return BitConverter.ToUInt32(about, 28) + ":" + Joined(about, 44); }
 
   static SafeFileHandle Make(SafeFileHandle folder, string name) {
     Name text = new Name();
@@ -160,6 +162,24 @@ public static class PackdeckEntries {
     // also while a virus scanner still reads it. Some disks know only the older FileDispositionInfo.
     if (SetFileInformationByHandle(entry, 21, BitConverter.GetBytes(gone ? 3 : 0), 4)) return;
     Check(SetFileInformationByHandle(entry, 4, BitConverter.GetBytes(gone), 1));
+  }
+
+  static void CallOff(SafeFileHandle entry) {
+    Dispose(entry, false);
+    // FILE_STANDARD_INFO tells at byte 20 whether the entry is about to go.
+    byte[] info = new byte[24];
+    Check(GetFileInformationByHandleEx(entry, 1, info, info.Length));
+    if (info[20] != 0) throw new IOException("Windows does not call a removal off there");
+  }
+
+  // Removes an entry, unless it has other streams by now than those told of. Nobody can open it to give it one once it is about
+  // to go, and it goes when its handle closes, so whatever keeps Packdeck from looking calls that off first.
+  static void Discard(SafeFileHandle entry, string streams) {
+    Dispose(entry, true);
+    bool same = false;
+    try { same = StreamsOf(entry) == streams; } finally { if (!same) CallOff(entry); }
+    Confirm(same);
+    entry.Dispose();
   }
 
   static void SetAttributes(SafeFileHandle entry, uint attributes) {
@@ -199,7 +219,7 @@ public static class PackdeckEntries {
   // Whether an entry is as Packdeck left it, whose handle keeps everybody from writing to it, moving it and removing it.
   static bool IsLeft(SafeFileHandle entry, string[] row) {
     byte[] about = About(entry), basic = Basic(entry);
-    if (Joined(about, 44) != long.Parse(row[1])) return false;
+    if (Which(about) != row[1]) return false;
     long size = (basic[32] & 0x10) == 0 ? Joined(about, 32) : 0;
     if (row[2] != "" && row[2] != string.Join("/", size, Time(basic, 16), Time(basic, 24), basic[32] & ReadOnly)) return false;
     if (row[3] == "") return true;
@@ -226,17 +246,12 @@ public static class PackdeckEntries {
       uint attributes = BitConverter.ToUInt32(Basic(entries[at]), 32);
       if ((attributes & ReadOnly) != 0) SetAttributes(entries[at], attributes & ~ReadOnly);
       try {
-        // It refuses a folder that is not empty. From here on nobody can open the entry to give it another stream.
-        Dispose(entries[at], true);
-        if (StreamsOf(entries[at]) != streams[at]) {
-          Dispose(entries[at], false);
-          Confirm(false);
-        }
+        // It refuses a folder that is not empty.
+        Discard(entries[at], streams[at]);
       } catch {
         if ((attributes & ReadOnly) != 0) SetAttributes(entries[at], attributes);
         throw;
       }
-      entries[at].Dispose();
     }
   }
 
@@ -244,21 +259,18 @@ public static class PackdeckEntries {
     List<SafeFileHandle> folders = new List<SafeFileHandle>();
     try {
       folders.Add(Open(Text(rows[0][0]), Read, 3));
-      Confirm(NumberOf(folders[0]) == long.Parse(rows[0][1]));
+      Confirm(Which(About(folders[0])) == rows[0][1]);
       for (at = 1; at < rows.Length; at++) folders.Add(Make(folders[int.Parse(rows[at][0])], Text(rows[at][1])));
-      foreach (SafeFileHandle folder in folders.GetRange(1, folders.Count - 1)) Console.WriteLine(NumberOf(folder));
+      foreach (SafeFileHandle folder in folders.GetRange(1, folders.Count - 1)) Console.WriteLine(Which(About(folder)));
     } catch {
-      for (int made = folders.Count - 1; made > 0; made--) {
-        Dispose(folders[made], true);
-        folders[made].Dispose();
-      }
+      for (int made = folders.Count - 1; made > 0; made--) Discard(folders[made], "");
       throw;
     }
   }
 
   static void GiveName(string[] row) {
     SafeFileHandle entry = Open(Text(row[0]), Delete, 7);
-    Confirm(NumberOf(entry) == long.Parse(row[1]));
+    Confirm(Which(About(entry)) == row[1]);
     // FILE_RENAME_INFO, whose first field says to replace nothing.
     byte[] name = Encoding.Unicode.GetBytes(Text(row[2])), info = new byte[IntPtr.Size * 2 + 4 + name.Length + 2];
     BitConverter.GetBytes(name.Length).CopyTo(info, IntPtr.Size * 2);
@@ -266,9 +278,16 @@ public static class PackdeckEntries {
     Check(SetFileInformationByHandle(entry, 3, info, info.Length));
   }
 
-  static void TellDisk(string folder) {
+  static void TellDisk(string path) {
     StringBuilder kind = new StringBuilder(64);
-    Check(GetVolumeInformationByHandleW(Open(folder, 0x80, 7), IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, kind, kind.Capacity));
+    SafeFileHandle folder = Open(path, Read, 7);
+    Check(GetVolumeInformationByHandleW(folder, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, kind, kind.Capacity));
+    if (kind.ToString() == "NTFS") {
+      SafeFileHandle trial = Make(folder, ".packdeck-move-" + Guid.NewGuid());
+      Dispose(trial, true);
+      CallOff(trial);
+      Discard(trial, "");
+    }
     Console.WriteLine(kind);
   }
 
@@ -278,7 +297,7 @@ public static class PackdeckEntries {
     string[][] rows = new string[lines.Length - 1][];
     for (int i = 1; i < lines.Length; i++) rows[i - 1] = lines[i].Split('\\t');
     try {
-      if (lines[0] == "disks") foreach (string[] row in rows) TellDisk(Text(row[0]));
+      if (lines[0] == "disk") TellDisk(Text(rows[0][0]));
       if (lines[0] == "make") MakeAll(rows);
       if (lines[0] == "name") GiveName(rows[0]);
       if (lines[0] == "remove") Remove(rows);

@@ -12,7 +12,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { loadQuarantine } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { asOnWindows, changeTimes, clearBeside, ignoresCase, isCopy, lookAlikes, moveTest, onAnotherDisk, openAll, stand, whenHidden, withChangeTime } from "./two-disks.ts";
+import { asOnWindows, beside, clearBeside, exactly, ignoresCase, isCopy, isHidden, lookAlikes, moveTest, onAnotherDisk, openAll, reason, stand, whenHidden, withoutChangeTime } from "./two-disks.ts";
 
 // Packdeck protects its copy on Windows in another way than on Linux, so what goes by that is tried in both.
 const windows = process.platform === "win32", systems = windows ? [""] : ["", " on Windows"];
@@ -287,17 +287,16 @@ for (const { system, entry } of [...systems.map((system) => ({ system, entry: ""
 // never overwritten or removed", on a disk that fills part way through a file, also where only its content tells that a file
 // was rewritten.
 const refusedBy = "ENOSPC: refused by the disk";
-for (const { disk, system, changed } of [...systems.map((system) => ({ disk: "", system, changed: undefined })), ...changeTimes.map((each) => ({ ...each, system: windows ? "" : " on Windows" }))]) moveTest(`nothing stays of a skill switched off${system}${disk} when that disk fills part way through a file, but for a file somebody rewrote there meanwhile`, (t) => {
+for (const { system, back } of [...systems.map((system) => ({ system, back: "" })), ...(windows ? [] : [{ system: " on Windows", back: " and set the time of its last change back" }])]) moveTest(`nothing stays of a skill switched off${system} when that disk fills part way through a file, but for a file somebody rewrote there meanwhile${back}`, (t) => {
   const { homes, engine, disabled, off, skill, skillRoot } = setup(t, "cursor");
   const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog");
   skill(from, "changelog");
   // Whole milliseconds, so that the time somebody sets back is the same.
   for (const file of whole) fs.utimesSync(path.join(from, file), new Date("2026-08-01T10:00:00Z"), new Date("2026-08-01T10:00:00Z"));
   engine.scan();
-  if (changed) withChangeTime(t, disabled, changed);
+  if (back) withoutChangeTime(t, disabled);
   if (system) asOnWindows(t);
   const { readdirSync, writeSync } = fs;
-  const copies = () => fs.existsSync(path.dirname(to)) ? fs.readdirSync(path.dirname(to)) : [];
   let parts = 0, full = true, rewrite = "", theirs = "", failed = false;
   t.mock.method(fs, "writeSync", (handle: number, part: Buffer, done: number) => {
     if (!full || parts++ === 0) return writeSync(handle, part, done);
@@ -315,8 +314,8 @@ for (const { disk, system, changed } of [...systems.map((system) => ({ disk: "",
     }
     return readdirSync(folder, options);
   });
-  assert.throws(off, { message: refusedBy });
-  assert.deepEqual([parts, under(from), copies(), loadQuarantine(homes.packdeck)], [3, whole, [], []]);
+  assert.throws(off, (error: Error) => { assert.equal(reason(error.message), refusedBy); return true; });
+  assert.deepEqual([parts, under(from), beside(to), loadQuarantine(homes.packdeck)], [3, whole, [], []]);
 
   // The first file is whole by then and the second one is not.
   const kept: string[] = [];
@@ -324,7 +323,7 @@ for (const { disk, system, changed } of [...systems.map((system) => ({ disk: "",
     [parts, rewrite, failed] = [0, path.normalize(file), false];
     let message = "";
     assert.throws(off, (error: Error) => { message = error.message; return true; });
-    const [left, ...others] = copies().filter((name) => !kept.includes(name));
+    const [left, ...others] = beside(to).filter((name) => !kept.includes(name));
     assert.equal(message, `${refusedBy}. Packdeck could not clean up its copy of changelog. Check ${theirs}.`);
     assert.match(fs.readFileSync(theirs, "utf8"), file === "SKILL.md" ? /^x{5}$/ : /^x{6,}$/);
     assert.deepEqual([others, under(from), loadQuarantine(homes.packdeck)], [[], whole, []]);
@@ -333,7 +332,7 @@ for (const { disk, system, changed } of [...systems.map((system) => ({ disk: "",
 
   full = false;
   off();
-  assert.deepEqual([fs.existsSync(from), under(to), copies().sort()], [false, whole, [...kept, "changelog"].sort()]);
+  assert.deepEqual([fs.existsSync(from), under(to), beside(to).sort()], [false, whole, [...kept, "changelog"].sort()]);
 });
 
 // Intent: the ruling that Packdeck protects replacements in its hidden copy, for the folder it is about to write in. Bounded check
@@ -341,27 +340,33 @@ for (const { disk, system, changed } of [...systems.map((system) => ({ disk: "",
 // a folder for that, somebody puts a folder that looks just like it in its place, which stays exactly as it is.
 for (const system of systems) moveTest(`a folder somebody puts where Packdeck is about to write the copy of a skill switched off${system} stays as it is, and a later try works`, (t) => {
   const { homes, engine, disabled, off, skill, skillRoot } = setup(t, "cursor");
-  const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog"), beside = path.dirname(to);
+  const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog"), parked = path.dirname(to);
   skill(from, "changelog");
   engine.scan();
   if (system) asOnWindows(t);
-  // A time on the millisecond, since the way back on rounds others.
-  for (const file of ["", ...(fs.readdirSync(from, { recursive: true }) as string[])].sort().reverse()) fs.utimesSync(path.join(from, file), new Date(2026, 2, 1), new Date(2026, 2, 1));
-  const original = stand(from), somebody = lookAlikes(t, beside, stand);
+  // The way back on keeps no times.
+  const date = () => { for (const file of ["", ...(fs.readdirSync(from, { recursive: true }) as string[])].sort().reverse()) fs.utimesSync(path.join(from, file), new Date(2026, 2, 1), new Date(2026, 2, 1)); };
+  date();
+  const original = stand(from), somebody = lookAlikes(t, parked, exactly);
   let round = 0;
   for (let last = false; !last; round += 1) {
-    fs.mkdirSync(beside, { recursive: true });
+    fs.mkdirSync(parked, { recursive: true });
     let message = "";
     const { reached, theirs, put } = somebody.during(round, () => { try { off(); } catch (error) { ({ message } = error as Error); } });
     last = !reached;
-    if (theirs) {
-      assert.ok(message.includes(theirs), `step ${round}: ${message}`);
-      assert.deepEqual([stand(theirs), stand(from), loadQuarantine(homes.packdeck)], [put, original, []], `step ${round}: ${message}`);
-      for (const at of [to, path.join(`${beside}-moved`, "any")]) if (fs.existsSync(path.dirname(at))) clearBeside(at);
-      fs.rmSync(`${beside}-moved`, { recursive: true, force: true });
+    // The hidden folder on Linux is opened only once the copy is at its place.
+    const done = !theirs || (process.platform === "linux" && isHidden(theirs) && message === "");
+    if (theirs) assert.deepEqual([exactly(theirs), done || message.includes(theirs)], [put, true], `step ${round}: ${message}`);
+    if (!done) {
+      assert.deepEqual([stand(from), loadQuarantine(homes.packdeck)], [original, []], `step ${round}: ${message}`);
+      for (const at of [to, path.join(`${parked}-moved`, "any")]) if (fs.existsSync(path.dirname(at))) clearBeside(at);
+      fs.rmSync(`${parked}-moved`, { recursive: true, force: true });
     } else {
-      assert.deepEqual([message, stand(to), fs.existsSync(from), fs.readdirSync(beside)], ["", original, false, ["changelog"]], `step ${round}`);
-      if (!last) engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: true });
+      assert.deepEqual([message, stand(to), fs.existsSync(from), theirs || beside(to)], ["", original, false, theirs || ["changelog"]], `step ${round}`);
+      if (last) continue;
+      engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: true });
+      date();
+      clearBeside(to);
     }
   }
   // Going into the folder of each of the three files and writing it are steps of their own.
@@ -400,9 +405,9 @@ for (const { what, systems, at, happen, says } of losses) for (const system of s
   whenHidden(t, place, (made) => { if (hidden) return; hidden = made; if (!at) meet(); });
   t.mock.method(fs, "chmodSync", (file: string, mode: fs.Mode) => { const whole = path.resolve(file); chmodSync(file, mode); if (at === "chmodSync" && !theirs && whole === inCopy(hidden, "templates")) meet(); });
   t.mock.method(fs, "renameSync", (from: string, to: string) => { if (at === "last" && !theirs && path.resolve(to) === place && path.dirname(path.resolve(from)) === hidden) meet(); renameSync(from, to); });
-  const { effects } = engine.allPacksOff(), [found] = path.relative(parked, theirs).split(path.sep), others = fs.readdirSync(parked).filter((name) => name !== `${path.basename(hidden)}-moved`);
-  assert.deepEqual(effects.filter((line) => names.some((name) => line.startsWith(`${name} `))), [`changelog stays on for Cursor: ${says(hidden, place)}.`]);
-  assert.deepEqual([under(path.join(skills, "changelog")), fs.readdirSync(skills), others.sort(), under(path.join(parked, "release-notes"))], [whole, ["changelog"], [...(found.endsWith("-moved") ? [] : [found]), "release-notes"].sort(), whole]);
+  const { effects } = engine.allPacksOff(), others = beside(place).filter((name) => ![theirs, `${hidden}-moved`].some((left) => `${left}${path.sep}`.startsWith(path.join(parked, name, path.sep))));
+  assert.deepEqual(effects.filter((line) => names.some((name) => line.startsWith(`${name} `))).map(reason), [`changelog stays on for Cursor: ${says(hidden, place)}.`]);
+  assert.deepEqual([under(path.join(skills, "changelog")), fs.readdirSync(skills), others, under(path.join(parked, "release-notes"))], [whole, ["changelog"], ["release-notes"], whole]);
   assert.deepEqual([stand(theirs), loadQuarantine(homes.packdeck).map((entry) => entry.name)], [kept, ["release-notes"]]);
   openAll(parked);
   for (const name of fs.readdirSync(parked)) if (name !== "release-notes") fs.rmSync(path.join(parked, name), { recursive: true });

@@ -11,7 +11,7 @@ import { spellOut } from "./resolve-links.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { cliCodeOf, loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine, type CliErrorCode } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord, SkillRoot } from "./types.ts";
-import { ALREADY_EXISTS, diskKinds, giveName, makeFolders, removeEntries, runPowerShell, WindowsEntryError } from "./windows-entries.ts";
+import { ALREADY_EXISTS, diskKind, giveName, makeFolders, removeEntries, runPowerShell, WindowsEntryError } from "./windows-entries.ts";
 import { exclusiveOwner, quarantineOwnerAgent, type RestoreRun } from "./restore-plan.ts";
 
 // Directory times and link counts change when a sibling is switched. Keep identity, not contents, for
@@ -55,16 +55,20 @@ export function switchRoutes(initial?: string) {
   return { observe, replaced, confirm };
 }
 
-function undoOrReport(cause: unknown, remaining: string | (() => string), undo: () => void): never {
+// stays tells what is left even when the undo went well.
+function undoOrReport(cause: unknown, remaining: string | (() => string), undo: () => void, stays = () => ""): never {
   try {
     undo();
   } catch (failure) {
     const said = cause instanceof Error ? cause.message : String(cause);
     const why = typeof remaining === "string" && failure instanceof PackdeckError && !failure.message.includes(said) ? ` ${failure.message}` : "";
-    const message = `${said}. ${typeof remaining === "string" ? remaining : remaining()}${why}`;
+    const more = stays(), message = `${said}. ${typeof remaining === "string" ? remaining : remaining()}${why}${more && ` ${more}.`}`;
     // What stays of the copy of one skill is no reason to stop the switch of the others, whose report ends each reason itself.
     throw cause instanceof SkillStaysOnError ? new SkillStaysOnError(message.replace(/\.$/, "")) : new AggregateError([cause, failure], message, { cause });
   }
+  const more = stays();
+  if (more && cause instanceof SkillStaysOnError) throw new SkillStaysOnError(...cause.reasons, more);
+  if (more && cause instanceof Error) cause.message += `. ${more}`;
   throw cause;
 }
 
@@ -190,23 +194,29 @@ const inFolder = (file: string) => `./${path.basename(file)}`;
 type Inside = <T>(folder: string, step: () => T) => T;
 
 // The kinds of disk where Packdeck can tell what is its own. Linux reports every change of a name on these, and on a network
-// disk, or one that a program provides, none that is made on another computer or by that program.
+// disk, or one that a program provides, none that is made on another computer or by that program. FAT and exFAT keep no access
+// rights there. On Windows only NTFS keeps the number of an entry its own: Microsoft says that a number on ReFS can stand for
+// two, and that one on FAT goes by where the name of the entry is.
 const LINUX_DISKS = new Set(Object.values({
   ext: 0xef53, btrfs: 0x9123683e, xfs: 0x58465342, f2fs: 0xf2f52010, zfs: 0x2fc12fc1, bcachefs: 0xca451a4e, tmpfs: 0x01021994,
-  overlay: 0x794c7630, vfat: 0x4d44, exfat: 0x2011bab0, ntfs3: 0x7366746e,
+  overlay: 0x794c7630, ntfs3: 0x7366746e,
 }));
-const WINDOWS_DISKS = new Set(["NTFS", "ReFS", "FAT", "FAT32", "exFAT"]);
 
 type Refuse = (why: string) => Error;
+const OPEN_TO_OTHERS = "others could look into a closed folder there";
 
 // macOS joins its reports about one name, so there Packdeck can tell on no disk. checkWriteRoute, which comes first, lets no
 // drive letter through that stands for a network disk.
 function confirmDisk(folder: string, refuse: Refuse): void {
   let known = false;
-  if (process.platform === "linux") known = LINUX_DISKS.has(fs.statfsSync(folder).type);
+  if (process.platform === "linux") {
+    // Nothing is closed to an administrator.
+    if (process.getuid!() === 0) throw refuse(OPEN_TO_OTHERS);
+    known = LINUX_DISKS.has(fs.statfsSync(folder).type);
+  }
   else if (process.platform === "win32" && !folder.startsWith("\\\\")) {
     try {
-      known = WINDOWS_DISKS.has(diskKinds([folder])[0]);
+      known = diskKind(folder) === "NTFS";
     } catch (error) {
       throw refuse((error as Error).message);
     }
@@ -237,12 +247,12 @@ Atomics.store(turn, 0, 1);
 Atomics.notify(turn, 0);
 Atomics.wait(turn, 0, 1);`;
 
-// Takes what is in the queue of a watch: the name of each entry made, moved or removed in the folder, "" for the folder itself,
-// and only null when a report was lost. Each report there is four numbers of four bytes, of which the second tells what happened
-// and the last how long the name after them is, which zeros fill up. A folder where others change something all the time can fill
-// the queue as fast as it is read, so 64 reads without an end count as a lost report. Unless somebody raised its limit, a full
-// queue takes five at most.
-const IN_MODIFY = 0x2, IN_ATTRIB = 0x4, IN_Q_OVERFLOW = 0x4000;
+// Takes what is in the queue of a watch: the name of each entry in the folder that was made, changed, moved or removed, "" for
+// the folder itself, and only null when a report was lost. Each report there is four numbers of four bytes, of which the second
+// tells what happened and the last how long the name after them is, which zeros fill up. A folder where others change something
+// all the time can fill the queue as fast as it is read, so 64 reads without an end count as a lost report. Unless somebody
+// raised its limit, a full queue takes five at most.
+const IN_Q_OVERFLOW = 0x4000;
 function takeQueued(queue: number): (string | null)[] {
   const reports: string[] = [];
   for (let reads = 0; reads < 64; reads += 1) {
@@ -254,9 +264,9 @@ function takeQueued(queue: number): (string | null)[] {
       throw error;
     }
     for (let at = 0; at < size;) {
-      const what = block.readUInt32LE(at + 4), name = at + 16, end = name + block.readUInt32LE(at + 12);
-      if (what & IN_Q_OVERFLOW) return [null];
-      if (!(what & (IN_MODIFY | IN_ATTRIB))) reports.push(block.toString("utf8", name, end).replace(/\0+$/, ""));
+      const name = at + 16, end = name + block.readUInt32LE(at + 12);
+      if (block.readUInt32LE(at + 4) & IN_Q_OVERFLOW) return [null];
+      reports.push(block.toString("utf8", name, end).replace(/\0+$/, ""));
       at = end;
     }
   }
@@ -281,73 +291,96 @@ function watchHere(refuse: Refuse): { reports: () => (string | null)[]; end: () 
 
 // A folder of Packdeck's own on Linux, which has no call that changes or removes an entry by anything but its name. This one
 // can be entered but neither listed nor watched, so nobody finds out the random name Packdeck gives to what it makes in it, and
-// under that name nobody has anything else, wherever somebody moves the folder. Of the folder itself the reports of what
-// happens beside it tell that Packdeck made it, and that it was the one Packdeck removed. Linux removes no folder with
-// something in it.
+// under that name nobody has anything else, wherever somebody moves the folder. The name of the folder itself anybody can find
+// out, and put another folder there at any instant. So Packdeck never removes it: it stays, open and empty, in one that is there
+// for all of them. The reports of what happens beside it tell that Packdeck made it, and that nobody has opened it since, not
+// even for an instant. What Packdeck does in it brings no such report.
 function closedFolder(folder: string, refuse: Refuse, known = entityIdentity(folder)) {
-  const file = hiddenIn(folder), name = inFolder(file), own: Own = new Map();
-  let watch: ReturnType<typeof watchHere> | undefined, there = false;
+  const all = path.join(folder, ".packdeck-move"), file = path.join(all, randomUUID());
+  let watch: ReturnType<typeof watchHere> | undefined, made: string | null = null;
+  // Not there yet, still closed, or by now open and empty. Of anything else Packdeck keeps its hands off.
+  let state: "none" | "closed" | "open" | "unsure" = "none";
+  const reported = () => watch!.reports().filter((report) => report === null || report === path.basename(file));
   const isOneChange = () => {
-    const about = watch!.reports().filter((report) => report === null || report === path.basename(file));
-    return about.length === 1 && about[0] !== null;
+    const told = reported();
+    return told.length === 1 && told[0] !== null && entityIdentity(file) === made;
   };
-  const confirm = () => void confirmMade(file, own);
+  const confirm = () => {
+    if (state === "closed" && reported().length) state = "unsure";
+    if (state !== "closed" || entityIdentity(file) !== made) throw lost(file);
+  };
   // Packdeck writes in the folder itself only from here.
   const enter = <T>(step: () => T): T => {
-    const { mode } = confirmMade(file, own);
+    confirm();
     try {
-      return within(file, own.get(file)!.made, step);
+      return within(file, made, step);
     } finally {
-      // Once somebody opened it, others can find what is in it, and an undo leaves it all.
-      const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
-      if (info?.mode === mode) note(own, file, info);
-      confirmMade(file, own);
+      confirm();
     }
   };
   return {
     file,
     confirm,
     enter,
-    make: () => {
+    stays: () => state === "open",
+    // links tells whether this disk has to give a file a second name, as Packdeck does to put a single file at its place.
+    make: (links: boolean) => {
       within(folder, known, () => {
+        // The finished copy goes here in the end, when it is too late to find out that nobody may write here.
+        fs.accessSync(".", fs.constants.W_OK | fs.constants.X_OK);
+        try {
+          fs.mkdirSync(inFolder(all));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+      });
+      const info = fs.lstatSync(all, { bigint: true, throwIfNoEntry: false });
+      if (!info?.isDirectory() || info.dev !== fs.lstatSync(folder, { bigint: true }).dev) throw taken(all);
+      within(all, identityOf(info), () => {
         watch = watchHere(refuse);
         // Somebody who changes something there all the time could hide what happens to this folder.
         if (watch.reports().includes(null)) throw refuse("more changes there than it can follow");
-        fs.mkdirSync(name, { mode: 0o300 });
-        there = true;
-        const info = fs.lstatSync(name, { bigint: true, throwIfNoEntry: false });
-        if (!isOneChange() || !info) throw lost(file);
-        note(own, file, info);
+        fs.mkdirSync(inFolder(file), { mode: 0o300 });
+        state = "unsure";
+        made = entityIdentity(inFolder(file));
+        if (made && isOneChange()) state = "closed";
       });
-      // Some disks keep no access rights, and nothing is closed to an administrator.
+      confirm();
+      let listed = true;
       try {
         enter(() => fs.readdirSync("."));
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "EACCES") return;
-        throw error;
+        if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
+        listed = false;
       }
-      throw refuse("others could look into a closed folder there");
-    },
-    remove: () => {
-      if (!there) return;
-      within(folder, known, () => {
-        watch!.reports();
-        if (!own.has(file) || entityIdentity(name) !== own.get(file)!.made) throw lost(file);
+      // Some disks keep no access rights.
+      if (listed) throw refuse(OPEN_TO_OTHERS);
+      if (links) enter(() => {
+        const first = `./${randomUUID()}`, second = `./${randomUUID()}`;
+        fs.closeSync(fs.openSync(first, "wx"));
         try {
-          fs.rmdirSync(name);
-        } catch {
-          throw lost(file);
+          fs.linkSync(first, second);
+          fs.unlinkSync(second);
+        } catch (error) {
+          throw refuse(`a file cannot get a second name there, ${(error as NodeJS.ErrnoException).code}`);
+        } finally {
+          fs.unlinkSync(first);
         }
-        there = false;
-        if (isOneChange()) return;
-        // Somebody put an empty folder there in that instant, and gets one back.
-        fs.mkdirSync(name);
-        throw lost(file);
       });
     },
-    // Lets the person look into what stays.
-    show: () => {
-      if (there && own.has(file) && entityIdentity(file) === own.get(file)!.made) within(file, own.get(file)!.made, () => fs.chmodSync(".", 0o700));
+    // Lets the person look into the folder, unless somebody else did something to it. Returns whether nothing is left to check.
+    open: (): boolean => {
+      if (state === "closed") try {
+        confirm();
+        state = "unsure";
+        const empty = within(file, made, () => {
+          // Linux joins reports in a row that say the same, so one of a mode somebody set in the instant before is lost here.
+          fs.chmodSync(".", 0o700);
+          return !fs.readdirSync(".").length;
+        });
+        if (empty && isOneChange()) state = "open";
+      } catch {}
+      return state === "none" || state === "open";
     },
     end: () => watch?.end(),
   };
@@ -375,7 +408,8 @@ function confirmMade(file: string, own: Own): fs.BigIntStats {
   return info;
 }
 
-const numberOf = (made: string) => BigInt(made.split(":")[2]);
+// The volume and the number of an entry on Windows.
+const whichOf = (made: string) => made.slice(made.indexOf(":") + 1);
 
 // Removes a hidden copy, or nothing of it when anything in it is not as Packdeck left it. The entries go one by one and a
 // folder only while it is empty, so that what somebody puts in meanwhile stays too. at hears which one is next.
@@ -390,7 +424,7 @@ function removeMade(copy: string, own: Own, inside: Inside, at: (file: string) =
     try {
       return removeEntries(files.map((file) => {
         const { made, left, sum, mark } = own.get(file)!, [mode, size, mtimeNs, ctimeNs] = left?.split("/").map(BigInt) ?? [];
-        return { file, ino: numberOf(made!), left: left ? { size, mtimeNs, ctimeNs, readOnly: !(mode & 0o200n) } : undefined, sum, mark };
+        return { file, which: whichOf(made!), left: left ? { size, mtimeNs, ctimeNs, readOnly: !(mode & 0o200n) } : undefined, sum, mark };
       }));
     } catch (error) {
       at(error instanceof WindowsEntryError ? files[error.at] : copy);
@@ -533,8 +567,8 @@ function copyFolders(from: string, to: string, known: string | null, own: Own, i
   if (!known) throw lost(path.dirname(to));
   const rows = new Map(copies.map((copy, index) => [copy, index + 1]));
   try {
-    const made = makeFolders(path.dirname(to), numberOf(known), copies.map((copy) => ({ into: rows.get(path.dirname(copy)) ?? 0, name: path.basename(copy) })));
-    copies.forEach((copy, index) => own.set(copy, { made: known.replace(/[^:]+$/, String(made[index])) }));
+    const made = makeFolders(path.dirname(to), whichOf(known), copies.map((copy) => ({ into: rows.get(path.dirname(copy)) ?? 0, name: path.basename(copy) })));
+    copies.forEach((copy, index) => own.set(copy, { made: `dir:${made[index]}` }));
   } catch (error) {
     if (error instanceof WindowsEntryError && !error.at) throw lost(path.dirname(to));
     if (error instanceof WindowsEntryError && error.code === ALREADY_EXISTS) throw sameName(folders[error.at - 1]);
@@ -622,7 +656,7 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
   const own: Own = new Map(), known = entityIdentity(beside);
   const closed = windows ? undefined : closedFolder(beside, refuse, known), rooms = closed ? [closed] : [];
   const copy = closed ? path.join(closed.file, randomUUID()) : hiddenIn(beside);
-  let left = closed?.file ?? copy, recorded = false;
+  let left = closed?.file ?? copy, begun = false, recorded = false;
   let placed: string | null | undefined;
   const confirmClosed = () => {
     if (!closed) return;
@@ -641,19 +675,15 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
     confirmMade(copy, own);
     checkWriteRoute(copy);
   };
+  // Returns the hidden folders in which somebody did something, which the person has to check.
+  const openRooms = () => rooms.filter((room) => !room.open());
   // A copy that is no longer there although Packdeck made it went somewhere with somebody, so that one is named too.
   const removeCopy = () => {
-    if (!own.size && !fs.lstatSync(copy, { throwIfNoEntry: false })) return;
+    if (!begun || (!own.size && !fs.lstatSync(copy, { throwIfNoEntry: false }))) return;
     checkWriteRoute(copy);
     confirmClosed();
     removeMade(copy, own, inside, (file) => { left = file; });
     own.clear();
-  };
-  const removeRooms = () => {
-    for (const room of rooms) {
-      left = room.file;
-      room.remove();
-    }
   };
   try {
     confirm();
@@ -666,14 +696,13 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
       if (closed) {
         const trial = closedFolder(back, refuseBack);
         rooms.push(trial);
-        left = trial.file;
-        trial.make();
-        trial.remove();
+        trial.make(info.isFile());
+        if (!trial.open()) throw lost(trial.file);
       }
     }
     if (windows) confirmCarried(from);
-    left = closed?.file ?? copy;
-    closed?.make();
+    closed?.make(info.isFile());
+    begun = true;
     if (info.isDirectory()) {
       copyFolders(from, copy, known, own, inside);
       confirmCopy();
@@ -699,7 +728,7 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
     }
     inside(beside, () => {
       try {
-        if (windows) giveName(copy, numberOf(made!), to);
+        if (windows) giveName(copy, whichOf(made!), to);
         else if (info.isDirectory()) fs.renameSync(hidden, inFolder(to));
         // A rename would replace a file, and a second name replaces nothing.
         else fs.linkSync(hidden, inFolder(to));
@@ -716,7 +745,7 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
     else note(own, copy);
     if (readOnly) within(to, placed, () => fs.chmodSync(".", info.mode));
     removeCopy();
-    removeRooms();
+    openRooms();
     record.save();
     recorded = true;
     // The original goes next, so nothing may be missing from the copy by now, nor be new in the original, not even something
@@ -739,11 +768,18 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
         if (recorded) record.undo();
         try {
           removeCopy();
-          removeRooms();
         } catch (failure) {
-          for (const room of rooms) room.show();
+          openRooms();
           throw failure;
         }
+        const [other] = openRooms();
+        if (!other) return;
+        left = other.file;
+        throw lost(left);
+      },
+      () => {
+        const empty = rooms.filter((room) => room.stays()).map((room) => room.file);
+        return empty.length ? `Packdeck left ${empty.length > 1 ? "empty folders" : "an empty folder"} at ${empty.join(" and ")}` : "";
       },
     );
   } finally {
