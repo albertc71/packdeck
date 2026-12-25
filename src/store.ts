@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, readPlain, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillQuarantineRoots } from "./paths.ts";
+import { packParts } from "./plugin-parts.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, readHead, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, watchPluginCopy, withPluginWrites, writeDigest, writeNode } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
@@ -1073,23 +1074,32 @@ export function copyFilesProblem(id: string, state: Exclude<CopyFilesState, { ki
   return new PackdeckError(`${id} is missing files for ${state.missing.join(", ")} in the library, while other files remain in its files folder; Packdeck did not overwrite them`);
 }
 
-function samePlatformPath(a: string, b: string): boolean {
-  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+// Compares a recorded canonical folder path against an incoming canonical folder without blind whole-path
+// case folding (Windows directories under a case-sensitive parent stay distinct) and without following a
+// symlink that later replaced the recorded path.
+export function sameFolderIdentity(recorded: string, incoming: string): boolean {
+  if (recorded === incoming) return true;
+  if (process.platform === "win32") {
+    const recRoot = path.parse(recorded).root;
+    const incRoot = path.parse(incoming).root;
+    if (recRoot.toLowerCase() === incRoot.toLowerCase() && recorded.slice(recRoot.length) === incoming.slice(incRoot.length)) {
+      return true;
+    }
+  }
+  return sameFolderSpelledPlainly(incoming, recorded);
 }
 
 export function sameLocalSource(existing: PackRecord, localFolder: string): boolean {
   if (!path.isAbsolute(existing.source) || existing.commit !== null || existing.builtWithAi || existing.manifestHome || existing.refresh?.kind === "parser" || existing.refresh?.entry !== undefined) {
     return false;
   }
-  // Resolve only the incoming folder; comparing against the recorded path without re-following links on it
-  // rejects a recorded path that was later redirected to another folder while still accepting an alias to it.
   let incoming: string;
   try {
     incoming = fs.realpathSync.native(localFolder);
   } catch {
     return false;
   }
-  return samePlatformPath(path.resolve(existing.source), incoming);
+  return sameFolderIdentity(path.resolve(existing.source), incoming);
 }
 
 function skillRelFolder(root: string, directory: string): string | null {
@@ -1106,8 +1116,22 @@ export function assertRestoredSkills(
 ): void {
   const existingFiles = packFilesRoot(home, existing.id);
   if (existing.skills.length === 0) {
-    if (candidateFilesDir !== undefined && packHadFiles(existing) && writeDigest(candidateFilesDir) === EMPTY_DIR_DIGEST) {
-      throw new PackdeckError(`${existing.id} cannot be restored because the source has no files to put back; Packdeck left the library copy alone`);
+    if (candidateFilesDir !== undefined && packHadFiles(existing)) {
+      const tree = scanEmptyTree(candidateFilesDir);
+      if (typeof tree === "object") {
+        throw new PackdeckError(`Packdeck could not read ${existing.id}'s source files (${tree.unreadable}); it left the library copy alone`);
+      }
+      if (tree !== "has-files") {
+        throw new PackdeckError(`${existing.id} cannot be restored because the source has no files to put back; Packdeck left the library copy alone`);
+      }
+      const exactMatch = existing.refresh?.digest !== undefined && writeDigest(candidateFilesDir) === existing.refresh.digest;
+      if (!exactMatch) {
+        const parts = packParts(candidateFilesDir, { ...existing, skills: [] }, undefined, { allowPackageRunners: true });
+        const hasPayload = parts.some((group) => group.commands.length > 0 || group.agents.length > 0 || group.hooks.length > 0 || group.servers.length > 0);
+        if (!hasPayload) {
+          throw new PackdeckError(`${existing.id} cannot be restored because the source no longer holds any verifiable commands, subagents, hooks or tool servers; Packdeck left the library copy alone`);
+        }
+      }
     }
     return;
   }
@@ -1139,24 +1163,53 @@ export function assertRestoredSkills(
 export interface PackSlotBinding {
   expected: string;
   expectedNode: string | null;
+  record: PackRecord;
 }
 
-export function capturePackSlot(home: string, id: string): PackSlotBinding {
-  const target = packDir(home, id);
-  return { expected: writeDigest(target), expectedNode: writeNode(target) };
+// Captures the slot digest and inode around reading pack.json and classifying its files as gone, so the restore
+// decision and final swap are bound to the exact record and directory state inspected here.
+export function bindLostCopySlot(home: string, existing: PackRecord): PackSlotBinding {
+  checkLibrary(home);
+  checkPackFolder(home, existing.id);
+  const target = packDir(home, existing.id);
+  const expected = writeDigest(target);
+  const expectedNode = writeNode(target);
+  const recordFile = path.join(target, "pack.json");
+  const leaf = routeLeaf(recordFile, target);
+  if (!leaf || !leaf.isFile()) throw new PackdeckError(`${existing.id} is not a plain pack folder`);
+  const checked = JSON.parse(readPlain(recordFile, target, leaf, (fd) => fs.readFileSync(fd, "utf8"))) as PackRecord;
+  if (JSON.stringify(checked) !== JSON.stringify(existing)) {
+    throw new PackdeckError(`${existing.id} changed before Packdeck could restore it; try again`);
+  }
+  const state = inspectCopyFiles(home, checked);
+  if (state.kind !== "gone") {
+    throw state.kind === "present" ? new PackdeckError(`${existing.id} already exists`) : copyFilesProblem(existing.id, state);
+  }
+  if (writeDigest(target) !== expected || writeNode(target) !== expectedNode) {
+    throw new PackdeckError(`${existing.id} changed while Packdeck checked it; try again`);
+  }
+  return { expected, expectedNode, record: checked };
 }
 
-// Replaces an existing plain pack folder in the library (or populates an empty slot) through the durable
-// plugin-write journal, bound to the exact digest and inode inspected before staging so concurrent repairs
-// are never clobbered and an interruption cannot strand pack.json.
+// Swaps a staged replacement into an inspected lost-pack slot through the plugin-write journal, requiring the
+// bound slot contents and inode before parking and an empty plain slot after parking.
 export function replacePackDirectory(home: string, id: string, sourceDir: string, binding: PackSlotBinding): void {
   const target = packDir(home, id);
   checkPackSlot(home, id);
+  if (writeDigest(target) !== binding.expected || writeNode(target) !== binding.expectedNode) {
+    throw new PackdeckError(`${id} changed while staging; try again`);
+  }
   const prepared = writeDigest(sourceDir);
   const swap = () => replacePluginPath(target, sourceDir, {
     expected: binding.expected,
     expectedNode: binding.expectedNode,
     confirm: () => checkPackSlot(home, id),
+    afterPark: () => {
+      checkPackSlot(home, id);
+      if (fs.lstatSync(target, { throwIfNoEntry: false }) !== undefined) {
+        throw new PackdeckError(`${id} changed while Packdeck replaced it`);
+      }
+    },
   });
   try {
     if (pluginWriteActive()) {
@@ -1303,8 +1356,8 @@ function existingPack(
     return reopen(home, existing, skillFolders, reopenSubpath);
   }
   if (filesState.kind !== "gone") throw copyFilesProblem(existing.id, filesState);
-  const binding = capturePackSlot(home, existing.id);
-  return restorePackFiles(home, existing, source, parsed, locatedSource, skillFolders, binding);
+  const binding = bindLostCopySlot(home, existing);
+  return restorePackFiles(home, binding.record, source, parsed, locatedSource, skillFolders, binding);
 }
 
 function stagePackCopy(
@@ -1355,7 +1408,7 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   const parsed = parseSource(source);
   const packs = loadPacks(home);
   const sameSource = packs.find((pack) => pack.source === source
-    || (parsed.local !== null && path.isAbsolute(pack.source) && samePlatformPath(path.resolve(pack.source), parsed.local)));
+    || (parsed.local !== null && path.isAbsolute(pack.source) && sameFolderIdentity(path.resolve(pack.source), parsed.local)));
   if (sameSource) return existingPack(home, sameSource, source, parsed, resolved, skillFolders, storedSubpath(parsed, sameSource.branch));
   if (parsed.local) {
     const byLocal = packs.find((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local!));
@@ -1385,7 +1438,7 @@ export function addPackAtomic(home: string, source: string, skillFolders: string
   const parsed = parseSource(source);
   const packs = loadPacks(home);
   if (packs.some((pack) => pack.source === source
-    || (parsed.local !== null && path.isAbsolute(pack.source) && samePlatformPath(path.resolve(pack.source), parsed.local)))) {
+    || (parsed.local !== null && path.isAbsolute(pack.source) && sameFolderIdentity(path.resolve(pack.source), parsed.local)))) {
     return addPack(home, source, skillFolders);
   }
   if (parsed.local && packs.some((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local!))) {

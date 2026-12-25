@@ -5,7 +5,7 @@ import { AGENT_PLUGIN_MCP_FILE, agentPluginMcpSchema } from "./agent-plugin-form
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { missingPlainly, readPlain, routeLeaf, sameEntry, insideSource, packDir, skillLinkName } from "./paths.ts";
-import { assertProfilesCompatibleWithPack, assertRestoredSkills, capturePackSlot, checkImportSlot, checkPackSlot, copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, packageRunnersAllowed, packStorage, PackdeckError, replacePackDirectory, sameLocalSource } from "./store.ts";
+import { assertProfilesCompatibleWithPack, assertRestoredSkills, bindLostCopySlot, checkImportSlot, checkPackSlot, copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, packageRunnersAllowed, packStorage, PackdeckError, replacePackDirectory, sameFolderIdentity, sameLocalSource } from "./store.ts";
 import { pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, withWriteLock } from "./transaction.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -1144,10 +1144,9 @@ export function stageFolder(home: string, source: string, started?: (id: string)
   if (insideSource(homePath, original)) throw new PackdeckError("the library cannot be inside the source folder");
   const packs = loadPacks(home);
   const rawResolved = path.resolve(source);
-  const samePath = (a: string, b: string) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
   const matched = packs.find((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, original))
-    ?? packs.find((pack) => packStorage(home, pack) === "copy" && path.isAbsolute(pack.source) && samePath(path.resolve(pack.source), rawResolved))
-    ?? (samePath(rawResolved, original)
+    ?? packs.find((pack) => packStorage(home, pack) === "copy" && path.isAbsolute(pack.source) && sameFolderIdentity(path.resolve(pack.source), rawResolved))
+    ?? (sameFolderIdentity(rawResolved, original)
       ? undefined
       : packs.find((pack) => packStorage(home, pack) === "copy" && pack.id === path.basename(rawResolved) && inspectCopyFiles(home, pack).kind !== "present"));
   const packId = matched?.id ?? path.basename(original);
@@ -1505,9 +1504,8 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
   const target = packDir(home, valid.packId);
   // Pack IDs come from links, so the saved pack is checked to land directly inside the library.
   if (path.dirname(target) !== path.join(home, "library")) throw new PackdeckError("invalid pack id");
-  checkPackSlot(home, valid.packId);
-  assertCanImportDraft(home, valid);
-  const binding = capturePackSlot(home, valid.packId);
+  const existingBefore = assertCanImportDraft(home, valid);
+  const restoreBinding = existingBefore ? bindLostCopySlot(home, existingBefore) : null;
   const selected = valid.choices.filter((choice) => valid.selection!.includes(choice.code));
   const pack: import("./types.ts").PackRecord = importRecord(valid, dir, target);
   const temporary = fs.mkdtempSync(path.join(path.resolve(home), ".publish-"));
@@ -1549,9 +1547,16 @@ export function confirmImport(home: string, id: string, roots: () => Iterable<st
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
     checkPackSlot(home, valid.packId);
     const existing = assertCanImportDraft(home, valid);
-    if (existing) assertRestoredSkills(home, existing, selected, output, valid.choices);
-    assertProfilesCompatibleWithPack(home, pack);
-    replacePackDirectory(home, valid.packId, temporary, binding);
+    if (restoreBinding) {
+      if (!existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`);
+      assertRestoredSkills(home, restoreBinding.record, selected, output, valid.choices);
+      assertProfilesCompatibleWithPack(home, pack);
+      replacePackDirectory(home, valid.packId, temporary, restoreBinding);
+    } else {
+      if (existing) throw new PackdeckError(`${valid.packId} changed while staging; try again`);
+      assertProfilesCompatibleWithPack(home, pack);
+      replacePluginPath(target, temporary);
+    }
   } finally {
     removeTree(temporary, true);
   }

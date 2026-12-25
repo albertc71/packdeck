@@ -197,7 +197,7 @@ function backupOf(home: string, file: string): string {
 // between its two renames doesn't lose the original tree, including the identities in its ownership records.
 export const writeNode = node;
 
-export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: () => void } = {}): void {
+export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: () => void; afterPark?: () => void } = {}): void {
   if (!current) {
     options.confirm?.();
     if (source === undefined) removeTree(file, true);
@@ -268,11 +268,12 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     if (old !== ABSENT && !parked) removeTree(backup);
     throw new Error(`${file} or its replacement changed before it could be written`);
   }
-  if (parked) fs.renameSync(file, backup);
-  if (parked && source !== undefined) {
-    // A link placed in the emptied slot or its parent before the replacement moves in must never receive it.
-    checkWriteRoute(file);
-    options.confirm?.();
+  if (parked) {
+    fs.renameSync(file, backup);
+    if (options.afterPark) {
+      checkWriteRoute(file);
+      options.afterPark();
+    }
   }
   if (source !== undefined) fs.renameSync(source, file);
   if (prepared) current.pending.prepared = current.pending.prepared!.filter((copy) => copy !== prepared);
