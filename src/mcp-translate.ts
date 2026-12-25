@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ApplyOptions } from "./apply.ts";
 import { programKind, setsStartupEnv } from "./checks.ts";
+import { leftOutAt } from "./closed-folders.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { geminiCliFound, isFolder } from "./harnesses.ts";
 import { assertUnambiguousMcpJson, insertMcpJson, loadStashedMcp, mcpArgsHideValues, redactMcpUrl, removeMcpJson, resolveSafeMcpFile } from "./mcp.ts";
@@ -11,7 +12,7 @@ import { checkWriteRoute, replacePluginPath, withPluginWrites } from "./plugin-w
 import { reviewInstalledServerLaunch } from "./plugin-parts.ts";
 import { packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { formatTomlKey, tomlMcpNameTaken, tomlMcpServerDefinition, tomlStatements } from "./toml-edit.ts";
-import { atomicWrite } from "./transaction.ts";
+import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 
 const JOURNAL = "translated-mcp.json";
 const SETTINGS_LIMIT = 2 * 1024 * 1024;
@@ -327,7 +328,7 @@ function publish(before: Snapshot, next: string | null, options: Options): void 
   options.beforeWrite?.(before.file);
   check();
   if (next === null) replacePluginPath(before.file, undefined, { expected: `f:${before.sha256}`, confirm: check });
-  else atomicWrite(before.file, next, check, () => checkWriteRoute(before.file), process.platform === "win32" ? undefined : before.stat ? Number(before.stat.mode & 0o777n) : 0o600);
+  else atomicWriteSettings(before.file, next, { confirm: check, checkFolder: () => checkWriteRoute(before.file), createMode: process.platform === "win32" ? undefined : 0o600 });
 }
 
 export function applyMcpTranslation(bytes: Buffer, approved: string, options: Options) {
@@ -381,6 +382,9 @@ export function restoreMcpTranslations(options: Options): { notices: string[]; e
   const initial = loadJournal(options.home);
   for (const item of initial.entries.toReversed()) {
     try {
+      // An agent whose folder is left out reads as absent, so its settings location would seem to have changed.
+      const folder = leftOutAt(item.file);
+      if (folder) throw new PackdeckError(`could not open ${folder.path} (${folder.error.code})`);
       const target = known.find((entry) => entry.key === item.target);
       if (!target || safeTarget(target.file, options) !== item.file) throw new PackdeckError("the destination no longer matches the configured settings location");
       const before = read(item.file, SETTINGS_LIMIT);

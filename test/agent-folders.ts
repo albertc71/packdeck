@@ -1,0 +1,58 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes } from "../src/paths.ts";
+import { denyRead } from "./deny-read.ts";
+import { scratchFolder } from "./scratch-folder.ts";
+
+// Closes the given folders while check runs. The innermost is closed first and the outermost opened first, because a
+// folder inside a closed one cannot be reached to change it.
+export function closed(folders: string[], check: () => void): void {
+  const inner = [...folders].sort((a, b) => b.length - a.length);
+  const reopen: Array<() => void> = [];
+  try {
+    for (const folder of inner) reopen.unshift(denyRead(folder));
+    check();
+  } finally {
+    for (const open of reopen) open();
+  }
+}
+
+// Every agent folder in a home folder, each with something of its own inside. A closed folder also closes those in it.
+export function agentFolders(t: TestContext, options?: { beforeWrite: (file: string) => void }) {
+  const home = scratchFolder(t, "packdeck-agent-folders-");
+  const homes = defaultHomes(home);
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(path.join(home, file)), { recursive: true });
+    fs.writeFileSync(path.join(home, file), text);
+  };
+  const skill = (folder: string, description: string) => write(`${folder}/SKILL.md`, `---\nname: ${path.basename(folder)}\ndescription: ${description}\n---\n\nRead the project's instructions first.\n`);
+  skill(".claude/skills/code-review", "Reviews a pull request for regressions");
+  write(".claude/settings.json", JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Write", hooks: [{ type: "command", command: "npm run lint" }] }] } }));
+  write(".claude/agents/reviewer.md", "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nReport each problem with its line.\n");
+  write(".claude.json", JSON.stringify({ mcpServers: { tracker: { command: "tracker-server" } } }));
+  skill(".agents/skills/house-style", "Applies the team's writing style");
+  write(".agents/hooks.json", JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run check-command" }] }] } }));
+  write(".agents/hooks/notify.sh", "#!/bin/sh\nprintf 'done\\n'\n");
+  write(".agents/agents/researcher.md", "---\nname: researcher\ndescription: Finds where a feature is built\n---\n\nName each file you read.\n");
+  skill(".codex/skills/deploy-checks", "Runs the checks a deploy needs");
+  write(".codex/config.toml", '[mcp_servers.docs]\ncommand = "docs-server"\n');
+  skill(".grok/skills/release-notes", "Drafts release notes from merged pull requests");
+  write(".gemini/settings.json", "{}\n");
+  skill(".gemini/config/skills/screenshots", "Compares screenshots before and after a change");
+  skill(".cursor/skills/refactor", "Splits a large module into smaller ones");
+  write(".cursor/hooks.json", JSON.stringify({ version: 1, hooks: { afterFileEdit: [{ command: "npm run format" }] } }));
+  write(".cursor/agents/planner.md", "---\nname: planner\ndescription: Plans a change before it is written\n---\n\nList the files the change touches.\n");
+  skill(".pi/agent/skills/changelog", "Keeps the changelog in order");
+  skill(".copilot/skills/issue-triage", "Labels new issues");
+  skill(".kimi/skills/translate", "Translates the interface texts");
+  skill(".kimi-code/skills/benchmarks", "Runs the benchmarks and compares them with the last release");
+  skill(".config/agents/skills/onboarding", "Explains the project to a new teammate");
+  skill(".config/opencode/skills/migrations", "Writes database migrations");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false, ...options });
+  return { home, homes, engine, write, skill, snapshot: () => createPanelRequests(engine)["packdeck.snapshot"]() };
+}
+
+export const passesThrough = process.platform === "win32" && "Windows lets a path pass through a folder it may not list";

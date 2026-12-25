@@ -46,7 +46,9 @@ export function ClosedAgentFolders() {
         <UnreadNotice
           label="Agent folders Packdeck could not open"
           title={`${count(agents.length, "agent folder")} could not be opened.`}
-          detail={`Anything inside ${them(agents)} is missing here, and ${refuses(them(agents))}`}
+          detail={subagents.length
+            ? `Anything inside ${them(agents)} is missing here, and nothing in ${them(agents)} changes until you can open ${them(agents)} again.`
+            : `Anything inside ${them(agents)} is missing here. Skill and profile switches, All off and Restore still work for your other agents and change nothing in ${them(agents)} until you can open ${them(agents)} again.`}
           items={agents.map((folder) => ({ key: folder.path, ...folder }))}
         />
       ) : null}

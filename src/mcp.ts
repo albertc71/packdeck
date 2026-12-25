@@ -12,7 +12,7 @@ import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./pa
 import { packParts, shownEntries, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { isWholePackMember, loadPacks, loadProfiles, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { findAssignments, formatTomlKey, parseTomlMcpServers, readTomlMcpServerTrees, tomlMcpServerDefinition } from "./toml-edit.ts";
-import { atomicWrite } from "./transaction.ts";
+import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
   DuplicateStatus,
   HarnessEntityState,
@@ -192,8 +192,7 @@ function guardedWriteMcpFile(
   beforeWrite?.(place);
   check();
   if (nextText === expectedText) return;
-  const preserveMode = process.platform === "win32" ? undefined : Number(expectedStat.mode & 0o777n);
-  atomicWrite(place, nextText, check, undefined, preserveMode);
+  atomicWriteSettings(place, nextText, { confirm: check });
 }
 
 function redactArg(arg: string, prevArg?: string): { text: string; hidden: boolean } {
