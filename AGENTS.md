@@ -17,6 +17,6 @@ Supply the debugger wait and panel assertions in the driver. Register the connec
 
 Never send SIGTERM to the process group first: losing GPU helpers while Electron is running can cause SIGTRAP. The helper disconnects Playwright, asks the main process to quit, then sweeps its group after exit. A missed deadline forces a group stop and fails the proof. A signal or nonzero exit fails even when all UI checks passed.
 
-A script or test never passes the whole environment on to `packdeck`, the engine or the app; use `stripAgentEnv` (or `fileOnlyEnv`) from `test/agent-env.ts`, or a cleared environment (`env -i` / `bwrap --clearenv`), and set a disposable `HOME` (and `USERPROFILE` on Windows).
+A script or test never passes the whole environment on to `packdeck`, the engine or the app; use `stripAgentEnv` (or `fileOnlyEnv`) from `test/agent-env.ts`, or a cleared environment (`env -i` / `bwrap --clearenv`), and set a disposable `HOME` (and `USERPROFILE` on Windows). Run one test file with `node test/run-tests.mjs <file>`; plain `node --test` skips `test/run-tests.mjs`, leaving inherited variables open in test files that do not call the helper.
 
 The approved vision of what Packdeck is for is in VISION.md; a change should align with it, or be resisted by it.
