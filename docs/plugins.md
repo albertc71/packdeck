@@ -154,7 +154,7 @@ Review is read-only. Packdeck checks the whole set before saving any of its chan
 
 - every name exists, or is added earlier in the same set;
 - nothing locked is touched;
-- a removal lists what depends on it and where quarantined skills will go back. A changed saved copy or an occupied destination refuses the set;
+- a removal lists what depends on it and where quarantined skills will go back. A changed saved copy or an occupied destination refuses the set (except when an outer skill goes back around inner skills of its own that were already switched back on);
 - a pack with a standing yes for hooks or tool servers is not removed until you take the yes back (`packdeck parts deny <part-id>`). The Settings switch `Take back a yes before removing a pack` (`packdeck setting withdraw-before-removal on|off`) is on by default; off, Apply takes the yes back as it removes the pack, and the change card and History say Undo will not give it again;
 - a pack from a link goes through the import draft and its checks, and is added only from a draft that is ready;
 - a profile change checks the settings paths, existing Codex plugin ownership, and whether an earlier agent command may still be running. It runs the applicable settings editors without saving their changes;
