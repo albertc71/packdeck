@@ -11,8 +11,9 @@ const layouts = ["none", "lock file", "stale socket file", "socket file", "socke
 const reachable = new Set(["socket file", "abstract name", "compositor", "X server"]);
 
 // Each case runs in a user, mount and network namespace of its own with an empty /tmp, so its stand-in X servers and
-// the launcher's display never meet this computer's real displays.
-const sandbox = ["--user", "--map-root-user", "--mount", "--net", "sh", "-c", 'mount -t tmpfs tmpfs /tmp && exec "$@"', "sh"];
+// the launcher's display never meet this computer's real displays. A process namespace of its own ends whatever a failing
+// case leaves running once the first process in it ends. That one is a shell, since Node reaps no process it did not start.
+const sandbox = ["--user", "--map-root-user", "--mount", "--net", "--pid", "--fork", "--kill-child", "sh", "-c", 'mount -t tmpfs tmpfs /tmp && "$@"; exit $?', "sh"];
 
 function unavailable(): string | false {
   if (process.platform !== "linux") return "the Xvfb launcher runs only on Linux";
@@ -91,8 +92,9 @@ test("the Xvfb launcher removes its folder only once its server has ended", { sk
     const { left, stderr, ...result } = JSON.parse(stdout);
     return { left, stderr, result };
   };
-  for (const [server, order] of Object.entries(orders)) {
-    await Promise.all(Object.entries(statuses).map(async ([how, status]) => {
+  const cases = Object.entries(orders).flatMap(([server, order]) => Object.entries(statuses).map(([how, status]) => ({ server, order, how, status })));
+  for (let next = 0; next < cases.length; next += 4) {
+    await Promise.all(cases.slice(next, next + 4).map(async ({ server, order, how, status }) => {
       const { left, stderr, result } = await run(how, server);
       const why = `${how}, server ${server}: ${stderr}`;
       // The server of a launcher that was killed stops at once, whatever the command still does, but nobody is left to
