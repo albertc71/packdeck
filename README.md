@@ -654,7 +654,7 @@ To inspect an [Agent Plugins](https://agent-plugins.org/specification) folder, u
 
 ### Test an agent from the terminal
 
-`packdeck launch-cmd` builds a command that opens an agent with a test prompt for a skill or subagent. It works with the eight agent CLIs that Infinitary runs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi` and `opencode`), and it does not touch credentials or embed a PTY.
+`packdeck launch-cmd` builds a command that opens an agent with a test prompt for a skill or subagent. It works with the eight agent CLIs that Infinitary runs (`grok`, `claude`, `codex`, `agy`, `pi`, `copilot`, `kimi` and `opencode`), and it does not touch credentials or embed a PTY. On macOS and Linux, CLI detection also checks `~/.local/bin` and Homebrew folders when the app or command runs with a short `PATH`.
 
 1. Run `packdeck launch-cmd --list-harnesses` to see which CLIs and native terminals are detected.
 2. Preview a command with `packdeck launch-cmd --skill <name>` or `--agent <id-or-name>`.

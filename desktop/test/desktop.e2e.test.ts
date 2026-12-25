@@ -34,6 +34,7 @@ import { stripAgentEnv } from "../../test/agent-env.ts";
 import { denyRead, readsEverything } from "../../test/deny-read.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 import { plainFolder } from "../../test/scratch-folder.ts";
+import { nodeLaunchLines } from "../../test/hook-stand-ins.ts";
 import { standInTerminal } from "../../test/terminal-stand-ins.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -4758,10 +4759,11 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
       fs.writeFileSync(path.join(bin, extra), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     }
     Object.assign(env, standInTerminal(bin, launchLog));
-    // Isolate login-shell PATH to stand-in bin so absent CLIs (copilot, kimi, opencode) stay deterministically absent.
+    // Isolate login-shell PATH to stand-in bin and clear host system bin dirs so absent CLIs stay deterministically absent.
     const isolatedShell = path.join(root, "isolated-terminal-shell");
     fs.writeFileSync(isolatedShell, `#!/bin/sh\nPATH='${bin}' exec /bin/sh -c "$2"\n`, { mode: 0o755 });
     env.SHELL = isolatedShell;
+    env.PACKDECK_CLI_SYSTEM_DIRS = "";
   }
 
   fs.mkdirSync(path.join(env.PACKDECK_CLAUDE_HOME!, "agents"), { recursive: true });
@@ -4869,6 +4871,92 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
   await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
   await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
   await page.locator('[data-focus-key="close-inspector"]').click();
+});
+
+// Intent: on macOS and Linux, Test in terminal finds agents in ~/.local/bin and Homebrew fallback
+// folders even when the desktop app's login shell returns a short PATH, and launches cleanly.
+test("Test in terminal detects ~/.local/bin and Homebrew fallback agents under a short login-shell PATH", { skip: windows && "POSIX fallback folders", timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-short-path-term-");
+  const env = scratch(root);
+  const bin = programFolder(root); // <root>/.local/bin
+  const brewBin = path.join(root, "homebrew-bin");
+  const shortBin = path.join(root, "short-path");
+  const termBin = path.join(root, "term-bin");
+  const workspace = path.join(root, "test-workspace");
+  const launchLog = path.join(root, "short-path-launch.json");
+  const agentRanLog = path.join(root, "agy-ran.txt");
+  for (const dir of [brewBin, shortBin, termBin, workspace]) fs.mkdirSync(dir, { recursive: true });
+
+  // Place a recording agy in ~/.local/bin (overwriting the default stand-in) and grok only in brewBin.
+  fs.writeFileSync(
+    path.join(bin, "agy"),
+    `#!/bin/sh\nprintf '%s|%s\\n' "$PWD" "$*" > ${JSON.stringify(agentRanLog)}\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(path.join(brewBin, "grok"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  // Stand-in terminal that executes the bash wrapper payload so we verify child PATH reaches ~/.local/bin.
+  const fakeTerm = path.join(termBin, "fake-terminal");
+  fs.writeFileSync(
+    fakeTerm,
+    `${nodeLaunchLines}import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+const argv = process.argv.slice(2);
+const ran = spawnSync(argv[1], ["-c", 'cd -- "$1" && eval "$2"', "_", argv[5], argv[6]], { env: process.env, encoding: "utf8" });
+const tmp = ${JSON.stringify(`${launchLog}.tmp`)};
+fs.writeFileSync(tmp, JSON.stringify({ envPath: process.env.PATH, status: ran.status, stderr: ran.stderr }));
+fs.renameSync(tmp, ${JSON.stringify(launchLog)});
+`,
+    { mode: 0o755 },
+  );
+  env.PACKDECK_TERMINAL = fakeTerm;
+  env.PACKDECK_CLI_SYSTEM_DIRS = brewBin;
+  // Login shell returns a minimal PATH that omits ~/.local/bin, brewBin, and host /usr/bin CLIs.
+  const shortShell = path.join(root, "short-login-shell");
+  fs.writeFileSync(shortShell, `#!/bin/sh\nPATH='${shortBin}' exec /bin/sh -c "$2"\n`, { mode: 0o755 });
+  env.SHELL = shortShell;
+
+  const { page } = await launch(root, env);
+  await rescan(page);
+  await page.locator('#nav [data-focus-key="nav:skills"]').click();
+  await idle(page);
+
+  const skillBtn = page.locator('[data-focus-key^="skill-terminal:"][aria-label="Test ub-mode in terminal"]').first();
+  await skillBtn.waitFor();
+  await skillBtn.click();
+  await page.locator('[data-testid="terminal-launch-dialog"]').waitFor();
+  await page.locator('[data-testid="terminal-command-input"]').waitFor();
+
+  assert.equal(await page.locator('[data-testid="terminal-harness:antigravity"]').getAttribute("data-detected"), "true");
+  assert.equal(await page.locator('[data-testid="terminal-harness:grok"]').getAttribute("data-detected"), "true");
+  assert.equal(await page.locator('[data-testid="terminal-harness:copilot"]').getAttribute("data-detected"), "false");
+
+  await page.locator('[data-testid="terminal-harness:grok"]').click();
+  await page.locator('[data-testid="terminal-cli-status"]', { hasText: path.join(brewBin, "grok") }).waitFor();
+
+  await page.locator('[data-testid="terminal-harness:antigravity"]').click();
+  await page.locator('[data-testid="terminal-cli-status"]', { hasText: path.join(bin, "agy") }).waitFor();
+  await page.locator('[data-testid="terminal-cwd-input"]').fill(workspace);
+  await page.locator('[data-testid="terminal-prompt-input"]').fill("Short path desktop launch");
+  await page.waitForFunction(() => {
+    const el = document.querySelector<HTMLTextAreaElement>('[data-testid="terminal-command-input"]');
+    const btn = document.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]');
+    return Boolean(el?.value.includes("Short path desktop launch") && btn && !btn.disabled);
+  });
+
+  if (process.platform === "darwin") {
+    await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
+    await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+  } else {
+    await page.locator('[data-testid="terminal-launch-submit"]').click();
+    await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+    for (let i = 0; i < 200 && !fs.existsSync(launchLog); i += 1) await delay(50);
+    assert.equal(fs.existsSync(launchLog), true, "stand-in terminal did not record launch");
+    const rec = JSON.parse(fs.readFileSync(launchLog, "utf8"));
+    assert.equal(rec.status, 0, `expected agy command to exit 0, stderr: ${rec.stderr}`);
+    assert.ok(rec.envPath.split(":").includes(bin));
+    assert.equal(fs.readFileSync(agentRanLog, "utf8").trim(), `${workspace}|-i Short path desktop launch`);
+  }
 });
 
 // Intent: PACK-391 part 9 (bundled-desktop-cli) — Settings installs/removes a reversible per-user packdeck shim,
