@@ -409,22 +409,26 @@ test("bounded check: an interrupted write whose yes was taken back waits while a
 
 // docs/plugin-parts.md, Yes records: denying a yes while approvals.json is damaged leaves the file alone, names it, and still
 // records the withdrawal against an interrupted plugin write that holds a recovery copy with that yes.
-test("denying a yes while approvals.json is damaged still records the withdrawal against an interrupted write", (t) => {
-  const { engine, at, part, runs, interruptWithdrawal } = hookedLibrary(t);
-  const { pending } = interruptWithdrawal(false), file = at(APPROVALS), saved = fs.readFileSync(file, "utf8"), id = part("Stop").id;
-  const damaged = '{"version":1,"approvals":[{"id":7}]}\n';
-  fs.writeFileSync(file, damaged);
-  assert.throws(() => engine.denyPart("team:.:hook:Missing:0:0"), { message: `approvals.json is not a list of approvals; ${ADVICE}` });
-  assert.throws(
-    () => engine.denyPart(id),
-    (thrown: Error) => thrown.message.includes(`approvals.json is not a list of approvals; ${ADVICE}`) && thrown.message.includes(`recorded the withdrawal against an interrupted write and will take ${id} out once the file reads again`),
-  );
-  assert.deepEqual([fs.readFileSync(file, "utf8"), fs.existsSync(pending)], [damaged, true]);
-  assert.throws(() => engine.createProfile("Other"), /cannot be read as a list of yeses/);
-  fs.writeFileSync(file, saved);
-  engine.createProfile("Other");
-  assert.deepEqual([fs.existsSync(pending), runs("pd-daily"), (JSON.parse(fs.readFileSync(file, "utf8")) as typeof yeses).approvals], [false, [], []]);
-});
+for (const [stop, halfway] of [["halfway", true], ["with only its cleanup left", false]] as const) {
+  test(`denying a yes while approvals.json is damaged still records the withdrawal when a write stopped ${stop}`, (t) => {
+    const { engine, at, part, runs, interruptWithdrawal } = hookedLibrary(t);
+    const { pending } = interruptWithdrawal(false, halfway), file = at(APPROVALS), saved = fs.readFileSync(file, "utf8"), id = part("Stop").id;
+    const damaged = '{"version":1,"approvals":[{"id":7}]}\n';
+    fs.writeFileSync(file, damaged);
+    assert.throws(() => engine.denyPart("team:.:hook:Missing:0:0"), { message: `approvals.json is not a list of approvals; ${ADVICE}` });
+    assert.throws(
+      () => engine.denyPart(id),
+      (thrown: Error) => thrown.message.includes(`approvals.json is not a list of approvals; ${ADVICE}`) && thrown.message.includes(`recorded the withdrawal against an interrupted write and will take ${id} out once the file reads again`),
+    );
+    assert.deepEqual([fs.readFileSync(file, "utf8"), fs.existsSync(pending)], [damaged, true]);
+    assert.throws(() => engine.createProfile("Other"), /cannot be read as a list of yeses/);
+    assert.equal(fs.readFileSync(file, "utf8"), damaged);
+    fs.writeFileSync(file, saved);
+    engine.createProfile("Other");
+    const left = (JSON.parse(fs.readFileSync(file, "utf8")) as typeof yeses).approvals.map((item) => item.id);
+    assert.deepEqual([fs.existsSync(pending), runs("pd-daily"), left], halfway ? [false, [], []] : [false, ["PreToolUse"], [part("PreToolUse").id]]);
+  });
+}
 
 // VISION.md: "Failures are named, never guessed". Restore says of the yeses only what it did, also when it stops.
 test("Restore that a second damaged file stops says that no yes was taken back while approvals.json is damaged", (t) => {
