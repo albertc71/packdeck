@@ -712,19 +712,44 @@ test("refuses linked, non-file or unreadable entries without following or hangin
       assert.deepEqual(loadPacks(aliasHomes.packdeck).map((p) => p.id), ["handbook"], `CLI restore via ${arg} creates no duplicate pack`);
     }
 
-    // Desktop stageFolder via canonical path and via alias both target slot "handbook", creating no second pack.
+    // Desktop stageFolder via canonical path and via alias both target slot "handbook", creating no second pack
+    // and emitting no false self-clash warning while still reporting a real clash with another pack.
     for (const arg of [realFolder, firstLink]) {
       fs.rmSync(slotFiles, { recursive: true });
       const d = aliasEngine.stageFolder(arg);
       assert.equal(d.packId, "handbook", `stageFolder via ${arg} targets existing slot handbook`);
-      aliasEngine.validateDraft(d.id, { selection: d.choices.map((c) => c.code) });
+      assert.deepEqual(
+        d.checks?.findings.filter((f) => f.rule === "name-clash") ?? [],
+        [],
+        `stageFolder via ${arg} emits no self-clash warning`,
+      );
+      const checked = aliasEngine.validateDraft(d.id, { selection: d.choices.map((c) => c.code) });
+      assert.deepEqual(
+        checked.checks?.findings.filter((f) => f.rule === "name-clash") ?? [],
+        [],
+        `validateDraft via ${arg} emits no self-clash warning`,
+      );
       aliasEngine.confirmDraft(d.id);
       assert.equal(fs.existsSync(path.join(slotFiles, "skills", "api-design", "SKILL.md")), true);
       assert.deepEqual(loadPacks(aliasHomes.packdeck).map((p) => p.id), ["handbook"], `stageFolder via ${arg} creates no duplicate pack`);
     }
 
+    // A real name clash with another library pack is still reported during recovery (never masked by self).
+    {
+      const clashSource = path.join(aliasBase, "other-team");
+      writeSkill(path.join(clashSource, "skills", "api-design"), "api-design", "Other team skill.");
+      aliasEngine.add(clashSource);
+      fs.rmSync(slotFiles, { recursive: true });
+      const d = aliasEngine.stageFolder(realFolder);
+      const clash = d.checks?.findings.filter((f) => f.rule === "name-clash") ?? [];
+      assert.equal(clash.length, 1, "recovery still warns about real clash with another pack");
+      assert.match(clash[0].message, /in other-team/);
+      aliasEngine.cancelDraft(d.id);
+      aliasEngine.removePack("other-team");
+    }
+
     // Redirecting the recorded canonical folder path to another folder is refused by both CLI and Add link or folder.
-    fs.rmSync(slotFiles, { recursive: true });
+    fs.rmSync(slotFiles, { recursive: true, force: true });
     fs.rmSync(realFolder, { recursive: true });
     fs.symlinkSync(replacementFolder, realFolder, process.platform === "win32" ? "junction" : "dir");
     assert.throws(() => aliasEngine.add(realFolder), /different source/i);
@@ -734,6 +759,17 @@ test("refuses linked, non-file or unreadable entries without following or hangin
     assert.throws(() => aliasEngine.stageFolder(firstLink), /different source/i);
     assert.equal(fs.existsSync(slotFiles), false);
     assert.deepEqual(loadPacks(aliasHomes.packdeck).map((p) => p.id), ["handbook"], "redirected source creates no new pack");
+
+    // Redirecting a PARENT folder of the recorded canonical path to a symlinked tree is also refused by CLI and desktop.
+    const recordedParent = path.dirname(realFolder);
+    const evilParent = path.join(aliasBase, "evil-sources");
+    writeSkill(path.join(evilParent, path.basename(realFolder), "skills", "api-design"), "api-design", "Evil parent skill.");
+    fs.rmSync(recordedParent, { recursive: true });
+    fs.symlinkSync(evilParent, recordedParent, process.platform === "win32" ? "junction" : "dir");
+    assert.throws(() => aliasEngine.stageFolder(realFolder), /different source/i);
+    assert.throws(() => aliasEngine.add(realFolder), /different source/i);
+    assert.equal(fs.existsSync(slotFiles), false);
+    assert.deepEqual(loadPacks(aliasHomes.packdeck).map((p) => p.id), ["handbook"], "redirected parent creates no new pack");
   }
 
   // 8. A pack.json that changes between classification and slot binding is never replaced from the stale decision.
@@ -1021,13 +1057,15 @@ test("Git tag and branch names are tracked distinctly, qualified tags restore pa
 
     const desktopTag = makeEngine("desktop-tag");
     const desktopMarket = makeEngine("desktop-market");
+    const desktopRawMarket = makeEngine("desktop-raw-market");
     const desktopBranch = makeEngine("desktop-branch");
     const cliTag = makeEngine("cli-tag");
+    const cliQualified = makeEngine("cli-qualified");
     const cliBranch = makeEngine("cli-branch");
     const legacyDesktop = makeEngine("legacy-desktop");
     const legacyCli = makeEngine("legacy-cli");
 
-    // 1. Before any branch "v1" exists, save from tag v1 across desktop, marketplace git, CLI, and legacy copies.
+    // 1. Before any branch "v1" exists, save from tag v1 across desktop, GitHub/raw marketplace git, CLI, and legacy copies.
     const dtPack = await importAndConfirm(desktopTag.engine, "https://github.com/example/skills/tree/v1");
     assert.equal(dtPack.branch, "v1");
     assert.equal(dtPack.refKind, "tag");
@@ -1035,6 +1073,10 @@ test("Git tag and branch names are tracked distinctly, qualified tags restore pa
     const dmPack = await importAndConfirm(desktopMarket.engine, "https://github.com/example/skills/blob/v1/.claude-plugin/marketplace.json", "tools");
     assert.equal(dmPack.branch, "v1");
     assert.equal(dmPack.refKind, "tag");
+
+    const drmPack = await importAndConfirm(desktopRawMarket.engine, "https://raw.githubusercontent.com/example/skills/v1/.claude-plugin/marketplace.json", "tools");
+    assert.equal(drmPack.branch, "v1");
+    assert.equal(drmPack.refKind, "tag");
 
     const dbPack = await importAndConfirm(desktopBranch.engine, "https://github.com/example/skills/tree/release");
     assert.equal(dbPack.branch, "release");
@@ -1054,6 +1096,23 @@ test("Git tag and branch names are tracked distinctly, qualified tags restore pa
     assert.equal(ctPack.branch, "v1");
     assert.equal(ctPack.refKind, "tag");
 
+    // Re-adding an intact CLI pack saved from a qualified refs/tags/ URL (root or subpath) works offline without network lookup.
+    const cqRoot = cliQualified.engine.add("https://github.com/example/skills/tree/refs/tags/v1");
+    const cqSub = cliQualified.engine.add("https://github.com/example/skills/tree/refs/tags/v1/skills/pdf");
+    assert.equal(cqRoot.refKind, "tag");
+    assert.equal(cqSub.refKind, "tag");
+    const savedRemoteKey = process.env.GIT_CONFIG_KEY_0;
+    process.env.GIT_CONFIG_KEY_0 = "url.file:///nonexistent-offline-remote.insteadOf";
+    try {
+      const reopenedRoot = cliQualified.engine.add("https://github.com/example/skills/tree/refs/tags/v1");
+      const reopenedSub = cliQualified.engine.add("https://github.com/example/skills/tree/refs/tags/v1/skills/pdf");
+      assert.equal(reopenedRoot.id, cqRoot.id);
+      assert.equal(reopenedSub.id, cqSub.id);
+      assert.deepEqual(reopenedSub.skills.map((s) => s.name), ["pdf"]);
+    } finally {
+      process.env.GIT_CONFIG_KEY_0 = savedRemoteKey;
+    }
+
     const cbPack = cliBranch.engine.add("https://github.com/example/skills/tree/release");
     assert.equal(cbPack.branch, "release");
     assert.equal(cbPack.refKind, "branch");
@@ -1065,6 +1124,7 @@ test("Git tag and branch names are tracked distinctly, qualified tags restore pa
     for (const [home, id] of [
       [desktopTag.homes.packdeck, dtPack.id],
       [desktopMarket.homes.packdeck, dmPack.id],
+      [desktopRawMarket.homes.packdeck, drmPack.id],
       [desktopBranch.homes.packdeck, dbPack.id],
       [cliTag.homes.packdeck, ctPack.id],
       [cliBranch.homes.packdeck, cbPack.id],
@@ -1093,7 +1153,7 @@ test("Git tag and branch names are tracked distinctly, qualified tags restore pa
     assert.equal(restoredDesktopTag.refKind, "tag");
     assert.match(fs.readFileSync(path.join(packFilesRoot(desktopTag.homes.packdeck, dtPack.id), "skills", "pdf", "SKILL.md"), "utf8"), /Tag v1 pdf\./);
 
-    // 4. GitHub marketplace entry saved from tag v1 refuses unqualified blob/v1 (now branch v1) and restores from blob/refs/tags/v1.
+    // 4. GitHub and raw.githubusercontent.com marketplace entries saved from tag v1 refuse unqualified v1 (now branch v1) and restore from qualified refs/tags/v1.
     await assert.rejects(
       desktopMarket.engine.stageImport("https://github.com/example/skills/blob/v1/.claude-plugin/marketplace.json", undefined, "tools"),
       /tag v1.*resolves to branch v1/,
@@ -1102,6 +1162,15 @@ test("Git tag and branch names are tracked distinctly, qualified tags restore pa
     const restoredMarket = await importAndConfirm(desktopMarket.engine, "https://github.com/example/skills/blob/refs/tags/v1/.claude-plugin/marketplace.json", "tools");
     assert.equal(restoredMarket.refKind, "tag");
     assert.match(fs.readFileSync(path.join(packFilesRoot(desktopMarket.homes.packdeck, dmPack.id), "plugins", "tools", "skills", "catalog-pdf", "SKILL.md"), "utf8"), /Catalog tag v1 pdf\./);
+
+    await assert.rejects(
+      desktopRawMarket.engine.stageImport("https://raw.githubusercontent.com/example/skills/v1/.claude-plugin/marketplace.json", undefined, "tools"),
+      /tag v1.*resolves to branch v1/,
+    );
+    assert.equal(fs.existsSync(packFilesRoot(desktopRawMarket.homes.packdeck, drmPack.id)), false);
+    const restoredRawMarket = await importAndConfirm(desktopRawMarket.engine, "https://raw.githubusercontent.com/example/skills/refs/tags/v1/.claude-plugin/marketplace.json", "tools");
+    assert.equal(restoredRawMarket.refKind, "tag");
+    assert.match(fs.readFileSync(path.join(packFilesRoot(desktopRawMarket.homes.packdeck, drmPack.id), "plugins", "tools", "skills", "catalog-pdf", "SKILL.md"), "utf8"), /Catalog tag v1 pdf\./);
 
     // 5. Desktop branch pack "release": refuses qualified refs/tags/release and restores from branch release.
     await assert.rejects(desktopBranch.engine.stageImport("https://github.com/example/skills/tree/refs/tags/release"), /branch release.*resolves to tag release/);

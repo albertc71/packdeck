@@ -936,8 +936,10 @@ function withoutLookup(parsed: ReturnType<typeof parseSource>): LocatedSource {
 }
 
 function storedSubpath(parsed: ReturnType<typeof parseSource>, branch: string | null): string | null {
-  if (!parsed.refpath || !branch || (parsed.refpath !== branch && !parsed.refpath.startsWith(`${branch}/`))) return parsed.subpath;
-  const rest = parsed.refpath.slice(branch.length).replace(/^\//, "");
+  if (!parsed.refpath || !branch) return parsed.subpath;
+  const stripped = parsed.refpath.replace(/^refs\/(?:heads|tags)\//, "");
+  if (stripped !== branch && !stripped.startsWith(`${branch}/`)) return parsed.subpath;
+  const rest = stripped.slice(branch.length).replace(/^\//, "");
   let subpath = rest || null;
   if (parsed.kind === "blob" || (subpath && path.posix.basename(subpath).toLowerCase() === "skill.md")) subpath = skillFolder(subpath);
   return subpath;
@@ -1110,23 +1112,25 @@ function existingPack(
   resolved: LocatedSource | undefined,
   skillFolders: string[],
   reopenSubpath: string | null,
+  matchedBySource = false,
 ): PackRecord {
-  const initialSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
-  if (packStorage(home, existing) !== "copy") {
-    if (initialSource.git && !sameVersion(existing, parsed, initialSource.branch, initialSource.commit)) {
+  const reopenPresent = () => {
+    if (matchedBySource) return reopen(home, existing, skillFolders, reopenSubpath);
+    const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
+    if (locatedSource.git && !sameVersion(existing, parsed, locatedSource.branch, locatedSource.commit)) {
       throw new PackdeckError(`${existing.id} is already added`);
     }
     return reopen(home, existing, skillFolders, reopenSubpath);
-  }
+  };
+  if (packStorage(home, existing) !== "copy") return reopenPresent();
   const filesState = inspectCopyFiles(home, existing);
-  if (filesState.kind === "present") {
-    if (initialSource.git && !sameVersion(existing, parsed, initialSource.branch, initialSource.commit)) {
-      throw new PackdeckError(`${existing.id} is already added`);
-    }
-    return reopen(home, existing, skillFolders, reopenSubpath);
-  }
+  if (filesState.kind === "present") return reopenPresent();
   if (filesState.kind !== "gone") throw copyFilesProblem(existing.id, filesState);
-  const locatedSource = parsed.git && parsed.refpath && initialSource.refKind === undefined ? located(source) : initialSource;
+  const locatedSource = resolved !== undefined && (!parsed.git || !parsed.refpath || resolved.refKind !== undefined)
+    ? resolved
+    : parsed.git && parsed.refpath
+      ? located(source)
+      : withoutLookup(parsed);
   const binding = bindLostCopySlot(home, existing);
   return restorePackFiles(home, binding.record, source, parsed, locatedSource, skillFolders, binding);
 }
@@ -1194,10 +1198,10 @@ export function addPack(home: string, source: string, skillFolders: string[] = [
   const packs = loadPacks(home);
   const sameSource = packs.find((pack) => pack.source === source
     || (parsed.local !== null && path.isAbsolute(pack.source) && sameFolderIdentity(path.resolve(pack.source), parsed.local)));
-  if (sameSource) return existingPack(home, sameSource, source, parsed, resolved, skillFolders, storedSubpath(parsed, sameSource.branch));
+  if (sameSource) return existingPack(home, sameSource, source, parsed, resolved, skillFolders, storedSubpath(parsed, sameSource.branch), true);
   if (parsed.local) {
     const byLocal = packs.find((pack) => packStorage(home, pack) === "copy" && sameLocalSource(pack, parsed.local!));
-    if (byLocal) return existingPack(home, byLocal, source, parsed, resolved, skillFolders, null);
+    if (byLocal) return existingPack(home, byLocal, source, parsed, resolved, skillFolders, null, true);
   }
   const locatedSource = resolved ?? (parsed.git && ambiguousRef(parsed) ? located(source) : withoutLookup(parsed));
   const existing = packs.find((pack) => pack.id === locatedSource.id);

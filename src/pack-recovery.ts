@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { parseLink } from "./link-source.ts";
+import { marketplaceRepository, parseLink } from "./link-source.ts";
 import { insideSource, packDir, packFilesRoot, readPlain, routeLeaf, sameFolderSpelledPlainly } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
 import { pluginWriteActive, replacePluginPath, watchPluginCopy, withPluginWrites, writeDigest, writeNode } from "./plugin-writes.ts";
@@ -161,7 +161,7 @@ export function copyFilesProblem(id: string, state: Exclude<CopyFilesState, { ki
 
 // Compares a recorded canonical folder path against an incoming canonical folder without blind whole-path
 // case folding (Windows directories under a case-sensitive parent stay distinct) and without following a
-// symlink that later replaced the recorded path.
+// symlink that later replaced either the recorded folder or any of its parent folders.
 export function sameFolderIdentity(recorded: string, incoming: string): boolean {
   if (recorded === incoming) return true;
   if (process.platform === "win32") {
@@ -171,7 +171,7 @@ export function sameFolderIdentity(recorded: string, incoming: string): boolean 
       return true;
     }
   }
-  return sameFolderSpelledPlainly(incoming, recorded);
+  return sameFolderSpelledPlainly(incoming, recorded) && sameFolderSpelledPlainly(recorded, incoming);
 }
 
 export function sameLocalSource(existing: PackRecord, localFolder: string): boolean {
@@ -207,6 +207,10 @@ export function existingGitRemote(source: string): { remote: string; hasSkillFil
   try {
     const parsed = parseLink(source);
     if (parsed.kind === "git") return { remote: parsed.remote, hasSkillFilter: Boolean(parsed.skill || parsed.at) };
+    if (parsed.kind === "marketplace") {
+      const repo = marketplaceRepository(parsed.url, "");
+      if (repo) return { remote: repo.remote, hasSkillFilter: false };
+    }
   } catch {}
   const trimmed = source.trim().replace(/[?#].*$/, "").replace(/\/+$/, "").replace(/\.git$/, "");
   const github = trimmed.match(/github\.com[:/]([^/]+)\/([^/]+)(?:\/(?:tree|blob)\/.+)?$/);
