@@ -525,7 +525,11 @@ test("bounded check: only the script that a hook's separate arguments name is re
     const cases = spellings.map(({ script, full, command, after = [] }, index) => {
       const named = `own/${index}/${script}`;
       const written = full === false ? named : path.join(path.dirname(at), named);
-      for (const space of written.matchAll(/ +/g)) for (const part of [written.slice(0, space.index), written.slice(space.index + space[0].length)]) cuts.add(path.resolve(path.dirname(at), part));
+      for (const space of written.matchAll(/ +/g)) for (const part of [written.slice(0, space.index), written.slice(space.index + space[0].length)]) {
+        const cut = path.resolve(path.dirname(at), part);
+        // A space in the temporary folder's own path cuts it outside this home, where the test may write nothing.
+        if (inside(cut, home)) cuts.add(cut);
+      }
       const words = [...(command ? [command] : []), written, ...after];
       return { matcher: `Tool${index}`, hook: { type: "command", command: words[0], args: words.slice(1) }, script: path.join(path.dirname(at), named) };
     });
