@@ -1579,7 +1579,7 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
     assert.equal(await skill.getAttribute("aria-checked"), "false");
     assert.match(read()[1], /deploy-checks[\s\S]*enabled = false/);
 
-    await tab(page, "Profiles");
+    await tab(page, "Home");
     await profileSwitch(page, "Review").click();
     await page.getByRole("dialog").getByText(`Packdeck could not open ${reviewer}`).waitFor();
     await settled(page);
@@ -1589,9 +1589,10 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
     assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "true");
     for (const text of read()) assert.match(text, /pd-review@packdeck/);
 
-    await page.getByRole("button", { name: "Profile actions" }).click();
-    await page.getByRole("menuitem", { name: "Turn off all profiles" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Turn off profiles" }).click();
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type("Turn off all profiles");
+    await page.getByRole("option", { name: /^Turn off all profiles/ }).click();
+    await click(page, "Turn off profiles");
     await goesOn(reviewer, "changed", "All off", "all-off");
     assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "false");
     await profileSwitch(page, "Daily").click();
