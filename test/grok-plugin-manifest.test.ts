@@ -1,5 +1,5 @@
 // The ask: importing, building or reading a plugin whose only manifest is .grok-plugin/plugin.json recognises it as a
-// plugin, as the installed-plugins list already does, and no pack that Packdeck read before is read worse for it.
+// plugin, as the installed-plugins list already does.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -42,7 +42,6 @@ const countByKind = (parts: Part[]) => {
   for (const { kind } of parts) counts[kind] = (counts[kind] ?? 0) + 1;
   return counts;
 };
-// What the toolkit fixture holds: three commands, one agent, three hooks and four tool servers.
 const TOOLKIT_PARTS = { command: 3, agent: 1, hook: 3, server: 4 };
 
 test("importing a plugin that has only Grok's manifest keeps its parts, its name and its author", (t) => {
