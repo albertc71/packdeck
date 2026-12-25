@@ -46,6 +46,16 @@ export function installStandIns(...names: string[]): string | undefined {
   return folder;
 }
 
+// Agent, Packdeck folder/skill, and OS config/data/home overrides that redirect Packdeck, an agent CLI, or Electron
+// outside the caller's scratch HOME. Matched case-insensitively because Windows variable names ignore case.
+const AGENT_OVERRIDE_ENV = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|GEMINI_CLI_HOME|XDG_(?:CONFIG|STATE|DATA|CACHE)_HOME|LOCALAPPDATA|APPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|PACKDECK_(?:HOME|.*_(?:HOME|SKILLS)|GROK_SYSTEM_DIR|WIN_PATH_FILE))$/i;
+
+// Drop variables that point Packdeck, an agent CLI, or Electron outside HOME while preserving unrelated and
+// test-control variables.
+export function stripAgentEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(base).filter(([name]) => !AGENT_OVERRIDE_ENV.test(name)));
+}
+
 // Settings-only switches still apply a whole profile, including marketplace registration by default.
 export function fileOnlyEnv(home: string): NodeJS.ProcessEnv {
   return {

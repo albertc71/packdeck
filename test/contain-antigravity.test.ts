@@ -12,7 +12,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { loadState, saveState } from "../src/store.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { compatibilityFor, PACKDECK_WRITES } from "../src/compatibility.ts";
-import { useStandInPath, watcherTools } from "./agent-env.ts";
+import { stripAgentEnv, useStandInPath, watcherTools } from "./agent-env.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 test("without an installed agy the route refuses before any account is read", () => {
@@ -47,7 +47,7 @@ test("a CLI Send without a terminal and a CLI sign-in refuse before creating a h
     [["send", "draft", "--agent", "antigravity", "--request", "0".repeat(64)], /an Antigravity Send asks you about its permissions; run it yourself in a terminal, not from a script or an agent/],
     [["account", "connect", "antigravity"], /Packdeck does not sign in to Antigravity; run agy in a terminal and sign in there/],
   ] as const) {
-    const run = spawnSync(process.execPath, [cli, ...args], { env: { ...process.env, HOME: root, PATH: bin, PACKDECK_HOME: home }, encoding: "utf8" });
+    const run = spawnSync(process.execPath, [cli, ...args], { env: { ...stripAgentEnv(), HOME: root, USERPROFILE: root, PATH: bin, PACKDECK_HOME: home }, encoding: "utf8" });
     assert.notEqual(run.status, 0);
     assert.match(run.stderr, words);
     assert.equal(fs.existsSync(home), false);
