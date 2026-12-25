@@ -1088,14 +1088,18 @@ function restorePackFiles(
       return folder === null ? [] : [{ name: skill.name, folder }];
     });
     assertRestoredSkills(home, existing, candidatePairs, fromFiles);
-    const pack: PackRecord = {
+    const stagedPack: PackRecord = {
       ...candidate,
       id: existing.id,
       source: existing.source,
-      skills: candidate.skills.map((skill) => ({ ...skill, packId: existing.id, directory: path.join(to, path.relative(from, skill.directory)) })),
+      skills: candidate.skills.map((skill) => ({ ...skill, packId: existing.id })),
       ...(existing.libraryOnly !== undefined ? { libraryOnly: existing.libraryOnly } : {}),
     };
-    if (skillFolders.length > 0) keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
+    const pack: PackRecord = {
+      ...stagedPack,
+      skills: stagedPack.skills.map((skill) => ({ ...skill, directory: path.join(to, path.relative(from, skill.directory)) })),
+    };
+    if (skillFolders.length > 0) keepsHeldSkills(home, existing, stagedPack);
     atomicWrite(path.join(from, "pack.json"), packText(pack));
     commitRecoveredPack(home, existing.id, from, binding, () => assertProfilesCompatibleWithPack(home, pack));
     return pack;
