@@ -224,8 +224,8 @@ export interface ProfileImportEntryPreview {
   // Those this computer did not find but could not rule out, because it could not list a folder of the pack that may
   // hold them; incompleteSearches or unreadFiles names the folder.
   uncheckedPartRefs: string[];
-  // Those this computer did not find but could not rule out, because it could not read or use a settings file of the
-  // pack that may declare them; unreadFiles names the file.
+  // Those this computer did not find but could not rule out, because it could not read or use a file or folder of the
+  // pack that may be them, hold them or declare them, a link included; unreadFiles names it.
   unreadPartRefs: string[];
 }
 
@@ -268,8 +268,9 @@ export interface ProfileImportPreview {
   packChoices: PackChoice[];
   // A pack either computer could not search whole for plugins, one notice each, which Apply repeats in its effects.
   incompleteSearches: string[];
-  // A settings file or manifest either computer could not read or use while reading a pack's parts, one notice each,
-  // which Apply repeats in its effects.
+  // A settings file, manifest or front matter file either computer could not read or use while reading a pack's parts,
+  // and each file or linked folder here that may be or hold a picked slash command or subagent, one notice each, which
+  // Apply repeats in its effects.
   unreadFiles: string[];
   warnings: string[];
   canApply: boolean;
@@ -2010,26 +2011,21 @@ function computeImportPreview(
       const texts = read.unreadTexts.filter(({ part }) => part.kind === kind);
       // The picked command's or subagent's own file: it is there, so no closed folder or other file is to blame.
       const own = texts.filter((text) => textPicked(member, text));
-      if (own.length === 0 && read.unsearched.some((folder) => place === null || unsearchedHides(folder, place.root, place.config))) {
-        uncheckedPartRefs.add(label);
-        continue;
-      }
       const hiding: UnreadConfig[] = own.length > 0 ? own.map(({ found }) => found) : [
         ...unreadOutsideUnsearched(read.unreadConfigs, read.unsearched).filter((found) =>
           found.kinds.includes(kind) &&
           (place === null || unreadConfigHides(found, kind, place.root, place.config))),
         ...read.linkedFolders.filter((found) => unreadMayHold(found, kind, member.packId, member.memberId)),
-        // A command is picked by its path alone, so another command's file never hides it. A subagent is also picked by
-        // the name in its front matter, so any subagent file that could not be read may be it.
-        ...(kind === "agent" ? texts.map(({ found }) => found) : []),
+        // A command is picked by its path, or by its file's name when the bundle left its id out, so another command's
+        // file never hides it. A subagent picked by name may have that name in its front matter, so any subagent file
+        // that could not be read may be it.
+        ...(kind === "agent" && member.memberName ? texts.map(({ found }) => found) : []),
       ];
-      if (hiding.length > 0) {
-        if (hiding.every((found) => found.is === "folder" && typeof found.error !== "string")) uncheckedPartRefs.add(label);
-        else unreadPartRefs.add(label);
-        localUnreadPicks.set(member.packId, [...(localUnreadPicks.get(member.packId) ?? []), ...hiding.map((found) => ({ ...found, kinds: [kind] }))]);
-        continue;
-      }
-      missingPartRefs.add(label);
+      if (hiding.length > 0) localUnreadPicks.set(member.packId, [...(localUnreadPicks.get(member.packId) ?? []), ...hiding.map((found) => ({ ...found, kinds: [kind] }))]);
+      const unlisted = own.length === 0 && read.unsearched.some((folder) => place === null || unsearchedHides(folder, place.root, place.config));
+      if (unlisted || (hiding.length > 0 && hiding.every((found) => found.is === "folder" && typeof found.error !== "string"))) uncheckedPartRefs.add(label);
+      else if (hiding.length > 0) unreadPartRefs.add(label);
+      else missingPartRefs.add(label);
     }
     const partRefs = {
       missingPartRefs: [...missingPartRefs].sort(compareText),
