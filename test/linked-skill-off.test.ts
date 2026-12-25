@@ -8,7 +8,7 @@ import { discoverSkills, linkedInsideDetail } from "../src/skills.ts";
 import { saveProfiles } from "../src/store.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
-import { openAgentSwitches, root, setup } from "./panel-setup.ts";
+import { openAgentSwitches, openProfile, root, setup } from "./panel-setup.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // Intent: the maintainer's ruling on a skill whose folder only links to another skill: it is locked, and a person may
@@ -68,6 +68,8 @@ function sharedSkills(dir: string) {
   return { homes: homesIn(dir) };
 }
 
+const pageSwitch = (doc: Document) => doc.querySelector<HTMLButtonElement>('[data-focus-key="profile-skill-switch:installed:agents:run-all"]');
+
 test("every switch of a skill that links to another warns before it moves the folder, Cancel changes nothing, and Disable for several skills leaves it on and says why", async (t) => {
   const { dir, doc, nav, row, button, tick, until } = await setup(t, undefined, (dir) => {
     const options = sharedSkills(dir);
@@ -104,13 +106,16 @@ test("every switch of a skill that links to another warns before it moves the fo
     }],
     ["the inspector opened from a profile", async () => {
       if (!mainSwitch()) {
-        nav("profiles");
-        row("Release").click(); await tick();
+        await openProfile(doc, "Release");
         doc.querySelector<HTMLButtonElement>('[data-focus-key="profile-reader:Release:installed:agents:suite"]')!.click();
         await until("its switch can be pressed", () => mainSwitch()?.disabled === false);
       }
       return mainSwitch()!;
     }, () => button("Close inspector").click()],
+    ["the profile's own page", async () => {
+      await openProfile(doc, "Release");
+      return pageSwitch(doc)!;
+    }],
   ];
   for (const [surface, find, leave] of surfaces) {
     for (const press of ["Cancel", "Switch off anyway"]) {
@@ -135,6 +140,32 @@ test("every switch of a skill that links to another warns before it moves the fo
   await until("lint is switched off", () => idle() && !fs.existsSync(path.join(dir, "shared", "lint")));
   assert.ok(fs.existsSync(suite));
   assert.ok(doc.querySelector("#messages")!.textContent!.includes(`${reason}.`));
+});
+
+// Intent: the approved new Home offers Undo after a switch, and Undo passes the same checks as any switch.
+test("Undo puts back a skill switched off anyway, and undoing its switch on warns first", async (t) => {
+  const { dir, doc, button, until } = await setup(t, undefined, (dir) => {
+    const options = sharedSkills(dir);
+    saveProfiles(options.homes.packdeck, [{ name: "Release", on: false, members: [{ packId: "installed:agents", skillName: "suite" }] }]);
+    return options;
+  });
+  const suite = path.join(dir, "shared", "run-all");
+  const idle = () => doc.querySelector("#app[aria-busy=false]");
+  const message = () => doc.querySelector('[data-testid="undo-message"]')?.textContent;
+  const warning = () => [...doc.querySelectorAll('[role="dialog"]')].some((node) => node.textContent!.includes("Switch suite off anyway?"));
+  await openProfile(doc, "Release");
+  await until("the switch is there", () => pageSwitch(doc)?.disabled === false);
+  pageSwitch(doc)!.click();
+  await until("the warning opens", warning);
+  button("Switch off anyway").click();
+  await until("the message offers Undo", () => idle() && message() === "suite is offUndo");
+  assert.ok(!fs.existsSync(suite));
+  button("Undo").click();
+  await until("suite is back", () => idle() && message() === "suite is onUndo");
+  assert.ok(fs.existsSync(path.join(suite, "related", "SKILL.md")));
+  button("Undo").click();
+  await until("the warning opens again", warning);
+  assert.ok(fs.existsSync(suite));
 });
 
 test("the notice about a closed folder names only the skill it keeps in place, beside one that a link keeps in place", { skip: readsEverything }, async (t) => {

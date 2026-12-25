@@ -28,7 +28,7 @@ async function open(t: import('node:test').TestContext, answer?: Parameters<type
   fs.appendFileSync(config, '\n[mcp_servers.docs]\ncommand = "echo"\nargs = ["docs"]\n');
   requests['packdeck.profile.create']({ name: 'Daily' });
   const idle = () => until('the panel is idle', () => doc.querySelector('#app[aria-busy=false]'));
-  button('Refresh').click();
+  panel.refresh();
   await idle();
   nav('skills');
   const drawer = () => doc.querySelector('.inspector-drawer');

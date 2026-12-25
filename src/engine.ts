@@ -32,7 +32,7 @@ import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, whileShowing } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
-import { buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
+import { antigravityExcludes, buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
 import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./harnesses.ts";
@@ -2904,6 +2904,9 @@ export function openEngine(options: EngineOptions) {
     },
     grokSkillsOff() {
       return grokSkillsOff(options.home, options);
+    },
+    antigravityExcludes() {
+      return antigravityExcludes(options.homes);
     },
     agentDraftSave(): "app" | "typed-name" {
       return loadSettings(options.home).agentDraftSave ?? "app";

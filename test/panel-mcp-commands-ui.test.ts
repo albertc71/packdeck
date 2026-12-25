@@ -8,7 +8,7 @@ import { loadApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv, pluginSlug } from "../src/paths.ts";
-import { panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
+import { openProfile, panelWindow, setup, tick, waitForDom } from "./panel-setup.ts";
 
 function writeFile(filePath: string, content: string) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
@@ -202,15 +202,10 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   await waitForDom(doc, "profiles nav", () => Boolean(doc.querySelector('[data-focus-key="nav:profiles"]') && called.includes("packdeck.snapshot")));
   assert.equal(called.includes("packdeck.parts"), false, "startup should reuse snapshot partSummaries instead of a second full audit");
 
-  // Check expandable Contents on Profile (scoped strictly to the Contents section)
-  doc.querySelector<HTMLElement>('[data-focus-key="nav:profiles"]')!.click();
-  await waitForDom(doc, "profile contents toggle", () => Boolean(doc.querySelector('[data-focus-key="profile-contents-toggle:Work"]')));
-  const contentsSection = doc.querySelector<HTMLElement>('[data-testid="contents:profile-contents-toggle:Work"]')!;
-  const profileContentsBtn = contentsSection.querySelector<HTMLButtonElement>('[data-focus-key="profile-contents-toggle:Work"]')!;
-  assert.ok(profileContentsBtn.textContent?.includes("1 needs approval"));
-  profileContentsBtn.click();
-  await tick();
-  assert.ok(contentsSection.textContent?.includes("safe-echo"));
+  // The profile's own page lists the tool server with the yes it waits for
+  await openProfile(doc, "Work");
+  const waiting = [...doc.querySelectorAll('ul[aria-label="In Work"] li')].find((row) => row.textContent?.includes("safe-echo"));
+  assert.match(waiting?.textContent ?? "", /Needs your yes/);
 
   // Navigate to MCP tab & open safe-echo inspector
   doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
@@ -244,10 +239,8 @@ test("all 9 MCP sources, supported command folders, profile membership, hand-edi
   await waitForDom(doc, "command review row", () => Boolean(doc.querySelector('[data-command-id="claude:command:review.md"]')));
   assert.ok(doc.body.textContent?.includes("Collides with skill"));
   engine.toggleCommand("grok:command:deploy.md", false);
-  doc.querySelector<HTMLElement>('[data-focus-key="nav:profiles"]')!.click();
-  await tick();
-  // Trigger a refresh via clicking Scan/Refresh so snapshot picks up quarantined command
-  doc.querySelector<HTMLButtonElement>('[data-focus-key="refresh"]')?.click();
+  // Trigger a refresh via clicking Refresh so snapshot picks up quarantined command
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="refresh"]')!.click();
   await tick();
 
   // Check Ctrl+K search by status ("needs approval") finds MCP server and opens its inspector via keyboard Enter
@@ -543,7 +536,7 @@ test("MCP Inspector Check in agent separates config state from Connection not ch
 // stay while it holds the only notice about the record of the servers Packdeck switched off.
 test("the MCP tab stays with no servers while its record cannot be read, and its notice names the failure", async (t) => {
   let record = "";
-  const { doc, nav, button } = await setup(t, undefined, (dir) => {
+  const { doc, nav, button, refresh } = await setup(t, undefined, (dir) => {
     record = path.join(dir, "packdeck", "disabled-mcp.json");
     return { homes: { userHome: dir, packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [] } };
   });
@@ -551,7 +544,7 @@ test("the MCP tab stays with no servers while its record cannot be read, and its
   const mcpTab = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:mcp"]');
   assert.equal(mcpTab() === null, true, "with a readable record and no servers there is no tab");
   writeFile(record, "{corrupt");
-  button("Refresh").click();
+  refresh();
   await waitForDom(doc, "the MCP tab", mcpTab);
   assert.equal(doc.querySelector('[data-focus-key="hub-tab:commands"]') === null, true);
   mcpTab()!.click();

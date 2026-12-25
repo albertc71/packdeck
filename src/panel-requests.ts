@@ -13,6 +13,8 @@ import { hookReach, mcpReach, skillDetails } from "./checks.ts";
 import { PREVIEW_HASH_RE, type TerminalLaunchPreviewInput, type TerminalLaunchRunInput } from "./terminal-launch.ts";
 import { insideClosed, whileShowing } from "./closed-folders.ts";
 import { createSharedReads } from "./dedupe.ts";
+import { isExactExcludeMatch } from "./harness-state.ts";
+import { skillLinkName } from "./paths.ts";
 import { createSnapshotSource, type SnapshotStamp } from "./snapshot-parts.ts";
 import type { HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from "./types.ts";
 
@@ -320,8 +322,18 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       let bindings: ReturnType<typeof engine.bindings> = [];
       let bindingsError = "";
       try { bindings = engine.bindings(); } catch (error) { bindingsError = failure(error); }
-      // Each agent's own choice of copies is more than half of a large library's answer, and no screen shows it.
-      const { harnesses: _, ...dedupe } = engine.dedupe();
+      // Each agent's own choice of copies is more than half of a large library's answer, and the screens show only the
+      // names of the skills it leaves an agent with.
+      const { harnesses, ...dedupe } = engine.dedupe();
+      // Grok Build's own settings go by a skill's name and Antigravity's by its folder's name, so they hold off a
+      // profile's copy too, although the plugin written for the agent has it. That copy's folder has the skill's name.
+      const grokSkillsOff = engine.grokSkillsOff();
+      const grokOff = new Set(grokSkillsOff.map(({ name }) => name));
+      const antigravityOff = engine.antigravityExcludes();
+      const heldOff = (harness: string, { name }: { name: string }) =>
+        harness === "grok" ? grokOff.has(name) : harness === "antigravity" && antigravityOff.some((entry) => isExactExcludeMatch(entry, skillLinkName(name)));
+      const skillsLoaded = Object.fromEntries(harnesses.map(({ harness, activeItems, emittedProfileItems }) =>
+        [harness, [...new Set([...activeItems, ...emittedProfileItems.filter((item) => !heldOff(harness, item))].flatMap((item) => item.kind === "skill" ? [item.name] : []))].sort()]));
       return {
         packs,
         installed,
@@ -333,6 +345,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ...(stashError ? { mcpStashError: stashError } : {}),
         commands,
         dedupe,
+        skillsLoaded,
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),
         agents: engine.harnesses(),
@@ -340,7 +353,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         bindings,
         ...(bindingsError ? { bindingsError } : {}),
         ...engine.status(),
-        grokSkillsOff: engine.grokSkillsOff(),
+        grokSkillsOff,
       };
     });
   };

@@ -11,7 +11,6 @@ import {
   LibraryIcon,
   ListIcon,
   LockIcon,
-  PlusIcon,
   PuzzleIcon,
   SearchIcon,
   ServerIcon,
@@ -34,7 +33,6 @@ import { Toggle } from "@/components/ui/toggle"
 import { AgentsView } from "./agents-view"
 import { CommandsView } from "./commands-view"
 import { CoverageMatrixView } from "./coverage-matrix-view"
-import { DedupeBanner } from "./dedupe-banner"
 import { HooksView } from "./hooks-view"
 import { InstructionsView } from "./instructions-view"
 import { Library } from "./library"
@@ -61,54 +59,11 @@ import {
   type HarnessId,
   type HarnessSkillState,
 } from "./model"
-import { useDescription, usePanel, viewOn, type HubTab, type Panel } from "./panel-state"
+import { useDescription, usePanel, type HubTab, type Panel } from "./panel-state"
 import { builtLabel, builtTitle, PanelSwitch, SharedSwitchBadge, SwitchActions, switchLabel } from "./parts"
 import { ClearFilters, SkillFilters, useSkillFilters } from "./skill-filters"
 import type { Holder } from "./skill-switches"
 import { movesSharedFolder, selectionWidth, useVirtualRows } from "./virtual"
-
-const QuickProfileBar = React.memo(function QuickProfileBar() {
-  const { state, profiles, clashes, actions } = usePanel()
-  const busy = state.busy
-  const anyProfileOn = profiles.some((p) => p.on)
-  return (
-    <div aria-label="Quick profiles" className="quick-profiles flex max-h-24 shrink-0 flex-wrap items-center gap-1.5 overflow-auto border-b bg-surface px-[18px] py-2">
-      <span className="text-[11px] font-semibold tracking-[.05em] text-muted-foreground uppercase">Profiles</span>
-      {profiles.length ? (
-        <>
-          {profiles.map((p) => {
-            const hasClash = clashes.some((c) => c.profiles.includes(p.name))
-            return (
-              <Button
-                key={p.name}
-                type="button"
-                variant={p.on ? "secondary" : "outline"}
-                size="xs"
-                aria-pressed={p.on}
-                data-focus-key={`quick-profile:${p.name}`}
-                disabled={busy}
-                onClick={() => actions.toggleProfile(p.name, !p.on)}
-                title={`${p.name} · ${p.on ? "On" : "Off"}`}
-                className={`h-6 max-w-full gap-1.5 rounded-full px-2.5 text-xs ${p.on ? "border-success-border bg-success-soft text-success-foreground hover:bg-success-soft/80" : ""}`}
-              >
-                <i className={`size-1.5 rounded-full ${p.on ? "bg-success" : "bg-muted-foreground/40"}`} />
-                <span className="truncate">{p.name}</span>
-                {hasClash ? <Badge variant="warning" className="h-4 px-1 py-0 text-[10px]">clash</Badge> : null}
-              </Button>
-            )
-          })}
-          {anyProfileOn ? (
-            <span className="ml-auto"><SwitchActions label="Profile actions" action="Turn off all profiles" disabled={busy} onAction={actions.allProfilesOff} /></span>
-          ) : null}
-        </>
-      ) : (
-        <Button type="button" variant="outline" size="xs" onClick={actions.startCreate} className="h-6 px-2 text-[11px]">
-          <PlusIcon data-icon="inline-start" />New profile
-        </Button>
-      )}
-    </div>
-  )
-})
 
 export function Skills() {
   const { state, set, packs, installed, hooks, subagents, mcpServers, commands, enabled, actions, installedSearch } = usePanel()
@@ -166,7 +121,6 @@ export function Skills() {
 
   return (
     <div className="skills-hub flex min-h-0 flex-1 flex-col overflow-auto">
-      <QuickProfileBar />
       <div
         role="tablist"
         aria-label="Catalog sections"
@@ -196,7 +150,6 @@ export function Skills() {
       </div>
       <ClosedAgentFolders />
       {hubTab === "skills" ? <UnreadNotices /> : null}
-      <DedupeBanner />
       {emptySkills ? (
         <Empty className="m-auto max-w-[380px] flex-none">
           <EmptyHeader>

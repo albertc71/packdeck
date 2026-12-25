@@ -160,7 +160,7 @@ test("every section's switches stay locked until the check ends, the tray settin
     seen[name] = switches().length;
     for (const control of switches()) control.click();
   }
-  assert.ok(seen.Profiles > 0 && seen.Skills > 0 && seen.Settings > 1, JSON.stringify(seen));
+  assert.ok(seen.Home > 0 && seen.Library > 0 && seen.Settings > 1, JSON.stringify(seen));
   assert.deepEqual(kept, []);
   endCheck();
   await waitForDom(doc, "the check ends", () => doc.querySelector("#app[aria-busy=false]"));

@@ -1,19 +1,15 @@
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { request } from "./model"
 import { usePanel, type LinkedSkillOff } from "./panel-state"
 
 // Asked before Packdeck moves a skill's folder that links to another skill. The engine words the warning, so the app and
 // the packdeck command say the same.
 export function SwitchOffAnyway({ skill }: { skill: LinkedSkillOff }) {
-  const { state, set, run } = usePanel()
+  const { state, set, actions } = usePanel()
   const cancel = () => set({ confirmOff: null })
   const confirm = () => {
     cancel()
-    void run(
-      () => request("packdeck.installed.toggle", { pack: skill.pack, path: skill.path, enabled: false, anyway: true, ...(skill.harness ? { harness: skill.harness } : {}) }),
-      `Switching ${skill.name} off`,
-    )
+    actions.toggleInstalled(skill.pack, skill.path, false, skill.harness, true)
   }
   return (
     <Dialog open onOpenChange={(open) => { if (!open) cancel() }}>

@@ -14,7 +14,7 @@ test('reviewing a folder leaves the selected AI Studio thread intact', async t =
   type(doc.querySelector<HTMLTextAreaElement>('form[aria-label="New thread"] textarea')!, 'A skill that writes release notes from the git log');
   button('Make request').click();
   await until('the original request opens', () => doc.querySelector('[aria-label="Request"]'));
-  nav('profiles');
+  nav('skills');
   button('Add link or folder').click();
   await until('Add pack opens', () => doc.querySelector('[role="dialog"] #input-source'));
   type(doc.querySelector<HTMLInputElement>('[role="dialog"] #input-source')!, folder);
