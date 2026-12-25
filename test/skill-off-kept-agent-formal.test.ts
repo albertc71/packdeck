@@ -77,11 +77,12 @@ function setup(t: TestContext, agents: readonly string[]) {
 
 // Bounded check of one rule on the real command function: when packdeck skill off is given one name and no agent, every
 // agent found on the computer that loads the skill either ends up switched off or is named with the reason its folder
-// had to stay; when no agent can switch the skill, the command exits 1, names the reason and changes nothing on disk.
+// had to stay; when no agent can switch the skill, the command exits 1, names every kept-on agent with its reason, and
+// changes nothing on disk.
 // Bound: all 15 non-empty subsets of {codex, grok, copilot, kimi} reading ~/.agents/skills across every folder-staying
 // reason (plain control, nested skill, symlink target with and without --pack, folder linking to another skill with and
-// without --anyway, and closed subfolder where permissions apply), plus all 3 non-empty subsets of {codex, kimi} for
-// Codex's built-in system skill, running off, repeat off and on.
+// without --anyway, and closed subfolder where permissions apply), plus Codex and Grok Build desktop built-in system
+// skills, running off, repeat off and on.
 test("packdeck skill off with one name and no agent names every kept-on agent and reason across every subset of agents and folder-staying reason", async (t) => {
   const pool = ["codex", "grok", "copilot", "kimi"] as const;
   const subsets = Array.from({ length: 2 ** pool.length - 1 }, (_, mask) => pool.filter((_, i) => (mask + 1) & (1 << i)));
@@ -149,8 +150,17 @@ test("packdeck skill off with one name and no agent names every kept-on agent an
           assert.equal(off.status, 1, label);
           assert.equal(off.stdout, "", label);
           assert.deepEqual(files(), before, label);
-          if (spec.exactReason) assert.ok(off.stderr.includes(spec.exactReason), `${label}: ${off.stderr}`);
-          if (spec.reason) assert.ok(off.stderr.includes(hostsPath), `${label}: ${off.stderr}`);
+          const expectedAgents = listFormat.format(keptAgents.map((id) => agentName(id)));
+          const prefix = `${spec.name} was not switched for ${expectedAgents}: `;
+          assert.ok(off.stderr.startsWith(prefix), `${label}: got ${off.stderr}`);
+          const rest = off.stderr.slice(prefix.length);
+          if (spec.name === "suite") {
+            assert.ok(rest.startsWith(`${spec.exactReason}. Switching suite off anyway`), `${label}: ${off.stderr}`);
+            assert.ok(rest.endsWith("To do that, run the same command with --anyway."), `${label}: ${off.stderr}`);
+          } else {
+            if (spec.exactReason) assert.equal(rest, spec.exactReason, label);
+            if (spec.reason) assert.match(rest, spec.reason, label);
+          }
           continue;
         }
 
@@ -233,7 +243,7 @@ test("packdeck skill off with one name and no agent names every kept-on agent an
     const off = await packdeck("skill", "off", "builtin");
     commands += 1;
     assert.equal(off.status, 1);
-    assert.equal(off.stderr, "Built-in system skill cannot be quarantined");
+    assert.equal(off.stderr, `builtin was not switched for ${agentName("cursor")}: Built-in system skill cannot be quarantined`);
     assert.deepEqual(files(), before);
   }
 
@@ -252,6 +262,17 @@ test("packdeck skill off with one name names kept-on agents for multi-copy, libr
   skill(".copilot/skills/locked/part");
   skill(".kimi/skills/locked");
   skill(".kimi/skills/locked/part");
+  skill(".copilot/skills/linkedpair");
+  skill(".copilot/skills/other-c");
+  fs.symlinkSync(path.join(home, ".copilot/skills/other-c"), path.join(home, ".copilot/skills/linkedpair/ref"), linkType);
+  skill(".kimi/skills/linkedpair");
+  skill(".kimi/skills/other-k");
+  fs.symlinkSync(path.join(home, ".kimi/skills/other-k"), path.join(home, ".kimi/skills/linkedpair/ref"), linkType);
+  skill(".copilot/skills/liblocked");
+  skill(".copilot/skills/liblocked/part");
+  skill(".kimi/skills/liblocked");
+  skill(".kimi/skills/liblocked/part");
+  skill("team-pack/skills/liblocked");
   // Claude Code switches by settings rather than moving the link, so the symlink keeps base in place across repeated offs.
   skill(".agents/skills/base");
   fs.mkdirSync(path.join(home, ".claude/skills"), { recursive: true });
@@ -278,10 +299,34 @@ test("packdeck skill off with one name names kept-on agents for multi-copy, libr
   assert.ok(codexOff().includes(".agents/skills/sharedlib"));
 
   const beforeLocked = files();
-  const bothLocked = await packdeck("skill", "off", "locked");
-  assert.equal(bothLocked.status, 1, bothLocked.stderr);
-  assert.equal(bothLocked.stderr, "locked was not switched for GitHub Copilot CLI and Kimi Code CLI: Contains nested skills; cannot quarantine");
-  assert.deepEqual(files(), beforeLocked);
+  for (const args of [["locked"], ["locked", "--harness", "all"]]) {
+    const bothLocked = await packdeck("skill", "off", ...args);
+    assert.equal(bothLocked.status, 1, bothLocked.stderr);
+    assert.equal(bothLocked.stderr, "locked was not switched for GitHub Copilot CLI and Kimi Code CLI: Contains nested skills; cannot quarantine");
+    assert.deepEqual(files(), beforeLocked);
+  }
+
+  // Two locked copies already on: skill on exits 0, changes no skill or agent file, and never suggests --anyway.
+  const withoutReceipts = (list: ReturnType<typeof files>) => list.filter(([rel]) => rel !== ".packdeck/switch-receipts.json");
+  for (const name of ["locked", "linkedpair"]) {
+    const onLocked = await packdeck("skill", "on", name);
+    assert.equal(onLocked.status, 0, `${name}: ${onLocked.stderr}`);
+    assert.equal(onLocked.stderr, "", name);
+  }
+  assert.deepEqual(withoutReceipts(files()), withoutReceipts(beforeLocked));
+
+  // Two locked installed copies beside an identical library copy: library copy still switches off and kept-on agents are named.
+  const libLockedOff = await packdeck("skill", "off", "liblocked");
+  assert.equal(libLockedOff.status, 0, libLockedOff.stderr);
+  assert.deepEqual(
+    libLockedOff.stderr.split("\n").filter((line) => line.includes(" was not switched for ")),
+    ["liblocked was not switched for GitHub Copilot CLI and Kimi Code CLI: Contains nested skills; cannot quarantine."],
+  );
+  const switches = JSON.parse(fs.readFileSync(path.join(home, ".packdeck/switches.json"), "utf8")) as Array<{ packId: string; name: string; enabled: boolean }>;
+  assert.ok(switches.some((item) => item.packId === "team-pack" && item.name === "liblocked" && item.enabled === false));
+  const libLockedOn = await packdeck("skill", "on", "liblocked");
+  assert.equal(libLockedOn.status, 0, libLockedOn.stderr);
+  assert.deepEqual(libLockedOn.stderr.split("\n").filter((line) => line.includes(" was not switched for ")), []);
 
   for (let round = 0; round < 2; round += 1) {
     const linked = await packdeck("skill", "off", "base");
@@ -322,6 +367,21 @@ test("packdeck skill off with Grok external ignore does not falsely name Grok an
     assert.equal(res.status, 1, res.stderr);
     assert.equal(res.stderr, `outer was not switched for ${agentName("cursor")}: Contains nested skills; cannot quarantine`);
     assert.deepEqual(files(), before);
+  }
+
+  // Case C: Grok ignores two identical copies externally with no kept-on agent: skill off exits 0 and changes no skill or agent file.
+  {
+    const { home, packdeck, skill, files } = setup(t, ["grok"]);
+    fs.writeFileSync(path.join(home, ".grok/config.toml"), '[skills]\nignore = ["muted"]\n');
+    skill(".agents/skills/muted");
+    skill(".grok/skills/muted");
+    assert.equal((await packdeck("scan")).status, 0);
+    const withoutReceipts = (list: ReturnType<typeof files>) => list.filter(([rel]) => rel !== ".packdeck/switch-receipts.json");
+    const before = withoutReceipts(files());
+    const res = await packdeck("skill", "off", "muted");
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(res.stderr, "");
+    assert.deepEqual(withoutReceipts(files()), before);
   }
 });
 
