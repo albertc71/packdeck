@@ -4,7 +4,7 @@ import path from "node:path";
 import { isLeftOut } from "./closed-folders.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
-import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
+import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readHead, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
@@ -633,8 +633,8 @@ export function parseSource(source: string): {
 // A synchronous call cannot send SIGTERM and later escalate: it sends one signal at the timeout and then waits
 // for the command to exit, so a command that ignores SIGTERM would still hang. SIGKILL ends only that command;
 // the engine process survives and reports the failure.
-export function commandLimit(env: NodeJS.ProcessEnv = process.env): { timeout: number; killSignal: "SIGKILL" } {
-  const text = env.PACKDECK_COMMAND_TIMEOUT_MS;
+export function commandLimit(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): { timeout: number; killSignal: "SIGKILL" } {
+  const text = envValue(env, "PACKDECK_COMMAND_TIMEOUT_MS", platform);
   if (text === undefined || text === "") return { timeout: 5 * 60 * 1000, killSignal: "SIGKILL" };
   const timeout = Number(text);
   if (!/^[1-9][0-9]*$/.test(text) || !Number.isSafeInteger(timeout)) {
