@@ -345,7 +345,7 @@ export function apply(
       ...profiles.flatMap((profile) => {
         const slug = pluginSlug(profile.name);
         const dry = only?.has(slug) === false;
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, dry ? new Map() : undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots, leftOut && !dry ? { notices: leftOut, places: [] } : undefined, true, subagents);
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, dry ? new Map() : undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots, leftOut && !dry ? { notices: leftOut, places: [], switchedOff: new Map() } : undefined, true, subagents);
       }),
       ...dedupePlan.notices,
     ];
@@ -392,7 +392,7 @@ export function apply(
           // Written while a folder is away, a plugin loses the skills kept there, so one the switch never changed stays as
           // it is. A write that failed between taking the old plugin away and placing the new one leaves none.
           if (!changedPlugins.has(slug) && pathExists(path.join(home, "generated", "marketplace", "plugins", slug))) continue;
-          writeProfilePlugin(home, profile, packs, savedApprovals, new Map(), undefined, undefined, undefined, home, undefined, savedSwitches, undefined, savedDedupe.bySlug.get(slug), undefined, options.homes, options.allowRoots, { notices: retained, places: [] });
+          writeProfilePlugin(home, profile, packs, savedApprovals, new Map(), undefined, undefined, undefined, home, undefined, savedSwitches, undefined, savedDedupe.bySlug.get(slug), undefined, options.homes, options.allowRoots, { notices: retained, places: [], switchedOff: new Map() });
         }
       });
     } catch (rebuildError) {
@@ -3069,7 +3069,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
           route.notices.push(...said);
           return [];
         }
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, writes?.changed, dedupe, undefined, homes, undefined, writes?.leftOut && { notices: writes.leftOut, places: [] });
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, writes?.changed, dedupe, undefined, homes, undefined, writes?.leftOut && { notices: writes.leftOut, places: [], switchedOff: new Map() });
       } catch (error) {
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
