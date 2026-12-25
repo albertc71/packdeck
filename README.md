@@ -182,6 +182,7 @@ The rest of this file is a reference to the commands, the built-in checks, the A
 | [Building with AI](docs/building-with-ai.md) | The reply format, fix replies and saving a build |
 | [Review requests](docs/review-requests.md) | What a review request shares, leaves out and hides |
 | [Built-in checks in full](docs/built-in-checks.md) | The longer blocker rules, tool servers, how a scan reads files, the prompts |
+| [The prompts Packdeck sends](docs/prompts.md) | Every built-in prompt template, its id, version, purpose, values and exact text |
 | [AI routes and Send in detail](docs/ai-routes.md) | Send limits, accounts, and the Claude Code route |
 | [Agent commands and Codex plugins](docs/agent-commands.md) | When Packdeck runs agent commands, how it holds and stops them, and which Codex plugins are Packdeck's |
 | [Plugin parts](docs/plugin-parts.md) | What each agent gets of a plugin's commands, subagents, hooks and tool servers, each part's yes, and how Restore removes them |
@@ -926,7 +927,7 @@ By default, a tool server started through a package runner such as `npx` or `uvx
 ### More about checks
 
 - Each draft also stores compatibility rules for Claude Code, Codex, Antigravity and the Grok Build terminal ([details](docs/built-in-checks.md#compatibility-rules)).
-- `packdeck prompts` lists the built-in prompts with their versions, and `packdeck prompts <prompt-id>` prints one in full ([details](docs/built-in-checks.md#prompts)).
+- `packdeck prompts` lists the built-in prompts with their versions, and `packdeck prompts <prompt-id>` prints one in full ([all built-in prompts](docs/prompts.md), [details](docs/built-in-checks.md#prompts)).
 - [How a scan reads files](docs/built-in-checks.md#how-a-scan-reads-files) covers links, folder boundaries and skills already on this computer.
 
 ### AI review replies
