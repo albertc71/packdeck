@@ -103,7 +103,10 @@ async function pickSkills(t: TestContext, requests: ReturnType<typeof hookedLibr
   const pick = async () => {
     doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
     await waitForDom(doc, "the skills", () => picked.every(card));
-    for (const key of picked) card(key)!.querySelector<HTMLElement>('[role="checkbox"]')!.click();
+    for (const key of picked) {
+      const box = card(key)!.querySelector<HTMLElement>('[role="checkbox"]')!;
+      if (box.getAttribute("aria-checked") !== "true") box.click();
+    }
     await waitForDom(doc, "the batch bar", () => doc.querySelector(".batch-toolbar"));
   };
   mount(async (request, input) => requests[request](input));
@@ -148,7 +151,7 @@ test("Disable or Enable that a damaged state.json stops half way names the skill
     doc.querySelector<HTMLElement>('[data-focus-key="reload-steps"]')!.click();
     await waitForDom(doc, "the reload instructions open", () => doc.querySelector('[aria-label="How to tell each agent"]'));
     assert.deepEqual(
-      [...doc.querySelectorAll('[aria-label="How to tell each agent"] li > span')].map((node) => [node.firstChild?.textContent, node.querySelector("span")?.textContent]),
+      [...doc.querySelectorAll('[aria-label="How to tell each agent"] li > span:last-child')].map((node) => [node.firstChild?.textContent, node.querySelector("span")?.textContent]),
       [["Grok Build desktop", "start a new session"]],
     );
     doc.querySelector<HTMLElement>('[data-focus-key="reload-steps"]')!.click();
