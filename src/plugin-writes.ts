@@ -7,7 +7,7 @@ import {
   applySettingsAccess,
   assertPlainWritableSettingsTarget,
   createPrivateOwnedFile,
-  verifySettingsAclExternal,
+  verifySettingsAclExternalMany,
   verifySettingsFastStat,
   type SettingsAccess,
 } from "./settings-access.ts";
@@ -542,11 +542,10 @@ function restore(step: Step, record: () => void): void {
     const access = step.settingsAccess;
     if (!access || old === ABSENT) return;
     const accessChanged = `${file} changed permissions, owner, or access rules after Packdeck wrote it; its recovery copy was kept`;
-    // Run slow external ACL checks first, then cheap identity, metadata, and digest checks right before rename(2).
-    verifySettingsAclExternal(backup, access);
-    if (now !== ABSENT) {
-      try { verifySettingsAclExternal(file, access); } catch { throw new Error(accessChanged); }
-    }
+    // Run slow external ACL checks first (batched in one call on Windows), then cheap identity, metadata, and digest checks right before rename(2).
+    const aclChecks = [{ file: backup, expected: access, errorMessage: `the recovery copy for ${file} is missing or changed` }];
+    if (now !== ABSENT) aclChecks.push({ file, expected: access, errorMessage: accessChanged });
+    verifySettingsAclExternalMany(aclChecks);
     const curBackup = fs.lstatSync(backup, { bigint: true, throwIfNoEntry: false });
     if (!curBackup?.isFile() || (step.backupNode && fileNode(backup) !== step.backupNode)) {
       throw new Error(`the recovery copy for ${file} is missing or changed`);

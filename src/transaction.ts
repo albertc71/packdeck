@@ -10,6 +10,7 @@ import {
   captureSettingsAccess,
   cleanupOwnedFile,
   createPrivateOwnedFile,
+  settingsAclOps,
   settingsAccessEqual,
   verifySettingsAclExternal,
   verifySettingsFastStat,
@@ -359,6 +360,7 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     staged = createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder);
     if (targetAccess) applySettingsAccess(file, temporary, targetAccess);
     else if (POSIX) fs.chmodSync(temporary, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
+    else settingsAclOps.resetNewFileAcl(file, temporary);
     const stagedStat = fs.lstatSync(temporary, { bigint: true });
     // Run slow external ACL probe first, then cheap in-process content and stat checks immediately before rename(2).
     const finalConfirm = () => {

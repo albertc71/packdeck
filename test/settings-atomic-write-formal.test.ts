@@ -14,10 +14,16 @@ import {
   parseDarwinLsAcl,
   parseLinuxLsMarker,
   parseLinuxPosixAcl,
-  parseWindowsDirOwner,
-  parseWindowsIcaclsSddl,
+  parseWindowsIcaclsDacl,
+  parseWindowsSecuritySddl,
+  planDarwinAclApply,
+  sameWindowsPrincipal,
   settingsAclOps,
   settingsAccessEqual,
+  windowsPrivateLockArgs,
+  windowsResetAclArgs,
+  windowsRestoreAclArgs,
+  windowsSecurityCommand,
 } from "../src/settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
@@ -786,45 +792,88 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     });
     assert.equal(parseLinuxPosixAcl(""), null);
 
-    assert.deepEqual(parseDarwinLsAcl("-rw-------  1 alice  staff  17 Dec 24 12:00 settings.json\n"), {
+    const darwinPlain = parseDarwinLsAcl("-rw-------  1 alice  staff  17 Dec 24 12:00 settings.json\n")!;
+    assert.deepEqual(darwinPlain, {
       canonical: null,
       explicitRules: [],
+      inheritedRules: [],
       hasAllowRule: false,
       extended: false,
     });
-    assert.deepEqual(
-      parseDarwinLsAcl("-rw-r-----+ 1 alice  staff  17 Dec 24 12:00 settings.json\n 0: user:bob allow read\n 1: group:everyone inherited deny delete\n"),
-      {
-        canonical: "user:bob allow read\ngroup:everyone inherited deny delete",
-        explicitRules: ["user:bob allow read"],
-        hasAllowRule: true,
-        extended: true,
-      },
-    );
+    const darwinDenyOnly = parseDarwinLsAcl(
+      "-rw-r-----+ 1 alice  staff  17 Dec 24 12:00 settings.json\n 0: user:mallow inherited deny delete\n",
+    )!;
+    assert.deepEqual(darwinDenyOnly, {
+      canonical: "user:mallow inherited deny delete",
+      explicitRules: [],
+      inheritedRules: ["user:mallow inherited deny delete"],
+      hasAllowRule: false,
+      extended: true,
+    });
+    const darwinMixed = parseDarwinLsAcl(
+      "-rw-r-----+ 1 alice  staff  17 Dec 24 12:00 settings.json\n 0: user:bob allow read\n 1: group:everyone inherited deny delete\n",
+    )!;
+    assert.deepEqual(darwinMixed, {
+      canonical: "user:bob allow read\ngroup:everyone inherited deny delete",
+      explicitRules: ["user:bob allow read"],
+      inheritedRules: ["group:everyone inherited deny delete"],
+      hasAllowRule: true,
+      extended: true,
+    });
     assert.equal(parseDarwinLsAcl("-rw-r--r--? 1 alice  staff  17 Dec 24 12:00 settings.json\n"), null);
     assert.equal(parseDarwinLsAcl("lrwxr-xr-x  1 alice  staff  17 Dec 24 12:00 settings.json -> x\n"), null);
+    assert.equal(parseDarwinLsAcl("-rw-r-----+ 1 alice  staff  17 Dec 24 12:00 settings.json\n"), null);
+    assert.equal(parseDarwinLsAcl("-rw-r-----+ 1 alice  staff  17 Dec 24 12:00 settings.json\n 0: invalid entry\n"), null);
 
-    const inh1 = parseWindowsIcaclsSddl("\uFEFFsettings.json\r\nD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)\r\n")!;
-    const inh2 = parseWindowsIcaclsSddl("\uFEFFsettings.json\r\nD:AI(A;ID;FA;;;SY)(A;ID;FR;;;S-1-5-32-545)\r\n")!;
-    assert.equal(inh1.nontrivial, false);
-    assert.equal(settingsAccessEqual({ acl: inh1.sddl, winOwner: "PC\\Alice" }, { acl: inh2.sddl, winOwner: "PC\\Alice" }), false);
-    assert.equal(settingsAccessEqual({ acl: inh1.sddl, winOwner: "PC\\Alice" }, { acl: inh1.sddl, winOwner: "PC\\Bob" }), false);
+    // macOS ACL apply plan preserves matching inherited deny rules without chmod -N, inserts explicit rules via chmod +a#,
+    // clears unwanted inherited rules when target is plain, and refuses when required inherited rules were stripped.
+    const stagingInheritedDeny = parseDarwinLsAcl(
+      "-rw-------+ 1 alice  staff  0 Dec 24 12:00 .tmp\n 0: group:everyone inherited deny delete\n",
+    )!;
+    assert.deepEqual(planDarwinAclApply(stagingInheritedDeny, stagingInheritedDeny.canonical), { action: "noop" });
+    assert.deepEqual(planDarwinAclApply(stagingInheritedDeny, darwinMixed.canonical), {
+      action: "insert-explicit",
+      rules: ["user:bob allow read"],
+    });
+    assert.deepEqual(planDarwinAclApply(stagingInheritedDeny, null), { action: "reset-then-insert", rules: [] });
+    assert.deepEqual(planDarwinAclApply(darwinPlain, darwinMixed.canonical), { action: "refuse" });
 
-    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;S-1-5-21-1001)", "S-1-5-21-1001"), true);
-    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:AI(A;ID;FA;;;S-1-5-21-1001)", "S-1-5-21-1001"), false);
-    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;S-1-5-21-1001)(A;;FR;;;S-1-5-21-1002)", "S-1-5-21-1001"), false);
-    assert.equal(
-      parseWindowsDirOwner("12/25/2026  02:00 AM                17 DESKTOP\\alice          settings.json\r\n", "settings.json"),
-      "DESKTOP\\alice",
-    );
-    assert.equal(
-      parseWindowsDirOwner("12/25/2026  02:00 AM                17 MYPC\\Jane Doe          settings.json\r\n", "settings.json"),
-      "MYPC\\Jane Doe",
-    );
-    assert.equal(
-      parseWindowsDirOwner("12/25/2026  02:00 AM                17 ...                    settings.json\r\n", "settings.json"),
-      null,
-    );
+    // Windows CLM-safe Get-Acl SDDL parsing (full SID, well-known LA alias, trailing SACL stripped),
+    // principal comparison, protected owner-only SDDL verification, and non-shell icacls /L arguments.
+    const win1 = parseWindowsSecuritySddl("O:S-1-5-21-100-200-300-1001G:S-1-5-21-100-200-300-513D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)")!;
+    const win2 = parseWindowsSecuritySddl("O:S-1-5-21-100-200-300-1001G:S-1-5-21-100-200-300-513D:AI(A;ID;FA;;;SY)(A;ID;FR;;;BU)")!;
+    const winAdmin = parseWindowsSecuritySddl("O:LAG:S-1-5-21-100-200-300-513D:P(A;;FA;;;LA)S:AI(ML;;NW;;;ME)")!;
+    assert.deepEqual(win1, { owner: "S-1-5-21-100-200-300-1001", dacl: "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)" });
+    assert.deepEqual(winAdmin, { owner: "LA", dacl: "D:P(A;;FA;;;LA)" });
+    assert.equal(parseWindowsIcaclsDacl("\uFEFFsettings.json\r\nD:P(A;;FA;;;LA)S:AI(ML;;NW;;;ME)\r\n"), "D:P(A;;FA;;;LA)");
+    assert.equal(parseWindowsSecuritySddl("D:P(A;;FA;;;LA)"), null);
+    assert.equal(parseWindowsSecuritySddl("O:LAG:SYD:P(A;;FA;;;LA"), null);
+
+    assert.equal(sameWindowsPrincipal("LA", "S-1-5-21-100-200-300-500"), true);
+    assert.equal(sameWindowsPrincipal("S-1-5-21-100-200-300-500", "LA"), true);
+    assert.equal(sameWindowsPrincipal("S-1-5-21-100-200-300-500", "S-1-5-21-999-200-300-500"), false);
+    assert.equal(sameWindowsPrincipal("SY", "S-1-5-18"), true);
+    assert.equal(sameWindowsPrincipal("BA", "S-1-5-32-544"), true);
+
+    assert.equal(settingsAccessEqual({ acl: win1.dacl, winOwner: win1.owner }, { acl: win2.dacl, winOwner: win2.owner }), false);
+    assert.equal(settingsAccessEqual({ acl: winAdmin.dacl, winOwner: "LA" }, { acl: winAdmin.dacl, winOwner: "S-1-5-21-100-200-300-500" }), true);
+    assert.equal(settingsAccessEqual({ acl: win1.dacl, winOwner: win1.owner }, { acl: win1.dacl, winOwner: "S-1-5-21-100-200-300-1002" }), false);
+
+    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;S-1-5-21-100-200-300-1001)", "S-1-5-21-100-200-300-1001"), true);
+    assert.equal(isWindowsOwnerOnlyProtectedSddl("O:LAG:SYD:P(A;;FA;;;LA)", "S-1-5-21-100-200-300-500"), true);
+    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:AI(A;ID;FA;;;S-1-5-21-100-200-300-1001)", "S-1-5-21-100-200-300-1001"), false);
+    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;LA)(A;;FR;;;BU)", "S-1-5-21-100-200-300-500"), false);
+    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;LA)EXTRA", "S-1-5-21-100-200-300-500"), false);
+
+    const trickyPath = "C:\\Users\\A & B %TEMP% | ^test\\settings.json";
+    const winCmd = windowsSecurityCommand([trickyPath]);
+    assert.match(winCmd.file, /powershell\.exe$/i);
+    assert.equal(winCmd.args.some((arg) => arg.includes(trickyPath)), false, "Windows path must travel via env, never command line");
+    assert.equal(winCmd.env.PACKDECK_SECURITY_PATHS, trickyPath);
+    assert.ok(windowsPrivateLockArgs(trickyPath, "S-1-5-21-1-1001").includes("/L"));
+    assert.ok(windowsResetAclArgs(trickyPath).includes("/L"));
+    assert.ok(windowsResetAclArgs(trickyPath).includes("/reset"));
+    assert.ok(windowsRestoreAclArgs("C:\\Users\\A & B", "C:\\temp\\a.sddl").includes("/L"));
     assert.equal(formatWindowsIcaclsRestore(".tmp", "D:P(A;;FA;;;SY)").toString("utf16le"), "\uFEFF.tmp\r\nD:P(A;;FA;;;SY)\r\n");
   }
 
