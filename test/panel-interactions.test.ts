@@ -3973,3 +3973,68 @@ test('Skills mode button reads By agent / pack and Command Palette uses agent wo
   assert.ok(claudeOption.textContent?.includes('Agent'), `installed agent folder badged Agent: ${claudeOption.textContent}`);
   assert.ok(!/\bHarness\b/i.test(claudeOption.textContent ?? ''), claudeOption.textContent ?? '');
 });
+
+// Intent: reopening a panel window while an Antigravity Send runs in the engine restores the running Send,
+// streamed reply, and waiting permission question so the person can answer and see it finish; a pending profile preview
+// tray command keeps its preview on Home while still restoring the sidebar's Asks you indicator.
+test('a reopened panel window restores a running Antigravity Send and its waiting permission question, and keeps a pending tray preview on Home', async t => {
+  const { dir, requests, service, until } = await studioWith(t, undefined, (dir) => {
+    const scenario = path.join(dir, 'agy-scenario.json');
+    fs.writeFileSync(scenario, JSON.stringify({
+      log: path.join(dir, 'agy.log'),
+      earlyChunks: ['{"selection":["S1"],'],
+      asks: [{ title: 'Run command', kind: 'execute', rawInput: { command: 'ls ~/Documents' } }],
+      chunks: ['"name":"Testing mix"}'],
+    }));
+    return { agy: () => ({ command: process.execPath, args: [agyStandIn, scenario] }) };
+  });
+  requests['packdeck.profile.create']({ name: 'Source' });
+  requests['packdeck.profile.add']({ name: 'Source', pack: 'matt' });
+  const mix = requests['packdeck.draft.mix']({ name: 'Testing mix', profiles: ['Source'] });
+  const shown = requests['packdeck.draft.request']({ id: mix.id, text: 'Only testing skills' }) as { sha256: string };
+  const running = requests['packdeck.send']({ id: mix.id, agent: 'antigravity', request: shown.sha256, text: 'Only testing skills', send: 'reopen-send-1' });
+  t.after(async () => {
+    requests['packdeck.send.cancel']({ send: 'reopen-send-1' });
+    await running.catch(() => undefined);
+  });
+  await until('the Send waits for a permission answer', () => requests['packdeck.send.list']()[0]?.permission !== null);
+
+  const previewWin = panelWindow(t);
+  previewWin.dom.window.packdeckTray = {
+    onCommand: () => () => undefined,
+    takePending: async () => [{ kind: 'toggle', name: 'Source', enabled: true, preview: true }],
+    keep: async () => ({ on: true, available: true }),
+    setKeep: async (on: boolean) => ({ on, available: true }),
+  };
+  previewWin.mount(async (name, input) => requests[name](input));
+  const previewDoc = previewWin.dom.window.document;
+  await until('the profile preview opens on Home with Asks you in the sidebar', () =>
+    previewDoc.querySelector('[data-focus-key="confirm-switch"]')
+    && /Asks you/.test(previewDoc.querySelector('#nav [data-focus-key="nav:studio"]')?.textContent ?? ''),
+  );
+  previewWin.dom.window.close();
+
+  const fresh = panelWindow(t);
+  fresh.mount(async (name, input) => requests[name](input));
+  const freshDoc = fresh.dom.window.document;
+  await until('reopened window shows the Antigravity permission question and live text', () =>
+    freshDoc.querySelector('[aria-label="Antigravity permission"]')
+    && freshDoc.querySelector('[aria-label="Live reply"]')?.textContent === '{"selection":["S1"],',
+  );
+  const question = freshDoc.querySelector('[aria-label="Antigravity permission"]')!;
+  assert.match(question.textContent ?? '', /Antigravity asks: Run command/);
+  assert.equal(question.querySelector('[aria-label="What it asks to do"]')?.textContent, 'command: ls ~/Documents');
+  assert.match(freshDoc.querySelector('[aria-label="Send progress"]')?.textContent ?? '', /Waiting for your answer/);
+  assert.ok(!question.querySelector('button:focus'), 'no permission button takes focus');
+
+  const reject = [...question.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Reject')!;
+  reject.click();
+  await running;
+  await until('reopened window clears Sending and shows the checked result', () =>
+    !freshDoc.querySelector('[aria-label="Send progress"]')
+    && /Sent to Antigravity · reply checked/.test(freshDoc.querySelector('[aria-label="Send result"]')?.textContent ?? ''),
+  );
+  const logEntries = fs.readFileSync(path.join(dir, 'agy.log'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(logEntries.filter((e) => e.permissionAnswer).map((e) => e.permissionAnswer), [{ outcome: { outcome: 'selected', optionId: 'no' } }]);
+  assert.ok(service.threads.get(mix.id)!.messages.some((m) => m.role === 'event' && m.text === 'You chose “Reject” when Antigravity asked: Run command'));
+});

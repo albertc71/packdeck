@@ -9,6 +9,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createWorker } from "../desktop/src/engine-worker.ts";
 import { createRequests, shellLimit, type Answer, type EngineRequest, type FsChangeEvent } from "../desktop/src/requests.ts";
+import type { ActiveSendSummary } from "../src/panel-requests.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 import { rebuildReads } from "../src/rebuild-reads.ts";
 
@@ -31,6 +32,7 @@ class Engine extends EventEmitter {
   answer(id: number, answer: Answer): void { this.emit("message", { ...answer, id }); }
   // As the engine process says, whenever it changes, whether a program its AI work started may still run.
   report(programs: boolean): void { this.emit("message", { programs }); }
+  reportSends(sends: ActiveSendSummary[]): void { this.emit("message", { sends }); }
   fsChanged(event: FsChangeEvent): void { this.emit("message", { fsChanged: event }); }
 }
 
@@ -68,32 +70,35 @@ test("launch forks once, only the initial reads pass the PATH wait, and a restar
   const add = requests.request("packdeck.add", { source: "example/pack" });
   const snapshot = requests.request("packdeck.snapshot", {});
   const drafts = requests.request("packdeck.draft.list", {});
+  const sends = requests.request("packdeck.send.list", {});
   const read = requests.request("packdeck.read", {});
   await tick();
   assert.deepEqual(engine.messages, [
     { watch: true },
     { id: 2, name: "packdeck.snapshot", input: {} },
     { id: 3, name: "packdeck.draft.list", input: {} },
+    { id: 4, name: "packdeck.send.list", input: {} },
   ]);
   engine.answer(2, { ok: true, value: {} });
   engine.answer(3, { ok: true, value: [] });
-  await Promise.all([snapshot, drafts]);
+  engine.answer(4, { ok: true, value: [] });
+  await Promise.all([snapshot, drafts, sends]);
   resolveEnv({ PATH: "/login/bin" });
   await tick();
-  assert.deepEqual(engine.messages.slice(3), [
+  assert.deepEqual(engine.messages.slice(4), [
     { path: "/login/bin" },
     { id: 1, name: "packdeck.add", input: { source: "example/pack" } },
-    { id: 4, name: "packdeck.read", input: {} },
+    { id: 5, name: "packdeck.read", input: {} },
   ]);
   engine.answer(1, { ok: true, value: {} });
-  engine.answer(4, { ok: true, value: {} });
+  engine.answer(5, { ok: true, value: {} });
   await Promise.all([add, read]);
   engine.emit("exit", 1);
   const routes = requests.request("packdeck.routes", {});
   await tick();
   assert.deepEqual(forks[1], { env: { PATH: "/login/bin" }, pathReady: true });
-  assert.deepEqual(engines[1].messages, [{ watch: true }, { id: 5, name: "packdeck.routes", input: {} }]);
-  engines[1].answer(5, { ok: true, value: [] });
+  assert.deepEqual(engines[1].messages, [{ watch: true }, { id: 6, name: "packdeck.routes", input: {} }]);
+  engines[1].answer(6, { ok: true, value: [] });
   await routes;
 });
 
@@ -603,4 +608,40 @@ test("the quit says Packdeck could not confirm its AI work stopped exactly when 
     }
   }
   t.diagnostic(`${cases} orders`);
+});
+
+// Intent: active Send and permission updates pushed by the engine reach main immediately and clear if the
+// engine exits unexpectedly.
+test("sends updates are forwarded to onSends and cleared when the active engine exits", async () => {
+  const engines: Engine[] = [];
+  const seen: ActiveSendSummary[][] = [];
+  const requests = createRequests({
+    env: Promise.resolve({ PATH: "/bin" }),
+    fork: () => {
+      const engine = new Engine();
+      engines.push(engine);
+      return engine;
+    },
+    quit: () => undefined,
+    stopFailed: () => undefined,
+    onSends: (sends) => seen.push(sends),
+  });
+  requests.launch();
+  const active: ActiveSendSummary = {
+    send: "s1",
+    target: "11111111-1111-4111-8111-111111111111",
+    scope: "draft",
+    title: "Mix: Testing",
+    request: "a".repeat(64),
+    kind: "mix",
+    label: "Antigravity",
+    model: null,
+    startedAt: 100,
+    cancelling: false,
+    permission: { number: 1, title: "Run command" },
+  };
+  engines[0].reportSends([active]);
+  assert.deepEqual(seen, [[active]]);
+  engines[0].emit("exit", 1);
+  assert.deepEqual(seen, [[active], []]);
 });

@@ -1,5 +1,6 @@
 import * as React from "react"
 import { AgentContext, harnessIconKeyFromPackId, type AgentIdentity } from "@/components/harness-icons"
+import type { ActiveSend, SendOutcome, SendScope } from "../../../src/panel-requests.ts"
 import type { PermissionAsk } from "../../../src/types.ts"
 import { HARNESSES } from "../../../src/harness-registry"
 import { createSnapshotHolder } from "../../../src/snapshot-parts"
@@ -470,7 +471,7 @@ function usePanelState() {
       ...(shouldResetHarness(s.commandHarness) ? { commandHarness: "all" } : {}),
     }
   }
-  const run = React.useCallback(async (action: () => unknown, activity = "Working…", undo?: Undo, undoText?: (data: Snapshot) => string) => {
+  const run = React.useCallback(async (action: () => unknown, activity = "Working…", undo?: Undo, undoText?: (data: Snapshot) => string, initial = false) => {
     if (busy.current) return
     busy.current = true
     writeEpoch.current++
@@ -482,6 +483,7 @@ function usePanelState() {
     set({ busy: true, activity, readerRefreshing: false, error: "", notice: "", refusedChange: null, clipboardFailed: null, undo: null })
     // The action's notice and reload steps are kept even when the snapshot after it fails, as the action already ran.
     const done: Partial<State> = { busy: false, activity: "" }
+    let restored: ActiveSend[] = []
     try {
       const value = await action()
       const result = report(value, state.data?.agents)
@@ -517,6 +519,12 @@ function usePanelState() {
         }
       }
       done.drafts = await request("packdeck.draft.list")
+      if (initial) {
+        const listed = await request("packdeck.send.list").catch(() => [])
+        if (Array.isArray(listed)) restored = listed as ActiveSend[]
+        // Wait for initial tray commands before deciding whether reopening should auto-navigate to a running Send.
+        await trayPendingReady.current
+      }
       Object.assign(done, await readOpenInspectorPatch(done.data, () => true))
     } catch (error) {
       done.error = (error as Error)?.message || String(error)
@@ -527,15 +535,24 @@ function usePanelState() {
       if (said.length) done.notice = [done.notice ?? "", ...said].filter(Boolean).join("\n")
       if (done.undo) done.undo = { ...done.undo, until: Date.now() + UNDO_MS }
       busy.current = false
+      const attached = mounted.current && restored.length ? attachRunningSendsRef.current(restored) : null
       // A notice a background read added while the action ran is kept beside the action's own.
       set((s) => {
         // Merge against the current list so a dismissal during the request still takes effect.
         const pending = new Map(s.reload.map((step) => [step.agent, step]))
         for (const step of done.reload ?? []) pending.set(step.agent, step)
+        const nextData = done.data ?? s.data
+        const nextDrafts = done.drafts ?? s.drafts
+        const sending = attached ? { ...s.sending, ...attached } : s.sending
+        const nav = initial && restored.length && deferredTrayCommands.current.length === 0 && s.view === "profiles" && !s.profileOpen && !s.confirmOff && !s.profileImpact && !s.reader
+          ? initialSendViewPatch(restored, nextData, nextDrafts, s)
+          : {}
         return applySnapshotPatch(s, {
           // A library from the last launch never outlives the check: without a fresh one it goes, before anything unlocks.
           ...(s.unchecked ? { unchecked: false, ...(done.data ? {} : { data: null, parts: [] }) } : {}),
           ...done,
+          ...nav,
+          sending,
           reload: [...pending.values()],
           notice: joinNotices(done.notice, s.notice),
         })
@@ -749,6 +766,13 @@ function usePanelState() {
   }, [routesOff, loadRoutes])
   // Sends that Cancel was pressed on, so their failure reads as cancelled rather than as an error.
   const cancelled = React.useRef(new Set<string>())
+  const mounted = React.useRef(true)
+  const sendPolls = React.useRef(new Map<string, ReturnType<typeof setInterval>>())
+  React.useEffect(() => () => {
+    mounted.current = false
+    for (const poll of sendPolls.current.values()) clearInterval(poll)
+    sendPolls.current.clear()
+  }, [])
   // Sign-ins that Cancel was pressed on, by session, so their end reads as cancelled.
   const signInCancelled = React.useRef(new Set<string>())
   const sendCount = React.useRef(0)
@@ -764,6 +788,215 @@ function usePanelState() {
     catch (error) { updatePlan({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
   }, [updatePlan])
 
+  const sendViewPatch = (target: string, scope: SendScope, data: Snapshot | null, drafts: DraftSummary[], current: State): Partial<State> => {
+    const clear = { reader: null, confirmPack: "", confirmRestore: false, focusConnections: false, focusAgents: false }
+    if (scope === "draft") {
+      if (viewOn(data, "studio")) {
+        const known = drafts.some((d) => d.id === target) || Boolean(current.sending[target])
+        return {
+          ...clear,
+          view: "studio",
+          thread: known ? target : "",
+          ...(current.addOpen && current.addThread !== target ? { addOpen: false, addThread: "" } : {}),
+        }
+      }
+      if (data?.liveReply === "tab" && viewOn(data, "live")) return { ...clear, view: "live" }
+      return { ...clear, view: "studio", thread: target }
+    }
+    if (scope === "ask") return { ...clear, view: "studio", thread: "", compose: "ask", addOpen: false, addThread: "" }
+    if (scope === "plan") {
+      if (data?.askPanel === "studio") return { ...clear, view: "studio", thread: "", compose: "plan", addOpen: false, addThread: "" }
+      if (viewOn(data, "ask-packdeck")) return { askDock: true }
+      return {}
+    }
+    return { ...clear, view: "studio", thread: "", compose: "organize", addOpen: false, addThread: "" }
+  }
+
+  const initialSendViewPatch = (active: ActiveSend[], data: Snapshot | null, drafts: DraftSummary[], current: State): Partial<State> => {
+    const asking = active.find((item) => item.permission !== null)
+    if (asking) return sendViewPatch(asking.target, asking.scope, data, drafts, current)
+    const draft = active.find((item) => item.scope === "draft")
+    if (draft && data?.liveReply === "tab" && viewOn(data, "live")) return { view: "live", reader: null, confirmPack: "", confirmRestore: false }
+    const first = active[0]
+    return first ? sendViewPatch(first.target, first.scope, data, drafts, current) : {}
+  }
+
+  const finishAttachedSend = React.useCallback(async (active: ActiveSend, outcome?: SendOutcome) => {
+    const poll = sendPolls.current.get(active.send)
+    if (poll) {
+      clearInterval(poll)
+      sendPolls.current.delete(active.send)
+    }
+    const localCancel = cancelled.current.delete(active.send)
+    if (!mounted.current) return
+    const label = (outcome?.status === "checked" && outcome.label) || active.label
+    if (active.scope === "draft") {
+      const done: Partial<State> = {}
+      let checked = false
+      if (outcome?.status === "checked") {
+        done.notice = `Sent to ${label}. The reply was checked as a pasted one would be.`
+        checked = true
+      } else if (outcome?.status === "cancelled" || (localCancel && outcome?.status === "failed" && /^Send cancelled\b/.test(outcome.message))) {
+        done.notice = `Send to ${label} cancelled. Nothing was applied.`
+      } else if (outcome?.status === "failed") {
+        done.error = outcome.message
+      }
+      try { done.drafts = await request("packdeck.draft.list") } catch { /* the next request reads it again */ }
+      if (!mounted.current) return
+      const text = done.error || done.notice || ""
+      set((s) => {
+        if (s.sending[active.target]?.send !== active.send) return {}
+        const { [active.target]: _, ...rest } = s.sending
+        return {
+          ...done,
+          sending: rest,
+          ...(outcome ? { sent: { ...s.sent, [active.target]: { request: active.request, label, checked, text } } } : {}),
+        }
+      })
+      return
+    }
+    if (active.scope === "ask") {
+      const done: Partial<State> = {}
+      let conversation: AskConversation | undefined
+      let stale = false
+      if (outcome?.status === "checked") {
+        conversation = outcome.value as AskConversation | undefined
+        done.notice = `Sent to ${label}. The answer was kept in this conversation.`
+      } else if (outcome?.status === "stale-preview") {
+        stale = true
+        done.error = outcome.message
+      } else if (outcome?.status === "cancelled" || localCancel) {
+        done.notice = `Send to ${label} cancelled. Nothing was kept.`
+      } else if (outcome?.status === "failed") {
+        done.error = outcome.message
+      }
+      set((s) => {
+        if (s.sending.ask?.send !== active.send) return {}
+        const { ask: _, ...rest } = s.sending
+        const kept = conversation
+          ? { ask: { ...s.ask, current: conversation, shown: null, text: "", attachment: "", pasted: "" } }
+          : stale ? { ask: { ...s.ask, shown: null, pasted: "" } } : {}
+        return { ...done, ...kept, sending: rest }
+      })
+      await refreshAsk()
+      if (conversation) await refreshSendHistory()
+      return
+    }
+    if (active.scope === "plan") {
+      const done: Partial<State> = {}
+      let conversation: PlanConversation | undefined
+      let stale = false
+      if (outcome?.status === "checked") {
+        conversation = outcome.value as PlanConversation | undefined
+        done.notice = `Sent to ${label}. The answer was kept in this conversation; nothing changes until you press Apply.`
+      } else if (outcome?.status === "stale-preview") {
+        stale = true
+        done.error = outcome.message
+      } else if (outcome?.status === "cancelled" || localCancel) {
+        done.notice = `Send to ${label} cancelled. Nothing was kept.`
+      } else if (outcome?.status === "failed") {
+        done.error = outcome.message
+      }
+      set((s) => {
+        if (s.sending.plan?.send !== active.send) return {}
+        const { plan: _, ...rest } = s.sending
+        const kept = conversation
+          ? { plan: { ...s.plan, current: conversation, shown: null, text: "", pasted: "" } }
+          : stale ? { plan: { ...s.plan, shown: null, pasted: "" } } : {}
+        return { ...done, ...kept, sending: rest }
+      })
+      await refreshPlan()
+      if (conversation) await refreshSendHistory()
+      return
+    }
+    const done: Partial<State> = {}
+    let reply: OrganizerReply | null = null
+    let stale = false
+    if (outcome?.status === "checked") {
+      const value = outcome.value as { reply?: OrganizerReply; warning?: string } | undefined
+      reply = value?.reply ?? null
+      done.notice = [`Sent to ${label}. The reply was checked; nothing changes until you apply tags.`, value?.warning].filter(Boolean).join(" ")
+    } else if (outcome?.status === "cancelled" || localCancel) {
+      done.notice = `Send to ${label} cancelled. Nothing was applied.`
+    } else if (outcome?.status === "failed") {
+      done.error = outcome.message
+      stale = Boolean(outcome.stale)
+    }
+    set((s) => {
+      if (s.sending.organizer?.send !== active.send) return {}
+      if (active.organizer && s.organizer) {
+        return finishOrganizerSend(s, { send: active.send, sha256: active.request, snapshot: active.organizer.snapshot, page: active.organizer.page }, done, reply, stale)
+      }
+      const { organizer: _, ...rest } = s.sending
+      return { ...done, sending: rest }
+    })
+    if (reply) await refreshSendHistory()
+  }, [set, refreshAsk, refreshPlan, refreshSendHistory])
+
+  const attachRunningSendsRef = React.useRef<(list: ActiveSend[]) => Record<string, Sending>>(() => ({}))
+  attachRunningSendsRef.current = (list: ActiveSend[]): Record<string, Sending> => {
+    const added: Record<string, Sending> = {}
+    for (const active of list) {
+      if (sendPolls.current.has(active.send)) continue
+      added[active.target] = {
+        send: active.send,
+        request: active.request,
+        kind: active.kind,
+        label: active.label,
+        model: active.model,
+        startedAt: active.startedAt,
+        cancelling: active.cancelling,
+        stage: active.stage,
+        reply: active.reply,
+        thinking: active.thinking,
+        end: active.end,
+        permission: active.permission,
+      }
+      if ((active.scope === "ask" || active.scope === "plan") && active.conversation) {
+        const id = active.conversation
+        void request("packdeck.ask.get", { id }).then((conversation) => {
+          if (!mounted.current || !conversation) return
+          if (active.scope === "ask") updateAsk({ current: conversation })
+          else updatePlan({ current: conversation })
+        }, () => undefined)
+      }
+      let reading = false
+      let end = { ...active.end }
+      const poll = setInterval(() => {
+        if (reading || !mounted.current) return
+        reading = true
+        request("packdeck.send.status", { send: active.send, since: end }).then((answer) => {
+          if (!mounted.current) return
+          if (answer.running === false) {
+            void finishAttachedSend(active, answer.outcome as SendOutcome | undefined)
+            return
+          }
+          end = answer.end
+          set((s) => {
+            const now = s.sending[active.target]
+            if (now?.send !== active.send) return {}
+            return {
+              sending: {
+                ...s.sending,
+                [active.target]: {
+                  ...now,
+                  cancelling: now.cancelling || Boolean(answer.cancelling),
+                  stage: answer.stage,
+                  reply: now.reply + answer.reply,
+                  thinking: now.thinking + answer.thinking,
+                  end: answer.end,
+                  permission: answer.permission,
+                },
+              },
+            }
+          })
+        }, () => undefined).finally(() => { reading = false })
+      }, 400)
+      sendPolls.current.set(active.send, poll)
+    }
+    return added
+  }
+
   const beginSend = (id: string, route: SendRoute, requestHash = "", kind = "") => {
     const send = `send-${Date.now()}-${++sendCount.current}`
     const startedAt = Date.now()
@@ -771,9 +1004,10 @@ function usePanelState() {
     let reading = false
     let end = { reply: 0, thinking: 0 }
     const poll = setInterval(() => {
-      if (reading) return
+      if (reading || !mounted.current) return
       reading = true
       request("packdeck.send.status", { send, since: end }).then((answer) => {
+        if (!mounted.current) return
         end = answer.end
         set((s) => {
           const now = s.sending[id]
@@ -782,7 +1016,12 @@ function usePanelState() {
         })
       }, () => undefined).finally(() => { reading = false })
     }, 400)
-    const stopPolling = () => { clearInterval(poll); cancelled.current.delete(send) }
+    sendPolls.current.set(send, poll)
+    const stopPolling = () => {
+      clearInterval(poll)
+      sendPolls.current.delete(send)
+      cancelled.current.delete(send)
+    }
     return { send, stopPolling }
   }
 
@@ -1499,7 +1738,18 @@ function usePanelState() {
     }, mode === "fork" ? `Forking ${skill}` : `Improving ${skill} with AI`),
     answerPermission: (id: string, number: number, option: string) => {
       const sending = state.sending[id]
-      if (sending) void request("packdeck.send.permission", { send: sending.send, number, option }).catch((error) => set({ error: (error as Error)?.message || String(error) }))
+      if (!sending) return
+      void request("packdeck.send.permission", { send: sending.send, number, option }).then(
+        (result) => {
+          if (!mounted.current || !result?.answered) return
+          set((s) => {
+            const now = s.sending[id]
+            if (now?.send !== sending.send || now.permission?.number !== number) return {}
+            return { sending: { ...s.sending, [id]: { ...now, permission: null } } }
+          })
+        },
+        (error) => { if (mounted.current) set({ error: (error as Error)?.message || String(error) }) },
+      )
     },
     cancelSend: (id: string) => {
       const sending = state.sending[id]
@@ -1565,11 +1815,14 @@ function usePanelState() {
   const trayModalOpen = React.useRef(false)
   trayModalOpen.current = Boolean(state.profileImpact || state.confirmOff)
   const deferredTrayCommands = React.useRef<TrayCommand[]>([])
+  const trayPendingReady = React.useRef<Promise<void>>(Promise.resolve())
   const dispatchTrayCommand = React.useCallback((command: TrayCommand) => {
     if (command.kind === "confirmOff") {
       set({ confirmOff: "profiles" })
     } else if (command.kind === "failed") {
       set((s) => ({ ...s, error: command.message, notice: joinNotices(command.notes?.join("\n"), s.notice) }))
+    } else if (command.kind === "openSend") {
+      set((s) => sendViewPatch(command.target, command.scope, s.data, s.drafts, s))
     } else if (command.kind === "toggle") {
       latestActions.current.toggleProfile(command.name, command.enabled, command.preview, command.notes)
     } else {
@@ -1589,7 +1842,7 @@ function usePanelState() {
       dispatchTrayCommand(command)
     }
     const offCommand = bridge.onCommand(handle)
-    void bridge.takePending().then((queued) => {
+    trayPendingReady.current = bridge.takePending().then((queued) => {
       for (const command of queued) handle(command)
     }).catch((error) => {
       if (active) set({ error: error instanceof Error ? error.message : String(error) })
@@ -1622,7 +1875,7 @@ const DescriptionContext = React.createContext<Panel["descriptionStore"] | null>
 export function PanelProvider({ children }: { children: React.ReactNode }) {
   const panel = usePanelState()
   // The first snapshot is asked for after the first drawing, outside the effect, because run draws as it goes.
-  React.useEffect(() => { const timer = setTimeout(() => { void panel.run(async () => undefined, "Loading library…"); void panel.showLastLibrary() }); return () => clearTimeout(timer) }, [])
+  React.useEffect(() => { const timer = setTimeout(() => { void panel.run(async () => undefined, "Loading library…", undefined, undefined, true); void panel.showLastLibrary() }); return () => clearTimeout(timer) }, [])
   return (
     <PanelContext.Provider value={panel}>
       <AgentContext.Provider value={panel.agents}>
