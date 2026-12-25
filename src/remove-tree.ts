@@ -28,3 +28,18 @@ export function removeTree(target: string, force = false, beforeRetry?: (error: 
   }
 }
 
+// Where Windows refuses to unlink a link to a folder, the link is removed as a folder, which leaves what it leads to.
+export function removeLink(target: string, confirm: () => void = () => {}): void {
+  confirm();
+  try {
+    fs.unlinkSync(target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "EISDIR") {
+      confirm();
+      fs.rmdirSync(target);
+      return;
+    }
+    throw error;
+  }
+}

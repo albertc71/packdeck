@@ -848,7 +848,7 @@ Ask your agent to switch something on or off, or to put a skill in a profile or 
 
 Staging checks the set as Apply would, and keeps it on the change card in the desktop app's Plugins view, marked as made by your coding agent. A set that touches the locked core is not kept, and neither is one the check refuses for any other reason. Nothing else changes until you press Apply on its card. Discard drops the set. Undo on its card takes back the applied set while it is the newest in History. A set nobody applies is dropped after a day.
 
-Only the desktop app's Apply applies a staged set. No `packdeck` command does, because your agent could run that command too. Apply applies the set as its card shows it. If the check reads differently by then, nothing changes and the card shows the new check.
+Only the desktop app's Apply applies a staged set. No `packdeck` command does, because your agent could run that command too. Apply applies the set as its card shows it. If the check reads differently by then, or Apply stops and puts everything back, nothing changes and the card offers the set again with a new check.
 
 `packdeck-change` runs only `plugins list`, `list`, `plugins check` and `plugins stage`. It tells the agent never to apply, switch, undo, restore, add or remove anything itself.
 
@@ -965,7 +965,7 @@ In Ask Packdeck you change the [plugin list](#plugins) by talking. Press Ctrl+J 
 
 Each message is a request you can read in full before Copy prompt or Send. The request, prompt `change-plan` version 1, holds your message, the conversation so far, each plugin's id, kind, state and one-line description, and the change-set format. It holds no skill file. As in Ask, local paths are screened out and possible credentials are refused. The reply is an answer in plain text and at most one change set, within 64 KB. Any other reply is refused and nothing is kept.
 
-The change set shows on a card under the answer. The card lists each step of the plugin list's check, with an Agent's folders and the skills found there, and has the raw reply folded away. **Apply** applies the set exactly as the card shows it, the way the Plugins view does, and **Discard** sets it aside. If the set is refused, the card gives the reason for each refused operation and offers no Apply, and nothing changes. After Apply, **Undo** on the card takes the set back while it is still the newest in Plugins' History.
+The change set shows on a card under the answer. The card lists each step of the plugin list's check, with an Agent's folders and the skills found there, and has the raw reply folded away. **Apply** applies the set exactly as the card shows it, the way the Plugins view does, and **Discard** sets it aside. If the set is refused, the card gives the reason for each refused operation and offers no Apply, and nothing changes. If Apply stops and puts everything back, the card offers the set again with a new check. After Apply, **Undo** on the card takes the set back while it is still the newest in Plugins' History.
 
 Packdeck makes one call with no tools, so the AI never changes anything itself. Only your press does. A set may also add or remove an [Agent](docs/plugins.md#adding-an-agent). If a reply has a logo link, Packdeck fetches it once, when the reply arrives, with the same checks as the Plugins view, and keeps the image with the answer. The card shows the image, or a letter tile if the link could not be fetched. Later checks and Apply use the kept image and never reach the link again.
 

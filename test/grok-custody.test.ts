@@ -402,6 +402,32 @@ test("a copy that stopped part way is left and named, not deleted", (t) => {
   assert.ok(fs.readdirSync(path.join(homes.grok, "plugins")).some((name) => name.startsWith(`.${slug}.packdeck-`)), "the partial stage is still on disk");
 });
 
+// Source: the review of what a stopped set removes, and VISION.md: "A file or folder that someone edited by hand is left as it
+// is and named, never overwritten or removed".
+for (const way of ["a switch", "a staged set"]) {
+  test(`a note put by hand into the copy ${way} is making is left and named, and nothing is switched on`, async (t) => {
+    const { engine, homes, read } = setup(t);
+    const { id } = await engine.stagedSets.stage({ name: "set.json", text: JSON.stringify({ operations: [{ op: "switch", id: `profile:${profile}`, enabled: true }] }) });
+    const { digest } = engine.stagedSets.check({ id });
+    let note = "";
+    const copy = fs.copyFileSync;
+    t.mock.method(fs, "copyFileSync", (from: fs.PathLike, to: fs.PathLike, mode?: number) => {
+      copy(from, to, mode);
+      if (note || !String(to).includes(`.${slug}.packdeck-`)) return;
+      note = path.join(path.dirname(String(to)), "notes.md");
+      fs.writeFileSync(note, "Written by hand.\n");
+    });
+    let said = "";
+    try { said = way === "a switch" ? engine.on(profile).effects.join() : engine.stagedSets.decide({ id, decision: "apply", digest, person: true }).warning ?? ""; }
+    catch (error) { said = String(error); }
+    assert.equal(fs.readFileSync(note, "utf8"), "Written by hand.\n");
+    const stage = path.join(homes.grok, "plugins", path.relative(path.join(homes.grok, "plugins"), note).split(path.sep)[0]);
+    assert.ok(said.includes(`Packdeck left ${stage}`), said);
+    assert.equal(read(), CONFIG);
+    if (way === "a staged set") assert.equal(engine.stagedSets.list()[0].decision, "unconfirmed", "the set is not offered again while the copy is there");
+  });
+}
+
 test("restore stops when the folder is replaced after its entries were read, and changes no setting", (t) => {
   const { root, homes, plugin, file, read } = setup(t);
   let swap = false;
