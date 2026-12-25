@@ -416,8 +416,8 @@ for (const { name, field, damaged, readable } of both) {
 
   // VISION.md: "Failures are named, never guessed".
   test(`the commands that print what needs ${name} name a damaged one on the error output and keep their JSON`, async (t) => {
-    const { engine, homes, at } = library(t);
-    const env = { ...stripAgentEnv(), PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_AGENTS_SKILLS: at("..", "agents"), PACKDECK_GEMINI_SKILLS: at("..", "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
+    const { engine, homes, root, at } = library(t);
+    const env = { ...stripAgentEnv(), HOME: root, USERPROFILE: root, PACKDECK_HOME: homes.packdeck, PACKDECK_CLAUDE_HOME: homes.claude, PACKDECK_CODEX_HOME: homes.codex, PACKDECK_GEMINI_HOME: homes.gemini, PACKDECK_GROK_HOME: homes.grok, PACKDECK_AGENTS_SKILLS: at("..", "agents"), PACKDECK_GEMINI_SKILLS: at("..", "gemini-skills"), PACKDECK_REGISTER_CLI: "0" };
     const [, text, error] = damaged.at(-1)!;
     const own: Record<string, string> = {
       hooks: engine.hooks().find((item) => item.sourceKind === "installed")!.id, mcp: engine.mcpServers().find((item) => item.sourceKind === "installed")!.id,
