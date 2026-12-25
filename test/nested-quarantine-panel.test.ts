@@ -1,11 +1,11 @@
 // Intent: in the desktop panel, after switching off a skill inside a skill's folder, the outer skill can be switched
-// off too (both on All Skills and via the folder's own switch in By agent / pack), and switching each on again in
-// either order puts both folders back where they were with their original permissions.
+// off too (both on its row in the Library and with the folder's own switch when the Library is grouped), and switching
+// each on again in either order puts both folders back where they were with their original permissions.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { setup } from "./panel-setup.ts";
+import { setup, skillRow } from "./panel-setup.ts";
 
 function skill(folder: string, description: string, extras: Record<string, string> = {}) {
   fs.mkdirSync(folder, { recursive: true });
@@ -32,7 +32,7 @@ function tree(root: string, at = ""): string[] {
     });
 }
 
-test("All Skills switches inner off, outer off, then both on in either order without error", async (t) => {
+test("the Library's rows switch inner off, outer off, then both on in either order without error", async (t) => {
   let skillsDir = "";
   let beforeTree: string[] = [];
   const { doc, nav, until } = await setup(t, undefined, (dir) => {
@@ -58,11 +58,11 @@ test("All Skills switches inner off, outer off, then both on in either order wit
   });
 
   const idle = () => doc.querySelector("#app[aria-busy=false]");
-  const card = (rel: string) => doc.querySelector(`.skill-card[data-skill-key="installed:cursor:${rel}"]`)!;
-  const sw = (rel: string) => card(rel).querySelector<HTMLButtonElement>("button[role=switch]")!;
+  const listed = (rel: string) => skillRow(doc, `installed:cursor:${rel}`)!;
+  const sw = (rel: string) => listed(rel).querySelector<HTMLButtonElement>("button[role=switch]")!;
 
-  nav("installed");
-  await until("skills load", () => card("suite") && card("suite/lint") && idle());
+  await nav("installed");
+  await until("skills load", () => listed("suite") && listed("suite/lint") && idle());
   assert.equal(sw("suite").disabled, true, "suite starts locked");
   assert.equal(sw("suite").getAttribute("aria-checked"), "true");
 
@@ -108,7 +108,7 @@ test("folder switch on Shared agents switches lint off, then suite off, then res
   let codexDir = "";
   let grokDir = "";
   let beforeTree: string[] = [];
-  const { doc, nav, row, tick, until } = await setup(t, undefined, (dir) => {
+  const { doc, nav, until } = await setup(t, undefined, (dir) => {
     const at = (...parts: string[]) => path.join(dir, ...parts);
     skillsDir = at("shared");
     codexDir = at("codex");
@@ -132,27 +132,25 @@ test("folder switch on Shared agents switches lint off, then suite off, then res
   });
 
   const idle = () => doc.querySelector("#app[aria-busy=false]");
-  const detailHead = () => doc.querySelector(".detail-head")?.textContent ?? "";
-  const packSwitch = () => doc.querySelector<HTMLButtonElement>('.detail-head button[role="switch"]')!;
+  const heading = () => doc.querySelector('[data-pack-heading="installed:agents"]')?.parentElement?.textContent ?? "";
+  const packSwitch = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="pack-switch:installed:agents"]')!;
 
-  nav("library");
-  await until("Shared agents appears", () => row("Shared agents") && idle());
-  row("Shared agents").click();
-  await tick();
-  await until("pack detail loads", () => packSwitch() && detailHead().includes("2/2 on"));
+  await nav("library");
+  await until("the folder's heading shows", () => packSwitch() && idle());
+  assert.match(heading(), /^Shared agents.* · 2\/2 on$/);
 
   packSwitch().click();
-  await until("after 1st press", () => idle() && detailHead().includes("1/2 on"));
+  await until("after 1st press", () => idle() && heading().endsWith(" · 1/2 on"));
 
   packSwitch().click();
   await until("2nd press finishes", () => idle());
   assert.doesNotMatch(doc.querySelector("#messages")?.textContent ?? "", /already exists/);
   assert.equal(packSwitch().getAttribute("aria-checked"), "false", "pack switch off after 2nd press");
-  assert.ok([...doc.querySelectorAll(".detail-head span")].some((el) => el.textContent === "Off"), `expected Off badge in ${detailHead()}`);
+  assert.match(heading(), / · Off$/);
   assert.deepEqual(tree(skillsDir), []);
 
   packSwitch().click();
-  await until("after 3rd press", () => idle() && packSwitch().getAttribute("aria-checked") === "true" && detailHead().includes("2/2 on"));
+  await until("after 3rd press", () => idle() && packSwitch().getAttribute("aria-checked") === "true" && heading().endsWith(" · 2/2 on"));
   assert.deepEqual(tree(skillsDir), beforeTree);
   const codexCfg = fs.existsSync(path.join(codexDir, "config.toml")) ? fs.readFileSync(path.join(codexDir, "config.toml"), "utf8") : "";
   const grokCfg = fs.existsSync(path.join(grokDir, "config.toml")) ? fs.readFileSync(path.join(grokDir, "config.toml"), "utf8") : "";
