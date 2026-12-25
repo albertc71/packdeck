@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { HARNESSES, configReadersOfRoot, loadsSkillAt, readersOfRoot } from "./harness-registry.ts";
+import { shellVariables } from "./hook-home.ts";
 import type { HarnessId, Homes, SkillRoot } from "./types.ts";
 
 interface SkillRootSpec {
@@ -150,6 +151,7 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
   };
   return {
     userHome: fallback,
+    ...(process.platform === "win32" ? { windowsEnv: shellVariables(env) } : {}),
     packdeck: env.PACKDECK_HOME ?? base.packdeck,
     claude,
     codex,

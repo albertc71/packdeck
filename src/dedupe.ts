@@ -10,6 +10,7 @@ import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-regis
 import { isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
+import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
@@ -52,6 +53,8 @@ export interface DedupeItem {
   declaredBySkill?: string;
   path: string;
   identity: CanonicalIdentity;
+  // What Claude Code alone compares this hook by, where its shell reads a path that the other agents' shells may not.
+  claudeIdentity?: CanonicalIdentity;
   disabledIn?: HarnessId[];
   targetHarnesses?: HarnessId[];
   hookMeta?: HookMeta;
@@ -332,6 +335,11 @@ export function sameContent(left: CanonicalIdentity, right: CanonicalIdentity): 
   return left.sha256 === right.sha256 || (left.asWritten ?? left.sha256) === (right.asWritten ?? right.sha256);
 }
 
+function sameContentIn(harness: HarnessId, left: DedupeItem, right: DedupeItem): boolean {
+  const identityOf = (item: DedupeItem) => (harness === "claude" ? item.claudeIdentity : undefined) ?? item.identity;
+  return sameContent(identityOf(left), identityOf(right));
+}
+
 export function normalizeHookEvent(event: string): string {
   return event.trim().replace(/[_-]/g, "").toLowerCase();
 }
@@ -350,14 +358,19 @@ export function comparableMatcher(matcher: string): string {
 // (such as `"$PLUGIN_ROOT"'/parts/abc/guard.sh'` emitted by posixCommand).
 // Pass posixBlanks: true to split unquoted words on ASCII space, tab, CR, and LF rather than /\s/.
 export function splitShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
-  const words: string[] = [];
-  const wordRe = options?.posixBlanks
-    ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+)/g
-    : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
-  for (const match of command.matchAll(wordRe)) {
-    words.push(match[0].replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? ""));
-  }
-  return words;
+  return quotedShellWords(command, options).map(unquoteShellWord);
+}
+
+function shellWord(options?: { posixBlanks?: boolean }): RegExp {
+  return options?.posixBlanks ? /(?:(?:"[^"]*"|'[^']*'|[^ \t\r\n"'])+)/g : /(?:(?:"[^"]*"|'[^']*'|[^\s"'])+)/g;
+}
+
+function quotedShellWords(command: string, options?: { posixBlanks?: boolean }): string[] {
+  return command.match(shellWord(options)) ?? [];
+}
+
+function unquoteShellWord(word: string): string {
+  return word.replace(/"([^"]*)"|'([^']*)'/g, (_, dq, sq) => dq ?? sq ?? "");
 }
 
 const SHELL_KEYWORDS = new Set([
@@ -1127,7 +1140,7 @@ export function selectHarnessDedupe(
           // Hooks combine across all visible roots: a matching entry in two roots runs twice.
           for (const prior of activeForKind) {
             const realMatch = sameRealPath(prior.identity.realPath, item.identity.realPath);
-            const contentMatch = sameContent(prior.identity, item.identity);
+            const contentMatch = sameContentIn(harness, prior, item);
             if (realMatch) {
               symlinkAliases.push({
                 classification: "symlink-alias",
@@ -1248,7 +1261,7 @@ export function selectHarnessDedupe(
     );
     for (const item of profileCandidates) {
       const sameIdentity = (prior: DedupeItem) =>
-        sameRealPath(prior.identity.realPath, item.identity.realPath) || sameContent(prior.identity, item.identity);
+        sameRealPath(prior.identity.realPath, item.identity.realPath) || sameContentIn(harness, prior, item);
       const rootCover = activeForKind.find(sameIdentity);
       const sameProfileCover = !rootCover
         ? emittedForKind.find((prior) => prior.slug === item.slug && sameIdentity(prior))
@@ -1444,6 +1457,7 @@ function extractHooksFromObject(
   filePath: string,
   items: DedupeItem[],
   baseDir: string,
+  hookHome?: HookHome,
   pluginRoot?: string,
   fromPlugin = pluginRoot !== undefined,
 ): void {
@@ -1474,7 +1488,9 @@ function extractHooksFromObject(
       ? [expandRoot(command), ...explicitArgs.map(expandRoot)]
       : null;
     const within = fromPlugin ? pluginRoot : undefined;
-    const identity = writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within });
+    const identityWith = (home?: HomeReader | null) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, home });
+    const everywhere = hookHome?.everywhere, claude = rootId === "claude" ? hookHome?.claude(record.shell) : null;
+    const identity = identityWith(everywhere);
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:${index++}:${identity.sha256.slice(0, 12)}`,
@@ -1484,6 +1500,7 @@ function extractHooksFromObject(
       sourceKind: "root",
       path: filePath,
       identity,
+      ...(claude && claude !== everywhere ? { claudeIdentity: identityWith(claude) } : {}),
       hookMeta: { event: normalizeHookEvent(event), matcher: matcher.trim(), hookType, target: rawTarget.trim() },
     });
   };
@@ -1551,23 +1568,38 @@ export function resolveLocalScriptBytes(
   return resolveLocalScriptBytesFromTokens(splitShellWords(input, options), baseDir, options?.within);
 }
 
+// The command with the home folder in its program and its script written out, so one named through ~ or $HOME compares
+// as its full path does. The arguments after them stay as written, on both sides alike.
+export function homeWrittenOut(command: string, home: HomeReader | null | undefined, options?: { posixBlanks?: boolean }): string {
+  if (!home) return command;
+  const words = quotedShellWords(command, options);
+  const paths = words.length >= 2 && isInterpreterName(unquoteShellWord(words[0])) ? 2 : 1;
+  let at = 0;
+  return command.replace(shellWord(options), (word) => {
+    const read = at < paths ? home(words, at) : null;
+    at++;
+    return read ?? word;
+  });
+}
+
 // What a hook in a settings or plugin file is compared by. The Hooks list compares by it too, so the list and the report
 // agree; anyLauncher is for the list alone, which counts one script as one hook whichever program starts it.
 export function writtenHookIdentity(
   hook: { event: string; matcher: string; hookType: string; target: string; argv: readonly string[] | null },
   baseDir: string | null,
-  options?: { within?: string; anyLauncher?: boolean },
+  options?: { within?: string; anyLauncher?: boolean; home?: HomeReader | null },
 ): CanonicalIdentity {
+  const target = hook.hookType === "command" ? homeWrittenOut(hook.target, options?.home, { posixBlanks: process.platform !== "win32" }) : hook.target;
   const script = hook.hookType !== "command"
     ? null
     : hook.argv
       ? resolveLocalScriptBytesFromTokens(hook.argv, baseDir, options?.within)
-      : resolveLocalScriptBytes(hook.target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within });
+      : resolveLocalScriptBytes(target, baseDir, { posixBlanks: process.platform !== "win32", within: options?.within });
   return comparableHookIdentity(
     hook.event,
     hook.matcher,
     hook.hookType,
-    hook.target,
+    target,
     null,
     script?.bytes ?? null,
     script?.args ?? "",
@@ -1739,6 +1771,7 @@ function extractAntigravityHooksFromObject(
   filePath: string,
   items: DedupeItem[],
   baseDir: string,
+  hookHome?: HookHome,
 ): void {
   if (
     obj.hooks &&
@@ -1747,7 +1780,7 @@ function extractAntigravityHooksFromObject(
     Object.keys(obj).length === 1 &&
     !("enabled" in (obj.hooks as Record<string, unknown>))
   ) {
-    extractHooksFromObject(obj, rootId, filePath, items, baseDir);
+    extractHooksFromObject(obj, rootId, filePath, items, baseDir, hookHome);
     return;
   }
   for (const [groupName, rawGroup] of Object.entries(obj)) {
@@ -1755,7 +1788,7 @@ function extractAntigravityHooksFromObject(
     const group = rawGroup as Record<string, unknown>;
     if (group.enabled === false) continue;
     const before = items.length;
-    extractHooksFromObject({ hooks: group }, rootId, filePath, items, baseDir);
+    extractHooksFromObject({ hooks: group }, rootId, filePath, items, baseDir, hookHome);
     for (let i = before; i < items.length; i++) {
       items[i].id = `root:${rootId}:hook:${groupName}:${i - before}:${items[i].identity.sha256.slice(0, 12)}`;
     }
@@ -1768,6 +1801,7 @@ function extractTomlHooks(
   filePath: string,
   items: DedupeItem[],
   baseDir: string,
+  hookHome?: HookHome,
   disabledGrokNames?: ReadonlySet<string>,
   grokPrefix?: string,
 ): void {
@@ -1782,7 +1816,7 @@ function extractTomlHooks(
     const explicitArgv = parsed.type === "command" && parsed.command && parsed.args !== undefined
       ? [parsed.command, ...parsed.args]
       : null;
-    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir);
+    const identity = writtenHookIdentity({ event: parsed.event, matcher: parsed.matcher, hookType: parsed.type, target: rawTarget, argv: explicitArgv }, baseDir, { home: hookHome?.everywhere });
     const name = `${normalizeHookEvent(parsed.event)}:${parsed.matcher || "*"}:${rawTarget.trim()}`;
     items.push({
       id: `root:${rootId}:hook:toml:${idx++}:${identity.sha256.slice(0, 12)}`,
@@ -1811,6 +1845,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
   const items: DedupeItem[] = [];
   const warnings: DedupeWarning[] = [];
   const homeScope = homes.userHome ?? "";
+  const hookHome = readHookHome(homes);
   const grokConfig = path.join(homes.grok, "config.toml");
   const grokCompat = readGrokCompatState(grokConfig, warnings, homeScope, readSettings);
   if (grokCompat.dottedConflict) {
@@ -1904,7 +1939,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         const stem = entry.name.replace(/\.json$/i, "");
         if (grokDisabledHooks.has(`global/${stem}`) || grokDisabledHooks.has(stem)) continue;
         const before = items.length;
-        extractHooksFromObject(parsed, "grok", full, items, grokHooksDir);
+        extractHooksFromObject(parsed, "grok", full, items, grokHooksDir, hookHome);
         // Filter out individual handlers disabled in ~/.grok/disabled-hooks.
         if (grokDisabledHooks.size > 0 && parsed.hooks && typeof parsed.hooks === "object" && !Array.isArray(parsed.hooks)) {
           const disabledIndices = new Set<number>();
@@ -1939,23 +1974,23 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     }
   }
   const grokConfigText = readGrokConfigText(grokConfig, undefined, homeScope);
-  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, grokDisabledHooks, "config.toml");
+  if (grokConfigText) extractTomlHooks(grokConfigText, "grok", grokConfig, items, homes.grok, hookHome, grokDisabledHooks, "config.toml");
 
   for (const file of [path.join(homes.claude, "settings.json"), path.join(homes.claude, "settings.local.json")]) {
     const parsed = readJsonSafe(file, warnings, "claude", homeScope);
-    if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude);
+    if (parsed) extractHooksFromObject(parsed, "claude", file, items, homes.claude, hookHome);
   }
   const cursorHooks = path.join(resolvedHomes.cursor, "hooks.json");
   const cursorParsed = readJsonSafe(cursorHooks, warnings, "cursor", homeScope);
-  if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks));
+  if (cursorParsed) extractHooksFromObject(cursorParsed, "cursor", cursorHooks, items, path.dirname(cursorHooks), hookHome);
 
   const codexHooks = path.join(homes.codex, "hooks.json");
   const codexParsed = readJsonSafe(codexHooks, warnings, "codex", homeScope);
-  if (codexParsed) extractHooksFromObject(codexParsed, "codex", codexHooks, items, homes.codex);
+  if (codexParsed) extractHooksFromObject(codexParsed, "codex", codexHooks, items, homes.codex, hookHome);
 
   const geminiHooks = path.join(homes.gemini, "hooks.json");
   const geminiParsed = readJsonSafe(geminiHooks, warnings, "antigravity", homeScope);
-  if (geminiParsed) extractAntigravityHooksFromObject(geminiParsed, "gemini", geminiHooks, items, homes.gemini);
+  if (geminiParsed) extractAntigravityHooksFromObject(geminiParsed, "gemini", geminiHooks, items, homes.gemini, hookHome);
 
   for (const [rootId, dir, harness] of [
     ["copilot", path.join(resolvedHomes.copilot, "hooks"), "copilot"],
@@ -1969,7 +2004,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         if (!entry.name.endsWith(".json")) continue;
         const full = path.join(dir, entry.name);
         const parsed = readJsonSafe(full, warnings, harness);
-        if (parsed) extractHooksFromObject(parsed, rootId, full, items, dir);
+        if (parsed) extractHooksFromObject(parsed, rootId, full, items, dir, hookHome);
       }
     } catch (error) {
       warnings.push({ code: "unreadable-path", harness, path: dir, message: `${dir} could not be listed (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
@@ -1982,7 +2017,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
     if (!fs.existsSync(configFile)) continue;
     try {
       const stat = fs.statSync(configFile);
-      if (stat.isFile()) extractTomlHooks(fs.readFileSync(configFile, "utf8"), rootId, configFile, items, path.dirname(configFile));
+      if (stat.isFile()) extractTomlHooks(fs.readFileSync(configFile, "utf8"), rootId, configFile, items, path.dirname(configFile), hookHome);
     } catch (error) {
       warnings.push({ code: "unreadable-path", harness: "kimi", path: configFile, message: `${configFile} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
     }
@@ -2392,6 +2427,7 @@ export function verifyGrokInspect(
     const leaderSock = path.join(scratch, "leader.sock");
     fs.mkdirSync(workDir, { recursive: true });
     const userHome = homes.userHome ?? path.dirname(homes.claude);
+    const hookHome = readHookHome(homes);
     const env: NodeJS.ProcessEnv = {
       PATH: process.env.PATH,
       ...(process.platform === "win32"
@@ -2504,7 +2540,7 @@ export function verifyGrokInspect(
         try {
           const fileObj = JSON.parse(fs.readFileSync(hook.target, "utf8")) as Record<string, unknown>;
           const tempItems: DedupeItem[] = [];
-          extractHooksFromObject(fileObj, pluginLabel, hook.target, tempItems, path.dirname(hook.target), pluginRoot, Boolean(hook.source?.plugin_name));
+          extractHooksFromObject(fileObj, pluginLabel, hook.target, tempItems, path.dirname(hook.target), hookHome, pluginRoot, Boolean(hook.source?.plugin_name));
           for (const item of tempItems) {
             if (item.hookMeta) {
               expandedHooks.push({
@@ -2525,7 +2561,7 @@ export function verifyGrokInspect(
         const label = hook.source?.plugin_name ? `plugin:${hook.source.plugin_name}` : `${hook.source?.type ?? "user"}:${hook.source?.path ?? ""}`;
         const hookType = (hook.hookType ?? "command").trim().toLowerCase();
         const baseDir = hook.source?.path ? (fs.existsSync(hook.source.path) && fs.statSync(hook.source.path).isDirectory() ? hook.source.path : path.dirname(hook.source.path)) : userHome;
-        const identity = writtenHookIdentity({ event: hook.event ?? "", matcher: hook.matcher ?? "", hookType, target: hook.target, argv: null }, baseDir);
+        const identity = writtenHookIdentity({ event: hook.event ?? "", matcher: hook.matcher ?? "", hookType, target: hook.target, argv: null }, baseDir, { home: hookHome.everywhere });
         expandedHooks.push({
           event: normalizeHookEvent(hook.event ?? ""),
           matcher: (hook.matcher ?? "").trim(),
@@ -2686,7 +2722,7 @@ function scanPublishedPluginForHarness(
       const before = items.length;
       const file = path.join(skill.directory, "SKILL.md");
       const declared = gateFrontMatter(fs.readFileSync(file))?.values.get("hooks");
-      extractHooksFromObject({ hooks: declared }, `published:${slug}`, file, items, skill.directory, pluginDir);
+      extractHooksFromObject({ hooks: declared }, `published:${slug}`, file, items, skill.directory, undefined, pluginDir);
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";
         items[i].profileName = profile.name;
@@ -2705,7 +2741,7 @@ function scanPublishedPluginForHarness(
       const before = items.length;
       for (const value of Object.values(parsed)) {
         if (value && typeof value === "object" && !Array.isArray(value)) {
-          extractHooksFromObject({ hooks: value }, `published:${slug}`, agyHooksFile, items, pluginDir, pluginDir);
+          extractHooksFromObject({ hooks: value }, `published:${slug}`, agyHooksFile, items, pluginDir, undefined, pluginDir);
         }
       }
       for (let i = before; i < items.length; i++) {
@@ -2723,7 +2759,7 @@ function scanPublishedPluginForHarness(
     const parsed = readJsonSafe(hooksFile, warnings, harness);
     if (parsed) {
       const before = items.length;
-      extractHooksFromObject(parsed, `published:${slug}`, hooksFile, items, path.dirname(hooksFile), pluginDir);
+      extractHooksFromObject(parsed, `published:${slug}`, hooksFile, items, path.dirname(hooksFile), undefined, pluginDir);
       for (let i = before; i < items.length; i++) {
         items[i].sourceKind = "profile";
         items[i].profileName = profile.name;
@@ -2840,7 +2876,7 @@ export function runDedupeCheck(
         const rootMatch = selection.activeItems.find(
           (active) =>
             active.kind === pub.kind &&
-            (sameRealPath(active.identity.realPath, pub.identity.realPath) || sameContent(active.identity, pub.identity)),
+            (sameRealPath(active.identity.realPath, pub.identity.realPath) || sameContentIn(copyHarness, active, pub)),
         );
         // Two plugins that hold one pack's hook write it alike, though a pack file among its words has two paths.
         const loadedMatch = pub.kind === "hook"
@@ -2855,7 +2891,7 @@ export function runDedupeCheck(
           kind: pub.kind,
           name: pub.name,
           items: [twin, pub],
-          sameContent: sameContent(twin.identity, pub.identity),
+          sameContent: sameContentIn(copyHarness, twin, pub),
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
           detail: publishedTwinDetail(copyHarness, twin, pub),
         });
