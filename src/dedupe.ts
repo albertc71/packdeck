@@ -119,8 +119,8 @@ export interface HarnessDedupeSelection {
   reads: { skills: string[]; hooks: string[]; agents: string[] };
   activeItems: DedupeItem[];
   emittedProfileItems: DedupeItem[];
-  // The skills in the plugins on disk, which can hold more than the switches give until the next write: a Packdeck whose
-  // library switches did not reach profiles left the switched-off skills in them.
+  // The skills in the plugins on disk (for Codex, the copy Codex installed), which can still hold switched-off skills
+  // when an older Packdeck wrote the plugin without applying library switches or when codex plugin add failed.
   publishedSkills?: string[];
   shadowed: DedupeOverlap[];
   activeDuplicates: DedupeOverlap[];
