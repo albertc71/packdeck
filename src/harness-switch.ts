@@ -7,6 +7,7 @@ import { insideSource, pathsOverlap, routeLeaf } from "./paths.ts";
 import { loadPlugins } from "./plugins.ts";
 import { PackdeckError, rootSkills } from "./store.ts";
 import { editTomlStringArray, readTomlValue, tomlArrayValueItems, tomlStatements } from "./toml-edit.ts";
+import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type { Homes } from "./types.ts";
 
 // The host's reviewed adapters. A plugin names one; it never supplies a file, a key or bytes.
@@ -287,16 +288,8 @@ export function switchRecord(binding: Binding, skill: string, enabled: boolean, 
   return { id: randomUUID(), template: binding.template, file: binding.file, identity: binding.identity, agent: binding.name, skill, enabled, after: sha(after), splice: spliceOf(before, after) };
 }
 
-function replace(file: string, text: string, mode: number, confirm: () => void) {
-  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
-  try {
-    fs.writeFileSync(temporary, text, { flag: "wx", mode, flush: true });
-    fs.chmodSync(temporary, mode);
-    confirm();
-    fs.renameSync(temporary, file);
-  } finally {
-    fs.rmSync(temporary, { force: true });
-  }
+function replaceSettings(file: string, text: string, confirm: () => void) {
+  atomicWriteSettings(file, text, { confirm });
 }
 
 // Restore's part, under the write lock. It needs no plugin, grant or Agent record: newest first, each switch is put back
@@ -314,7 +307,7 @@ export function restoreSwitches(home: string, switchedAgents: Set<string>): stri
       const folder = path.dirname(record.file);
       const info = fs.lstatSync(folder);
       if (!info.isDirectory() || `${info.dev}:${info.ino}` !== record.identity || fs.realpathSync.native(folder) !== folder) throw refuse(`${folder} moved or was replaced`);
-      const { text, mode } = readSettings(record.file);
+      const { text } = readSettings(record.file);
       let next: string;
       if (sha(text) === record.after) {
         const { at, removed, inserted } = record.splice;
@@ -324,7 +317,7 @@ export function restoreSwitches(home: string, switchedAgents: Set<string>): stri
         if (entry.enabled !== record.enabled) continue;
         next = entry.write(!record.enabled);
       }
-      replace(record.file, next, mode, () => {
+      replaceSettings(record.file, next, () => {
         if (readSettings(record.file).text !== text) throw refuse(`${record.file} changed while Restore ran`);
       });
       switchedAgents.add(record.agent);
@@ -334,7 +327,7 @@ export function restoreSwitches(home: string, switchedAgents: Set<string>): stri
     }
   }
   try {
-    replace(path.join(home, RECORD_FILE), recordText(left), 0o600, () => {});
+    atomicWrite(path.join(home, RECORD_FILE), recordText(left), undefined, undefined, 0o600);
   } catch (error) {
     notices.push(`Packdeck could not update its record of harness skill switches: ${(error as Error).message}`);
   }

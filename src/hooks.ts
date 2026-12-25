@@ -44,7 +44,7 @@ import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
-import { atomicWrite } from "./transaction.ts";
+import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import type {
   ApplyReport,
   EntityStateStatus,
@@ -811,7 +811,7 @@ export function stashInlineHook(
         throw new PackdeckError(`${path.basename(place)} changed while Packdeck was reading it; nothing was written`);
       }
     };
-    atomicWrite(place, afterText, checkUnchanged);
+    atomicWriteSettings(place, afterText, { confirm: checkUnchanged });
   } catch (error) {
     // Source file was never updated (or failed atomically), so roll back disabled-hooks.json.
     saveStashedHooks(home, previous);
@@ -857,7 +857,7 @@ export function unstashInlineHook(
     }
   };
   // Write the restored source file FIRST, then remove the stash record so a crash never drops recovery data.
-  atomicWrite(place, nextText, checkUnchanged);
+  atomicWriteSettings(place, nextText, { confirm: checkUnchanged });
   saveStashedHooks(home, all.filter((item) => item.id !== id));
   return entry;
 }
