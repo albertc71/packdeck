@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv, withCustomSkillRoots } from "../src/paths.ts";
-import { loadProfiles, loadSwitches } from "../src/store.ts";
+import { loadProfiles, loadState, loadSwitches } from "../src/store.ts";
 import { agents, readJson, source, writeJson } from "./agent-commands.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
 import { agentFiles, agentFolders, closed, filesOf, inside, passesThrough } from "./agent-folders.ts";
@@ -768,6 +768,18 @@ function profilesOff(t: TestContext) {
   snapshot();
   return { home, engine, original: filesOf(home) };
 }
+// Packdeck's record of what it wrote in a folder: settings, plugin folders and the agents' homes in it. "undoHeld" is what
+// Undo itself marks an entry with.
+function recordOf(home: string, folder: string) {
+  const at = path.join(fs.realpathSync(home), folder);
+  const { files, grokPlugins, antigravityCopies, agentHomes } = loadState(path.join(home, ".packdeck"));
+  const within = <T,>(kept: Record<string, T> = {}) => Object.fromEntries(Object.entries(kept).filter(([place]) => inside(place, [at])));
+  return {
+    settings: Object.values(within(files)).map((book) => ({ ...book, entries: book.entries.map(({ undoHeld: _, ...entry }) => entry) })),
+    plugins: within({ ...grokPlugins, ...antigravityCopies }),
+    homes: Object.values(agentHomes ?? {}).flat().filter((place) => inside(place, [at])),
+  };
+}
 const dailyOn = [{ op: "switch", id: "profile:Daily", enabled: true }];
 // The folder of each agent a profile is turned on in.
 const profileFolders = [".claude", ".codex", ".gemini", ".grok"];
@@ -780,7 +792,7 @@ test("Undo of the sets that first wrote in a folder closed since keeps what they
     applySet(engine, dailyOn);
     applySet(engine, mixed);
     const inFolder = () => new Map([...filesOf(home)].filter(([name]) => inside(name, [folder])));
-    const written = inFolder();
+    const [written, onRecord] = [inFolder(), recordOf(home, folder)];
     assert.notDeepEqual(written, new Map([...original].filter(([name]) => inside(name, [folder]))), folder);
     closed([path.join(home, folder)], () => {
       for (const set of ["the newest set", "the set before"]) {
@@ -790,7 +802,7 @@ test("Undo of the sets that first wrote in a folder closed since keeps what they
       assert.deepEqual(filesOf(home, [folder]), new Map([...original].filter(([name]) => !inside(name, [folder]))), folder);
       assert.deepEqual(loadProfiles(path.join(home, ".packdeck")).map(({ name, on, members }) => [name, on, members.length]), [["Daily", false, 1], ["Release", false, 1]]);
     });
-    assert.deepEqual(inFolder(), written, folder);
+    assert.deepEqual([inFolder(), recordOf(home, folder)], [written, onRecord], folder);
     engine.restore();
     assert.deepEqual(agentFiles(home), original, folder);
   }
@@ -807,9 +819,12 @@ test("what a set wrote in a folder closed for its Undo stays on record through U
       const which = `${folder}, the older set applied with it ${shutBefore ? "closed" : "open"}`;
       closed(shutBefore ? at : [], () => applySet(engine, dailyOn));
       applySet(engine, mixed);
+      const onRecord = recordOf(home, folder);
       closed(at, () => engine.plugins.undo());
       engine.plugins.undo();
       assert.deepEqual(filesOf(home, [folder]), new Map([...original].filter(([name]) => !inside(name, [folder]))), which);
+      // Once Grok Build's home is moved, the record alone says where its plugin folders were left.
+      if (shutBefore && folder === ".grok") assert.deepEqual(recordOf(home, folder), onRecord);
       engine.restore();
       assert.deepEqual(agentFiles(home), original, which);
     }
