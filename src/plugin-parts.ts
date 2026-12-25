@@ -1438,9 +1438,18 @@ function manifestRoot(place: string): string {
   return dir !== "." && MANIFEST_FOLDERS.includes(path.posix.basename(dir)) ? path.posix.dirname(dir) : dir;
 }
 
+function isPortableServerManifest(found: UnreadConfigScope): boolean {
+  return found.is === "manifest" && found.kinds.length === 1 && found.kinds[0] === "server";
+}
+
+function embeddedCrossesManifest(owner: string, at: string, config: string): boolean {
+  return owner === "." || at.startsWith(`${owner}/`) || path.posix.join(at, posix(config)).startsWith(`${owner}/`);
+}
+
 // Whether an unreadable manifest, config or closed folder may hide a part of this kind at root/config, all relative to
-// the pack's files. A config hides only parts declared in that file; a manifest hides parts of that plugin root and an
-// embedded part whose plugin root changes when a manifest above its file cannot be read.
+// the pack's files. A config hides only parts declared in that file; a server-only plugin.json beside another manifest
+// hides only mcp.json at that root; any other manifest hides parts of that plugin root and an embedded part whose
+// plugin root changes when a manifest above its file cannot be read.
 export function unreadConfigHides(
   found: UnreadConfigScope,
   kind: PartKind,
@@ -1454,9 +1463,8 @@ export function unreadConfigHides(
   if (found.is === "folder") return unsearchedHides(place, at, config);
   if (found.is === "config") return path.posix.join(at, posix(config)) === place;
   const owner = manifestRoot(place);
-  if (at === owner) return true;
-  if (!embedded) return false;
-  return owner === "." || at.startsWith(`${owner}/`) || path.posix.join(at, posix(config)).startsWith(`${owner}/`);
+  if (isPortableServerManifest(found)) return at === owner && posix(config) === AGENT_PLUGIN_MCP_FILE;
+  return at === owner || (embedded && embeddedCrossesManifest(owner, at, config));
 }
 
 // Whether an unreadable manifest on the same side that read an embedded part could have changed which plugin root that
@@ -1467,11 +1475,10 @@ export function manifestSplitsEmbedded(
   root: string,
   config: string,
 ): boolean {
-  if (found.is !== "manifest" || !found.kinds.includes(kind)) return false;
+  if (found.is !== "manifest" || !found.kinds.includes(kind) || isPortableServerManifest(found)) return false;
   const owner = manifestRoot(found.place);
   const at = posix(root);
-  if (at === owner) return false;
-  return owner === "." || at.startsWith(`${owner}/`) || path.posix.join(at, posix(config)).startsWith(`${owner}/`);
+  return at !== owner && embeddedCrossesManifest(owner, at, config);
 }
 
 // The parts each pack holds, read once for one operation, so a profile listing, a write of every profile's plugin and
