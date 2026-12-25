@@ -1302,7 +1302,7 @@ const ANTIGRAVITY_TOOLS: Record<string, string[]> = {
 // Events Antigravity runs plugin hooks on.
 export const ANTIGRAVITY_EVENTS: ReadonlySet<string> = new Set(["PreToolUse", "PostToolUse", "SessionStart", "Stop"]);
 // Events Codex runs hooks on, as its hooks documentation lists them for command hooks.
-const CODEX_EVENTS = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
+export const CODEX_EVENTS: ReadonlySet<string> = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
 
 export function antigravityMatcher(matcher: string | undefined): string | null | undefined {
   if (matcher === undefined || matcher === "" || matcher === "*") return matcher;

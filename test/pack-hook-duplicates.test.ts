@@ -20,6 +20,8 @@ import { scratchFolder } from "./scratch-folder.ts";
 const ROOT = "${CLAUDE_PLUGIN_ROOT}";
 type Hook = { event?: string; matcher?: string; command: string };
 type Agent = "claude" | "codex" | "antigravity" | "grok";
+// The events Packdeck knows Codex has.
+const codexSupported = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
 
 function write(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -879,7 +881,6 @@ test("Antigravity hook deduplication respects enabled: false groups and preserve
 // matching the pack's event as before.
 test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity exactly for Antigravity's four events and never for events Antigravity lacks (19 events, 3 Antigravity settings layouts, with and without a plugin copy and sibling agents)", (t) => {
   const supported = new Set(["PreToolUse", "PostToolUse", "SessionStart", "Stop"]);
-  const codexSupported = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
   const events: { event: string; snake: string; agyEvent?: string; matcher?: string; agyMatcher?: string }[] = [
     { event: "PreToolUse", snake: "pre_tool_use", matcher: "Bash", agyMatcher: "run_command" },
     { event: "PostToolUse", snake: "post_tool_use", matcher: "Read", agyMatcher: "view_file|read_file" },
@@ -1006,9 +1007,9 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
     }
   }
 
-  // With matching hooks also in Claude Code and Codex settings, those agents still match every event while
-  // Antigravity is included only for its four supported events. Check with profile Work already on (plugins hold the
-  // hooks), then after switching Work off (hooks unloaded).
+  // With matching hooks also in Claude Code and Codex settings, Claude Code still matches every event and Codex each one
+  // it has, while Antigravity is included only for its four supported events. Check with profile Work already on (plugins
+  // hold the hooks), then after switching Work off (hooks unloaded).
   fs.rmSync(agyCopy, { recursive: true, force: true });
   writeAgyLayout("standard");
   const otherSettings = declared(events.map(({ event, matcher }) => ({ event, ...(matcher ? { matcher } : {}), command: `echo evt-${event}` })));
@@ -1025,19 +1026,18 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
       const claudeHook = installed.find((item) => item.rootId === "claude" && item.command === `echo evt-${event}`)!;
       const codexHook = installed.find((item) => item.rootId === "codex" && item.command === `echo evt-${event}`)!;
       const isSupported = supported.has(event);
-      const expectedHookIds = isSupported
-        ? [claudeHook.id, codexHook.id, agyHook.id].sort()
-        : [claudeHook.id, codexHook.id].sort();
+      const inCodex = codexSupported.has(event);
+      const expectedHookIds = [claudeHook.id, ...(inCodex ? [codexHook.id] : []), ...(isSupported ? [agyHook.id] : [])].sort();
       assert.deepEqual([...(packHook.duplicateStatus.hookIds ?? [])].sort(), expectedHookIds, `hookIds: ${where}`);
       if (!profileEnabled) {
-        const expectedHarnesses = isSupported ? ["claude", "codex", "antigravity", "grok"] : ["claude", "codex", "grok"];
+        const expectedHarnesses = ["claude", ...(inCodex ? ["codex"] : []), ...(isSupported ? ["antigravity"] : []), "grok"];
         assert.equal(packHook.duplicateStatus.status, "inactive-duplicate", where);
         assert.deepEqual(packHook.duplicateStatus.harnesses, expectedHarnesses, where);
         if (!isSupported) {
           assert.doesNotMatch(packHook.duplicateStatus.detail ?? "", /\b(?:antigravity|gemini)\b/);
         }
       } else {
-        const expectedHarnesses = codexSupported.has(event) ? ["claude", "codex", "grok"] : ["claude", "grok"];
+        const expectedHarnesses = inCodex ? ["claude", "codex", "grok"] : ["claude", "grok"];
         assert.equal(packHook.duplicateStatus.status, "active-duplicate", where);
         assert.deepEqual(packHook.duplicateStatus.harnesses, expectedHarnesses, where);
         assert.doesNotMatch(packHook.duplicateStatus.detail ?? "", /\b(?:antigravity|gemini)\b/);
@@ -1046,6 +1046,58 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
     }
   }
   assert.equal(checked, 2 * 3 * events.length + 2 * events.length);
+});
+
+// Intent: the Hooks list, the Inspector and packdeck hooks never say a pack's hook is already active in Codex when its
+// event is one Packdeck knows Codex does not have.
+// Rule: beside the same active hook in settings Codex loads, an approved pack hook is marked as a duplicate in Codex, and
+// its mark names Codex's own hook, exactly when Codex has the pack hook's event. Other agents keep their marks.
+test("bounded check: a pack's hook is marked as active in Codex exactly on the events Codex has (19 events, 3 places for the settings hooks, profile on and off)", (t) => {
+  // BeforeTool and AfterTool are shown as PreToolUse and PostToolUse, and Pretooluse is compared as PreToolUse, so each
+  // reads like an event Codex has, though Packdeck writes none of them for Codex.
+  const events = [...codexSupported, "Notification", "PostToolUseFailure", "PreInvocation", "PostInvocation", "CustomEvent", "BeforeTool", "AfterTool", "Pretooluse"];
+  const { homes, panel, add, allowAll, profileOn, list } = open(t);
+  add("guard", events.map((event) => ({ event, command: `echo on-${event}` })));
+  allowAll();
+  profileOn();
+  const settings = declared(events.map((event) => ({ event: event === "Pretooluse" ? "PreToolUse" : event, command: `echo on-${event}` })));
+  const claude = path.join(homes.claude, "settings.json"), codex = path.join(homes.codex, "hooks.json"), shared = path.join(homes.userHome!, ".agents", "hooks.json");
+  const places: Record<string, { files: string[]; others: Agent[] }> = {
+    "Codex's hooks.json": { files: [codex], others: [] },
+    "Codex's hooks.json and Claude Code's settings": { files: [claude, codex], others: ["claude", "grok"] },
+    "the shared ~/.agents/hooks.json": { files: [shared], others: ["claude", "grok"] },
+  };
+  let checked = 0;
+  for (const profileEnabled of [true, false]) {
+    if (!profileEnabled) panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    for (const [place, { files, others }] of Object.entries(places)) {
+      for (const file of files) write(file, settings);
+      const packs = list("library"), own = list("installed");
+      assert.equal(own.length, files.length * events.length, place);
+      for (const event of events) {
+        const where = `${event}, ${place}, profile ${profileEnabled ? "on" : "off"}`;
+        const has = codexSupported.has(event);
+        const agents = (["claude", "codex", "grok"] as Agent[]).filter((agent) => (agent === "codex" ? has : others.includes(agent)));
+        const { status, harnesses, hookIds, detail } = packs.find((hook) => hook.rawEvent === event)!.duplicateStatus;
+        const same = own.filter((hook) => hook.command === `echo on-${event}`);
+        const named = same.filter((hook) => has || hook.rootId !== "codex");
+        // The shared file's hooks also run in Antigravity, whose events the check above covers.
+        assert.deepEqual(
+          { status, harnesses: harnesses?.filter((agent) => agent !== "antigravity"), hookIds: hookIds?.toSorted(), namesCodex: /\bcodex\b/.test(detail ?? "") },
+          agents.length === 0
+            ? { status: "unique", harnesses: undefined, hookIds: undefined, namesCodex: false }
+            : { status: profileEnabled ? "active-duplicate" : "inactive-duplicate", harnesses: agents, hookIds: named.map(({ id }) => id).toSorted(), namesCodex: has },
+          `the pack's hook: ${where}`,
+        );
+        for (const hook of same.filter(({ rootId }) => rootId === "codex")) {
+          assert.deepEqual([hook.duplicateStatus.status, hook.duplicateStatus.harnesses], profileEnabled && has ? ["active-duplicate", ["codex"]] : ["unique", undefined], `Codex's hook: ${where}`);
+        }
+        checked++;
+      }
+      for (const file of files) fs.rmSync(file);
+    }
+  }
+  assert.equal(checked, 19 * 3 * 2);
 });
 
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
