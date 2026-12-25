@@ -640,6 +640,57 @@ test("a damaged record of switched-off skills keeps neither Restore from taking 
   assert.ok(engine.dedupe().warnings.some(({ message }) => message.startsWith(`${record} could not be read (`)));
 });
 
+// Intent: a review found that the stall of a pipe in the linked file's place came back while switches.json is damaged: to
+// tell two skills of one name apart, Packdeck compares their texts with the published one. VISION.md: "When a file cannot be
+// read or matched to Packdeck's record, Packdeck leaves it alone and says so." The pipe serves the published text, so a read
+// of it takes the skill for matched.
+test("while switches.json is damaged, a folder or a pipe in the place of one of two same-named skills' linked file leaves the profile's plugin as it is, and named", (t) => {
+  const root = scratchFolder(t, "packdeck-damaged-switches-");
+  if (!canLinkFiles(t, root)) return t.skip("this account cannot make file links");
+  const homes = defaultHomes(root);
+  // Kimi Code reads Claude Code's folder and has no skill switch of its own, so switching a skill off moves its folder.
+  for (const home of [homes.packdeck, homes.claude, homes.codex, homes.kimi!]) fs.mkdirSync(home, { recursive: true });
+  const text = "---\nname: review-pr\ndescription: Reviews a pull request before it is merged\n---\n\nRead the changed files, then the tests.\n";
+  const installed = homes.skillRoots.find((item) => item.id === "claude")!.path;
+  const target = path.join(root, "dotfiles", "review-pr.md");
+  for (const folder of [path.join(installed, "release-notes"), path.join(installed, "review-pr"), path.dirname(target)]) fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(installed, "release-notes", "SKILL.md"), text.replace("review-pr", "release-notes"));
+  fs.writeFileSync(target, text);
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  const pack = engine.add(fileURLToPath(new URL("fixtures/toolkit/", import.meta.url))).id;
+  engine.scan();
+  engine.createProfile("Daily");
+  for (const id of [pack, "installed:claude"]) engine.addToProfile("Daily", id);
+  // Only a skill that comes to the folder later can share a name with another one in the profile.
+  fs.symlinkSync(target, path.join(installed, "review-pr", "SKILL.md"), "file");
+  engine.scan();
+  engine.skillSwitch("review-pr", false, pack);
+  engine.on("Daily");
+  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "review-pr", enabled: false });
+  const plugin = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  // The switch goes by name, and only Codex keeps the installed copy.
+  const published = () => fs.readFileSync(path.join(plugin, "codex-skills", "review-pr", "SKILL.md"), "utf8");
+  assert.equal(published(), text);
+  const part = engine.parts().find((item) => "hash" in item && item.label === "hook on PostToolUse matching Edit|Write") as { id: string; hash: string };
+  const switches = path.join(homes.packdeck, "switches.json"), saved = fs.readFileSync(switches);
+  const unmatched = () => engine.parts().filter(({ kind, id }) => kind === "unknown" && id.includes("for Daily,")).length;
+  const putPipe = servePipe(t, root, text);
+  for (const kind of ["file", "folder", ...(putPipe ? ["pipe"] : [])]) {
+    fs.rmSync(target, { recursive: true });
+    fs.writeFileSync(target, text);
+    fs.writeFileSync(switches, saved);
+    engine.allowPart(part.id, part.hash);
+    if (kind !== "file") fs.rmSync(target);
+    if (kind === "folder") fs.mkdirSync(target);
+    if (kind === "pipe") putPipe!(target);
+    fs.writeFileSync(switches, "{}\n");
+    assert.equal(unmatched(), kind === "file" ? 0 : 1, kind);
+    const left = engine.denyPart(part.id).effects.filter((line) => line.startsWith(`Packdeck left ${plugin} as it is: `));
+    assert.equal(left.length, kind === "file" ? 0 : 1, kind);
+    assert.equal(published(), text, kind);
+  }
+});
+
 // Intent: a report that the app opened such a skill on another of its files, or on none, instead of its SKILL.md. The app
 // opens SKILL.md when the list it asks for names it, so both answers are checked. Bounded check on the same skills, on,
 // switched off and on again, each also with the file its link leads to taken away: a switch can move a skill's folder or

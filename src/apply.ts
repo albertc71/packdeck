@@ -2901,7 +2901,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
     const key = path.resolve(skill.directory);
     if (skillSumsCache.has(key)) return skillSumsCache.get(key)!;
     try {
-      const raw = fs.readFileSync(skillTextFile(skill));
+      const raw = readSkillText(skill);
       const sums = new Set([digest(raw)]);
       const gated = gateFrontMatter(raw);
       if (gated) sums.add(digest(gated.bytes));
