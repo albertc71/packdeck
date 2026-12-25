@@ -322,7 +322,7 @@ export function CoverageMatrixView({
                       <div className="flex flex-col items-center gap-1">
                         <div className={`flex items-center gap-1.5 ${col.detected ? "text-foreground" : "text-muted-foreground"}`}>
                           <HarnessIcon harness={col.id} className="size-3.5 shrink-0" />
-                          <span className="max-w-[72px] text-left leading-tight font-medium">{col.label}</span>
+                          <span className="max-w-[72px] text-left leading-tight font-medium [overflow-wrap:anywhere]">{col.label}</span>
                         </div>
                         {!col.detected ? <span className={`font-normal ${col.closed || col.emptied ? "text-warning-foreground" : "text-muted-foreground"}`}>{col.emptied ? "Folder empty" : col.closed ? "Can't open" : "Not found"}</span> : null}
                       </div>
