@@ -11,6 +11,9 @@ import {
   PackdeckError,
   assertUniqueNames,
   availableMembers,
+  goneHeldNames,
+  loadHeldNames,
+  type HeldNames,
   loadPacks,
   loadProfiles,
   loadTags,
@@ -797,8 +800,9 @@ function resolvableSkillClashError(
   profileName: string,
   members: ProfileMember[],
   localPackMap: ReadonlyMap<string, PackRecord>,
+  held: HeldNames[],
 ): string | null {
-  const skills: SkillRecord[] = [];
+  const skills: (Pick<SkillRecord, "name"> & { folder?: string })[] = [];
   for (const member of members) {
     if (member.kind !== undefined && member.kind !== "skill") continue;
     const pack = localPackMap.get(member.packId);
@@ -812,6 +816,7 @@ function resolvableSkillClashError(
     );
     if (matches.length > 0) skills.push(matches[0]);
   }
+  skills.push(...goneHeldNames({ name: profileName, members, on: false }, [...localPackMap.values()], held));
   try {
     assertUniqueNames(skills, profileName);
     return null;
@@ -1753,6 +1758,7 @@ function computeImportPreview(
     });
   }
 
+  const held = loadHeldNames(home);
   const profiles: ProfileImportEntryPreview[] = [];
   const blockedProfiles: string[] = [];
   const packChoices: PackChoice[] = [];
@@ -1798,7 +1804,8 @@ function computeImportPreview(
       packChoices.push(...asked.choices);
       reading?.kept.set(incoming.name, asked.keep);
       reading?.keys.set(incoming.name, asked.keys);
-      const clash = resolvableSkillClashError(incoming.name, created, localPackMap);
+      // A new profile holds nothing from this computer's folders, so it keeps no names of theirs.
+      const clash = resolvableSkillClashError(incoming.name, created, localPackMap, []);
       const blockReason: ProfileImportEntryPreview["blockReason"] = slugOwner ? "plugin-id" : clash ? "clash" : undefined;
       const blockDetail = slugOwner
         ? `${incoming.name} uses the same plugin as ${slugOwner.name}`
@@ -1828,7 +1835,7 @@ function computeImportPreview(
       reading?.kept.set(incoming.name, asked.keep);
       reading?.keys.set(incoming.name, asked.keys);
     }
-    const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap) : null;
+    const clash = action === "update" ? resolvableSkillClashError(incoming.name, merged.next, localPackMap, held) : null;
     const isActiveUpdate = existing.on && action === "update";
     const blockReason: ProfileImportEntryPreview["blockReason"] = isActiveUpdate ? "active" : clash ? "clash" : undefined;
     const blockDetail = isActiveUpdate
