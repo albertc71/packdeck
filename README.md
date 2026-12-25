@@ -696,7 +696,7 @@ The desktop panel keeps one step per affected agent until you dismiss the notice
 | A commit or a branch | That version |
 
 - You cannot add the same pack from a different branch.
-- Adding the same pack again with `--skills` reads those folders from the copy already on this computer. It is refused if a profile still holds a skill those folders drop. It is also refused if they bring a second, different copy of a skill a profile holds by name, or no longer have that skill at the path the profile recorded.
+- Adding the same pack again with `--skills` reads those folders from the copy already on this computer. It is refused if a profile still holds a skill those folders drop. It is also refused if they bring a second, different copy of a skill a profile holds by name, no longer have that skill at the path the profile recorded, or leave out the held skill's folder and bring a different skill of the same name from another folder.
 - A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
 
 ### Updating a pack
