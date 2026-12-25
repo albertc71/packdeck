@@ -9,14 +9,14 @@ import { COPY_HARNESSES, givenHarnesses, isSavedCopy } from "./copy-switches.ts"
 import { buildApplyDedupePlan, createSwitchReads, GROK_COMPAT_KEYS, GROK_COMPAT_SECTIONS, hasDottedGrokCompat, hookClashName, planGrokPdGuard, readClaudePdPlugins, tomlScalarParts, type ProfilePluginDedupe } from "./dedupe.ts";
 import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
-import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName } from "./paths.ts";
+import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { isLeftOut } from "./closed-folders.ts";
+import { isLeftOut, whileShowing } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
@@ -1543,10 +1543,11 @@ type SubagentReaders = Map<string, string[]>;
 // With dry given, nothing is written to disk: each file the plugin would hold, other than a skill's other files, is put
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
-// it is gone, of each skill, file or folder of a skill, subagent or command left out because it could not be read, of each
-// pack manifest, config or linked command or subagent folder that could not be read or used, and of each of the person's own subagents and commands left out
-// while it is switched off; the place in the plugin of each such file or folder of a skill it still holds; and in
-// switchedOff, by its place in the plugin, each file made from a switched-off subagent or command, with its name.
+// it is gone or because another has its name, of each skill, file or folder of a skill, subagent or command left out
+// because it could not be read, of each pack manifest, config or linked command or subagent folder that could not be read
+// or used, and of each of the person's own subagents and commands left out while it is switched off; the place in the
+// plugin of each such file or folder of a skill it still holds; and in switchedOff, by its place in the plugin, each file
+// made from a switched-off subagent or command, with its name.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
@@ -1847,9 +1848,32 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       scoped.add(harness);
       return `${harness}-skills`;
     };
-    const skillNames = new Map(COPY_HARNESSES.map((harness) => [harness, new Set<string>()]));
-    for (const { skill, text, harnesses } of skills) {
-      for (const harness of harnesses) skillNames.get(harness)!.add(skillLinkName(skill.name).toLowerCase());
+    const skillNames = new Map(COPY_HARNESSES.map((harness) => [harness, new Map<string, SkillRecord>()]));
+    for (const { skill, text, harnesses: offered } of skills) {
+      // A profile gives an agent one skill of a name, the first it holds. Adding refuses a second, but one that appears
+      // in a folder the profile holds whole is first met here, and every switch writes every profile, so throwing would
+      // block them all.
+      const name = skillNameKey(skill.name);
+      const holders = new Map<SkillRecord, HarnessId[]>();
+      const harnesses = offered.filter((harness) => {
+        const holder = skillNames.get(harness)!.get(name);
+        if (holder) holders.set(holder, [...(holders.get(holder) ?? []), harness]);
+        else skillNames.get(harness)!.set(name, skill);
+        return !holder;
+      });
+      for (const [holder, without] of holders) {
+        let from = skillPlace(skill, holder);
+        if (without.length < COPY_HARNESSES.length) {
+          // Restore gives the homes with agents this computer lacks among them. It must not stop at a closed agent folder
+          // for the sake of these words.
+          const here = homes && whileShowing(() => withPresentAgents(homes));
+          const agents = HARNESSES.filter((spec) => without.includes(spec.id) && (!here || active(here, spec))).map((spec) => spec.display);
+          if (agents.length === 0) continue;
+          from += ` for ${agents.join(", ").replace(/, ([^,]+)$/, " and $1")}`;
+        }
+        leaveOut(`the skill ${skill.name}`, from, `the skill ${holder.name} from ${skillPlace(holder, skill)} already has that name. To load both, rename one of them`);
+      }
+      if (harnesses.length === 0) continue;
       // All agents can scan the conventional skills/ folder. A scoped copy must live outside it.
       const roots = harnesses.length === COPY_HARNESSES.length ? ["skills"] : harnesses.map(scopedSkillRoot);
       const links: string[] = [];
@@ -2951,7 +2975,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
       for (const harness of COPY_HARNESSES) if (!had.has(harness)) omitFor(skill, harness);
     }
     if (group.length > 1) {
-      // Two copies ending up in the same folder root would fail createFile with EEXIST and abort withdrawal.
+      // Of two copies in one folder root the writer keeps the first, which need not be the one published.
       const claimedRoots = new Set<string>();
       for (const skill of group) {
         const omitted = omitSkills.get(path.resolve(skill.directory));

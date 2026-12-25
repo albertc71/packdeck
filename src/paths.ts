@@ -526,6 +526,11 @@ export function skillLinkName(name: string): string {
   return safe || "skill";
 }
 
+// Two skills with one key would take one folder where letter case is ignored.
+export function skillNameKey(name: string): string {
+  return skillLinkName(name).toLowerCase();
+}
+
 export function encodePackId(packId: string): string {
   return packId.replaceAll(":", "--").replaceAll("/", "__");
 }
