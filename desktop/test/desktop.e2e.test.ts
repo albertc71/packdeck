@@ -1328,7 +1328,7 @@ journey("an agent's own folder the app cannot open is named while every other ag
   }
   engine.on("Daily");
   const daily = fs.readFileSync(codexSettings, "utf8");
-  const operations = [{ op: "add-member", profile: "profile:Daily", pack: `pack:${pack}`, skill: "grill-with-docs" }, { op: "switch", id: "profile:Review", enabled: true }];
+  const operations = [{ op: "remove-member", profile: "profile:Daily", pack: `pack:${pack}`, skill: "tdd" }, { op: "switch", id: "profile:Review", enabled: true }];
   engine.plugins.apply({ operations }, engine.plugins.check({ operations }).digest);
   assert.notEqual(fs.readFileSync(codexSettings, "utf8"), daily);
   const written = fs.readFileSync(claudeSettings, "utf8");
