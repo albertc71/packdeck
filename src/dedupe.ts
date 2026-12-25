@@ -4,14 +4,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
-import { COPY_HARNESSES, isSavedCopy, savedCopyHarnesses } from "./copy-switches.ts";
+import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
-import { gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, linksBefore } from "./skills.ts";
@@ -116,6 +116,9 @@ export interface HarnessDedupeSelection {
   reads: { skills: string[]; hooks: string[]; agents: string[] };
   activeItems: DedupeItem[];
   emittedProfileItems: DedupeItem[];
+  // The skills in the plugins on disk, which can hold more than the switches give until the next write: a Packdeck whose
+  // library switches did not reach profiles left the switched-off skills in them.
+  publishedSkills?: string[];
   shadowed: DedupeOverlap[];
   activeDuplicates: DedupeOverlap[];
   symlinkAliases: DedupeOverlap[];
@@ -331,6 +334,11 @@ export function sameContent(left: CanonicalIdentity, right: CanonicalIdentity): 
 
 export function normalizeHookEvent(event: string): string {
   return event.trim().replace(/[_-]/g, "").toLowerCase();
+}
+
+// What a clash calls a pack's hook. The hook's record carries the same name, so the app can find the hook a clash is about.
+export function hookClashName(hook: { event?: string; matcher?: string; command: string }): string {
+  return `${normalizeHookEvent(hook.event ?? "")}:${(hook.matcher ?? "").trim() || "*"}:${hook.command.trim()}`;
 }
 
 // Agents read "*" and no matcher alike, as every tool. A persisted id keeps the two apart, since saved tags hold it.
@@ -1395,9 +1403,13 @@ export function readClaudePdPlugins(claudeHome: string): { enabled: Set<string>;
 
 const HOOK_INTERPRETERS = new Set(["sh", "bash", "zsh", "node", "python", "python3", "pwsh", "powershell"]);
 
-export function isInterpreterName(token: string): boolean {
+export function interpreterName(token: string): string | null {
   const base = path.basename(token).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
-  return HOOK_INTERPRETERS.has(base);
+  return HOOK_INTERPRETERS.has(base) ? base : null;
+}
+
+export function isInterpreterName(token: string): boolean {
+  return interpreterName(token) !== null;
 }
 
 function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string): Record<string, unknown> | null {
@@ -2030,6 +2042,7 @@ export function buildProfileItems(
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
   const ledTo = linksBefore(switchedOffSkills(home, warnings));
+  const given = givenHarnesses(packs, switches);
 
   for (const rawProfile of profiles) {
     if (!includeInactive && !rawProfile.on) continue;
@@ -2052,9 +2065,7 @@ export function buildProfileItems(
       const key = path.resolve(skill.directory);
       if (seenSkills.has(key)) continue;
       seenSkills.add(key);
-      const harnesses: HarnessId[] = isSavedCopy(packsById.get(skill.packId), skill.name)
-        ? [...savedCopyHarnesses([...switches], skill.packId, skill.name)]
-        : [...COPY_HARNESSES];
+      const harnesses: HarnessId[] = [...given(skill)];
       if (harnesses.length === 0) continue;
       const identity = canonicalSkillIdentity(skill.directory, warnings, undefined, undefined, ledTo);
       if (!identity) continue;
@@ -2815,6 +2826,13 @@ export function runDedupeCheck(
       selection.activeDuplicates = selection.activeDuplicates.filter(({ kind, items }) =>
         items.some((item) => item.sourceKind === "root") || (kind !== "hook" && loadsBoth(items)));
       const publishedItems = mine.flatMap(({ folder, profile, slug }) => scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings));
+      // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
+      // skill. Where one of the two agents has the skill, the command sits among the other's skills.
+      const commandSkills = new Set(mine.flatMap(({ folder }) => {
+        const written = readJsonSafe(path.join(folder, COMMANDS_RECORD), [], copyHarness)?.commands;
+        return Array.isArray(written) ? written.flatMap((item) => typeof item?.skillFile === "string" ? [normalizePath(path.join(folder, path.dirname(item.skillFile)))] : []) : [];
+      }));
+      selection.publishedSkills = publishedItems.flatMap((item) => item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" && !commandSkills.has(normalizePath(item.path)) ? [item.name] : []);
       const loadedHooks: DedupeItem[] = [];
       // A skill's own hooks come last and never join loadedHooks: they run while their skill is in use, beside every
       // hook that always runs but not beside another skill's.

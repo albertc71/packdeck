@@ -4,7 +4,7 @@ import * as React from "react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 
-import { impactSwitches, nameList } from "./home-model"
+import { clashEffect, impactSwitches, nameList } from "./home-model"
 import { Fold, MEDIUM, Refusal, Sheet, SheetEnd, SheetRow, SMALL, useContents } from "./home-parts"
 import { count, request } from "./model"
 import { markProfileImpactSeen, usePanel, viewOn } from "./panel-state"
@@ -83,7 +83,7 @@ export function ProfileImpact() {
       {fresh?.note ? <Alert className="mt-3.5"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{fresh.note}</AlertDescription></Alert> : null}
       {clash.length ? <p className="mt-3 text-warning-foreground">{clash.map((item) => {
         const others = item.profiles.filter((name) => name !== impact.name)
-        return `${nameList(others)} also ${others.length === 1 ? "has" : "have"} ${item.name}. Agents use only one.`
+        return `${nameList(others)} also ${others.length === 1 ? "has" : "have"} ${item.name}. ${clashEffect(item)}`
       }).join(" ")}</p> : null}
       {code.length ? (
         <ul aria-label="Parts that run code" className="mt-3 list-none p-0">

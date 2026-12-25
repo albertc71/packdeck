@@ -127,6 +127,14 @@ export interface SkillSwitch {
   relativePath?: string;
 }
 
+// A library skill switched off for an agent whose own installed plugin still gives it.
+export interface KeptByPlugin {
+  harness: AgentId;
+  pluginId: string;
+  packId: string;
+  name: string;
+}
+
 // on-elsewhere is a copy Packdeck moved away while the agent still loads a same-named one from another folder.
 export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "on-elsewhere" | "read-only";
 
@@ -192,6 +200,8 @@ export interface HookRecord {
   rawEvent?: string;
   matcher: string;
   command?: string;
+  // Set on a pack's hook. It holds the command as the pack writes it, where command starts the program by its full path.
+  clashName?: string;
   argv?: string[];
   explicitArgv?: boolean;
   url?: string;

@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import { isUpdatablePack } from "./hub-shared"
 import { agentName } from "../../../src/harness-registry"
-import { agentList, count, grokOnly, inProfile, installedPackInfo, isWholePackMember, NO_READER_NOTE, packSearchHaystack, packSwitchState, packTitle, readerless, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
+import { agentList, count, grokOnly, inProfile, installedPackInfo, isWholePackMember, keptWhy, NO_READER_NOTE, packSearchHaystack, packSwitchState, packTitle, readerless, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
 import { EmptyView, ListPane, Note, PackBadge, PanelSwitch, Row, Rows, SharedSwitchBadge, switchLabel } from "./parts"
 import { ClearFilters, FilterSelect } from "./skill-filters"
@@ -222,7 +222,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                       {isOn && offFor.length ? (
                         <Badge variant="secondary" className="ml-1.5" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
                       ) : null}
-                      {kept.length ? <Badge variant="secondary" className="ml-1.5" title={`Kept on: another skill named ${s.name} is in a folder ${agentList(kept)} reads, and ${agentList(kept)} switches by name.`}>{`${agentList(kept)} kept on`}</Badge> : null}
+                      {kept.length ? <Badge variant="secondary" className="ml-1.5" title={`Kept on: ${kept.map((agent) => keptWhy(s.name, agentList([agent]), enabled.keptPlugin(p.id, s.name, agent))).join("; ")}.`}>{`${agentList(kept)} kept on`}</Badge> : null}
                       <SkillDescription pack={p.id} skill={s.name} relativePath={s.relativePath} studioKey={s.studioKey} />
                     </TableCell>
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">

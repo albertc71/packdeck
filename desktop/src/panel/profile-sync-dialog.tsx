@@ -23,6 +23,7 @@ const STATUS_BADGE: Record<
 > = {
   "pack-missing": { label: "Pack missing", variant: "warning" },
   "not-searched": { label: "Folder not listed", variant: "warning" },
+  "not-read": { label: "File not read", variant: "warning" },
   "needs-yes": { label: "Needs approval", variant: "warning" },
   changed: { label: "Bytes changed", variant: "warning" },
   refused: { label: "Refused", variant: "destructive" },
@@ -349,7 +350,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
           <div data-testid="profile-import-preview" className="flex flex-col gap-3 rounded-lg border bg-surface p-3.5 text-xs">
             <Alert className={preview.canApply ? "border-warning-border bg-warning-soft text-warning-foreground" : "border-destructive/40 bg-destructive/10 text-destructive-foreground"}>
               <ShieldAlertIcon />
-              <AlertDescription className="text-xs">
+              <AlertDescription className="text-xs [overflow-wrap:anywhere]">
                 {preview.warnings.join(" ")}
               </AlertDescription>
             </Alert>
@@ -386,6 +387,9 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                       ) : null}
                       {entry.uncheckedPartRefs.length ? (
                         <span className="text-warning-foreground">Not looked for, a folder could not be listed: {entry.uncheckedPartRefs.join(", ")}</span>
+                      ) : null}
+                      {entry.unreadPartRefs.length ? (
+                        <span className="text-warning-foreground">Not checked, a settings file could not be read: {entry.unreadPartRefs.join(", ")}</span>
                       ) : null}
                     </li>
                     )

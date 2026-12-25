@@ -7,12 +7,15 @@ import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
+import { installStandIns } from "./agent-env.ts";
 import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
 
 const DESKTOP = agentName("cursor");
 
 // The approved plan for a calmer app gives the intent of every test here: its new Home, its two-press first minute, and
 // its list of where each feature goes.
+
+installStandIns("echo");
 
 function tree(dir: string): Record<string, string> {
   return Object.fromEntries(fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => {
@@ -341,10 +344,10 @@ for (const [root, keeps, said] of [
   assert.equal(await underHeading(doc), "1 skill ready in your agents", "Home counts the skill the profile still gives");
 });
 
-// Intent: README.md says a switch reaches, in Antigravity, every skill in a folder with the same name. A profile's copy
-// sits in a folder named after the skill, which need not be the folder the library has it in.
-for (const { folder, name, kept } of [{ folder: "plan-first", name: "plan-first", kept: false }, { folder: "planning", name: "plan-ahead", kept: true }])
-  test(`switching off the library skill ${name}, kept in the folder ${folder}, ${kept ? "leaves" : "takes"} a profile's copy ${kept ? "in" : "from"} Antigravity`, async (t) => {
+// Intent: a library skill switched off leaves every agent, also while a profile that is on holds it, as the person asked.
+// Antigravity goes by the folder the library has the skill in, and the profile's copy sits in one named after the skill.
+for (const { folder, name } of [{ folder: "plan-first", name: "plan-first" }, { folder: "planning", name: "plan-ahead" }])
+  test(`switching off the library skill ${name}, kept in the folder ${folder}, takes it from every agent a profile gives it to`, async (t) => {
     const { dir, doc, requests, refresh } = await skillCard(t, "installed:claude:commit-message");
     const pack = path.join(dir, "team-skills");
     fs.mkdirSync(path.join(pack, folder), { recursive: true });
@@ -355,17 +358,88 @@ for (const { folder, name, kept } of [{ folder: "plan-first", name: "plan-first"
     requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
     refresh();
     await openProfile(doc, "Daily");
-    const marks = () => doc.querySelector('#app[aria-busy=false] [aria-label="In Daily"] li [role="img"]')?.getAttribute("aria-label")?.split(", ");
-    await waitForDom(doc, "every agent beside the skill", () => marks()?.length === 4);
-    assert.ok(marks()!.includes("Antigravity"));
-    doc.querySelector<HTMLButtonElement>('[aria-label="In Daily"] li button[role="switch"]')!.click();
+    const marks = () => doc.querySelector('#app[aria-busy=false] [aria-label="In Daily"] li [role="img"]')?.getAttribute("aria-label");
+    const everyAgent = `Claude Code, Codex, Antigravity, ${agentName("grok")}`;
+    await waitForDom(doc, "every agent beside the skill", () => marks() === everyAgent);
     const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
+    doc.querySelector<HTMLButtonElement>('[aria-label="In Daily"] li button[role="switch"]')!.click();
     await waitForDom(doc, "Undo", message);
-    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "home", ".gemini", "config", "skills.json"), "utf8")).exclude, [folder]);
-    assert.equal(marks()!.includes("Antigravity"), kept, "the marks on the profile's page");
-    assert.equal(message()!.includes("Antigravity"), kept, message()!);
-    assert.equal(await underHeading(doc), "1 skill ready in your agents", "Home counts the skill Claude Code still has");
+    assert.equal(message(), `${name} is offUndo`);
+    assert.equal(marks(), "No agent yet", "the marks on the profile's page");
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
+    await waitForDom(doc, "the undone switch", () => message() === `${name} is onUndo`);
+    assert.equal(marks(), everyAgent, "Undo gives it back");
+    doc.querySelector<HTMLButtonElement>('[aria-label="In Daily"] li button[role="switch"]')!.click();
+    await waitForDom(doc, "the skill off again", () => message() === `${name} is offUndo`);
+    assert.equal(await underHeading(doc), "No skills ready in your agents");
   });
+
+// Intent: the window says plainly which agents keep a skill, as the person asked. A Packdeck whose library switches did not
+// reach profiles left this skill in Daily's plugin, and it stays there until the next switch writes the plugin again.
+test("a library skill an earlier version left in a profile's plugin counts for the agents that load it until the next switch", async (t) => {
+  const { dir, requests } = await skillCard(t, "installed:claude:commit-message");
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: "matt" });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const plugins = path.join(dir, "packdeck", "generated", "marketplace", "plugins");
+  fs.cpSync(path.join(plugins, "pd-daily"), path.join(dir, "earlier"), { recursive: true });
+  const loaded = () => { const { skillsLoaded } = requests["packdeck.snapshot"](); return (["claude", "codex", "antigravity", "grok"] as const).filter((agent) => skillsLoaded[agent]?.includes("tdd")); };
+  assert.deepEqual(loaded(), ["claude", "codex", "antigravity", "grok"]);
+  requests["packdeck.skill.switch"]({ pack: "matt", name: "tdd", enabled: false });
+  assert.deepEqual(loaded(), []);
+  fs.rmSync(path.join(plugins, "pd-daily"), { recursive: true });
+  fs.cpSync(path.join(dir, "earlier"), path.join(plugins, "pd-daily"), { recursive: true });
+  assert.deepEqual(loaded(), ["claude", "codex"]);
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  assert.deepEqual(loaded(), []);
+});
+
+// Intent: where an agent keeps the skill, the switch says plainly which one and why, as the person asked.
+test("a library skill switched off names the agent whose own installed plugin still gives it", async (t) => {
+  const { dir, doc, nav, requests, refresh } = await skillCard(t, "installed:claude:commit-message");
+  const pack = path.join(dir, "handbook"), claude = path.join(dir, "home", ".claude"), installed = path.join(claude, "plugins", "cache", "acme", "handbook", "1.0.0");
+  for (const root of [pack, installed]) {
+    writeSkill(path.join(root, "skills"), "plan-first");
+    fs.mkdirSync(path.join(root, ".claude-plugin"));
+    fs.writeFileSync(path.join(root, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "handbook", version: "1.0.0", skills: "./skills/" }));
+  }
+  fs.writeFileSync(path.join(claude, "settings.json"), JSON.stringify({ enabledPlugins: { "handbook@acme": true } }));
+  fs.writeFileSync(path.join(claude, "plugins", "installed_plugins.json"), JSON.stringify({ version: 2, plugins: { "handbook@acme": [{ scope: "user", installPath: installed, version: "1.0.0" }] } }));
+  const added = requests["packdeck.add"]({ source: pack, folders: [] }) as { id: string };
+  writeSkill(path.join(dir, "checklists"), "plan-first");
+  const other = requests["packdeck.add"]({ source: path.join(dir, "checklists"), folders: [] }) as { id: string };
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  requests["packdeck.profile.add"]({ name: "Daily", pack: added.id });
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  refresh();
+  nav("installed");
+  const card = () => doc.querySelector(`#app[aria-busy=false] .skill-card[data-skill-key="${added.id}:skills/plan-first"]`)!;
+  await waitForDom(doc, "the library skill's card", card);
+  assert.doesNotMatch(card().textContent!, /kept on/);
+  card().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
+  await waitForDom(doc, "Undo", message);
+  assert.equal(message(), "plan-first is off here, but Claude Code still has itUndo");
+  assert.match(card().textContent!, /Claude kept on/);
+  // Claude Code goes by skill name, so the switch also names the other pack's copy, which Claude Code has as much.
+  assert.match(doc.querySelector(`.skill-card[data-skill-key="${other.id}:plan-first"]`)!.textContent!, /Claude kept on/);
+  card().querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+  await waitForDom(doc, "the skill's panel", () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector(".inspector-drawer"));
+  [...doc.querySelectorAll<HTMLButtonElement>(".inspector-drawer button")].find((node) => node.textContent?.trim() === "Agents & Security")!.click();
+  await waitForDom(doc, "why Claude Code keeps it", () => doc.querySelector(".inspector-switch-notes"));
+  assert.equal(doc.querySelector(".inspector-switch-notes")!.textContent, "Kept on for Claude: Claude's own plugin handbook@acme gives plan-first, and Packdeck switches an installed plugin only as a whole.");
+  const status = () => doc.querySelector(".inspector-override-status")!.textContent;
+  assert.equal(status(), "Packdeck switched it off, but Claude still has plan-first");
+  requests["packdeck.skill.switchMany"]({ items: [{ packId: added.id, name: "plan-first", enabled: true, harness: "grok" }] });
+  refresh();
+  await waitForDom(doc, "the Grok Build terminal with the skill again", () => doc.querySelector("#app[aria-busy=false]") && status() !== "Packdeck switched it off, but Claude still has plan-first");
+  assert.equal(status(), "Off for Codex, Antigravity, but Claude still has plan-first. Profiles decide for other agents.");
+  // Turned off, the profile switches the installed plugin off with it.
+  requests["packdeck.profile.switch"]({ name: "Daily", enabled: false });
+  refresh();
+  await waitForDom(doc, "no agent keeping it", () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector(".inspector-drawer") && !doc.querySelector(".inspector-switch-notes"));
+  assert.doesNotMatch(card().textContent!, /kept on/);
+});
 
 // The bug behind this one: Home called a profile empty when its only skill was switched off.
 test("Home tells a profile whose skill no agent has apart from an empty one", async (t) => {
@@ -504,8 +578,26 @@ test("Restore says settings are back only when nothing was left undone", async (
   assert.equal(doc.querySelector('[data-testid="undo-message"]')?.textContent, "Agent settings are back to before Packdeck");
 });
 
-async function clashing(t: TestContext, daily: string, review: string) {
+// A pack with one item of each kind. Two such packs share every name, and their files differ.
+function addKit({ dir, requests }: Pick<Awaited<ReturnType<typeof setup>>, "dir" | "requests">, name: string) {
+  const pack = path.join(dir, name);
+  writeSkill(path.join(pack, "skills"), "tidy");
+  const files = {
+    ".claude-plugin/plugin.json": JSON.stringify({ name, version: "1.0.0" }),
+    "hooks/hooks.json": JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo hi" }] }] } }),
+    "agents/reviewer.md": `---\nname: reviewer\ndescription: Reviews a change, from ${name}.\n---\n\nRead the staged changes first.\n`,
+    "commands/ship.md": `---\ndescription: Ships a release, from ${name}.\n---\n\nRead the staged changes first.\n`,
+    ".mcp.json": JSON.stringify({ mcpServers: { notes: { command: "echo", args: [name] } } }),
+  };
+  for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(pack, file)), { recursive: true }); fs.writeFileSync(path.join(pack, file), text); }
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  // A profile gives a hook or a tool server only once it is approved, so an unapproved one is in no clash.
+  for (const part of requests["packdeck.parts"]({})) if ("hash" in part) requests["packdeck.part.allow"]({ id: part.id, hash: part.hash });
+}
+
+async function clashing(t: TestContext, daily: string, review: string, kits: string[] = []) {
   const panel = await setup(t);
+  for (const kit of kits) addKit(panel, kit);
   for (const [name, pack] of [["Daily", daily], ["Review", review]]) {
     panel.requests["packdeck.profile.create"]({ name });
     panel.requests["packdeck.profile.add"]({ name, pack });
@@ -515,6 +607,7 @@ async function clashing(t: TestContext, daily: string, review: string) {
   await waitForDom(panel.doc, "the clash", () => panel.doc.querySelector('#app[aria-busy=false] [data-need="clash"]'));
   return panel;
 }
+const clashRows = (doc: Document) => [...doc.querySelectorAll('[data-need="clash"] p')].map((node) => [node.firstChild!.textContent, node.querySelector("span")!.textContent]);
 const badges = (doc: Document) => [...doc.querySelectorAll('[data-testid="profile-page"] [data-slot="badge"]')].map((node) => node.textContent);
 
 test("one skill in two profiles asks which keeps it, and names the whole pack the choice takes apart", async (t) => {
@@ -531,7 +624,7 @@ test("one skill in two profiles asks which keeps it, and names the whole pack th
 
 test("two different skills with one name are named as versions", async (t) => {
   const { doc, button } = await clashing(t, "matt", "pstack");
-  assert.deepEqual([...doc.querySelectorAll('[data-need="clash"] p')].map((node) => node.textContent), ["Two versions of tddDaily and Review each have one. Agents use only one."]);
+  assert.deepEqual([...doc.querySelectorAll('[data-need="clash"] p')].map((node) => node.textContent), ["Two versions of tddDaily and Review each have one. Agents load every one they get."]);
   button("Choose a version of tdd").click();
   await waitForDom(doc, "the choice", () => doc.querySelector('[role="dialog"] h2')?.textContent === "Which tdd should your agents use?");
   assert.ok(button("Use the one from Daily") && button("Use the one from Review"));
@@ -539,6 +632,47 @@ test("two different skills with one name are named as versions", async (t) => {
   await waitForDom(doc, "the dialog closes", () => !doc.querySelector('[role="dialog"]'));
   await openProfile(doc, "Daily");
   assert.deepEqual(badges(doc), ["Two versions"]);
+});
+
+// A clash row once said agents use only one of two hooks, which Claude Code 2.1.356, Codex 0.179.0 and the Grok Build
+// terminal 2.0.15 all run, so a person could leave a hook running twice. With two such packs, only Codex and the Grok Build
+// terminal used one tool server.
+test("a clash says what agents do with each kind of item, on Home and in the switch preview", async (t) => {
+  const { doc } = await clashing(t, "first-kit", "second-kit", ["first-kit", "second-kit"]);
+  assert.deepEqual(clashRows(doc), [
+    ["Two versions of tidy", "Daily and Review each have one. Agents load every one they get."],
+    ["Two versions of hook pretooluse:Bash:echo hi", "Daily and Review each have one. Agents run every one they get."],
+    ["Two versions of subagent reviewer", "Daily and Review each have one. Agents load every one they get."],
+    ["Two versions of tool server notes", "Daily and Review each have one. Claude Code uses each different one. Codex and Grok Build terminal use only one."],
+    ["Two versions of command ship", "Daily and Review each have one. Agents load every one they get."],
+  ]);
+  profileSwitch(doc, "Review").click();
+  await waitForDom(doc, "the preview", () => confirmButton(doc)?.disabled === false);
+  assert.equal(doc.querySelector('[role="dialog"] p.text-warning-foreground')?.textContent, [
+    "Daily also has tidy. Agents load every one they get.",
+    "Daily also has pretooluse:Bash:echo hi. Agents run every one they get.",
+    "Daily also has reviewer. Agents load every one they get.",
+    "Daily also has notes. Claude Code uses each different one. Codex and Grok Build terminal use only one.",
+    "Daily also has ship. Agents load every one they get.",
+  ].join(" "));
+});
+
+// A hook that two profiles share runs once for each, and the duplicates row on the same screen counts it twice, so its row
+// must not say agents need it once. A second copy of any other kind runs nothing, and those rows keep that sentence.
+// The row once called the shared hook two versions, and the profile's page did not mark it: the engine named it by the
+// command the pack writes, and the app by the full path of the program that command starts.
+test("a hook that two profiles share is said to run in each, and the other kinds to be needed once", async (t) => {
+  const { doc } = await clashing(t, "first-kit", "first-kit", ["first-kit"]);
+  assert.deepEqual(clashRows(doc), [
+    ["Two profiles hold tidy", "Daily and Review hold the same one. Agents need it once."],
+    ["Two profiles hold hook pretooluse:Bash:echo hi", "Daily and Review hold the same one. Agents run every one they get."],
+    ["Two profiles hold subagent reviewer", "Daily and Review hold the same one. Agents need it once."],
+    ["Two profiles hold tool server notes", "Daily and Review hold the same one. Agents need it once."],
+    ["Two profiles hold command ship", "Daily and Review hold the same one. Agents need it once."],
+  ]);
+  await openProfile(doc, "Daily");
+  const row = [...doc.querySelectorAll('[data-testid="profile-page"] li')].find((item) => item.textContent!.includes("Hook, runs on PreToolUse"))!;
+  assert.deepEqual([...row.querySelectorAll('[data-slot="badge"]')].map((badge) => badge.textContent), ["Also in Review", "Allowed"]);
 });
 
 test("a whole pack that brings nothing still has a row that can remove it", async (t) => {

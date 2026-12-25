@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -684,30 +684,235 @@ process.stdout.write(JSON.stringify(draft.checks.findings.filter((finding) => fi
   assert.deepEqual(JSON.parse(child.stdout), ["skills/long/notes.md:2"]);
 });
 
+// A production-capped pass checks the display caps, counts finding.file reads to catch cap-preserving config-key
+// pair matching on finding objects without step calls, and bounds post-emit steps on a small inventory where kept
+// fieldLines dominates. An uncapped multi-role pass (hooks, mcpServers, lspServers) then interleaves grouped scans
+// around whole-tree scans and takes the median user-space CPU ratio so even a cap-preserving plain-string all-pairs
+// matcher without step calls fails while busy-machine load and syscall variance stay out of the ratio. The safety
+// watchdog arms only after the child signals that it has started.
 test("many configs are located in one pass each: kept servers carry their own lines and every server stays restricted past the display caps", async (t) => {
   const { dir } = workspace();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const source = path.join(dir, "many-configs-plugin");
-  const configs = 2000;
-  const perConfig = 250;
-  // One server per line: server n of a config is on line n + 2.
-  const config = (index: number) => `{\n"mcpServers": {\n${Array.from({ length: perConfig }, (_, server) => `"s${server + 1}": { "command": "npx", "args": ["c${index}-s${server + 1}"] }`).join(",\n")}\n}\n}\n`;
-  for (let index = 0; index < configs; index++) write(source, `c${String(index).padStart(4, "0")}/.mcp.json`, config(index));
-  // Matching every config against every server of every other config took about 35 seconds for these configs on a
-  // Windows PC, against 3 to 6 for one pass per config, so the child scanning them is killed at 20 seconds.
-  const scan = `import { scanTree } from ${JSON.stringify(new URL("../src/checks.ts", import.meta.url).href)};
-const result = scanTree(process.argv[1], []);
+  const cappedSource = path.join(dir, "capped-configs-plugin");
+  const cappedGroups = 12;
+  const cappedPerGroup = 100;
+  const cappedConfigs = cappedGroups * cappedPerGroup;
+  // Configs 0..49 hold 40 servers each (1,000 kept, 1,000 dropped by the per-file cap), configs 50..299 hold 4
+  // servers each (1,000 kept, yielding 300 kept configs at the 2,000-finding cap), and configs 300..1199 hold 10
+  // servers each (9,000 blocked past the cap; 12,000 servers across 1,200 configs in 12 folders).
+  const cappedConfig = (index: number, servers: number) => `{\n"mcpServers": {\n${Array.from({ length: servers }, (_, server) => `"s${server + 1}": { "command": "npx", "args": ["c${index}-s${server + 1}"] }`).join(",\n")}\n}\n}\n`;
+  const cappedManifest = JSON.stringify({
+    name: "many",
+    mcpServers: Array.from({ length: cappedPerGroup - 1 }, (_, item) => `./c${String(item + 1).padStart(3, "0")}.json`),
+  });
+  let index = 0;
+  let totalServers = 0;
+  for (let group = 0; group < cappedGroups; group++) {
+    const groupDir = path.join(cappedSource, `g${String(group).padStart(2, "0")}`);
+    fs.mkdirSync(groupDir, { recursive: true });
+    fs.writeFileSync(path.join(groupDir, "plugin.json"), cappedManifest);
+    for (let item = 0; item < cappedPerGroup; item++) {
+      const servers = index < 50 ? 40 : index < 300 ? 4 : 10;
+      totalServers += servers;
+      const name = item === 0 ? ".mcp.json" : `c${String(item).padStart(3, "0")}.json`;
+      fs.writeFileSync(path.join(groupDir, name), cappedConfig(index++, servers));
+    }
+  }
+  const scalingSource = path.join(dir, "scaling-configs-plugin");
+  const scalingGroups = 80;
+  const scalingPerGroup = 100;
+  const scalingConfigs = scalingGroups * scalingPerGroup;
+  const scalingGroupPrefix = "workspace-plugin-configuration-collection-multi-role-suite-group-";
+  const scalingRefs = Array.from({ length: scalingPerGroup }, (_, item) => `./c${String(item).padStart(3, "0")}.json`);
+  const scalingManifest = JSON.stringify({ name: "many-roles", hooks: scalingRefs, mcpServers: scalingRefs, lspServers: scalingRefs });
+  // Visiting each compact config under hooks, mcpServers and lspServers forces non-consecutive bucket lookups per
+  // file, defeating a last-entry cache; a shared folder prefix keeps string equality work realistic across all-pairs
+  // comparisons without inflating disk file count.
+  const scalingConfig = '{"hooks":{"a":[{"url":"https://a.invalid"}]},"mcpServers":{"m":{"url":"https://a.invalid"}},"lspServers":{"l":{"url":"https://a.invalid"}}}';
+  for (let group = 0; group < scalingGroups; group++) {
+    const groupDir = path.join(scalingSource, `${scalingGroupPrefix}${String(group).padStart(2, "0")}`);
+    fs.mkdirSync(groupDir, { recursive: true });
+    fs.writeFileSync(path.join(groupDir, "plugin.json"), scalingManifest);
+    for (let item = 0; item < scalingPerGroup; item++) {
+      fs.writeFileSync(path.join(groupDir, `c${String(item).padStart(3, "0")}.json`), scalingConfig);
+    }
+  }
+  const scan = `import path from "node:path";
+import { Collector, scanTree } from ${JSON.stringify(new URL("../src/checks.ts", import.meta.url).href)};
+const cappedSource = process.argv[1];
+const scalingSource = process.argv[2];
+const scalingGroups = ${scalingGroups};
+const half = Math.floor(scalingGroups / 2);
+const groupDirs = Array.from({ length: scalingGroups }, (_, group) => path.join(scalingSource, ${JSON.stringify(scalingGroupPrefix)} + String(group).padStart(2, "0")));
+process.send?.("started");
+class CountingCollector extends Collector {
+  stepsAfterEmit = 0;
+  fileReads = 0;
+  add(finding) {
+    this.stepsAfterEmit = 0;
+    const kept = super.add(finding);
+    if (!kept) return null;
+    const raw = finding.file;
+    if (typeof raw === "string") {
+      Object.defineProperty(finding, "file", {
+        enumerable: true,
+        configurable: true,
+        get: () => { this.fileReads++; return raw; },
+      });
+    }
+    return kept;
+  }
+}
+class UncappedCollector extends Collector {
+  kept = 0;
+  first = null;
+  last = null;
+  add(finding) {
+    this.kept++;
+    if (!this.first) this.first = finding;
+    this.last = finding;
+    return finding;
+  }
+}
+const measureUser = (run) => {
+  const began = process.cpuUsage();
+  const value = run();
+  const used = process.cpuUsage(began);
+  return { value, userMs: used.user / 1000 };
+};
+const counting = new CountingCollector();
+let cappedSteps = 0;
+const result = scanTree(cappedSource, [], {
+  out: counting,
+  step: () => { cappedSteps++; counting.stepsAfterEmit++; },
+});
+const findingFileReads = counting.fileReads;
+const postEmitSteps = counting.stepsAfterEmit;
+// Warm the uncapped multi-role path on one group before timing interleaved grouped-versus-whole pairs.
+for (let warm = 0; warm < 10; warm++) scanTree(groupDirs[0], [], { out: new UncappedCollector() });
+const pairs = [];
+let scalingLocated = true;
+for (let round = 0; round < 3; round++) {
+  const scanSlice = (start, end) => {
+    let kept = 0;
+    let located = true;
+    for (let group = start; group < end; group++) {
+      const out = new UncappedCollector();
+      scanTree(groupDirs[group], [], { out });
+      kept += out.kept;
+      if (out.first?.line !== 1 || out.last?.line !== 1) located = false;
+    }
+    return { kept, located };
+  };
+  const firstHalf = measureUser(() => scanSlice(0, half));
+  const whole = measureUser(() => {
+    const out = new UncappedCollector();
+    scanTree(scalingSource, [], { out });
+    return { kept: out.kept, located: out.first?.line === 1 && out.last?.line === 1 };
+  });
+  const secondHalf = measureUser(() => scanSlice(half, scalingGroups));
+  scalingLocated &&= firstHalf.value.located && whole.value.located && secondHalf.value.located;
+  const groupedUserMs = firstHalf.userMs + secondHalf.userMs;
+  pairs.push({
+    groupedKept: firstHalf.value.kept + secondHalf.value.kept,
+    wholeKept: whole.value.kept,
+    groupedUserMs,
+    wholeUserMs: whole.userMs,
+    ratio: whole.userMs / Math.max(groupedUserMs, 1),
+  });
+}
 const servers = result.findings.filter((finding) => finding.rule === "tool-server");
-process.stdout.write(JSON.stringify({ first: servers.filter((finding) => finding.file === "c0000/.mcp.json").map((finding) => [finding.server, finding.line]), located: servers.every((finding) => finding.line === Number(finding.server.slice(1)) + 2), shown: servers.length, blocked: result.switchOnBlocked.length, files: new Set(result.switchOnBlocked.map((block) => block.file)).size }));`;
-  const child = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", scan, source], { encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
-  assert.equal(child.error, undefined, "the scan finished within 20 seconds");
-  assert.equal(child.status, 0, child.stderr);
-  const result = JSON.parse(child.stdout);
+process.stdout.write(JSON.stringify({
+  first: servers.filter((finding) => finding.file === "g00/.mcp.json").map((finding) => [finding.server, finding.line]),
+  located: servers.every((finding) => finding.line === Number(finding.server.slice(1)) + 2),
+  shown: servers.length,
+  blocked: result.switchOnBlocked.length,
+  files: new Set(result.switchOnBlocked.map((block) => block.file)).size,
+  steps: cappedSteps,
+  stepsAfterEmit: postEmitSteps,
+  fileReads: findingFileReads,
+  scalingLocated,
+  pairs,
+}));
+process.disconnect?.();`;
+  const child = spawn(process.execPath, ["--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", scan, cappedSource, scalingSource], { stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  t.after(() => {
+    if (watchdog) clearTimeout(watchdog);
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  });
+  const run = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error; stdout: string; stderr: string; started: boolean; timedOut: boolean; childWallMs: number | null }>((resolve) => {
+    let stdout = "";
+    let stderr = "";
+    let started = false;
+    let timedOut = false;
+    let startedAt: number | null = null;
+    child.stdout!.setEncoding("utf8");
+    child.stderr!.setEncoding("utf8");
+    child.stdout!.on("data", (chunk) => { stdout += chunk; });
+    child.stderr!.on("data", (chunk) => { stderr += chunk; });
+    child.on("message", (message) => {
+      if (message !== "started" || started) return;
+      started = true;
+      startedAt = performance.now();
+      watchdog = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGKILL");
+      }, 120_000);
+    });
+    child.on("error", (error) => {
+      if (watchdog) clearTimeout(watchdog);
+      resolve({ code: null, signal: null, error, stdout, stderr, started, timedOut, childWallMs: startedAt === null ? null : performance.now() - startedAt });
+    });
+    child.on("close", (code, signal) => {
+      if (watchdog) clearTimeout(watchdog);
+      resolve({ code, signal, stdout, stderr, started, timedOut, childWallMs: startedAt === null ? null : performance.now() - startedAt });
+    });
+  });
+  assert.equal(run.error, undefined, run.error?.message);
+  assert.equal(run.started, true, run.stderr || "the child signaled its start before the watchdog armed");
+  assert.equal(run.timedOut, false, "the scan finished before the safety deadline after starting");
+  assert.equal(run.code, 0, run.stderr);
+  const result = JSON.parse(run.stdout) as {
+    first: [string, number][];
+    located: boolean;
+    shown: number;
+    blocked: number;
+    files: number;
+    steps: number;
+    stepsAfterEmit: number;
+    fileReads: number;
+    scalingLocated: boolean;
+    pairs: { groupedKept: number; wholeKept: number; groupedUserMs: number; wholeUserMs: number; ratio: number }[];
+  };
+  const sortedPairs = [...result.pairs].sort((a, b) => a.ratio - b.ratio);
+  const median = sortedPairs[Math.floor(sortedPairs.length / 2)];
+  const pairSummary = result.pairs.map((pair) => `${pair.wholeUserMs.toFixed(0)}/${pair.groupedUserMs.toFixed(0)}(${pair.ratio.toFixed(2)})`).join(",");
+  t.diagnostic(`many-configs: childWallMs=${run.childWallMs?.toFixed(0)} medianRatio=${median.ratio.toFixed(2)} pairs=${pairSummary} steps=${result.steps} stepsAfterEmit=${result.stepsAfterEmit} fileReads=${result.fileReads} load1m=${os.loadavg()[0].toFixed(2)}/${os.cpus().length}`);
   assert.deepEqual(result.first, Array.from({ length: 20 }, (_, server) => [`s${server + 1}`, server + 3]));
   assert.equal(result.located, true);
   assert.equal(result.shown, LIMITS.findings);
-  assert.equal(result.blocked, configs * perConfig);
-  assert.equal(result.files, configs);
+  assert.equal(result.blocked, totalServers);
+  assert.equal(result.files, cappedConfigs);
+  assert.equal(result.pairs.length, 3);
+  assert.deepEqual(result.pairs.map((pair) => pair.groupedKept), [scalingConfigs * 3, scalingConfigs * 3, scalingConfigs * 3]);
+  assert.deepEqual(result.pairs.map((pair) => pair.wholeKept), [scalingConfigs * 3, scalingConfigs * 3, scalingConfigs * 3]);
+  assert.equal(result.scalingLocated, true);
+  // Map lookup reads finding.file twice per kept finding (4,000 reads) and never for dropped findings;
+  // comparing kept config keys once per pair via finding.file exceeds 85,000 reads without calling step.
+  assert.ok(result.fileReads <= LIMITS.findings * 4, `expected indexed config lookup, got ${result.fileReads} finding.file reads`);
+  // After the last finding is emitted, three conventional-config checks, part-target matching (1,212), one
+  // fieldLines pass across the 300 kept configs (15,300), and line assignment (2,000) take 18,515 steps; a second
+  // pass across the kept configs takes 33,815, locating all configs past the cap takes 74,415, and a pass per kept
+  // server takes 225,215.
+  assert.ok(result.stepsAfterEmit < 26_000, `expected one line-lookup pass per kept config, got ${result.stepsAfterEmit} post-emit steps`);
+  // One pass over 1,200 configs and 12,000 servers plus one line-lookup pass on the 300 kept configs takes 37,856
+  // steps; locating all 1,200 configs past the display cap takes 93,756 and a pass per kept server takes 244,556.
+  assert.ok(result.steps < 70_000, `expected kept configs only to be located, got ${result.steps} steps`);
+  // Each interleaved pair runs identical linear work across all 8,000 three-role configs; taking the median user-space
+  // CPU ratio resists transient busy-machine spikes while matching config keys against every other config grows 80x
+  // faster in the whole-tree scan and pushes the ratio past 2.5x.
+  assert.ok(median.ratio <= 2.5, `expected linear scaling: median whole scan used ${median.wholeUserMs.toFixed(0)} ms user CPU vs ${median.groupedUserMs.toFixed(0)} ms across ${scalingGroups} groups (${pairSummary})`);
 });
 
 // The plugin part files a manifest names are matched in one pass over the staged files, as its command and agent
