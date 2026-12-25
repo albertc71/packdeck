@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { describeTree } from "../src/import-draft.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { readReplyFolder } from "../src/reply-folder.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -33,7 +34,7 @@ function workspace(t: TestContext) {
     return made;
   };
   const partsOf = (packId: string) => (engine.parts() as Part[]).filter((part) => part.packId === packId);
-  return { engine, folder, grokToolkit, partsOf };
+  return { engine, homes, folder, grokToolkit, partsOf };
 }
 
 const countByKind = (parts: Part[]) => {
@@ -53,6 +54,17 @@ test("importing a plugin that has only Grok's manifest keeps its parts, its name
   assert.equal(pack.author, "Toolkit Authors");
   assert.deepEqual(pack.installedPluginNames, ["toolkit"]);
   assert.deepEqual(countByKind(partsOf(pack.id)), TOOLKIT_PARTS);
+});
+
+// A link to one skill's folder brings the whole repository, whose top holds the manifest.
+test("importing one skill from inside a plugin that has only Grok's manifest finds that manifest and its author", (t) => {
+  const { homes, grokToolkit } = workspace(t);
+  const id = "8c1f6f0e-3b52-4f0b-9a51-2d7c1f0e6a34";
+  const files = path.join(homes.packdeck, "drafts", id, "files");
+  fs.cpSync(grokToolkit(), files, { recursive: true });
+  const draft = describeTree(homes.packdeck, id, "https://github.com/example/toolkit", true, null, "example/toolkit/skills/review-pr", "example", null, null, null, "skills/review-pr");
+  assert.deepEqual(draft.manifests.map((file) => file.replaceAll("\\", "/")), [".grok-plugin/plugin.json"]);
+  assert.equal(draft.author, "Toolkit Authors");
 });
 
 test("reading a library pack that has only Grok's manifest lists its parts and names its author", (t) => {
