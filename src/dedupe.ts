@@ -1403,9 +1403,13 @@ export function readClaudePdPlugins(claudeHome: string): { enabled: Set<string>;
 
 const HOOK_INTERPRETERS = new Set(["sh", "bash", "zsh", "node", "python", "python3", "pwsh", "powershell"]);
 
-export function isInterpreterName(token: string): boolean {
+export function interpreterName(token: string): string | null {
   const base = path.basename(token).toLowerCase().replace(/\.(?:exe|cmd|bat)$/i, "");
-  return HOOK_INTERPRETERS.has(base);
+  return HOOK_INTERPRETERS.has(base) ? base : null;
+}
+
+export function isInterpreterName(token: string): boolean {
+  return interpreterName(token) !== null;
 }
 
 function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string): Record<string, unknown> | null {
