@@ -2,7 +2,8 @@
 // which agent has which skill, and how a clash is settled.
 import type { AgentIdentity } from "@/components/harness-icons"
 
-// Named with its extension so Node can load this file for the bounded checks.
+// Both are named with their extension so Node can load this file for the bounded checks.
+import { agentName } from "../../../src/harness-registry.ts"
 import { count, dedupeIssueCounts, harnessCapabilities, isSkillMember, isWholePackMember } from "./hub-shared.ts"
 import type { AgentRecord, Clash, SlashCommandRecord, HookRecord, InstalledSkill, McpServerRecord, Pack, PartItem, Profile, ProfileMemberKind, Reload, Skill, Snapshot } from "./model"
 import type { ChangeOperation } from "./panel-state"
@@ -46,8 +47,8 @@ export function contentsOf(p: Profile, { memberSkills, hooks, subagents, mcpServ
   }
 }
 
-// The names a clash may give a hook: its own, or its event, matcher and command as the engine joins them.
-export const hookNames = (hook: HookRecord) => [hook.name ?? hook.id, `${hook.event}:${(hook.matcher ?? "").trim() || "*"}:${((hook.kind === "http" ? hook.url : hook.command) ?? "").trim()}`]
+// The names a clash may give a hook: its own, or the one the engine gives a pack's hook.
+export const hookNames = (hook: HookRecord) => [hook.name ?? hook.id, ...(hook.clashName ? [hook.clashName] : [])]
 
 // How many different items a clash is between. The engine compares names only, so two profiles that hold the same skill
 // of the same pack clash over one version. When a profile's item cannot be told, each profile counts as a version.
@@ -81,6 +82,11 @@ const CLASH_NOUN = { skill: "", hook: "hook ", agent: "subagent ", mcp: "tool se
 const NUMBER = ["No", "One", "Two", "Three", "Four", "Five"]
 export const versionsText = (n: number) => `${NUMBER[n] ?? n} versions`
 
+// What agents do with the copies a clash is between. A profile reaches Claude Code, Codex and the Grok Build terminal,
+// each as a plugin of its own, and they keep what two plugins bring apart. A tool server is the exception: Codex and the Grok
+// Build terminal tell servers apart by name alone, and Claude Code by what they start or connect to.
+export const clashEffect = ({ kind }: Clash) => kind === "mcp" ? `${agentName("claude")} uses each different one. ${agentName("codex")} and ${agentName("grok")} use only one.` : `Agents ${kind === "hook" ? "run" : "load"} every one they get.`
+
 // Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
 // Reload steps are left out while the first minute's last screen is showing them.
 export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean }): Need[] {
@@ -94,10 +100,11 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
   for (const [key, clash] of clashes) {
     const n = clash.profiles.length, versions = input.versions?.(clash) ?? n
     const what = `${CLASH_NOUN[clash.kind ?? "skill"]}${clash.name}`
+    // A second copy of a hook runs its command again, so its row says that even when the profiles hold the same one.
     needs.push({
       id: `clash:${key}`, kind: "clash", clash, versions,
       title: versions === 1 ? `${(NUMBER[n] ?? `${n}`)} profiles hold ${what}` : `${versionsText(versions)} of ${what}`,
-      detail: versions === 1 ? `${list(clash.profiles)} hold the same one. Agents need it once.` : `${list(clash.profiles)} each have one. Agents use only one.`,
+      detail: versions === 1 ? `${list(clash.profiles)} hold the same one. ${clash.kind === "hook" ? clashEffect(clash) : "Agents need it once."}` : `${list(clash.profiles)} each have one. ${clashEffect(clash)}`,
     })
   }
   const waiting = new Map<string, PartItem[]>()
