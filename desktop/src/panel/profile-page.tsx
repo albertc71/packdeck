@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 
 import { agentReach, hookNames, nameList, versionsText } from "./home-model"
-import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded } from "./home-parts"
+import { AgentStack, Fold, MEDIUM, MENU, MENU_ITEM, QUIET, Refusal, ScreenHeading, Sheet, SheetEnd, SMALL, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { count, isSkillMember, isWholePackMember, keptByLink, packSwitchState, packTitle, request, type CatalogSkill, type Member, type PartItem, type Profile } from "./model"
 import { acting, useDescription, usePanel } from "./panel-state"
 import { PanelSwitch, switchLabel } from "./parts"
@@ -18,6 +18,7 @@ import { PanelSwitch, switchLabel } from "./parts"
 type RowMenu = Array<{ label: string; run: () => void; focusKey?: string }>
 
 export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExport: () => void }) {
+  const menu = useMenuFocus()
   const { state, set, run, agents, profiles, packs, installed, parts, partsError, needs, enabled, packFor, getCatalog, wantMany, generation, actions } = usePanel()
   const [action, setAction] = React.useState<"rename" | "duplicate" | "delete" | null>(null)
   const all = useContents()(p)
@@ -91,8 +92,8 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
           <p className="mt-[5px] text-muted-foreground">{p.on ? reached.length ? `On in ${count(reached.length, "agent")}` : "On" : "Off"}</p>
         </div>
         <DropdownMenu>
-          <DropdownMenuTrigger render={<Button variant="ghost" size="icon-lg" className="rounded-[9px] text-muted-foreground" aria-label="More for this profile" data-focus-key="profile-more" />}><EllipsisIcon /></DropdownMenuTrigger>
-          <DropdownMenuContent align="end" sideOffset={6} className={MENU}>
+          <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="ghost" size="icon-lg" className="rounded-[9px] text-muted-foreground" aria-label="More for this profile" data-focus-key="profile-more" />}><EllipsisIcon /></DropdownMenuTrigger>
+          <DropdownMenuContent align="end" sideOffset={6} finalFocus={menu.finalFocus} className={MENU}>
             <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("rename") }}><PencilIcon />Rename</DropdownMenuItem>
             <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("duplicate") }}><CopyIcon />Duplicate</DropdownMenuItem>
             <DropdownMenuItem className={MENU_ITEM} disabled={busy || (p.on && !othersOn)} onClick={() => actions.useProfile(p.name, true)}><PlayIcon />Use only this profile</DropdownMenuItem>
