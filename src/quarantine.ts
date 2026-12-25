@@ -412,12 +412,9 @@ function closedFolder(folder: string, known: string | null, refuse: Refuse) {
         fs.unlinkSync(second);
       });
     },
+    // Comes once the caller has looked again and waited.
     end: () => {
       if (stamp !== undefined) {
-        look();
-        // Linux can give the same time to changes up to 10 ms apart. Whatever comes after this wait has another one, and what
-        // came before it has been reported.
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
         try { confirm(); } catch { try { fs.futimesSync(stamp, 0, 0); } catch {} }
         fs.closeSync(stamp);
       }
@@ -822,6 +819,10 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
       },
     );
   } finally {
+    const stand = rooms.map((room) => room.look());
+    // Linux can give the same time to changes up to 10 ms apart. Whatever comes after this wait has another one than the last look
+    // kept, and what came before it has been reported.
+    if (stand.includes("closed")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     for (const room of rooms) room.end();
   }
 }
