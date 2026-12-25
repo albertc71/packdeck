@@ -809,6 +809,8 @@ function generatedProfilesForServer(
   return { activeProfiles, compatibleHarnesses: [...harnesses] };
 }
 
+export const LIBRARY_SERVER_HARNESSES: readonly HarnessId[] = ["claude", "codex", "grok"];
+
 function libraryServerRecord(
   generatedIndex: GeneratedMcpIndex,
   part: ExecPart,
@@ -845,7 +847,7 @@ function libraryServerRecord(
   const envInfo = redactMcpMap(part.entry.env);
   const headerInfo = redactMcpMap(part.entry.headers ?? part.entry.http_headers);
   const transport = detectTransport(part.entry, urlInfo.url, command);
-  const written: HarnessId[] = emitted.compatibleHarnesses.length > 0 ? emitted.compatibleHarnesses : ["claude", "codex", "grok"];
+  const written: readonly HarnessId[] = emitted.compatibleHarnesses.length > 0 ? emitted.compatibleHarnesses : LIBRARY_SERVER_HARNESSES;
   // Packdeck writes no pack's tool server for Antigravity, so Antigravity is listed only while a copy from an earlier
   // version of Packdeck still holds this one there.
   const harnesses = [...new Set([...written, ...activeFor])];
@@ -1245,7 +1247,6 @@ export function scanMcpAndPartSummaries(
   }
 
   records.sort((a, b) => a.name.localeCompare(b.name) || a.sourceKind.localeCompare(b.sourceKind) || a.id.localeCompare(b.id));
-  unreadPackFiles.sort((a, b) => a.packId.localeCompare(b.packId) || a.file.localeCompare(b.file) || a.is.localeCompare(b.is));
   assignDuplicateStatuses(records);
   return { mcpServers: records, partSummaries, unreadPackFiles, ...(stashRead.error ? { stashError: stashRead.error } : {}) };
 }

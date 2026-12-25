@@ -244,7 +244,7 @@ export function CommandsView({ search, setSearch }: { search: string; setSearch:
                 {active
                   ? "Adjust your search or filters to see slash commands and prompts."
                   : unreadPack.length
-                    ? "Packdeck could not read every library pack file listed above, so any slash commands inside are not shown. Restore access or fix those files, then click Re-scan."
+                    ? "Packdeck could not read the library pack files listed above, so any slash commands inside are not shown. Restore access or fix those files, then click Re-scan."
                     : `Packdeck scans Claude Code, ${agentName("grok")}, ${agentName("cursor")}, and OpenCode commands, Pi prompt templates, and library packs.`}
               </EmptyDescription>
             </EmptyHeader>

@@ -147,9 +147,7 @@ export interface PluginParts {
   declarations: string[];
   // Folders of commands or subagents, relative to the pack's files, that refused listing. Their readable neighbours
   // are still read, so only what such a folder holds is left out, and the caller names it.
-  unlisted: string[];
-  // The same folders tagged with whether they were searched for commands or subagents.
-  unlistedByKind: Array<{ folder: string; kind: "command" | "agent" }>;
+  unlisted: UnlistedFolder[];
   // Commands and subagents that are there but could not be read or used, for the caller to name.
   unread: UnreadPart[];
   // Manifests and configs that are there but could not be read or used, for the caller to name.
@@ -161,6 +159,8 @@ export interface PluginParts {
 
 // name and file are what the part's TextPart would have.
 export type UnreadPart = { kind: TextPart["kind"]; name: string; file: string; error: unknown };
+
+type UnlistedFolder = { folder: string; kind: TextPart["kind"] };
 
 export type PartKind = TextPart["kind"] | ExecPart["kind"];
 const PART_KINDS: readonly PartKind[] = ["command", "agent", "hook", "server"];
@@ -175,13 +175,15 @@ export type UnreadSettings = UnreadConfig & { is: Exclude<UnreadConfig["is"], "p
 
 export const PART_WORDS: Record<PartKind, string> = { command: "command", agent: "subagent", hook: "hook", server: "tool server" };
 const wordList = new Intl.ListFormat("en-GB");
+const plurals = (kinds: readonly PartKind[]): string => wordList.format(kinds.map((kind) => `${PART_WORDS[kind]}s`));
+const codeOf = (error: unknown): string => (error as NodeJS.ErrnoException)?.code ?? String(error);
 
 // The words every notice of such a file or folder shares: what may be lost with it, and why it was not read.
 export function lostWith({ place, is, kinds }: Pick<UnreadConfig, "place" | "is" | "kinds">): string {
   const source = is === "config" ? `declared in ${place}` : is === "manifest" ? `that need ${place}` : is === "part-folder" ? `in ${place}` : "of any plugin in a closed folder";
-  return `any ${wordList.format(kinds.map((kind) => `${PART_WORDS[kind]}s`))} ${source}`;
+  return `any ${plurals(kinds)} ${source}`;
 }
-export const couldNotRead = ({ place, error }: Pick<UnreadConfig, "place" | "error">): string => `could not read ${place} (${(error as NodeJS.ErrnoException).code ?? String(error)})`;
+export const couldNotRead = ({ place, error }: Pick<UnreadConfig, "place" | "error">): string => `could not read ${place} (${codeOf(error)})`;
 
 // The files among these that may hold parts of the kinds wanted, each with those kinds alone.
 export const unreadFor = <T extends UnreadConfig>(configs: readonly T[], wanted: (kind: PartKind) => boolean): T[] =>
@@ -193,9 +195,10 @@ export const unreadFor = <T extends UnreadConfig>(configs: readonly T[], wanted:
 export const unreadMayBe = (part: Pick<UnreadPart, "kind">, member: { kind?: string; memberName?: string }): boolean =>
   part.kind === "agent" && member.kind === "agent" && Boolean(member.memberName);
 
-// Whether an entry in unreadConfigs may hold a picked library member of this kind. A command's libraryCommandId names
-// its exact plugin root and file path, so a linked folder of commands elsewhere in the pack cannot hold it.
-export function unreadMayHold(found: UnreadConfig, kind: PartKind, packId: string, memberId?: string): boolean {
+// Whether an entry in unreadConfigs or unreadFiles may hold a picked library member of this kind. A command's
+// libraryCommandId names its exact plugin root and file path, so a linked or closed folder of commands elsewhere in the
+// pack cannot hold it.
+export function unreadMayHold(found: Pick<UnreadConfig, "place" | "kinds"> & Pick<UnreadPackFile, "is">, kind: PartKind, packId: string, memberId?: string): boolean {
   if (!found.kinds.includes(kind)) return false;
   if (found.is !== "part-folder" || kind !== "command" || !memberId) return true;
   const prefix = `library:${packId}:`;
@@ -221,18 +224,12 @@ export function onePerPlace<T extends UnreadConfig>(configs: readonly T[]): T[] 
   return [...byPlace.values()];
 }
 
-// Plain words explaining what an unread pack file or folder hides and why, narrowed to wanted kinds when given.
-export function unreadPackFileReason(item: UnreadPackFile, wanted?: readonly PartKind[]): string {
-  const kinds = wanted ? item.kinds.filter((kind) => wanted.includes(kind)) : item.kinds;
-  if (item.is === "part") {
-    const kind = kinds[0] ?? item.kinds[0];
-    return `the ${PART_WORDS[kind]} ${item.name ?? item.file} cannot be shown; Packdeck could not read ${item.file} (${item.code})`;
-  }
-  if (item.is === "folder" && item.unlisted) {
-    const why = item.code && item.code !== "could not be listed" ? ` (${item.code})` : "";
-    return `any ${wordList.format(kinds.map((kind) => `${PART_WORDS[kind]}s`))} in ${item.file} cannot be shown; Packdeck could not list ${item.file}${why}`;
-  }
-  return `${lostWith({ place: item.file, is: item.is, kinds, error: item.code })} cannot be shown; Packdeck could not read ${item.file} (${item.code})`;
+// What one unread file or folder of a pack keeps out of a list, and why, narrowed to the kinds that list shows.
+export function unreadPackFileReason({ file, is, kinds, name, code, unlisted }: UnreadPackFile, wanted: readonly PartKind[] = kinds): string {
+  const shown = kinds.filter((kind) => wanted.includes(kind));
+  if (unlisted) return `any ${plurals(shown)} in ${file} cannot be shown; Packdeck could not list ${file} (${code})`;
+  const lost = is === "part" ? `the ${PART_WORDS[kinds[0]]} ${name}` : lostWith({ place: file, is, kinds: shown });
+  return `${lost} cannot be shown; Packdeck ${couldNotRead({ place: file, error: code })}`;
 }
 
 function posix(value: string): string {
@@ -279,8 +276,8 @@ export class PackReader {
   // For a file read does not follow a link to, that link: the file itself or a folder on its way.
   private links = new Map<string, string>();
   private tooLarge = new Set<string>();
-  // Why listFolder gave null for a folder, by its full path.
-  private unlistedErrors = new Map<string, unknown>();
+  // Why listFolder gave null, by the folder's full path.
+  private unlisted = new Map<string, unknown>();
   private step: () => void;
 
   constructor(filesRoot: string, step: () => void = () => {}) {
@@ -430,23 +427,22 @@ export class PackReader {
   // failing whole. A reader that guards list overrides this too.
   listFolder(folder: string): fs.Dirent[] | null {
     this.step();
-    const full = path.resolve(folder);
     if (!this.folder(folder)) {
       const error = this.outOfReach(folder, "isDirectory");
-      if (!error) return [];
-      this.unlistedErrors.set(full, error);
-      return null;
+      if (error) this.unlisted.set(path.resolve(folder), error);
+      return error ? null : [];
     }
     try {
       return fs.readdirSync(folder, { withFileTypes: true }).sort(byName);
     } catch (error) {
-      this.unlistedErrors.set(full, error);
+      this.unlisted.set(path.resolve(folder), error);
       return null;
     }
   }
 
-  unlistedError(folder: string): unknown {
-    return this.unlistedErrors.get(path.resolve(folder));
+  // Why the folder at place, relative to the pack's files, gave no listing.
+  unlistedError(place: string): unknown {
+    return this.unlisted.get(path.resolve(this.filesRoot, place));
   }
 
   executable(file: string): boolean {
@@ -695,8 +691,7 @@ interface RootContext {
   sets: Map<string, { files: Map<string, Buffer>; units: string[] } | string>;
   keeps: Keeps;
   allowPackageRunners: boolean;
-  unlisted: string[];
-  unlistedByKind: Array<{ folder: string; kind: "command" | "agent" }>;
+  unlisted: UnlistedFolder[];
 }
 
 export interface PartPolicy {
@@ -828,7 +823,7 @@ const RUNNER_PROGRAMS = new Map([["npx", ["npx"]], ["uvx", ["uvx", "uv"]], ["bun
 // path is the word settings start the server by; file is the real program file behind it.
 export function reviewInstalledServerLaunch(words: string[], env: Record<string, string>, allowPackageRunners: boolean): { path: string; file: string } {
   const reader = new PackReader(process.cwd());
-  const context: RootContext = { packId: "", root: reader.filesRoot, rootName: ".", alias: "", reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners, unlisted: [], unlistedByKind: [] };
+  const context: RootContext = { packId: "", root: reader.filesRoot, rootName: ".", alias: "", reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners, unlisted: [] };
   const checked = judgeLaunch(words, context, env);
   if (checked.refused || !checked.program) throw new Error(checked.refused ?? "the server does not name an installed program");
   const file = fs.realpathSync.native(checked.program);
@@ -958,7 +953,7 @@ export function namedFilesDigests(filesRoot: string, parts: readonly ExecPart[],
   for (const part of [...parts].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
     let context = roots.get(part.root);
     if (!context) {
-      context = { packId: part.packId, root: path.join(filesRoot, part.root), rootName: part.root, alias: part.alias, reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners: false, unlisted: [], unlistedByKind: [] };
+      context = { packId: part.packId, root: path.join(filesRoot, part.root), rootName: part.root, alias: part.alias, reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps: KEEP_ALL, allowPackageRunners: false, unlisted: [] };
       roots.set(part.root, context);
     }
     readings.set(part.id, namedFilesReading(part, context));
@@ -1271,34 +1266,11 @@ export function declareIn(written: Buffer, declarations: Record<string, unknown>
   return read.bytes.equals(written) ? result : null;
 }
 
-function walkMarkdownFolder(
-  start: string,
-  root: string,
-  filesRoot: string,
-  reader: PackReader,
-  onUnlisted: (folderRel: string) => void,
-): Array<{ name: string; file: string }> {
-  const found: Array<{ name: string; file: string }> = [];
-  const visit = (current: string) => {
-    const entries = reader.listFolder(current);
-    if (entries === null) {
-      onUnlisted(posix(path.relative(filesRoot, current)) || ".");
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(current, entry.name);
-      if (entry.isDirectory()) visit(full);
-      else if (entry.isFile() && entry.name.endsWith(".md")) found.push({ name: posix(path.relative(start, full)), file: posix(path.relative(root, full)) });
-    }
-  };
-  visit(start);
-  return found;
-}
+const FOLDER_OF: Record<TextPart["kind"], string> = { command: "commands", agent: "agents" };
 
 function textParts(kind: "command" | "agent", context: RootContext, declared: unknown, inText: ExecPart[], unread: UnreadPart[], unreadConfigs: UnreadConfig[]): TextPart[] {
-  const folder = kind === "command" ? "commands" : "agents";
   const stripSlash = (item: string) => (item === "." ? "." : item.replace(/\/+$/, ""));
-  const places = [...new Set([...listed(declared).map(underRoot).filter((item): item is string => item !== null).map(stripSlash), folder])];
+  const places = [...new Set([...listed(declared).map(underRoot).filter((item): item is string => item !== null).map(stripSlash), FOLDER_OF[kind]])];
   const parts = new Map<string, TextPart>();
   const failed = new Map<string, UnreadPart>();
   const plainFolders: string[] = [];
@@ -1334,9 +1306,7 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
       const visit = (current: string) => {
         const entries = context.reader.listFolder(current);
         if (entries === null) {
-          const folderRel = posix(path.relative(context.reader.filesRoot, current)) || ".";
-          context.unlisted.push(folderRel);
-          context.unlistedByKind.push({ folder: folderRel, kind });
+          context.unlisted.push({ folder: posix(path.relative(context.reader.filesRoot, current)) || ".", kind });
           return;
         }
         const linked = context.reader.linkFault(context.root, current);
@@ -1377,12 +1347,16 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
   return [...parts.values()];
 }
 
+function rootContext(packId: string, root: string, reader: PackReader, keeps: Keeps, allowPackageRunners: boolean): RootContext {
+  const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
+  return { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps, allowPackageRunners, unlisted: [] };
+}
+
 // skillFiles are the SKILL.md files of the pack's skills under this root, relative to it; skillsOnly reads only them,
 // for skills under no plugin manifest, whose own folder stands as their root. A caller keeping only part of the root
 // passes what it keeps.
 export function readPluginParts(packId: string, root: string, filesRoot: string, reader = new PackReader(filesRoot), skillFiles: string[] = [], skillsOnly = false, keeps: Keeps = KEEP_ALL, allowPackageRunners = false): PluginParts {
-  const rootName = posix(path.relative(reader.filesRoot, path.resolve(root))) || ".";
-  const context: RootContext = { packId, root, rootName, alias: sha256(`${packId}\0${rootName}`).slice(0, 12), reader, seen: new Set(), bytes: 0, listings: new Map(), digests: new Map(), sets: new Map(), keeps, allowPackageRunners, unlisted: [], unlistedByKind: [] };
+  const context = rootContext(packId, root, reader, keeps, allowPackageRunners);
   // A manifest or config the caller does not keep is not there once the pack is saved, so it neither selects nor
   // declares anything.
   const readConfig = (relative: string | null): { bytes: Buffer; record: Record<string, unknown> } | null => {
@@ -1403,7 +1377,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     if (!bytes) noteUnreadText(file);
     return bytes ? [textFile(context, file, bytes, inText, "skill")] : [];
   });
-  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [], unlistedByKind: [], unread: [], unreadConfigs: [], unreadTexts };
+  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [], unread: [], unreadConfigs: [], unreadTexts };
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
   const configs = new Set<string>(MANIFESTS.filter((file) => keeps.takes(file) && reader.read(path.join(root, file))));
@@ -1489,7 +1463,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     } else noteUnread(AGENT_PLUGIN_MCP_FILE, ["server"]);
   }
   const declarations = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
-  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: [...new Set(context.unlisted)], unlistedByKind: context.unlistedByKind, unread, unreadConfigs, unreadTexts };
+  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: context.unlisted, unread, unreadConfigs, unreadTexts };
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
@@ -1581,14 +1555,16 @@ export function unreadManifestAdds(found: UnreadConfigScope, kind: PartKind, roo
 export type Inventory = Map<string, PackParts>;
 
 // A pack's parts by plugin root, with the folders Packdeck could not list while looking for plugin manifests or for a
-// plugin's commands and subagents, the manifests and configs it could not read or use, and the combined unread file and
-// folder list for listings and app tabs, each once, so callers can name them rather than leave out what they hold without a word.
+// plugin's commands and subagents, and the manifests and configs it could not read or use, each once, so a caller can name
+// them rather than leave out what they hold without a word.
 export type PackParts = PluginParts[] & {
   unsearched: string[];
   unreadConfigs: UnreadConfig[];
+  // Each command and subagent file that could not be read or used, under every plugin root that names it, also one whose
+  // manifest cannot be read, with its entry in unreadFiles.
+  unreadParts: Array<{ root: string; part: UnreadPart; found: UnreadPackFile }>;
+  // All of the above as a list of one kind of part names them, each once.
   unreadFiles: UnreadPackFile[];
-  // Unreadable command or subagent files found under a plugin folder whose manifest could not be read.
-  unmarkedUnreadParts: Array<{ root: string; part: UnreadPart }>;
 };
 
 // Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy, or from its manifests when
@@ -1605,9 +1581,7 @@ export function packParts(filesRoot: string, pack: PackRecord, inventory?: Inven
 
 function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners: boolean): PackParts {
   const unsearched: string[] = [];
-  if (pack.origin === "installed" || pack.libraryOnly) {
-    return Object.assign([], { unsearched, unreadConfigs: [], unreadFiles: [], unmarkedUnreadParts: [] });
-  }
+  if (pack.origin === "installed" || pack.libraryOnly) return Object.assign([], { unsearched, unreadConfigs: [], unreadParts: [], unreadFiles: [] });
   const reader = new PackReader(filesRoot);
   const linked = new Set<string>();
   const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader, unsearched, linked);
@@ -1615,31 +1589,24 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
   const skillsAt = new Map<string, string[]>(roots.map((root) => [root, []]));
   const loose = new Set<string>();
   const unreadConfigs: UnreadConfig[] = [];
-  const unmarkedUnreadParts: Array<{ root: string; part: UnreadPart }> = [];
-  const unmarkedUnlisted: Array<{ folder: string; kind: "command" | "agent" }> = [];
+  const unmarkedParts: Array<{ root: string; part: UnreadPart }> = [];
+  const unmarkedFolders: UnlistedFolder[] = [];
+  // Kept out of unreadConfigs, from which a switch names what it leaves out: there the manifest stands for these.
+  const unmarkedLinks: UnreadConfig[] = [];
   // A manifest that cannot be read, or that a link leads to, marks no plugin root, so neither it nor that plugin's own
-  // configs or command/subagent files are met below.
+  // configs, commands and subagents are met below.
   const noteUnmarked = (folder: string) => {
     const manifests = MANIFESTS.flatMap((file) => reader.unreadConfig(folder, file, PART_KINDS) ?? []);
-    const hasManifest = manifests.some((found) => found.is === "manifest");
-    const configs = hasManifest
-      ? [reader.unreadConfig(folder, "hooks/hooks.json", ["hook"]) ?? [], reader.unreadConfig(folder, ".mcp.json", ["server"]) ?? []].flat()
-      : [];
-    unreadConfigs.push(...manifests, ...configs);
-    if (hasManifest) {
-      for (const kind of ["command", "agent"] as const) {
-        const sub = kind === "command" ? "commands" : "agents";
-        const files = walkMarkdownFolder(path.join(folder, sub), folder, reader.filesRoot, reader, (folderRel) => {
-          unmarkedUnlisted.push({ folder: folderRel, kind });
-        });
-        for (const { name, file } of files) {
-          const full = path.resolve(folder, file);
-          reader.read(full);
-          const error = reader.unread.get(full);
-          if (error) unmarkedUnreadParts.push({ root: folder, part: { kind, name, file, error } });
-        }
-      }
-    }
+    unreadConfigs.push(...manifests);
+    if (!manifests.some((found) => found.is === "manifest")) return;
+    unreadConfigs.push(...[reader.unreadConfig(folder, "hooks/hooks.json", ["hook"]) ?? [], reader.unreadConfig(folder, ".mcp.json", ["server"]) ?? []].flat());
+    // With the plugin's whole folder behind a link, the manifest's entry already names that link.
+    if (!reader.folder(folder)) return;
+    const context = rootContext(pack.id, folder, reader, KEEP_ALL, allowPackageRunners);
+    const unread: UnreadPart[] = [];
+    for (const kind of ["command", "agent"] as const) textParts(kind, context, undefined, [], unread, unmarkedLinks);
+    unmarkedParts.push(...unread.map((part) => ({ root: folder, part })));
+    unmarkedFolders.push(...context.unlisted);
   };
   for (const folder of linked) if (!roots.includes(folder)) noteUnmarked(folder);
   // A pack without skills was added for a plugin, so with all its files behind a link that plugin is lost, also where its
@@ -1660,63 +1627,36 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [], false, KEEP_ALL, allowPackageRunners)),
     ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
-  const unreadConfigsOut = onePerPlace([...unreadConfigs, ...parts.flatMap((group) => group.unreadConfigs)]);
-  const unreadFiles: UnreadPackFile[] = unreadConfigsOut.map((found) => ({
-    packId: pack.id,
-    file: found.place,
-    path: found.place === "." ? reader.filesRoot : path.join(reader.filesRoot, found.place),
-    is: found.is,
-    kinds: [...found.kinds],
-    code: (found.error as NodeJS.ErrnoException)?.code ?? String(found.error),
-  }));
-  const seenParts = new Set<string>();
-  const allUnreadParts = [
-    ...parts.flatMap((group) => group.unread.map((part) => ({ root: group.root, part }))),
-    ...unmarkedUnreadParts,
-  ];
-  for (const { root, part } of allUnreadParts) {
-    const place = posix(path.relative(reader.filesRoot, path.join(root, part.file)));
-    const key = `${place}\0${part.kind}`;
-    if (seenParts.has(key)) continue;
-    seenParts.add(key);
-    unreadFiles.push({
-      packId: pack.id,
-      file: place,
-      path: path.resolve(root, part.file),
-      is: "part",
-      kinds: [part.kind],
-      name: part.name,
-      code: (part.error as NodeJS.ErrnoException)?.code ?? String(part.error),
-    });
+  const configs = onePerPlace([...unreadConfigs, ...parts.flatMap((group) => group.unreadConfigs)]);
+  const places = onePerPlace([...configs, ...unmarkedLinks]);
+  const fullPath = (place: string) => path.join(reader.filesRoot, place);
+  // Two plugins of one pack can name the same command or subagent file, which is one entry in every list.
+  const partFiles = new Map<string, UnreadPackFile>();
+  const unreadParts = [...parts.flatMap((group) => group.unread.map((part) => ({ root: group.root, part }))), ...unmarkedParts].map(({ root, part }) => {
+    const file = posix(path.relative(reader.filesRoot, path.join(root, part.file)));
+    const key = `${part.kind}\0${file}`;
+    const found = partFiles.get(key) ?? { packId: pack.id, file, path: fullPath(file), is: "part" as const, kinds: [part.kind], name: part.name, code: codeOf(part.error) };
+    partFiles.set(key, found);
+    return { root, part, found };
+  });
+  // The search for manifests goes through every folder, so one it could not list may hold any kind of part.
+  const closedFolders = new Map<string, Set<PartKind>>(unsearched.map((folder) => [folder, new Set(PART_KINDS)]));
+  for (const { folder, kind } of [...parts.flatMap((group) => group.unlisted), ...unmarkedFolders]) {
+    closedFolders.set(folder, (closedFolders.get(folder) ?? new Set<PartKind>()).add(kind));
   }
-  const folderKinds = new Map<string, Set<PartKind>>();
-  for (const folder of unsearched) folderKinds.set(folder, new Set(PART_KINDS));
-  for (const { folder, kind } of [...parts.flatMap((group) => group.unlistedByKind), ...unmarkedUnlisted]) {
-    const set = folderKinds.get(folder) ?? new Set<PartKind>();
-    set.add(kind);
-    folderKinds.set(folder, set);
-  }
-  for (const [folder, kindSet] of folderKinds) {
-    if (unreadConfigsOut.some((found) => found.place === folder)) continue;
-    const fullPath = folder === "." ? reader.filesRoot : path.join(reader.filesRoot, folder);
-    const err = reader.unlistedError(fullPath);
-    unreadFiles.push({
-      packId: pack.id,
-      file: folder,
-      path: fullPath,
-      is: "folder",
-      kinds: PART_KINDS.filter((kind) => kindSet.has(kind)),
-      code: err ? ((err as NodeJS.ErrnoException).code ?? String(err)) : "could not be listed",
-      unlisted: true,
-    });
-  }
-  unreadFiles.sort((a, b) => a.file.localeCompare(b.file) || a.is.localeCompare(b.is) || (a.name ?? "").localeCompare(b.name ?? ""));
+  const unreadFiles: UnreadPackFile[] = [
+    ...places.map(({ place, is, kinds, error }) => ({ packId: pack.id, file: place, path: fullPath(place), is, kinds: [...kinds], code: codeOf(error) })),
+    ...partFiles.values(),
+    ...[...closedFolders].filter(([folder]) => !places.some(({ place }) => place === folder)).map(([folder, kinds]) => ({
+      packId: pack.id, file: folder, path: fullPath(folder), is: kinds.has("hook") ? "folder" as const : "part-folder" as const, kinds: PART_KINDS.filter((kind) => kinds.has(kind)), code: codeOf(reader.unlistedError(folder)), unlisted: true as const,
+    })),
+  ].sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
   // Finding manifests and reading a plugin's commands can both meet one folder that refuses listing; it is named once.
   return Object.assign(parts, {
-    unsearched: [...new Set([...unsearched, ...parts.flatMap((group) => group.unlisted)])],
-    unreadConfigs: unreadConfigsOut,
+    unsearched: [...new Set([...unsearched, ...parts.flatMap((group) => group.unlisted.map(({ folder }) => folder))])],
+    unreadConfigs: configs,
+    unreadParts,
     unreadFiles,
-    unmarkedUnreadParts,
   });
 }
 

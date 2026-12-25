@@ -723,6 +723,12 @@ export function unreadPackFilesForTab(files: readonly UnreadPackFile[] | undefin
   return files.filter((item) => item.kinds.includes(kind))
 }
 
+export function unreadPackTitle(files: readonly UnreadPackFile[]): string {
+  const folders = files.filter((item) => item.is === "folder" || item.is === "part-folder").length
+  const noun = folders === 0 ? "pack file" : folders === files.length ? "pack folder" : "pack file or folder"
+  return `${count(files.length, noun)} could not be ${folders === files.length ? "opened" : "read"}`
+}
+
 export const isUpdatablePack = (pack: Pick<Pack, "id" | "manifestHome" | "builtWithAi" | "source" | "refresh">): boolean =>
   !pack.id.startsWith("installed:") &&
   !pack.manifestHome &&

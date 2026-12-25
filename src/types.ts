@@ -56,6 +56,7 @@ export interface UnreadPackFile {
   file: string;
   // Full path on disk inside Packdeck's library copy of the pack.
   path: string;
+  // A part is a command or subagent file, and a part-folder one that holds such files; a folder may hold a whole plugin.
   is: "config" | "manifest" | "part" | "folder" | "part-folder";
   // Which kinds of parts cannot be shown because of this file or folder.
   kinds: Array<"command" | "agent" | "hook" | "server">;

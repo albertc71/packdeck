@@ -177,7 +177,7 @@ export function HooksView({ search, setSearch }: { search: string; setSearch: (v
           </EmptyTitle>
           <EmptyDescription>
             {unreadPack.length
-              ? "Packdeck could not read every library pack file listed above, so any hooks inside are not shown. Restore access or fix those files, then click Re-scan."
+              ? "Packdeck could not read the library pack files listed above, so any hooks inside are not shown. Restore access or fix those files, then click Re-scan."
               : "Packdeck scans hooks and extensions from your coding agent configs and library packs. Add a pack or click Refresh after adding hook configs."}
           </EmptyDescription>
         </EmptyHeader>

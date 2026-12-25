@@ -130,7 +130,7 @@ export function AgentsView({ search, setSearch }: { search: string; setSearch: (
           </EmptyTitle>
           <EmptyDescription>
             {unreadPack.length
-              ? "Packdeck could not read every library pack file listed above, so any subagents inside are not shown. Restore access or fix those files, then click Re-scan."
+              ? "Packdeck could not read the library pack files listed above, so any subagents inside are not shown. Restore access or fix those files, then click Re-scan."
               : "Packdeck discovers subagents and personas across your coding agents and library packs. Add a pack or click Refresh after adding subagent files."}
           </EmptyDescription>
         </EmptyHeader>

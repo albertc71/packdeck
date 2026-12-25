@@ -4,7 +4,6 @@ import { TriangleAlertIcon } from "@/components/icons"
 import { count, keptInPlace, skillFile, unreadPackFilesForTab, unreadPackTitle } from "./model"
 import { usePanel, type HubTab } from "./panel-state"
 
-
 const reason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
 
 function UnreadNotice({ label, title, detail, items }: { label: string; title: string; detail: string; items: Array<{ key: string; prefix?: string; path: string; fullPath?: string; code: string; keeps?: string }> }) {
@@ -123,16 +122,11 @@ export function UnreadPackNotices({ tab }: { tab: HubTab }) {
   const words = PACK_TAB_WORDS[tab]
   const files = unreadPackFilesForTab(state.data?.unreadPackFiles, tab)
   if (!words || !files.length) return null
-  const allFolders = files.every((item) => item.is === "folder")
-  const anyFolder = files.some((item) => item.is === "folder")
-  const noun = allFolders ? "pack folder" : anyFolder ? "pack file or folder" : "pack file"
-  const verb = allFolders ? "could not be opened" : "could not be read"
-  const where = allFolders ? `inside ${files.length === 1 ? "it" : "them"}` : `from ${files.length === 1 ? "it" : "them"}`
   return (
     <UnreadNotice
       label={words.label}
-      title={`${count(files.length, noun)} ${verb}.`}
-      detail={`Any ${words.items} ${where} are missing here.`}
+      title={`${unreadPackTitle(files)}.`}
+      detail={`Any ${words.items} from ${files.length === 1 ? "it" : "them"} are missing here.`}
       items={files.map((item) => ({
         key: `${item.packId}\0${item.file}\0${item.is}`,
         prefix: item.packId,

@@ -308,6 +308,8 @@ function scanCodexInlineAgents(configFile: string, records: AgentRecord[]): void
   }
 }
 
+export const LIBRARY_AGENT_HARNESSES: readonly HarnessId[] = ["claude", "antigravity", "grok"];
+
 function scanLibraryAgents(home: string, records: AgentRecord[]): void {
   const packs = loadPacks(home);
   const inventory: Inventory = new Map();
@@ -317,7 +319,7 @@ function scanLibraryAgents(home: string, records: AgentRecord[]): void {
     for (const parts of packParts(filesRoot, pack, inventory, { allowPackageRunners })) {
       for (const agent of parts.agents) {
         const meta = parseMarkdownMetadata(agent.bytes, stemAgentName(agent.name));
-        const harnesses: HarnessId[] = ["claude", "antigravity", "grok"];
+        const harnesses = [...LIBRARY_AGENT_HARNESSES];
         records.push({
           id: `library:${pack.id}:agent:${agent.name}`,
           name: meta.name,

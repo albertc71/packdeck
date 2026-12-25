@@ -56,6 +56,7 @@ import {
   skillSwitchText,
   tagBadgeClass,
   unreadPackFilesForTab,
+  unreadPackTitle,
   type CatalogSkill,
   type DuplicateStatus,
   type HarnessId,
@@ -93,23 +94,16 @@ export function Skills() {
     [commands],
   )
   const unreadPackFiles = state.data?.unreadPackFiles
-  const unreadHooks = React.useMemo(() => unreadPackFilesForTab(unreadPackFiles, "hooks"), [unreadPackFiles])
-  const unreadAgents = React.useMemo(() => unreadPackFilesForTab(unreadPackFiles, "agents"), [unreadPackFiles])
-  const unreadMcp = React.useMemo(() => unreadPackFilesForTab(unreadPackFiles, "mcp"), [unreadPackFiles])
-  const unreadCommands = React.useMemo(() => unreadPackFilesForTab(unreadPackFiles, "commands"), [unreadPackFiles])
-  const unreadLabel = (items: typeof unreadHooks) => {
-    if (!items.length) return ""
-    const allFolders = items.every((item) => item.is === "folder")
-    const anyFolder = items.some((item) => item.is === "folder")
-    const noun = allFolders ? "pack folder" : anyFolder ? "pack file or folder" : "pack file"
-    return `${count(items.length, noun)} ${allFolders ? "could not be opened" : "could not be read"}`
+  const unreadIn = (tab: HubTab) => {
+    const files = unreadPackFilesForTab(unreadPackFiles, tab)
+    return files.length ? unreadPackTitle(files) : ""
   }
   const hubTabs: Array<[HubTab, string, React.ComponentType<{ className?: string }>, number | null, string]> = [
     ["skills", "Skills", LibraryIcon, totalSkills, ""],
-    ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0 ? `${pendingHookApprovals} hooks need approval` : unreadLabel(unreadHooks)],
-    ["agents", "Subagents", BotIcon, subagents.length, unreadLabel(unreadAgents)],
-    ["mcp", "MCP", ServerIcon, mcpServers.length, pendingMcpApprovals > 0 ? `${pendingMcpApprovals} MCP servers need approval` : unreadLabel(unreadMcp)],
-    ["commands", "Commands", CommandIcon, commands.length, commandIssues > 0 ? `${commandIssues} command conflicts` : unreadLabel(unreadCommands)],
+    ["hooks", "Hooks", WebhookIcon, hooks.length, pendingHookApprovals > 0 ? `${pendingHookApprovals} hooks need approval` : unreadIn("hooks")],
+    ["agents", "Subagents", BotIcon, subagents.length, unreadIn("agents")],
+    ["mcp", "MCP", ServerIcon, mcpServers.length, pendingMcpApprovals > 0 ? `${pendingMcpApprovals} MCP servers need approval` : unreadIn("mcp")],
+    ["commands", "Commands", CommandIcon, commands.length, commandIssues > 0 ? `${commandIssues} command conflicts` : unreadIn("commands")],
     ["native-plugins", "Third-party plugins", PuzzleIcon, null, ""],
     ["instructions", "Instructions", FileIcon, null, ""],
   ]
@@ -140,7 +134,7 @@ export function Skills() {
         aria-label="Catalog sections"
         className="hub-switcher flex shrink-0 flex-wrap items-center gap-1.5 border-b bg-background px-[18px] py-2"
       >
-        {hubTabs.filter(([id, , , n]) => hubTabShown(id, n, hubTab, (id === "mcp" && Boolean(state.data?.mcpStashError)) || unreadPackFilesForTab(unreadPackFiles, id).length > 0)).map(([id, label, Icon, n, attention]) => {
+        {hubTabs.filter(([id, , , n]) => hubTabShown(id, n, hubTab, (id === "mcp" && Boolean(state.data?.mcpStashError)) || unreadIn(id) !== "")).map(([id, label, Icon, n, attention]) => {
           const active = hubTab === id
           return (
             <Button

@@ -4,7 +4,7 @@
 // readable item that does not need an unreadable file, and leave unaffected lists clean. VISION.md: "Failures are named,
 // never guessed."
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -112,8 +112,18 @@ function setupLibrary(t: TestContext, files: Record<string, string>, extraPacks:
   };
 }
 
-function runCli(env: NodeJS.ProcessEnv, args: string[]) {
-  return spawnSync(process.execPath, [BIN, ...args], { env, encoding: "utf8" });
+type CliRun = { status: number | string; stdout: string; stderr: string };
+const runCli = (env: NodeJS.ProcessEnv, args: string[]): Promise<CliRun> =>
+  new Promise((resolve) => {
+    execFile(process.execPath, [BIN, ...args], { env, encoding: "utf8" }, (error, stdout, stderr) => resolve({ status: error ? error.code ?? "killed" : 0, stdout, stderr }));
+  });
+
+// Checks that only read one library can share it, four at a time.
+async function together(checks: Array<() => Promise<void>>): Promise<void> {
+  const waiting = [...checks];
+  await Promise.all(Array.from({ length: 4 }, async () => {
+    for (let check = waiting.shift(); check; check = waiting.shift()) await check();
+  }));
 }
 
 type PartsRow = { kind: string; packId?: string; file?: string; folder?: string; reason?: string };
@@ -282,7 +292,6 @@ test("bounded check: whichever combination of a pack's manifest, hooks, MCP, com
     }
   }
   assert.equal(tried, 32);
-  assert.deepEqual(engine.unreadPackFiles(), []);
   assert.deepEqual(snapshot().unreadPackFiles, []);
   t.diagnostic(`${tried} subsets checked`);
 });
@@ -290,52 +299,53 @@ test("bounded check: whichever combination of a pack's manifest, hooks, MCP, com
 // Intent: real CLI lists (hooks, mcp, commands, agents, parts) must suppress "No ... found." while an unread pack file
 // affects them, warn on stderr in plain and --json modes without breaking JSON stdout, respect source/harness/agent-kind
 // filters, keep listing items from another readable pack, and clear once the files can be read again.
-test("CLI hooks, mcp, commands, agents and parts name unreadable pack files on stderr, respect filters, and keep listing readable packs", { skip: readsEverything }, (t) => {
+test("CLI hooks, mcp, commands, agents and parts name unreadable pack files on stderr, respect filters, and keep listing readable packs", { skip: readsEverything }, async (t) => {
   const { env, at } = setupLibrary(t, EVERY_PART);
 
-  const checkCase = (
+  const checkCase = async (
     file: string,
     affected: Array<{ cmd: string; emptyLine: string; skipArgs?: string[][]; keepArgs?: string[][] }>,
     unaffected: Array<{ cmd: string; expectStdout: RegExp }>,
   ) => {
+    const names = new RegExp(`warning: team-pack: .*${file.replaceAll(".", "\\.")}`);
     const reopen = denyRead(at(file));
     try {
-      for (const item of affected) {
-        const plain = runCli(env, [item.cmd]);
-        assert.equal(plain.status, 0, `${file} -> ${item.cmd}: ${plain.stderr}`);
-        assert.equal(plain.stdout.includes(item.emptyLine), false, `${file} -> ${item.cmd} must not print ${item.emptyLine}`);
-        assert.match(plain.stderr, new RegExp(`warning: team-pack: .*${file.replaceAll(".", "\\.")}`), `${file} -> ${item.cmd} stderr`);
-
-        const asJson = runCli(env, [item.cmd, "--json"]);
-        assert.equal(asJson.status, 0, `${file} -> ${item.cmd} --json: ${asJson.stderr}`);
-        assert.deepEqual(JSON.parse(asJson.stdout), [], `${file} -> ${item.cmd} --json stdout stays valid JSON`);
-        assert.match(asJson.stderr, new RegExp(`warning: team-pack: .*${file.replaceAll(".", "\\.")}`), `${file} -> ${item.cmd} --json stderr`);
-
-        for (const extra of item.skipArgs ?? []) {
-          const skipped = runCli(env, [item.cmd, ...extra]);
-          assert.equal(skipped.status, 0, `${file} -> ${item.cmd} ${extra.join(" ")}`);
-          assert.equal(skipped.stdout.trim(), item.emptyLine, `${file} -> ${item.cmd} ${extra.join(" ")} stdout`);
-          assert.equal(skipped.stderr.trim(), "", `${file} -> ${item.cmd} ${extra.join(" ")} must not warn`);
-        }
-        for (const extra of item.keepArgs ?? []) {
-          const kept = runCli(env, [item.cmd, ...extra]);
-          assert.equal(kept.status, 0, `${file} -> ${item.cmd} ${extra.join(" ")}`);
-          assert.equal(kept.stdout.includes(item.emptyLine), false, `${file} -> ${item.cmd} ${extra.join(" ")} suppresses empty line`);
-          assert.match(kept.stderr, new RegExp(`warning: team-pack: .*${file.replaceAll(".", "\\.")}`), `${file} -> ${item.cmd} ${extra.join(" ")} warns`);
-        }
-      }
-      for (const other of unaffected) {
-        const res = runCli(env, [other.cmd]);
-        assert.equal(res.status, 0, `${file} -> unaffected ${other.cmd}: ${res.stderr}`);
-        assert.match(res.stdout, other.expectStdout, `${file} -> unaffected ${other.cmd} lists readable item`);
-        assert.equal(res.stderr.trim(), "", `${file} -> unaffected ${other.cmd} must not warn`);
-      }
+      await together([
+        ...affected.flatMap(({ cmd, emptyLine, skipArgs = [], keepArgs = [] }) => [
+          ...[[], ...keepArgs].map((extra) => async () => {
+            const where = `${file} -> ${[cmd, ...extra].join(" ")}`;
+            const plain = await runCli(env, [cmd, ...extra]);
+            assert.equal(plain.status, 0, `${where}: ${plain.stderr}`);
+            assert.equal(plain.stdout, "", `${where} must not print ${emptyLine}`);
+            assert.match(plain.stderr, names, `${where} warns`);
+          }),
+          async () => {
+            const asJson = await runCli(env, [cmd, "--json"]);
+            assert.equal(asJson.status, 0, `${file} -> ${cmd} --json: ${asJson.stderr}`);
+            assert.deepEqual(JSON.parse(asJson.stdout), [], `${file} -> ${cmd} --json stdout stays valid JSON`);
+            assert.match(asJson.stderr, names, `${file} -> ${cmd} --json warns`);
+          },
+          ...skipArgs.map((extra) => async () => {
+            const where = `${file} -> ${[cmd, ...extra].join(" ")}`;
+            const skipped = await runCli(env, [cmd, ...extra]);
+            assert.equal(skipped.status, 0, `${where}: ${skipped.stderr}`);
+            assert.equal(skipped.stdout.trim(), emptyLine, `${where} stdout`);
+            assert.equal(skipped.stderr, "", `${where} must not warn`);
+          }),
+        ]),
+        ...unaffected.map(({ cmd, expectStdout }) => async () => {
+          const other = await runCli(env, [cmd]);
+          assert.equal(other.status, 0, `${file} -> unaffected ${cmd}: ${other.stderr}`);
+          assert.match(other.stdout, expectStdout, `${file} -> unaffected ${cmd} lists readable item`);
+          assert.equal(other.stderr, "", `${file} -> unaffected ${cmd} must not warn`);
+        }),
+      ]);
     } finally {
       reopen();
     }
   };
 
-  checkCase(
+  await checkCase(
     "hooks/hooks.json",
     [{
       cmd: "hooks",
@@ -350,7 +360,7 @@ test("CLI hooks, mcp, commands, agents and parts name unreadable pack files on s
     ],
   );
 
-  checkCase(
+  await checkCase(
     ".mcp.json",
     [{
       cmd: "mcp",
@@ -365,7 +375,7 @@ test("CLI hooks, mcp, commands, agents and parts name unreadable pack files on s
     ],
   );
 
-  checkCase(
+  await checkCase(
     "commands/deploy.md",
     [{
       cmd: "commands",
@@ -380,7 +390,7 @@ test("CLI hooks, mcp, commands, agents and parts name unreadable pack files on s
     ],
   );
 
-  checkCase(
+  await checkCase(
     "agents/tester.md",
     [{
       cmd: "agents",
@@ -395,7 +405,7 @@ test("CLI hooks, mcp, commands, agents and parts name unreadable pack files on s
     ],
   );
 
-  checkCase(
+  await checkCase(
     ".claude-plugin/plugin.json",
     [
       { cmd: "hooks", emptyLine: "No hooks found." },
@@ -413,7 +423,7 @@ test("CLI hooks, mcp, commands, agents and parts name unreadable pack files on s
   ] as const) {
     const reopen = denyRead(at(file));
     try {
-      const res = runCli(env, ["parts", "--json"]);
+      const res = await runCli(env, ["parts", "--json"]);
       assert.equal(res.status, 0, res.stderr);
       const rows = JSON.parse(res.stdout) as PartsRow[];
       const match = rows.find((row) => row.kind === "unread" && row.file === file);
@@ -428,32 +438,32 @@ test("CLI hooks, mcp, commands, agents and parts name unreadable pack files on s
   const both = setupLibrary(t, EVERY_PART, { "helper-pack": SECOND_PACK });
   const reopenAll = [".claude-plugin/plugin.json"].map((file) => denyRead(both.at(file)));
   try {
-    for (const [cmd, expectedItem, jsonName] of [
+    await together(([
       ["hooks", /PostToolUse\(Write\)/, undefined],
       ["mcp", /^server-[0-9a-f]+\s+\[stdio\]/, "docs"],
       ["commands", /\/lint/, "lint"],
       ["agents", /reviewer/, "reviewer"],
-    ] as const) {
-      const res = runCli(both.env, [cmd]);
+    ] as const).map(([cmd, expectedItem, jsonName]) => async () => {
+      const res = await runCli(both.env, [cmd]);
       assert.equal(res.status, 0, `${cmd}: ${res.stderr}`);
       assert.match(res.stdout, expectedItem, `${cmd} lists readable second pack`);
       assert.match(res.stderr, /warning: team-pack: .*\.claude-plugin\/plugin\.json/, `${cmd} names closed pack file on stderr`);
-      const asJson = runCli(both.env, [cmd, "--json"]);
+      const asJson = await runCli(both.env, [cmd, "--json"]);
       assert.equal(asJson.status, 0, `${cmd} --json: ${asJson.stderr}`);
       const parsed = JSON.parse(asJson.stdout) as Array<{ packId: string; name?: string }>;
       assert.equal(parsed.length, 1, `${cmd} --json returns the one readable pack's item`);
       assert.equal(parsed[0].packId, "helper-pack");
       if (jsonName) assert.equal(parsed[0].name, jsonName);
       assert.match(asJson.stderr, /warning: team-pack: .*\.claude-plugin\/plugin\.json/, `${cmd} --json warns on stderr`);
-    }
+    }));
   } finally {
     for (const allow of reopenAll) allow();
   }
-  for (const cmd of ["hooks", "mcp", "commands", "agents"]) {
-    const restored = runCli(both.env, [cmd]);
-    assert.equal(restored.status, 0);
-    assert.equal(restored.stderr.trim(), "", `${cmd} clears warning once readable`);
-  }
+  await together(["hooks", "mcp", "commands", "agents"].map((cmd) => async () => {
+    const restored = await runCli(both.env, [cmd]);
+    assert.equal(restored.status, 0, `${cmd}: ${restored.stderr}`);
+    assert.equal(restored.stderr, "", `${cmd} clears warning once readable`);
+  }));
 });
 
 // Intent: the same rule across other pack layouts (sub-plugins, closed command/subagent folders, packs without skills,
@@ -562,7 +572,7 @@ test("other pack shapes, closed folders, custom subagent names, broken JSON and 
       try {
         assert.deepEqual(
           engine.unreadPackFiles({ kind: "command" }).map(({ file, is, unlisted }) => ({ file, is, unlisted })),
-          [{ file: "commands", is: "folder", unlisted: true }],
+          [{ file: "commands", is: "part-folder", unlisted: true }],
         );
         assert.deepEqual(engine.unreadPackFiles({ kind: "agent" }), []);
         assert.deepEqual(engine.unreadPackFiles({ kind: "hook" }), []);
@@ -570,6 +580,13 @@ test("other pack shapes, closed folders, custom subagent names, broken JSON and 
         assert.deepEqual(unreadRows(engine.parts() as PartsRow[]).map((r) => [r.kind, r.folder]), [["unsearched", "commands"]]);
         assert.deepEqual(unreadRows(engine.parts("One command") as PartsRow[]).map((r) => [r.kind, r.folder]), [["unsearched", "commands"]]);
         assert.deepEqual(unreadRows(engine.parts("One hook") as PartsRow[]), []);
+        const reopenManifest = denyRead(at(".claude-plugin/plugin.json"));
+        try {
+          assert.deepEqual(engine.unreadPackFiles({ kind: "command" }).map((i) => i.file), [".claude-plugin/plugin.json", "commands"]);
+          assert.deepEqual(engine.unreadPackFiles({ kind: "agent" }).map((i) => i.file), [".claude-plugin/plugin.json"]);
+        } finally {
+          reopenManifest();
+        }
       } finally {
         reopenCommands();
       }
