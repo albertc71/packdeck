@@ -23,6 +23,7 @@ import type {
   McpStorageKind,
   McpTransportKind,
   StashedMcpEntry,
+  UnreadPackFile,
 } from "./types.ts";
 
 export const HIDDEN_VALUE = "(value hidden)";
@@ -1010,10 +1011,11 @@ export function scanMcpAndPartSummaries(
   ctx?: McpAuditContext,
   includeSummaries = true,
   unreadableSettings?: UnreadableMcpSettings,
-): { mcpServers: McpServerRecord[]; partSummaries: RedactedPartSummary[]; stashError?: string } {
+): { mcpServers: McpServerRecord[]; partSummaries: RedactedPartSummary[]; unreadPackFiles: UnreadPackFile[]; stashError?: string } {
   const audit = ctx ?? createMcpAuditContext(homes, home);
   const records: McpServerRecord[] = [];
   const partSummaries: RedactedPartSummary[] = [];
+  const unreadPackFiles: UnreadPackFile[] = [];
   const resolved = resolveHarnessHomes(homes);
   const stashRead = safeLoadStashedMcpForScan(home);
   const stashLockReason = stashRead.error
@@ -1155,7 +1157,9 @@ export function scanMcpAndPartSummaries(
   for (const pack of audit.packs) {
     const filesRoot = packFilesRoot(home, pack.id);
     const native = audit.takeovers.filter((item) => item.packId === pack.id).map(({ agent, pluginId }) => ({ agent, pluginId }));
-    for (const parts of packParts(filesRoot, pack, audit.inventory, { allowPackageRunners })) {
+    const read = packParts(filesRoot, pack, audit.inventory, { allowPackageRunners });
+    unreadPackFiles.push(...read.unreadFiles);
+    for (const parts of read) {
       const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
       for (const server of parts.servers) {
         listed.add(server.id);
@@ -1241,8 +1245,9 @@ export function scanMcpAndPartSummaries(
   }
 
   records.sort((a, b) => a.name.localeCompare(b.name) || a.sourceKind.localeCompare(b.sourceKind) || a.id.localeCompare(b.id));
+  unreadPackFiles.sort((a, b) => a.packId.localeCompare(b.packId) || a.file.localeCompare(b.file) || a.is.localeCompare(b.is));
   assignDuplicateStatuses(records);
-  return { mcpServers: records, partSummaries, ...(stashRead.error ? { stashError: stashRead.error } : {}) };
+  return { mcpServers: records, partSummaries, unreadPackFiles, ...(stashRead.error ? { stashError: stashRead.error } : {}) };
 }
 
 export interface RawMcpEntry {

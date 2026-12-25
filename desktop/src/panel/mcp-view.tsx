@@ -16,7 +16,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
-import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
+import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
 import {
@@ -26,6 +26,7 @@ import {
   mcpStateBadgeText,
   mcpStatusLabel,
   mcpTagKey,
+  unreadPackFilesForTab,
 } from "./hub-shared"
 import { agentName, oldAgentNames } from "../../../src/harness-registry"
 import { count, tagBadgeClass, type McpServerRecord } from "./model"
@@ -173,6 +174,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
 
   const selectedItems = React.useMemo(() => filtered.filter((m) => selected.has(m.id)), [filtered, selected])
   const toggleableSelected = selectedItems.filter(mcpCanDirectToggle)
+  const unreadPack = unreadPackFilesForTab(state.data?.unreadPackFiles, "mcp")
 
   const summaryOf = (mcp: McpServerRecord) => {
     if (mcp.url) return mcp.url
@@ -322,14 +324,22 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
           <Empty className="m-auto max-w-md py-12">
             <EmptyHeader>
               <EmptyMedia variant="icon"><ServerIcon className="size-6" /></EmptyMedia>
-              <EmptyTitle>{active ? "No matching MCP servers" : "No MCP servers found"}</EmptyTitle>
+              <EmptyTitle>
+                {active ? "No matching MCP servers" : unreadPack.length ? "Pack MCP files could not be read" : "No MCP servers found"}
+              </EmptyTitle>
               <EmptyDescription>
                 {active
                   ? "Adjust your search or filters to see installed or library MCP servers."
-                  : `Packdeck scans Claude, Codex, ${agentName("grok")}, ${agentName("cursor")}, Antigravity, Gemini CLI, OpenCode, Copilot, and Pi configs plus library packs without running any server.`}
+                  : unreadPack.length
+                    ? "Packdeck could not read every library pack file listed above, so any MCP servers inside are not shown. Restore access or fix those files, then click Re-scan."
+                    : `Packdeck scans Claude, Codex, ${agentName("grok")}, ${agentName("cursor")}, Antigravity, Gemini CLI, OpenCode, Copilot, and Pi configs plus library packs without running any server.`}
               </EmptyDescription>
             </EmptyHeader>
-            {active ? <ClearFilters onClear={clear} /> : null}
+            {active ? <ClearFilters onClear={clear} /> : unreadPack.length ? (
+              <EmptyContent className="flex-row flex-wrap justify-center">
+                <Button variant="brand" disabled={state.busy} onClick={actions.refresh}>Re-scan</Button>
+              </EmptyContent>
+            ) : null}
           </Empty>
         ) : grid ? (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(310px,1fr))] gap-3">

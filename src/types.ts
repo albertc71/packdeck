@@ -49,6 +49,24 @@ export interface UnopenedFolder {
 
 export type GitRefKind = "branch" | "tag" | "commit";
 
+// A library pack's manifest, config, command or subagent file, or folder, that Packdeck could not read or use.
+export interface UnreadPackFile {
+  packId: string;
+  // Relative to the pack's files folder (forward slashes), such as ".claude-plugin/plugin.json" or "commands/deploy.md".
+  file: string;
+  // Full path on disk inside Packdeck's library copy of the pack.
+  path: string;
+  is: "config" | "manifest" | "part" | "folder" | "part-folder";
+  // Which kinds of parts cannot be shown because of this file or folder.
+  kinds: Array<"command" | "agent" | "hook" | "server">;
+  // For an unreadable command or subagent file, its name relative to its commands or agents folder.
+  name?: string;
+  // System error code (such as "EACCES") or why Packdeck did not use the file.
+  code: string;
+  // True when a folder refused listing rather than refusing a file read.
+  unlisted?: true;
+}
+
 export interface PackRecord {
   manifestHome?: string;
   id: string;

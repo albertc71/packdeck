@@ -18,12 +18,12 @@ import readline from "node:readline";
 import { pathLabel, visible } from "./draft-requests.ts";
 import { FILES_REPLY_LIMITS, readReplyFile, REVIEW_REPLY_LIMITS } from "./replies.ts";
 import type { SignInEvent } from "./sign-in.ts";
-import type { HarnessId, PermissionAsk, ProfileMemberKind } from "./types.ts";
+import type { HarnessId, PermissionAsk, ProfileMemberKind, UnreadPackFile } from "./types.ts";
 import type { HookDialect, HookExpectation, HookGuardrailInput, HookTestOptions, HookTestPreview, HookTestResult } from "./hook-runner.ts";
 import type { TerminalEnvironment, TerminalLaunchPreview, TerminalLaunchResult, TerminalTestTarget } from "./terminal-launch.ts";
 import { agentMadeRefusal, type BuildDraft } from "./build-draft.ts";
 import { readReplyFolder } from "./reply-folder.ts";
-import { literal } from "./plugin-parts.ts";
+import { literal, unreadPackFileReason } from "./plugin-parts.ts";
 import { packChoiceOption, previewPartNames, unchangedButPicked } from "./preview-part-names.ts";
 import { formatBlindSpotsText } from "./blind-spots.ts";
 import { formatLoadoutText } from "./loadout.ts";
@@ -176,6 +176,10 @@ async function main(): Promise<void> {
 function nameUnreadSwitches(): void {
   const { error } = readSwitches(homesFromEnv(process.env).packdeck);
   if (error !== undefined) console.error(visible(error));
+}
+
+function printUnreadPackFiles(items: readonly UnreadPackFile[], kind: "hook" | "server" | "command" | "agent"): void {
+  for (const item of items) console.error(visible(`warning: ${item.packId}: ${unreadPackFileReason(item, [kind])}`));
 }
 
 async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
@@ -637,10 +641,15 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(sourceKind ? { sourceKind } : {}),
         ...(event ? { event } : {}),
       });
+      const unread = engine.unreadPackFiles({
+        kind: "hook",
+        ...(harness ? { harness } : {}),
+        ...(sourceKind ? { sourceKind } : {}),
+      });
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        console.log("No hooks found.");
+        if (unread.length === 0) console.log("No hooks found.");
       } else {
         for (const hook of list) {
           const summary = hook.states.map((s) => `${s.harness}:${s.status}`).join(", ");
@@ -652,6 +661,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           console.log(`${hook.id}  [${summary}]  ${hook.event}${hook.matcher ? `(${hook.matcher})` : ""}  ${hook.sourceKind}${flagsText ? `  ${flagsText}` : ""}`);
         }
       }
+      printUnreadPackFiles(unread, "hook");
       return;
     }
     if (action === "on" || action === "off") {
@@ -773,16 +783,22 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(sourceKind ? { sourceKind } : {}),
         ...(transport ? { transport } : {}),
       });
+      const unread = engine.unreadPackFiles({
+        kind: "server",
+        ...(harness ? { harness } : {}),
+        ...(sourceKind ? { sourceKind } : {}),
+      });
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        console.log("No MCP servers found.");
+        if (unread.length === 0) console.log("No MCP servers found.");
       } else {
         for (const item of list) {
           const stateLabel = item.sourceKind === "library" ? item.approvalStatus ?? "needs-yes" : item.stashed ? "stashed" : item.enabled ? "on" : "off";
           console.log(`${item.id}  [${item.transport}]  ${stateLabel}  ${item.harnesses.join(",")}`);
         }
       }
+      printUnreadPackFiles(unread, "server");
       return;
     }
     if (action === "translate") {
@@ -832,10 +848,15 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(harness ? { harness } : {}),
         ...(sourceKind ? { sourceKind } : {}),
       });
+      const unread = engine.unreadPackFiles({
+        kind: "command",
+        ...(harness ? { harness } : {}),
+        ...(sourceKind ? { sourceKind } : {}),
+      });
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        console.log("No slash commands found.");
+        if (unread.length === 0) console.log("No slash commands found.");
       } else {
         for (const item of list) {
           const tags = [
@@ -846,6 +867,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           console.log(`${item.id}  ${item.slashName}  [${tags}]  ${item.harnesses.join(",")}`);
         }
       }
+      printUnreadPackFiles(unread, "command");
       return;
     }
     if (action === "read") {
@@ -871,10 +893,16 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         ...(sourceKind ? { sourceKind } : {}),
         ...(agentKind ? { agentKind } : {}),
       });
+      const unread = engine.unreadPackFiles({
+        kind: "agent",
+        ...(harness ? { harness } : {}),
+        ...(sourceKind ? { sourceKind } : {}),
+        ...(agentKind ? { agentKind } : {}),
+      });
       if (asJson) {
         emit(list);
       } else if (list.length === 0) {
-        console.log("No agents found.");
+        if (unread.length === 0) console.log("No agents found.");
       } else {
         for (const agent of list) {
           const summary = agent.states.map((s) => `${s.harness}:${s.status}`).join(", ");
@@ -886,6 +914,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
           console.log(`${agent.id}  [${summary}]  ${agent.name}  ${agent.sourceKind}${flagsText ? `  ${flagsText}` : ""}`);
         }
       }
+      printUnreadPackFiles(unread, "agent");
       return;
     }
     if (action === "on" || action === "off") {
