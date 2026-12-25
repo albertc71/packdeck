@@ -132,6 +132,110 @@ test("Ask Packdeck keeps the answer and its change set, and only Apply on the sh
   await assert.rejects(engine.changePlanUndo({ conversation: kept.id, message: 1 }), /only an applied change set can be undone/);
 });
 
+// Intent (a stopped Apply leaves a staged set you cannot review again): this card applies sets as the staged set's card does.
+test("an Apply that stops after the check offers the set again once all is put back, and never once the set took effect", async (t) => {
+  const { engine, homes, written } = workspace(t);
+  const input = { conversation: null, text: "Stop sending through Grok Build" };
+  const shown = await engine.changePlanRequest(input);
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can switch it off.", SWITCH_GROK_OFF) });
+  const { digest } = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  const before = written();
+  const rename = fs.renameSync;
+  // The first press cannot write the plugin list. The second saves that the set took effect, and then the disk reports a failure.
+  let first = true;
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    if (first && path.basename(to) === "plugins.json") {
+      first = false;
+      throw new Error("the disk went away");
+    }
+    rename(from, to);
+    if (path.basename(to) === ".plugin-write.json" && fs.readFileSync(to, "utf8").includes('"phase":"committed"')) throw new Error("the disk went away");
+  });
+  const press = () => engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest });
+  await assert.rejects(press(), /the disk went away/);
+  assert.deepEqual(written(), before);
+  assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, undefined, "the set can still be read and decided");
+  const unknown = await press();
+  t.mock.restoreAll();
+  assert.equal(readHistory(homes.packdeck).sets.length, 1);
+  assert.equal(unknown.conversation.messages[1].plan!.decision, "unconfirmed");
+});
+
+// Intent: the same report. A set that another program applied is not this set's, so it never closes this card.
+test("a press that finds the library changed by another program's set offers this set again", async (t) => {
+  const { engine, homes } = workspace(t);
+  const other = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false });
+  engine.createProfile("Daily");
+  const removal = { operations: [{ op: "remove", id: "profile:Daily" }] };
+  const input = { conversation: null, text: "Remove the Daily profile" };
+  const shown = await engine.changePlanRequest(input);
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can remove it.", removal) });
+  const { digest } = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  // The other set is applied after the press and just before the press gets the write lock, so it reaches History first.
+  const mkdtemp = fs.mkdtempSync;
+  const wait = t.mock.method(fs, "mkdtempSync", (...args: Parameters<typeof mkdtemp>) => {
+    if (path.basename(args[0]) === ".lock-") {
+      wait.mock.restore();
+      other.plugins.apply(removal);
+    }
+    return mkdtemp(...args);
+  });
+  await assert.rejects(engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest }), /nothing changed/);
+  assert.equal(readHistory(homes.packdeck).sets.length, 1, "only the other program's set is in History");
+  assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, undefined, "the set can still be read and decided");
+});
+
+// Intent: the same report. What is left is read before the press gives up the write lock, so a set that another program applies
+// right after the press stopped never closes this card either.
+test("a press that stopped offers its set again although another program's set reaches History right after it", async (t) => {
+  const { engine, homes } = workspace(t);
+  const other = openEngine({ home: homes.packdeck, homes, allowRoots: [], registerWithCli: false });
+  const input = { conversation: null, text: "Stop sending through Grok Build" };
+  const shown = await engine.changePlanRequest(input);
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can switch it off.", SWITCH_GROK_OFF) });
+  const { digest } = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  const rename = fs.renameSync;
+  const disk = t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    if (path.basename(to) === "plugins.json") throw new Error("the disk went away");
+    rename(from, to);
+    if (path.basename(from) === ".write-lock") {
+      disk.mock.restore();
+      other.plugins.apply({ operations: [{ op: "switch", id: "route:claude-code", enabled: false }] });
+    }
+  });
+  await assert.rejects(engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest }), /the disk went away/);
+  assert.equal(readHistory(homes.packdeck).sets.length, 1, "only the other program's set is in History");
+  assert.equal((await engine.conversations.get(kept.id))!.messages[1].plan!.decision, undefined, "the set can still be read and decided");
+});
+
+// Intent: the same report. What a stopped or undone set took back is gone for the rest of the app too: the organizer reads the
+// skills of the agents Packdeck then has, and its request must not list those of an agent that is no longer there.
+test("an agent that a stopped press or Undo took back leaves its skills out of the organizer's request", async (t) => {
+  const { engine, root } = workspace(t);
+  const skills = path.join(root, "orbit", "skills");
+  fs.mkdirSync(path.join(skills, "changelog"), { recursive: true });
+  fs.writeFileSync(path.join(skills, "changelog", "SKILL.md"), "---\nname: changelog\ndescription: How this team writes its changelog\n---\n");
+  const input = { conversation: null, text: "Add Orbit" };
+  const shown = await engine.changePlanRequest(input);
+  const addOrbit = { operations: [{ op: "add", id: "agent:orbit", manifest: { id: "orbit", name: "Orbit", reload: "open a fresh session", skills: [{ path: skills, switch: "quarantine" }] } }] };
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: replyWith("I can add it.", addOrbit) });
+  const { digest } = await engine.changePlanCheck({ conversation: kept.id, message: 1 });
+  const listed = async () => (await engine.organizerRequest()).prompt.text.includes("How this team writes its changelog");
+  const press = () => engine.changePlanDecide({ conversation: kept.id, message: 1, decision: "apply", digest });
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: string, to: string) => {
+    if (path.basename(to) === "plugin-history.json") throw new Error("the disk went away");
+    rename(from, to);
+  });
+  await assert.rejects(press(), /the disk went away/);
+  t.mock.restoreAll();
+  assert.equal(await listed(), false, "after the stopped press");
+  await press();
+  assert.equal(await listed(), true, "while Orbit is there");
+  await engine.changePlanUndo({ conversation: kept.id, message: 1 });
+  assert.equal(await listed(), false, "after Undo");
+});
+
 test("a refused change set names its reason and changes nothing, and Discard records the choice", async (t) => {
   const { engine, written } = workspace(t);
   const input = { conversation: null, text: "Switch off the library" };

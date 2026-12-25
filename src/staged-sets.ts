@@ -9,7 +9,7 @@ import path from "node:path";
 import { checkedRecord } from "./change-plan.ts";
 import type { PlanRecord } from "./conversation.ts";
 import { DRAFT_LIFETIME_MS } from "./draft-lifecycle.ts";
-import { parseChangeSet, type Applied, type ChangeSet, type Checked } from "./plugins.ts";
+import { nothingLeftSince, parseChangeSet, type Applied, type ChangeSet, type Checked } from "./plugins.ts";
 import { PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 
@@ -142,8 +142,8 @@ export function stageSet(home: string, input: { name: string; file: string; set:
 }
 
 // Apply records that it started before the list changes, so an interrupted or unrecorded outcome never puts the same
-// set back on the card as a new choice; a refusal that changed nothing puts the choice back. Discard removes the record
-// and changes nothing else. Only the app passes person: the command line has no way to apply a staged set.
+// set back on the card as a new choice; an Apply that stopped and left nothing of the set puts the choice back. Discard
+// removes the record and changes nothing else. Only the app passes person: the command line has no way to apply a staged set.
 export function decideStaged(home: string, input: { id: unknown; decision: unknown; person?: unknown }, apply: (set: ChangeSet) => Applied, now = Date.now()): { staged?: StagedSet; applied?: Applied; warning?: string } {
   if (input.decision !== "apply" && input.decision !== "discard") throw new PackdeckError("choose Apply or Discard");
   const found = readStaged(home, input.id, now);
@@ -153,17 +153,18 @@ export function decideStaged(home: string, input: { id: unknown; decision: unkno
     return {};
   }
   assertPersonApply(input);
+  const nothingLeft = nothingLeftSince(home);
   const started: StagedSet = { ...found, decision: "unconfirmed", decidedAt: new Date(now).toISOString() };
   save(home, started);
   let applied: Applied;
   try {
     applied = apply(found.set);
   } catch (error) {
+    // A choice that could not be put back stays unconfirmed on disk, so the card is told the same.
+    let back = nothingLeft();
+    if (back) try { save(home, found); } catch { back = false; }
+    if (back) throw error;
     const message = error instanceof Error ? error.message : String(error);
-    if (error instanceof PackdeckError && /\bnothing changed\b/.test(message)) {
-      save(home, found);
-      throw error;
-    }
     return { staged: started, warning: `Packdeck could not confirm that the set was applied. Check its History. ${message}` };
   }
   const staged: StagedSet = { ...started, decision: "applied", history: applied.id };

@@ -11,7 +11,7 @@ import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
 import { forgetInstalls } from "./agent-installs.ts";
-import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDigest, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
+import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
@@ -861,6 +861,19 @@ export function readHistory(home: string): HistoryFile {
   return file as HistoryFile;
 }
 
+// Called under the write lock before an Apply; what it returns says, once that Apply has stopped, whether nothing of its set
+// is left. The error cannot say so: its words are written where Apply stops, before putting back has worked. History is
+// compared as well as the pending record because a commit can take effect and still report a failure. What cannot be read
+// is not known to be nothing.
+export function nothingLeftSince(home: string): () => boolean {
+  const history = path.join(home, HISTORY_FILE);
+  const before = readText(history);
+  return () => {
+    try { return !pluginRecoveryPending(home) && readText(history) === before; }
+    catch { return false; }
+  };
+}
+
 function newId(): string {
   return `set-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -1408,6 +1421,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
       effects.push(...checked.held);
       if (checked.journal) ownership.files[checked.journal.path] = checked.journal;
       const mode = fs.statSync(item.before === "-" ? item.path : copy).mode;
+      preparePluginCopy(staged, [heldFile(checked.text)]);
       fs.writeFileSync(staged, checked.text, { flag: "wx", mode });
       return staged;
     }, (item, replacement) => {
@@ -1419,11 +1433,13 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
         const base = restored ?? (item.before === "-" ? null : fs.readFileSync(copy, "utf8"));
         const text = withGrokCustody(base, grokBound) ?? restored;
         if (text === undefined) return undefined;
+        preparePluginCopy(staged, [heldFile(text)]);
         fs.writeFileSync(staged, text, { flag: "wx" });
         return staged;
       }
       const backups = [...new Set(Object.values(ownership.files).flatMap((book) => book.backup ? [book.backup] : []))];
       if (backups.length === 0) return undefined;
+      preparePluginCopy(staged, [...(item.before === "-" ? [heldFolder()] : heldIn(copy)), ...backups.flatMap((backup) => heldIn(backup, path.basename(backup)))]);
       if (item.before === "-") fs.mkdirSync(staged);
       else fs.cpSync(copy, staged, { recursive: true, verbatimSymlinks: true });
       for (const backup of backups) {
