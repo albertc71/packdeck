@@ -26,6 +26,7 @@ import {
   normalizeHookEvent,
   readGrokCompatState,
   readGrokDisabledHookNames,
+  homeWrittenOut,
   localScriptPlace,
   resolveLocalScriptBytes,
   resolveLocalScriptBytesFromTokens,
@@ -37,6 +38,7 @@ import {
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
+import { isPlainFile, readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
@@ -369,7 +371,7 @@ const isHookFile = (hook: HookRecord) => hook.storage === "standalone-file" || h
 
 // What the list compares hooks by, as packdeck dedupe does. A hook's sha256 is not it: that tells one program under two
 // spellings apart, and keeps doing so because saved tags and CLI references hold the id built from it.
-function comparedBy(hook: HookRecord, part: ExecPart | undefined): CanonicalIdentity {
+function comparedBy(hook: HookRecord, part: ExecPart | undefined, home: HomeReader | null): CanonicalIdentity {
   if (isHookFile(hook)) return { realPath: null, sha256: hook.sha256, isSymlink: false };
   // The pack's own words, since the installed command names a folder only a written plugin has.
   const rooted = (text: string) => text.replaceAll(ROOT_WORD, () => hook.pluginRoot!);
@@ -378,7 +380,7 @@ function comparedBy(hook: HookRecord, part: ExecPart | undefined): CanonicalIden
   return writtenHookIdentity(
     { event: hook.rawEvent ?? hook.event, matcher: hook.matcher, hookType: hook.kind, target, argv },
     part ? null : path.dirname(hook.sourceFile),
-    { anyLauncher: true, within: part && hook.pluginRoot },
+    { anyLauncher: true, within: part && hook.pluginRoot, home },
   );
 }
 
@@ -460,6 +462,7 @@ function extractHookDetails(record: Record<string, unknown>): {
   command?: string;
   argv?: string[];
   explicitArgv?: boolean;
+  shell?: string;
   url?: string;
   timeout?: number;
   failClosed?: boolean;
@@ -495,6 +498,7 @@ function extractHookDetails(record: Record<string, unknown>): {
     kind,
     ...(fullCommand !== undefined ? { command: fullCommand } : {}),
     ...(explicitArgs && command ? { argv: [command, ...explicitArgs], explicitArgv: true } : {}),
+    ...(typeof record.shell === "string" ? { shell: record.shell } : {}),
     ...(url !== undefined ? { url } : {}),
     ...(timeout !== undefined ? { timeout } : {}),
     ...(failClosed !== undefined ? { failClosed } : {}),
@@ -1042,6 +1046,7 @@ function scanStandardJsonHookFile(
           ...(details.command !== undefined ? { command: details.command } : {}),
           ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
           ...(details.explicitArgv ? { explicitArgv: true } : {}),
+          ...(details.shell !== undefined ? { shell: details.shell } : {}),
           ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
           ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
           ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
@@ -1788,7 +1793,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
   }
 }
 
-function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: ReturnType<typeof scanLibraryHooks>): void {
+function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: ReturnType<typeof scanLibraryHooks>, homes: Homes): void {
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
   const isActive = (hook: HookRecord) => hook.states.some((s) => isActiveStatus(s.status));
@@ -1799,11 +1804,15 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
   // Only hooks that share an event and a matcher can be the same, so no other hook's script is read again.
   const placeOf = (hook: HookRecord) => (isHookFile(hook) ? "" : JSON.stringify([normalizeHookEvent(hook.rawEvent ?? hook.event), comparableMatcher(hook.matcher)]));
   const byPlace = new Map<string, HookRecord[]>();
-  const compared = new Map<HookRecord, CanonicalIdentity>();
-  const read = (hook: HookRecord) => {
-    const known = compared.get(hook) ?? comparedBy(hook, parts.get(hook.id));
-    compared.set(hook, known);
-    return known;
+  // Grok Build loads the hooks in Claude Code's settings too, but may read a path in one another way.
+  const hookHome = readHookHome(homes);
+  const compared = { everywhere: new Map<HookRecord, CanonicalIdentity>(), claude: new Map<HookRecord, CanonicalIdentity>() };
+  const read = (hook: HookRecord, reading: keyof HookHome): CanonicalIdentity => {
+    const home = reading === "claude" && hook.rootId === "claude" ? hookHome.claude(hook.shell) : hookHome.everywhere;
+    const known = compared[home === hookHome.everywhere ? "everywhere" : "claude"];
+    const identity = known.get(hook) ?? comparedBy(hook, parts.get(hook.id), home);
+    known.set(hook, identity);
+    return identity;
   };
   const byRealPath = new Map<string, HookRecord[]>();
 
@@ -1840,13 +1849,12 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
       }
     }
 
-    const same = byPlace.get(placeOf(hook))!.filter((other) => other.id !== hook.id && sameContent(read(hook), read(other)));
-    const hookIds = same.map((other) => other.id);
-    const others = same.map((other) => ({ rootId: other.rootId, harnesses: runsIn(other) }));
+    const sameAs = (reading: keyof HookHome) => byPlace.get(placeOf(hook))!.filter((other) => other.id !== hook.id && sameContent(read(hook, reading), read(other, reading)));
+    const same = { everywhere: sameAs("everywhere"), claude: sameAs("claude") };
+    const hookIds = [...new Set([...same.everywhere, ...same.claude].map((other) => other.id))];
     const alsoIn = (mine: HarnessId[]) => {
-      const harnesses = mine.filter((harness) => others.some((other) => other.harnesses.includes(harness)));
-      const from = others.filter((other) => other.harnesses.some((harness) => harnesses.includes(harness))).map((other) => other.rootId);
-      return { harnesses, from: [...new Set(from)].join(", ") };
+      const found = mine.map((harness) => ({ harness, from: same[harness === "claude" ? "claude" : "everywhere"].filter((other) => runsIn(other).includes(harness)) })).filter(({ from }) => from.length > 0);
+      return { harnesses: found.map(({ harness }) => harness), from: [...new Set(found.flatMap(({ from }) => from.map((other) => other.rootId)))].join(", ") };
     };
     const running = runsIn(hook);
     const twice = alsoIn(running);
@@ -1864,13 +1872,13 @@ export function scanHooks(homes: Homes, home: string, { unopened }: Pick<Discove
   const records = scanInstalledHooks(homes, home, [], unopened);
   const library = scanLibraryHooks(homes, home, records);
   appendQuarantinedAndStashedHooks(home, records);
-  annotateHookDuplicates(records, library);
+  annotateHookDuplicates(records, library, homes);
   return records;
 }
 
 // The commands found in the agents' settings, taken where a scan would otherwise read and hash each script to build its
 // record. The live watcher asks around every refresh, and needs only where the scripts are.
-type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "sourceFile">;
+type FoundCommand = Pick<HookRecord, "kind" | "command" | "argv" | "explicitArgv" | "shell" | "sourceFile">;
 class FoundCommands {
   readonly inSettings: FoundCommand[] = [];
   readonly scriptFiles: string[] = [];
@@ -1879,14 +1887,18 @@ class FoundCommands {
 // What a refresh looks up for the hooks in the agents' settings and those Packdeck took out of them, to tell equal hooks
 // apart, and what the open hook's screen reads again. scripts: each file one would start, whether or not it is there.
 // markers: the plugin manifests that, by being there, decide where that screen looks for one named without a full path.
-// programFolders: where a program named by its full path is, whose links are resolved.
-export function hookReads(homes: Homes, home: string): { scripts: string[]; markers: string[]; programFolders: string[] } {
+// programFolders: where a program named by its full path is, whose links are resolved. shells: the files that tell whether
+// Git Bash is there to start Claude Code's hooks on Windows.
+export function hookReads(homes: Homes, home: string): { scripts: string[]; markers: string[]; programFolders: string[]; shells: string[] } {
   const found = new FoundCommands();
   scanInstalledHooks(homes, home, found);
   const takenOut = loadStashedHooks(home).map(({ sourceFile, hookSnapshot }): FoundCommand => ({ ...hookSnapshot, sourceFile }));
   const scripts = new Set(found.scriptFiles);
   const markers = new Set<string>();
   const programFolders = new Set<string>();
+  const shells = new Set<string>();
+  const hookHome = readHookHome(homes, (file) => { shells.add(file); return isPlainFile(file); });
+  const blanks = { posixBlanks: process.platform !== "win32" };
   // One settings file can hold many hooks, and what is around it is looked up once for all of them.
   const around = oncePerFile(manifestsAround);
   const realOf = oncePerFile((file) => safeRealPath(file) ?? file);
@@ -1896,7 +1908,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
     // The hook list and the lookup of overlaps each split the same command in their own way.
     const ways = [
       splitShellWords(hook.command.trim()),
-      splitShellWords(hook.command, { posixBlanks: process.platform !== "win32" }),
+      ...[null, hookHome.everywhere, hookHome.claude(hook.shell)].map((reader) => splitShellWords(homeWrittenOut(hook.command!, reader, blanks), blanks)),
       ...(hook.explicitArgv && hook.argv ? [hook.argv] : []),
     ];
     for (const words of ways) {
@@ -1911,7 +1923,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
       if (!path.isAbsolute(word) && process.platform !== "win32") for (const manifest of around(hook.sourceFile).lookedFor) markers.add(manifest);
     }
   }
-  return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders] };
+  return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders], shells: [...shells] };
 }
 
 function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], unopened: DiscoverOptions["unopened"]): HookRecord[];
