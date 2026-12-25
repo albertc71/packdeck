@@ -174,7 +174,7 @@ The desktop app applies only the checked version. Review it again if a reference
 
 The change card in the desktop app's Plugins view shows each staged set with its operations, the check as it reads now and the staged file. A logo link in a staged set is fetched once, when it is staged; the check and Apply never reach the link.
 
-- **Apply** on the card is the only way to apply a staged set. It applies the set only while the check reads as the card showed it, and through the same steps and History as any other set. No `packdeck` command applies a staged set, and the engine refuses an Apply that is not marked as the person's.
+- **Apply** on the card is the only way to apply a staged set. It applies the set only while the check reads as the card showed it, and through the same steps and History as any other set. No `packdeck` command applies a staged set, and the engine refuses an Apply that is not marked as the person's. When Apply stops and puts everything back, for example because another program changed an agent's folders meanwhile, the card says why and offers the set again with a fresh check. When Packdeck could not put everything back, or could not confirm that the set was applied, the card says **Not recorded** and offers only Close.
 - **Undo** on the card takes back the applied set while it is the newest in History, as `packdeck plugins undo` does.
 - **Discard** drops a set that was not applied; **Close** takes a decided set off the card, and an applied one stays in History.
 

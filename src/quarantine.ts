@@ -3,8 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { activeLinkTargets, liesInside } from "./harness-state.ts";
 import { insideRoot, installedAgentPlace, installedCommandPlace, missingPlainly, routeLeaf, skillRootMeta } from "./paths.ts";
-import { checkWriteRoute, ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
-import { removeTree } from "./remove-tree.ts";
+import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
+import { removeLink, removeTree } from "./remove-tree.ts";
 import { isGone, linkedInsideDetail, linkedParentDetail, listSkillFiles, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadEntityQuarantine, loadQuarantine, PackdeckError, saveEntityQuarantine, saveQuarantine } from "./store.ts";
 import type { EntityQuarantineEntry, HarnessId, Homes, QuarantineEntry, SkillRecord } from "./types.ts";
@@ -269,7 +269,7 @@ export function restoreQuarantinedSkill(home: string, entry: QuarantineEntry, al
   if (reviewed !== undefined && reviewed !== stamp) throw new PackdeckError(`the checked quarantine restore for ${entry.name} changed; review the set again`);
   ensurePluginDirectory(path.dirname(entry.originalPath));
   if (pluginWriteActive()) {
-    const staged = path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`);
+    const staged = preparePluginCopy(path.join(path.dirname(entry.originalPath), `.packdeck-restore-${randomUUID()}`), entry.isSymlink ? [heldLink(entry.symlinkTarget!)] : heldIn(entry.quarantinePath));
     try {
       if (entry.isSymlink) fs.symlinkSync(entry.symlinkTarget!, staged, process.platform === "win32" ? "junction" : "dir");
       else {
@@ -328,21 +328,6 @@ function isLink(target: string): boolean {
     return fs.lstatSync(target).isSymbolicLink();
   } catch {
     return false;
-  }
-}
-
-function removeLink(target: string, confirm: () => void): void {
-  confirm();
-  try {
-    fs.unlinkSync(target);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EPERM" || code === "EISDIR") {
-      confirm();
-      fs.rmdirSync(target);
-      return;
-    }
-    throw error;
   }
 }
 

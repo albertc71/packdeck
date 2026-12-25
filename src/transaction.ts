@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
-import { checkWriteRoute, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
+import { checkWriteRoute, heldFile, preparePluginCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
 
 // The lock is named within the Packdeck folder, never by its full path: a refused AI request prints this message as
 // it stands, and requests never carry the person's own folders.
@@ -263,7 +263,10 @@ function preparedWrite(file: string, contents: string | Buffer, checkFolder?: ()
   checkFolder?.();
   try {
     const checked = pluginWriteActive();
-    if (checked) checkWriteRoute(file);
+    if (checked) {
+      checkWriteRoute(file);
+      preparePluginCopy(temporary, [heldFile(contents)]);
+    }
     const prior = checked || mode === undefined ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
     if (checked && prior && !prior.isFile()) throw new Error(`${file} is not a plain settings or library file`);
     const fileMode = mode ?? (prior?.isFile() ? prior.mode : undefined);

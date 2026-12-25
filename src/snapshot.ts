@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { checkWriteRoute, ensurePluginDirectory, replacePluginPath, writeDigest } from "./plugin-writes.ts";
+import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 
 export interface Target {
@@ -67,6 +67,7 @@ export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => b
     try {
       const proposed = prepare?.(item, copy, staged);
       if (proposed === undefined && item.before !== ABSENT) {
+        preparePluginCopy(staged, item.link !== undefined ? [heldLink(item.link)] : heldIn(copy));
         if (item.link !== undefined) fs.symlinkSync(item.link, staged, process.platform === "win32" ? "junction" : "dir");
         else fs.cpSync(copy, staged, { recursive: true, verbatimSymlinks: true });
         if (digest(staged) !== item.before) throw new Error(`the saved copy of ${item.path} changed while Undo prepared it`);
