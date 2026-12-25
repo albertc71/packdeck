@@ -349,6 +349,12 @@ export function withCustomSkillRoots(homes: Homes, customRoots: Array<{ id: stri
   return { ...homes, skillRoots: [...homes.skillRoots, ...extra] };
 }
 
+export const NESTED_QUARANTINE_DIR = ".nested";
+
+export function skillQuarantineRoots(home: string, rootId: string): [string, string] {
+  return [path.join(home, "disabled", rootId), path.join(home, "disabled", NESTED_QUARANTINE_DIR, rootId)];
+}
+
 export function packDir(home: string, packId: string): string {
   return path.join(home, "library", encodePackId(packId));
 }
