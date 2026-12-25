@@ -125,6 +125,7 @@ export type Snapshot = {
   switchesError?: string
   tags?: Record<string, string[]>
   clashes: Clash[]
+  allClashes?: Clash[]
   singleSkillSwitch?: "on" | "off"
   packUpdates?: "on" | "off"
   batchLibrarySwitch?: "on" | "off"

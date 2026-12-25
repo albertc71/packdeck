@@ -351,6 +351,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
           ...[...emittedProfileItems.flatMap((item) => item.kind === "skill" ? [item.name] : []), ...publishedSkills].filter((name) => !heldOff(harness, name)),
           ...keptByPlugin.flatMap((item) => item.harness === harness ? [item.name] : []),
         ])].sort()]));
+      const allClashes = status.profiles.every((profile) => profile.on)
+        ? status.clashes
+        : engine.allClashes(status.profiles, status.switches);
       return {
         packs,
         installed,
@@ -374,6 +377,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ...(bindingsError ? { bindingsError } : {}),
         ...status,
         profiles,
+        allClashes,
         grokSkillsOff,
       };
     }));
@@ -396,7 +400,17 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       try { if (profile !== undefined) scope = engine.profileScope(profile); } catch { /* without a scope nothing is remembered, and the check names whatever stops the switch */ }
       try {
         const prepared = await engine.plugins.prepare(set);
-        return { ...engine.plugins.check(prepared), prepared, ...(scope === undefined ? {} : { scope }) };
+        const checked = engine.plugins.check(prepared);
+        let previewClashes: ReturnType<typeof engine.switchClashes> | undefined;
+        if (profile !== undefined) {
+          try { previewClashes = engine.switchClashes(prepared.operations); } catch { /* snapshot clashes still cover the preview */ }
+        }
+        return {
+          ...checked,
+          prepared,
+          ...(scope === undefined ? {} : { scope }),
+          ...(previewClashes === undefined ? {} : { clashes: previewClashes }),
+        };
       } catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
     },
     "packdeck.plugins.apply": ({ set, digest }: { set: unknown; digest?: string }) => engine.plugins.apply(set, digest),

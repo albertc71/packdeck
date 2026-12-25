@@ -144,7 +144,7 @@ test("a change made while the preview is open is not confirmed with it", async (
 });
 
 test("a confirmed profile whose skill clashes with another profile's previews, unless the press turns that other one off", async (t) => {
-  const { api } = library(t);
+  const { api, home, agents } = library(t);
   for (const world of [{ api, name: "Daily", pack: "matt" }, { api, name: "Other", pack: "mattb" }]) {
     make(world);
     await confirm(world);
@@ -153,6 +153,34 @@ test("a confirmed profile whose skill clashes with another profile's previews, u
   assert.deepEqual(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: false }), { switched: false });
   assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", exclusive: true }).switched, true);
   assert.deepEqual(["Daily", "Other"].map((name) => isOn({ api }, name)), [true, false]);
+
+  // Intent: turning on a confirmed off profile whose skill clashes with one already on still previews and writes nothing.
+  const before = files(home, ...agents);
+  assert.deepEqual(api["packdeck.profile.switchPreviewed"]({ name: "Other", enabled: true }), { switched: false });
+  assert.deepEqual(files(home, ...agents), before, "turning on a clashing confirmed profile from the tray wrote nothing");
+  assert.deepEqual(["Daily", "Other"].map((name) => isOn({ api }, name)), [true, false]);
+
+  // packdeck.plugins.check names the projected clash before Other is switched on, and none for an exclusive switch.
+  const checkedOn = await api["packdeck.plugins.check"]({ set: { operations: [{ op: "switch", id: "profile:Other", enabled: true }] }, profile: "Other" }) as { ok: boolean; clashes?: Array<{ name: string; profiles: string[] }> };
+  assert.equal(checkedOn.ok, true);
+  assert.deepEqual(checkedOn.clashes, [{ name: "tdd", profiles: ["Daily", "Other"] }]);
+  const checkedOnly = await api["packdeck.plugins.check"]({ set: { operations: [{ op: "switch", id: "profile:Daily", enabled: false }, { op: "switch", id: "profile:Other", enabled: true }] }, profile: "Other" }) as { ok: boolean; clashes?: Array<{ name: string; profiles: string[] }> };
+  assert.equal(checkedOnly.ok, true);
+  assert.deepEqual(checkedOnly.clashes, []);
+
+  // Once the clashing profile is off, turning the confirmed profile on stays quiet; an unrelated confirmed profile also stays quiet while two others clash.
+  api["packdeck.profile.create"]({ name: "Solo" });
+  api["packdeck.profile.add"]({ name: "Solo", pack: "matt", skill: "grill-with-docs" });
+  await confirm({ api, name: "Solo" });
+  api["packdeck.profile.switch"]({ name: "Other", enabled: true });
+  assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Solo", enabled: true }).switched, true);
+  api["packdeck.profile.switch"]({ name: "Daily", enabled: false });
+  api["packdeck.profile.switch"]({ name: "Other", enabled: false });
+  assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Other", enabled: true }).switched, true);
+  assert.equal(isOn({ api }, "Other"), true);
+  // Exclusive press on Daily turns Other off, leaving no clash, so it stays quiet.
+  assert.equal(api["packdeck.profile.switchPreviewed"]({ name: "Daily", exclusive: true }).switched, true);
+  assert.deepEqual(["Daily", "Other", "Solo"].map((name) => isOn({ api }, name)), [true, false, false]);
 });
 
 test("a confirmed profile that uses an installed skill previews when that skill declares a hook or was edited", async (t) => {

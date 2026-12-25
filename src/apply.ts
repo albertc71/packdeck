@@ -210,6 +210,12 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
   ];
 }
 
+// Clashes across every profile as if all were on, so previews can project a switch's clashes before writing anything.
+export function allProfileClashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
+  if (profiles.length < 2) return [];
+  return clashes(home, profiles.map((profile) => (profile.on ? profile : { ...profile, on: true })), switches);
+}
+
 function codexSkillSettings(options: ApplyOptions): string {
   const file = path.join(options.homes.codex, "config.toml");
   assertGrokSettingsProtected(options, [file]);

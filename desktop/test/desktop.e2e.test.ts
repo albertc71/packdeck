@@ -6657,6 +6657,107 @@ journey("unreadable library pack files stay visible on the matching tabs with am
   }
 });
 
+// Intent: turning on a profile whose skill clashes with one already on shows the preview and names the clash before
+// anything is written, also when that profile was confirmed before; confirmed non-clashing and exclusive switches stay quiet.
+journey("turning on a clashing profile opens the preview and names the clash before writing, also after confirmation", { timeout: 180_000 + 2 * QUIT_ROOM_MS + 4 * SHOT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-desktop-clash-preview-");
+  const env = scratch(root);
+  fs.cpSync(path.join(fixtures, "pstack"), path.join(root, "pstack"), { recursive: true });
+  const app = await launch(root, env);
+  const { page } = app;
+
+  await page.evaluate(async ([matt, pstack]) => {
+    const req = (window as any).packdeckRequest;
+    await req("packdeck.add", { source: matt, folders: [] });
+    await req("packdeck.add", { source: pstack, folders: [] });
+    await req("packdeck.profile.create", { name: "Daily" });
+    await req("packdeck.profile.add", { name: "Daily", pack: "matt", skill: "tdd" });
+    await req("packdeck.profile.create", { name: "Review" });
+    await req("packdeck.profile.add", { name: "Review", pack: "pstack", skill: "tdd" });
+    await req("packdeck.profile.create", { name: "Work" });
+    await req("packdeck.profile.add", { name: "Work", pack: "matt", skill: "grill-with-docs" });
+  }, [path.join(root, "matt"), path.join(root, "pstack")]);
+  await rescan(page);
+  await tab(page, "Home");
+  await profileSwitch(page, "Daily").waitFor();
+
+  const watched = () => [
+    fs.readFileSync(path.join(root, "packdeck", "profiles.json"), "utf8"),
+    fs.readFileSync(path.join(root, "claude", "settings.json"), "utf8"),
+  ];
+
+  // Confirm Daily on first switch, then test first-switch clashing preview for Review.
+  await profileSwitch(page, "Daily").click();
+  await confirmImpactIfOpen(page);
+  const beforeFirst = watched();
+  await profileSwitch(page, "Review").click();
+  const preview = page.getByTestId("switch-preview");
+  await preview.waitFor();
+  await preview.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
+  assert.match(await preview.innerText(), /Daily also has tdd\. Agents use only one\./);
+  assert.deepEqual(watched(), beforeFirst, "first clashing preview writes nothing before Turn on");
+  await preview.getByRole("button", { name: "Cancel", exact: true }).click();
+  await preview.waitFor({ state: "detached" });
+  await idle(page);
+  assert.deepEqual(watched(), beforeFirst);
+
+  // Confirm Review once while Daily is off, turn Review off, turn Daily back on (quiet).
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  await profileSwitch(page, "Review").click();
+  await confirmImpactIfOpen(page);
+  await profileSwitch(page, "Review").click();
+  await idle(page);
+  await profileSwitch(page, "Daily").click();
+  await idle(page);
+  assert.equal(await preview.count(), 0, "turning on confirmed Daily alone stays quiet");
+
+  // Repeat switch of confirmed Review while Daily is on: must open preview naming Daily and tdd before writing.
+  const beforeRepeat = watched();
+  await profileSwitch(page, "Review").click();
+  await preview.waitFor();
+  await preview.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
+  assert.match(await preview.innerText(), /Turn on Review\?/);
+  assert.match(await preview.innerText(), /Daily also has tdd\. Agents use only one\./);
+  assert.deepEqual(watched(), beforeRepeat, "repeat clashing preview writes nothing before Turn on");
+  await settled(page);
+  await shot(page, "clashing-repeat-switch-preview");
+  await preview.getByRole("button", { name: "Cancel", exact: true }).click();
+  await preview.waitFor({ state: "detached" });
+  await idle(page);
+  assert.deepEqual(watched(), beforeRepeat);
+  assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "false");
+
+  // Confirming turns Review on and shows the clash on Home.
+  await profileSwitch(page, "Review").click();
+  await preview.waitFor();
+  await preview.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
+  assert.match(await preview.innerText(), /Daily also has tdd\. Agents use only one\./);
+  await preview.locator('[data-focus-key="confirm-switch"]').click();
+  await preview.waitFor({ state: "detached" });
+  await idle(page);
+  assert.equal(await profileSwitch(page, "Review").getAttribute("aria-checked"), "true");
+  assert.match(await page.locator('[data-need="clash"]').first().innerText(), /Two versions of tdd/);
+
+  // Confirm Work, switch exclusively to Work, and confirm Undo restoring clashing Daily + Review previews before writing.
+  await profileSwitch(page, "Work").click();
+  await confirmImpactIfOpen(page);
+  await profileSwitch(page, "Work").click();
+  await idle(page);
+  await openProfile(page, "Work");
+  await chooseMenu(page, "More for this profile", "Use only this profile");
+  assert.equal(await preview.count(), 0, "Use only Work stays quiet");
+  const beforeUndo = watched();
+  await page.locator('[data-focus-key="undo"]').click();
+  await preview.waitFor();
+  await preview.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
+  assert.match(await preview.innerText(), /tdd\. Agents use only one\./);
+  assert.deepEqual(watched(), beforeUndo, "Undo clash preview writes nothing before confirm");
+  await preview.getByRole("button", { name: "Cancel", exact: true }).click();
+  await preview.waitFor({ state: "detached" });
+  await idle(page);
+});
+
 // Stays last: journey() refuses any journey declared after this reads its list.
 independentRead = true;
 if (parallel) describe("Independent desktop windows", { concurrency: 3 }, () => {
