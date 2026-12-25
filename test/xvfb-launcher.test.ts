@@ -70,3 +70,41 @@ test("the Xvfb launcher leaves every other display and its clients alone and pic
   for (let next = 0; next < cases.length; next += 4) await Promise.all(cases.slice(next, next + 4).map(run));
   assert.deepEqual(failures, []);
 });
+
+// Intent: the launcher removes its folder only once its display server has ended, however its run ends, so a run whose
+// command passed never fails on a file the server, such as Mesa's threads in it, adds while the folder is being removed.
+// Nothing of a run outlives it either: a case answers only once every process that holds the launcher's output has ended.
+test("the Xvfb launcher removes its folder only once its server has ended", { skip: unavailable(), timeout: 120_000 }, async () => {
+  const statuses = {
+    "command passes": 0, "command fails": 7, "command dies from a signal": 137, "command leaves a process running": 0,
+    "group gets SIGHUP": 129, "group gets SIGINT": 130, "group gets SIGTERM": 143, "launcher gets SIGKILL": "SIGKILL",
+  };
+  const orders = {
+    "slow to stop": ["command ready", "command finished", "server told to stop", "server ended"],
+    "gone early": ["command ready", "server ended", "command finished"],
+    "deaf to the stop signal": ["command ready", "command finished", "server told to stop"],
+  };
+  const run = async (how: string, server: string) => {
+    const { stdout } = await promisify(execFile)("unshare", [...sandbox, process.execPath, helper, "ending", how, server, launcher], {
+      env: { ...process.env, TMPDIR: undefined },
+    });
+    const { left, stderr, ...result } = JSON.parse(stdout);
+    return { left, stderr, result };
+  };
+  for (const [server, order] of Object.entries(orders)) {
+    await Promise.all(Object.entries(statuses).map(async ([how, status]) => {
+      const { left, stderr, result } = await run(how, server);
+      const why = `${how}, server ${server}: ${stderr}`;
+      // The server of a launcher that was killed stops at once, whatever the command still does, but nobody is left to
+      // remove the folder.
+      const killed = how === "launcher gets SIGKILL";
+      const events = killed ? [...order.filter((event) => event !== "command finished"), "command finished"] : order;
+      assert.deepEqual(result, { status, events }, why);
+      if (!killed) assert.deepEqual(left, [], why);
+    }));
+  }
+  const unstarted = await run("command passes", "never starts");
+  assert.deepEqual([unstarted.result, unstarted.left], [{ status: 1, events: [] }, []], unstarted.stderr);
+  const early = await run("launcher gets SIGKILL", "not armed yet");
+  assert.deepEqual(early.result, { status: "SIGKILL", events: ["server not armed yet"] }, early.stderr);
+});
