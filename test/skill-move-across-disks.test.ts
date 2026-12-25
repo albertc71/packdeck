@@ -10,7 +10,7 @@ import { openEngine } from "../src/engine.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadQuarantine } from "../src/store.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { asOnWindows, beside, clearBeside, exactly, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, lookAlikes, moveTest, onAnotherDisk, openAll, putAlike, reason, stand, under, whenHidden, withoutChangeTime } from "./two-disks.ts";
 
@@ -191,21 +191,49 @@ test("a skill that stays on since a file in it cannot be read leaves an empty fo
 });
 
 // Intent: "a later try works", for a skill whose place on the other disk holds only the folder that the move of a skill inside it
-// left there for the next one.
-moveTest("a skill goes off and on again after the skill inside it was switched off and on and then deleted", (t) => {
-  const { engine, disabled, skill, skillRoot, homes } = setup(t, "cursor"), skills = skillRoot("cursor"), suite = path.join(skills, "release"), notes = path.join(suite, "notes");
+// left there for the next one. Anything else there is somebody's: VISION.md, "A file or folder that someone edited by hand is left
+// as it is and named, never overwritten or removed".
+for (const inner of ["notes", "tools/notes"]) moveTest(`a skill goes off and on again after its ${inner} was switched off and on and then deleted, and stays on while something else is in its place`, (t) => {
+  const { engine, disabled, skill, skillRoot, homes } = setup(t, "cursor"), skills = skillRoot("cursor"), suite = path.join(skills, "release"), notes = path.join(suite, inner);
+  const place = path.join(disabled, "cursor", "release"), left = path.dirname(path.join(place, inner)), aside = path.join(homes.packdeck, "aside");
   skill(suite, "release");
   skill(notes, "notes");
   const go = (relativePath: string, enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath, harness: "cursor", enabled });
-  go("release/notes", false);
-  go("release/notes", true);
-  assert.deepEqual(under(suite), [...whole, ...whole.map((file) => `notes/${file}`)].sort());
+  const offAndOn = () => {
+    go("release", false);
+    const [{ quarantinePath }] = loadQuarantine(homes.packdeck);
+    assert.deepEqual([fs.readdirSync(skills), under(quarantinePath)], [[], whole]);
+    go("release", true);
+    assert.deepEqual([under(suite), loadQuarantine(homes.packdeck), under(disabled)], [whole, [], []]);
+  };
+  go(`release/${inner}`, false);
+  go(`release/${inner}`, true);
+  assert.deepEqual(under(suite), [...whole, ...whole.map((file) => `${inner}/${file}`)].sort());
   fs.rmSync(notes, { recursive: true });
-  go("release", false);
-  const [{ quarantinePath }] = loadQuarantine(homes.packdeck);
-  assert.deepEqual([fs.readdirSync(skills), under(quarantinePath)], [[], whole]);
-  go("release", true);
-  assert.deepEqual([under(suite), loadQuarantine(homes.packdeck), under(disabled)], [whole, [], []]);
+  offAndOn();
+
+  const holdsOne = (folder: string) => fs.mkdirSync(path.join(folder, HIDDEN), { recursive: true });
+  const others: Record<string, () => (() => void) | void> = {
+    "a file beside such a folder": () => { holdsOne(left); fs.writeFileSync(path.join(left, "draft.md"), "Written by hand\n"); },
+    "a link to a folder that holds one": () => { holdsOne(path.join(homes.packdeck, "theirs")); fs.symlinkSync(path.join(homes.packdeck, "theirs"), left, "junction"); },
+    "an empty folder": () => { fs.mkdirSync(left); },
+    "a folder that refuses its listing": () => { holdsOne(left); return denyList(left); },
+  };
+  for (const [what, put] of Object.entries(others)) {
+    // Windows keeps no folder there between moves.
+    const kept = fs.existsSync(left);
+    if (kept) fs.renameSync(left, aside);
+    fs.mkdirSync(path.dirname(left), { recursive: true });
+    const undo = put(), before = [exactly(left), exactly(suite)];
+    let message = "";
+    try { go("release", false); } catch (error) { message = (error as Error).message; }
+    assert.ok(message.startsWith(`release stays on for ${agentName("cursor")}: ${place} already exists`), `${what}: ${message}`);
+    assert.deepEqual([exactly(left), exactly(suite)], before, what);
+    undo?.();
+    fs.rmSync(left, { recursive: true });
+    if (kept) fs.renameSync(aside, left);
+  }
+  offAndOn();
 });
 
 // Intent: Packdeck names each folder of subagents or commands that it cannot open, so that the person can open it again. The one
