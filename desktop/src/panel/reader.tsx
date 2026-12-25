@@ -8,14 +8,15 @@ import { Input } from "@/components/ui/input"
 import { agentName } from "../../../src/harness-registry"
 import { AgentInspector } from "./agent-inspector"
 import { CommandInspector } from "./command-inspector"
-import type { ClashNeed } from "./home-model"
+import { clashEffect, type ClashNeed } from "./home-model"
 import { MEDIUM, SMALL } from "./home-parts"
 import { HookInspector } from "./hook-inspector"
 import { movesSharedFolder } from "./hub-shared"
-import { skillEntry } from "./library-model"
+import { keptOn, skillEntry } from "./library-model"
 import { isMarkdown, Markdown } from "./markdown"
 import { McpInspector } from "./mcp-inspector"
 import {
+  agentList,
   count,
   frontMatter,
   grokOnly,
@@ -141,7 +142,9 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   const idle = entry.control.type === "switch" && entry.control.idle
   const where = installed ? `Found in ${item.compactPath}` : from.length ? `From your ${wordList(from)} ${from.length === 1 ? "profile" : "profiles"}` : `From ${pack ? packTitle(pack) : r.pack}`
   const elsewhere = item.states.filter((s) => s.status === "on-elsewhere").map((s) => labels[s.harness] ?? s.harness)
-  const [title, detail] = elsewhere.length ? [`Still on in ${wordList(elsewhere)}`, "Packdeck moved this copy aside, but another folder still holds one. Its switch puts this copy back."]
+  const held = item.isOn ? null : keptOn(item)
+  const [title, detail] = held ? [`Still on in ${agentList(item.kept)}`, `${held.why}.`]
+    : elsewhere.length ? [`Still on in ${wordList(elsewhere)}`, "Packdeck moved this copy aside, but another folder still holds one. Its switch puts this copy back."]
     : item.quarantined ? ["Off", "Packdeck moved its files aside. Its switch puts them back."]
     : unread ? ["No agent reads it", NO_READER_NOTE]
     : pack?.libraryOnly ? ["Only in your library", "No agent can use it from this pack."]
@@ -151,7 +154,7 @@ function SkillState({ r, item }: { r: SkillReaderTarget; item: CatalogSkill }) {
   // Rows and this box ask the same questions, so they always offer the same switch.
   const locked = !(item.canToggle || kept) || (unread && !item.quarantined)
   return (
-    <StateBox tone={elsewhere.length ? "warn" : "plain"} title={title} detail={<>{detail}{reasons.length ? <span data-testid="skill-lock" className="mt-1.5 flex gap-1.5"><LockIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /><span>{reasons.map((reason) => <span key={reason} className="block">{reason}</span>)}</span></span> : null}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
+    <StateBox tone={held || elsewhere.length ? "warn" : "plain"} title={title} detail={<>{detail}{reasons.length ? <span data-testid="skill-lock" className="mt-1.5 flex gap-1.5"><LockIcon aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" /><span>{reasons.map((reason) => <span key={reason} className="block">{reason}</span>)}</span></span> : null}{locked ? null : <SharedSwitchBadge className="mt-1.5 flex" pack={r.pack} name={r.skill} copies={copies} reach={item.reach} />}</>} testId="skill-state">
       <PanelSwitch size="md" checked={item.isOn} allowedOnly={idle} focusKey="panel-switch" label={switchLabel(`Switch ${r.skill}`, copies, r.pack, item.reach)} disabled={state.busy || state.readerRefreshing || locked}
         onChange={() => installed ? actions.toggleInstalled(r.pack, installed.relativePath, !item.isOn) : actions.toggleSkill(r.pack, r.skill, r.relativePath)} />
     </StateBox>
@@ -166,7 +169,7 @@ function SkillClash({ r }: { r: SkillReaderTarget }) {
   const same = need.versions === 1
   return (
     <>
-      <StateBox tone="warn" title={same ? "Two profiles hold it" : "Two versions are on"} detail={same ? "Your agents need it only once." : "Agents use only one of them."}>
+      <StateBox tone="warn" title={same ? "Two profiles hold it" : "Two versions are on"} detail={same ? "Your agents need it only once." : clashEffect(need.clash)}>
         <Button variant="outline" className={`${SMALL} shrink-0 text-foreground`} data-focus-key="panel-clash" onClick={() => setOpen(true)}>Choose</Button>
       </StateBox>
       {open ? <ClashDialog need={need} onClose={() => setOpen(false)} /> : null}
@@ -222,13 +225,16 @@ function SwitchReason({ r }: { r: SkillReaderTarget }) {
   const { state, enabled, labels, packFor } = usePanel()
   const off = enabled.agents.filter((agent) => !enabled(r.pack, r.skill, agent, r.relativePath))
   const saved = state.data?.switches.find((item) => item.packId === r.pack && item.name === r.skill && (!item.relativePath || item.relativePath === r.relativePath))
+  const kept = enabled.kept(r.pack, r.skill)
+  const stillHas = kept.length ? `, but ${agentList(kept)} still ${kept.length === 1 ? "has" : "have"} ${r.skill}` : ""
   return (
     <p data-testid="switch-reason">
       {grokOnly(packFor(r.pack)) ? `${agentName("grok")}: switched in ~/.grok/config.toml`
         : (enabled.agents.length ? off.length === enabled.agents.length : !enabled(r.pack, r.skill, undefined, r.relativePath)) ? "Packdeck switched it off"
-        : off.length ? `Off for ${off.map((id) => labels[id]).join(", ")}. Profiles decide for other agents.`
+        : off.length && enabled.agents.every((id) => off.includes(id) || kept.includes(id)) ? `Packdeck switched it off${stillHas}`
+        : off.length ? `Off for ${off.map((id) => labels[id]).join(", ")}${stillHas}. Profiles decide for other agents.`
         : saved?.enabled ? "Packdeck switched it on"
-        : saved && enabled.kept(r.pack, r.skill).length ? "Packdeck's switch is not applied: profiles decide"
+        : kept.length ? `Packdeck switched it off${stillHas}`
         : "No Packdeck switch: profiles decide"}
     </p>
   )

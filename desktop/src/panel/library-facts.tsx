@@ -60,8 +60,9 @@ function SkillFacts({ entry: { record: item }, labels }: { entry: Extract<Librar
       {item.isSymlink ? <Fact text="Linked" /> : null}
       {built ? <Fact text={builtLabel(built)} why={builtTitle(built)} /> : null}
       {item.installed && readerless(item) ? <Fact text="No agent reads it" why={NO_READER_NOTE} /> : null}
-      {item.states.filter((state) => !followsSwitch(item, state)).map((state) => (
-        <AgentFact key={state.harness} state={state} name={labels[state.harness] ?? state.harness} status={item.kept.includes(state.harness) ? "kept on" : agentStatusText(state.status)} />
+      {/* The row above names an agent that kept the skill on. */}
+      {item.states.filter((state) => !item.kept.includes(state.harness) && !followsSwitch(item, state)).map((state) => (
+        <AgentFact key={state.harness} state={state} name={labels[state.harness] ?? state.harness} status={agentStatusText(state.status)} />
       ))}
       {item.crew ? <span data-testid="crew-badge" className="contents"><Fact text={item.crew.text} why={item.crew.detail} /></span> : null}
       {item.crew?.warning ? <Fact text={item.crew.warning} warn /> : null}

@@ -3,7 +3,7 @@
 import { oldAgentNames } from "../../../src/harness-registry.ts"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
 import {
-  agentCanDirectToggle, agentIsOn, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
+  agentCanDirectToggle, agentIsOn, agentList, agentTagKey, commandCanDirectToggle, commandReadOnlyLabel, commandTagKey, entityStateLabel, hookCanDirectToggle, hookIsOn, hookTagKey,
   hookTitle, hubTabShown, keptByLink, mcpCanDirectToggle, mcpIsOn, mcpTagKey, NO_READER_NOTE, readerless,
 } from "./hub-shared.ts"
 import type { CatalogSkill } from "./model"
@@ -69,6 +69,11 @@ const stillOn = (item: CatalogSkill) => {
   return elsewhere ? { text: "Still on from another folder", why: elsewhere.detail } : null
 }
 
+// An agent that still has a skill Packdeck switched off. Without a word here the row would only show a switch that is off.
+export const keptOn = (item: CatalogSkill) => item.kept.length
+  ? { text: `${agentList(item.kept)} kept on`, why: item.states.filter((s) => item.kept.includes(s.harness)).map((s) => s.detail).join(". ") }
+  : null
+
 const loadsTwice = (duplicate: DuplicateStatus | undefined) =>
   duplicate?.status === "active-duplicate" ? { text: entityStateLabel(duplicate.status), why: duplicate.detail } : null
 
@@ -129,7 +134,7 @@ export function skillEntry(item: CatalogSkill, duplicate: DuplicateStatus | unde
     agents: agentsShown(item.harnesses, item.states, on), on,
     control: { type: "switch", on: item.isOn, locked: !item.canToggle, asks: Boolean(kept), idle, ...(why ? { why } : {}) },
     waits: false,
-    trouble: item.installed?.unreadable ? { text: "Can't be read" } : stillOn(item) ?? loadsTwice(duplicate), duplicate,
+    trouble: item.installed?.unreadable ? { text: "Can't be read" } : stillOn(item) ?? keptOn(item) ?? loadsTwice(duplicate), duplicate,
     tags: item.tags, tagKey: item.key, source: item.sourceKind, event: "", transport: "",
     search: item.searchText,
     signature: `${item.signature}|${duplicate?.status ?? ""}|${duplicate?.detail ?? ""}`,
