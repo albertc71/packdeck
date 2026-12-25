@@ -1,7 +1,7 @@
 // Intent: the Hooks list and the Inspector mark a pack's hook that an agent's own settings already run, where they used to
 // call it unique, and offer Deduplicate only where it changes something. That holds too where the settings name the
 // script through the home folder, which gives the pair two fingerprints, and where Antigravity's settings give a tool
-// Antigravity's own name.
+// Antigravity's own name, while an event Antigravity lacks is never marked as active in Antigravity.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -70,4 +70,66 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
   assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${kind === "installed" && matcher === "Read" ? agyRead : matcher}`)).sort());
   for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher === agyRead ? "Read" : matcher || "*"]);
+});
+
+test("the Hooks list and Inspector never mark a pack hook as active in Antigravity for an event Antigravity lacks", async (t) => {
+  const { dir, requests, doc, button, until } = await setup(t, undefined, (dir) => ({
+    homes: { packdeck: path.join(dir, "packdeck"), claude: path.join(dir, "claude"), codex: path.join(dir, "codex"), gemini: path.join(dir, "gemini"), grok: path.join(dir, "grok"), skillRoots: [], userHome: dir },
+  }));
+  const write = (file: string, text: string) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, { mode: 0o755 }); };
+  const pack = path.join(dir, "guard");
+  const claude = path.join(dir, "claude", "settings.json");
+  const antigravity = path.join(dir, "gemini", "hooks.json");
+  write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
+  write(path.join(pack, "hooks", "hooks.json"), JSON.stringify({
+    hooks: {
+      PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "echo pre-ui" }] }],
+      UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo prompt-ui" }] }],
+    },
+  }));
+  write(antigravity, JSON.stringify({
+    hooks: {
+      PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "echo pre-ui" }] }],
+      UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo prompt-ui" }] }],
+    },
+  }));
+  requests["packdeck.add"]({ source: pack, folders: [] });
+  const packHooks = requests["packdeck.hooks.list"]({ sourceKind: "library" });
+  for (const { id, approvalHash } of packHooks) requests["packdeck.part.allow"]({ id, hash: approvalHash! });
+  const preHook = packHooks.find((item) => item.rawEvent === "PreToolUse")!;
+  const promptHook = packHooks.find((item) => item.rawEvent === "UserPromptSubmit")!;
+
+  doc.querySelector<HTMLButtonElement>('#nav [data-focus-key="nav:skills"]')!.click();
+  doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
+
+  const known = ["Duplicate load", "Duplicate, not loaded"];
+  const badges = (within: string) => [...doc.querySelectorAll(`${within} [data-slot="badge"]`)].map((badge) => badge.textContent!.trim()).filter((text) => known.includes(text));
+  const duplicateSection = () => [...doc.querySelectorAll(".inspector-drawer section")].find((item) => item.textContent!.includes("Duplicate / shadow status"));
+
+  button("Refresh").click();
+  await until("supported PreToolUse hook shows Duplicate, not loaded", () => badges(`.hook-card[data-hook-id="${preHook.id}"]`).includes("Duplicate, not loaded"));
+  assert.deepEqual(badges(`.hook-card[data-hook-id="${promptHook.id}"]`), []);
+
+  doc.querySelector<HTMLButtonElement>(`.hook-card[data-hook-id="${promptHook.id}"] [data-focus-key="hook-inspect:${promptHook.id}"]`)!.click();
+  await waitForDom(doc, "Inspector opens for UserPromptSubmit hook", () => doc.querySelector('[data-testid="hook-overview"]'));
+  assert.deepEqual(badges(".inspector-drawer"), []);
+  assert.ok(!duplicateSection(), "UserPromptSubmit Inspector should have no Duplicate / shadow status section");
+  button("Close inspector").click();
+  await waitForDom(doc, "Inspector closes", () => !doc.querySelector(".inspector-drawer"));
+
+  write(claude, JSON.stringify({
+    hooks: {
+      UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo prompt-ui" }] }],
+    },
+  }));
+  button("Refresh").click();
+  await until("UserPromptSubmit hook shows Duplicate, not loaded for Claude Code", () => badges(`.hook-card[data-hook-id="${promptHook.id}"]`).includes("Duplicate, not loaded"));
+  doc.querySelector<HTMLButtonElement>(`.hook-card[data-hook-id="${promptHook.id}"] [data-focus-key="hook-inspect:${promptHook.id}"]`)!.click();
+  await waitForDom(doc, "Inspector shows duplicate section for Claude Code", duplicateSection);
+  assert.deepEqual(badges(".inspector-drawer"), ["Duplicate, not loaded"]);
+  const detailText = duplicateSection()!.textContent!;
+  assert.match(detailText, /Not loaded in claude, grok, where the same hook is already active from claude/);
+  assert.doesNotMatch(detailText, /\b(?:antigravity|gemini)\b/);
+  button("Close inspector").click();
+  await waitForDom(doc, "Inspector closes after Claude check", () => !doc.querySelector(".inspector-drawer"));
 });

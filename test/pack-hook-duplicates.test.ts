@@ -871,6 +871,183 @@ test("Antigravity hook deduplication respects enabled: false groups and preserve
   assert.match(enabledOmissions[0].name, /^pretooluse:run_command:/);
 });
 
+// Intent: the Hooks list, the Inspector and packdeck hooks never say a pack's hook is already active in Antigravity
+// when its event is one Packdeck knows Antigravity does not have (docs/plugin-parts.md).
+// Rule: beside an active hook in Antigravity's settings with the same event, command and Antigravity matcher, an
+// approved pack hook is marked as a duplicate in Antigravity exactly when its event is one of Antigravity's four
+// events (PreToolUse, PostToolUse, SessionStart, Stop), and never for any event Antigravity lacks; other agents keep
+// matching the pack's event as before.
+test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as active in Antigravity exactly for Antigravity's four events and never for events Antigravity lacks (19 events, 3 Antigravity settings layouts, with and without a plugin copy and sibling agents)", (t) => {
+  const supported = new Set(["PreToolUse", "PostToolUse", "SessionStart", "Stop"]);
+  const codexSupported = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
+  const events: { event: string; snake: string; agyEvent?: string; matcher?: string; agyMatcher?: string }[] = [
+    { event: "PreToolUse", snake: "pre_tool_use", matcher: "Bash", agyMatcher: "run_command" },
+    { event: "PostToolUse", snake: "post_tool_use", matcher: "Read", agyMatcher: "view_file|read_file" },
+    { event: "SessionStart", snake: "session_start" },
+    { event: "Stop", snake: "stop" },
+    { event: "UserPromptSubmit", snake: "user_prompt_submit" },
+    { event: "SessionEnd", snake: "session_end" },
+    { event: "PreCompact", snake: "pre_compact" },
+    { event: "PostCompact", snake: "post_compact" },
+    { event: "SubagentStart", snake: "subagent_start" },
+    { event: "SubagentStop", snake: "subagent_stop" },
+    { event: "PermissionRequest", snake: "permission_request" },
+    { event: "Notification", snake: "notification" },
+    { event: "PostToolUseFailure", snake: "post_tool_use_failure" },
+    { event: "PreInvocation", snake: "pre_invocation" },
+    { event: "PostInvocation", snake: "post_invocation" },
+    // Display aliases for PreToolUse/PostToolUse whose raw event Packdeck rejects for Antigravity.
+    { event: "BeforeTool", snake: "before_tool" },
+    { event: "AfterTool", snake: "after_tool" },
+    // Case variant whose normalized event equals pretooluse while Packdeck rejects it for Antigravity.
+    { event: "Pretooluse", snake: "pre_tool_use", agyEvent: "PreToolUse" },
+    { event: "CustomEvent", snake: "custom_event" },
+  ];
+  const { home, homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+  add("guard", events.map(({ event, matcher }) => ({ event, ...(matcher ? { matcher } : {}), command: `echo evt-${event}` })));
+  allowAll();
+  profileOn();
+
+  const packByEvent = new Map<string, string>();
+  const eventById = new Map<string, string>();
+  for (const hook of list("library")) {
+    packByEvent.set(hook.rawEvent!, hook.id);
+    eventById.set(hook.id, hook.rawEvent!);
+  }
+  assert.equal(packByEvent.size, events.length);
+
+  // Independently confirm generated Antigravity hooks.json carries exactly the four supported events.
+  const writtenAgy = Object.keys(JSON.parse(fs.readFileSync(path.join(plugin, "hooks.json"), "utf8"))).map((id) => eventById.get(id)!).sort();
+  assert.deepEqual(writtenAgy, [...supported].sort());
+
+  const agyCopy = path.join(homes.gemini, "plugins", "pd-work");
+  const agyHooksFile = path.join(homes.gemini, "hooks.json");
+  const agyDirFile = path.join(homes.gemini, "hooks", "own.json");
+  const clearAgySettings = () => {
+    fs.rmSync(agyHooksFile, { force: true });
+    fs.rmSync(agyDirFile, { force: true });
+  };
+  const writeAgyLayout = (layout: "standard" | "named-group-snake" | "hooks-dir") => {
+    clearAgySettings();
+    if (layout === "named-group-snake") {
+      const group: Record<string, unknown> = { enabled: true };
+      for (const { event, snake, agyMatcher } of events) {
+        const list = (group[snake] ??= []) as unknown[];
+        list.push(
+          agyMatcher
+            ? { matcher: agyMatcher, hooks: [{ type: "command", command: `echo evt-${event}` }] }
+            : { type: "command", command: `echo evt-${event}` },
+        );
+      }
+      write(agyHooksFile, JSON.stringify({ "user-group": group }, null, 2));
+      return;
+    }
+    const entries: Record<string, unknown[]> = {};
+    for (const { event, agyEvent = event, agyMatcher } of events) {
+      (entries[agyEvent] ??= []).push({ ...(agyMatcher ? { matcher: agyMatcher } : {}), hooks: [{ type: "command", command: `echo evt-${event}` }] });
+    }
+    write(layout === "standard" ? agyHooksFile : agyDirFile, JSON.stringify({ hooks: entries }, null, 2));
+  };
+
+  let checked = 0;
+  for (const withCopy of [false, true]) {
+    fs.rmSync(agyCopy, { recursive: true, force: true });
+    if (withCopy) {
+      fs.cpSync(plugin, agyCopy, { recursive: true });
+      // Tamper the copy to also hold UserPromptSubmit under its pack id; it must still never pair in Antigravity.
+      const copyHooksPath = path.join(agyCopy, "hooks.json");
+      const copyHooks = JSON.parse(fs.readFileSync(copyHooksPath, "utf8")) as Record<string, unknown>;
+      copyHooks[packByEvent.get("UserPromptSubmit")!] = { UserPromptSubmit: [{ type: "command", command: "echo evt-UserPromptSubmit" }] };
+      write(copyHooksPath, JSON.stringify(copyHooks, null, 2));
+    }
+    for (const layout of ["standard", "named-group-snake", "hooks-dir"] as const) {
+      writeAgyLayout(layout);
+      const packs = list("library");
+      const installed = list("installed");
+      for (const { event } of events) {
+        const where = `${event}, ${layout}, ${withCopy ? "with" : "without"} Antigravity copy`;
+        const packHook = packs.find((item) => item.rawEvent === event)!;
+        const ownHook = installed.find((item) => item.command === `echo evt-${event}`)!;
+        assert.equal(ownHook.states[0].status, "on", `settings hook state: ${where}`);
+        if (supported.has(event)) {
+          const expectedStatus = withCopy ? "active-duplicate" : "inactive-duplicate";
+          assert.deepEqual(
+            [packHook.duplicateStatus.status, packHook.duplicateStatus.harnesses, packHook.duplicateStatus.hookIds],
+            [expectedStatus, ["antigravity"], [ownHook.id]],
+            `supported pack hook: ${where}`,
+          );
+          assert.deepEqual(
+            [ownHook.duplicateStatus.status, ownHook.duplicateStatus.harnesses],
+            withCopy ? ["active-duplicate", ["antigravity"]] : ["unique", undefined],
+            `supported settings hook: ${where}`,
+          );
+        } else {
+          assert.deepEqual(
+            [packHook.duplicateStatus.status, packHook.duplicateStatus.harnesses, packHook.duplicateStatus.hookIds],
+            ["unique", undefined, undefined],
+            `unsupported pack hook: ${where}`,
+          );
+          assert.deepEqual(
+            [ownHook.duplicateStatus.status, ownHook.duplicateStatus.harnesses],
+            ["unique", undefined],
+            `unsupported settings hook: ${where}`,
+          );
+        }
+        checked++;
+      }
+      if (!withCopy && layout === "standard") {
+        const cliEnv = { ...fileOnlyEnv(home), PATH: process.env.PATH };
+        const plain = spawnSync(process.execPath, [path.resolve("src/bin.js"), "hooks"], { cwd: home, env: cliEnv, encoding: "utf8" });
+        assert.equal(plain.status, 0, plain.stderr);
+        const lineOf = (id: string) => plain.stdout.split("\n").find((line) => line.startsWith(`${id}  `))!;
+        assert.match(lineOf(packByEvent.get("PreToolUse")!), /\binactive-duplicate\s*$/);
+        assert.doesNotMatch(lineOf(packByEvent.get("UserPromptSubmit")!), /\b(?:in)?active-duplicate\b/);
+      }
+    }
+  }
+
+  // With matching hooks also in Claude Code and Codex settings, those agents still match every event while
+  // Antigravity is included only for its four supported events. Check with profile Work already on (plugins hold the
+  // hooks), then after switching Work off (hooks unloaded).
+  fs.rmSync(agyCopy, { recursive: true, force: true });
+  writeAgyLayout("standard");
+  const otherSettings = declared(events.map(({ event, matcher }) => ({ event, ...(matcher ? { matcher } : {}), command: `echo evt-${event}` })));
+  write(path.join(homes.claude, "settings.json"), otherSettings);
+  write(path.join(homes.codex, "hooks.json"), otherSettings);
+  for (const profileEnabled of [true, false]) {
+    if (!profileEnabled) panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+    const packs = list("library");
+    const installed = list("installed");
+    for (const { event } of events) {
+      const where = `${event}, sibling agents, profile ${profileEnabled ? "on" : "off"}`;
+      const packHook = packs.find((item) => item.rawEvent === event)!;
+      const agyHook = installed.find((item) => item.rootId === "gemini" && item.command === `echo evt-${event}`)!;
+      const claudeHook = installed.find((item) => item.rootId === "claude" && item.command === `echo evt-${event}`)!;
+      const codexHook = installed.find((item) => item.rootId === "codex" && item.command === `echo evt-${event}`)!;
+      const isSupported = supported.has(event);
+      const expectedHookIds = isSupported
+        ? [claudeHook.id, codexHook.id, agyHook.id].sort()
+        : [claudeHook.id, codexHook.id].sort();
+      assert.deepEqual([...(packHook.duplicateStatus.hookIds ?? [])].sort(), expectedHookIds, `hookIds: ${where}`);
+      if (!profileEnabled) {
+        const expectedHarnesses = isSupported ? ["claude", "codex", "antigravity", "grok"] : ["claude", "codex", "grok"];
+        assert.equal(packHook.duplicateStatus.status, "inactive-duplicate", where);
+        assert.deepEqual(packHook.duplicateStatus.harnesses, expectedHarnesses, where);
+        if (!isSupported) {
+          assert.doesNotMatch(packHook.duplicateStatus.detail ?? "", /\b(?:antigravity|gemini)\b/);
+        }
+      } else {
+        const expectedHarnesses = codexSupported.has(event) ? ["claude", "codex", "grok"] : ["claude", "grok"];
+        assert.equal(packHook.duplicateStatus.status, "active-duplicate", where);
+        assert.deepEqual(packHook.duplicateStatus.harnesses, expectedHarnesses, where);
+        assert.doesNotMatch(packHook.duplicateStatus.detail ?? "", /\b(?:antigravity|gemini)\b/);
+      }
+      checked++;
+    }
+  }
+  assert.equal(checked, 2 * 3 * events.length + 2 * events.length);
+});
+
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
   for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder", "~", "$HOME"])]) {
     const { root, home, bin, homes, panel, add, allowAll, profileOn, held, list, reported } = open(t);
