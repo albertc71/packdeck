@@ -7,13 +7,15 @@ import { agentName } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
-import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, itemPanel, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
+import { installStandIns } from "./agent-env.ts";
+import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, itemPanel, openItem, openPart, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
 
 const DESKTOP = agentName("cursor");
 
 // The approved plan for a calmer app gives the intent of every test here: its new Home, its two-press first minute, and
 // its list of where each feature goes.
 
+installStandIns("echo");
 installStandIns("echo");
 
 function tree(dir: string): Record<string, string> {
@@ -412,9 +414,9 @@ test("a library skill switched off names the agent whose own installed plugin st
   requests["packdeck.profile.create"]({ name: "Daily" });
   requests["packdeck.profile.add"]({ name: "Daily", pack: added.id });
   requests["packdeck.profile.switch"]({ name: "Daily", enabled: true });
-  refresh();
-  nav("installed");
-  const card = () => doc.querySelector(`#app[aria-busy=false] .skill-card[data-skill-key="${added.id}:skills/plan-first"]`)!;
+  await refresh();
+  await nav("installed");
+  const card = () => doc.querySelector(`#app[aria-busy=false] [data-skill-key="${added.id}:skills/plan-first"]`)!;
   await waitForDom(doc, "the library skill's card", card);
   assert.doesNotMatch(card().textContent!, /kept on/);
   card().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
@@ -423,22 +425,23 @@ test("a library skill switched off names the agent whose own installed plugin st
   assert.equal(message(), "plan-first is off here, but Claude Code still has itUndo");
   assert.match(card().textContent!, /Claude kept on/);
   // Claude Code goes by skill name, so the switch also names the other pack's copy, which Claude Code has as much.
-  assert.match(doc.querySelector(`.skill-card[data-skill-key="${other.id}:plan-first"]`)!.textContent!, /Claude kept on/);
-  card().querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
-  await waitForDom(doc, "the skill's panel", () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector(".inspector-drawer"));
-  [...doc.querySelectorAll<HTMLButtonElement>(".inspector-drawer button")].find((node) => node.textContent?.trim() === "Agents & Security")!.click();
-  await waitForDom(doc, "why Claude Code keeps it", () => doc.querySelector(".inspector-switch-notes"));
-  assert.equal(doc.querySelector(".inspector-switch-notes")!.textContent, "Kept on for Claude: Claude's own plugin handbook@acme gives plan-first, and Packdeck switches an installed plugin only as a whole.");
-  const status = () => doc.querySelector(".inspector-override-status")!.textContent;
+  assert.match(doc.querySelector(`[data-skill-key="${other.id}:plan-first"]`)!.textContent!, /Claude kept on/);
+  const why = "Kept on: Claude's own plugin handbook@acme gives plan-first, and Packdeck switches an installed plugin only as a whole";
+  const panel = await openItem(doc, card());
+  assert.ok(panel.textContent!.includes(`Still on in Claude${why}.`), "the panel opens with who still has it, and why");
+  await openPart(doc, "agents");
+  const claudeLine = () => itemPanel(doc)?.querySelector('[data-agent-line="claude"]')?.textContent;
+  assert.ok(claudeLine()!.includes(why), "Claude Code's line says why it keeps it");
+  const status = () => itemPanel(doc)?.querySelector('[data-testid="switch-reason"]')?.textContent;
   assert.equal(status(), "Packdeck switched it off, but Claude still has plan-first");
   requests["packdeck.skill.switchMany"]({ items: [{ packId: added.id, name: "plan-first", enabled: true, harness: "grok" }] });
-  refresh();
+  await refresh();
   await waitForDom(doc, "the Grok Build terminal with the skill again", () => doc.querySelector("#app[aria-busy=false]") && status() !== "Packdeck switched it off, but Claude still has plan-first");
   assert.equal(status(), "Off for Codex, Antigravity, but Claude still has plan-first. Profiles decide for other agents.");
   // Turned off, the profile switches the installed plugin off with it.
   requests["packdeck.profile.switch"]({ name: "Daily", enabled: false });
-  refresh();
-  await waitForDom(doc, "no agent keeping it", () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector(".inspector-drawer") && !doc.querySelector(".inspector-switch-notes"));
+  await refresh();
+  await waitForDom(doc, "no agent keeping it", () => doc.querySelector("#app[aria-busy=false]") && claudeLine() && !claudeLine()!.includes("Kept on"));
   assert.doesNotMatch(card().textContent!, /kept on/);
 });
 
@@ -655,8 +658,8 @@ test("two different skills with one name are named as versions", async (t) => {
 // A clash row once said agents use only one of two hooks, which Claude Code 2.1.356, Codex 0.179.0 and the Grok Build
 // terminal 2.0.15 all run, so a person could leave a hook running twice. With two such packs, only Codex and the Grok Build
 // terminal used one tool server.
-test("a clash says what agents do with each kind of item, on Home and in the switch preview", async (t) => {
-  const { doc } = await clashing(t, "first-kit", "second-kit", ["first-kit", "second-kit"]);
+test("a clash says what agents do with each kind of item, on Home, in the skill's panel and in the switch preview", async (t) => {
+  const { doc, nav } = await clashing(t, "first-kit", "second-kit", ["first-kit", "second-kit"]);
   assert.deepEqual(clashRows(doc), [
     ["Two versions of tidy", "Daily and Review each have one. Agents load every one they get."],
     ["Two versions of hook pretooluse:Bash:echo hi", "Daily and Review each have one. Agents run every one they get."],
@@ -664,6 +667,10 @@ test("a clash says what agents do with each kind of item, on Home and in the swi
     ["Two versions of tool server notes", "Daily and Review each have one. Claude Code uses each different one. Codex and Grok Build terminal use only one."],
     ["Two versions of command ship", "Daily and Review each have one. Agents load every one they get."],
   ]);
+  await nav("installed");
+  const panel = await openItem(doc, doc.querySelector('[data-skill-key="first-kit:skills/tidy"]'));
+  assert.ok(panel.textContent!.includes("Two versions are onAgents load every one they get."), "the skill's panel");
+  await nav("profiles");
   profileSwitch(doc, "Review").click();
   await waitForDom(doc, "the preview", () => confirmButton(doc)?.disabled === false);
   assert.equal(doc.querySelector('[role="dialog"] p.text-warning-foreground')?.textContent, [
