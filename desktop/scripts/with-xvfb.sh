@@ -89,6 +89,8 @@ clean_up() {
     echo "Xvfb was still running 30 s after it was told to stop, so its folder, $dir, is left." >&2
     exit 1
   fi
+  # NFS keeps a removed file that is still open under another name, which would keep $dir from being removed.
+  exec 7<&-
   rm -rf "$dir"
 }
 trap clean_up EXIT

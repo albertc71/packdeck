@@ -172,13 +172,13 @@ if (mode === "probe") {
   const ends = {
     "command fails": "exit 7",
     "command dies from a signal": "kill -KILL $$",
-    "command leaves a process running": "sleep 60 </dev/null >/dev/null 2>&1 & echo $! >/tmp/left",
+    "command leaves a process running": "sleep 60 </dev/null >/dev/null 2>&1 &",
   };
   const command = `trap 'sleep 0.3; echo "command finished"; exit 0' HUP INT TERM
     echo "command ready"; until [ -e /tmp/go ]; do sleep 0.02; done; echo "command finished"; ${ends[how] ?? "exit 0"}`;
   const run = spawn("sh", [launcher, "sh", "-c", command], {
     detached: true, stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, SERVER: server, PATH: `${path.join(import.meta.dirname, "xvfb-stand-in")}:${process.env.PATH}` },
+    env: { ...process.env, NODE: process.execPath, SERVER: server, PATH: `${path.join(import.meta.dirname, "xvfb-stand-in")}:${process.env.PATH}` },
   });
   const events = [];
   const awaited = new Map();
@@ -195,48 +195,51 @@ if (mode === "probe") {
   }, 45_000);
   // The server and each of the launcher's helpers hold its output open, so this comes only once all of them have ended.
   const closed = once(run, "close");
-  await Promise.race([seen("command ready"), seen("server not armed yet"), exited]);
-  if (server === "gone early") {
-    fs.writeFileSync(path.join("/tmp", folders()[0], "tmp", "crash"), "");
-    await seen("server ended");
+  // A launcher that ended by itself leaves nothing to act on; its status and what it wrote then say what went wrong.
+  const started = await Promise.race([seen("command ready"), seen("server not armed yet"), exited.then(() => "ended")]) !== "ended";
+  if (started) {
+    if (server === "gone early") {
+      fs.writeFileSync(path.join("/tmp", folders()[0], "tmp", "crash"), "");
+      await seen("server ended");
+    }
+    const [, target, signal] = /^(group|launcher) gets (SIG\w+)$/.exec(how) ?? [];
+    if (signal) process.kill(target === "group" ? -run.pid : run.pid, signal);
+    if (server === "not armed yet") {
+      // The launcher's reader outlives a launcher that is killed by up to 30 s; a line in place of the display number ends it.
+      fs.writeSync(fs.openSync(path.join("/tmp", folders()[0], "ready"), "r+"), "\n");
+    } else if (signal === "SIGKILL") {
+      await seen(server === "deaf to the stop signal" ? "server told to stop" : "server ended");
+    }
+    // Someone who presses Ctrl-C again while the launcher waits for a slow server.
+    if (target === "group" && server === "deaf to the stop signal") {
+      await seen("server told to stop");
+      if (run.exitCode === null && run.signalCode === null) process.kill(-run.pid, signal);
+    }
+    // A command signalled with its group quits by itself.
+    if (target !== "group") fs.writeFileSync("/tmp/go", "");
   }
-  const [, target, signal] = /^(group|launcher) gets (SIG\w+)$/.exec(how) ?? [];
-  if (signal) process.kill(target === "group" ? -run.pid : run.pid, signal);
-  if (server === "not armed yet") {
-    // The launcher's reader outlives a launcher that is killed by up to 30 s; a line in place of the display number ends it.
-    fs.writeSync(fs.openSync(path.join("/tmp", folders()[0], "ready"), "r+"), "\n");
-  } else if (signal === "SIGKILL") {
-    await seen(server === "deaf to the stop signal" ? "server told to stop" : "server ended");
-  }
-  // Someone who presses Ctrl-C again while the launcher waits for a slow server.
-  if (target === "group" && server === "deaf to the stop signal") {
-    await seen("server told to stop");
-    process.kill(-run.pid, signal);
-  }
-  // A command signalled with its group quits by itself.
-  if (target !== "group") fs.writeFileSync("/tmp/go", "");
   const result = await exited;
   await closed;
-  if (fs.existsSync("/tmp/left")) process.kill(Number(fs.readFileSync("/tmp/left", "utf8")), "SIGKILL");
   console.log(JSON.stringify({ ...result, events, stderr }));
   process.exit(0);
 } else if (mode === "server") {
   // Stands in for Xvfb: the real one, beside a writer that adds files under the server's private /tmp until the server
-  // ends, as Mesa's threads do inside the real one. SERVER says how it ends. It writes for a while after it is told to stop
-  // when "slow to stop", until it is killed when "deaf to the stop signal", and until /tmp/crash exists when "gone early".
+  // ends, as Mesa's threads do inside the real one. SERVER says how it ends. It writes for 0.5 s after it is told to stop
+  // when "slow to stop", which leaves a busy computer time before the launcher's supervisor kills it at 5 s; until it is
+  // killed when "deaf to the stop signal"; and until /tmp/crash exists when "gone early".
   const { SERVER: how, PATH: search } = process.env;
   if (how === "never starts") process.exit(1);
   const say = (event) => fs.writeSync(1, `${event}\n`);
-  let told = false;
+  let told;
   process.on("SIGTERM", () => {
-    if (!told) say("server told to stop");
-    told = true;
+    if (told === undefined) say("server told to stop");
+    told ??= performance.now();
   });
   const real = spawn("Xvfb", rest, { stdio: [0, 1, 2, 3], env: { ...process.env, PATH: search.slice(search.indexOf(":") + 1) } });
   const ended = once(real, "exit");
   const cache = "/tmp/.cache/mesa_shader_cache";
   fs.mkdirSync(cache, { recursive: true });
-  for (let written = 0, late = 0; late < 2000; written++) {
+  for (let written = 0; how !== "slow to stop" || told === undefined || performance.now() - told < 500; written++) {
     try {
       fs.writeFileSync(path.join(cache, String(written % 1000)), "");
     } catch (error) {
@@ -247,8 +250,7 @@ if (mode === "probe") {
       real.kill("SIGKILL");
       break;
     }
-    if (told && how === "slow to stop") late++;
-    await new Promise((resolve) => { if (told && how === "deaf to the stop signal") setTimeout(resolve, 10); else setImmediate(resolve); });
+    await new Promise((resolve) => { if (told !== undefined && how === "deaf to the stop signal") setTimeout(resolve, 10); else setImmediate(resolve); });
   }
   await ended;
   say("server ended");

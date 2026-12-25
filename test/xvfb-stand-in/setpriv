@@ -3,6 +3,6 @@
 # signal only after the shell that was to be stopped with it has ended, which the kernel then no longer signals.
 if [ "$SERVER" = "not armed yet" ]; then
   echo "server not armed yet"
-  while [ -d "/proc/$PPID" ]; do sleep 0.02; done
+  while kill -0 "$PPID" 2>/dev/null; do sleep 0.02; done
 fi
 exec "$(PATH=${PATH#*:} command -v setpriv)" "$@"
