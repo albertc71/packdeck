@@ -2155,14 +2155,6 @@ export function buildProfileItems(
           if (seenHooks.has(hook.id)) continue;
           if (hook.inText || !approvedNow([...approvals], hook)) continue;
           seenHooks.add(hook.id);
-          const claudeResult = targetEntry(hook, "claude");
-          const entry = "reason" in claudeResult ? null : claudeResult;
-          const hookType = typeof entry?.entry.type === "string" ? entry.entry.type : hook.host ? "http" : "command";
-          const target = typeof entry?.entry.command === "string"
-            ? entry.entry.command
-            : typeof entry?.entry.url === "string"
-              ? entry.entry.url
-              : hook.command;
           // Direct executables sit in entryPoints at launch[0]; interpreter-launched pack scripts leave
           // entryPoints empty in src/plugin-parts.ts and place the script in named/support at launch[1].
           let scriptBytes: Buffer | null = null;
@@ -2182,33 +2174,68 @@ export function buildProfileItems(
             scriptArgs = scriptArgv.join(" ");
             scriptLauncher = normalizeLauncher([hook.program ?? hook.launch[0]]);
           }
-          const identity = comparableHookIdentity(
-            hook.event ?? "",
-            entry?.matcher ?? "",
-            hookType,
-            target,
-            null,
-            scriptBytes,
-            scriptArgs,
-            scriptArgv,
-            null,
-            scriptLauncher,
+          const addHookItem = (
+            id: string,
+            entry: { entry: Record<string, unknown>; matcher?: string } | null,
+            matcher: string,
+            targetHarnesses: HarnessId[],
+          ) => {
+            const hookType = typeof entry?.entry.type === "string" ? entry.entry.type : hook.host ? "http" : "command";
+            const target = typeof entry?.entry.command === "string"
+              ? entry.entry.command
+              : typeof entry?.entry.url === "string"
+                ? entry.entry.url
+                : hook.command;
+            const identity = comparableHookIdentity(
+              hook.event ?? "",
+              matcher,
+              hookType,
+              target,
+              null,
+              scriptBytes,
+              scriptArgs,
+              scriptArgv,
+              null,
+              scriptLauncher,
+            );
+            const normEvent = normalizeHookEvent(hook.event ?? "");
+            const normMatcher = matcher.trim();
+            const normTarget = target.trim();
+            items.push({
+              id,
+              kind: "hook",
+              name: `${normEvent}:${normMatcher || "*"}:${normTarget}`,
+              root: `profile:${slug}`,
+              sourceKind: "profile",
+              profileName: profile.name,
+              slug,
+              partId: hook.id,
+              path: path.join(parts.root, hook.config),
+              identity,
+              targetHarnesses,
+              hookMeta: { event: normEvent, matcher: normMatcher, hookType, target: normTarget },
+            });
+          };
+          const claudeResult = targetEntry(hook, "claude");
+          const claudeEntry = "reason" in claudeResult ? null : claudeResult;
+          addHookItem(
+            `profile:${slug}:hook:${hook.id}`,
+            claudeEntry,
+            claudeEntry?.matcher ?? "",
+            COPY_HARNESSES.filter((harness) => harness !== "antigravity"),
           );
-          const name = `${normalizeHookEvent(hook.event ?? "")}:${(entry?.matcher ?? "").trim() || "*"}:${target.trim()}`;
-          items.push({
-            id: `profile:${slug}:hook:${hook.id}`,
-            kind: "hook",
-            name,
-            root: `profile:${slug}`,
-            sourceKind: "profile",
-            profileName: profile.name,
-            slug,
-            partId: hook.id,
-            path: path.join(parts.root, hook.config),
-            identity,
-            targetHarnesses: [...COPY_HARNESSES],
-            hookMeta: { event: normalizeHookEvent(hook.event ?? ""), matcher: (entry?.matcher ?? "").trim(), hookType, target: target.trim() },
-          });
+          // Antigravity's hooks.json holds only what targetEntry writes there, with Antigravity's tool names and no
+          // matcher outside PreToolUse/PostToolUse, so hooks Antigravity leaves out never produce omissions.
+          const agyResult = targetEntry(hook, "antigravity");
+          if (!("reason" in agyResult)) {
+            const grouped = hook.event === "PreToolUse" || hook.event === "PostToolUse";
+            addHookItem(
+              `profile:${slug}:hook:antigravity:${hook.id}`,
+              agyResult,
+              grouped ? (agyResult.matcher ?? "") : "",
+              ["antigravity"],
+            );
+          }
         }
         for (const agent of parts.agents) {
           const agentName = readAgentNameFromBytes(agent.bytes, agent.name.replace(/\.md$/i, ""));
