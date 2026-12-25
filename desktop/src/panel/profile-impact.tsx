@@ -80,6 +80,7 @@ export function ProfileImpact() {
     >
       {/* In the preview, as it covers the notice line and the switch clears that line. */}
       {impact.notes?.length ? <Alert className="mt-3.5"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{impact.notes.join("\n")}</AlertDescription></Alert> : null}
+      {fresh?.note ? <Alert className="mt-3.5"><AlertDescription className="whitespace-pre-wrap [overflow-wrap:anywhere]">{fresh.note}</AlertDescription></Alert> : null}
       {clash.length ? <p className="mt-3 text-warning-foreground">{clash.map((item) => {
         const others = item.profiles.filter((name) => name !== impact.name)
         return `${nameList(others)} also ${others.length === 1 ? "has" : "have"} ${item.name}. Agents use only one.`
