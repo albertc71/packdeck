@@ -35,7 +35,7 @@ import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForI
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
-import { HARNESSES, absentAgents, blockedSettingsAgents, harnessReports, withPresentAgents } from "./harnesses.ts";
+import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
 import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
@@ -1025,7 +1025,7 @@ export function openEngine(options: EngineOptions) {
   // A system skill's folder never moves, so an agent that switches skills by moving folders always loads it, though its
   // state there is read-only.
   const isAsAsked = (item: InstalledSkillView, state: HarnessSkillState, enabled: boolean) => enabled
-    ? state.status === "on" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
+    ? state.status === "on" || state.status === "custom-external" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
     : state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined";
   const refusal = (state: HarnessSkillState | undefined, reason: string) =>
     state?.offAnyway ? new LinkedSkillKept(`${reason}. ${state.offAnyway}`) : new PackdeckError(reason);
@@ -2500,7 +2500,7 @@ export function openEngine(options: EngineOptions) {
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
       const report = switchLibrary(packs, (item) => item.name === name && libraryPackIds.has(item.packId),
         [...libraryPackIds].map((id) => ({ name, packId: id, enabled })));
-      if (enabled && !absentAgents(options.homes).has("grok") && !blockedSettingsAgents(options.homes).has("grok")) {
+      if (enabled && !absentAgents(options.homes).has("grok")) {
         const off = grokSkillsOff(options.home, options);
         if (off.some((entry) => !entry.packdeck && (entry.name === name || entry.name === skillLinkName(name)))) {
           report.effects.push(...notSwitched(name, [{ harness: "grok", status: "off-external", detail: "Disabled in ~/.grok/config.toml", canToggle: false }]));
