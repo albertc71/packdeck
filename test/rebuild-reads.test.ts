@@ -119,8 +119,9 @@ function rich(t: TestContext, { moved, signature, settings }: Layout) {
   if (moved) {
     put(path.join(packdeck, "plugins.json"), JSON.stringify({ version: 1, plugins: [{ id: "agent:infinitary-crew", enabled: true }, deepseek] }));
     for (const kind of ["skills", "hooks", "agents"]) put(path.join(home, ".deepseek", kind, "release-notes", "SKILL.md"), SKILL);
-    put(path.join(home, "own-skills", "release-notes", "SKILL.md"), SKILL);
-    put(path.join(packdeck, "settings.json"), JSON.stringify({ customSkillRoots: [path.join(home, "own-skills")] }));
+    const own = path.join(home, "work", "team", "own-skills");
+    put(path.join(own, "release-notes", "SKILL.md"), SKILL);
+    put(path.join(packdeck, "settings.json"), JSON.stringify({ customSkillRoots: [{ id: "own", path: own }] }));
   }
 
   const list = readsForWatchEnv(env);

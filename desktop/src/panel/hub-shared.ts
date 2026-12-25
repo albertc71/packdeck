@@ -644,10 +644,11 @@ export function followsSwitch(item: Pick<CatalogSkill, "isOn" | "canToggle" | "k
   return state.status === "off-packdeck" || state.status === "quarantined" || (!item.canToggle && state.status === "read-only")
 }
 
-// Whether a closed folder inside an installed skill's own folder, or linked from there, or a link in it to another skill
-// keeps it on for this agent, or for any without one: the agent is switched off only by moving the skill's folder.
-export const keptInPlace = (item: Pick<InstalledSkill, "states" | "unopenedInside">, harness?: HarnessId) =>
-  item.states.some((s) => (item.unopenedInside || s.offAnyway) && s.status === "on" && !s.canToggle && (!harness || s.harness === harness))
+// Whether a linked folder an installed skill lies in, a closed folder inside its own folder, or linked from there, or a
+// link in it to another skill keeps it on for this agent, or for any without one: the agent is switched off only by moving
+// the skill's folder.
+export const keptInPlace = (item: Pick<InstalledSkill, "states" | "unopenedInside" | "linkedParent">, harness?: HarnessId) =>
+  item.states.some((s) => (item.linkedParent || item.unopenedInside || s.offAnyway) && s.status === "on" && !s.canToggle && (!harness || s.harness === harness))
 
 // The state that says what switching this skill off does, when a link to another skill is all that keeps it on for this
 // agent, or for every one without it. The person sees that first; an agent whose own setting switches it needs no warning.

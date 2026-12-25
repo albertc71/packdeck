@@ -66,7 +66,7 @@ import {
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { couldNotRead, gateFrontMatter, lostWith, packParts, shownEntries, unlistedFolder, unreadFor, type ExecPart, type Inventory } from "./plugin-parts.ts";
-import { fingerprint, frontmatter, linkedInsideDetail, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
+import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
   commandLimit,
@@ -947,10 +947,10 @@ export function openEngine(options: EngineOptions) {
     if (missing.has(harness)) throw notFound(harness);
   };
   const noReader = (name: string) => new PackdeckError(`no agent Packdeck found on this computer reads ${name}, so there is nothing to switch`);
-  // Why a skill's own folder stays in place, when a closed folder inside it is what stops one of these agents' switch.
-  // The same goes for a link in it that leads to another skill.
+  // Why a skill's own folder stays in place, when what stops one of these agents' switch is a linked folder it lies in, a
+  // closed folder inside it or a link in it that leads to another skill.
   const heldBy = (item: InstalledSkillView, states = item.states) => {
-    const detail = unopenedInsideDetail(item) ?? linkedInsideDetail(item);
+    const detail = linkedParentDetail(item) ?? unopenedInsideDetail(item) ?? linkedInsideDetail(item);
     return detail && states.some((state) => !state.canToggle && state.detail === detail) ? detail : undefined;
   };
   // A system skill's folder never moves, so an agent that switches skills by moving folders always loads it, though its
@@ -971,7 +971,7 @@ export function openEngine(options: EngineOptions) {
   // every skill passes it.
   const switchable = (state: HarnessSkillState, enabled: boolean, anyway = false) => state.canToggle || (anyway && !enabled && Boolean(state.offAnyway));
   // One line for each skill a switch of several leaves out because its file could not be read, or leaves on for an agent
-  // because its folder holds one that could not be opened or links to another skill.
+  // because its folder lies in a linked one, holds one that could not be opened or links to another skill.
   const leftOut = (asked: Array<{ item: InstalledSkillView; states?: HarnessSkillState[] }>, enabled: boolean) => [...new Set(asked.flatMap(({ item, states }) => {
     const detail = item.unreadable ? unreadableDetail(item) : enabled ? undefined : heldBy(item, states);
     return detail ? [`${detail}.`] : [];

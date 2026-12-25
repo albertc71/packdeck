@@ -85,6 +85,8 @@ export function rebuildReads(
     ...checked.map((folder) => ({ path: folder, why: "only checked to be a plain folder, and nothing in it is shown" })),
     ...[...new Set(homeFolders)].map((home) => ({ path: home, why: "an agent whose folder is missing is found at the next refresh; following it would take in the person's whole home folder", itself: true as const })),
     ...[...new Set([...homeFolders, path.join(at.claude, "hooks"), ...homes.skillRoots.filter((root) => !root.custom).map((root) => path.dirname(root.path))])].map((home) => ({ path: path.join(home, "skills"), why: "looked up by name only to learn whether the folder it is in can be opened", itself: true as const })),
+    // The top folder of a disk is left out: it is never a link, so no refresh looks at it.
+    ...[...new Set(homes.skillRoots.filter((root) => root.custom).map((root) => path.dirname(root.path)))].filter((folder) => folder !== path.dirname(folder)).map((folder) => ({ path: folder, why: "only looked at to learn whether a skills folder the person added lies in a linked folder", itself: true as const })),
     ...searchPath.map((folder) => ({ path: folder, why: "a program a hook starts by name is only located, to tell equal hooks apart" })),
     ...programFolders.map((folder) => ({ path: folder, why: "only its links are resolved, to tell equal hooks apart", itself: true as const })),
     { path: path.join(homes.packdeck, ".plugin-write.json"), why: "the journal of a write that is still running" },

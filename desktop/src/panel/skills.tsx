@@ -429,8 +429,8 @@ function BatchToolbar({
   const restoreTargets = activeHarness ? [] : selectedItems
     .filter((item) => item.installed && !item.system && restorable(item))
     .map((item) => ({ packId: item.packId, relativePath: item.installed!.relativePath }))
-  // Nothing switches these; they are sent along so the report names each one it left out. A skill that a closed folder or
-  // a link to another skill keeps in place is named by Disable alone, since Enable moves nothing.
+  // Nothing switches these; they are sent along so the report names each one it left out. A skill that a linked or closed
+  // folder or a link to another skill keeps in place is named by Disable alone, since Enable moves nothing.
   const leftOutTargets = selectedItems
     .filter((item) => item.installed && !item.system && !installedItems.includes(item) && (keptInPlace(item.installed, activeHarness) ||
       (item.installed.unreadable && item.states.some((s) => !activeHarness || s.harness === activeHarness))))
