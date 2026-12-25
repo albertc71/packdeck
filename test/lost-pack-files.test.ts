@@ -4,19 +4,23 @@
 // a link in the library, and one engine serves both the packdeck command and the desktop app.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { builtinPackFiles, PACKDECK_TOOLS_ID } from "../src/builtin-packs.ts";
+import { codeViews } from "../src/code-views.ts";
 import { openEngine } from "../src/engine.ts";
-import type { NetworkOptions } from "../src/net-guard.ts";
+import type { ImportDraft } from "../src/import-draft.ts";
+import type { NetworkOptions, ResolvedAddress, TransportResponse } from "../src/net-guard.ts";
 import { defaultHomes, libraryRoot, packDir, packFilesRoot } from "../src/paths.ts";
 import { recoverPluginWrites } from "../src/plugin-writes.ts";
 import { loadPacks, PackdeckError } from "../src/store.ts";
+import { codePackage, guest, standInWorker } from "./code-fixtures.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
-import { answer, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository } from "./local-git.ts";
+import { answer, gitArchive, githubAddress, githubCertificate, plainRepository, refList, runGit, serveRepository, stubNetwork } from "./local-git.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { canLinkFiles, contents, redirector } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -389,7 +393,7 @@ test("GitHub packs restore lost files across branches, pinned commits, subpaths 
     const pinned = engine.add(`https://github.com/example/skills/tree/${firstSha}/skills/pdf`);
     const pinnedFiles = packFilesRoot(homes.packdeck, pinned.id);
     fs.rmSync(pinnedFiles, { recursive: true });
-    assert.throws(() => engine.add(`https://github.com/example/skills/tree/${defaultBranch}/skills/pdf`), new RegExp(`branch ${firstSha}.*branch ${defaultBranch}`));
+    assert.throws(() => engine.add(`https://github.com/example/skills/tree/${defaultBranch}/skills/pdf`), new RegExp(`commit ${firstSha}.*branch ${defaultBranch}`));
     engine.add(`https://github.com/example/skills/tree/${firstSha}/skills/pdf`);
     assert.match(fs.readFileSync(path.join(pinnedFiles, "skills", "pdf", "SKILL.md"), "utf8"), /First commit pdf/);
 
@@ -949,4 +953,345 @@ test("packdeck CLI restores lost files from the same folder and refuses differen
   assert.match(partial.stderr, /missing files for api-design.*did not overwrite/i);
   assert.equal(fs.existsSync(path.join(files, "skills", "api-design")), false);
   assert.equal(fs.existsSync(path.join(files, "skills", "commit-messages", "SKILL.md")), true);
+});
+
+// Intent: a Git tag and a same-named branch do not stand in for each other; Packdeck records whether a Git
+// pack came from a branch, tag or commit, lets a qualified tag link restore past a same-named branch, and
+// refuses older records without refKind when both a branch and a tag share that name.
+test("Git tag and branch names are tracked distinctly, qualified tags restore past same-named branches, and ambiguous legacy records are refused", async (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "packdeck-git-refkind-"));
+  const repo = plainRepository(root);
+  const defaultBranch = runGit(repo, ["branch", "--show-current"]);
+  writeSkill(path.join(repo, "skills", "pdf"), "pdf", "Tag v1 pdf.");
+  writeSkill(path.join(repo, "skills", "tdd"), "tdd", "Tag v1 tdd.");
+  fs.mkdirSync(path.join(repo, ".claude-plugin"), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".claude-plugin", "marketplace.json"), JSON.stringify({
+    name: "example-catalog",
+    plugins: [{ name: "tools", description: "Tools plugin", source: "./plugins/tools" }],
+  }, null, 2));
+  writeSkill(path.join(repo, "plugins", "tools", "skills", "catalog-pdf"), "catalog-pdf", "Catalog tag v1 pdf.");
+  runGit(repo, ["add", "."]);
+  runGit(repo, ["commit", "-qm", "Tag v1 baseline"]);
+  const tagCommit = runGit(repo, ["rev-parse", "HEAD"]);
+  runGit(repo, ["tag", "v1"]);
+
+  // Advance default branch and create a dedicated "release" branch (later given a same-named tag at tagCommit).
+  writeSkill(path.join(repo, "skills", "pdf"), "pdf", "Default branch pdf.");
+  runGit(repo, ["commit", "-qam", "Advance default branch"]);
+  runGit(repo, ["checkout", "-qb", "release"]);
+  writeSkill(path.join(repo, "skills", "pdf"), "pdf", "Release branch pdf.");
+  runGit(repo, ["commit", "-qam", "Release branch commit"]);
+  runGit(repo, ["checkout", "-q", defaultBranch]);
+
+  const transport = localGitTransport(repo);
+  const gitEnv = {
+    GIT_ALLOW_PROTOCOL: transport.protocol,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `url.${transport.url}.insteadOf`,
+    GIT_CONFIG_VALUE_0: "https://github.com/example/skills.git",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  for (const [key, value] of Object.entries(gitEnv)) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+
+  const server = await serveRepository(repo, { sent: 0 });
+  try {
+    const network: NetworkOptions = {
+      lookup: async () => [githubAddress],
+      connect: (_address, _port, servername) => tls.connect({ host: "127.0.0.1", port: server.port, servername, ca: githubCertificate().cert }),
+      transport: async (url) => answer(url.href === refList ? 200 : 404),
+    };
+
+    const makeEngine = (name: string) => {
+      const dir = path.join(root, name);
+      const homes = defaultHomes(dir);
+      for (const h of [homes.packdeck, homes.claude, homes.codex]) fs.mkdirSync(h, { recursive: true });
+      return { homes, engine: openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false, network }) };
+    };
+
+    const importAndConfirm = async (eng: ReturnType<typeof openEngine>, source: string, entry?: string) => {
+      const draft = await eng.stageImport(source, undefined, entry) as ImportDraft;
+      eng.validateDraft(draft.id, { selection: draft.choices.map((c) => c.code) });
+      return eng.confirmDraft(draft.id);
+    };
+
+    const desktopTag = makeEngine("desktop-tag");
+    const desktopMarket = makeEngine("desktop-market");
+    const desktopBranch = makeEngine("desktop-branch");
+    const cliTag = makeEngine("cli-tag");
+    const cliBranch = makeEngine("cli-branch");
+    const legacyDesktop = makeEngine("legacy-desktop");
+    const legacyCli = makeEngine("legacy-cli");
+
+    // 1. Before any branch "v1" exists, save from tag v1 across desktop, marketplace git, CLI, and legacy copies.
+    const dtPack = await importAndConfirm(desktopTag.engine, "https://github.com/example/skills/tree/v1");
+    assert.equal(dtPack.branch, "v1");
+    assert.equal(dtPack.refKind, "tag");
+
+    const dmPack = await importAndConfirm(desktopMarket.engine, "https://github.com/example/skills/blob/v1/.claude-plugin/marketplace.json", "tools");
+    assert.equal(dmPack.branch, "v1");
+    assert.equal(dmPack.refKind, "tag");
+
+    const dbPack = await importAndConfirm(desktopBranch.engine, "https://github.com/example/skills/tree/release");
+    assert.equal(dbPack.branch, "release");
+    assert.equal(dbPack.refKind, "branch");
+
+    const ldtPack = await importAndConfirm(legacyDesktop.engine, "https://github.com/example/skills/tree/v1");
+    // Simulate a pre-refKind legacy pack.json on disk.
+    const stripRefKind = (home: string, id: string) => {
+      const recordFile = path.join(packDir(home, id), "pack.json");
+      const parsed = JSON.parse(fs.readFileSync(recordFile, "utf8")) as Record<string, unknown>;
+      delete parsed.refKind;
+      fs.writeFileSync(recordFile, JSON.stringify(parsed, null, 2) + "\n");
+    };
+    stripRefKind(legacyDesktop.homes.packdeck, ldtPack.id);
+
+    const ctPack = cliTag.engine.add("https://github.com/example/skills/tree/v1");
+    assert.equal(ctPack.branch, "v1");
+    assert.equal(ctPack.refKind, "tag");
+
+    const cbPack = cliBranch.engine.add("https://github.com/example/skills/tree/release");
+    assert.equal(cbPack.branch, "release");
+    assert.equal(cbPack.refKind, "branch");
+
+    const lctPack = legacyCli.engine.add("https://github.com/example/skills/tree/v1");
+    stripRefKind(legacyCli.homes.packdeck, lctPack.id);
+
+    // Delete files/ from every saved pack while keeping pack.json.
+    for (const [home, id] of [
+      [desktopTag.homes.packdeck, dtPack.id],
+      [desktopMarket.homes.packdeck, dmPack.id],
+      [desktopBranch.homes.packdeck, dbPack.id],
+      [cliTag.homes.packdeck, ctPack.id],
+      [cliBranch.homes.packdeck, cbPack.id],
+      [legacyDesktop.homes.packdeck, ldtPack.id],
+      [legacyCli.homes.packdeck, lctPack.id],
+    ] as const) {
+      fs.rmSync(packFilesRoot(home, id), { recursive: true });
+    }
+
+    // 2. Create a branch named "v1" at a DIFFERENT commit, and a tag named "release" at tagCommit.
+    runGit(repo, ["checkout", "-qb", "v1"]);
+    writeSkill(path.join(repo, "skills", "pdf"), "pdf", "Branch v1 pdf (DIFFERENT BYTES).");
+    writeSkill(path.join(repo, "plugins", "tools", "skills", "catalog-pdf"), "catalog-pdf", "Catalog branch v1 pdf (DIFFERENT BYTES).");
+    runGit(repo, ["commit", "-qam", "Diverging branch named v1"]);
+    runGit(repo, ["checkout", "-q", defaultBranch]);
+    runGit(repo, ["tag", "release", tagCommit]);
+
+    // 3. Desktop tag pack: unqualified v1, @v1 and refs/heads/v1 all resolve to branch v1 and must be refused;
+    //    qualified refs/tags/v1 restores the tag's original bytes.
+    await assert.rejects(desktopTag.engine.stageImport("https://github.com/example/skills/tree/v1"), /tag v1.*resolves to branch v1/);
+    await assert.rejects(desktopTag.engine.stageImport("example/skills@v1"), /tag v1.*resolves to branch v1/);
+    await assert.rejects(desktopTag.engine.stageImport("https://github.com/example/skills/tree/refs/heads/v1"), /tag v1.*resolves to branch v1/);
+    assert.equal(fs.existsSync(packFilesRoot(desktopTag.homes.packdeck, dtPack.id)), false);
+
+    const restoredDesktopTag = await importAndConfirm(desktopTag.engine, "https://github.com/example/skills/tree/refs/tags/v1");
+    assert.equal(restoredDesktopTag.refKind, "tag");
+    assert.match(fs.readFileSync(path.join(packFilesRoot(desktopTag.homes.packdeck, dtPack.id), "skills", "pdf", "SKILL.md"), "utf8"), /Tag v1 pdf\./);
+
+    // 4. GitHub marketplace entry saved from tag v1 refuses unqualified blob/v1 (now branch v1) and restores from blob/refs/tags/v1.
+    await assert.rejects(
+      desktopMarket.engine.stageImport("https://github.com/example/skills/blob/v1/.claude-plugin/marketplace.json", undefined, "tools"),
+      /tag v1.*resolves to branch v1/,
+    );
+    assert.equal(fs.existsSync(packFilesRoot(desktopMarket.homes.packdeck, dmPack.id)), false);
+    const restoredMarket = await importAndConfirm(desktopMarket.engine, "https://github.com/example/skills/blob/refs/tags/v1/.claude-plugin/marketplace.json", "tools");
+    assert.equal(restoredMarket.refKind, "tag");
+    assert.match(fs.readFileSync(path.join(packFilesRoot(desktopMarket.homes.packdeck, dmPack.id), "plugins", "tools", "skills", "catalog-pdf", "SKILL.md"), "utf8"), /Catalog tag v1 pdf\./);
+
+    // 5. Desktop branch pack "release": refuses qualified refs/tags/release and restores from branch release.
+    await assert.rejects(desktopBranch.engine.stageImport("https://github.com/example/skills/tree/refs/tags/release"), /branch release.*resolves to tag release/);
+    const restoredBranch = await importAndConfirm(desktopBranch.engine, "https://github.com/example/skills/tree/release");
+    assert.equal(restoredBranch.refKind, "branch");
+    assert.match(fs.readFileSync(path.join(packFilesRoot(desktopBranch.homes.packdeck, dbPack.id), "skills", "pdf", "SKILL.md"), "utf8"), /Release branch pdf\./);
+
+    // 6. CLI tag pack: refuses unqualified tree/v1 (now branch v1) and restores exact tag bytes from tree/refs/tags/v1.
+    //    CLI branch pack "release": refuses qualified refs/tags/release and restores branch release cleanly even with tag release present.
+    assert.throws(() => cliTag.engine.add("https://github.com/example/skills/tree/v1"), /tag v1.*resolves to branch v1/);
+    assert.equal(fs.existsSync(packFilesRoot(cliTag.homes.packdeck, ctPack.id)), false);
+    const restoredCliTag = cliTag.engine.add("https://github.com/example/skills/tree/refs/tags/v1");
+    assert.equal(restoredCliTag.refKind, "tag");
+    assert.match(fs.readFileSync(path.join(packFilesRoot(cliTag.homes.packdeck, ctPack.id), "skills", "pdf", "SKILL.md"), "utf8"), /Tag v1 pdf\./);
+
+    assert.throws(() => cliBranch.engine.add("https://github.com/example/skills/tree/refs/tags/release"), /branch release.*resolves to tag release/);
+    const restoredCliBranch = cliBranch.engine.add("https://github.com/example/skills/tree/release");
+    assert.equal(restoredCliBranch.branch, "release");
+    assert.equal(restoredCliBranch.refKind, "branch");
+    assert.match(fs.readFileSync(path.join(packFilesRoot(cliBranch.homes.packdeck, cbPack.id), "skills", "pdf", "SKILL.md"), "utf8"), /Release branch pdf\./);
+
+    // 7. Legacy records without refKind refuse both unqualified and qualified links while both branch and tag v1 exist.
+    await assert.rejects(legacyDesktop.engine.stageImport("https://github.com/example/skills/tree/v1"), /both a branch and a tag named v1.*does not say which one/);
+    await assert.rejects(legacyDesktop.engine.stageImport("https://github.com/example/skills/tree/refs/tags/v1"), /both a branch and a tag named v1.*does not say which one/);
+    assert.throws(() => legacyCli.engine.add("https://github.com/example/skills/tree/v1"), /both a branch and a tag named v1.*does not say which one/);
+    assert.throws(() => legacyCli.engine.add("https://github.com/example/skills/tree/refs/tags/v1"), /both a branch and a tag named v1.*does not say which one/);
+
+    // Removing the colliding branch makes v1 unambiguous again; restoring upgrades the legacy record with refKind: "tag".
+    runGit(repo, ["branch", "-D", "v1"]);
+    const upgradedDesktop = await importAndConfirm(legacyDesktop.engine, "https://github.com/example/skills/tree/v1");
+    assert.equal(upgradedDesktop.refKind, "tag");
+    const upgradedCli = legacyCli.engine.add("https://github.com/example/skills/tree/v1");
+    assert.equal(upgradedCli.refKind, "tag");
+  } finally {
+    await server.close();
+  }
+});
+
+// Intent: all specialized import sources (archives, direct SKILL.md links, well-known indexes, marketplace
+// catalog entries and source parsers) restore lost files through the single recovery path and refuse mismatched
+// URLs, pins, entries, parsers or dropped skills.
+test("specialized import sources restore lost files through the unified recovery path and refuse mismatches", async (t) => {
+  const root = fs.realpathSync(scratchFolder(t, "packdeck-specialized-recovery-"));
+  const sha = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+  // Build two archives (one full, one missing a recorded skill) from real Git trees.
+  const fullRepo = plainRepository(path.join(root, "repo-full"));
+  writeSkill(path.join(fullRepo, "skills", "alpha"), "alpha", "Alpha archive skill.");
+  writeSkill(path.join(fullRepo, "skills", "beta"), "beta", "Beta archive skill.");
+  runGit(fullRepo, ["add", "."]);
+  runGit(fullRepo, ["commit", "-qm", "Full archive skills"]);
+  const fullZip = gitArchive(fullRepo, "zip");
+  const fullZipSha = sha(fullZip);
+
+  const shrunkRepo = plainRepository(path.join(root, "repo-shrunk"));
+  writeSkill(path.join(shrunkRepo, "skills", "alpha"), "alpha", "Alpha archive skill.");
+  runGit(shrunkRepo, ["add", "."]);
+  runGit(shrunkRepo, ["commit", "-qm", "Shrunk archive without beta"]);
+  const shrunkZip = gitArchive(shrunkRepo, "zip");
+
+  const skillMdV1 = Buffer.from(skillText("brand-guide", "Original direct skill."));
+  const skillMdV2 = Buffer.from(skillText("brand-guide", "Restored direct skill."));
+  const skillMdRenamed = Buffer.from(skillText("other-name", "Renamed direct skill."));
+
+  const alphaMd = Buffer.from(skillText("alpha", "Well-known alpha."));
+  const betaMd = Buffer.from(skillText("beta", "Well-known beta."));
+  const makeIndex = (includeBeta: boolean) => Buffer.from(JSON.stringify({
+    skills: [
+      { name: "alpha", type: "skill-md", url: "/skills/alpha/SKILL.md", digest: `sha256:${sha(alphaMd)}` },
+      ...(includeBeta ? [{ name: "beta", type: "skill-md", url: "/skills/beta/SKILL.md", digest: `sha256:${sha(betaMd)}` }] : []),
+    ],
+  }));
+
+  const archiveUrl = "https://files.example.org/bundles/team.zip";
+  const pinnedArchiveUrl = `${archiveUrl}#sha256=${fullZipSha}`;
+  const unpinnedArchiveUrl = "https://files.example.org/bundles/rolling.zip";
+  const directSkillUrl = "https://files.example.org/team/brand/SKILL.md";
+  const wellKnownUrl = "https://index.example.org/.well-known/agent-skills/index.json";
+  const catalogUrl = "https://catalog.example.org/marketplace.json";
+  const catalogArchiveUrl = "https://catalog.example.org/packs/tools.zip";
+  const parserHost = "parser.example.org";
+  const parserArchiveUrl = `https://${parserHost}/skills.zip`;
+  const parserLink = "https://links.example.net/skills/team";
+
+  const pages: Record<string, { status?: number; body?: Buffer | string; headers?: Record<string, string> }> = {
+    [archiveUrl]: { body: fullZip },
+    [unpinnedArchiveUrl]: { body: fullZip },
+    [directSkillUrl]: { body: skillMdV1 },
+    [wellKnownUrl]: { body: makeIndex(true) },
+    "https://index.example.org/skills/alpha/SKILL.md": { body: alphaMd },
+    "https://index.example.org/skills/beta/SKILL.md": { body: betaMd },
+    [catalogUrl]: {
+      body: JSON.stringify({
+        name: "remote-catalog",
+        plugins: [
+          { name: "tools-a", description: "Entry A", source: { source: "archive", url: catalogArchiveUrl, sha256: fullZipSha } },
+          { name: "tools-b", description: "Entry B", source: { source: "archive", url: catalogArchiveUrl, sha256: fullZipSha } },
+        ],
+      }),
+    },
+    [catalogArchiveUrl]: { body: fullZip },
+    [parserArchiveUrl]: { body: fullZip },
+  };
+
+  const homes = defaultHomes(path.join(root, "home"));
+  for (const h of [homes.packdeck, homes.claude, homes.codex]) fs.mkdirSync(h, { recursive: true });
+  const stand = standInWorker();
+  const network: NetworkOptions = {
+    lookup: async () => [{ address: "93.184.216.34", family: 4 } as ResolvedAddress],
+    transport: async (url): Promise<TransportResponse> => {
+      const page = pages[url.href];
+      return page ? answer(page.status ?? 200, page.body ?? "", page.headers ?? {}) : answer(404);
+    },
+    connect: () => assert.fail("specialized link test makes no Git connection"),
+  };
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false, network, worker: stand.worker });
+
+  const confirm = async (source: string, entry?: string, parser?: { parser: string; destination: string }) => {
+    const draft = await engine.stageImport(source, undefined, entry, parser) as ImportDraft;
+    engine.validateDraft(draft.id, { selection: draft.choices.map((c) => c.code) });
+    return engine.confirmDraft(draft.id);
+  };
+
+  // 1. Pinned archive restores from exact same URL+#sha256, refuses unpinned or different pin, and publishes in an active profile.
+  const archPack = await confirm(pinnedArchiveUrl);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", archPack.id);
+  engine.on("Daily");
+  const archFiles = packFilesRoot(homes.packdeck, archPack.id);
+  fs.rmSync(archFiles, { recursive: true });
+
+  await assert.rejects(engine.stageImport(archiveUrl), /different source/i);
+  await assert.rejects(engine.stageImport(`${archiveUrl}#sha256=${"0".repeat(64)}`), /different source/i);
+  await confirm(pinnedArchiveUrl);
+  const { effects } = engine.on("Daily");
+  assert.deepEqual(effects.filter((line) => line.includes(": left out ")), []);
+  assert.equal(fs.existsSync(path.join(archFiles, "skills", "beta", "SKILL.md")), true);
+
+  // Unpinned archive refuses if server drops a recorded skill.
+  const rollPack = await confirm(unpinnedArchiveUrl);
+  fs.rmSync(packFilesRoot(homes.packdeck, rollPack.id), { recursive: true });
+  pages[unpinnedArchiveUrl] = { body: shrunkZip };
+  await assert.rejects(engine.stageImport(unpinnedArchiveUrl), /no longer has beta in its recorded folder/);
+  pages[unpinnedArchiveUrl] = { body: fullZip };
+  await confirm(unpinnedArchiveUrl);
+
+  // 2. Direct SKILL.md link restores updated bytes for same recorded skill name and refuses if skill was renamed.
+  const directPack = await confirm(directSkillUrl);
+  const directFiles = packFilesRoot(homes.packdeck, directPack.id);
+  fs.rmSync(directFiles, { recursive: true });
+  pages[directSkillUrl] = { body: skillMdRenamed };
+  await assert.rejects(engine.stageImport(directSkillUrl), /no longer has brand-guide in its recorded folder/);
+  pages[directSkillUrl] = { body: skillMdV2 };
+  await confirm(directSkillUrl);
+  assert.match(fs.readFileSync(path.join(directFiles, "brand-guide", "SKILL.md"), "utf8"), /Restored direct skill\./);
+
+  // 3. Well-known index refuses filtered #@alpha URL and dropped skill beta, and restores full index cleanly.
+  const wkPack = await confirm(wellKnownUrl);
+  const wkFiles = packFilesRoot(homes.packdeck, wkPack.id);
+  fs.rmSync(wkFiles, { recursive: true });
+  await assert.rejects(engine.stageImport(`${wellKnownUrl}#@alpha`), /different source/i);
+  pages[wellKnownUrl] = { body: makeIndex(false) };
+  await assert.rejects(engine.stageImport(wellKnownUrl), /no longer has beta in its recorded folder/);
+  pages[wellKnownUrl] = { body: makeIndex(true) };
+  await confirm(wellKnownUrl);
+  assert.equal(fs.existsSync(path.join(wkFiles, "beta", "SKILL.md")), true);
+
+  // 4. Marketplace catalog entry refuses a different entry name or direct archive URL without --entry, and restores same entry.
+  const catPack = await confirm(catalogUrl, "tools-a");
+  const catFiles = packFilesRoot(homes.packdeck, catPack.id);
+  fs.rmSync(catFiles, { recursive: true });
+  await assert.rejects(engine.stageImport(catalogUrl, undefined, "tools-b"), /different source/i);
+  await assert.rejects(engine.stageImport(`${catalogArchiveUrl}#sha256=${fullZipSha}`), /different source/i);
+  await confirm(catalogUrl, "tools-a");
+  assert.equal(fs.existsSync(path.join(catFiles, "skills", "alpha", "SKILL.md")), true);
+
+  // 5. Source parser restores through the parser (refresh.kind === "parser") and refuses direct non-parser import of the archive.
+  const plugins = codeViews(homes.packdeck);
+  const parserId = "code:catalog";
+  const pkgDir = codePackage(root, parserId, "source", parserHost, guest(JSON.stringify({ source: parserArchiveUrl, pin: fullZipSha })));
+  plugins.add(pkgDir);
+  plugins.review(parserId).apply();
+  const shown = await engine.sourceChoice(parserLink, parserId);
+  const parserPack = await confirm(parserLink, undefined, { parser: parserId, destination: shown.destination });
+  assert.equal(parserPack.refresh?.kind, "parser");
+  const parserFiles = packFilesRoot(homes.packdeck, parserPack.id);
+  fs.rmSync(parserFiles, { recursive: true });
+
+  await assert.rejects(engine.stageImport(`${parserArchiveUrl}#sha256=${fullZipSha}`), /different source/i);
+  const restoredParser = await confirm(parserLink, undefined, { parser: parserId, destination: shown.destination });
+  assert.equal(restoredParser.refresh?.kind, "parser");
+  assert.equal(fs.existsSync(path.join(parserFiles, "skills", "alpha", "SKILL.md")), true);
 });

@@ -3,7 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { packDir } from "./paths.ts";
 import { removeTree } from "./remove-tree.ts";
-import { bindLostCopySlot, checkPackSlot, copyFilesProblem, describePack, ensureHome, inspectCopyFiles, loadPacks, PackdeckError, replacePackDirectory, type PackSlotBinding } from "./store.ts";
+import { bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, type PackSlotBinding } from "./pack-recovery.ts";
+import { checkPackSlot, describePack, ensureHome, loadPacks, PackdeckError } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -196,13 +197,7 @@ export function addBuiltinPack(home: string, id: string): PackRecord & { updated
     };
     atomicWrite(path.join(temporary, "pack.json"), JSON.stringify(pack, null, 2) + "\n");
     if (restoreBinding) {
-      // Re-check after staging so a copy repaired concurrently is never overwritten, and swap through the
-      // recoverable write journal bound to the inspected slot.
-      const latest = loadPacks(home).find((item) => item.id === id);
-      if (!latest) throw new PackdeckError(`${id} changed while staging; try again`);
-      const again = inspectCopyFiles(home, latest);
-      if (again.kind !== "gone") throw again.kind === "present" ? new PackdeckError(`${id} already exists`) : copyFilesProblem(id, again);
-      replacePackDirectory(home, id, temporary, restoreBinding);
+      commitRecoveredPack(home, id, temporary, restoreBinding);
       return { ...pack, updated: true };
     }
     // Last before the library changes. The copy found above was read past any linked library or pack folder, so a
