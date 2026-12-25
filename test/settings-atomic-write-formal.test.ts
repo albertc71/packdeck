@@ -79,6 +79,32 @@ function expectedVersions(root: string) {
   };
 }
 
+// Inside an unprivileged Linux user namespace with single-GID mapping (such as bwrap --unshare-all), supplementary
+// groups from the outer namespace appear in process.getgroups() as overflowgid (65534), which chown(2) rejects with
+// EINVAL. Probe a scratch file so tests only select a supplementary group this process can actually assign.
+function assignableSecondaryGid(dir: string): number | undefined {
+  if (!posix) return undefined;
+  const primary = process.getgid?.();
+  const candidates = [...new Set((process.getgroups?.() ?? []).filter((gid) => gid !== primary))];
+  if (candidates.length === 0) return undefined;
+  const probe = path.join(dir, ".gid-probe");
+  try {
+    fs.writeFileSync(probe, "x");
+    for (const gid of candidates) {
+      try {
+        fs.chownSync(probe, -1, gid);
+        if (fs.lstatSync(probe).gid === gid) return gid;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (!["EINVAL", "EPERM", "EACCES", "ENOSYS", "ENOTSUP", "EOPNOTSUPP"].includes(code ?? "")) throw error;
+      }
+    }
+    return undefined;
+  } finally {
+    fs.rmSync(probe, { force: true });
+  }
+}
+
 function linuxPosixAclAvailable(dir: string): boolean {
   if (process.platform !== "linux") return false;
   const probe = path.join(dir, ".acl-probe");
@@ -423,7 +449,7 @@ test("bounded check: every filesystem step across switches, hooks, MCP, register
     const codexMcpBefore = 'model = "gpt-5"\n\n[mcp_servers.demo]\ncommand = "echo"\nargs = ["hi"]\n';
     fs.writeFileSync(hm.files.claude, claudeHookBefore);
     fs.writeFileSync(hm.files.codex, codexMcpBefore);
-    const secondaryGid = posix ? process.getgroups?.().find((gid) => gid !== process.getgid?.()) : undefined;
+    const secondaryGid = assignableSecondaryGid(hm.root);
     const aclOk = linuxPosixAclAvailable(hm.root);
     let claudeAcl: string | undefined;
     let codexAcl: string | undefined;
@@ -677,9 +703,6 @@ test("bounded check: POSIX modes are preserved across switches, restores, and ro
     assert.deepEqual(strayTemps([homes.claude, homes.codex]), []);
   }
 
-  const primaryGid = process.getgid?.();
-  const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
-
   for (const mode of [0o444, 0o400]) {
     const { homes, files, engine } = makeHomes(t, true);
     const before = fs.readFileSync(files.claude, "utf8");
@@ -704,6 +727,7 @@ test("bounded check: POSIX modes are preserved across switches, restores, and ro
     } finally {
       fs.chmodSync(created.files.claude, 0o600);
     }
+    const secondaryGid = assignableSecondaryGid(created.root);
     if (secondaryGid !== undefined) fs.chownSync(created.files.claude, -1, secondaryGid);
     fs.chmodSync(created.files.codex, mode);
     try {
@@ -973,8 +997,8 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     }
   }
 
-  const primaryGid = process.getgid?.();
-  const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
+  const aclScratch = makeHomes(t, true);
+  const secondaryGid = assignableSecondaryGid(aclScratch.root);
   if (secondaryGid !== undefined) {
     for (const mode of [0o600, 0o640, 0o644, 0o660]) {
       const { files, engine } = makeHomes(t, true);
@@ -991,7 +1015,6 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     }
   }
 
-  const aclScratch = makeHomes(t, true);
   if (linuxPosixAclAvailable(aclScratch.root)) {
     fs.chmodSync(aclScratch.files.claude, 0o600);
     if (secondaryGid !== undefined) fs.chownSync(aclScratch.files.claude, -1, secondaryGid);
