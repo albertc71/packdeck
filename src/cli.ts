@@ -1500,6 +1500,13 @@ const FORMS = new Map(Object.entries({
     valued: flags.filter((part) => part.endsWith("=")).map((part) => part.slice(0, -1)),
   }] as const;
 })));
+// The flags that take a value in the commands that check their own words.
+const OWN_VALUED = new Map([
+  ["use", ["--dir"]],
+  ["doctor", ["--threshold"]],
+  ["blind-spots", ["--workspace", "--context-window"]],
+  ["trigger", ["--expect", "--agent"]],
+]);
 // The value of these is the person's own text or JSON, so it may look like a flag or be empty.
 const FREE = ["--text", "--prompt", "--stdin"];
 const REPEATED = ["--skills", "--profile", "--use", "--env", "--env-opt-in"];
@@ -1507,6 +1514,34 @@ const REPEATED = ["--skills", "--profile", "--use", "--env", "--env-opt-in"];
 // A dash alone stands for standard input, and one before a number or a space opens a value.
 function isFlag(word: string): boolean {
   return /^-[^\s\d]/.test(word);
+}
+
+// Whether the word after a flag that takes a value is that value. Every command takes --json, so --json there is a value
+// the command refuses: read as the output flag, it would let the word after it become the value.
+function isValueOf(name: string, next: string | undefined): next is string {
+  return next !== undefined && (next === "--json" || FREE.includes(name) || !isFlag(next));
+}
+
+// Takes --json out of a line wherever it stands as the output flag, and leaves it where it is another flag's value.
+function splitJson(argv: string[]): { words: string[]; json: boolean } {
+  const [command, action] = argv.filter((word) => word !== "--json");
+  const valued = OWN_VALUED.get(command) ?? (FORMS.get(`${command} ${action}`) ?? FORMS.get(command))?.valued ?? [];
+  const words: string[] = [];
+  let json = false;
+  for (let index = 0; index < argv.length; index += 1) {
+    const word = argv[index];
+    if (word === "--json") {
+      json = true;
+      continue;
+    }
+    words.push(word);
+    const next = argv[index + 1];
+    if (valued.includes(word) && isValueOf(word, next)) {
+      words.push(next);
+      index += 1;
+    }
+  }
+  return { words, json };
 }
 
 function either(names: string[]): string {
@@ -1556,7 +1591,7 @@ function refuseUnusedWords(command: string | undefined, words: string[]): void {
     const value = line[index + 1];
     if (value === undefined || (!FREE.includes(word) && (!value.trim() || isFlag(value)))) empty ??= word;
     // A flag where a value belongs is checked as a flag too, so one the command does not know is the one named.
-    if (value !== undefined && (FREE.includes(word) || !isFlag(value))) index += 1;
+    if (isValueOf(word, value)) index += 1;
   }
   if (given.includes("--anyway") && said === "skill on") throw new PackdeckError("--anyway goes with skill off");
   if (empty) throw new PackdeckError(`${empty} needs a value`);
@@ -2270,8 +2305,7 @@ function emit(value: unknown): void {
 }
 
 export async function runCli(argv: string[] = process.argv.slice(2), cliOptions: { workerDir?: string } = {}): Promise<number> {
-  args = argv.filter((arg) => arg !== "--json");
-  asJson = argv.includes("--json");
+  ({ words: args, json: asJson } = splitJson(argv));
   cliWorkerDir = cliOptions.workerDir;
   process.exitCode = undefined;
   try {

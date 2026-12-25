@@ -558,6 +558,8 @@ When `packdeck skill on|off` has no named agent (for one skill, several skills, 
 
 If you give any command a flag it does not know, an extra word it would not use, or a flag without its value, it stops, names it and changes nothing. So `packdeck skill off tidy --agent codex`, `packdeck on work drafts` and `packdeck restore --dry-run` are refused. Only `packdeck use` and `packdeck hooks test` take `--dry-run`. A flag that takes one value can be given once, and one that does nothing without another, such as `--preview-hash` without `--launch`, is refused too.
 
+You can put `--json` anywhere on the line except right after a flag that takes a value. There it counts as that flag's value: `--text`, `--prompt` and `--stdin` keep it as your text, and every other flag refuses it.
+
 `packdeck mcp on|off` takes `--harness` as a check, since each installed server is in one agent's settings file. If you name an agent whose settings do not hold the server, it stops, names the agent whose settings do, and changes nothing. The Grok Build terminal can also load the servers in Claude Code's `~/.claude.json` and the Grok Build desktop app's `~/.cursor/mcp.json`, so switching one there can switch it for the terminal too.
 
 ### Finding skills an agent does not see
