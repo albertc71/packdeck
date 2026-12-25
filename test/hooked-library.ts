@@ -125,26 +125,38 @@ export function hookedLibrary(t: TestContext) {
     engine.packSwitch("installed:claude", false);
     return () => fs.readdirSync(cursorSkills).sort();
   };
-  // Leaves a write of Daily's plugin that failed before it could put approvals.json back, with the yes for the hook on Stop
-  // taken back since: the next write owes a rebuild without that yes. What blocked the file is gone again.
-  const interruptWithdrawal = (deny = true) => {
+  // Leaves a write of Daily's plugin and approvals.json that stopped halfway (before putting approvals.json back) or with only
+  // its cleanup left (committed, recovery copy still on disk), optionally with the yes for the hook on Stop taken back since:
+  // the next write owes a rebuild without that yes. What blocked the file is gone again.
+  const interruptWithdrawal = (deny = true, halfway = true) => {
     const plugin = at("generated", "marketplace", "plugins", "pd-daily"), ledger = at("approvals.json"), pending = at(".plugin-write.json");
-    const rename = fs.renameSync;
-    const blocked = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
-      if (String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
-      return rename(from, to);
-    });
-    assert.throws(() => withPluginWrites(homes.packdeck, () => {
-      const next = at("next-plugin"), empty = at("next-ledger.json");
+    const rename = fs.renameSync, rm = fs.rmSync;
+    const blocked = halfway
+      ? t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+          if (String(to) === ledger && path.basename(String(from)).startsWith(".plugin-backup-")) throw new Error("could not put back approvals.json");
+          return rename(from, to);
+        })
+      : t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+          if (path.basename(String(target)).startsWith(".plugin-backup-")) throw new Error("could not clean up approvals.json backup");
+          return rm(target, options);
+        });
+    const write = () => withPluginWrites(homes.packdeck, () => {
+      const next = at("next-plugin"), nextLedger = at("next-ledger.json");
       fs.cpSync(plugin, next, { recursive: true });
       replacePluginPath(plugin, next, { expected: writeDigest(plugin) });
-      fs.writeFileSync(empty, JSON.stringify({ version: 1, approvals: [] }));
-      replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
-      throw new Error("a later step failed");
-    }), /could not put back approvals\.json/);
+      // Halfway tests rollback (live ledger emptied, backup holds Stop); committed tests cleanup (live ledger adds PreToolUse).
+      const saved = JSON.parse(fs.readFileSync(ledger, "utf8")) as { version: number; approvals: Record<string, unknown>[] };
+      const pre = part("PreToolUse");
+      const approvals = halfway ? [] : [...saved.approvals, { ...saved.approvals[0], id: pre.id, key: "PreToolUse:0:0", hash: pre.hash }];
+      fs.writeFileSync(nextLedger, JSON.stringify({ version: 1, approvals }));
+      replacePluginPath(ledger, nextLedger, { expected: writeDigest(ledger) });
+      if (halfway) throw new Error("a later step failed");
+    });
+    if (halfway) assert.throws(write, /could not put back approvals\.json/);
+    else write();
     if (deny) engine.denyPart(part("Stop").id);
     blocked.mock.restore();
-    assert.equal(fs.existsSync(pending), true);
+    assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).phase, halfway ? "writing" : "committed");
     return { plugin, pending };
   };
   // Every file below the scratch home with what it holds, or where it leads.

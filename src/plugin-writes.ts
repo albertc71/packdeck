@@ -296,6 +296,7 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   }
   const target = path.resolve(file);
   let marked = false;
+  const markedIds: string[] = [];
   for (const step of pending.steps ?? []) {
     if (path.resolve(step.file) !== target) continue;
     // Once the write's ledger is merged its recovery copy may be gone, so the yeses on record now are what can be withdrawn.
@@ -305,6 +306,7 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
     const wanted = ids === "all" ? "all" : ids.filter((id) => held.has(id));
     if (wanted !== "all" && wanted.length === 0) continue;
     step.withdrawn = wanted === "all" || step.withdrawn === "all" ? "all" : [...new Set([...(step.withdrawn ?? []), ...wanted])];
+    if (wanted !== "all") markedIds.push(...wanted);
     marked = true;
   }
   // A set that never touched the ledger still has plugin outputs to rebuild from the yeses that stand, so the obligation is
@@ -312,9 +314,9 @@ export function releasePluginRecovery(home: string, file: string, ids: string[] 
   // The exact withdrawal is saved with the obligation, ahead of any ledger change, so a restart rebuilds from the yeses
   // that stand without it even when the ledger still holds the old yes.
   const live = ids === "all" ? [] : ids.filter((id) => { const read = readLedger(file)?.approvals; return Array.isArray(read) && read.some((approval) => approval?.id === id); });
-  const revoked = ids === "all" ? "all" : live;
-  const revokes = revoked === "all" || revoked.length > 0;
   // A committed write is only cleaned up, which reads no ledger, so what its step was marked with is recorded here too.
+  const revoked = ids === "all" ? "all" : pending.phase === "committed" ? [...new Set([...live, ...markedIds])] : live;
+  const revokes = revoked === "all" || revoked.length > 0;
   if (revokes && (pending.phase === "writing" || marked)) {
     const before = pending.revoked?.file === file ? pending.revoked.ids : [];
     pending.revoked = { file, ids: revoked === "all" || before === "all" ? "all" : [...new Set([...before, ...revoked])] };
