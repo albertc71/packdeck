@@ -14,7 +14,7 @@ import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
 import { isLeftOut } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, type SettingsReader } from "./harness-state.ts";
-import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
+import { byName, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./skills.ts";
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
@@ -1534,7 +1534,7 @@ type SubagentReaders = Map<string, string[]>;
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
 // it is gone, of each skill, file or folder of a skill, subagent or command left out because it could not be read, of each
-// pack manifest or config that could not be read or used, and of each of the person's own subagents and commands left out
+// pack manifest, config or linked command or subagent folder that could not be read or used, and of each of the person's own subagents and commands left out
 // while it is switched off; the place in the plugin of each such file or folder of a skill it still holds; and in
 // switchedOff, by its place in the plugin, each file made from a switched-off subagent or command, with its name.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
@@ -1988,7 +1988,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       for (const member of profile.members) {
         const kind = member.kind === "mcp" ? "server" : member.kind;
         if (member.packId !== pack.id || !kind || kind === "skill" || met.has(member) || (member.memberId && ids.has(member.memberId))) continue;
-        const failed = new Map(roots.unreadConfigs.filter((found) => found.kinds.includes(kind)).map((found) => [path.join(filesRoot, found.place), found.error]));
+        const failed = new Map(roots.unreadConfigs.filter((found) => unreadMayHold(found, kind, pack.id, member.memberId)).map((found) => [path.join(filesRoot, found.place), found.error]));
         // A hook's name already says that it is one.
         const what = kind === "hook" && member.memberName ? member.memberName : `${PART_WORDS[kind]} ${member.memberName ?? member.memberId}`;
         if (failed.size > 0) leaveOutUnread(`the ${what}`, pack.id, failed);
