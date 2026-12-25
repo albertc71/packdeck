@@ -2,7 +2,6 @@
 // folder without it, and no message said so. Such a skill must load, or be named as left out. VISION.md: "When a file
 // cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
@@ -15,23 +14,11 @@ import { computeTriggerTest } from "../src/trigger-test.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+import { servePipe } from "./serve-pipe.ts";
 
 // README.md, Profiles: each skill or profile switch and All off names the links it leaves out of a skill's folder.
 const linksLeftOut = (name: string, links: string[]) =>
   `Daily: left out ${links.join(", ")} of the skill ${name} from installed:claude; ${links.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`;
-
-// Makes a pipe and returns how to put it in a file's place, or undefined on Windows, which has no such files. A process
-// hands text to whoever opens the pipe: with no writer, code that opens it would never return, nor would the test. It
-// waits before it opens the pipe again, since a reader gets to the end only while no writer has it open. With numbered,
-// each read gets another text, so code that compares two reads sees a change.
-function servePipe(t: TestContext, root: string, text: string, numbered = false): ((file: string) => void) | undefined {
-  if (process.platform === "win32") return undefined;
-  const pipe = path.join(root, "pipe");
-  execFileSync("mkfifo", [pipe]);
-  const writer = spawn("sh", ["-c", 'trap "" PIPE; n=0; while :; do n=$((n + 1)); printf %s%s "$1" "${3:+$n}" > "$2"; sleep 0.1; done', "sh", text, pipe, numbered ? "numbered" : ""], { stdio: "ignore" });
-  t.after(() => writer.kill("SIGKILL"));
-  return (file) => fs.linkSync(pipe, file);
-}
 
 // Installs a skill in Claude Code's folder for every combination of the nine ways to reach a SKILL.md, a plain or linked
 // skill folder, with or without another file, with or without a hook, to be made unreadable or not. With extras [false],

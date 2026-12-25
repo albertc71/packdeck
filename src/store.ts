@@ -1408,22 +1408,28 @@ function withReturned(root: Homes["skillRoots"][number], back: QuarantineEntry[]
     if (!rest.startsWith(path.sep) || (start !== folder && !sameFolderSpelledPlainly(start, folder))) return [];
     const place = folder + rest;
     const inFolder = (directory: string) => path.relative(folder, directory).split(path.sep).join("/");
+    const inLinked = (target: string, link: string, name?: string) => discoverSkills(target, entry.packId, INSTALLED_AUTHOR, true, undefined, {
+      keepUnreadable: true,
+      place: link,
+      knownName: (relativePath) => (relativePath === "." ? name : undefined),
+    }).map((skill) => ({ ...skill, relativePath: inFolder(skill.directory), symlinkTarget: path.join(target, path.relative(link, skill.directory)) }));
     if (!entry.isSymlink) {
       const file = path.join(entry.quarantinePath, "SKILL.md");
       const textFile = ledTo(file);
       let name = entry.name;
       if (textFile !== file) try {
+        // Only a regular file is this skill's text to a scan, which looks for skills in a folder and passes over anything
+        // else. A read of a pipe would wait until something writes to it.
+        const info = fs.statSync(textFile);
+        if (info.isDirectory()) return inLinked(textFile, path.join(place, "SKILL.md"));
+        if (!info.isFile()) return [];
         name = frontMatterText(readFrontMatter(readHead(textFile, SKILL_MD_BYTES)), "name") ?? path.basename(place);
       } catch (error) {
         if (isGone(error)) return [];
       }
       return [{ packId: entry.packId, name, author: INSTALLED_AUTHOR, directory: place, relativePath: inFolder(place) }];
     }
-    return discoverSkills(entry.symlinkTarget!, entry.packId, INSTALLED_AUTHOR, true, undefined, {
-      keepUnreadable: true,
-      place,
-      knownName: (relativePath) => (relativePath === "." ? entry.name : undefined),
-    }).map((skill) => ({ ...skill, relativePath: inFolder(skill.directory), symlinkTarget: path.join(entry.symlinkTarget!, path.relative(place, skill.directory)) }));
+    return inLinked(entry.symlinkTarget!, place, entry.name);
   });
   if (!returning.length) return onDisk;
   // A scan lists a folder it reaches by two names once, by the name it meets first: names in order, and a folder's own

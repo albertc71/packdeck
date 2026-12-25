@@ -1,7 +1,9 @@
 // Intent: a report that a set which removes an agent and adds another reading the same skill folder passed its review and was
 // always refused by Apply once Packdeck had moved a skill in that folder away. The rule: whenever the review of such a set
 // passes, Apply goes through, in any order of its steps; the review lists exactly the skills the new agent then reads, each in
-// the folder it is then in; and Undo puts every file back.
+// the folder it is then in; and Undo puts every file back. A later report is held to the same rule: the review never ended
+// once a pipe had taken the place of the file that a moved skill's SKILL.md leads to, and with a folder there Apply was
+// always refused.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -10,9 +12,11 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+import { servePipe } from "./serve-pipe.ts";
 
 type Owner = "kimi" | "comet" | undefined;
-type Kind = "a folder" | "a folder whose linked SKILL.md was renamed since" | "a folder whose linked SKILL.md was deleted since" | "a link" | "a link to a skill renamed since" | "a link to a skill deleted since" | "a link to a skill with another inside";
+type Kind = "a folder" | "a folder whose linked SKILL.md was renamed since" | "a folder whose linked SKILL.md was deleted since" | "a link" | "a link to a skill renamed since" | "a link to a skill deleted since" | "a link to a skill with another inside" | Stray;
+type Stray = "a folder whose linked SKILL.md became a pipe since" | "a folder whose linked SKILL.md became an empty folder since" | "a folder whose linked SKILL.md became a folder of skills since";
 type Step = "remove Kimi" | "remove Comet" | "remove the folder's record" | "add Orbit" | "pause Orbit";
 type Skill = { name: string; folder: string };
 
@@ -24,6 +28,7 @@ const FOLDERS = {
 };
 const OWNERS: Owner[] = [undefined, "kimi", "comet"];
 const KINDS: Kind[] = ["a folder", "a folder whose linked SKILL.md was renamed since", "a folder whose linked SKILL.md was deleted since", "a link", "a link to a skill renamed since", "a link to a skill deleted since", "a link to a skill with another inside"];
+const STRAYS: Stray[] = ["a folder whose linked SKILL.md became a pipe since", "a folder whose linked SKILL.md became an empty folder since", "a folder whose linked SKILL.md became a folder of skills since"];
 
 const ordersOf = (steps: Step[]): Step[][] => steps.length < 2 ? [steps] : steps.flatMap((step, at) => ordersOf(steps.toSpliced(at, 1)).map((rest) => [step, ...rest]));
 const SWAPS: Step[][] = [
@@ -60,7 +65,10 @@ function setup(t: TestContext, folder: (typeof FOLDERS)[keyof typeof FOLDERS], h
   };
   const files = () => Object.fromEntries(fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter((entry) => !entry.isDirectory())
     .map((entry) => path.join(entry.parentPath, entry.name)).sort()
-    .map((file) => [path.relative(root, file), fs.lstatSync(file).isSymbolicLink() ? `link to ${fs.readlinkSync(file)}` : fs.readFileSync(file, "utf8")]));
+    .map((file) => {
+      const info = fs.lstatSync(file);
+      return [path.relative(root, file), info.isSymbolicLink() ? `link to ${fs.readlinkSync(file)}` : info.isFile() ? fs.readFileSync(file, "utf8") : "a pipe"];
+    }));
   return { root, homes, engine, skills, steps, switchOff, files };
 }
 
@@ -88,6 +96,19 @@ function swapEverywhere(t: TestContext, where: keyof typeof FOLDERS, starts: { c
     if (deploy) switchOff("deploy-checks", deploy);
     if (renamed) write(target, "release-checks");
     if (deleted) fs.rmSync(target, { recursive: true });
+    const became = /became (.+) since$/.exec(kind)?.[1];
+    if (became) {
+      const file = path.join(target, "SKILL.md");
+      const putPipe = became === "a pipe" ? servePipe(t, root, text("deploy-checks")) : undefined;
+      if (became === "a pipe" && !putPipe) continue;
+      fs.rmSync(file);
+      if (putPipe) putPipe(file);
+      else fs.mkdirSync(file);
+      if (became === "a folder of skills") {
+        write(file, "release-checks");
+        write(path.join(file, "rollback"), "rollback");
+      }
+    }
 
     // What Orbit reads once the set is done. A skill that stays away is named by Packdeck's record of it.
     const reads = (order: Step[]): Skill[] => {
@@ -96,7 +117,8 @@ function swapEverywhere(t: TestContext, where: keyof typeof FOLDERS, starts: { c
       const place = path.join(skills, "deploy-checks");
       const list = [{ name: "changelog", folder: path.join(inPlace(changelog) ? skills : away, "changelog") }];
       if (!inPlace(deploy)) return [...list, { name: "deploy-checks", folder: linked ? target : path.join(away, "deploy-checks") }];
-      if (deleted) return list;
+      if (became === "a folder of skills") return [...list, { name: "release-checks", folder: path.join(place, "SKILL.md") }, { name: "rollback", folder: path.join(place, "SKILL.md", "rollback") }];
+      if (deleted || became) return list;
       if (kind === "a link to a skill with another inside") list.push({ name: "rollback", folder: path.join(place, "rollback") });
       return [...list, { name: renamed ? "release-checks" : "deploy-checks", folder: place }];
     };
@@ -119,10 +141,14 @@ function swapEverywhere(t: TestContext, where: keyof typeof FOLDERS, starts: { c
   }
 }
 
-const startsWith = (changelogs: Owner[]) => KINDS.flatMap((kind) => changelogs.flatMap((changelog) => OWNERS.map((deploy) => ({ changelog, deploy, kind }))));
+const startsWith = (changelogs: Owner[], kinds = KINDS) => kinds.flatMap((kind) => changelogs.flatMap((changelog) => OWNERS.map((deploy) => ({ changelog, deploy, kind }))));
 
 test("a set that swaps readers of Claude Code's skill folder applies as reviewed and can be undone, in every order and wherever its skills were moved", (t) => {
   swapEverywhere(t, "Claude Code's", startsWith(OWNERS), SWAPS);
+});
+
+test("a set that swaps readers of Claude Code's skill folder applies as reviewed and can be undone when a pipe or a folder took the place of a moved skill's linked SKILL.md", (t) => {
+  swapEverywhere(t, "Claude Code's", startsWith([undefined], STRAYS), SWAPS);
 });
 
 test("a set that removes Kimi Code and gives its own skill folder to another agent applies as reviewed and can be undone", (t) => {
