@@ -1507,9 +1507,9 @@ type SubagentReaders = Map<string, string[]>;
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
 // it is gone, of each skill, file or folder of a skill, subagent or command left out because it could not be read, of each
-// pack manifest or config that could not be, and of each of the person's own subagents and commands left out while it is
-// switched off; the place in the plugin of each such file or folder of a skill it still holds; and in switchedOff, by its
-// place in the plugin, each file made from a switched-off subagent or command, with its name.
+// pack manifest or config that could not be read or used, and of each of the person's own subagents and commands left out
+// while it is switched off; the place in the plugin of each such file or folder of a skill it still holds; and in
+// switchedOff, by its place in the plugin, each file made from a switched-off subagent or command, with its name.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.

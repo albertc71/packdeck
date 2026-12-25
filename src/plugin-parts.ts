@@ -6,7 +6,7 @@ import { checkOptInRunner, commandLine, hookWords, launchOf, LIMITS, OPT_IN_RUNN
 import { frontMatterText, readFrontMatter } from "./front-matter.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { missingPlainly, reachedThroughLink, routeLeaf } from "./paths.ts";
-import { isGone } from "./skills.ts";
+import { isGone, isLink } from "./skills.ts";
 import { DEEPEST, WIDEST, beyondLimits, readBlockValue } from "./yaml-block.ts";
 import type { PackRecord } from "./types.ts";
 
@@ -147,7 +147,7 @@ export interface PluginParts {
   unlisted: string[];
   // Commands and subagents that are there but could not be read, for the caller to name.
   unread: UnreadPart[];
-  // Manifests and configs that could not be read, for the caller to name.
+  // Manifests and configs that are there but could not be read or used, for the caller to name.
   unreadConfigs: UnreadConfig[];
 }
 
@@ -158,7 +158,8 @@ export type PartKind = TextPart["kind"] | ExecPart["kind"];
 const PART_KINDS: readonly PartKind[] = ["command", "agent", "hook", "server"];
 
 // place is relative to the pack's files. In a closed folder Packdeck cannot tell whether a manifest is there, so that
-// folder stands for every manifest and config it may hold. kinds are the parts a plugin can lose with it.
+// folder stands for every manifest and config it may hold. kinds are the parts a plugin can lose with it. error is the
+// system's own, or for a file Packdeck does not use, the reason in words. The words hold no path outside the pack.
 export type UnreadConfig = { place: string; is: "config" | "manifest" | "folder"; kinds: readonly PartKind[]; error: unknown };
 
 export const PART_WORDS: Record<PartKind, string> = { command: "command", agent: "subagent", hook: "hook", server: "tool server" };
@@ -195,6 +196,8 @@ export function digestOf(bytes: Buffer): string {
   return digest;
 }
 
+const NOT_FOLLOWED = "is a link, which Packdeck does not follow";
+
 // Reads a pack's files as they are spelled on disk. A path counts only when each folder on its way holds an entry
 // spelled exactly as the path spells it and none is a link, so another spelling of a file on a volume that ignores
 // case never reaches it. Each file and folder is read once, however many parts name it.
@@ -209,6 +212,9 @@ export class PackReader {
   readonly unread = new Map<string, unknown>();
   // For a file in unread that sits in a folder that cannot be entered, that folder.
   private closed = new Map<string, string>();
+  // For a file read does not follow a link to, that link: the file itself or a folder on its way.
+  private links = new Map<string, string>();
+  private tooLarge = new Set<string>();
   private step: () => void;
 
   constructor(filesRoot: string, step: () => void = () => {}) {
@@ -252,7 +258,10 @@ export class PackReader {
     const full = path.resolve(target);
     let blocked: unknown = null;
     let entered = this.filesRoot;
-    const leaf = routeLeaf(full, this.filesRoot, (place) => { entered = place; }, (error) => { blocked = error; });
+    const leaf = routeLeaf(full, this.filesRoot, (place, stat) => {
+      entered = place;
+      if (stat?.isSymbolicLink()) this.links.set(full, place);
+    }, (error) => { blocked = error; });
     if (blocked) {
       if (!["EACCES", "EPERM"].includes((blocked as NodeJS.ErrnoException).code ?? "")) return null;
       this.closed.set(full, entered);
@@ -273,6 +282,7 @@ export class PackReader {
         try {
           const stat = fs.lstatSync(full);
           if (stat.isFile() && stat.size <= LIMITS.fileBytes) found = fs.readFileSync(full);
+          else if (stat.isFile()) this.tooLarge.add(full);
         } catch (error) {
           if (!isGone(error)) failed = error;
         }
@@ -283,11 +293,26 @@ export class PackReader {
     return this.bytes.get(full)!;
   }
 
-  // The manifest or config at file, of the plugin at root, as one to name when read gives null though it may be there.
+  // Why Packdeck does not use the manifest or config at full, of the plugin at root, though it can be opened; null when it
+  // is used or is not there.
+  private unused(root: string, full: string): string | null {
+    const bytes = this.read(full);
+    if (bytes) return objectFault(bytes);
+    if (this.tooLarge.has(full)) return `it is larger than ${LIMITS.fileBytes / 1024 / 1024} MB`;
+    const link = this.links.get(full);
+    if (!link) return null;
+    if (link === full) return `it ${NOT_FOLLOWED}`;
+    // A linked folder may lead to one without this file. One that leads nowhere is named only inside the plugin, since
+    // above it the whole plugin is gone.
+    if (leadsNowhere(full) && !(leadsNowhere(link) && link.startsWith(path.resolve(root) + path.sep))) return null;
+    return `${link === this.filesRoot ? "the pack's files folder" : `its folder ${posix(path.relative(this.filesRoot, link))}`} ${NOT_FOLLOWED}`;
+  }
+
+  // The manifest or config at file, of the plugin at root, as one to name when it is or may be there but gives nothing.
   unreadConfig(root: string, file: string, kinds: readonly PartKind[]): UnreadConfig | null {
     const full = path.resolve(root, file);
-    this.read(full);
-    const error = this.unread.get(full);
+    const unused = this.unused(root, full);
+    const error = this.unread.get(full) ?? unused;
     if (!error) return null;
     const closed = this.closed.get(full);
     const hidden = closed !== undefined && !closed.startsWith(path.resolve(root) + path.sep);
@@ -371,6 +396,35 @@ function parseObject(bytes: Buffer): Record<string, unknown> | null {
     return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
   } catch {
     return null;
+  }
+}
+
+// Why parseObject gives null for these bytes, or null when it does not. The parser's own message is not used: it can quote
+// the file, and a tool server's config can hold a token.
+function objectFault(bytes: Buffer): string | null {
+  if (parseObject(bytes)) return null;
+  try {
+    JSON.parse(bytes.toString("utf8"));
+    return "its JSON is not an object";
+  } catch {
+    return "its JSON is broken";
+  }
+}
+
+function leadsNowhere(place: string): boolean {
+  try {
+    fs.statSync(place);
+    return false;
+  } catch (error) {
+    return isGone(error);
+  }
+}
+
+function leadsTo(place: string, file: string): boolean {
+  try {
+    return fs.realpathSync.native(place) === fs.realpathSync.native(file);
+  } catch {
+    return false;
   }
 }
 
@@ -1183,8 +1237,11 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     const found = keeps.takes(relative) ? reader.unreadConfig(root, relative, kinds) : null;
     if (found) unreadConfigs.push(found);
   };
-  // Only the first manifest that can be read says what the plugin holds, so one after it takes nothing away.
-  for (const file of manifestFile ? MANIFESTS.slice(0, MANIFESTS.indexOf(manifestFile)) : MANIFESTS) noteUnread(file, PART_KINDS);
+  // Only the first manifest that can be read says what the plugin holds, so one after it takes nothing away, and neither
+  // does a link to it.
+  for (const file of manifestFile ? MANIFESTS.slice(0, MANIFESTS.indexOf(manifestFile)) : MANIFESTS) {
+    if (!manifestFile || !leadsTo(path.join(root, file), path.join(root, manifestFile))) noteUnread(file, PART_KINDS);
+  }
   const unread: UnreadPart[] = [];
   const commands = textParts("command", context, record.commands, inText, unread);
   const agents = textParts("agent", context, record.agents, inText, unread);
@@ -1210,8 +1267,10 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
   }
   const portable = readConfig("plugin.json");
   const portableSchema = portable && agentPluginMcpSchema(portable.record);
-  // Beside another manifest, plugin.json only says whether the tool servers in mcp.json count.
-  if (manifestFile === MANIFESTS[0] && reader.exact(path.join(root, AGENT_PLUGIN_MCP_FILE))) noteUnread("plugin.json", ["server"]);
+  // Beside another manifest, plugin.json only says whether the tool servers in mcp.json count, and as a link to that
+  // manifest it says so only when that one does.
+  const portableServers = reader.exact(path.join(root, AGENT_PLUGIN_MCP_FILE)) || reader.unreadConfig(root, AGENT_PLUGIN_MCP_FILE, ["server"]);
+  if (manifestFile === MANIFESTS[0] && portableServers && (agentPluginMcpSchema(record) || !leadsTo(path.join(root, "plugin.json"), path.join(root, manifestFile)))) noteUnread("plugin.json", ["server"]);
   const declaredServers = portableSchema && manifestFile === "plugin.json" ? undefined : record.mcpServers;
   const serversIn = (config: string, value: unknown) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return;
@@ -1260,9 +1319,11 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
 // dot folder such as .claude-plugin belongs to the folder above it. A folder that refuses listing is added to
 // unsearched, relative to the pack's files, since a plugin in it cannot be found; the rest of the pack is still
-// searched, and a part that brings that folder is refused when its files are read.
-export function manifestRoots(filesRoot: string, reader = new PackReader(filesRoot), unsearched: string[] = []): string[] {
+// searched, and a part that brings that folder is refused when its files are read. No link is followed, so each folder
+// whose manifest may be behind one is added to linked.
+export function manifestRoots(filesRoot: string, reader = new PackReader(filesRoot), unsearched: string[] = [], linked = new Set<string>()): string[] {
   const roots = new Set<string>();
+  const pluginAt = (folder: string) => (path.basename(folder).startsWith(".") ? path.dirname(folder) : folder);
   const visit = (folder: string) => {
     const entries = reader.listFolder(folder);
     if (entries === null) {
@@ -1273,11 +1334,12 @@ export function manifestRoots(filesRoot: string, reader = new PackReader(filesRo
       const full = path.join(folder, entry.name);
       if (entry.isDirectory() && entry.name !== ".git") visit(full);
       else if (entry.isFile() && entry.name === "plugin.json" && MANIFESTS.some((manifest) => posix(full).endsWith(`/${manifest}`) || posix(full) === manifest)) {
-        roots.add(path.basename(folder).startsWith(".") ? path.dirname(folder) : folder);
-      }
+        roots.add(pluginAt(folder));
+      } else if (entry.isSymbolicLink()) linked.add(pluginAt(entry.name === "plugin.json" ? folder : full));
     }
   };
   visit(reader.filesRoot);
+  if (isLink(reader.filesRoot)) linked.add(reader.filesRoot);
   return [...roots].sort();
 }
 
@@ -1298,8 +1360,8 @@ export function unsearchedHides(folder: string, root: string, config: string): b
 export type Inventory = Map<string, PackParts>;
 
 // A pack's parts by plugin root, with the folders Packdeck could not list while looking for plugin manifests or for a
-// plugin's commands and subagents, and the manifests and configs it could not read, each once, so a caller can name what
-// it could not search or read rather than leave it out without a word.
+// plugin's commands and subagents, and the manifests and configs it could not read or use, each once, so a caller can name
+// them rather than leave out what they hold without a word.
 export type PackParts = PluginParts[] & { unsearched: string[]; unreadConfigs: UnreadConfig[] };
 
 // Every plugin part a pack holds, from the plugin roots above its skills in Packdeck's copy, or from its manifests when
@@ -1318,22 +1380,31 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
   const unsearched: string[] = [];
   if (pack.origin === "installed" || pack.libraryOnly) return Object.assign([], { unsearched, unreadConfigs: [] });
   const reader = new PackReader(filesRoot);
-  const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader, unsearched);
+  const linked = new Set<string>();
+  const roots = pack.skills.length > 0 ? pluginRoots(filesRoot, pack.skills.map((skill) => skill.directory), reader) : manifestRoots(filesRoot, reader, unsearched, linked);
   // Each skill's SKILL.md is read with the plugin root above it, or with its own folder when no manifest is above it.
   const skillsAt = new Map<string, string[]>(roots.map((root) => [root, []]));
   const loose = new Set<string>();
   const unreadConfigs: UnreadConfig[] = [];
+  // A manifest that cannot be read, or that a link leads to, marks no plugin root, so neither it nor that plugin's own
+  // configs are met below.
+  const noteUnmarked = (folder: string) => {
+    const manifests = MANIFESTS.flatMap((file) => reader.unreadConfig(folder, file, PART_KINDS) ?? []);
+    const configs = manifests.some((found) => found.is === "manifest")
+      ? [reader.unreadConfig(folder, "hooks/hooks.json", ["hook"]) ?? [], reader.unreadConfig(folder, ".mcp.json", ["server"]) ?? []].flat()
+      : [];
+    unreadConfigs.push(...manifests, ...configs);
+  };
+  for (const folder of linked) if (!roots.includes(folder)) noteUnmarked(folder);
+  // A pack without skills was added for a plugin, so with all its files behind a link that plugin is lost, also where its
+  // files are too deep to be named.
+  if (pack.skills.length === 0 && unreadConfigs.length === 0 && isLink(reader.filesRoot)) unreadConfigs.push({ place: ".", is: "folder", kinds: PART_KINDS, error: `it ${NOT_FOLLOWED}` });
   const passed = new Set<string>();
   for (const skill of pack.skills) {
     const root = pluginRootOf(filesRoot, skill.directory, reader);
-    // A manifest that cannot be read marks no plugin root, so neither it nor that plugin's own configs are met below.
     for (let folder = path.resolve(skill.directory); folder !== root && !passed.has(folder); folder = path.dirname(folder)) {
       passed.add(folder);
-      const manifests = MANIFESTS.flatMap((file) => reader.unreadConfig(folder, file, PART_KINDS) ?? []);
-      const configs = manifests.some((found) => found.is === "manifest")
-        ? [reader.unreadConfig(folder, "hooks/hooks.json", ["hook"]) ?? [], reader.unreadConfig(folder, ".mcp.json", ["server"]) ?? []].flat()
-        : [];
-      unreadConfigs.push(...manifests, ...configs);
+      noteUnmarked(folder);
       if (folder === reader.filesRoot) break;
     }
     if (root) skillsAt.get(root)?.push(posix(path.relative(root, path.join(skill.directory, "SKILL.md"))));
