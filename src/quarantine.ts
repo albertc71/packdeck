@@ -369,6 +369,8 @@ function closedFolder(folder: string, known: string | null, refuse: Refuse) {
     confirm,
     enter,
     look,
+    // Marks the folder untrusted after tampering inside it so end() spoils stamp and later moves refuse it.
+    spoil: () => { if (state === "closed") state = "unsure"; },
     isNew: () => isNew,
     // links tells whether this disk has to give a file a second name, as Packdeck does to put a single file at its place.
     make: (links: boolean) => {
@@ -695,7 +697,7 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
   const own: Own = new Map(), known = entityIdentity(beside), knownBack = entityIdentity(back);
   const closed = windows ? undefined : closedFolder(beside, known, refuse), rooms = closed ? [closed] : [];
   const copy = closed ? path.join(closed.file, randomUUID()) : hiddenIn(beside);
-  let left = closed?.file ?? copy, begun = false, recorded = false;
+  let left = closed?.file ?? copy, begun = false, recorded = false, compromised = false;
   let placed: string | null | undefined;
   const confirmClosed = () => {
     if (!closed) return;
@@ -717,10 +719,15 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
   // A copy that is no longer there although Packdeck made it went somewhere with somebody, so that one is named too.
   const removeCopy = () => {
     if (begun && (own.size || fs.lstatSync(copy, { throwIfNoEntry: false }))) {
-      checkWriteRoute(copy);
-      confirmClosed();
-      removeMade(copy, own, inside, (file) => { left = file; });
-      own.clear();
+      try {
+        checkWriteRoute(copy);
+        confirmClosed();
+        removeMade(copy, own, inside, (file) => { left = file; });
+        own.clear();
+      } catch (error) {
+        compromised = true;
+        throw error;
+      }
     }
     left = "";
   };
@@ -799,6 +806,7 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
     confirm();
     confirmOwn(to, placed);
   } catch (error) {
+    if (closed && error instanceof MoveRefusedError && error.message.startsWith(`${closed.file}${path.sep}`)) compromised = true;
     const cause = explain(error);
     const copied = entityIdentity(to) === placed
       ? `Packdeck left its copy of ${name} at ${to}. Check it and move it away before you try again`
@@ -814,11 +822,12 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
         if (left) throw lost(left);
       },
       () => {
-        const stay = rooms.filter((room) => room.look() === "closed" && room.isNew() && !left.startsWith(room.file)).map((room) => room.file);
+        const stay = rooms.filter((room) => !(compromised && room === closed) && room.look() === "closed" && room.isNew() && !left.startsWith(room.file)).map((room) => room.file);
         return stay.length ? `Packdeck left its hidden folder${stay.length > 1 ? "s" : ""} at ${stay.join(" and ")}` : "";
       },
     );
   } finally {
+    if (compromised) closed?.spoil();
     const stand = rooms.map((room) => room.look());
     // Linux can give the same time to changes up to 10 ms apart. Whatever comes after this wait has another one than the last look
     // kept, and what came before it has been reported.

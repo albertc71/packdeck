@@ -13,7 +13,7 @@ import { loadEntityQuarantine } from "../src/store.ts";
 import { diskKind, giveName, makeFolders, removeEntries, WindowsEntryError } from "../src/windows-entries.ts";
 import { denyRead } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { afterPowerShell, type Asked, asOn, asOnWindows, beside, clearBeside, CLOSED, dropHidden, exactly, failsAsItGoes, forPowerShell, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, LAST_LOOKS, lookAlikes, makeHidden, makesFile, moveTest, onAnotherDisk, openAll, putAlike, reason, STAMP, stand, under, whenHidden, withoutChangeTime } from "./two-disks.ts";
+import { afterPowerShell, type Asked, asOn, asOnWindows, beside, clearBeside, CLOSED, dropHidden, exactly, failsAsItGoes, forPowerShell, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, LAST_LOOKS, lookAlikes, makeHidden, makesFile, moveTest, onAnotherDisk, openAll, protectWindowsAccess, putAlike, reason, STAMP, stand, under, whenHidden, windowsAccess, withoutChangeTime } from "./two-disks.ts";
 
 const windows = process.platform === "win32";
 const agentMd = "---\nname: planner\ndescription: Plans the next release from the merged pull requests\n---\n\nStart from templates/minor.md.\n";
@@ -244,6 +244,12 @@ function whilePlacing(t: TestContext, to: string, run: () => void): void {
   });
 }
 
+// What Packdeck says where its closed folder is not as it left that. It makes no other one there.
+const refusesChanged = (run: () => void, name: string, closed: string) => assert.throws(run, (error: Error) => {
+  assert.equal(reason(error.message), `Cannot switch ${name}: ${closed} is not as Packdeck left it. Check it and move it away before you try again`);
+  return true;
+});
+
 // Intent: "leaves no partial copy behind", VISION.md: "A switch that fails part way is undone, or its error names each copy
 // that still holds the change" and "A file or folder that someone edited by hand is left as it is and named", and the
 // rulings on them: a finished folder takes its place in one step, and Packdeck leaves and names a copy that is there.
@@ -335,6 +341,12 @@ for (const on of [false, true]) for (const { what, made, copied, checked, looked
     over = true;
     if (left !== whole) return;
     assert.deepEqual(stand(from), original);
+    // Tampering inside Linux's closed folder spoils its stamp so later tries refuse it until moved away.
+    if (process.platform === "linux" && place.hidden) {
+      assert.equal(isAtRest(shown), false);
+      refusesChanged(() => turn(on), "planner", shown);
+      assert.deepEqual([stand(from), beside(to), recorded(), standing()], [original, names, before, put ?? []]);
+    }
     clearBeside(to);
     turn(on);
     assert.deepEqual([stand(to), beside(to), under(from), recorded()], [original, [path.basename(to)], [], on ? [] : ["planner"]]);
@@ -506,12 +518,6 @@ if (process.platform === "linux") for (const on of [false, true]) for (const nam
   assert.deepEqual([stand(to), beside(to), fs.existsSync(from), entries().length], [original, [path.basename(to)], false, on ? 0 : 1]);
 });
 
-// What Packdeck says where its closed folder is not as it left that. It makes no other one there.
-const refusesChanged = (run: () => void, name: string, closed: string) => assert.throws(run, (error: Error) => {
-  assert.equal(reason(error.message), `Cannot switch ${name}: ${closed} is not as Packdeck left it. Check it and move it away before you try again`);
-  return true;
-});
-
 // Intent: the same, when somebody opens the closed folder while Packdeck writes in it: from then on they could put something in
 // the copy that Packdeck would take for its own. That goes for an instant too, between two looks of Packdeck, and the folder keeps
 // the mode they gave it.
@@ -610,12 +616,12 @@ for (const on of [false, true]) for (const how of Object.keys(LAST_LOOKS) as (ke
   const [{ quarantinePath: parked }] = entries();
   if (!on) switchTo(true);
   const [from, to] = on ? [parked, at] : [at, parked], original = stand(from), before = entries(), { fchmodSync } = fs;
-  let left = folder ? Object.keys(files).length : 1, awaited = "", put: unknown;
+  let left = folder ? Object.keys(files).length : 1, awaited = "", put: unknown, accessBefore = "";
   t.mock.method(fs, "fchmodSync", (handle: number, mode: fs.Mode) => { fchmodSync(handle, mode); if (--left === 0) failWith("ENOSPC"); });
   const row = (rows: string[][]) => which === "first" ? rows.length - 1 : 0;
   forPowerShell(t, ({ what, rows }) => {
     if (what === "remove") awaited = rows[row(rows)][0];
-    if (what === "remove" && windows) put = stand(awaited);
+    if (what === "remove" && windows) { put = stand(awaited); accessBefore = windowsAccess(awaited); }
     return undefined;
   });
   if (windows) failsAsItGoes(t, row, how);
@@ -631,8 +637,47 @@ for (const on of [false, true]) for (const how of Object.keys(LAST_LOOKS) as (ke
   });
   assert.ok(put);
   assert.deepEqual([stand(awaited), stand(from), entries()], [put, original, before]);
+  if (windows) assert.equal(windowsAccess(awaited), accessBefore);
   if (!folder) assert.equal(fs.readFileSync(`${awaited}:Zone.Identifier`, "utf8"), "Kept by hand");
   if (!windows && how === "others") assert.equal(fs.readFileSync(`${awaited}:notes`, "utf8"), "Kept by hand");
+});
+
+// Intent: the same, for a second hard link (BY_HANDLE_FILE_INFORMATION link count at byte 40) given to a file of the copy on
+// Windows as Packdeck removes it: Packdeck leaves it with its access list intact and names it.
+for (const on of [false, true]) for (const name of ["planner", "reviewer"]) moveTest(`a file of the copy of ${name} switched ${on ? "back on" : "off"} on Windows stays and is named when it gets a second hard link as Packdeck removes it`, (t) => {
+  const { live, file, planner, turn, entries } = single(t), folder = name === "planner", switchTo = folder ? planner : turn, at = folder ? live : file;
+  let going: ((entry: string) => void) | undefined;
+  onSystem(t, " on Windows", live, undefined, (entry) => going?.(entry));
+  switchTo(false);
+  const [{ quarantinePath: parked }] = entries();
+  if (!on) switchTo(true);
+  const [from, to] = on ? [parked, at] : [at, parked], original = stand(from), before = entries(), { fchmodSync } = fs;
+  const second = path.join(path.dirname(to), "second-link.md");
+  let left = folder ? Object.keys(files).length : 1, awaited = "", put: unknown, accessBefore = "";
+  t.mock.method(fs, "fchmodSync", (handle: number, mode: fs.Mode) => { fchmodSync(handle, mode); if (--left === 0) failWith("ENOSPC"); });
+  forPowerShell(t, ({ what, rows }) => {
+    if (what === "remove") {
+      awaited = rows[rows.length - 1][0];
+      if (windows) {
+        fs.linkSync(awaited, second);
+        put = stand(awaited);
+        accessBefore = windowsAccess(awaited);
+      }
+    }
+    return undefined;
+  });
+  if (!windows) going = (entry) => {
+    if (entry !== awaited) return;
+    fs.linkSync(entry, second);
+    put = stand(entry);
+  };
+  assert.throws(() => switchTo(on), (error: Error) => {
+    assert.equal(error.message, `Cannot switch ${name}: ENOSPC: refused by the disk. Packdeck could not clean up its copy of ${name}. Check ${awaited}.`);
+    return true;
+  });
+  assert.ok(put);
+  assert.deepEqual([stand(awaited), stand(second), stand(from), entries()], [put, put, original, before]);
+  if (windows) assert.deepEqual([windowsAccess(awaited), windowsAccess(second)], [accessBefore, accessBefore]);
 });
 
 // Intent: the ruling that Packdeck does nothing to an entry of somebody else, and "The identifier ... and the volume serial number
@@ -671,14 +716,47 @@ if (windows) for (const step of ["ask about", "make", "name", "remove"] as const
 });
 
 // Intent: the ruling that a removal Packdeck cannot finish leaves the entry as it was, for the folders of a copy it takes away again
-// since not all could be made: the last one stays, and can still be written to, when it has a stream by then, or Windows does not tell.
+// since not all could be made: the last one stays with its exact Windows access list, and can still be written to, when it has a
+// stream by then, or Windows does not tell or refuses removal.
 if (windows) for (const [how, why] of Object.entries(LAST_LOOKS) as [keyof typeof LAST_LOOKS, string][]) test(`a folder that Packdeck made on Windows stays open to its owner when ${why} as Packdeck takes it away again`, (t) => {
   const root = scratchFolder(t, "packdeck-undo-"), { dev, ino } = fs.lstatSync(root, { bigint: true });
+  const reference = path.join(root, "reference");
+  fs.mkdirSync(reference);
+  const expectedAccess = windowsAccess(reference);
+  assert.match(expectedAccess, /^D:AI/);
   failsAsItGoes(t, () => 0, how);
   assert.throws(() => makeFolders(root, `${dev}:${ino}`, [{ into: 0, name: "drafts" }, { into: 0, name: "notes" }, { into: 0, name: "Drafts" }]));
-  assert.deepEqual(fs.readdirSync(root).sort(), ["drafts", "notes"]);
+  assert.deepEqual(fs.readdirSync(root).sort(), ["drafts", "notes", "reference"]);
+  assert.equal(windowsAccess(path.join(root, "notes")), expectedAccess);
   fs.writeFileSync(path.join(root, "notes", "minor.md"), "Kept by hand");
   assert.equal(fs.readFileSync(path.join(root, "notes", "minor.md"), "utf8"), "Kept by hand");
+});
+
+// Intent: scenario windows-nothing-at-the-place-replaced — restored Windows access rights (SDDL including inheritance flags) for
+// both inherited and explicit DACLs, ReadOnly restoration when Mark fails at SetFileInformationByHandle, and second hard links.
+if (windows) for (const acl of ["inherited", "explicit"] as const) for (const kind of ["file", "folder"] as const) for (const how of [...(Object.keys(LAST_LOOKS) as (keyof typeof LAST_LOOKS)[]), ...(kind === "file" ? ["second-link" as const] : [])]) test(`a Windows ${acl} ${kind} keeps its exact security descriptor and read-only attribute when removal stops (${how})`, (t) => {
+  const root = scratchFolder(t, "packdeck-acl-"), entry = path.join(root, kind === "file" ? "object.bin" : "sub"), second = path.join(root, "second.bin");
+  if (kind === "file") fs.writeFileSync(entry, "blob 27");
+  else fs.mkdirSync(entry);
+  if (acl === "explicit") protectWindowsAccess(entry);
+  else assert.match(windowsAccess(entry), /^D:AI/);
+  if (kind === "file") fs.chmodSync(entry, 0o444);
+  if (how === "second-link") fs.linkSync(entry, second);
+  t.after(() => { for (const at of [entry, second]) if (fs.existsSync(at) && kind === "file") fs.chmodSync(at, 0o666); });
+  const accessBefore = windowsAccess(entry), kept = stand(entry), { dev, ino } = fs.lstatSync(entry, { bigint: true });
+  if (how !== "second-link") failsAsItGoes(t, () => 0, how);
+  assert.throws(() => removeEntries([{ file: entry, which: `${dev}:${ino}` }]), (error: Error) => {
+    assert.equal((error as WindowsEntryError).at, 0);
+    return true;
+  });
+  assert.deepEqual([stand(entry), windowsAccess(entry)], [kept, accessBefore]);
+  if (kind === "file") assert.equal(fs.lstatSync(entry).mode & 0o200, 0);
+  if (how === "second-link") {
+    assert.deepEqual([stand(second), windowsAccess(second)], [kept, accessBefore]);
+    fs.unlinkSync(second);
+    removeEntries([{ file: entry, which: `${dev}:${ino}` }]);
+    assert.equal(fs.existsSync(entry), false);
+  }
 });
 
 // Intent: the ruling that Packdeck protects replacements in its hidden copy and refuses a move it cannot verify. Bounded check
@@ -1209,6 +1287,7 @@ if (process.platform === "linux") for (const { on, off } of [{ on: false, off: f
   // The time that a change gets can be the same as that of one right before it.
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
   change(closed);
+  assert.equal(isAtRest(closed), false);
   const original = stand(from), before = recorded(), theirs = exactly(closed), all = () => fs.readdirSync(path.dirname(place)).sort(), there = all();
   for (let tries = 0; tries < 2; tries += 1) refusesChanged(() => turn(on), "planner", closed);
   assert.deepEqual([exactly(closed), all(), stand(from), recorded()], [theirs, there, original, before]);
@@ -1582,6 +1661,32 @@ for (const { on, off } of [{ on: false, off: false }, { on: false, off: true }, 
   });
   assert.throws(() => turn(on), (error: Error) => {
     assert.equal(reason(error.message), `Cannot switch planner: Packdeck could not ${off ? putBack : copyIn} ${theirs}${off ? " later" : ""} (it was changed or replaced), so it moved nothing`);
+    return true;
+  });
+  assert.deepEqual([exactly(theirs), recorded()], [put, before]);
+  fs.rmdirSync(theirs);
+  fs.renameSync(`${theirs}-moved`, theirs);
+  assert.deepEqual(stand(from), original);
+  turn(on);
+  assert.deepEqual([stand(to), under(from)], [original, []]);
+});
+
+// Intent: the same ruling, right before PowerShell makes the copy's folders on Windows: the replacement stays empty and is named.
+for (const on of [false, true]) moveTest(`a folder somebody puts in place of the one a subagent switched ${on ? "back on" : "off"} goes to as Windows makes its folders stays as it is, and a later try works`, (t) => {
+  const { live, parked, recorded, turn } = setupOn(t, " on Windows");
+  if (on) turn(false);
+  const [from, to] = on ? [parked, live] : [live, parked], original = stand(from), before = recorded(), theirs = path.dirname(to);
+  let put: unknown;
+  forPowerShell(t, ({ what, rows }) => {
+    if (what === "make" && !put && rows[0][0] === theirs) {
+      moveAway(theirs);
+      fs.mkdirSync(theirs);
+      put = exactly(theirs);
+    }
+    return undefined;
+  });
+  assert.throws(() => turn(on), (error: Error) => {
+    assert.equal(reason(error.message), `Cannot switch planner: ${theirs} was moved, changed or replaced, or could not be checked`);
     return true;
   });
   assert.deepEqual([exactly(theirs), recorded()], [put, before]);

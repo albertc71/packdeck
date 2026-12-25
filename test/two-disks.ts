@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { powershell } from "../src/windows-job.ts";
 
 // Ahead of any stand-in for another system or another call.
 const windows = process.platform === "win32", { chmodSync } = fs;
@@ -99,13 +100,48 @@ export function failsAsItGoes(t: TestContext, entry: (rows: string[][]) => numbe
     const { what, rows } = askedOf(options);
     if (what !== "remove" && what !== "make") return start();
     const [csharp, ...rest] = String(options.input).split("\n"), text = Buffer.from(csharp, "base64").toString();
-    const step = how === "refused" ? "static void Mark(SafeFileHandle entry) {" : "static string StreamsOf(SafeFileHandle entry) {";
-    assert.ok(text.includes(step));
     const turn = what === "make" ? 1 : (how === "refused" ? rows.length : 2 * rows.length) - entry(rows);
-    const then = how === "others" ? 'return ":notes:$DATA\\n";' : `throw new Win32Exception(${how === "unread" ? 234 : 5});`;
-    options.input = [Buffer.from(text.replace(step, `static int turns;\n  ${step}\n    if (++turns == ${turn}) ${then}`)).toString("base64"), ...rest].join("\n");
+    let patched: string;
+    if (how === "refused") {
+      // Inject after Mark clears ReadOnly so the failure exercises ReadOnly restoration and Discard's access restoration.
+      const step = "static void Mark(SafeFileHandle entry) {";
+      const call = "if (SetFileInformationByHandle(entry, 21, BitConverter.GetBytes(3), 4) || SetFileInformationByHandle(entry, 4, new byte[] { 1 }, 1)) return;\n    Win32Exception refused = new Win32Exception();";
+      assert.ok(text.includes(step) && text.includes(call));
+      patched = text
+        .replace(step, `static int turns;\n  ${step}`)
+        .replace(call, `bool refuse = ++turns == ${turn};\n    if (!refuse && (SetFileInformationByHandle(entry, 21, BitConverter.GetBytes(3), 4) || SetFileInformationByHandle(entry, 4, new byte[] { 1 }, 1))) return;\n    Win32Exception refused = refuse ? new Win32Exception(5) : new Win32Exception();`);
+    } else {
+      const step = "static string StreamsOf(SafeFileHandle entry) {";
+      assert.ok(text.includes(step));
+      const then = how === "others" ? 'return ":notes:$DATA\\n";' : "throw new Win32Exception(234);";
+      patched = text.replace(step, `static int turns;\n  ${step}\n    if (++turns == ${turn}) ${then}`);
+    }
+    options.input = [Buffer.from(patched).toString("base64"), ...rest].join("\n");
     return start();
   });
+}
+
+// Runs PowerShell through the unmocked spawnSync so test-side ACL checks bypass stand-ins for Packdeck's own calls.
+function realPowerShell(script: string, env: Record<string, string>): string {
+  const { file, args } = powershell(`$ErrorActionPreference = 'Stop'\n$env:PSModulePath = "$PSHOME\\Modules"\n${script}`);
+  const result = spawnSync(file, args, { stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", windowsHide: true, timeout: 60_000, env: { ...process.env, ...env } });
+  assert.equal(result.status, 0, result.stderr || result.error?.message);
+  return result.stdout.trim();
+}
+
+// The DACL of a Windows entry in SDDL form, including inheritance flags (AI/ID vs P) and every rule.
+export function windowsAccess(file: string): string {
+  const sddl = realPowerShell("(Get-Acl -LiteralPath $env:PACKDECK_ACL_PATH).GetSecurityDescriptorSddlForm('Access')", { PACKDECK_ACL_PATH: file });
+  assert.ok(sddl.startsWith("D:"), `unexpected SDDL: ${sddl}`);
+  return sddl;
+}
+
+// Converts inherited Windows rules on an entry into explicit rules with DACL protection enabled (D:P...).
+export function protectWindowsAccess(file: string): string {
+  realPowerShell("$item = Get-Item -LiteralPath $env:PACKDECK_ACL_PATH -Force; $acl = $item.GetAccessControl('Access'); $acl.SetAccessRuleProtection($true, $true); $item.SetAccessControl($acl)", { PACKDECK_ACL_PATH: file });
+  const sddl = windowsAccess(file);
+  assert.match(sddl, /^D:P/);
+  return sddl;
 }
 
 // Runs something each time PowerShell has answered, which can give another answer.
@@ -301,7 +337,7 @@ export function asOnWindows(t: TestContext, kept = (_file: string): string | und
         } catch {
           return stopped(at, 234);
         }
-        if ([...streams(file).keys()].join() !== seen[at]) return stopped(at);
+        if ([...streams(file).keys()].join() !== seen[at] || (!folder && lstatSync(file).nlink > 1)) return stopped(at);
         if (folder) rmdirSync(file);
         else unlinkSync(file);
       }
@@ -343,7 +379,8 @@ export function whenHidden(t: TestContext, to: string, run: (shown: string) => v
 
 // Whether Packdeck will use its closed folder again: the time of the file in it is that of its last change.
 const isKept = (folder: string) => {
-  const stamp = fs.lstatSync(path.join(folder, STAMP), { bigint: true, throwIfNoEntry: false }), off = stamp && stamp.mtimeNs - fs.lstatSync(folder, { bigint: true }).ctimeNs;
+  const stamp = fs.lstatSync(path.join(folder, STAMP), { bigint: true, throwIfNoEntry: false });
+  const off = stamp?.isFile() ? stamp.mtimeNs - fs.lstatSync(folder, { bigint: true }).ctimeNs : undefined;
   return off !== undefined && off > -2000n && off < 2000n;
 };
 
@@ -361,20 +398,20 @@ export function makeHidden(place: string): void {
   keepAgain(folder);
 }
 
-// Whether a folder is one that Packdeck left for the next move, closed and with no copy in it. A look into it changes it, so its
-// time is kept again if that was right before.
+// Whether a folder is one that Packdeck left for the next move, closed, stamped and with no copy in it. A look into it changes
+// its change time, so the stamp is refreshed only after confirming it was already valid.
 export function isAtRest(folder: string): boolean {
   const info = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
   if (!isHidden(folder) || !info?.isDirectory() || Number(info.mode & 0o7777n) !== CLOSED) return false;
   // Nothing has ever been put in it.
   if (info.birthtimeNs === info.ctimeNs && info.mtimeNs === info.ctimeNs) return true;
-  const kept = isKept(folder);
+  if (!isKept(folder)) return false;
   chmodSync(folder, 0o700);
   try {
     return !fs.readdirSync(folder).some((name) => name !== STAMP);
   } finally {
     chmodSync(folder, CLOSED);
-    if (kept) keepAgain(folder);
+    keepAgain(folder);
   }
 }
 

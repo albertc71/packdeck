@@ -472,3 +472,42 @@ test("doctor refuses an unknown option, a threshold without a number in range or
   const report = JSON.parse(cli(home, ["--json"]).stdout) as DoctorReport;
   assert.deepEqual(report.findings.map((finding) => [finding.kind, finding.file]), [["unreadable", "~/.packdeck/settings.json"]]);
 });
+
+// Intent: keeping Packdeck's closed .packdeck-move working folder beside agents, commands, hooks and skills roots must not
+// produce false doctor warnings, while a real unreadable sibling folder is still reported.
+test("doctor skips Packdeck's closed .packdeck-move folder in agent, command, hook and skill roots", (t) => {
+  const home = scratch(t);
+  const homes = defaultHomes(home);
+  const roots = [
+    path.join(homes.gemini, "agents"),
+    path.join(homes.claude, "commands"),
+    path.join(homes.claude, "hooks"),
+    path.join(homes.claude, "skills"),
+  ];
+  const moveFolders = roots.map((root) => path.join(root, ".packdeck-move"));
+  const posixClosed = process.platform !== "win32" && process.getuid?.() !== 0;
+  const closedSibling = path.join(homes.gemini, "agents", "locked-subagent");
+  for (const folder of moveFolders) {
+    write(path.join(folder, "stamp"), "");
+    // Unclosed frontmatter would emit a yaml finding on every platform if doctor descended into .packdeck-move.
+    write(path.join(folder, "partial.md"), "---\nname: [broken\n");
+    if (posixClosed) fs.chmodSync(folder, 0o1300);
+  }
+  if (posixClosed) {
+    fs.mkdirSync(closedSibling, { recursive: true });
+    fs.chmodSync(closedSibling, 0o000);
+  }
+  let findings: DoctorReport["findings"];
+  try {
+    findings = runDoctor(homes).findings;
+  } finally {
+    if (posixClosed) {
+      fs.chmodSync(closedSibling, 0o755);
+      for (const folder of moveFolders) fs.chmodSync(folder, 0o755);
+    }
+  }
+  assert.deepEqual(
+    findings.map((finding) => [finding.kind, finding.file]),
+    posixClosed ? [["unreadable", "~/.gemini/config/agents/locked-subagent"]] : [],
+  );
+});

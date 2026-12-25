@@ -374,7 +374,7 @@ interface FoundSkill {
 }
 
 // Never descended into: version control, installed packages and Packdeck's own working folders.
-const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
+const SKIP = new Set([".git", "node_modules", ".trash", ".staging", ".packdeck-move"]);
 
 // Folders other than skill roots whose entries a harness follows by name: agents, commands, prompts, hooks. readers
 // names the harnesses whose subagents or commands the folder's Markdown files are; without it only links are checked.

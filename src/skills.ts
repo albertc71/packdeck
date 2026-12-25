@@ -8,7 +8,7 @@ import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { DISK, type FolderView } from "./returned-skills.ts";
 import type { HarnessId, QuarantineEntry, SkillRecord, UnopenedFolder } from "./types.ts";
 
-const SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
+const SKIP = new Set([".git", "node_modules", ".trash", ".staging", ".packdeck-move"]);
 
 // Front matter as parsed from each SKILL.md, by file, with the text it came from.
 export type ParsedMatter = Map<string, { text: string; matter: FrontMatter }>;

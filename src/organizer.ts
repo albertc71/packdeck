@@ -111,7 +111,7 @@ function plainHead(file: string, boundary: string, seen: fs.BigIntStats): Buffer
   } catch { return null; }
 }
 
-const DISCOVERY_SKIP = new Set([".git", "node_modules", ".trash", ".staging"]);
+const DISCOVERY_SKIP = new Set([".git", "node_modules", ".trash", ".staging", ".packdeck-move"]);
 const DISCOVERY_ENTRIES = 20_000;
 const DISCOVERY_DEPTH = 24;
 

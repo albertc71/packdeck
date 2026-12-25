@@ -12,7 +12,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { loadQuarantine } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { asOnWindows, beside, clearBeside, exactly, ignoresCase, isCopy, isHidden, lookAlikes, moveTest, onAnotherDisk, openAll, putAlike, reason, stand, under, whenHidden, withoutChangeTime } from "./two-disks.ts";
+import { asOnWindows, beside, clearBeside, exactly, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, lookAlikes, moveTest, onAnotherDisk, openAll, putAlike, reason, stand, under, whenHidden, withoutChangeTime } from "./two-disks.ts";
 
 // Packdeck protects its copy on Windows in another way than on Linux, so what goes by that is tried in both.
 const windows = process.platform === "win32", systems = windows ? [""] : ["", " on Windows"];
@@ -325,13 +325,22 @@ for (const { system, back } of [...systems.map((system) => ({ system, back: "" }
 
   // The first file is whole by then and the second one is not.
   const kept: string[] = [], left = () => [...new Set(kept.map((file) => path.relative(path.dirname(to), file).split(path.sep)[0]))];
-  for (const file of whole.slice(0, 2)) {
+  for (const [index, file] of whole.slice(0, 2).entries()) {
     [parts, rewrite, failed] = [0, path.normalize(file), false];
     let message = "";
     assert.throws(off, (error: Error) => { message = error.message; return true; });
-    kept.push(theirs);
     assert.equal(message, `${refusedBy}. Packdeck could not clean up its copy of changelog. Check ${theirs}.`);
     assert.match(fs.readFileSync(theirs, "utf8"), file === "SKILL.md" ? /^x{5}$/ : /^x{6,}$/);
+    // On Linux tampering inside .packdeck-move spoils its stamp so later retries refuse it until moved away.
+    if (process.platform === "linux" && !system) {
+      const closed = path.join(path.dirname(to), HIDDEN);
+      assert.equal(isAtRest(closed), false);
+      assert.throws(off, (error: Error) => { assert.equal(error.message, `changelog stays on for Cursor: ${closed} is not as Packdeck left it. Check it and move it away before you try again`); return true; });
+      const aside = `${closed}-kept-${index}`;
+      fs.renameSync(closed, aside);
+      theirs = path.join(aside, path.relative(closed, theirs));
+    }
+    kept.push(theirs);
     assert.deepEqual([beside(to).sort(), under(from), loadQuarantine(homes.packdeck)], [left().sort(), whole, []]);
   }
 

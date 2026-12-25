@@ -101,6 +101,7 @@ function walkCommandFiles(dir: string, base: string, out: Array<{ full: string; 
   }
   if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
   for (const entry of folderEntries(dir, unopened)) {
+    if (entry.name === ".packdeck-move") continue;
     const full = path.join(dir, entry.name);
     let stat: fs.Stats | undefined;
     try {

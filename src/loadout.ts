@@ -43,7 +43,7 @@ export const TOKEN_METHOD =
   "Prompt estimates use ceil(UTF-8 bytes / 4) of the name and description each agent lists for a skill, subagent or command; Codex lists a skill's name and SKILL.md location, and its description only when its settings turn that on. Hooks and MCP servers are counted as config-only metadata.";
 
 const MAX_READ_BYTES = 1024 * 1024;
-const SKIP_DIRS = new Set([".git", "node_modules", ".trash", ".staging"]);
+const SKIP_DIRS = new Set([".git", "node_modules", ".trash", ".staging", ".packdeck-move"]);
 const KINDS: LoadoutItemKind[] = ["skill", "hook", "agent", "mcp", "command"];
 
 // Workspace directory precedence per harness (matching HARNESSES.reads order for repo-local overrides).

@@ -232,7 +232,7 @@ export interface ApplyDedupePlan {
   installed: InstalledCopy[];
 }
 
-export const SKIP_DIRS = new Set([".git", "node_modules", ".trash", ".staging"]);
+export const SKIP_DIRS = new Set([".git", "node_modules", ".trash", ".staging", ".packdeck-move"]);
 const MAX_DIR_FILES = 5_000;
 const MAX_DIR_BYTES = 32 * 1024 * 1024;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
