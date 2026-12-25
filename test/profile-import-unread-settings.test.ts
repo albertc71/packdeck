@@ -16,7 +16,7 @@ import {
 } from "../src/profile-sync.ts";
 import { ensureHome, savePack, saveProfiles, saveTags } from "../src/store.ts";
 import type { PackRecord, Profile, SkillRecord } from "../src/types.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { denyList, denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -807,4 +807,193 @@ test("an export says 0.3.0 and older cannot import it when a file could not be r
     fields: ["unread"],
     older: ["Packdeck 0.3.0 and older cannot import this export. To make one they can import, fix each file or folder named here and export again."],
   });
+});
+
+// The profile import preview's own words for the two parts the tests below pick, and for a file or folder it names.
+const DEPLOY_PICK = "team-pack slash command deploy";
+const TESTER_PICK = "team-pack subagent tester";
+const LINK = " (it is a link, which Packdeck does not follow)";
+const couldNotCompare = (what: string, place: string, why = "") => `Any ${what} ${place} from team-pack could not be compared; this computer could not read ${place}${why}`;
+
+// Intent: the follow-up to the preview's unreadable settings files: "says a picked slash command or subagent could not be
+// compared, naming its file, when this computer's copy of that file cannot be read, instead of listing it under missing
+// parts", and the ask to cover linked folders too. Bounded check of one rule on the real engine: a picked command or
+// subagent is called missing exactly when it is not found and no file or folder this computer could not read may be or
+// hold it, and each one that may is named. Every state of the pack's manifest, two command files, two subagent files and
+// their two folders on this computer: 2 x 4 x 4 x 4 x 5 x 2 x 2 = 2560 cases, or 2 x 3 x 3 x 3 x 4 x 2 x 2 = 864 where
+// this computer cannot make a link to a file.
+test("bounded check: whichever command, subagent and manifest files this computer cannot read, does not have or finds linked, import preview calls a picked command or subagent missing only when nothing unreadable may be it, and names the file or folder", { skip: readsEverything }, (t) => {
+  const [manifest, deploy, rollback, tester, reviewer] = [".claude-plugin/plugin.json", "commands/deploy.md", "commands/rollback.md", "agents/tester.md", "agents/reviewer.md"];
+  const files = {
+    [manifest]: JSON.stringify({ name: "team-pack" }),
+    "skills/sql-tuning/SKILL.md": SQL,
+    [deploy]: DEPLOY,
+    [rollback]: DEPLOY.replace("Deploys the branch to", "Rolls back"),
+    [tester]: TESTER,
+    [reviewer]: TESTER.replace("name: tester", "name: reviewer"),
+  };
+  // An export leaves out a member's id when that id holds a word it does not share, so a pick can come by name alone.
+  const [byId, byName] = [true, false].map((withId) => [
+    { packId: "team-pack", kind: "command" as const, ...(withId ? { memberId: "library:team-pack:.:commands/deploy.md" } : {}), memberName: "deploy" },
+    { packId: "team-pack", kind: "agent" as const, ...(withId ? { memberId: "library:team-pack:agent:tester.md" } : {}), memberName: "tester" },
+  ]);
+  const src = makePackHome(t, "packdeck-picks-src-", "team-pack", files, ["skills/sql-tuning"], [{ name: "By id", on: false, members: byId }, { name: "By name", on: false, members: byName }]);
+  const dst = makePackHome(t, "packdeck-picks-dst-", "team-pack", { ...files, "notes/shared.md": TESTER }, ["skills/sql-tuning"]);
+  const { json } = exportPortableProfiles(src.home);
+  const fileLinks = canLinkFiles(t, path.dirname(dst.at("notes/shared.md")));
+
+  type State = "readable" | "closed" | "gone" | "linked" | "named tester";
+  let cases = 0;
+  const check = (now: Record<string, State>) => {
+    const preview = previewPortableProfileImport(dst.home, json);
+    const linked = (place: string) => now[place] === "linked";
+    const unread = (file: string) => now[file] === "closed" || linked(file);
+    // The files or folders to blame for each pick: none when it is found or truly missing. Without its only manifest the
+    // pack shows no plugin at all, and a linked folder shows none of its files, so each is to blame for all it holds.
+    const noPlugin = unread(manifest);
+    const forDeploy = noPlugin ? [manifest] : linked("commands") ? ["commands"] : unread(deploy) ? [deploy] : [];
+    const testerFound = !noPlugin && !linked("agents") && (now[tester] === "readable" || now[reviewer] === "named tester");
+    const forTester = noPlugin ? [manifest] : linked("agents") ? ["agents"] : testerFound ? [] : [tester, reviewer].filter(unread).slice(0, 1);
+    const expected = {
+      missing: [
+        ...(forDeploy.length === 0 && now[deploy] === "gone" ? [DEPLOY_PICK] : []),
+        ...(forTester.length === 0 && !testerFound ? [TESTER_PICK] : []),
+      ],
+      unread: [...(forDeploy.length > 0 ? [DEPLOY_PICK] : []), ...(forTester.length > 0 ? [TESTER_PICK] : [])],
+    };
+    const label = JSON.stringify(now);
+    assert.equal(preview.profiles.length, 2, label);
+    for (const entry of preview.profiles) {
+      assert.deepEqual({ missing: entry.missingPartRefs, unread: entry.unreadPartRefs, unchecked: entry.uncheckedPartRefs }, { ...expected, unchecked: [] }, `${entry.name}: ${label}`);
+    }
+    // A closed file that no pick needs is still named for the hooks and tool servers its front matter may declare.
+    const about = (file: string) => {
+      const pick = forDeploy.includes(file) ? "commands" : forTester.includes(file) ? "subagents" : null;
+      if (linked(file)) return pick ? [couldNotCompare(`${pick} declared in`, file, LINK)] : [];
+      return now[file] === "closed" ? [couldNotCompare(`${pick ? `${pick}, ` : ""}hooks and tool servers declared in`, file)] : [];
+    };
+    const notices = noPlugin
+      ? [couldNotCompare("commands, subagents, hooks and tool servers that need", manifest)]
+      : [
+          ...(linked("commands") ? [couldNotCompare("commands in", "commands", LINK)] : [deploy, rollback].flatMap(about)),
+          ...(linked("agents") ? [couldNotCompare("subagents in", "agents", LINK)] : [tester, reviewer].flatMap(about)),
+        ];
+    assert.deepEqual(preview.unreadFiles.map(stripErrno).sort(), notices.sort(), label);
+    cases += 1;
+  };
+  const link: State[] = fileLinks ? ["linked"] : [];
+  const states: Array<[string, State[]]> = [
+    [manifest, ["readable", "closed"]],
+    [deploy, ["readable", "closed", "gone", ...link]],
+    [rollback, ["readable", "closed", "gone", ...link]],
+    [tester, ["readable", "closed", "gone", ...link]],
+    [reviewer, ["readable", "closed", "gone", ...link, "named tester"]],
+    ["commands", ["readable", "linked"]],
+    ["agents", ["readable", "linked"]],
+  ];
+  // Puts the file or folder in one state and says how to undo it.
+  const put = (place: string, state: State): (() => void) => {
+    const at = dst.at(place);
+    if (!(place in files)) {
+      if (state === "readable") return () => {};
+      const moved = dst.at(`held-${place}`);
+      fs.renameSync(at, moved);
+      fs.symlinkSync(moved, at, "junction");
+      return () => {
+        fs.unlinkSync(at);
+        fs.renameSync(moved, at);
+      };
+    }
+    fs.rmSync(at, { force: true });
+    if (state === "linked") fs.symlinkSync(dst.at("notes/shared.md"), at, "file");
+    else if (state !== "gone") fs.writeFileSync(at, state === "named tester" ? TESTER : files[place]);
+    return state === "closed" ? denyRead(at) : () => {};
+  };
+  const walk = (at: number, now: Record<string, State>) => {
+    if (at === states.length) return check(now);
+    const [place, each] = states[at];
+    for (const state of each) {
+      const undo = put(place, state);
+      try {
+        walk(at + 1, { ...now, [place]: state });
+      } finally {
+        undo();
+      }
+    }
+  };
+  walk(0, {});
+  assert.equal(cases, fileLinks ? 2560 : 864);
+  t.diagnostic(`${cases} cases`);
+});
+
+// Intent: the same goal, "naming its file", and the ask to cover linked folders, in a pack that brings two plugins with
+// files of the same name: a command's id names its plugin, so the other plugin's file or linked folder is never blamed,
+// and a subagent's own file is named although a folder that cannot be listed might hold one too.
+test("a picked command or subagent in a pack with two plugins is matched to its own unreadable file or linked folder, also beside a folder that cannot be listed", { skip: readsEverything }, (t) => {
+  const plugin = (name: string, skill: string) => ({
+    [`plugins/${name}/.claude-plugin/plugin.json`]: JSON.stringify({ name }),
+    [`plugins/${name}/skills/${skill}/SKILL.md`]: SQL.replace("sql-tuning", skill),
+    [`plugins/${name}/commands/deploy.md`]: DEPLOY,
+  });
+  const files = { ...plugin("db", "sql-tuning"), ...plugin("web", "page-speed"), "plugins/web/agents/tester.md": TESTER, "plugins/db/agents/reviewer.md": TESTER.replace("name: tester", "name: reviewer") };
+  const skills = ["plugins/db/skills/sql-tuning", "plugins/web/skills/page-speed"];
+  const src = makePackHome(t, "packdeck-two-picks-src-", "team-pack", files, skills, [{
+    name: "Work",
+    on: false,
+    members: [
+      { packId: "team-pack", kind: "command", memberId: "library:team-pack:plugins/web:commands/deploy.md", memberName: "deploy" },
+      { packId: "team-pack", kind: "agent", memberId: "library:team-pack:agent:tester.md", memberName: "tester" },
+    ],
+  }]);
+  const dst = makePackHome(t, "packdeck-two-picks-dst-", "team-pack", files, skills);
+  const says = (...closed: string[]) => {
+    const preview = previewWith(src, dst, "this", closed);
+    const [{ missingPartRefs: missing, unreadPartRefs: unread, uncheckedPartRefs: unchecked }] = preview.profiles;
+    return { missing, unread, unchecked, picks: preview.unreadFiles.map(stripErrno).filter((line) => /^Any (?:commands|subagents)/.test(line)) };
+  };
+
+  assert.deepEqual(says("plugins/db/commands/deploy.md"), { missing: [], unread: [], unchecked: [], picks: [] }, "the other plugin's command of the same name is not the one picked");
+  const both = {
+    missing: [],
+    unread: [DEPLOY_PICK, TESTER_PICK],
+    unchecked: [],
+    picks: [
+      couldNotCompare("commands, hooks and tool servers declared in", "plugins/web/commands/deploy.md"),
+      couldNotCompare("subagents, hooks and tool servers declared in", "plugins/web/agents/tester.md"),
+    ],
+  };
+  assert.deepEqual(says("plugins/web/commands/deploy.md", "plugins/web/agents/tester.md"), both);
+  // Denying a folder's listing on Windows still lets each file in it be opened, so nothing is unsearched there.
+  if (process.platform !== "win32") {
+    const relist = denyList(dst.at("plugins/db/agents"));
+    try {
+      assert.deepEqual(says("plugins/web/commands/deploy.md", "plugins/web/agents/tester.md"), both, "with plugins/db/agents closed to listing");
+    } finally {
+      relist();
+    }
+  }
+
+  const linkFolder = (folder: string) => {
+    const [at, moved] = [dst.at(folder), dst.at(`held-${folder.replaceAll("/", "-")}`)];
+    fs.renameSync(at, moved);
+    fs.symlinkSync(moved, at, "junction");
+    return () => {
+      fs.unlinkSync(at);
+      fs.renameSync(moved, at);
+    };
+  };
+  const unlink = ["plugins/db/commands", "plugins/db/agents"].map(linkFolder);
+  assert.deepEqual(says(), { missing: [], unread: [], unchecked: [], picks: [] }, "the other plugin's linked folders take away nothing picked");
+  fs.rmSync(dst.at("plugins/web/agents/tester.md"));
+  assert.deepEqual(says(), { missing: [], unread: [TESTER_PICK], unchecked: [], picks: [couldNotCompare("subagents in", "plugins/db/agents", LINK)] }, "a subagent's id names no plugin, so any linked folder may hold it");
+  unlink.forEach((undo) => undo());
+  const relink = linkFolder("plugins/web/commands");
+  assert.deepEqual(says(), { missing: [TESTER_PICK], unread: [DEPLOY_PICK], unchecked: [], picks: [couldNotCompare("commands in", "plugins/web/commands", LINK)] }, "the picked command's own folder is a link");
+  relink();
+
+  fs.rmSync(dst.at("plugins/web/commands/deploy.md"));
+  assert.deepEqual(says("plugins/db/commands/deploy.md"), { missing: [DEPLOY_PICK, TESTER_PICK], unread: [], unchecked: [], picks: [] }, "parts that are gone stay missing");
+  const relinkOther = linkFolder("plugins/db/commands");
+  assert.deepEqual(says(), { missing: [DEPLOY_PICK, TESTER_PICK], unread: [], unchecked: [], picks: [] }, "the other plugin's linked folder cannot hold the command its id places elsewhere");
+  relinkOther();
 });

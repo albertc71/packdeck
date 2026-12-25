@@ -389,7 +389,7 @@ function ImportPane({ onClose }: { onClose: () => void }) {
                         <span className="text-warning-foreground">Not looked for, a folder could not be listed: {entry.uncheckedPartRefs.join(", ")}</span>
                       ) : null}
                       {entry.unreadPartRefs.length ? (
-                        <span className="text-warning-foreground">Not checked, a settings file could not be read: {entry.unreadPartRefs.join(", ")}</span>
+                        <span className="text-warning-foreground">Not checked, a file or folder could not be read: {entry.unreadPartRefs.join(", ")}</span>
                       ) : null}
                     </li>
                     )
