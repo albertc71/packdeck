@@ -47,6 +47,8 @@ export interface UnopenedFolder {
   commandFolder?: true;
 }
 
+export type GitRefKind = "branch" | "tag" | "commit";
+
 export interface PackRecord {
   manifestHome?: string;
   id: string;
@@ -64,6 +66,8 @@ export interface PackRecord {
   author: string;
   commit: string | null;
   branch: string | null;
+  // Distinguishes a branch, tag or commit when the same name can exist in more than one namespace.
+  refKind?: GitRefKind;
   defaultBranch: string | null;
   skills: SkillRecord[];
   installedPluginNames: string[];
