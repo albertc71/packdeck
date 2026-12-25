@@ -7,9 +7,9 @@ import { defaultHomes, packDir } from "../src/paths.ts";
 import { loadProfiles, PackdeckError } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-// Intent, from the report this fixes: adding a pack again with --skills was accepted when it gave a skill a profile holds by
-// name a second, different copy, after which no profile could be switched, or when it took that skill from the path the
-// profile recorded, after which that profile could not be turned on.
+// README Adding packs: re-adding a pack with --skills keeps every profile's held named skill switchable. Every switch
+// resolves all profiles' named skills, so an ambiguous copy breaks switching an unrelated profile (Other) as well as the
+// holding one (Writing).
 
 const API = "---\nname: api-design\ndescription: Design HTTP endpoints for the billing service.\n---\n\nUse plural nouns in paths.\n";
 const GRAPHQL = "---\nname: api-design\ndescription: Design GraphQL schemas for the web app.\n---\n\nPrefer connections over lists.\n";
