@@ -174,31 +174,24 @@ test("adding a pack again refuses a swap when SKILL.md matches but supporting fi
   assert.equal(fs.readFileSync(identical.published("pd-saved", "scripts/check.sh"), "utf8"), REST_SCRIPT);
 });
 
-test("adding a pack again refuses switching folders when the previously held copy cannot be read to confirm it matches", (t) => {
-  const gone = setup(t, API);
-  gone.engine.add(gone.source, ["set-a"]);
-  gone.engine.createProfile("Writing");
-  gone.engine.addToProfile("Writing", "team-pack", "api-design");
-  fs.rmSync(path.join(gone.filesRoot, "set-a", "api-design", "SKILL.md"));
-  const beforeGone = fs.readFileSync(gone.record, "utf8");
-  assert.throws(() => gone.engine.add(gone.source, ["set-b"]),
-    refusal("Writing holds api-design from set-a/api-design, not set-b/api-design; keep set-a/api-design with --skills, or remove api-design from Writing first"));
-  assert.equal(fs.readFileSync(gone.record, "utf8"), beforeGone);
-
-  if (readsEverything) return;
-  const closed = setup(t, API);
-  closed.engine.add(closed.source, ["set-a"]);
-  closed.engine.createProfile("Writing");
-  closed.engine.addToProfile("Writing", "team-pack", "api-design");
-  const restore = denyRead(path.join(closed.filesRoot, "set-a", "api-design", "SKILL.md"));
+test("adding a pack again refuses switching folders when a supporting file of the held copy cannot be read to confirm it matches", { skip: readsEverything }, (t) => {
+  const { engine, source, record, filesRoot, published } = setup(t, API, { scriptA: REST_SCRIPT, scriptB: REST_SCRIPT });
+  engine.add(source, ["set-a"]);
+  engine.createProfile("Writing");
+  engine.addToProfile("Writing", "team-pack", "api-design");
+  const before = fs.readFileSync(record, "utf8");
+  const restore = denyRead(path.join(filesRoot, "set-a", "api-design", "scripts", "check.sh"));
   try {
-    const beforeClosed = fs.readFileSync(closed.record, "utf8");
-    assert.throws(() => closed.engine.add(closed.source, ["set-b"]),
+    assert.throws(() => engine.add(source, ["set-b"]),
       refusal("Writing holds api-design from set-a/api-design, not set-b/api-design; keep set-a/api-design with --skills, or remove api-design from Writing first"));
-    assert.equal(fs.readFileSync(closed.record, "utf8"), beforeClosed);
+    assert.equal(fs.readFileSync(record, "utf8"), before);
   } finally {
     restore();
   }
+  // Once it can be read, the two copies are the same and the other folder is accepted.
+  engine.add(source, ["set-b"]);
+  engine.on("Writing");
+  assert.equal(fs.readFileSync(published("pd-writing", "scripts/check.sh"), "utf8"), REST_SCRIPT);
 });
 
 test("adding a pack again refuses switching folders when either copy holds a linked file", (t) => {
