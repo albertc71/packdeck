@@ -412,7 +412,7 @@ test("bounded check: an interrupted write whose yes was taken back waits while a
 for (const [stop, halfway] of [["halfway", true], ["with only its cleanup left", false]] as const) {
   test(`denying a yes while approvals.json is damaged still records the withdrawal when a write stopped ${stop}`, (t) => {
     const { engine, at, part, runs, interruptWithdrawal } = hookedLibrary(t);
-    const { pending } = interruptWithdrawal(false, halfway), file = at(APPROVALS), saved = fs.readFileSync(file, "utf8"), id = part("Stop").id;
+    const { pending, unblock } = interruptWithdrawal(false, halfway), file = at(APPROVALS), saved = fs.readFileSync(file, "utf8"), id = part("Stop").id;
     const damaged = '{"version":1,"approvals":[{"id":7}]}\n';
     fs.writeFileSync(file, damaged);
     assert.throws(() => engine.denyPart("team:.:hook:Missing:0:0"), { message: `approvals.json is not a list of approvals; ${ADVICE}` });
@@ -420,6 +420,7 @@ for (const [stop, halfway] of [["halfway", true], ["with only its cleanup left",
       () => engine.denyPart(id),
       (thrown: Error) => thrown.message.includes(`approvals.json is not a list of approvals; ${ADVICE}`) && thrown.message.includes(`recorded the withdrawal against an interrupted write and will take ${id} out once the file reads again`),
     );
+    unblock();
     assert.deepEqual([fs.readFileSync(file, "utf8"), fs.existsSync(pending)], [damaged, true]);
     assert.throws(() => engine.createProfile("Other"), /cannot be read as a list of yeses/);
     assert.equal(fs.readFileSync(file, "utf8"), damaged);

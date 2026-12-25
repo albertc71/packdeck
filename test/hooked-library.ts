@@ -154,10 +154,14 @@ export function hookedLibrary(t: TestContext) {
     });
     if (halfway) assert.throws(write, /could not put back approvals\.json/);
     else write();
-    if (deny) engine.denyPart(part("Stop").id);
-    blocked.mock.restore();
+    const unblock = () => blocked.mock.restore();
+    t.after(unblock);
+    if (deny) {
+      engine.denyPart(part("Stop").id);
+      unblock();
+    }
     assert.equal(JSON.parse(fs.readFileSync(pending, "utf8")).phase, halfway ? "writing" : "committed");
-    return { plugin, pending };
+    return { plugin, pending, unblock };
   };
   // Every file below the scratch home with what it holds, or where it leads.
   const files = (folder = root, found = new Map<string, string>()) => {
