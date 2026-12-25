@@ -3904,7 +3904,7 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
 
 // The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
 // skill folders are added, so Restore can add the folders the settings name when it reads them under its lock.
-function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network: NetworkOptions | undefined, worker: () => Promise<Invoke>): EngineOptions {
+export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network: NetworkOptions | undefined, worker: () => Promise<Invoke>, platform: NodeJS.Platform = process.platform): EngineOptions {
   const allowRootsOf = (homes: Homes) => [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((root) => root.path)])];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
   return {
@@ -3912,7 +3912,7 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
     crewEnv: env,
     accountsHome: accountsHomeFromEnv(env),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
-    claude: installedClaude(env, env.PACKDECK_CLAUDE_HOME ? path.resolve(homes.claude) : undefined),
+    claude: installedClaude(env, envValue(env, "PACKDECK_CLAUDE_HOME", platform) ? path.resolve(homes.claude) : undefined),
     agy: () => findAgy(env),
     homes,
     allowRoots: allowRootsOf(homes),
@@ -3921,7 +3921,7 @@ function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: Packdeck
       return { homes: now, allowRoots: allowRootsOf(now) };
     },
     registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
-    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes),
+    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes, platform),
     ...(network ? { network } : {}),
     worker,
   };
@@ -4154,13 +4154,43 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 
-export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
-  const homeEnv = (override: string, native: string, home: string) =>
-    env[override] ? { ...env, [native]: path.resolve(home) } : env;
-  const agentEnvs = new Map([
-    ["claude", homeEnv("PACKDECK_CLAUDE_HOME", "CLAUDE_CONFIG_DIR", homes.claude)],
-    ["codex", homeEnv("PACKDECK_CODEX_HOME", "CODEX_HOME", homes.codex)],
-  ]);
+// On Windows, a copied environment keeps each variable's original spelling, while Windows treats names without
+// case and passes a child the first spelling in sorted order when two differ only in case.
+function envValue(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform !== "win32") return Object.hasOwn(env, name) ? env[name] : undefined;
+  const target = name.toUpperCase();
+  for (const key of Object.keys(env).sort()) {
+    if (key.toUpperCase() === target && env[key] !== undefined) return env[key];
+  }
+  return undefined;
+}
+
+// Windows keeps only one of two variables whose names differ only in case, so every spelling of an overridden
+// or stripped variable is removed before the canonical uppercase key is set.
+function replaceEnv(env: NodeJS.ProcessEnv, native: string, value: string, alsoStrip: readonly string[] = []): NodeJS.ProcessEnv {
+  const drop = new Set([native, ...alsoStrip].map((name) => name.toUpperCase()));
+  const kept = Object.fromEntries(Object.entries(env).filter(([name]) => !drop.has(name.toUpperCase())));
+  return { ...kept, [native]: value };
+}
+
+export function commandEnv(env: NodeJS.ProcessEnv, homes: Homes, command: string, home?: string, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  if (command === "codex" && home) return replaceEnv(env, "CODEX_HOME", home);
+  if (command === "claude") {
+    // Stripping CLAUDE_SECURESTORAGE_CONFIG_DIR keeps a custom Claude home from reading credentials from another
+    // Claude home, matching claudeEnv in src/claude-code.ts.
+    return envValue(env, "PACKDECK_CLAUDE_HOME", platform)
+      ? replaceEnv(env, "CLAUDE_CONFIG_DIR", path.resolve(homes.claude), ["CLAUDE_SECURESTORAGE_CONFIG_DIR"])
+      : env;
+  }
+  if (command === "codex") {
+    return envValue(env, "PACKDECK_CODEX_HOME", platform)
+      ? replaceEnv(env, "CODEX_HOME", path.resolve(homes.codex))
+      : env;
+  }
+  return env;
+}
+
+export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes, platform: NodeJS.Platform = process.platform) {
   // The folder each agent's command writes its settings in.
   const agentHomes = new Map([["claude", homes.claude], ["codex", homes.codex]]);
   return {
@@ -4171,7 +4201,7 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes) {
       const run = process.platform === "win32" ? runInJob : runInGroup;
       // A Codex command given the home Packdeck checked is pointed at that place, so a home spelling that leads
       // elsewhere by now cannot send it to another home, and a command left running is known by that place.
-      const agentEnv = command === "codex" && home ? { ...env, CODEX_HOME: home } : agentEnvs.get(command) ?? process.env;
+      const agentEnv = commandEnv(env, homes, command, home, platform);
       return run(command, args, agentEnv, commandLimit(env), (command === "codex" && home) || (agentHomes.get(command) ?? homes.gemini), homes.packdeck);
     },
   };
