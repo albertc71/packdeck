@@ -7,7 +7,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 
 import { FirstDone, FirstRun, StayedAsItWas, Unread } from "./first-run"
 import { agentReach } from "./home-model"
-import { afterMenu, AgentStack, MEDIUM, MENU, MENU_ITEM, ScreenHeading, useContents, useLoaded } from "./home-parts"
+import { AgentStack, MEDIUM, MENU, MENU_ITEM, ScreenHeading, useContents, useLoaded, useMenuFocus } from "./home-parts"
 import { count, type Profile } from "./model"
 import { NeedsYou } from "./needs-you"
 import { usePanel, viewOn } from "./panel-state"
@@ -44,6 +44,7 @@ export function Home() {
 }
 
 function Decks({ onImport }: { onImport: () => void }) {
+  const menu = useMenuFocus()
   const { state, profiles, agents, memberSkills, enabled, skillsLoaded, actions } = usePanel()
   const contentsOf = useContents()
   const { reached } = agentReach(agents)
@@ -67,8 +68,8 @@ function Decks({ onImport }: { onImport: () => void }) {
           <p className="mt-[5px] text-muted-foreground">{!on.length ? "Flip a profile to use its skills" : !held.length ? "No skills in it yet" : !ready.length ? "No skills ready in your agents" : `${count(ready.length, "skill")} ready ${!everywhere ? "in your agents" : reached.length === 1 ? `in ${reached[0].display}` : `in all ${reached.length} agents`}`}</p>
         </div>
         <DropdownMenu>
-          <DropdownMenuTrigger render={<Button variant="brand" className={MEDIUM} data-focus-key="home-new" />}><PlusIcon data-icon="inline-start" />New</DropdownMenuTrigger>
-          <DropdownMenuContent align="end" sideOffset={6} finalFocus={afterMenu} className={MENU}>
+          <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="brand" className={MEDIUM} data-focus-key="home-new" />}><PlusIcon data-icon="inline-start" />New</DropdownMenuTrigger>
+          <DropdownMenuContent align="end" sideOffset={6} finalFocus={menu.finalFocus} className={MENU}>
             <DropdownMenuItem className={MENU_ITEM} data-focus-key="new-profile" onClick={actions.startCreate}><PlusIcon />New profile</DropdownMenuItem>
             <DropdownMenuItem className={MENU_ITEM} data-focus-key="home-add" onClick={actions.startAdd}><LinkIcon />Add a link or folder</DropdownMenuItem>
             {viewOn(state.data, "studio") && viewOn(state.data, "mix-with-ai") ? <DropdownMenuItem className={MENU_ITEM} data-focus-key="mix-with-ai" onClick={() => actions.studio("mix")}><ShuffleIcon />Mix a profile with AI</DropdownMenuItem> : null}

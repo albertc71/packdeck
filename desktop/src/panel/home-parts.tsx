@@ -79,13 +79,22 @@ export function Sheet({ title, description, onClose, busy, wide, children, testI
   )
 }
 
-// Where the keyboard goes as a menu closes. A menu closes after the sheet it opened has taken the keyboard, and would
-// otherwise take it back to its own button, behind the sheet, so what is typed next would reach no field.
-export function afterMenu(): HTMLElement | boolean {
-  const now = document.activeElement
-  const sheet = [...document.querySelectorAll<HTMLElement>("[role=dialog]")].at(-1)
-  if (sheet) return sheet.contains(now) ? false : sheet.querySelector<HTMLElement>("input:enabled, textarea:enabled, button:enabled") ?? sheet
-  return !now || now === document.body || Boolean(now.closest("[role=menu]"))
+// Where the keyboard goes once a menu has closed: into the form or question the menu opened, or else back to the menu's
+// button. The menu asks for a place while it closes, before some forms are drawn, and a place named then takes the
+// keyboard from the form after it, so what is typed next would reach no field. So the menu is given none, and this
+// decides once the form is there.
+export function useMenuFocus() {
+  const trigger = React.useRef<HTMLButtonElement>(null)
+  const finalFocus = React.useCallback(() => {
+    setTimeout(() => {
+      const now = document.activeElement
+      const dialog = [...document.querySelectorAll<HTMLElement>("[role=dialog]")].at(-1)
+      if (dialog) { if (!dialog.contains(now)) (dialog.querySelector<HTMLElement>("input:enabled, textarea:enabled, button:enabled") ?? dialog).focus() }
+      else if (!now || now === document.body) trigger.current?.focus()
+    })
+    return false
+  }, [])
+  return { trigger, finalFocus }
 }
 
 export const SheetEnd = ({ children }: { children: React.ReactNode }) => <div className="mt-5 flex flex-wrap justify-end gap-2">{children}</div>

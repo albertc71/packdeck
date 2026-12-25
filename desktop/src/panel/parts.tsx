@@ -11,6 +11,7 @@ import { Item } from "@/components/ui/item"
 import { Switch } from "@/components/ui/switch"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 
+import { useMenuFocus } from "./home-parts"
 import { agentList, count, sharedSwitchText, skillIn, type Pack } from "./model"
 import { LIBRARY_AGENTS, type Reached } from "./skill-switches"
 import { usePanel } from "./panel-state"
@@ -70,10 +71,11 @@ export function IconButton({ label, size = "icon", children, ...props }: Omit<Re
 }
 
 export function SwitchActions({ label, action, disabled, onAction }: { label: string; action: string; disabled?: boolean; onAction: () => void }) {
+  const menu = useMenuFocus()
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger render={<Button variant="outline" size="xs" aria-label={label} />}>More</DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
+      <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="outline" size="xs" aria-label={label} />}>More</DropdownMenuTrigger>
+      <DropdownMenuContent align="end" finalFocus={menu.finalFocus}>
         <DropdownMenuItem disabled={disabled} onClick={onAction}>{action}</DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>

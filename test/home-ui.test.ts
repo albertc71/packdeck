@@ -607,19 +607,34 @@ test("while the files are checked New profile, Restore and a clash's choice can 
   await waitForDom(doc, "the library read again", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
 });
 
-// The approved first minute goes from New to a named profile without a press in between. A menu closes only after the
-// form it opened is drawn, and took the keyboard back to New, so the name typed next reached no field.
-test("New profile and Add a link or folder keep the keyboard in their field once the New menu has closed", async (t) => {
+// The approved first minute goes from New to a named profile without a press in between, and a profile's page renames and
+// copies it the same way. A menu closes only after the form it opened is drawn, and took the keyboard back to its own
+// button, so the name typed next reached no field.
+test("a form opened from a menu keeps the keyboard in its field once the menu has closed", async (t) => {
   const { doc, requests, refresh, until } = await setup(t);
   requests["packdeck.profile.create"]({ name: "Daily" });
   refresh();
   await until("Home is drawn", () => doc.querySelector('[data-focus-key="home-new"]'));
-  for (const [choice, field] of [["New profile", "#input-name"], ["Add a link or folder", "#input-source"]]) {
-    await chooseMenu(doc, "New", choice);
+  const keeps = async (menu: string, choice: string, field: string) => {
+    await chooseMenu(doc, menu, choice);
     await until(`the menu closes behind ${choice}`, () => doc.querySelector(field) && !doc.querySelector('[role="menu"]'));
     await tick();
-    assert.ok(doc.activeElement === doc.querySelector(field), `${choice}: the keyboard is at ${doc.activeElement?.getAttribute("data-focus-key") ?? doc.activeElement?.tagName}`);
-    doc.activeElement!.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    const at = doc.activeElement === doc.querySelector(field) ? field : doc.activeElement?.getAttribute("data-focus-key") ?? doc.activeElement?.tagName;
+    doc.querySelector(field)!.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await until(`${choice} closes`, () => !doc.querySelector(field));
-  }
+    return `${choice}: ${at}`;
+  };
+  assert.deepEqual([await keeps("New", "New profile", "#input-name"), await keeps("New", "Add a link or folder", "#input-source")],
+    ["New profile: #input-name", "Add a link or folder: #input-source"]);
+  await openProfile(doc, "Daily");
+  const [rename, copy] = ['[aria-label="New profile name"]', '[aria-label="Name of copy"]'];
+  assert.deepEqual([await keeps("More for this profile", "Rename", rename), await keeps("More for this profile", "Duplicate", copy)],
+    [`Rename: ${rename}`, `Duplicate: ${copy}`]);
+
+  const more = doc.querySelector<HTMLButtonElement>('[data-focus-key="profile-more"]')!;
+  more.click();
+  await until("the menu has the keyboard", () => doc.activeElement?.closest('[role="menu"]'));
+  doc.activeElement!.dispatchEvent(new doc.defaultView!.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  await until("the menu closes with nothing chosen", () => !doc.querySelector('[role="menu"]'));
+  await until("the keyboard is back at the menu's button", () => doc.activeElement === more);
 });
