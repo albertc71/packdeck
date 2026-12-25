@@ -36,8 +36,6 @@ fs.mkdirSync(out, { recursive: true });
 const demoFolders = process.platform === "win32" ? path.join(path.parse(desktop).root, "packdeck-demo") : "/tmp/packdeck-demo";
 if (fs.existsSync(demoFolders)) throw new Error(`${demoFolders} already exists; remove it before recording`);
 const folderPack = path.join(demoFolders, "docs-pack");
-fs.mkdirSync(demoFolders);
-const root = path.join(fs.realpathSync(demoFolders), "scratch");
 
 async function freePort() {
   const server = net.createServer().listen(0, "127.0.0.1");
@@ -47,10 +45,7 @@ async function freePort() {
   return port;
 }
 
-const port = await freePort();
-const executable = createRequire(import.meta.url)("electron");
-const args = [desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`];
-async function capture(app, connected) {
+async function capture(app, connected, port) {
   const endpoint = `http://127.0.0.1:${port}`;
   for (let tries = 0; !(await fetch(`${endpoint}/json/version`).then(() => true, () => false)); tries++) {
     if (app.exitCode !== null || tries === 300) throw new Error("The desktop app did not open its debugging port");
@@ -65,25 +60,33 @@ async function capture(app, connected) {
   await record(page);
 }
 let env;
+let created = false;
 try {
+  fs.mkdirSync(demoFolders);
+  created = true;
+  const root = path.join(fs.realpathSync(demoFolders), "scratch");
+  const port = await freePort();
+  const executable = createRequire(import.meta.url)("electron");
+  const args = [desktop, `--user-data-dir=${path.join(root, "user-data")}`, `--remote-debugging-port=${port}`];
   env = createDemoHome(root);
   fs.writeFileSync(path.join(out, "seed.log"), seedLibrary(env));
   writeFolderPack(folderPack);
+  const runCapture = (app, connected) => capture(app, connected, port);
   if (process.platform === "win32") {
     const app = spawn(executable, args, { env, stdio: "ignore" });
     const exited = once(app, "exit");
     let browser;
-    try { await capture(app, (connection) => { browser = connection; }); }
+    try { await runCapture(app, (connection) => { browser = connection; }); }
     finally {
       await browser?.close().catch(() => undefined);
       if (app.exitCode === null) app.kill();
       await exited;
     }
   } else {
-    await runElectronProof(executable, args, { env, stdio: "ignore" }, capture);
+    await runElectronProof(executable, args, { env, stdio: "ignore" }, runCapture);
   }
 } finally {
-  fs.rmSync(demoFolders, { recursive: true, force: true, maxRetries: 10 });
+  if (created) fs.rmSync(demoFolders, { recursive: true, force: true, maxRetries: 10 });
 }
 
 async function record(page) {
