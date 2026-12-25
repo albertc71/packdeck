@@ -828,7 +828,7 @@ To review downloaded files, copy the review request into an AI chat yourself, or
 
 - A folder is refused if it is a link, or if it holds a link, a junction or any entry that is not a plain file or folder. No file is read through a link.
 - A skill folder holds one folder, named for the skill, whose `SKILL.md` front matter gives the description.
-- A plugin's name and description come from its `.claude-plugin/plugin.json`, or from `plugin.json` at its top.
+- A plugin's name and description come from its `.claude-plugin/plugin.json`, or from `plugin.json` at its top. Without either, they come from its `.codex-plugin/plugin.json`, `.cursor-plugin/plugin.json` or `.grok-plugin/plugin.json`, in that order.
 - A refusal names a file as `files[N]`. N is its place among the folder's files sorted by path as text, counting from zero.
 
 ### Saving an agent-made draft
