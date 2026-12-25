@@ -415,6 +415,21 @@ test("linked nested files and folders, manifest-declared paths, linked parent fo
       stillPublished: ["commands/deploy.md"],
     },
     {
+      shape: "linked manifest-declared folder pointing at the plain default commands folder or a later plain declared folder takes nothing away",
+      files: {
+        ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack", commands: ["./alias-default", "./alias-later", "./later-commands"] }),
+        "skills/sql-tuning/SKILL.md": SQL,
+        "commands/deploy.md": DEPLOY,
+        "later-commands/status.md": STATUS,
+      },
+      spoil: (at) => {
+        fs.symlinkSync("commands", at("alias-default"), "junction");
+        fs.symlinkSync("later-commands", at("alias-later"), "junction");
+      },
+      says: [],
+      stillPublished: ["commands/deploy.md", "commands/status.md"],
+    },
+    {
       shape: "symlink to a directory whose name ends in .md inside commands",
       files: { ...base, "commands/nested.md/push.md": PUSH },
       spoil: (at, outside) => { replaceWithLink(at("commands/nested.md"), outside); },
@@ -545,6 +560,28 @@ test("picked commands and subagents name only the linked file or folder that hol
     } finally {
       mendAgent();
     }
+  }
+
+  // A directory link in place of a picked .md file lands in unreadConfigs as a part-folder rather than parts.unread.
+  const deployFile = at("plugins/db/commands/deploy.md");
+  const deployBytes = fs.readFileSync(deployFile);
+  const dirTarget = path.join(outside, "dir-for-deploy");
+  fs.mkdirSync(dirTarget);
+  fs.rmSync(deployFile);
+  fs.symlinkSync(dirTarget, deployFile, "junction");
+  try {
+    const expected = [message("PickedDeploy", "the command deploy", `${deployFile} (${LINKED})`)];
+    assert.deepEqual(forProfile(engine.restore(), "PickedDeploy"), expected, "dir-link Restore");
+    assert.deepEqual(forProfile(switchSkill(), "PickedDeploy"), expected, "dir-link switch");
+    assert.deepEqual(unsearchedRows(engine.parts("PickedDeploy") as Row[]), [{
+      kind: "unsearched",
+      packId: "team-pack",
+      folder: "plugins/db/commands/deploy.md",
+      reason: `any commands in plugins/db/commands/deploy.md cannot be shown; Packdeck could not read plugins/db/commands/deploy.md (${LINKED})`,
+    }]);
+  } finally {
+    fs.rmSync(deployFile);
+    fs.writeFileSync(deployFile, deployBytes);
   }
 });
 
