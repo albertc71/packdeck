@@ -3407,7 +3407,8 @@ export function openEngine(options: EngineOptions) {
     },
     skillsKeptByPlugins(): KeptByPlugin[] {
       const packs = loadPacks(options.home);
-      return skillsKeptByPlugins(options.homes, packs, readSwitches(options.home).switches, discoverTakeovers(options.homes, packs), loadState(options.home));
+      // The window asks for this, and only a plugin's origin comes from state.json, so a damaged one changes nothing here.
+      return skillsKeptByPlugins(options.homes, packs, readSwitches(options.home).switches, discoverTakeovers(options.homes, packs), readState(options.home).state);
     },
     nativePlugins(): NativePluginReport {
       return scanNativePlugins(options.homes, options.home);
