@@ -747,7 +747,7 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   // No switch is saved for pstack's tdd, and matt's reaches it by name.
   [...card('pstack').querySelectorAll('button')].find(node => node.textContent?.trim() === 'tdd')!.click(); await tick();
   button('Agents & Security').click();
-  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, 'Packdeck switched it off, but Grok still has tdd');
+  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, `Packdeck switched it off, but ${GROK} still has tdd`);
   button('Close inspector').click(); await tick();
   // The main switch asks every agent to switch tdd off; Grok keeps it, so the card counts Grok on and the switch shows
   // Packdeck's own request, off.

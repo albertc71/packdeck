@@ -23,7 +23,7 @@ type GivenSkill = { packId: string; name: string; directory?: string; folderName
 // The agents whose copy of a profile's plugin has a skill, as far as the switches decide it. The plugin itself has to leave
 // out what a library switch takes away: Claude Code's setting reaches no skill a plugin brings, and the entry Codex gets
 // names the library's file, not the plugin's. A switch reaches as far as the agent's own setting would: by the skill's name
-// in Claude Code and Grok Build, by its folder's name in Antigravity, and in Codex only the copy it was saved for. Off wins.
+// in Claude Code and the Grok Build terminal, by its folder's name in Antigravity, and in Codex only the copy it was saved for. Off wins.
 // It takes out a profile's copy of a skill the person installed as well, but a switch of such a skill takes nothing out,
 // since the profile's copy steps in for it. A copy saved in Create follows only its own switch. A skill that is gone has no
 // folder to go by, so Codex and Antigravity go by the pack and name its switch was saved with.
