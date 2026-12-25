@@ -120,12 +120,17 @@ for (const { packId, agents, readers } of [
       } else said = run().effects;
 
       for (const name of names) {
-        const lines = said.filter((line) => [`${name} stays on for `, ...["read", "open"].map((verb) => `Packdeck could not ${verb} ${path.join(skills, name)}`)].some((start) => line.startsWith(start)));
+        const lines = said.filter((line) => [`${name} stays on for `, `${name} was not switched for `, ...["read", "open"].map((verb) => `Packdeck could not ${verb} ${path.join(skills, name)}`)].some((start) => line.startsWith(start)));
         assert.equal(lines.length, staying.includes(name) ? 1 : 0, `${name}, ${label}:\n${said.join("\n")}`);
         if (!staying.includes(name)) continue;
         const { named, more, met: reason } = met.get(name)!;
         const kept = action.endsWith("for one agent") ? (id === "agents" ? "Kimi Code CLI" : agentName("cursor")) : readers;
-        assert.ok(lines[0].startsWith(reason ? `${reason} ${named[0]} (` : `${name} stays on for ${kept}: `), `${label}: ${lines[0]}`);
+        const prefix = reason
+          ? !refused && action.startsWith("one skill off") && reason === "Packdeck could not open"
+            ? `${name} was not switched for ${kept}: ${reason} ${named[0]} (`
+            : `${reason} ${named[0]} (`
+          : `${name} stays on for ${kept}: `;
+        assert.ok(lines[0].startsWith(prefix), `${label}: ${lines[0]}`);
         assert.ok(named.some((file) => lines[0].includes(file)), `${label}: ${lines[0]}`);
         assert.equal(lines[0].includes(" and 1 more, "), Boolean(more), `${label}: ${lines[0]}`);
       }

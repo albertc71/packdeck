@@ -352,7 +352,7 @@ test("packdeck skill off with several names offers --anyway only where it lets t
   // Grok Build reads the folder too and has a setting for a skill, so with no agent named the folder stays only for Cursor.
   const some = await packdeck("skill", "off", "suite", "lint");
   assert.equal(some.status, 0, some.stderr);
-  assert.ok(some.stderr.split("\n").includes(`${kept}.`), some.stderr);
+  assert.ok(some.stderr.split("\n").includes(`suite was not switched for Grok Build desktop: ${kept}.`), some.stderr);
   assert.ok(fs.existsSync(cursor("suite")));
   assert.equal((await packdeck("skill", "on", "suite", "lint")).status, 0);
   for (const scope of [[], ["--harness", "cursor"], ["--harness", "all"]]) {
