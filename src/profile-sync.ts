@@ -14,6 +14,7 @@ import {
   goneHeldNames,
   loadHeldNames,
   type HeldNames,
+  type NamedSkill,
   loadPacks,
   loadProfiles,
   loadTags,
@@ -837,13 +838,13 @@ function resolvableSkillClashError(
 ): string | null {
   const packs = [...localPackMap.values()];
   // A whole folder with no library record keeps its names without calling them gone, since only the record is missing.
-  const keptByPack = new Map<string, { name: string; folder?: string }[]>();
+  const keptByPack = new Map<string, NamedSkill[]>();
   for (const skill of goneHeldNames({ name: profileName, members, on: false }, packs, held)) {
     const list = keptByPack.get(skill.packId) ?? [];
-    list.push(localPackMap.has(skill.packId) ? { name: skill.name, folder: skill.folder } : { name: skill.name });
+    list.push(localPackMap.has(skill.packId) ? skill : { name: skill.name, packId: skill.packId });
     keptByPack.set(skill.packId, list);
   }
-  const skills: (Pick<SkillRecord, "name"> & { folder?: string })[] = [];
+  const skills: NamedSkill[] = [];
   for (const member of members) {
     if (member.kind !== undefined && member.kind !== "skill") continue;
     const installed = isInstalledPackId(member.packId);
@@ -873,7 +874,7 @@ function resolvableSkillClashError(
       }
     }
     // An installed skill the profile names keeps its name while it is gone, its folder is unavailable or its record is lost.
-    if (installed) skills.push({ name: member.skillName });
+    if (installed) skills.push({ name: member.skillName, packId: member.packId });
   }
   try {
     assertUniqueNames(skills, profileName);
