@@ -4,7 +4,7 @@ import path from "node:path";
 import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
 import { skillRootMeta } from "./paths.ts";
-import { linkedInsideDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
+import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, readSwitches } from "./store.ts";
 import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
 import type {
@@ -361,7 +361,10 @@ function quarantineState(
     };
   }
   // Every lock below keeps the folder where it is, so the agent loads the skill and it is on, though no switch moves it.
-  // Said before the other reasons, because what the closed folder holds is not known.
+  // Said before the other reasons, because switching a skill off anyway cannot get past a linked folder.
+  const linkedParent = linkedParentDetail(skill);
+  if (linkedParent) return { harness, status: "on", detail: linkedParent, canToggle: false };
+  // Said before the reasons below, because what the closed folder holds is not known.
   const held = unopenedInsideDetail(skill);
   if (held) return { harness, status: "on", detail: held, canToggle: false };
   if (linkedBy?.length) {
