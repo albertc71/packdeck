@@ -127,6 +127,14 @@ export interface SkillSwitch {
   relativePath?: string;
 }
 
+// A library skill switched off for an agent whose own installed plugin still gives it.
+export interface KeptByPlugin {
+  harness: AgentId;
+  pluginId: string;
+  packId: string;
+  name: string;
+}
+
 // on-elsewhere is a copy Packdeck moved away while the agent still loads a same-named one from another folder.
 export type HarnessSkillStateKind = "on" | "off-packdeck" | "off-external" | "custom-external" | "quarantined" | "on-elsewhere" | "read-only";
 
