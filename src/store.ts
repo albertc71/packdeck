@@ -1492,9 +1492,9 @@ export function inventoryOf(root: Homes["skillRoots"][number], skills: SkillReco
 export function scanRoot(home: string, root: Homes["skillRoots"][number], referenced: Set<string>, quarantine = loadQuarantine(home), scan?: Pick<DiscoverOptions, "parsed" | "observeDirectory" | "unopened">): SkillRecord[] {
   const packId = `installed:${root.id}`;
   const skills = rootSkills(root, quarantine, { ...scan, knownName: recordedName(home, root) });
-  // Nothing in a folder a switch leaves out can be seen, so the record keeps the skills there for the first switch after it
-  // opens again.
-  if (isLeftOut(root.path)) return skills;
+  // Nothing in a folder a switch leaves out can be seen, so a folder a profile references keeps its saved skills for the
+  // first switch after it opens again.
+  if (isLeftOut(root.path) && referenced.has(packId)) return skills;
   const retire = skills.length === 0 && !referenced.has(packId);
   // A retired built-in slot can still hold the user's source, without any metadata to remove.
   if (retire && missingPlainly(path.join(packDir(home, packId), "pack.json"), libraryRoot(home))) return [];
