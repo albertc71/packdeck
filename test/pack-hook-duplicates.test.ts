@@ -714,60 +714,74 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
 });
 
 // Intent: beside Antigravity's settings the list, packdeck dedupe omissions and generated Antigravity hooks.json
-// compare a pack's hook by Antigravity's own tool names, as packdeck dedupe does with a copy installed there. Rule:
-// a settings hook there is the pack's hook (leaving it out of generated hooks.json and listing it as an Antigravity
-// omission in packdeck dedupe) exactly when its matcher is the one Packdeck writes for Antigravity, never when
-// Packdeck leaves the hook out for Antigravity. The settings are given the matchers in that copy, not ones a table
-// here repeats.
-test("bounded check: a hook in Antigravity's settings matches a pack's hook in the list, lists it as an Antigravity omission in packdeck dedupe and leaves it out of generated hooks.json exactly when it names the tools as Packdeck writes them for Antigravity (every one or two of 10 tools, both ways to name every tool, 2 ways to name the tools, with and without a copy in Antigravity)", (t) => {
+// compare a pack's hook by Antigravity's own tool names, as packdeck dedupe does with a copy installed there, and on
+// SessionStart and Stop without a matcher, since Packdeck writes Antigravity none there. Rule: on each of
+// Antigravity's four events, a settings hook there is the pack's hook (leaving it out of generated hooks.json and
+// listing it as an Antigravity omission in packdeck dedupe) exactly when its matcher is the one Packdeck writes for
+// Antigravity, never when Packdeck leaves the hook out for Antigravity. The settings are given the matchers in that
+// copy, not ones a table here repeats.
+for (const event of ["PreToolUse", "PostToolUse", "SessionStart", "Stop"]) test(`bounded check: a hook in Antigravity's settings matches a pack's ${event} hook in the list, lists it as an Antigravity omission in packdeck dedupe and leaves it out of generated hooks.json exactly when it has the matcher Packdeck writes for Antigravity (every one or two of 10 tools, both ways to name every tool, a session source, 3 ways to write the settings, with and without a copy in Antigravity)`, (t) => {
   const { homes, plugin, panel, add, allowAll, profileOn } = open(t);
   // Packdeck knows no Antigravity name for the last one, so it writes Antigravity no hook that names it.
   const tools = ["Bash", "Edit", "MultiEdit", "Write", "Read", "Grep", "Glob", "WebFetch", "Task", "NotebookEdit"];
-  const matchers = ["", "*", ...tools, ...tools.flatMap((first, index) => tools.slice(index + 1).map((second) => `${first}|${second}`))];
-  add("guard", matchers.map((matcher, index) => ({ matcher, command: `echo hook${index}` })));
+  // Claude Code's SessionStart matches how the session began, which is no tool either.
+  const matchers = ["", "*", "startup", ...tools, ...tools.flatMap((first, index) => tools.slice(index + 1).map((second) => `${first}|${second}`))];
+  add("guard", matchers.map((matcher, index) => ({ event, matcher, command: `echo hook${index}` })));
   allowAll();
   profileOn();
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   fs.cpSync(plugin, copy, { recursive: true });
-  const written = new Map<string, string>();
-  for (const { PreToolUse } of Object.values(JSON.parse(fs.readFileSync(path.join(copy, "hooks.json"), "utf8"))) as { PreToolUse: { matcher?: string; hooks: { command: string }[] }[] }[]) for (const { matcher = "", hooks } of PreToolUse) written.set(hooks[0].command.split(" ").at(-1)!, matcher);
-  const known = (matcher: string) => !matcher.includes("NotebookEdit");
+  const word = (text: string) => text.split(" ").at(-1)!;
+  // How each hook is written in a generated Antigravity hooks.json: under a matcher in a group, or bare.
+  type Form = { matcher?: string; bare?: boolean };
+  const formsIn = (folder: string) => new Map((Object.values(JSON.parse(fs.readFileSync(path.join(folder, "hooks.json"), "utf8"))) as Record<string, { matcher?: string; command?: string; hooks?: { command: string }[] }[]>[]).map((events): [string, Form] => {
+    assert.deepEqual([Object.keys(events), events[event].length], [[event], 1]);
+    const [{ matcher, command, hooks }] = events[event];
+    return [word(command ?? hooks![0].command), hooks ? { matcher } : { bare: true }];
+  }));
+  const written = formsIn(copy);
+  const known = (matcher: string) => !matcher.includes("NotebookEdit") && matcher !== "startup";
+  const everyTool = (matcher: string) => matcher === "" || matcher === "*";
   const wordsOf = (keep: (matcher: string) => boolean) => matchers.flatMap((matcher, index) => (keep(matcher) ? [`hook${index}`] : [])).sort();
   assert.deepEqual([...written.keys()].sort(), wordsOf(known));
-  const word = (text: string) => text.split(" ").at(-1)!;
+  const onTools = event === "PreToolUse" || event === "PostToolUse";
+  const settingsWith = (formOf: (matcher: string, index: number) => Form) => JSON.stringify({ hooks: { [event]: matchers.map((own, index) => {
+    const { matcher, bare } = formOf(own, index), hook = { type: "command", command: `echo hook${index}` };
+    return bare ? hook : { ...(matcher ? { matcher } : {}), hooks: [hook] };
+  }) } });
+  const layouts: [string, (matcher: string, index: number) => Form, string[]][] = [
+    ["as Packdeck writes Antigravity's hooks", (_, index) => written.get(`hook${index}`) ?? { bare: !onTools }, wordsOf(known)],
+    ["with Claude Code's matchers", (matcher) => ({ matcher }), wordsOf(everyTool)],
+    ["with no matcher", () => ({ bare: !onTools }), wordsOf(onTools ? everyTool : known)],
+  ];
+  const marks = (kind: "installed" | "library") => panel["packdeck.hooks.list"]({ sourceKind: kind }).map(({ command, duplicateStatus: { status, harnesses } }) => `${word(command!)} ${[status, ...(harnesses ?? [])].join(" ")}`).sort();
   let checked = 0;
   for (const held of [true, false]) {
     if (!held) fs.rmSync(copy, { recursive: true });
-    for (const [names, matcherOf, same] of [
-      ["as Antigravity does", (matcher: string, index: number) => written.get(`hook${index}`) ?? matcher, wordsOf(known)],
-      ["as Claude Code does", (matcher: string) => matcher, wordsOf((matcher) => matcher === "" || matcher === "*")],
-    ] as const) {
-      write(path.join(homes.gemini, "hooks.json"), declared(matchers.map((matcher, index) => ({ matcher: matcherOf(matcher, index), command: `echo hook${index}` }))));
-      const where = `the settings name the tools ${names}, ${held ? "with" : "without"} a copy in Antigravity`;
-      const all = panel["packdeck.hooks.list"]({});
-      const marks = (kind: "installed" | "library") => all.filter(({ sourceKind }) => sourceKind === kind).map(({ command, duplicateStatus: { status, harnesses } }) => `${word(command!)} ${[status, ...(harnesses ?? [])].join(" ")}`).sort();
+    for (const [settings, formOf, same] of layouts) {
+      write(path.join(homes.gemini, "hooks.json"), settingsWith(formOf));
+      const where = `${event} settings ${settings}, ${held ? "with" : "without"} a copy in Antigravity`;
       const wanted = (status: string | null) => matchers.map((_, index) => `hook${index} ${status && same.includes(`hook${index}`) ? `${status} antigravity` : "unique"}`).sort();
       assert.deepEqual(marks("library"), wanted(held ? "active-duplicate" : "inactive-duplicate"), `the pack's hooks: ${where}`);
       assert.deepEqual(marks("installed"), wanted(held ? "active-duplicate" : null), `the settings hooks: ${where}`);
       const report = panel["packdeck.dedupe"]({});
       assert.deepEqual(report.activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, items }) => `${harness} ${word(items[1].hookMeta!.target)}`).sort(), held ? same.map((item) => `antigravity ${item}`) : [], `packdeck dedupe: ${where}`);
-      assert.deepEqual(report.omissions.filter(({ kind }) => kind === "hook").map(({ harness, name }) => `${harness} ${word(name)} ${name.split(":")[1]}`).sort(), same.map((item) => `antigravity ${item} ${written.get(item) || "*"}`).sort(), `packdeck dedupe omissions: ${where}`);
+      assert.deepEqual(report.omissions.filter(({ kind }) => kind === "hook").map(({ harness, name }) => `${harness} ${word(name)} ${name.split(":")[1]}`).sort(), same.map((item) => `antigravity ${item} ${written.get(item)!.matcher || "*"}`).sort(), `packdeck dedupe omissions: ${where}`);
       if (!held) {
         panel["packdeck.dedupe"]({ fix: true });
         const expectedKept = wordsOf(known).filter((item) => !same.includes(item));
-        const generatedHooks = path.join(plugin, "hooks.json");
-        if (expectedKept.length === 0) assert.equal(fs.existsSync(generatedHooks), false, `generated hooks.json omitted: ${where}`);
-        else {
-          const kept: string[] = [];
-          for (const { PreToolUse } of Object.values(JSON.parse(fs.readFileSync(generatedHooks, "utf8"))) as { PreToolUse: { hooks: { command: string }[] }[] }[]) kept.push(word(PreToolUse[0].hooks[0].command));
-          assert.deepEqual(kept.sort(), expectedKept, `generated hooks.json: ${where}`);
-        }
+        if (expectedKept.length === 0) assert.equal(fs.existsSync(path.join(plugin, "hooks.json")), false, `generated hooks.json omitted: ${where}`);
+        else assert.deepEqual([...formsIn(plugin).keys()].sort(), expectedKept, `generated hooks.json: ${where}`);
         assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), [], `activeCopies: ${where}`);
       }
       checked += matchers.length;
     }
   }
-  assert.equal(checked, 2 * 2 * (2 + 10 + 45));
+  assert.equal(checked, 2 * 3 * (3 + 10 + 45));
+  // Packdeck writes Claude Code and Grok Build a pack's matcher on every event, so there only a hook for every tool matches.
+  fs.rmSync(path.join(homes.gemini, "hooks.json"));
+  write(path.join(homes.claude, "settings.json"), settingsWith(() => ({})));
+  assert.deepEqual(marks("library"), matchers.map((matcher, index) => `hook${index} ${everyTool(matcher) ? "active-duplicate claude grok" : "unique"}`).sort(), `${event} in Claude Code's settings`);
 });
 
 // Intent: profile hook deduplication and packdeck dedupe omissions compare a pack's hook with Antigravity's settings by
