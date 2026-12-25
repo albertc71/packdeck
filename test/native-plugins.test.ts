@@ -448,6 +448,7 @@ test("bounded check: whichever folders inside a third-party plugin, or its root,
     enabledPlugins: { "review-tools@tools": true, "keep-open@tools": true },
   });
 
+  const beforeTree = snapshotTree(root);
   const baselineReport = scanNativePlugins(homes, homes.packdeck);
   const baselineSibling = baselineReport.plugins.find((p) => p.id === "claude:keep-open@tools");
   assert.ok(baselineSibling);
@@ -560,6 +561,11 @@ test("bounded check: whichever folders inside a third-party plugin, or its root,
       assert.deepEqual(report.plugins.find((p) => p.id === "claude:keep-open@tools"), baselineSibling, `sibling unchanged, ${label}`);
     });
   }
+  assert.deepEqual(
+    [...snapshotTree(root).entries()],
+    [...beforeTree.entries()],
+    "scanning all 84 closed-folder states must leave every file on disk unchanged",
+  );
 });
 
 // Intent: closed plugin folders must be named across all four agents (including Claude skills-dir and Codex
@@ -582,23 +588,47 @@ test("closed plugin folders are named across all four agents, permission modes, 
   const privateParent = path.join(root, "private-plugins");
   const claudeBehind = path.join(privateParent, "behind-tool");
   writeJson(path.join(claudeBehind, "plugin.json"), { name: "behind-tool" });
+  const claudeBehindLink = path.join(homes.claude, "plugins", "cache", "acme", "linked-behind");
+  fs.symlinkSync(claudeBehind, claudeBehindLink, "dir");
+
+  const outsideRoot = makeTemp(t);
+  const outsideClosedParent = path.join(outsideRoot, "closed-parent");
+  const outsidePlugin = path.join(outsideClosedParent, "leak-tool");
+  writeJson(path.join(outsidePlugin, "plugin.json"), { name: "leak-tool" });
+  const outsideInstallLink = path.join(homes.claude, "plugins", "cache", "acme", "escape-install");
+  fs.symlinkSync(outsidePlugin, outsideInstallLink, "dir");
 
   const skillsDirPlugin = path.join(homes.claude, "skills", "gamma-pack");
   writeJson(path.join(skillsDirPlugin, ".claude-plugin", "plugin.json"), { name: "gamma-pack", version: "1.0.0" });
   writeText(path.join(skillsDirPlugin, "commands", "run.md"), "# Run\n");
+
+  const deltaSkillsDirPlugin = path.join(homes.claude, "skills", "delta-pack");
+  writeJson(path.join(deltaSkillsDirPlugin, "shared", "plugin.json"), { name: "delta-pack", version: "1.0.0" });
+  writeText(path.join(deltaSkillsDirPlugin, "commands", "deploy.md"), "# Deploy\n");
+  fs.mkdirSync(path.join(deltaSkillsDirPlugin, ".claude-plugin"), { recursive: true });
+  fs.symlinkSync(path.join("..", "shared", "plugin.json"), path.join(deltaSkillsDirPlugin, ".claude-plugin", "plugin.json"));
 
   writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), {
     version: 2,
     plugins: {
       "main-tool@acme": [{ scope: "user", installPath: claudeMain, version: "1.0.0" }],
       "behind-tool@acme": [{ scope: "user", installPath: claudeBehind, version: "1.0.0" }],
+      "linked-behind@acme": [{ scope: "user", installPath: claudeBehindLink, version: "1.0.0" }],
+      "outside-direct@acme": [{ scope: "user", installPath: outsidePlugin, version: "1.0.0" }],
+      "outside-link@acme": [{ scope: "user", installPath: outsideInstallLink, version: "1.0.0" }],
     },
   });
   writeJson(path.join(homes.claude, "settings.json"), {
-    enabledPlugins: { "main-tool@acme": true, "behind-tool@acme": true },
+    enabledPlugins: {
+      "main-tool@acme": true,
+      "behind-tool@acme": true,
+      "linked-behind@acme": true,
+      "outside-direct@acme": true,
+      "outside-link@acme": true,
+    },
   });
 
-  // Codex versioned plugin + direct-layout plugin
+  // Codex versioned plugin + direct-layout plugin + unlistable parent with stray commands/
   const codexVersionedParent = path.join(homes.codex, "plugins", "cache", "mkt", "cx-ver");
   const codexVersioned = path.join(codexVersionedParent, "1.0.0");
   writeJson(path.join(codexVersioned, ".codex-plugin", "plugin.json"), { name: "cx-ver", version: "1.0.0" });
@@ -608,16 +638,24 @@ test("closed plugin folders are named across all four agents, permission modes, 
   writeJson(path.join(codexDirect, ".codex-plugin", "plugin.json"), { name: "cx-direct", version: "1.0.0" });
   writeText(path.join(codexDirect, "skills", "direct-skill", "SKILL.md"), "---\nname: direct-skill\n---\n");
 
-  writeText(path.join(homes.codex, "config.toml"), '[plugins."cx-ver@mkt"]\nenabled = true\n[plugins."cx-direct@mkt"]\nenabled = true\n');
+  const codexUnlistable = path.join(homes.codex, "plugins", "cache", "mkt", "cx-unlistable");
+  writeText(path.join(codexUnlistable, "commands", "stray.md"), "# Stray\n");
 
-  // Grok Build plugin with internal + escaping symlinks + broken internal link + loop
+  writeText(
+    path.join(homes.codex, "config.toml"),
+    '[plugins."cx-ver@mkt"]\nenabled = true\n[plugins."cx-direct@mkt"]\nenabled = true\n[plugins."cx-unlistable@mkt"]\nenabled = true\n',
+  );
+
+  // Grok Build plugin with internal + escaping symlinks + escaping manifest dir + broken internal link + loop
   const outsideVault = path.join(root, "outside-vault");
   writeText(path.join(outsideVault, "secret-skill", "SKILL.md"), `---\nname: secret\n---\n${SECRET}\n`);
+  writeJson(path.join(outsideVault, "outside-manifest", "plugin.json"), { name: "stolen-manifest", version: "9.9.9" });
   const grokPlugin = path.join(homes.grok, "plugins", "grok-sym");
   writeJson(path.join(grokPlugin, ".grok-plugin", "plugin.json"), { name: "grok-sym", version: "1.0.0" });
   writeText(path.join(grokPlugin, "shared", "local-skill", "SKILL.md"), "---\nname: local-skill\n---\n");
   writeText(path.join(grokPlugin, "agents", "triager.md"), "# Triager\n");
   fs.mkdirSync(path.join(grokPlugin, "skills"), { recursive: true });
+  fs.symlinkSync(path.join(outsideVault, "outside-manifest"), path.join(grokPlugin, ".claude-plugin"), "dir");
   fs.symlinkSync(path.join(outsideVault, "secret-skill"), path.join(grokPlugin, "skills", "escape"), "dir");
   fs.symlinkSync(path.join("..", "shared", "local-skill"), path.join(grokPlugin, "skills", "linked"), "dir");
   fs.symlinkSync(path.join("..", "missing-inside"), path.join(grokPlugin, "skills", "broken"), "dir");
@@ -684,17 +722,36 @@ test("closed plugin folders are named across all four agents, permission modes, 
     const report = scanNativePlugins(homes, homes.packdeck);
     const plugin = report.plugins.find((p) => p.id === "claude:main-tool@acme");
     assert.deepEqual(plugin?.unopenedFolders?.map((u) => u.folder), ["skills"]);
+    // Open escaping manifest-dir symlink still warns and falls through to the plugin's own manifest.
+    const openGrokSym = report.plugins.find((p) => p.id === "grok:grok-sym");
+    assert.equal(openGrokSym?.name, "grok-sym");
+    assert.ok(openGrokSym?.warnings.includes("Skipped .claude-plugin/ symlink outside plugin root"));
   } finally {
     fs.chmodSync(path.join(claudeMain, "skills"), 0o755);
     fs.chmodSync(path.join(claudeMain, "skills", "tidy"), 0o755);
   }
 
-  // 2. Closed parent above installPath, skills-dir closed .claude-plugin, Codex direct closed .codex-plugin,
-  // escaping symlink into closed outside dir vs internal symlink into closed inside dir, and CLI/IPC parity.
+  // An unlistable (0o111) Codex plugin folder stops before scanning stray folders inside it, keeping parts empty.
+  fs.chmodSync(codexUnlistable, 0o111);
+  try {
+    const report = scanNativePlugins(homes, homes.packdeck);
+    const cxUnlist = report.plugins.find((p) => p.id === "codex:cx-unlistable@mkt");
+    assert.ok(cxUnlist);
+    assert.deepEqual(cxUnlist.unopenedFolders?.map((u) => u.folder), ["."]);
+    assert.deepEqual(cxUnlist.parts.commands, []);
+  } finally {
+    fs.chmodSync(codexUnlistable, 0o755);
+  }
+
+  // 2. Closed parent above installPath (direct and symlinked inside userHome vs outside userHome),
+  // skills-dir closed .claude-plugin and internal manifest symlink, Codex direct closed .codex-plugin,
+  // escaping symlinks into closed outside dirs vs internal symlink into closed inside dir, and CLI/IPC parity.
   closed(
     [
       privateParent,
+      outsideClosedParent,
       path.join(skillsDirPlugin, ".claude-plugin"),
+      path.join(deltaSkillsDirPlugin, "shared"),
       path.join(codexDirect, ".codex-plugin"),
       outsideVault,
       path.join(grokPlugin, "shared"),
@@ -726,10 +783,30 @@ test("closed plugin folders are named across all four agents, permission modes, 
       assert.equal(behind.warnings.some((w) => /does not exist/i.test(w)), false);
       assert.ok(behind.warnings.some((w) => w.includes(claudeBehind) && /EACCES/.test(w)));
 
+      const linkedBehind = ipcReport.plugins.find((p) => p.id === "claude:linked-behind@acme");
+      assert.ok(linkedBehind);
+      assert.equal(linkedBehind.warnings.some((w) => /outside user home/i.test(w)), false);
+      assert.deepEqual(linkedBehind.unopenedFolders, [{ folder: ".", path: claudeBehindLink, code: "EACCES" }]);
+      assert.ok(linkedBehind.warnings.some((w) => w.includes(claudeBehindLink) && /EACCES/.test(w)));
+
+      for (const id of ["claude:outside-direct@acme", "claude:outside-link@acme"]) {
+        const outsideRec = ipcReport.plugins.find((p) => p.id === id);
+        assert.ok(outsideRec, id);
+        assert.deepEqual(outsideRec.unopenedFolders ?? [], [], `${id} must not report unopenedFolders outside userHome`);
+        assert.deepEqual(outsideRec.warnings, ["Skipped installPath outside user home directory"], id);
+      }
+
       const gamma = ipcReport.plugins.find((p) => p.id === "claude:gamma-pack@skills-dir");
       assert.ok(gamma, "skills-dir plugin with closed .claude-plugin still listed");
       assert.deepEqual(gamma.parts.commands, ["run"]);
       assert.deepEqual(gamma.unopenedFolders?.map((u) => u.folder), [".claude-plugin"]);
+
+      const delta = ipcReport.plugins.find((p) => p.id === "claude:delta-pack@skills-dir");
+      assert.ok(delta, "skills-dir plugin with manifest symlink into closed internal folder still listed");
+      assert.deepEqual(delta.parts.commands, ["deploy"]);
+      assert.deepEqual(delta.unopenedFolders?.map((u) => u.folder), ["shared"]);
+      assert.equal(delta.warnings.some((w) => /symlink outside/i.test(w)), false);
+      assert.ok(delta.warnings.some((w) => /Could not open shared\/ \(permission denied, EACCES\)/.test(w)));
 
       const cxDirect = ipcReport.plugins.find((p) => p.id === "codex:cx-direct@mkt");
       assert.ok(cxDirect, "Codex direct plugin with closed .codex-plugin keeps direct layout");
@@ -738,6 +815,8 @@ test("closed plugin folders are named across all four agents, permission modes, 
 
       const grokSym = ipcReport.plugins.find((p) => p.id === "grok:grok-sym");
       assert.ok(grokSym);
+      assert.equal(grokSym.name, "grok-sym");
+      assert.ok(grokSym.warnings.includes("Skipped .claude-plugin/ symlink outside plugin root"));
       assert.ok(grokSym.warnings.some((w) => /Skipped skill symlink outside plugin root: escape/.test(w)));
       assert.equal(grokSym.warnings.some((w) => /symlink outside plugin root: linked/.test(w)), false);
       assert.deepEqual(grokSym.unopenedFolders?.map((u) => u.folder), ["shared"]);

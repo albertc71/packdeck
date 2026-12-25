@@ -180,28 +180,33 @@ type PluginPathResolution =
 
 const MAX_SYMLINK_HOPS = 40;
 
-// Distinguishes a symlink escaping the plugin root (even into a closed outside folder) from a closed folder inside the plugin.
-function resolveWithinPlugin(target: string, installPath: string, realRoot: string): PluginPathResolution {
-  const resolvedRoot = path.resolve(installPath);
+type BoundaryRoot = { raw: string; real: string };
+
+// Distinguishes a symlink escaping allowed roots (even into a closed outside folder) from a closed folder inside them.
+function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathResolution {
+  if (roots.length === 0) return { status: "outside" };
   const resolvedTarget = path.resolve(target);
-  let relFromRoot: string;
-  if (insideRoot(resolvedTarget, [realRoot])) {
-    relFromRoot = path.relative(realRoot, resolvedTarget);
-  } else if (insideRoot(resolvedTarget, [resolvedRoot])) {
-    relFromRoot = path.relative(resolvedRoot, resolvedTarget);
-  } else {
-    return { status: "outside" };
-  }
+  const realList = roots.map((r) => r.real);
+  const matchRoot = (candidate: string): { root: BoundaryRoot; rel: string } | null => {
+    for (const root of roots) {
+      if (insideRoot(candidate, [root.real])) return { root, rel: path.relative(root.real, candidate) };
+      if (insideRoot(candidate, [root.raw])) return { root, rel: path.relative(root.raw, candidate) };
+    }
+    return null;
+  };
+
+  const initial = matchRoot(resolvedTarget);
+  if (!initial) return { status: "outside" };
 
   try {
     const real = fs.realpathSync(target);
-    return insideRoot(real, [realRoot]) ? { status: "inside", realPath: real } : { status: "outside" };
+    return insideRoot(real, realList) ? { status: "inside", realPath: real } : { status: "outside" };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ELOOP") return { status: "gone" };
   }
 
-  let queue = relFromRoot ? relFromRoot.split(path.sep).filter(Boolean) : [];
-  let cur = realRoot;
+  let queue = initial.rel ? initial.rel.split(path.sep).filter(Boolean) : [];
+  let cur = initial.root.real;
   let hops = 0;
   while (queue.length > 0) {
     const seg = queue.shift()!;
@@ -220,22 +225,19 @@ function resolveWithinPlugin(target: string, installPath: string, realRoot: stri
         const err = error as NodeJS.ErrnoException;
         return isGone(err) || err.code === "ELOOP" ? { status: "gone" } : { status: "closed", folder: cur, error: err };
       }
-      const linkResolved = path.resolve(cur, linkRaw);
-      let nextRel: string;
-      if (insideRoot(linkResolved, [realRoot])) {
-        nextRel = path.relative(realRoot, linkResolved);
-      } else if (insideRoot(linkResolved, [resolvedRoot])) {
-        nextRel = path.relative(resolvedRoot, linkResolved);
-      } else {
-        return { status: "outside" };
-      }
-      queue = [...(nextRel ? nextRel.split(path.sep).filter(Boolean) : []), ...queue];
-      cur = realRoot;
+      const matched = matchRoot(path.resolve(cur, linkRaw));
+      if (!matched) return { status: "outside" };
+      queue = [...(matched.rel ? matched.rel.split(path.sep).filter(Boolean) : []), ...queue];
+      cur = matched.root.real;
       continue;
     }
     cur = next;
   }
   return { status: "inside", realPath: cur };
+}
+
+function resolveWithinPlugin(target: string, installPath: string, realRoot: string): PluginPathResolution {
+  return resolveWithinRoots(target, [{ raw: path.resolve(installPath), real: realRoot }]);
 }
 
 function readPluginDir(dir: string, recordUnopened: UnopenedRecorder): fs.Dirent[] | null {
@@ -431,6 +433,10 @@ function inspectManifestAt(
         recordUnopened(dirResolved.folder, dirResolved.error);
         continue;
       }
+      if (dirResolved.status === "outside") {
+        warnings.push(`Skipped ${candidate.dir}/ symlink outside plugin root`);
+        continue;
+      }
       if (dirResolved.status !== "inside") continue;
       const fileProbe = probeLstat(candidate.file);
       if (!fileProbe.ok) {
@@ -494,10 +500,12 @@ function inspectPluginDirectory(
   const tracker = createUnopenedTracker(installPath, realRoot);
   for (const item of options.initialUnopened ?? []) tracker.record(item.folder, item.error);
 
-  // Stop at a closed plugin root so every child lookup inside it does not emit separate errors.
+  // Stop at a closed or unlistable plugin root so child lookups inside it do not emit partial parts or extra errors.
   const rootClosed = closedBy(installPath);
   if (rootClosed && rootClosed.code !== "ELOOP") {
     tracker.record(installPath, rootClosed);
+  }
+  if (tracker.has(installPath)) {
     const finalized = tracker.finalize();
     for (const item of finalized) warnings.push(item.warning);
     return {
@@ -529,7 +537,7 @@ function inspectPluginParts(
   tracker: ReturnType<typeof createUnopenedTracker>,
 ): NativePluginParts {
   const parts = EMPTY_PARTS();
-  const readPluginJson = (file: string, rel: string): Record<string, unknown> | null => {
+  const readPluginJson = (file: string, rel: string, seen?: Set<string>): Record<string, unknown> | null => {
     const resolved = resolveWithinPlugin(file, installPath, realRoot);
     if (resolved.status === "closed") {
       tracker.record(resolved.folder, resolved.error);
@@ -541,7 +549,44 @@ function inspectPluginParts(
       warnings.push(stat?.isSymbolicLink() ? `Skipped symlink outside boundary: ${rel}` : `Skipped path outside boundary: ${rel}`);
       return null;
     }
+    seen?.add(normalizeKeyPath(resolved.realPath));
     return safeReadJson(file, realRoot, warnings, rel);
+  };
+
+  const collectMarkdownParts = (folders: readonly string[], partKind: "agent" | "command"): string[] => {
+    const names = new Set<string>();
+    for (const folder of folders) {
+      const dir = path.join(installPath, folder);
+      if (!probeLstat(dir).ok) continue;
+      const dirResolved = resolveWithinPlugin(dir, installPath, realRoot);
+      if (dirResolved.status === "outside") {
+        warnings.push(`Skipped ${folder}/ symlink outside plugin root`);
+        continue;
+      }
+      if (dirResolved.status === "closed") {
+        tracker.record(dirResolved.folder, dirResolved.error);
+        continue;
+      }
+      if (dirResolved.status !== "inside") continue;
+      const entries = readPluginDir(dir, tracker.record);
+      if (!entries) continue;
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") || !entry.name.toLowerCase().endsWith(".md")) continue;
+        const file = path.join(dir, entry.name);
+        const fileResolved = resolveWithinPlugin(file, installPath, realRoot);
+        if (fileResolved.status === "outside") {
+          warnings.push(`Skipped ${partKind} symlink outside plugin root: ${entry.name}`);
+          continue;
+        }
+        if (fileResolved.status === "closed") {
+          tracker.record(fileResolved.folder, fileResolved.error);
+          continue;
+        }
+        if (fileResolved.status !== "inside") continue;
+        names.add(entry.name.replace(/\.md$/i, ""));
+      }
+    }
+    return [...names].sort((a, b) => a.localeCompare(b));
   };
 
   const skillSet = new Set<string>();
@@ -637,70 +682,8 @@ function inspectPluginParts(
   }
   parts.skills = [...skillSet].sort((a, b) => a.localeCompare(b));
 
-  const agentSet = new Set<string>();
-  for (const folder of ["agents", "agent"]) {
-    const dir = path.join(installPath, folder);
-    if (!probeLstat(dir).ok) continue;
-    const dirResolved = resolveWithinPlugin(dir, installPath, realRoot);
-    if (dirResolved.status === "outside") {
-      warnings.push(`Skipped ${folder}/ symlink outside plugin root`);
-      continue;
-    }
-    if (dirResolved.status === "closed") {
-      tracker.record(dirResolved.folder, dirResolved.error);
-      continue;
-    }
-    if (dirResolved.status !== "inside") continue;
-    const entries = readPluginDir(dir, tracker.record);
-    if (!entries) continue;
-    for (const entry of entries) {
-      if (entry.name.startsWith(".") || !entry.name.toLowerCase().endsWith(".md")) continue;
-      const file = path.join(dir, entry.name);
-      const fileResolved = resolveWithinPlugin(file, installPath, realRoot);
-      if (fileResolved.status === "outside") {
-        warnings.push(`Skipped agent symlink outside plugin root: ${entry.name}`);
-        continue;
-      }
-      if (fileResolved.status === "closed") {
-        tracker.record(fileResolved.folder, fileResolved.error);
-        continue;
-      }
-      if (fileResolved.status !== "inside") continue;
-      agentSet.add(entry.name.replace(/\.md$/i, ""));
-    }
-  }
-  parts.agents = [...agentSet].sort((a, b) => a.localeCompare(b));
-
-  const commandSet = new Set<string>();
-  const commandsDir = path.join(installPath, "commands");
-  if (probeLstat(commandsDir).ok) {
-    const dirResolved = resolveWithinPlugin(commandsDir, installPath, realRoot);
-    if (dirResolved.status === "outside") {
-      warnings.push("Skipped commands/ symlink outside plugin root");
-    } else if (dirResolved.status === "closed") {
-      tracker.record(dirResolved.folder, dirResolved.error);
-    } else if (dirResolved.status === "inside") {
-      const entries = readPluginDir(commandsDir, tracker.record);
-      if (entries) {
-        for (const entry of entries) {
-          if (entry.name.startsWith(".") || !entry.name.toLowerCase().endsWith(".md")) continue;
-          const file = path.join(commandsDir, entry.name);
-          const fileResolved = resolveWithinPlugin(file, installPath, realRoot);
-          if (fileResolved.status === "outside") {
-            warnings.push(`Skipped command symlink outside plugin root: ${entry.name}`);
-            continue;
-          }
-          if (fileResolved.status === "closed") {
-            tracker.record(fileResolved.folder, fileResolved.error);
-            continue;
-          }
-          if (fileResolved.status !== "inside") continue;
-          commandSet.add(entry.name.replace(/\.md$/i, ""));
-        }
-      }
-    }
-  }
-  parts.commands = [...commandSet].sort((a, b) => a.localeCompare(b));
+  parts.agents = collectMarkdownParts(["agents", "agent"], "agent");
+  parts.commands = collectMarkdownParts(["commands"], "command");
 
   const hookEvents = new Set<string>();
   let hookCount = 0;
@@ -720,18 +703,14 @@ function inspectPluginParts(
       if (!hooksJsonProbe.ok) {
         if (!hooksJsonProbe.gone) tracker.record(hooksDir, hooksJsonProbe.error);
       } else {
-        const resolvedHooksJson = resolveWithinPlugin(hooksJsonFile, installPath, realRoot);
-        if (resolvedHooksJson.status === "inside") seenHookFiles.add(normalizeKeyPath(resolvedHooksJson.realPath));
-        const parsed = readPluginJson(hooksJsonFile, "hooks/hooks.json");
+        const parsed = readPluginJson(hooksJsonFile, "hooks/hooks.json", seenHookFiles);
         if (parsed) hookCount += countHooksObject(parsed, hookEvents);
       }
     }
   }
   const rootHooksJson = path.join(installPath, "hooks.json");
   if (probeLstat(rootHooksJson).ok) {
-    const resolvedRootHooks = resolveWithinPlugin(rootHooksJson, installPath, realRoot);
-    if (resolvedRootHooks.status === "inside") seenHookFiles.add(normalizeKeyPath(resolvedRootHooks.realPath));
-    const parsed = readPluginJson(rootHooksJson, "hooks.json");
+    const parsed = readPluginJson(rootHooksJson, "hooks.json", seenHookFiles);
     if (parsed) hookCount += countHooksObject(parsed, hookEvents);
   }
   if (manifest?.hooks) {
@@ -769,9 +748,7 @@ function inspectPluginParts(
   for (const rel of [".mcp.json", "mcp_config.json", "codex-mcp.json"]) {
     const file = path.join(installPath, rel);
     if (!probeLstat(file).ok) continue;
-    const resolvedFile = resolveWithinPlugin(file, installPath, realRoot);
-    if (resolvedFile.status === "inside") seenMcpFiles.add(normalizeKeyPath(resolvedFile.realPath));
-    const parsed = readPluginJson(file, rel);
+    const parsed = readPluginJson(file, rel, seenMcpFiles);
     if (parsed) collectMcpNames(parsed, mcpNames);
   }
   if (manifest?.mcpServers) {
@@ -943,6 +920,14 @@ function scanClaudePlugins(
     }
   }
 
+  const pluginsDir = path.join(claudeHome, "plugins");
+  const allowedInstallRoots: BoundaryRoot[] = [pluginsDir, claudeHome, ...(userHome ? [userHome] : [])]
+    .map((raw) => {
+      const real = safeRealPath(raw);
+      return real ? { raw: path.resolve(raw), real } : null;
+    })
+    .filter((entry): entry is BoundaryRoot => entry !== null);
+
   const allIds = new Set<string>([...Object.keys(enabledMap), ...catalogEntries.keys()]);
   const sortedIds = [...allIds].sort((a, b) => a.localeCompare(b));
   for (const pluginId of sortedIds) {
@@ -955,31 +940,20 @@ function scanClaudePlugins(
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
     if (installPath) {
-      const installProbe = probeLstat(installPath);
-      if (!installProbe.ok) {
-        if (installProbe.gone) {
-          warnings.push("installPath recorded in installed_plugins.json does not exist on disk");
-        } else {
-          unopenedFolders = [{ folder: ".", path: installPath, code: errorCode(installProbe.error) }];
-          warnings.push(unopenedWarningText(".", installProbe.error, installPath));
-        }
+      // Check allowed roots before reporting closed-folder errors so paths outside userHome are always refused.
+      const resolvedInstall = resolveWithinRoots(installPath, allowedInstallRoots);
+      if (resolvedInstall.status === "outside") {
+        warnings.push("Skipped installPath outside user home directory");
+      } else if (resolvedInstall.status === "gone") {
+        warnings.push("installPath recorded in installed_plugins.json does not exist on disk");
+      } else if (resolvedInstall.status === "closed") {
+        unopenedFolders = [{ folder: ".", path: installPath, code: errorCode(resolvedInstall.error) }];
+        warnings.push(unopenedWarningText(".", resolvedInstall.error, installPath));
       } else {
-        const pluginsDir = path.join(claudeHome, "plugins");
-        const allowedRoot = safeLstat(pluginsDir) && insideBoundary(installPath, pluginsDir)
-          ? pluginsDir
-          : insideBoundary(installPath, claudeHome)
-            ? claudeHome
-            : userHome && insideBoundary(installPath, userHome)
-              ? userHome
-              : null;
-        if (!allowedRoot) {
-          warnings.push("Skipped installPath outside user home directory");
-        } else {
-          const inspected = inspectPluginDirectory(installPath, warnings);
-          manifest = inspected.manifest;
-          parts = inspected.parts;
-          unopenedFolders = inspected.unopenedFolders;
-        }
+        const inspected = inspectPluginDirectory(installPath, warnings);
+        manifest = inspected.manifest;
+        parts = inspected.parts;
+        unopenedFolders = inspected.unopenedFolders;
       }
     } else if (Object.hasOwn(enabledMap, pluginId)) {
       warnings.push("Listed in settings.json enabledPlugins without an installed_plugins.json entry");
@@ -1044,14 +1018,21 @@ function scanClaudePlugins(
       const manifestFile = path.join(manifestDir, "plugin.json");
       const manifestProbe = probeLstat(manifestFile);
       if (!manifestProbe.ok && manifestProbe.gone) continue;
+      const folderReal = safeRealPath(folder);
+      if (!folderReal) continue;
       const warnings: string[] = [];
       let manifest: Record<string, unknown> | null = null;
       const initialUnopened: Array<{ folder: string; error: NodeJS.ErrnoException }> = [];
       if (manifestProbe.ok) {
-        manifest = safeReadJson(manifestFile, skillsDir, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
+        const fileResolved = resolveWithinPlugin(manifestFile, folder, folderReal);
+        if (fileResolved.status === "inside") {
+          manifest = safeReadJson(manifestFile, folderReal, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
+        } else if (fileResolved.status === "closed") {
+          initialUnopened.push({ folder: fileResolved.folder, error: fileResolved.error });
+        } else if (fileResolved.status === "outside") {
+          manifest = safeReadJson(manifestFile, skillsDir, warnings, `skills/${entry.name}/.claude-plugin/plugin.json`);
+        }
       } else {
-        const folderReal = safeRealPath(folder);
-        if (!folderReal) continue;
         const dirResolved = resolveWithinPlugin(manifestDir, folder, folderReal);
         if (dirResolved.status === "inside") {
           initialUnopened.push({ folder: manifestDir, error: manifestProbe.error });
