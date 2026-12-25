@@ -16,6 +16,7 @@ import {
   type ApplyOptions,
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
+import { closedBy, folderEntries, outermostClosed, reportClosedEntry } from "./closed-folders.ts";
 import {
   canonicalHookIdentity,
   comparableMatcher,
@@ -40,6 +41,7 @@ import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
+import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadProfiles, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { parseTomlHooks, readTomlTopLevel, tomlStatements } from "./toml-edit.ts";
 import { atomicWrite } from "./transaction.ts";
@@ -97,7 +99,7 @@ function journalHasPointer(state: StateFile, filePath: string, pointer: string):
 const STASH_FILE = "disabled-hooks.json";
 const MAX_SCAN_FILE_BYTES = 1024 * 1024;
 const STANDALONE_SCRIPT_EXTS = new Set([".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".ps1", ".cmd", ".bat"]);
-const EXTENSION_FILE_EXTS = new Set([".ts", ".js", ".mjs", ".cjs"]);
+const EXTENSION_FILE = /\.(?:ts|[cm]?js)$/i;
 
 function sha256Text(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
@@ -1304,15 +1306,10 @@ function scanStandaloneHookDirectory(
     seenIds: Map<string, number>;
     reservedIds?: ReadonlySet<string>;
     records: HookRecord[] | FoundCommands;
+    unopened: DiscoverOptions["unopened"];
   },
 ): void {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
+  for (const entry of folderEntries(dir, opts.unopened)) {
     if (entry.name.startsWith(".")) continue;
     const full = path.join(dir, entry.name);
     let stat: fs.Stats;
@@ -1389,14 +1386,10 @@ function scanStandaloneHookDirectory(
   }
 }
 
-function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[]): void {
+function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[], unopened: DiscoverOptions["unopened"]): void {
   const extDir = path.join(piHome, "extensions");
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(extDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
+  const entries = folderEntries(extDir, unopened);
+  if (entries.length === 0) return;
   const exclusions = readPiExtensionExclusions(piHome);
   const piSettingsFile = path.join(piHome, "settings.json");
   const addExt = (targetPath: string, displayName: string): void => {
@@ -1442,13 +1435,14 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
   for (const entry of entries) {
     if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
     const full = path.join(extDir, entry.name);
+    reportClosedEntry(extDir, entry, EXTENSION_FILE, unopened);
     let stat: fs.Stats;
     try {
       stat = fs.statSync(full);
     } catch {
       continue;
     }
-    if (stat.isFile() && EXTENSION_FILE_EXTS.has(path.extname(entry.name).toLowerCase())) {
+    if (stat.isFile() && EXTENSION_FILE.test(entry.name)) {
       addExt(full, entry.name);
       continue;
     }
@@ -1463,10 +1457,14 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
             for (const rel of pkg.pi.extensions) {
               if (typeof rel !== "string") continue;
               const resolved = path.resolve(full, rel);
-              if (insideRoot(resolved, [full]) && fs.existsSync(resolved)) {
+              if (!insideRoot(resolved, [full])) continue;
+              if (fs.existsSync(resolved)) {
                 addExt(resolved, pkg.name ? `${pkg.name} (${path.basename(resolved)})` : `${entry.name}/${path.basename(resolved)}`);
                 handledByPkg = true;
+                continue;
               }
+              const closed = unopened && outermostClosed(path.dirname(resolved));
+              if (closed) unopened(closed.path, closed.error);
             }
           }
         } catch {
@@ -1486,17 +1484,12 @@ function scanPiExtensions(piHome: string, state: StateFile, records: HookRecord[
   }
 }
 
-function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[]): void {
+function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[], unopened: DiscoverOptions["unopened"]): void {
   const pluginDir = path.join(opencodeHome, "plugins");
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(pluginDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
+  for (const entry of folderEntries(pluginDir, unopened)) {
     if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
     const full = path.join(pluginDir, entry.name);
+    reportClosedEntry(pluginDir, entry, EXTENSION_FILE, unopened);
     let stat: fs.Stats;
     try {
       stat = fs.statSync(full);
@@ -1508,7 +1501,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[]): void 
       const idx = ["index.ts", "index.js"].map((f) => path.join(full, f)).find((f) => fs.existsSync(f));
       if (!idx) continue;
       sourceFile = idx;
-    } else if (!EXTENSION_FILE_EXTS.has(path.extname(entry.name).toLowerCase())) {
+    } else if (!EXTENSION_FILE.test(entry.name)) {
       continue;
     }
     let bytes: Buffer;
@@ -1864,8 +1857,9 @@ function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: Return
   }
 }
 
-export function scanHooks(homes: Homes, home: string): HookRecord[] {
-  const records = scanInstalledHooks(homes, home);
+// unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
+export function scanHooks(homes: Homes, home: string, { unopened }: Pick<DiscoverOptions, "unopened"> = {}): HookRecord[] {
+  const records = scanInstalledHooks(homes, home, [], unopened);
   const library = scanLibraryHooks(homes, home, records);
   appendQuarantinedAndStashedHooks(home, records);
   annotateHookDuplicates(records, library);
@@ -1918,9 +1912,9 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
   return { scripts: [...scripts], markers: [...markers], programFolders: [...programFolders] };
 }
 
-function scanInstalledHooks(homes: Homes, home: string): HookRecord[];
+function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[], unopened: DiscoverOptions["unopened"]): HookRecord[];
 function scanInstalledHooks(homes: Homes, home: string, records: FoundCommands): FoundCommands;
-function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands = []): HookRecord[] | FoundCommands {
+function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | FoundCommands, unopened?: DiscoverOptions["unopened"]): HookRecord[] | FoundCommands {
   const seenIds = new Map<string, number>();
   const reservedIds = new Set(loadStashedHooks(home).map((item) => item.id));
   const resolved = resolveHarnessHomes(homes);
@@ -2036,6 +2030,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     allowManagedOnly,
     seenIds,
     records,
+    unopened,
   });
 
   scanStandardJsonHookFile(path.join(homes.codex, "hooks.json"), {
@@ -2059,6 +2054,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     seenIds,
     reservedIds,
     records,
+    unopened,
   });
 
   scanAntigravityHooksJson(path.join(homes.gemini, "hooks.json"), homes.gemini, state, seenIds, reservedIds, records);
@@ -2071,9 +2067,10 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     seenIds,
     reservedIds,
     records,
+    unopened,
   });
 
-  if (Array.isArray(records)) scanPiExtensions(resolved.pi, state, records);
+  if (Array.isArray(records)) scanPiExtensions(resolved.pi, state, records, unopened);
 
   scanStandardJsonHookFile(path.join(resolved.copilot, "hooks.json"), {
     rootId: "copilot",
@@ -2096,6 +2093,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     seenIds,
     reservedIds,
     records,
+    unopened,
   });
 
   for (const [rootId, dir] of [
@@ -2121,6 +2119,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       seenIds,
       reservedIds,
       records,
+      unopened,
     });
   }
 
@@ -2138,7 +2137,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
       records,
     });
   }
-  if (Array.isArray(records)) scanOpenCodePlugins(resolved.opencode, records);
+  if (Array.isArray(records)) scanOpenCodePlugins(resolved.opencode, records, unopened);
 
   const cursorHarnesses: HarnessId[] = grokExists && grokCompat.cursor.hooks && !allowManagedOnly
     ? ["cursor", "grok"]
@@ -2164,6 +2163,7 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     seenIds,
     reservedIds,
     records,
+    unopened,
   });
 
   const sharedHarnesses = Array.isArray(records) ? sharedFolderAgents(homes) : [];
@@ -2188,7 +2188,17 @@ function scanInstalledHooks(homes: Homes, home: string, records: HookRecord[] | 
     seenIds,
     reservedIds,
     records,
+    unopened,
   });
+
+  if (unopened) {
+    // Neither folder lists a hook here. The first usually holds the scripts that Claude Code's settings start, which are
+    // only opened by name, and the duplicate check lists the second.
+    const scripts = path.join(homes.claude, "hooks");
+    const error = closedBy(scripts);
+    if (error) unopened(scripts, error);
+    folderEntries(path.join(resolved.opencode, "hooks"), unopened);
+  }
 
   return records;
 }

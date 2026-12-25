@@ -1180,6 +1180,23 @@ journey("an agent's own folder the app cannot open is named while every other ag
   assert.doesNotMatch(await claude.innerText(), /Can't open|Not found/);
 });
 
+const hubTab = (page: Page, id: string) => page.locator(`[data-focus-key="hub-tab:${id}"]`);
+const closedNotice = (page: Page, kind: "Subagent" | "Hook" | "Command") => page.getByRole("region", { name: `${kind} folders Packdeck could not open` });
+
+async function namesClosed(page: Page, kind: "Subagent" | "Hook" | "Command", folder: string, where: string): Promise<void> {
+  const notice = closedNotice(page, kind);
+  assert.ok((await notice.innerText()).includes(`1 ${kind.toLowerCase()} folder could not be opened`), where);
+  assert.deepEqual(await notice.getByRole("listitem").allInnerTexts(), [`${folder} (permission denied, EACCES)`], where);
+}
+
+async function opensWith(page: Page, item: Locator, view: string, text: string): Promise<void> {
+  const inspector = page.locator(".inspector-drawer");
+  await item.click();
+  await inspector.getByRole("tab", { name: view, exact: true }).or(inspector.getByRole("button", { name: view, exact: true })).click();
+  await inspector.getByText(text).or(inspector.getByRole("alert")).first().waitFor();
+  assert.ok(await inspector.getByText(text).count(), `opens with its text: ${await inspector.innerText()}`);
+}
+
 // Intent: a report that a folder without permission inside an agent's agents folder, such as ~/.claude/agents/reviewer, left
 // the app showing only the error. The app must show everything else and name that folder. A review then found that every
 // hook was listed but opened on the error alone, so what is listed must also open.
@@ -1201,70 +1218,142 @@ journey("a subagent folder the app cannot open is named on every tab while every
   let reopen = denyRead(reviewer);
   try {
     const { page } = await launch(root, env);
-    const notice = page.getByRole("region", { name: "Subagent folders Packdeck could not open" });
-    const hub = (id: string) => page.locator(`[data-focus-key="hub-tab:${id}"]`);
-    const names = async (folder: string, where: string) => {
-      assert.match(await notice.innerText(), /1 subagent folder could not be opened/, where);
-      assert.deepEqual(await notice.getByRole("listitem").allInnerTexts(), [`${folder} (permission denied, EACCES)`], where);
-    };
     const inspector = page.locator(".inspector-drawer");
-    const opens = async (item: ReturnType<typeof page.locator>, inspectorTab: string, text: string) => {
-      await item.click();
-      await inspector.getByRole("tab", { name: inspectorTab, exact: true }).click();
-      await inspector.getByText(text).or(inspector.getByRole("alert")).first().waitFor();
-      assert.ok(await inspector.getByText(text).count(), `opens with its text: ${await inspector.innerText()}`);
-    };
-    const close = async () => {
-      await page.getByRole("button", { name: "Close inspector" }).click();
-      await inspector.waitFor({ state: "detached" });
-    };
     assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
     await tab(page, "Installed");
     await page.locator('[data-skill-key="installed:claude:ub-mode"]').waitFor();
-    await names(reviewer, "the Skills tab");
+    await namesClosed(page, "Subagent", reviewer, "the Skills tab");
     assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
     await shot(page, "closed-subagent-folder-skills");
-    await opens(page.locator('[data-focus-key="skill-inspect:installed:claude:ub-mode"]'), "Raw", "name: ub-mode");
-    await close();
-    await hub("hooks").click();
-    await opens(page.locator('[data-hook-id] [data-focus-key^="hook-inspect:"]'), "Source", '"matcher":"Bash"');
+    await opensWith(page, page.locator('[data-focus-key="skill-inspect:installed:claude:ub-mode"]'), "Raw", "name: ub-mode");
+    await closeInspector(page);
+    await hubTab(page, "hooks").click();
+    await opensWith(page, page.locator('[data-hook-id] [data-focus-key^="hook-inspect:"]'), "Source", '"matcher":"Bash"');
     await shot(page, "closed-subagent-folder-hook-source");
     await inspector.getByRole("tab", { name: "Test Run", exact: true }).click();
     const guardrails = inspector.getByRole("region", { name: "Saved guardrails" });
     await guardrails.getByText("No guardrails saved for this hook.").or(guardrails.getByRole("alert")).first().waitFor();
     assert.equal(await guardrails.getByRole("alert").count(), 0, "the hook's saved guardrails load");
-    await close();
-    await names(reviewer, "the Hooks tab");
-    await hub("agents").click();
+    await closeInspector(page);
+    await namesClosed(page, "Subagent", reviewer, "the Hooks tab");
+    await hubTab(page, "agents").click();
     await page.locator("#content").getByText("planner").first().waitFor();
-    await names(reviewer, "the Subagents tab");
+    await namesClosed(page, "Subagent", reviewer, "the Subagents tab");
     await shot(page, "closed-subagent-folder-subagents");
-    await opens(page.locator('[data-focus-key^="agent-inspect:"]', { hasText: "planner" }), "Raw", "Name each file you read.");
-    await close();
-    await hub("mcp").click();
+    await opensWith(page, page.locator('[data-focus-key^="agent-inspect:"]', { hasText: "planner" }), "Raw", "Name each file you read.");
+    await closeInspector(page);
+    await hubTab(page, "mcp").click();
     await page.locator("#content").getByText("docs-server").first().waitFor();
-    await names(reviewer, "the MCP tab");
+    await namesClosed(page, "Subagent", reviewer, "the MCP tab");
     await page.locator("[data-mcp-id]", { hasText: "docs-server" }).click();
     await inspector.locator('[data-focus-key="mcp-tab:config"]').click();
     assert.match(await inspector.getByTestId("mcp-config").innerText(), /"command": "docs-server"/);
-    await close();
+    await closeInspector(page);
 
     reopen();
     await click(page, "Refresh");
-    await notice.waitFor({ state: "detached" });
-    await hub("agents").click();
+    await closedNotice(page, "Subagent").waitFor({ state: "detached" });
+    await hubTab(page, "agents").click();
     await page.locator("#content").getByText("planner").first().waitFor();
 
     // With no subagent left to list, the hub has no Subagents tab to name the folder on.
-    await hub("skills").click();
+    await hubTab(page, "skills").click();
     reopen = denyRead(subagents);
     await click(page, "Refresh");
-    await notice.waitFor();
-    assert.equal(await hub("agents").count(), 0);
+    await closedNotice(page, "Subagent").waitFor();
+    assert.equal(await hubTab(page, "agents").count(), 0);
     await page.locator('[data-skill-key="installed:claude:ub-mode"]').waitFor();
-    await names(subagents, "the hub without a Subagents tab");
+    await namesClosed(page, "Subagent", subagents, "the hub without a Subagents tab");
     assert.equal(await page.getByTestId("dedupe-banner").count(), 0);
     await shot(page, "closed-subagent-folder-without-its-tab");
+  } finally {
+    reopen();
+  }
+});
+
+// Intent: a review of the journey above found that a closed folder of hooks or commands, such as ~/.grok/hooks or
+// ~/.claude/commands, left what it holds out of the lists with nothing saying so. The app must name that folder and still
+// show everything else.
+journey("a hook or command folder the app cannot open is named on every tab while everything else shows and opens, and it is no longer named once it opens again", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 4 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const hooks = path.join(env.PACKDECK_GROK_HOME!, "hooks");
+  const commands = path.join(env.PACKDECK_CLAUDE_HOME!, "commands");
+  const git = path.join(commands, "git");
+  const hook = (command: string) => JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] } });
+  for (const [file, text] of [
+    [path.join(hooks, "deploy.json"), hook("npm run deploy-check")], [path.join(root, "codex", "hooks.json"), hook("npm run check-command")],
+    [path.join(commands, "release.md"), "---\ndescription: Drafts the release notes\n---\n\nList each merged change.\n"], [path.join(git, "commit.md"), "---\ndescription: Writes a commit message\n---\n\nSay why the change is needed.\n"],
+    [path.join(root, "claude", "agents", "planner.md"), "---\nname: planner\ndescription: Splits a feature into small steps\n---\n\nName each file you read.\n"],
+  ]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  }
+  fs.appendFileSync(path.join(root, "codex", "config.toml"), '\n[mcp_servers.docs]\ncommand = "docs-server"\n');
+
+  // Opened again before the test ends, because the scratch folder's cleanup cannot remove a closed folder.
+  let reopen = denyRead(hooks);
+  try {
+    const { page } = await launch(root, env);
+    // Each tab with an item it shows whichever of these folders is closed.
+    const tabs = { skills: "ub-mode", hooks: "npm run check-command", agents: "planner", mcp: "docs-server" };
+    const names = async (kind: "Hook" | "Command", folder: string) => {
+      for (const [id, item] of Object.entries(tabs)) {
+        await hubTab(page, id).click();
+        await page.locator("#content").getByText(item).first().waitFor();
+        await namesClosed(page, kind, folder, `the ${id} tab, closed: ${folder}`);
+        assert.equal(await page.getByRole("region", { name: /could not open$/ }).count(), 1, `the ${id} tab shows no other notice, closed: ${folder}`);
+        assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
+      }
+    };
+    const listed = async (id: string, items: string, all: string[]) => {
+      await hubTab(page, id).click();
+      await page.locator(items).first().waitFor();
+      const texts = await page.locator(items).allInnerTexts();
+      return all.filter((name) => texts.some((text) => text.includes(name)));
+    };
+    const shownHooks = () => listed("hooks", "[data-hook-id]", ["npm run check-command", "npm run deploy-check"]);
+    const shownCommands = () => listed("commands", "[data-command-id]", ["/release", "/git:commit"]);
+    // Closes one folder in place of the one closed before and waits for the refreshed list to say so.
+    const closeInstead = async (folder: string) => {
+      reopen();
+      reopen = denyRead(folder);
+      await click(page, "Refresh");
+      await closedNotice(page, "Command").getByText(`${folder} (`).waitFor();
+    };
+
+    assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
+    await tab(page, "Installed");
+    await names("Hook", hooks);
+    assert.deepEqual(await shownHooks(), ["npm run check-command"]);
+    await shot(page, "closed-hook-folder-hooks");
+    await opensWith(page, page.locator('[data-hook-id] [data-focus-key^="hook-inspect:"]'), "Source", '"matcher":"Bash"');
+    await closeInspector(page);
+    assert.deepEqual(await shownCommands(), ["/release", "/git:commit"]);
+    await namesClosed(page, "Hook", hooks, "the Commands tab");
+    await opensWith(page, page.locator("[data-command-id]", { hasText: "/release" }), "Source", "List each merged change.");
+    await closeInspector(page);
+
+    await closeInstead(git);
+    await names("Command", git);
+    assert.deepEqual(await shownHooks(), ["npm run check-command", "npm run deploy-check"], "the hook folder opens again");
+    assert.deepEqual(await shownCommands(), ["/release"]);
+    await namesClosed(page, "Command", git, "the Commands tab");
+    await shot(page, "closed-command-folder-commands");
+
+    // With no command left to list, the hub has no Commands tab to name the folder on.
+    await hubTab(page, "hooks").click();
+    await closeInstead(commands);
+    assert.equal(await hubTab(page, "commands").count(), 0);
+    await names("Command", commands);
+    await shot(page, "closed-command-folder-without-its-tab");
+
+    reopen();
+    await click(page, "Refresh");
+    await closedNotice(page, "Command").waitFor({ state: "detached" });
+    assert.deepEqual(await shownCommands(), ["/release", "/git:commit"]);
   } finally {
     reopen();
   }
