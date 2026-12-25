@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { stripAgentEnv } from "./agent-env.ts";
 import { editGrokDisabledHook } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
@@ -612,7 +613,10 @@ test("bounded check: ENOSPC across profile on, restore, and rollback leaves exac
     const child = spawn(
       process.execPath,
       ["--experimental-strip-types", "--input-type=module", "--eval", workerScript, live.homes.packdeck, JSON.stringify(live.homes), live.root, live.files.claude],
-      { stdio: ["ignore", "pipe", "pipe"] },
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...stripAgentEnv(), HOME: live.root, USERPROFILE: live.root },
+      },
     );
     let out = "";
     let err = "";
