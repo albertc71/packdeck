@@ -5,6 +5,7 @@ import { removeTree } from "./remove-tree.ts";
 import { checkWriteRoute, heldFile, preparePluginCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
 import {
   applySettingsAccess,
+  assertOwnedTemp,
   assertPlainWritableSettingsTarget,
   captureSettingsAccess,
   cleanupOwnedFile,
@@ -317,19 +318,15 @@ export function atomicWrite(file: string, contents: string | Buffer, confirm?: (
 export interface AtomicWriteSettingsOptions {
   confirm?: () => void;
   checkFolder?: () => void;
-  // Applied only when creating a new file; an existing file keeps its live mode, owner, and access rules.
   createMode?: number;
-  // Applied when recreating a previously removed settings file during rollback.
   restoreAccess?: SettingsAccess;
-  // Expected live access rules when rolling back a modified settings file.
   expectedAccess?: SettingsAccess;
 }
 
 // Publishes an agent settings file atomically while verifying private staging access before bytes land and keeping
 // links, permissions, ownership, and custom access rules intact across direct writes and durable plugin-write recovery.
 export function atomicWriteSettings(file: string, contents: string | Buffer, options: AtomicWriteSettingsOptions = {}): SettingsAccess | undefined {
-  const parent = path.dirname(file);
-  const temporary = path.join(parent, `.${path.basename(file)}.${randomUUID()}.tmp`);
+  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
   let staged: ReturnType<typeof createPrivateOwnedFile> | undefined;
   const refuse = (error: unknown): never => {
     if (staged) {
@@ -360,14 +357,8 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
     }
     const targetAccess = priorAccess ?? options.restoreAccess;
     staged = createPrivateOwnedFile(file, temporary, contents, "path", options.checkFolder);
-    if (targetAccess) {
-      applySettingsAccess(file, temporary, targetAccess);
-    } else if (POSIX && options.createMode !== undefined) {
-      fs.chmodSync(temporary, options.createMode & 0o777);
-    } else if (POSIX) {
-      // Brand-new file with default mode: clear 0o600 staging lock to standard umask-masked creation permissions.
-      fs.chmodSync(temporary, 0o666 & ~process.umask());
-    }
+    if (targetAccess) applySettingsAccess(file, temporary, targetAccess);
+    else if (POSIX) fs.chmodSync(temporary, options.createMode !== undefined ? options.createMode & 0o777 : 0o666 & ~process.umask());
     const stagedStat = fs.lstatSync(temporary, { bigint: true });
     // Run slow external ACL probe first, then cheap in-process content and stat checks immediately before rename(2).
     const finalConfirm = () => {
@@ -381,30 +372,14 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       assertPlainWritableSettingsTarget(file, now);
       if (!priorStat && now) throw new Error(`${file} appeared while Packdeck was preparing to write it`);
       if (priorStat && !now) throw new Error(`${file} disappeared while Packdeck was preparing to write it`);
-      if (priorStat && now && priorAccess) {
-        verifySettingsFastStat(file, priorAccess, priorStat, now);
-      }
-      const tempNow = fs.lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
-      if (
-        !tempNow ||
-        !tempNow.isFile() ||
-        tempNow.nlink !== 1n ||
-        (stagedStat.ino !== 0n && (tempNow.dev !== stagedStat.dev || tempNow.ino !== stagedStat.ino)) ||
-        tempNow.size !== stagedStat.size ||
-        (POSIX && (tempNow.uid !== stagedStat.uid || tempNow.gid !== stagedStat.gid || (tempNow.mode & 0o777n) !== (stagedStat.mode & 0o777n) || tempNow.ctimeNs !== stagedStat.ctimeNs))
-      ) {
-        throw new Error(`Packdeck's pending write for ${file} changed before publication`);
-      }
+      if (priorStat && now && priorAccess) verifySettingsFastStat(file, priorAccess, priorStat, now);
+      assertOwnedTemp(temporary, stagedStat, `Packdeck's pending write for ${file} changed before publication`, { checkMetadata: true });
     };
     if (inPluginWrite) {
-      // Surface caller-level concurrent edit errors before replacePluginPath checks tracked digests or stages a backup.
       options.confirm?.();
       options.checkFolder?.();
     }
-    replacePluginPath(file, temporary, {
-      confirm: finalConfirm,
-      ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}),
-    });
+    replacePluginPath(file, temporary, { confirm: finalConfirm, ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}) });
     return priorAccess;
   } catch (error) { refuse(error); }
 }
