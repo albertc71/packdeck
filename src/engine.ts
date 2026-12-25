@@ -3238,7 +3238,7 @@ export function openEngine(options: EngineOptions) {
     },
     skillsKeptByPlugins(): KeptByPlugin[] {
       const packs = loadPacks(options.home);
-      return skillsKeptByPlugins(options.homes, packs, loadSwitches(options.home), discoverTakeovers(options.homes, packs), loadState(options.home));
+      return skillsKeptByPlugins(options.homes, packs, readSwitches(options.home).switches, discoverTakeovers(options.homes, packs), loadState(options.home));
     },
     nativePlugins(): NativePluginReport {
       return scanNativePlugins(options.homes, options.home);

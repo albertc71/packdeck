@@ -7,6 +7,8 @@
 // Rule 3 (bounded check): whatever switches.json holds, a yes taken back leaves every generated plugin the switches do not
 //   decide. docs/plugin-parts.md: "A yes taken back is withdrawn from approvals.json first and then leaves every generated
 //   plugin; when writing them or refreshing the agents' own copies fails, the copies still holding the part are named."
+//   And a library skill that was switched off does not come back in those plugins, the ask that a switch takes a skill out
+//   of every agent it names.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -93,6 +95,8 @@ function library(t: TestContext) {
     const file = at("generated", "marketplace", "plugins", slug, "hooks", "hooks.json");
     return fs.existsSync(file) ? Object.keys((JSON.parse(fs.readFileSync(file, "utf8")) as { hooks: object }).hooks) : [];
   };
+  // Whether that plugin still holds sql-review, which is switched off above, in the place any agent reads.
+  const offSkill = (slug: string) => ["skills", "claude-skills", "codex-skills", "antigravity-skills", "grok-skills"].some((folder) => fs.existsSync(at("generated", "marketplace", "plugins", slug, folder, "sql-review")));
   // As a save of an improved skill leaves it: off for every agent until one is switched on.
   const saveCopy = (name: string) => {
     const file = at("library", "team", "pack.json");
@@ -108,7 +112,7 @@ function library(t: TestContext) {
     }
     return found;
   };
-  return { engine, requests: createPanelRequests(engine), pack, homes, part, hook, switches, at, runs, saveCopy, files, claudeSettings };
+  return { engine, requests: createPanelRequests(engine), pack, homes, part, hook, switches, at, runs, offSkill, saveCopy, files, claudeSettings };
 }
 
 test("bounded check: the window gets the switches of a readable list, and for anything else none, the reason and the whole library", (t) => {
@@ -153,7 +157,7 @@ test("bounded check: the window gets the switches of a readable list, and for an
 });
 
 test("bounded check: no change replaces a switches.json that is not a list, each names it, and a yes taken back still leaves the plugin", (t) => {
-  const { engine, homes, pack, part, switches, at, runs, files, claudeSettings } = library(t);
+  const { engine, homes, pack, part, switches, at, runs, offSkill, files, claudeSettings } = library(t);
   const allowed = part("Stop"), asked = part("PreToolUse");
   const refused: Record<string, () => unknown> = {
     "a library skill off": () => engine.skillSwitch("test-first", false, pack.id),
@@ -186,7 +190,7 @@ test("bounded check: no change replaces a switches.json that is not a list, each
     const ledger = fs.readFileSync(at("approvals.json"), "utf8");
     const { effects } = engine.denyPart(allowed.id);
     assert.ok(effects.some((line) => line.includes(error)), what);
-    assert.deepEqual([yeses(), runs("pd-daily")], [0, []], what);
+    assert.deepEqual([yeses(), runs("pd-daily"), offSkill("pd-daily")], [0, [], false], what);
     // Grok Build runs a copy of its own, which only a switch refreshes, so it is named instead.
     assert.ok(effects.some((line) => line.startsWith(`${allowed.id} is still in ${path.join(homes.grok, "plugins", "pd-daily")};`)), what);
     assert.deepEqual(outside(files()), outside(before), `${what}: taking a yes back leaves every other file as it was`);
@@ -225,7 +229,7 @@ test("a yes taken back stays only in a plugin the switches decide, which is name
 // VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone and says so."
 for (const copy of [false, true]) {
   test(`an interrupted write whose yes was taken back is finished on a damaged file${copy ? ", leaving out the plugin the switches decide" : ""}`, (t) => {
-    const { engine, requests, homes, part, switches, at, runs, saveCopy } = library(t);
+    const { engine, requests, homes, part, switches, at, runs, offSkill, saveCopy } = library(t);
     if (copy) saveCopy("test-first");
     const plugin = at("generated", "marketplace", "plugins", "pd-daily"), ledger = at("approvals.json");
     const blocked = { on: true };
@@ -248,7 +252,7 @@ for (const copy of [false, true]) {
     const shown = requests["packdeck.snapshot"]();
     assert.deepEqual([shown.switchesError, shown.profiles.length, shown.installed.length], [NOT_A_LIST, 2, 2]);
     assert.equal(fs.existsSync(at(".plugin-write.json")), false, "the interrupted write is finished");
-    assert.deepEqual([fs.existsSync(plugin), runs("pd-daily")], [!copy, []]);
+    assert.deepEqual([fs.existsSync(plugin), runs("pd-daily"), offSkill("pd-daily")], [!copy, [], false]);
     const left = `Packdeck left ${plugin} out: ${NOT_A_LIST}, and the next switch writes it again`;
     assert.equal(engine.recoveryNotices().some((line) => line.includes(left)), copy);
     fs.writeFileSync(switches, "[]\n");

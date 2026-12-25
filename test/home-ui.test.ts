@@ -359,7 +359,7 @@ for (const { folder, name } of [{ folder: "plan-first", name: "plan-first" }, { 
     refresh();
     await openProfile(doc, "Daily");
     const marks = () => doc.querySelector('#app[aria-busy=false] [aria-label="In Daily"] li [role="img"]')?.getAttribute("aria-label");
-    const everyAgent = "Claude Code, Codex, Antigravity, Grok Build";
+    const everyAgent = `Claude Code, Codex, Antigravity, ${agentName("grok")}`;
     await waitForDom(doc, "every agent beside the skill", () => marks() === everyAgent);
     const message = () => doc.querySelector("#app[aria-busy=false]") && doc.querySelector('[data-testid="undo-message"]')?.textContent;
     doc.querySelector<HTMLButtonElement>('[aria-label="In Daily"] li button[role="switch"]')!.click();
@@ -432,7 +432,7 @@ test("a library skill switched off names the agent whose own installed plugin st
   assert.equal(status(), "Packdeck switched it off, but Claude still has plan-first");
   requests["packdeck.skill.switchMany"]({ items: [{ packId: added.id, name: "plan-first", enabled: true, harness: "grok" }] });
   refresh();
-  await waitForDom(doc, "Grok Build with the skill again", () => doc.querySelector("#app[aria-busy=false]") && status() !== "Packdeck switched it off, but Claude still has plan-first");
+  await waitForDom(doc, "the Grok Build terminal with the skill again", () => doc.querySelector("#app[aria-busy=false]") && status() !== "Packdeck switched it off, but Claude still has plan-first");
   assert.equal(status(), "Off for Codex, Antigravity, but Claude still has plan-first. Profiles decide for other agents.");
   // Turned off, the profile switches the installed plugin off with it.
   requests["packdeck.profile.switch"]({ name: "Daily", enabled: false });

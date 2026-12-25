@@ -2789,12 +2789,22 @@ class RouteChanged extends PackdeckError {
   }
 }
 
-// The saved switches decide one thing in a generated plugin: which agents load a saved copy of a skill. So when they could
-// not be read, error saying why, only a profile holding such a copy has a plugin Packdeck cannot work out.
-function undecided(profile: Profile, packs: PackRecord[], error: string | undefined): string | undefined {
-  if (error === undefined) return undefined;
-  const written = profile.on ? profile : availableMembers(profile, packs, true);
-  return profileSkills(written, packs).some((skill) => isSavedCopy(packs.find((pack) => pack.id === skill.packId), skill.name)) ? error : undefined;
+// Which agents each skill in a profile's generated plugin goes to while the saved switches cannot be read, error saying why:
+// the ones that had it in the plugin Packdeck's record says it published last, so a plugin written again for a yes taken
+// back does not bring a switched-off skill back. unknown is the error when Packdeck cannot work that out: the profile holds a
+// saved copy, whose agents only the switches choose, or there is no record.
+function withoutSwitches(home: string, profile: Profile | undefined, packs: PackRecord[], error: string | undefined, plan: ProfilePluginDedupe | undefined): { dedupe?: ProfilePluginDedupe; unknown?: string } {
+  if (profile === undefined || error === undefined) return { dedupe: plan };
+  const skills = profileSkills(profile.on ? profile : availableMembers(profile, packs, true), packs);
+  if (skills.length === 0) return { dedupe: plan };
+  if (skills.some((skill) => isSavedCopy(packs.find((pack) => pack.id === skill.packId), skill.name))) return { unknown: error };
+  let record: Published | null = null;
+  try { record = loadPublished(home, pluginSlug(profile.name), plainUnder(home)); } catch { /* A record that cannot be reached is none. */ }
+  if (record === null) return { unknown: error };
+  const { files } = record;
+  const omitSkills = new Map(skills.map((skill) => [path.resolve(skill.directory), new Set(COPY_HARNESSES.filter((harness) =>
+    !["skills", `${harness}-skills`].some((folder) => files.has(`${folder}/${skillLinkName(skill.name)}/SKILL.md`))))]));
+  return { dedupe: { omitHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills } };
 }
 
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
@@ -2829,18 +2839,18 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
         route.skipped.push(`${slug} (${ROUTE_CAUSES[refused]})`);
         return [];
       }
-      const unknown = undecided(profile, packs, error);
+      const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan?.bySlug.get(slug));
       if (unknown !== undefined) return [`Packdeck left ${path.join(home, "generated", "marketplace", "plugins", slug)} as it is: ${unknown}`];
       const files = kept ? new Map<string, Buffer | string>() : undefined;
       if (files) kept?.set(slug, files);
       try {
         if (route) {
-          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen), switches, dedupePlan?.bySlug.get(slug), homes);
+          const said = restorePlugin(home, profile, packs, inventory, files, (place, seen) => route.allows(slug, place, seen), switches, dedupe, homes);
           if (!route.notices) return said;
           route.notices.push(...said);
           return [];
         }
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slug), undefined, homes);
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, undefined, dedupe, undefined, homes);
       } catch (error) {
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
@@ -3007,9 +3017,9 @@ export function refreshAfterWithdrawal(home: string, options: ApplyOptions, with
     }
     const slug = path.basename(file);
     const profile = profiles.find((item) => pluginSlug(item.name) === slug);
-    const unknown = profile && undecided(profile, packs, error);
+    const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan.bySlug.get(slug));
     if (unknown !== undefined) left.push(`Packdeck left ${file} out: ${unknown}, and the next switch writes it again`);
-    else if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots);
+    else if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, home, { digest: "-", node: null }, switches, undefined, dedupe, grokOverrides, options.homes, options.allowRoots);
   }
   const verified = new Map<string, string>();
   left.push(...refreshUndoPlugins(home, home, true, verified, options.homes, grokOverrides).filter((effect) => effect.startsWith("Packdeck left ")));
@@ -3072,7 +3082,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       effects.push(`Packdeck left ${folder} as it is: nothing shows Packdeck wrote it`);
       continue;
     }
-    const unknown = profile && undecided(profile, packs, error);
+    const { dedupe, unknown } = withoutSwitches(home, profile, packs, error, dedupePlan?.bySlug.get(slot.name));
     if (unknown !== undefined) {
       effects.push(`Packdeck left ${folder} as it is: ${unknown}`);
       continue;
@@ -3093,7 +3103,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       }
     }
     const expected = new Map<string, Buffer>();
-    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected, undefined, undefined, home, undefined, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut, homes);
+    if (profile) writeProfilePlugin(home, profile, packs, approvals, inventory, expected, undefined, undefined, home, undefined, switches, undefined, dedupe, grokOverridesOut, homes);
     const source = folderSource(folder);
     const record = source.read(PARTS_RECORD);
     let recorded = record === null;
@@ -3138,7 +3148,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
       replacePluginPath(publishedRecord(output, slot.name));
       effects.push(`Left out the saved plugin ${slot.name}: its profile no longer exists and its hook or tool-server content could not be verified`);
     } else {
-      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output, seen, switches, undefined, dedupePlan?.bySlug.get(slot.name), grokOverridesOut, homes));
+      effects.push(`Rebuilt ${profile.name}'s plugin using only current approvals`, ...writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, undefined, undefined, output, seen, switches, undefined, dedupe, grokOverridesOut, homes));
       verify(true);
     }
   }
@@ -3327,9 +3337,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
     let expected = { plugin: nothing, grok: nothing };
     let whole = expected;
     try {
-      const unknown = profile && undecided(profile, packs, switchesError);
+      const { dedupe, unknown } = withoutSwitches(home, profile, packs, switchesError, dedupePlan.bySlug.get(slug));
       if (unknown !== undefined) throw new PackdeckError(unknown);
-      const dedupe = dedupePlan.bySlug.get(slug);
       const now = payloads(dedupe);
       whole = dedupe?.omitHooks.size ? payloads({ ...dedupe, omitHooks: new Map() }) : now;
       expected = now;
