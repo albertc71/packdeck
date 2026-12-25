@@ -476,8 +476,11 @@ test("linked nested files and folders, manifest-declared paths, linked parent fo
       `${shape}, parts list`,
     );
     // Profile exports carry only hooks and tool servers, never commands or subagents.
-    const exportWarnings = engine.exportProfiles().warnings;
-    const expectedExport = says.some(([, file]) => file === ".claude-plugin/plugin.json")
+    const brokenManifest = says.some(([, file]) => file === ".claude-plugin/plugin.json");
+    // Which versions cannot import an export with a broken manifest is test/profile-import-unread-settings.test.ts's to
+    // check. A link alone must add no warning at all.
+    const exportWarnings = engine.exportProfiles().warnings.filter((line) => !brokenManifest || !line.startsWith("Packdeck 0.3.0 "));
+    const expectedExport = brokenManifest
       ? ["This export leaves out any hooks and tool servers that need .claude-plugin/plugin.json from team-pack; this computer could not read .claude-plugin/plugin.json (its JSON is broken)."]
       : [];
     assert.deepEqual(exportWarnings, expectedExport, `${shape}, export`);
