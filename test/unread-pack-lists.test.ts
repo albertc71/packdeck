@@ -593,6 +593,20 @@ test("other pack shapes, closed folders, custom subagent names, broken JSON and 
       }
     }
 
+    // A profile's one command is known by its own file, so a closed folder beside that file is no reason it is missing.
+    {
+      const { engine, pack, at } = setupLibrary(t, { ...EVERY_PART, "commands/db/migrate.md": DEPLOY });
+      engine.createProfile("One command");
+      engine.addToProfile("One command", pack.id, undefined, undefined, { kind: "command", memberName: "deploy" });
+      const reopen = [denyRead(at("commands/deploy.md")), denyRead(at("commands/db"))];
+      try {
+        assert.deepEqual(unreadRows(engine.parts() as PartsRow[]).map((r) => r.file ?? r.folder), ["commands/db", "commands/deploy.md"]);
+        assert.deepEqual(unreadRows(engine.parts("One command") as PartsRow[]).map((r) => r.file ?? r.folder), ["commands/deploy.md"]);
+      } finally {
+        for (const allow of reopen) allow();
+      }
+    }
+
     {
       const { "skills/sql-tuning/SKILL.md": _, ...withoutSkills } = EVERY_PART;
       const { engine, at } = setupLibrary(t, withoutSkills);
@@ -610,6 +624,70 @@ test("other pack shapes, closed folders, custom subagent names, broken JSON and 
       }
     }
   }
+});
+
+// Bounded check of the same rule for what Packdeck leaves unread because it is a link: whichever of a pack's command file or
+// commands folder, subagent file or agents folder, and manifest folder are links, the Commands and Subagents lists, the
+// app's tabs and the parts list name each one that takes a part away, and a profile names only what its own picked part may
+// need. All 3 x 3 x 2 = 18 states are tried, or the 8 without linked files where this computer cannot make those.
+test("bounded check: whichever of a pack's command files, subagent files, their folders and its manifest are links, the lists, app tabs and parts name each that takes a part away", (t) => {
+  const { root, engine, pack, at, snapshot } = setupLibrary(t, EVERY_PART);
+  for (const [profile, kind, memberName] of [["One command", "command", "deploy"], ["One agent", "agent", "tester"], ["One hook", "hook", "hook on PreToolUse matching Bash"]] as const) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, pack.id, undefined, undefined, { kind, memberName });
+  }
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(outside);
+  const LINKED = "it is a link, which Packdeck does not follow";
+  const manifest = ".claude-plugin/plugin.json";
+  const manifestRow = (words: string) => ({
+    kind: "unread", packId: "team-pack", file: manifest,
+    reason: `any ${words} that need ${manifest} cannot be shown; Packdeck could not read ${manifest} (its folder .claude-plugin is a link, which Packdeck does not follow)`,
+  });
+  const fileRow = (word: string, file: string) => ({ kind: "unread", packId: "team-pack", file, reason: `the ${word} ${path.posix.basename(file)} cannot be shown; Packdeck could not read ${file} (${LINKED})` });
+  const folderRow = (words: string, folder: string) => ({ kind: "unsearched", packId: "team-pack", folder, reason: `any ${words} in ${folder} cannot be shown; Packdeck could not read ${folder} (${LINKED})` });
+  const lists = [
+    { kind: "command", tab: "commands", file: "commands/deploy.md", folder: "commands", profile: "One command", rows: { file: fileRow("command", "commands/deploy.md"), folder: folderRow("commands", "commands") }, manifestRow: manifestRow("commands") },
+    { kind: "agent", tab: "agents", file: "agents/tester.md", folder: "agents", profile: "One agent", rows: { file: fileRow("subagent", "agents/tester.md"), folder: folderRow("subagents", "agents") }, manifestRow: manifestRow("subagents") },
+  ] as const;
+  const modes = canLinkFiles(t, outside) ? (["plain", "file", "folder"] as const) : (["plain", "folder"] as const);
+  const byPlace = (rows: PartsRow[]) => rows.toSorted((a, b) => (a.file ?? a.folder ?? "").localeCompare(b.file ?? b.folder ?? ""));
+
+  let tried = 0;
+  for (const commandMode of modes) for (const agentMode of modes) for (const manifestLinked of [false, true]) {
+    const label = `command ${commandMode}, subagent ${agentMode}, manifest ${manifestLinked ? "linked" : "plain"}`;
+    const modeOf = { command: commandMode, agent: agentMode };
+    const linked = [
+      ...lists.flatMap(({ kind, file, folder }) => (modeOf[kind] === "plain" ? [] : [modeOf[kind] === "file" ? file : folder])),
+      ...(manifestLinked ? [".claude-plugin"] : []),
+    ];
+    const moved = linked.map((place) => ({ place: at(place), to: linkOutside(at(place), outside) }));
+    try {
+      const own = lists.flatMap(({ kind, rows }) => { const mode = modeOf[kind]; return mode === "plain" ? [] : [{ kind, row: rows[mode] }]; });
+      assert.deepEqual(unreadRows(engine.parts() as PartsRow[]), byPlace([...(manifestLinked ? [manifestRow(EVERY_KIND)] : []), ...own.map(({ row }) => row)]), `parts, ${label}`);
+      const { unreadPackFiles } = snapshot();
+      for (const { kind, tab, file, folder, profile, manifestRow: needing } of lists) {
+        const rows = [...(manifestLinked ? [needing] : []), ...own.filter((item) => item.kind === kind).map(({ row }) => row)];
+        assert.deepEqual(unreadRows(engine.parts(profile) as PartsRow[]), byPlace(rows), `${profile}, ${label}`);
+        const named = [...(manifestLinked ? [manifest] : []), ...(modeOf[kind] === "plain" ? [] : [modeOf[kind] === "file" ? file : folder])].sort();
+        const shown = engine[kind === "command" ? "commands" : "agents"]().length;
+        assert.equal(shown, named.length === 0 ? 1 : 0, `${kind} count, ${label}`);
+        assert.deepEqual(engine.unreadPackFiles({ kind }).map((item) => item.file), named, `${kind} list, ${label}`);
+        const tabFiles = unreadPackFilesForTab(unreadPackFiles, tab);
+        assert.deepEqual(tabFiles.map((item) => item.file), named, `${tab} tab, ${label}`);
+        if (modeOf[kind] === "folder" && !manifestLinked) assert.equal(unreadPackTitle(tabFiles), "1 pack folder could not be opened", label);
+      }
+      assert.deepEqual(unreadRows(engine.parts("One hook") as PartsRow[]), manifestLinked ? [manifestRow("hooks")] : [], `One hook, ${label}`);
+      tried += 1;
+    } finally {
+      for (const { place, to } of moved.toReversed()) {
+        fs.rmSync(place);
+        fs.renameSync(to, place);
+      }
+    }
+  }
+  assert.equal(tried, modes.length ** 2 * 2);
+  assert.deepEqual(snapshot().unreadPackFiles, []);
 });
 
 // Intent: the rendered desktop panel keeps Hooks, MCP, Commands and Subagents tabs visible even at count 0 while a
