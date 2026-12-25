@@ -242,6 +242,29 @@ test("narrowing an already-ambiguous pack to one of its copies is allowed, while
   assert.equal(fs.readFileSync(published("pd-writing"), "utf8"), GRAPHQL);
 });
 
+// README Adding packs: the same rule holds when the pack's files were deleted and the add puts them back from its source.
+test("putting a pack's lost files back with --skills keeps the held skill, and is refused when another folder's skill would take its name", (t) => {
+  for (const { recorded, keep } of [{ recorded: undefined, keep: "set-a/api-design" }, { recorded: "api-design", keep: "set-a" }]) {
+    const { engine, source, record, filesRoot, published } = setup(t, API, { scriptA: REST_SCRIPT, scriptB: GRAPHQL_SCRIPT });
+    engine.add(source, ["set-a"]);
+    engine.createProfile("Writing");
+    engine.addToProfile("Writing", "team-pack", "api-design", recorded);
+    fs.rmSync(filesRoot, { recursive: true });
+    const before = fs.readFileSync(record, "utf8");
+    assert.throws(() => engine.add(source, ["set-b", "set-a"]),
+      refusal(`Writing holds api-design from set-a/api-design, not set-b/api-design; keep ${keep} with --skills, or remove api-design from Writing first`));
+    assert.throws(() => engine.add(source, ["set-b"]), PackdeckError);
+    assert.equal(fs.readFileSync(record, "utf8"), before);
+    assert.equal(fs.existsSync(filesRoot), false);
+    for (const folders of [["set-a"], ["set-a", "set-b"]]) {
+      fs.rmSync(filesRoot, { recursive: true, force: true });
+      engine.add(source, folders);
+      engine.on("Writing");
+      assert.equal(fs.readFileSync(published("pd-writing", "scripts/check.sh"), "utf8"), REST_SCRIPT);
+    }
+  }
+});
+
 test("a GitHub subfolder pack swap refusal names folders relative to the pack's subfolder", (t) => {
   const root = scratchFolder(t, "packdeck-reopen-subpath-");
   const repo = path.join(root, "repo");
@@ -301,9 +324,11 @@ test("a GitHub subfolder pack swap refusal names folders relative to the pack's 
 // profile holds by name would be gone, would have two copies with different SKILL.md files, would leave the path the
 // profile recorded, or would resolve to a different skill from another folder; any other is accepted, every profile whose
 // skills the pack has can be turned on, and a profile that held a single skill before still publishes that same skill.
+// Putting a pack's lost files back with --skills follows the same rule, and is also refused when those folders leave out
+// any skill the record lists; the files then stay gone.
 // Bounded check: every start and every new ordered choice of one or two distinct folders among these six, a profile with
 // no recorded path and with each path a copy can have, and a second copy with different SKILL.md, identical SKILL.md with
-// a different script, or byte-identical files.
+// a different script, or byte-identical files. Each lost start names one folder, since every restore copies the source.
 
 // Where each folder named with --skills puts the pack's two api-design copies, typed from how the files lie.
 const COPIES: Record<string, { copy: "a" | "b"; at: string }[]> = {
@@ -314,7 +339,9 @@ const COPIES: Record<string, { copy: "a" | "b"; at: string }[]> = {
   "set-b/api-design": [{ copy: "b", at: "." }],
   "set-b/release-notes": [],
 };
+const HOLD_NOTES = [".", "set-b", "set-b/release-notes"];
 const FOLDERS = Object.keys(COPIES);
+const holdsNotes = (folders: string[]) => folders.some((folder) => HOLD_NOTES.includes(folder));
 const CHOICES = FOLDERS.flatMap((first) => [[first], ...FOLDERS.filter((second) => second !== first).map((second) => [first, second])]);
 const PATHS = [undefined, "set-a/api-design", "set-b/api-design", "api-design", "."];
 
@@ -325,11 +352,11 @@ const MODES: { mode: CopyMode; label: string; second: string; scriptB: string }[
   { mode: "identical", label: "byte-identical files", second: API, scriptB: REST_SCRIPT },
 ];
 
-for (const { mode, label, second, scriptB } of MODES) {
-  test(`every way to add a pack again keeps each held named skill unchanged or is refused: ${label}`, (t) => {
-    const { engine, source, home, record, published } = setup(t, second, { scriptA: REST_SCRIPT, scriptB });
+for (const { mode, label, second, scriptB } of MODES) for (const lost of [false, true]) {
+  test(`every way to ${lost ? "put a pack's lost files back" : "add a pack again"} keeps each held named skill unchanged or is refused: ${label}`, (t) => {
+    const { engine, source, home, record, filesRoot, published } = setup(t, second, { scriptA: REST_SCRIPT, scriptB });
     engine.add(source);
-    const starts = CHOICES.map((folders) => {
+    const starts = (lost ? CHOICES.filter((folders) => folders.length === 1) : CHOICES).map((folders) => {
       engine.add(source, folders);
       return { folders, text: fs.readFileSync(record, "utf8") };
     });
@@ -350,16 +377,22 @@ for (const { mode, label, second, scriptB } of MODES) {
           const says = `${start.folders.join(" + ")} to ${next.join(" + ")}, recorded path ${at ?? "none"}`;
           fs.writeFileSync(record, start.text);
           fs.writeFileSync(path.join(home, "profiles.json"), saved);
+          if (lost) fs.rmSync(filesRoot, { recursive: true, force: true });
           const after = found(next);
           const afterCopies = new Set(after.map(({ copy }) => copy));
           const gone = next.every((folder) => COPIES[folder].length === 0);
           const ambiguous = afterCopies.size === 2 && mode === "different-text";
           const lostPath = afterCopies.size === 0 && prior.length > 0;
           const swapped = !ambiguous && after.length > 0 && priorResolved !== null && mode !== "identical" && after[0].copy !== priorResolved;
-          const refused = gone || ambiguous || lostPath || swapped;
+          // Lost files come back only with every skill folder the record lists.
+          const dropped = lost && (start.folders.flatMap((folder) => COPIES[folder]).some(({ copy }) => !next.some((folder) => COPIES[folder].some((kept) => kept.copy === copy)))
+            || (holdsNotes(start.folders) && !holdsNotes(next)));
+          const refused = dropped || gone || ambiguous || lostPath || swapped;
           if (refused) {
-            assert.throws(() => engine.add(source, next), (error) => error instanceof PackdeckError && error.message.startsWith("Writing holds api-design"), says);
+            assert.throws(() => engine.add(source, next), (error) => error instanceof PackdeckError
+              && error.message.startsWith(dropped ? "team-pack cannot be restored" : "Writing holds api-design"), says);
             assert.equal(fs.readFileSync(record, "utf8"), start.text, says);
+            if (lost) assert.equal(fs.existsSync(filesRoot), false, says);
             outcomes.refused++;
             continue;
           }
@@ -390,6 +423,6 @@ for (const { mode, label, second, scriptB } of MODES) {
       }
     }
     t.diagnostic(`${outcomes.accepted} accepted, ${outcomes.refused} refused, ${switched.size} states switched`);
-    assert.equal(outcomes.accepted + outcomes.refused, PATHS.length * CHOICES.length ** 2);
+    assert.equal(outcomes.accepted + outcomes.refused, PATHS.length * starts.length * CHOICES.length);
   });
 }
