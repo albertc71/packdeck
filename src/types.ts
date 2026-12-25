@@ -28,6 +28,9 @@ export interface SkillRecord {
   // Set when none lies there but a link in the folder leads to another skill: that one's folder, as the scan lists it.
   // Packdeck then moves the folder only when the person asks for that skill anyway.
   linksToSkill?: string;
+  // The linked folder an installed skill lies in: its skills folder, one above that, or one between that and the skill.
+  // Packdeck then never moves the skill, since the link can lead to a folder that others use too.
+  linkedParent?: string;
 }
 
 // A folder Packdeck could not look inside, with the system's error code.

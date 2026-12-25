@@ -72,6 +72,7 @@ export type InstalledSkill = {
   linkedBy?: string[]
   unreadable?: string
   unopenedInside?: UnopenedFolder[]
+  linkedParent?: string
 }
 export type CustomSkillRoot = { id: string; path: string }
 

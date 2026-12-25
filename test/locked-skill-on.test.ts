@@ -1,6 +1,7 @@
 // Intent: a report that the Grok Build desktop app's skill suite, which holds the skill suite/lint, showed as off in the Skills list while
 // the app loaded it, and that Save current setup left it out without naming it. A skill its agent loads must read as on
 // whatever keeps Packdeck from switching it, and saving the current setup must keep it or name it as left out.
+// A later report: a skill inside a linked folder showed a switch in the list, though no press could switch it off.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -40,6 +41,11 @@ const layouts: Array<{ what: string; make: (skills: string, team: string) => Lis
   { what: "a link elsewhere that leads to it", make: (skills, team) => {
     link(path.join(skills, "suite"), path.join(team, "suite"));
     return [{ root: "team", path: "suite" }];
+  } },
+  { what: "a link in place of the skills folder", make: (skills, team) => {
+    fs.renameSync(skills, path.join(team, "..", "shared"));
+    link(path.join(team, "..", "shared"), skills);
+    return [];
   } },
   { what: "a link in it to another skill", make: (skills) => {
     skill(path.join(skills, "lint"), "Runs the linter alone");
@@ -110,7 +116,7 @@ test("whatever keeps a skill's folder in place, each agent that loads the skill 
 // Intent: a review of this change found that a folder's switch stayed on, and every press switched off again, once a
 // skill in it was off for each agent that has a setting for it but still on for an agent that only moving it would reach.
 test("a folder's switch reads off once it has switched off all it can, and the next press switches the skill back on", (t) => {
-  const locks = layouts.filter(({ what }) => what === "a link elsewhere that leads to it" || what === "a folder in it that cannot be opened");
+  const locks = layouts.filter(({ what }) => ["a link elsewhere that leads to it", "a link in place of the skills folder", "a folder in it that cannot be opened"].includes(what));
   for (const place of places.filter(({ folders }) => folders.length)) for (const layout of locks) {
     const { engine, shown, reopen } = lay(t, place, layout);
     const id = `installed:${place.root}`, everyone = [...place.settings, ...place.folders].sort();
@@ -139,6 +145,8 @@ test("a skill no switch reaches is drawn as its agents load it, and its inspecto
     skill(at("shared", "review"), "Reviews a pull request");
     skill(at("shared", "review", "checklist"), "Lists what a review looks for");
     skill(at("shared", "release-notes"), "Drafts release notes from merged pull requests");
+    skill(at("team", "changelog"), "Lists what changed since the last release");
+    link(at("team"), at("shared", "team"));
     skill(at("own", "deploy"), "Ships the app after a review");
     for (const agent of ["grok", "kimi"]) fs.mkdirSync(at(agent), { recursive: true });
     fs.writeFileSync(at("grok", "config.toml"), '[skills]\nignore = ["review", "deploy"]\n');
@@ -159,6 +167,7 @@ test("a skill no switch reaches is drawn as its agents load it, and its inspecto
     ["agents:suite", "true", [nested]],
     ["agents:house-style", "true", ["Targeted by linked skill (installed:grok:house-style)"]],
     ["agents:review", "true", [`${agentName("grok")}: ${grokOff}`, `Kimi: ${nested}`]],
+    ["agents:team/changelog", "true", [`changelog is inside a linked folder (${path.join(dir, "shared", "team")}), so Packdeck leaves it in place`]],
     ["grok:deploy", "false", [grokOff]],
   ];
   for (const [key, on, reasons] of locked) {
@@ -182,4 +191,27 @@ test("a skill no switch reaches is drawn as its agents load it, and its inspecto
   assert.deepEqual(lock(), []);
   mainSwitch().click();
   await until("it is switched off", () => idle() && !fs.existsSync(path.join(dir, "shared", "release-notes")));
+});
+
+// Intent: a report that Disable for several skills stopped at one inside a linked folder and left the others on.
+test("Disable for a selection with a skill inside a linked folder switches the others off and names that one", async (t) => {
+  const { dir, doc, nav, button, until } = await setup(t, undefined, (dir) => {
+    const at = (...parts: string[]) => path.join(dir, ...parts);
+    skill(at("shared", "release-notes"), "Drafts release notes from merged pull requests");
+    skill(at("team", "changelog"), "Lists what changed since the last release");
+    link(at("team"), at("shared", "team"));
+    fs.mkdirSync(at("kimi"), { recursive: true });
+    return { homes: { userHome: dir, packdeck: at("packdeck"), claude: at("claude"), codex: at("codex"), gemini: at("gemini"), grok: at("grok"), kimi: at("kimi"), skillRoots: [
+      { id: "agents", path: at("shared"), harnesses: ["kimi" as const], configHarnesses: [] },
+    ] } };
+  });
+  nav("installed");
+  const select = (name: string) => doc.querySelector<HTMLElement>(`[aria-label="Select ${name}"]`)!;
+  await until("the skills are listed", () => select("changelog"));
+  for (const name of ["changelog", "release-notes"]) select(name).click();
+  button("Disable").click();
+  await until("release-notes is switched off", () => doc.querySelector("#app[aria-busy=false]") && !fs.existsSync(path.join(dir, "shared", "release-notes")));
+  assert.ok(fs.existsSync(path.join(dir, "shared", "team", "changelog", "SKILL.md")));
+  const said = doc.querySelector("#messages")!.textContent!;
+  assert.ok(said.includes(`changelog is inside a linked folder (${path.join(dir, "shared", "team")}), so Packdeck leaves it in place.`), said);
 });

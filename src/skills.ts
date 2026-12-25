@@ -60,6 +60,7 @@ export function discoverSkills(
   const skillFolders = files.map((file) => folders.get(path.dirname(file))!);
   noteSkillsInside(skillFolders, "holds");
   noteSkillsInside(skillFolders, "reaches");
+  const above = options?.rootId ? linkAbove(root) : undefined;
   for (const file of files) {
     check?.();
     const found = path.dirname(file);
@@ -95,6 +96,8 @@ export function discoverSkills(
     const met = options?.rootId && !link.isSymlink ? folders.get(found)! : undefined;
     const holdsSkill = met?.holds.some((other) => other !== met);
     const linked = holdsSkill ? undefined : met?.reaches.find((other) => other !== met);
+    // A skill that is the skills folder itself is never moved, whatever that folder is.
+    const linkedParent = options?.rootId && relativePath !== "." ? link.linkedParent ?? above : undefined;
     skills.push({
       packId,
       name,
@@ -111,6 +114,7 @@ export function discoverSkills(
       ...(unopenedInside.length ? { unopenedInside } : {}),
       ...(holdsSkill ? { holdsSkill } : {}),
       ...(linked ? { linksToSkill: path.relative(root, linked.path).split(path.sep).join("/") || "." } : {}),
+      ...(linkedParent ? { linkedParent } : {}),
     });
   }
   skills.sort((left, right) => left.name.localeCompare(right.name) || (left.relativePath ?? left.directory).localeCompare(right.relativePath ?? right.directory));
@@ -161,9 +165,23 @@ export function linkedInsideDetail(skill: { name: string; linksToSkill?: string 
   return skill.linksToSkill === undefined ? undefined : `${skill.name} links to another skill (${skill.linksToSkill}), so Packdeck leaves its folder in place`;
 }
 
+// Why Packdeck leaves a skill where it is while a folder it lies in is a link, or undefined when none is.
+export function linkedParentDetail(skill: { name: string; linkedParent?: string }): string | undefined {
+  return skill.linkedParent && `${skill.name} is inside a linked folder (${skill.linkedParent}), so Packdeck leaves it in place`;
+}
+
+// The nearest link among a skills folder and the folders above it. The top folder of a disk is never one, and a refresh
+// must not read it.
+function linkAbove(root: string): string | undefined {
+  for (let folder = path.resolve(root); folder !== path.dirname(folder); folder = path.dirname(folder)) {
+    if (isLink(folder)) return folder;
+  }
+  return undefined;
+}
+
 // Looked at afresh for every skill: a switch moves the folder by what this says, and a parent can become a link
 // between two reads.
-function linkInfo(root: string, directory: string): { isSymlink: boolean; symlinkTarget?: string } {
+function linkInfo(root: string, directory: string): { isSymlink: boolean; symlinkTarget?: string; linkedParent?: string } {
   const base = path.resolve(root);
   const full = path.resolve(directory);
   const rel = path.relative(base, full);
@@ -182,10 +200,11 @@ function linkInfo(root: string, directory: string): { isSymlink: boolean; symlin
     }
   }
   if (!linked) return { isSymlink: false };
+  const parent = current === full ? {} : { linkedParent: current };
   try {
-    return { isSymlink: true, symlinkTarget: fs.realpathSync(full) };
+    return { isSymlink: true, symlinkTarget: fs.realpathSync(full), ...parent };
   } catch {
-    return { isSymlink: true };
+    return { isSymlink: true, ...parent };
   }
 }
 
