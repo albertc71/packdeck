@@ -217,6 +217,10 @@ for (const { name, field, damaged, readable } of both) {
     const extra = path.join(root, "work", "extra");
     fs.mkdirSync(path.join(extra, "skills", "changelog"), { recursive: true });
     fs.writeFileSync(path.join(extra, "skills", "changelog", "SKILL.md"), "---\nname: changelog\ndescription: Keeps the changelog\n---\n\nOne line for each change.\n");
+    const lost = path.join(root, "work", "lost");
+    fs.cpSync(extra, lost, { recursive: true });
+    const lostFiles = at("library", engine.add(lost).id, "files");
+    fs.rmSync(lostFiles, { recursive: true });
     const setup = requests["packdeck.profile.export"]({});
     // Cursor has no setting for a skill, so a switch moves the skill's folder; Grok Build reads the folder too and has one.
     const cursorSkills = path.join(homes.cursor, "skills");
@@ -261,6 +265,7 @@ for (const { name, field, damaged, readable } of both) {
       "profiles imported": () => requests["packdeck.profile.import.preview"]({ json: JSON.stringify(setup.bundle) }),
       "a folder bound to a profile": () => engine.bindFolder(path.join(root, "work"), "Daily"),
       "a pack added": () => engine.add(extra),
+      "a pack whose files were deleted added again": () => { engine.add(lost); assert.ok(fs.existsSync(lostFiles)); },
     };
     const stops = { ...settings, ...(name === "profiles.json" ? { ...packs, "a pack removed": () => engine.removePack(pack.id) } : {}) };
     const file = at(name), saved = fs.readFileSync(file, "utf8"), ledger = fs.readFileSync(at("approvals.json"), "utf8");
