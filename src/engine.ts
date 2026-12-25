@@ -960,12 +960,23 @@ export function openEngine(options: EngineOptions) {
     : state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined";
   const refusal = (state: HarnessSkillState | undefined, reason: string) =>
     state?.offAnyway ? new LinkedSkillKept(`${reason}. ${state.offAnyway}`) : new PackdeckError(reason);
+  const notSwitched = (name: string, states: HarnessSkillState[]) => {
+    const lines: string[] = [];
+    for (const detail of new Set(states.map((state) => state.detail))) {
+      const agents = new Set(states.filter((state) => state.detail === detail).map((state) => registry().specs.find((spec) => spec.id === state.harness)?.display ?? state.harness));
+      lines.push(`${name} was not switched for ${agentNames.format(agents)}: ${(detail ?? "read-only").replace(/\.$/, "")}.`);
+    }
+    return lines;
+  };
   // Filter to states not yet as asked: offAnyway only sits on an "on" state, so switching on never wraps the refusal in
   // LinkedSkillKept or blames an already-on link when another agent keeps the skill off.
   const readOnly = (item: InstalledSkillView, enabled: boolean) => {
     const left = item.states.filter((state) => !isAsAsked(item, state, enabled));
     const blocked = left.length ? left : item.states;
-    return refusal(blocked.find((state) => state.offAnyway), heldBy(item, blocked) ?? blocked[0]?.detail ?? `${item.name} is read-only`);
+    const reason = !enabled && left.length > 0 && left.length < item.states.length
+      ? notSwitched(item.name, left).map((line) => line.replace(/\.$/, "")).join("; ")
+      : heldBy(item, blocked) ?? blocked[0]?.detail ?? `${item.name} is read-only`;
+    return refusal(blocked.find((state) => state.offAnyway), reason);
   };
   // anyway says that the person asked for this switch knowing what offAnyway says. No switch of a whole pack or of
   // every skill passes it.
@@ -990,9 +1001,8 @@ export function openEngine(options: EngineOptions) {
   // A name that would not be switched as asked stops the whole switch before anything changes: whoever reads the exit
   // status takes every name as switched, and a word left over, such as the codex in tidy codex, can mean the switch was
   // meant for one agent and not for all. ops are the switches about to be made, so what they leave out is what stays as
-  // it was. Where no agent is named and some can switch a skill, those are switched; the lines returned name the others,
-  // except for a reason that said, the lines the report has already, gives.
-  const checkNamed = (items: InstalledSkillView[], input: NamedSwitch, ops: Array<{ packId: string; relativePath: string; harness?: HarnessId }>, said: string[]) => {
+  // it was. Where no agent is named and some can switch a skill, those are switched; the lines returned name the others.
+  const checkNamed = (items: InstalledSkillView[], input: NamedSwitch, ops: Array<{ packId: string; relativePath: string; harness?: HarnessId }>) => {
     const agent = oneAgent(input);
     const library = loadPacks(options.home).filter((pack) => !pack.id.startsWith("installed:") && (!input.pack || pack.id === input.pack)).flatMap((pack) => pack.skills);
     const lines: string[] = [];
@@ -1021,11 +1031,7 @@ export function openEngine(options: EngineOptions) {
         stops.push(`${name} is also a library skill in ${[...alsoIn].join(" and ")}, switched only by itself and without --harness all (add --pack ${installed} for the installed copy alone)`);
       }
       if (stops.length) return stops;
-      const unsaid = left.filter(({ state }) => !said.includes(`${state.detail}.`));
-      for (const detail of new Set(unsaid.map(({ state }) => state.detail))) {
-        const agents = new Set(unsaid.filter(({ state }) => state.detail === detail).map(({ state }) => registry().specs.find((spec) => spec.id === state.harness)?.display ?? state.harness));
-        lines.push(`${name} was not switched for ${agentNames.format(agents)}: ${detail}.`);
-      }
+      lines.push(...notSwitched(name, left.map(({ state }) => state)));
       return [];
     });
     const refused = `${reasons.join("; ")}; nothing was switched`;
@@ -1042,6 +1048,71 @@ export function openEngine(options: EngineOptions) {
     const skills = scanInstalled(options.homes, options.home, { observeDirectory: routes.observe });
     const missing = absentAgents(options.homes);
     return { routes, skills, inventory: () => buildInstalledInventory(options.homes, options.home, skills, missing) };
+  };
+  const toggleInstalledBatch = (
+    input:
+      | { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean; anyway?: boolean }
+      | { names: string[]; pack?: string; path?: string; harness?: HarnessId | "all"; enabled: boolean; anyway?: boolean },
+    lookup = switchLookup(),
+    singleName?: { name: string },
+  ): ApplyReport => {
+    const inventory = lookup.inventory();
+    // Resolve command-line names here too: a separate inventory request would lose the first folder identities.
+    const named = "names" in input ? namedItems(inventory, input) : [];
+    const items = "items" in input ? input.items : named.map(({ packId, relativePath }) => ({ packId, relativePath, harness: input.harness }));
+    const missing = absentAgents(options.homes);
+    for (const req of items) if (req.harness && req.harness !== "all" && missing.has(req.harness)) throw notFound(req.harness);
+    const ops: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }> = [];
+    const asked: Array<{ item: InstalledSkillView; states: HarnessSkillState[] }> = [];
+    for (const req of items) {
+      const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
+      if (!item) continue;
+      if (!input.enabled && item.system && !req.harness) continue;
+      if (!item.states.length && item.quarantined && input.enabled && (!req.harness || req.harness === "all")) {
+        ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, enabled: true });
+        continue;
+      }
+      const states = req.harness && req.harness !== "all" ? item.states.filter((s) => s.harness === req.harness) : item.states;
+      if (states.length) asked.push({ item, states: states.filter((s) => !switchable(s, input.enabled, input.anyway)) });
+      for (const s of states) if (switchable(s, input.enabled, input.anyway)) {
+        ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled, anyway: input.anyway });
+      }
+    }
+    const blocked = singleName ? asked.flatMap(({ item, states }) => states.filter((s) => !isAsAsked(item, s, input.enabled))) : [];
+    const left = "names" in input
+      ? checkNamed(named, input, ops)
+      : singleName
+        ? notSwitched(singleName.name, blocked)
+        : leftOut(asked, input.enabled);
+    if (ops.length === 0) {
+      // checkNamed has stopped a name that no agent can switch, so one that comes this far is as asked for each that can.
+      if ("items" in input && items.length === 1 && items[0].harness === "all") {
+        const single = inventory.find((entry) => entry.packId === items[0].packId && entry.relativePath === items[0].relativePath);
+        if (single && !single.states.length) throw noReader(single.name);
+        if (single && !(input.enabled && single.states.every((s) => isAsAsked(single, s, true)))) throw readOnly(single, input.enabled);
+      }
+      if (singleName && items.length > 1) {
+        if (!asked.length) throw noReader(singleName.name);
+        if (blocked.length) {
+          const reason = left.map((line) => line.replace(/\.$/, "")).join("; ");
+          if (blocked.every((state) => state.offAnyway)) throw new LinkedSkillKept(`${reason}. ${[...new Set(blocked.map((state) => state.offAnyway))].join(" ")}`);
+          throw new PackdeckError(reason);
+        }
+        const first = asked[0]?.item;
+        if (first) throw readOnly(first, input.enabled);
+      }
+      return { clashes: clashes(options.home), effects: left, commands: [] };
+    }
+    let report: ApplyReport;
+    try {
+      report = engine.skillSwitchMany(ops, lookup);
+    } catch (error) {
+      // One skill asked for by name stays an error. The rest is reported: All off, the app's selection and a name the
+      // library also holds have library skills to switch after these.
+      if (!(error instanceof SkillStaysOnError) || ("names" in input && items.length === 1)) throw error;
+      report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
+    }
+    return { ...report, effects: [...report.effects, ...left] };
   };
   const resolveTerminalLaunchTarget = (
     target: TerminalTestTarget,
@@ -2378,7 +2449,7 @@ export function openEngine(options: EngineOptions) {
         harness: "all" as const,
       }));
       if (libraryTargets.length === 0 && items.length === 1) return engine.toggleInstalledSkill({ ...items[0], enabled, anyway: opts?.anyway }, lookup);
-      const installedReport = items.length > 0 ? engine.toggleInstalledMany({ items, enabled, anyway: opts?.anyway }, lookup) : null;
+      const installedReport = items.length > 0 ? toggleInstalledBatch({ items, enabled, anyway: opts?.anyway }, lookup, { name }) : null;
       if (libraryTargets.length === 0 && installedReport) return installedReport;
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
       const report = switchLibrary(packs, (item) => item.name === name && libraryPackIds.has(item.packId),
@@ -2713,56 +2784,15 @@ export function openEngine(options: EngineOptions) {
         toggleable.map((s) => ({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled, anyway: input.anyway })),
         lookup,
       );
-      return { ...report, effects: [...report.effects, ...leftOut([{ item, states: item.states.filter((s) => !toggleable.includes(s)) }], input.enabled)] };
+      const left = item.states.filter((s) => !toggleable.includes(s) && !isAsAsked(item, s, input.enabled));
+      return { ...report, effects: [...report.effects, ...notSwitched(item.name, left)] };
     },
     toggleInstalledMany(input:
       | { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean; anyway?: boolean }
       | { names: string[]; pack?: string; path?: string; harness?: HarnessId | "all"; enabled: boolean; anyway?: boolean },
       lookup = switchLookup(),
     ): ApplyReport {
-      const inventory = lookup.inventory();
-      // Resolve command-line names here too: a separate inventory request would lose the first folder identities.
-      const named = "names" in input ? namedItems(inventory, input) : [];
-      const items = "items" in input ? input.items : named.map(({ packId, relativePath }) => ({ packId, relativePath, harness: input.harness }));
-      const missing = absentAgents(options.homes);
-      for (const req of items) if (req.harness && req.harness !== "all" && missing.has(req.harness)) throw notFound(req.harness);
-      const ops: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }> = [];
-      const asked: Array<{ item: InstalledSkillView; states: HarnessSkillState[] }> = [];
-      for (const req of items) {
-        const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
-        if (!item) continue;
-        if (!input.enabled && item.system && !req.harness) continue;
-        if (!item.states.length && item.quarantined && input.enabled && (!req.harness || req.harness === "all")) {
-          ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, enabled: true });
-          continue;
-        }
-        const states = req.harness && req.harness !== "all" ? item.states.filter((s) => s.harness === req.harness) : item.states;
-        if (states.length) asked.push({ item, states: states.filter((s) => !switchable(s, input.enabled, input.anyway)) });
-        for (const s of states) if (switchable(s, input.enabled, input.anyway)) {
-          ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled, anyway: input.anyway });
-        }
-      }
-      const said = leftOut(asked, input.enabled);
-      const left = "names" in input ? [...said, ...checkNamed(named, input, ops, said)] : said;
-      if (ops.length === 0) {
-        // checkNamed has stopped a name that no agent can switch, so one that comes this far is as asked for each that can.
-        if ("items" in input && items.length === 1 && items[0].harness === "all") {
-          const single = inventory.find((entry) => entry.packId === items[0].packId && entry.relativePath === items[0].relativePath);
-          if (single && !single.states.length) throw noReader(single.name);
-          if (single && !(input.enabled && single.states.every((s) => isAsAsked(single, s, true)))) throw readOnly(single, input.enabled);
-        }
-        return { clashes: clashes(options.home), effects: left, commands: [] };
-      }
-      let report: ApplyReport;
-      try {
-        report = engine.skillSwitchMany(ops, lookup);
-      } catch (error) {
-        // One skill asked for by name stays an error. The rest is reported: All off, the app's selection and a name the
-        // library also holds have library skills to switch after these.
-        if (!(error instanceof SkillStaysOnError) || ("names" in input && items.length === 1)) throw error;
-        report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
-      }
-      return { ...report, effects: [...report.effects, ...left] };
+      return toggleInstalledBatch(input, lookup);
     },
     addCustomSkillRoot(folderPath: string) {
       const resolved = path.resolve(folderPath);
