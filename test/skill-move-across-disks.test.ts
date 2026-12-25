@@ -193,7 +193,8 @@ test("a skill that stays on since a file in it cannot be read leaves an empty fo
 // Intent: "a later try works", for a skill whose place on the other disk holds only the folder that the move of a skill inside it
 // left there for the next one. Anything else there is somebody's: VISION.md, "A file or folder that someone edited by hand is left
 // as it is and named, never overwritten or removed".
-for (const inner of ["notes", "tools/notes"]) moveTest(`a skill goes off and on again after its ${inner} was switched off and on and then deleted, and stays on while something else is in its place`, (t) => {
+for (const system of systems) for (const inner of ["notes", "tools/notes"]) moveTest(`a skill goes off and on again after its ${inner} was switched off and on and then deleted, and stays on while something else is in its place${system}`, (t) => {
+  if (system) asOnWindows(t);
   const { engine, disabled, skill, skillRoot, homes } = setup(t, "cursor"), skills = skillRoot("cursor"), suite = path.join(skills, "release"), notes = path.join(suite, inner);
   const place = path.join(disabled, "cursor", "release"), left = path.dirname(path.join(place, inner)), aside = path.join(homes.packdeck, "aside");
   skill(suite, "release");
@@ -217,20 +218,21 @@ for (const inner of ["notes", "tools/notes"]) moveTest(`a skill goes off and on 
     "a file beside such a folder": () => { holdsOne(left); fs.writeFileSync(path.join(left, "draft.md"), "Written by hand\n"); },
     "a link to a folder that holds one": () => { holdsOne(path.join(homes.packdeck, "theirs")); fs.symlinkSync(path.join(homes.packdeck, "theirs"), left, "junction"); },
     "an empty folder": () => { fs.mkdirSync(left); },
-    "a folder that refuses its listing": () => { holdsOne(left); return denyList(left); },
+    // A listing is refused by the system the test runs on, which the stand-in for Windows does not change.
+    ...(system ? {} : { "a folder that refuses its listing": () => { holdsOne(left); return denyList(left); } }),
   };
   for (const [what, put] of Object.entries(others)) {
     // Windows keeps no folder there between moves.
     const kept = fs.existsSync(left);
     if (kept) fs.renameSync(left, aside);
-    fs.mkdirSync(path.dirname(left), { recursive: true });
+    const made = fs.mkdirSync(path.dirname(left), { recursive: true }) ?? left;
     const undo = put(), before = [exactly(left), exactly(suite)];
     let message = "";
     try { go("release", false); } catch (error) { message = (error as Error).message; }
     assert.ok(message.startsWith(`release stays on for ${agentName("cursor")}: ${place} already exists`), `${what}: ${message}`);
     assert.deepEqual([exactly(left), exactly(suite)], before, what);
     undo?.();
-    fs.rmSync(left, { recursive: true });
+    fs.rmSync(made, { recursive: true });
     if (kept) fs.renameSync(aside, left);
   }
   offAndOn();
