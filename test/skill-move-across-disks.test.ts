@@ -208,6 +208,25 @@ moveTest("a skill goes off and on again after the skill inside it was switched o
   assert.deepEqual([under(suite), loadQuarantine(homes.packdeck), under(disabled)], [whole, [], []]);
 });
 
+// Intent: Packdeck names each folder of subagents or commands that it cannot open, so that the person can open it again. The one
+// it keeps closed for its next move is not for them to open, and it must not hide what is beside it.
+moveTest("a subagent and a command switched off and on leave no folder that the lists name as one Packdeck cannot open", (t) => {
+  const { engine, homes } = setup(t, "claude"), files = ["agents/planner.md", "commands/release/draft.md", "commands/release/notes.md"];
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(path.join(homes.claude, file)), { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, file), `---\nname: ${path.basename(file, ".md")}\ndescription: Drafts the next release from merged pull requests\n---\n\nStart from CHANGELOG.md.\n`);
+  }
+  const closed: string[] = [], unopened = (folder: string) => { closed.push(folder); };
+  const listed = () => [...engine.agents({}, unopened), ...engine.commands({}, unopened)].map(({ name }) => name).sort();
+  const names = listed(), agent = engine.agents()[0].id, command = engine.commands()[0].id;
+  assert.equal(names.length, 3);
+  for (const on of [false, true]) {
+    engine.toggleAgent(agent, on);
+    engine.toggleCommand(command, on);
+    assert.deepEqual([listed(), closed, under(homes.claude).length], [names, [], on ? 3 : 1]);
+  }
+});
+
 // Intent: "leave no partial copy behind", and VISION.md: "A switch that fails part way is undone". A copy that cannot be
 // written, as on a full disk, stops the switch, which must leave nothing in the next one's way. The failure is real: the
 // skill's deepest folder is as long as a path may be, and its copy's path is longer. On Node 22.18 the copy Node makes in
