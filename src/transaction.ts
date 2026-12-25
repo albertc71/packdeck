@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { removeTree } from "./remove-tree.ts";
 import { checkWriteRoute, heldFile, preparePluginCopy, recoverPluginWrites, replacePluginPath, pluginWriteActive } from "./plugin-writes.ts";
+import { applySettingsAccess, assertPlainWritableSettingsTarget, captureSettingsAccess, settingsAccessEqual, settingsAccessMatches, verifySettingsAccessUnchanged, type SettingsAccess } from "./settings-access.ts";
 
 // The lock is named within the Packdeck folder, never by its full path: a refused AI request prints this message as
 // it stands, and requests never carry the person's own folders.
@@ -250,54 +251,49 @@ export async function withWriteLockYielding<T>(home: string, operation: () => Pr
 
 const POSIX = process.platform !== "win32";
 
-function assertPlainWritableTarget(file: string, stat: fs.Stats | undefined): void {
-  if (!stat) return;
-  if (!stat.isFile()) throw new Error(`${file} is not a plain settings or library file`);
-  if (stat.nlink > 1) throw new Error(`${file} has another hard link, so Packdeck cannot replace it without breaking the link`);
-  // rename(2) checks only parent directory write permission on POSIX, so enforce the target file's own write permission first.
-  fs.accessSync(file, fs.constants.W_OK);
+function sameParentDirectory(parent: string, before: fs.BigIntStats | undefined): boolean {
+  const now = fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false });
+  if (!before || !now?.isDirectory()) return false;
+  if (before.ino !== 0n) return now.dev === before.dev && now.ino === before.ino;
+  return fs.realpathSync.native(parent) === fs.realpathSync.native(path.resolve(parent));
 }
 
-function preserveOwner(file: string, temporary: string, prior: fs.Stats): void {
-  if (!POSIX) return;
-  const created = fs.lstatSync(temporary);
-  if (prior.uid === created.uid && prior.gid === created.gid) return;
-  if (prior.uid !== created.uid) {
-    try {
-      fs.chownSync(temporary, prior.uid, prior.gid);
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === "EPERM" || code === "EACCES") {
-        throw new Error(`${file} belongs to another user, so Packdeck cannot replace it while keeping its owner`);
-      }
-      throw error;
-    }
-    return;
+function cleanupOwnedTemp(
+  parent: string,
+  temporary: string,
+  dirBefore: fs.BigIntStats | undefined,
+  tempIdentity: fs.BigIntStats | undefined,
+  checkFolder?: () => void,
+): void {
+  // Verify the staging folder and owned temp inode before unlinking so a moved folder or EEXIST collision never removes an unowned path.
+  checkFolder?.();
+  if (!sameParentDirectory(parent, dirBefore)) {
+    throw new Error("parent folder changed");
   }
-  try {
-    fs.chownSync(temporary, -1, prior.gid);
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EPERM" || code === "EACCES") {
-      // Group bits that differ from other bits control access by group, so dropping the group would change who can read or write the file.
-      if (((prior.mode >> 3) & 7) !== (prior.mode & 7)) {
-        throw new Error(`${file} belongs to another group, so Packdeck cannot replace it while keeping its group`);
-      }
-      return;
-    }
-    throw error;
+  const now = fs.lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
+  if (!now) return;
+  if (tempIdentity && tempIdentity.ino !== 0n && (now.dev !== tempIdentity.dev || now.ino !== tempIdentity.ino)) {
+    throw new Error("temporary file was replaced");
   }
+  if (!now.isFile() || now.nlink !== 1n) {
+    throw new Error("temporary path is no longer an owned plain file");
+  }
+  if (POSIX && process.getuid && Number(now.uid) !== process.getuid()) {
+    throw new Error("temporary file is no longer owned by this user");
+  }
+  fs.rmSync(temporary, { force: true });
 }
 
 function preparedWrite(file: string, contents: string | Buffer, checkFolder?: () => void, mode?: number) {
-  const temporary = path.join(path.dirname(file), `.${path.basename(file)}.${randomUUID()}.tmp`);
+  const parent = path.dirname(file);
+  const temporary = path.join(parent, `.${path.basename(file)}.${randomUUID()}.tmp`);
+  let dirBefore: fs.BigIntStats | undefined;
   let created = false;
+  let tempIdentity: fs.BigIntStats | undefined;
   const refuse = (error: unknown): never => {
     if (created) {
       try {
-        // After a folder swap even the temporary name may now belong to someone else.
-        checkFolder?.();
-        fs.rmSync(temporary, { force: true });
+        cleanupOwnedTemp(parent, temporary, dirBefore, tempIdentity, checkFolder);
       } catch (cleanup) {
         if (error instanceof Error) error.message += `; ${path.basename(temporary)} was left beside ${path.basename(file)}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
       }
@@ -305,43 +301,132 @@ function preparedWrite(file: string, contents: string | Buffer, checkFolder?: ()
     throw error;
   };
   checkFolder?.();
-  let prior: fs.Stats | undefined;
   try {
     const checked = pluginWriteActive();
     if (checked) {
       checkWriteRoute(file);
       preparePluginCopy(temporary, [heldFile(contents)]);
     }
-    prior = fs.lstatSync(file, { throwIfNoEntry: false });
-    assertPlainWritableTarget(file, prior);
-    const fileMode = POSIX ? (mode !== undefined ? mode & 0o777 : prior ? prior.mode & 0o777 : undefined) : undefined;
-    created = true;
-    // Stage with 0o600 while writing and chowning so no other user can read incomplete bytes or wrong-owner contents, then apply fileMode after chown.
-    fs.writeFileSync(temporary, contents, { flag: "wx", ...(fileMode !== undefined ? { mode: 0o600 } : {}), flush: true });
-    if (prior) preserveOwner(file, temporary, prior);
+    dirBefore = fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false });
+    const prior = checked || mode === undefined ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
+    if (checked && prior && !prior.isFile()) throw new Error(`${file} is not a plain settings or library file`);
+    const fileMode = mode ?? (prior?.isFile() ? prior.mode : undefined);
+    try {
+      fs.writeFileSync(temporary, contents, { flag: "wx", ...(fileMode !== undefined ? { mode: fileMode } : {}), flush: true });
+      created = true;
+    } catch (writeError) {
+      if ((writeError as NodeJS.ErrnoException).code !== "EEXIST") created = true;
+      throw writeError;
+    }
+    tempIdentity = fs.lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
     if (fileMode !== undefined) fs.chmodSync(temporary, fileMode);
   } catch (error) { refuse(error); }
-  const verifyPrior = () => {
-    const now = fs.lstatSync(file, { throwIfNoEntry: false });
-    assertPlainWritableTarget(file, now);
-    if (!prior && now) throw new Error(`${file} appeared while Packdeck was preparing to write it`);
-    if (!POSIX || !prior || !now) return;
-    if (now.uid !== prior.uid || now.gid !== prior.gid || (now.mode & 0o777) !== (prior.mode & 0o777)) {
-      throw new Error(`${file} changed permissions or owner while Packdeck was preparing to write it`);
-    }
-  };
-  return { temporary, verifyPrior, publish: () => replacePluginPath(file, temporary), refuse };
+  return { temporary, publish: (confirm?: () => void) => replacePluginPath(file, temporary, confirm ? { confirm } : undefined), refuse };
 }
 
-// Confirm runs once after preparation. A folder check also guards creation and cleanup of the temporary file.
+// Confirm runs once after preparation, and again at the final publish guard inside replacePluginPath.
 export function atomicWrite(file: string, contents: string | Buffer, confirm?: () => void, checkFolder?: () => void, mode?: number): void {
   const write = preparedWrite(file, contents, checkFolder, mode);
   try {
-    confirm?.();
-    checkFolder?.();
-    write.verifyPrior();
-    write.publish();
+    const check = () => {
+      confirm?.();
+      checkFolder?.();
+    };
+    check();
+    write.publish(check);
   } catch (error) { write.refuse(error); }
+}
+
+export interface AtomicWriteSettingsOptions {
+  confirm?: () => void;
+  checkFolder?: () => void;
+  // Applied only when creating a new file; an existing file keeps its live mode, owner, and access rules.
+  createMode?: number;
+  // Applied when recreating a previously removed settings file during rollback.
+  restoreAccess?: SettingsAccess;
+  // Expected live access rules when rolling back a modified settings file.
+  expectedAccess?: SettingsAccess;
+}
+
+// Publishes an agent settings file atomically while keeping links, permissions, ownership, and custom access rules
+// intact across both direct writes and durable plugin-write recovery, refusing untouched when they cannot be kept.
+export function atomicWriteSettings(file: string, contents: string | Buffer, options: AtomicWriteSettingsOptions = {}): SettingsAccess | undefined {
+  const parent = path.dirname(file);
+  const temporary = path.join(parent, `.${path.basename(file)}.${randomUUID()}.tmp`);
+  let dirBefore: fs.BigIntStats | undefined;
+  let created = false;
+  let tempIdentity: fs.BigIntStats | undefined;
+  const refuse = (error: unknown): never => {
+    if (created) {
+      try {
+        cleanupOwnedTemp(parent, temporary, dirBefore, tempIdentity, options.checkFolder);
+      } catch (cleanup) {
+        if (error instanceof Error) error.message += `; ${path.basename(temporary)} was left beside ${path.basename(file)}: ${cleanup instanceof Error ? cleanup.message : String(cleanup)}`;
+      }
+    }
+    throw error;
+  };
+  options.checkFolder?.();
+  let prior: fs.Stats | undefined;
+  let priorAccess: SettingsAccess | undefined;
+  let appliedAccess: SettingsAccess | undefined;
+  try {
+    if (pluginWriteActive()) {
+      checkWriteRoute(file);
+      preparePluginCopy(temporary, [heldFile(contents)]);
+    }
+    dirBefore = fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false });
+    prior = fs.lstatSync(file, { throwIfNoEntry: false });
+    assertPlainWritableSettingsTarget(file, prior);
+    if (prior) {
+      priorAccess = captureSettingsAccess(file, prior);
+      if (options.expectedAccess && !settingsAccessEqual(priorAccess, options.expectedAccess)) {
+        throw new Error(`${file} changed permissions, owner, or access rules while Packdeck was preparing to write it`);
+      }
+    }
+    const targetAccess = priorAccess ?? options.restoreAccess;
+    const stageMode = POSIX && (targetAccess !== undefined || options.createMode !== undefined) ? 0o600 : undefined;
+    try {
+      // Stage with 0o600 while writing, chowning, and restoring ACLs so access never widens before publication.
+      fs.writeFileSync(temporary, contents, { flag: "wx", ...(stageMode !== undefined ? { mode: stageMode } : {}), flush: true });
+      created = true;
+    } catch (writeError) {
+      if ((writeError as NodeJS.ErrnoException).code !== "EEXIST") created = true;
+      throw writeError;
+    }
+    tempIdentity = fs.lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
+    if (targetAccess) {
+      appliedAccess = applySettingsAccess(file, temporary, targetAccess);
+    } else if (POSIX && options.createMode !== undefined) {
+      fs.chmodSync(temporary, options.createMode & 0o777);
+    }
+    const finalConfirm = () => {
+      options.confirm?.();
+      options.checkFolder?.();
+      const now = fs.lstatSync(file, { throwIfNoEntry: false });
+      assertPlainWritableSettingsTarget(file, now);
+      if (!prior && now) throw new Error(`${file} appeared while Packdeck was preparing to write it`);
+      if (prior && !now) throw new Error(`${file} disappeared while Packdeck was preparing to write it`);
+      if (prior && now && priorAccess) {
+        verifySettingsAccessUnchanged(file, priorAccess, now);
+      }
+      if (tempIdentity && tempIdentity.ino !== 0n) {
+        const tempNow = fs.lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
+        if (!tempNow || !tempNow.isFile() || tempNow.nlink !== 1n || tempNow.dev !== tempIdentity.dev || tempNow.ino !== tempIdentity.ino) {
+          throw new Error(`Packdeck's pending write for ${file} changed before publication`);
+        }
+      }
+      if (appliedAccess && !settingsAccessMatches(temporary, appliedAccess)) {
+        throw new Error(`Packdeck could not verify permissions, owner, or access rules on replacement for ${file}`);
+      }
+    };
+    finalConfirm();
+    replacePluginPath(file, temporary, {
+      confirm: finalConfirm,
+      ...(prior && priorAccess ? { settingsAccess: priorAccess } : {}),
+    });
+    return appliedAccess;
+  } catch (error) { refuse(error); }
 }
 
 export async function atomicWriteYielding(file: string, contents: string, confirm: () => void, settle?: () => Promise<void>): Promise<void> {
@@ -361,7 +446,6 @@ export async function atomicWriteYielding(file: string, contents: string, confir
     if (!current || !pending || !owned(current) || current.nlink !== 1n || current.ctimeNs !== pending.ctimeNs || current.mtimeNs !== pending.mtimeNs || current.size !== pending.size) {
       throw new Error("Packdeck's pending write or its folder changed before publication");
     }
-    write.verifyPrior();
     write.publish();
   } catch (error) {
     let clean = false;

@@ -19,7 +19,8 @@ import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, is
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
-import { atomicWrite } from "./transaction.ts";
+import { assertPlainWritableSettingsTarget, captureSettingsAccess, verifySettingsAccessUnchanged, type SettingsAccess } from "./settings-access.ts";
+import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
 import { agentName } from "./harness-registry.ts";
@@ -58,7 +59,7 @@ export function settingsReloads(homes: Homes, files: string[]): string[] {
 const writes = Symbol("agent settings writes");
 // confirm is the check the write passed just before it, run again before the write is undone, so rollback writes a
 // file only where the write itself would have.
-type SettingsWrite = { file: string; before: string | null; after: string | null; confirm?: () => void; mode?: number };
+type SettingsWrite = { file: string; before: string | null; after: string | null; confirm?: () => void; access?: SettingsAccess };
 
 export interface ApplyOptions {
   [writes]?: SettingsWrite[];
@@ -1184,9 +1185,11 @@ function unlistClaudeMarketplace(home: string, options: ApplyOptions, claude: st
   try {
     const place = settingsPlace(file, options.allowRoots);
     options.beforeWrite?.(file);
-    atomicWrite(place, setJsonKey(text, [], "packdeck", undefined), () => {
-      samePlace(file, place, options);
-      if (fs.readFileSync(place, "utf8") !== text) throw new PackdeckError("it changed while Packdeck was reading it");
+    atomicWriteSettings(place, setJsonKey(text, [], "packdeck", undefined), {
+      confirm: () => {
+        samePlace(file, place, options);
+        if (fs.readFileSync(place, "utf8") !== text) throw new PackdeckError("it changed while Packdeck was reading it");
+      },
     });
     return null;
   } catch (error) {
@@ -1399,14 +1402,15 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
           checkRollback();
           const prior = fs.lstatSync(write.file, { throwIfNoEntry: false });
           if (prior) {
-            if (!prior.isFile()) throw new PackdeckError(`${write.file} is not a plain settings file`);
-            if (prior.nlink > 1) throw new PackdeckError(`${write.file} has another hard link, so Packdeck cannot remove it without affecting the link`);
-            fs.accessSync(write.file, fs.constants.W_OK);
+            assertPlainWritableSettingsTarget(write.file, prior);
             fs.rmSync(write.file);
           }
         } else {
           checkRollback();
-          atomicWrite(write.file, write.before, checkRollback, undefined, write.after === null ? write.mode : undefined);
+          atomicWriteSettings(write.file, write.before, {
+            confirm: checkRollback,
+            ...(write.after === null ? { restoreAccess: write.access } : { expectedAccess: write.access }),
+          });
         }
       } catch (rollbackError) {
         failures.push(rollbackError);
@@ -5002,17 +5006,29 @@ function commitRemove(
   confirm?.();
   samePlace(file, place, options);
   checkPresent?.();
-  const prior = fs.lstatSync(place, { throwIfNoEntry: false });
-  if (!prior) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
-  if (!prior.isFile()) throw new PackdeckError(`${place} is not a plain settings file`);
-  if (prior.nlink > 1) throw new PackdeckError(`${place} has another hard link, so Packdeck cannot remove it without affecting the link`);
-  fs.accessSync(place, fs.constants.W_OK);
-  const now = fs.readFileSync(place, "utf8");
-  if (now !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
-  const mode = process.platform !== "win32" ? prior.mode & 0o777 : undefined;
-  if (pluginWriteActive()) replacePluginPath(place);
-  else fs.rmSync(place, { force: true });
-  options[writes]?.push({ file: place, before: read, after: null, confirm, mode });
+  const initial = fs.lstatSync(place, { throwIfNoEntry: false });
+  if (!initial) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
+  assertPlainWritableSettingsTarget(place, initial);
+  const access = captureSettingsAccess(place, initial);
+  const finalRemoveGuard = () => {
+    samePlace(file, place, options);
+    checkPresent?.();
+    confirm?.();
+    samePlace(file, place, options);
+    checkPresent?.();
+    const now = fs.lstatSync(place, { throwIfNoEntry: false });
+    if (!now) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
+    assertPlainWritableSettingsTarget(place, now);
+    verifySettingsAccessUnchanged(place, access, now);
+    const current = fs.readFileSync(place, "utf8");
+    if (current !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
+  };
+  if (pluginWriteActive()) replacePluginPath(place, undefined, { confirm: finalRemoveGuard, settingsAccess: access });
+  else {
+    finalRemoveGuard();
+    fs.rmSync(place, { force: true });
+  }
+  options[writes]?.push({ file: place, before: read, after: null, confirm, access });
 }
 
 // Every settings write goes through here, to place, the settings place read was taken from. confirm checks again what
@@ -5044,8 +5060,8 @@ function commitWrite(
   checkRead();
   if (read !== text) {
     if (allowCreateDir) ensurePluginDirectory(path.dirname(place));
-    atomicWrite(place, text, checkRead);
-    options[writes]?.push({ file: place, before: read, after: text, confirm });
+    const access = atomicWriteSettings(place, text, { confirm: checkRead });
+    options[writes]?.push({ file: place, before: read, after: text, confirm, access });
   }
 }
 
