@@ -12,7 +12,7 @@ import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, linksBefore } from "./skills.ts";
@@ -2225,14 +2225,13 @@ export function buildProfileItems(
             COPY_HARNESSES.filter((harness) => harness !== "antigravity"),
           );
           // Antigravity's hooks.json holds only what targetEntry writes there, with Antigravity's tool names and no
-          // matcher outside PreToolUse/PostToolUse, so hooks Antigravity leaves out never produce omissions.
+          // matcher outside grouped tool events, so hooks Packdeck leaves out for Antigravity never produce omissions.
           const agyResult = targetEntry(hook, "antigravity");
           if (!("reason" in agyResult)) {
-            const grouped = hook.event === "PreToolUse" || hook.event === "PostToolUse";
             addHookItem(
               `profile:${slug}:hook:antigravity:${hook.id}`,
               agyResult,
-              grouped ? (agyResult.matcher ?? "") : "",
+              antigravityHookGrouped(hook.event) ? (agyResult.matcher ?? "") : "",
               ["antigravity"],
             );
           }
