@@ -10,9 +10,9 @@ import { recoverPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { applyFileSet } from "../src/plugins.ts";
 import { parseLinuxPosixAcl, settingsAclOps } from "../src/settings-access.ts";
 import { putBack } from "../src/snapshot.ts";
-import { atomicRemoveSettings } from "../src/transaction.ts";
+import { atomicRemoveSettings, atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
-import { scratch as harnessScratch } from "./harness-fixture.ts";
+import { only, scratch as harnessScratch } from "./harness-fixture.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
@@ -467,7 +467,7 @@ test("bounded check: held Codex and Antigravity safeUndoAgentSettings writes and
   }
 });
 
-test("bounded check: registered-harness switch Undo preserves permissions, secondary group, and POSIX ACLs on JSON and TOML and refuses untouched on unpreservable access", async (t) => {
+test("bounded check: registered-harness switch Undo preserves permissions, secondary group, and POSIX ACLs on JSON and TOML and refuses untouched on unpreservable access", only, async (t) => {
   const primaryGid = process.getgid?.();
   const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
   const templates = [
@@ -926,6 +926,19 @@ test("bounded check: Undo refuses untouched across links, read-only, foreign own
     // Restore beforeAccess and confirm Undo recreates with exact bytes, mode, gid, and POSIX ACL.
     fs.writeFileSync(historyPath, savedHistory);
     engine.plugins.undo(setId);
+    assert.equal(fs.readFileSync(files.claude, "utf8"), init.claude);
+    if (secondaryGid !== undefined) assert.equal(fs.lstatSync(files.claude).gid, secondaryGid);
+    if (hasAcl) assert.equal(readLinuxAclRaw(files.claude), expectedAcl);
+    else assert.equal(fs.lstatSync(files.claude).mode & 0o777, 0o600);
+
+    // Multi-step remove -> recreate (0o644, primary gid) -> remove must preserve the ORIGINAL pre-set access (0o600 + gid + ACL), not the degraded later step.
+    const multiId = applyFileSet(homes.packdeck, "Remove, recreate, remove settings file", [{ path: files.claude, settingsFile: true }], () => {
+      atomicRemoveSettings(files.claude);
+      atomicWriteSettings(files.claude, '{"temp":true}\n', { createMode: 0o644 });
+      atomicRemoveSettings(files.claude);
+    });
+    assert.equal(fs.existsSync(files.claude), false);
+    engine.plugins.undo(multiId);
     assert.equal(fs.readFileSync(files.claude, "utf8"), init.claude);
     if (secondaryGid !== undefined) assert.equal(fs.lstatSync(files.claude).gid, secondaryGid);
     if (hasAcl) assert.equal(readLinuxAclRaw(files.claude), expectedAcl);

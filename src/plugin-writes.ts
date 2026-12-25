@@ -185,11 +185,7 @@ export function pluginExpectedDigest(file: string): string {
 export function pluginRemovedSettingsAccess(file: string): SettingsAccess | undefined {
   if (!current) return undefined;
   const resolved = path.resolve(file);
-  for (let i = current.pending.steps.length - 1; i >= 0; i--) {
-    const step = current.pending.steps[i];
-    if (step.file === resolved && step.settingsAccess !== undefined) return step.settingsAccess;
-  }
-  return undefined;
+  return current.pending.steps.find((step) => samePath(step.file, resolved) && step.settingsAccess !== undefined)?.settingsAccess;
 }
 
 function save(home: string, pending: Pending): void {
