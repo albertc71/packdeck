@@ -719,20 +719,22 @@ test("many configs are located in one pass each: kept servers carry their own li
     }
   }
   const scalingSource = path.join(dir, "scaling-configs-plugin");
-  const scalingGroups = 60;
+  const scalingGroups = 80;
   const scalingPerGroup = 100;
   const scalingConfigs = scalingGroups * scalingPerGroup;
-  const scalingRefs = Array.from({ length: scalingPerGroup }, (_, item) => `./config-${String(item).padStart(3, "0")}.json`);
+  const scalingGroupPrefix = "workspace-plugin-configuration-collection-multi-role-suite-group-";
+  const scalingRefs = Array.from({ length: scalingPerGroup }, (_, item) => `./c${String(item).padStart(3, "0")}.json`);
   const scalingManifest = JSON.stringify({ name: "many-roles", hooks: scalingRefs, mcpServers: scalingRefs, lspServers: scalingRefs });
   // Visiting each compact config under hooks, mcpServers and lspServers forces non-consecutive bucket lookups per
-  // file, defeating a last-entry cache while keeping disk file count small.
+  // file, defeating a last-entry cache; a shared folder prefix keeps string equality work realistic across all-pairs
+  // comparisons without inflating disk file count.
   const scalingConfig = '{"hooks":{"a":[{"url":"https://a.invalid"}]},"mcpServers":{"m":{"url":"https://a.invalid"}},"lspServers":{"l":{"url":"https://a.invalid"}}}';
   for (let group = 0; group < scalingGroups; group++) {
-    const groupDir = path.join(scalingSource, `plugin-config-group-${String(group).padStart(2, "0")}`);
+    const groupDir = path.join(scalingSource, `${scalingGroupPrefix}${String(group).padStart(2, "0")}`);
     fs.mkdirSync(groupDir, { recursive: true });
     fs.writeFileSync(path.join(groupDir, "plugin.json"), scalingManifest);
     for (let item = 0; item < scalingPerGroup; item++) {
-      fs.writeFileSync(path.join(groupDir, `config-${String(item).padStart(3, "0")}.json`), scalingConfig);
+      fs.writeFileSync(path.join(groupDir, `c${String(item).padStart(3, "0")}.json`), scalingConfig);
     }
   }
   const scan = `import path from "node:path";
@@ -741,7 +743,7 @@ const cappedSource = process.argv[1];
 const scalingSource = process.argv[2];
 const scalingGroups = ${scalingGroups};
 const half = Math.floor(scalingGroups / 2);
-const groupDirs = Array.from({ length: scalingGroups }, (_, group) => path.join(scalingSource, "plugin-config-group-" + String(group).padStart(2, "0")));
+const groupDirs = Array.from({ length: scalingGroups }, (_, group) => path.join(scalingSource, ${JSON.stringify(scalingGroupPrefix)} + String(group).padStart(2, "0")));
 process.send?.("started");
 class CountingCollector extends Collector {
   stepsAfterEmit = 0;
@@ -907,8 +909,8 @@ process.disconnect?.();`;
   // One pass over 1,200 configs and 12,000 servers plus one line-lookup pass on the 300 kept configs takes 37,856
   // steps; locating all 1,200 configs past the display cap takes 93,756 and a pass per kept server takes 244,556.
   assert.ok(result.steps < 70_000, `expected kept configs only to be located, got ${result.steps} steps`);
-  // Each interleaved pair runs identical linear work across all 6,000 three-role configs; taking the median user-space
-  // CPU ratio resists transient busy-machine spikes while matching config keys against every other config grows 60x
+  // Each interleaved pair runs identical linear work across all 8,000 three-role configs; taking the median user-space
+  // CPU ratio resists transient busy-machine spikes while matching config keys against every other config grows 80x
   // faster in the whole-tree scan and pushes the ratio past 2.5x.
   assert.ok(median.ratio <= 2.5, `expected linear scaling: median whole scan used ${median.wholeUserMs.toFixed(0)} ms user CPU vs ${median.groupedUserMs.toFixed(0)} ms across ${scalingGroups} groups (${pairSummary})`);
 });
