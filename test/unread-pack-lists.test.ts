@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { hubTabShown, unreadPackFilesForTab } from "../desktop/src/panel/hub-shared.ts";
+import { hubTabShown, unreadPackFilesForTab, unreadPackTitle } from "../desktop/src/panel/hub-shared.ts";
 import type { HubTab } from "../desktop/src/panel/panel-state.tsx";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
@@ -395,8 +395,8 @@ test("CLI hooks, mcp, commands, agents and parts name unreadable pack files on s
     [{
       cmd: "agents",
       emptyLine: "No agents found.",
-      skipArgs: [["--source", "installed"], ["--kind", "persona"], ["--harness", "codex"]],
-      keepArgs: [["--source", "library"], ["--kind", "subagent"], ["--harness", "claude"]],
+      skipArgs: [["--source", "installed"], ["--kind", "persona"], ["--kind", "subagent"], ["--harness", "codex"]],
+      keepArgs: [["--source", "library"], ["--kind", "agent"], ["--harness", "claude"]],
     }],
     [
       { cmd: "hooks", expectStdout: /PreToolUse/ },
@@ -583,6 +583,7 @@ test("other pack shapes, closed folders, custom subagent names, broken JSON and 
         const reopenManifest = denyRead(at(".claude-plugin/plugin.json"));
         try {
           assert.deepEqual(engine.unreadPackFiles({ kind: "command" }).map((i) => i.file), [".claude-plugin/plugin.json", "commands"]);
+          assert.equal(unreadPackTitle(engine.unreadPackFiles({ kind: "command" })), "2 pack files or folders could not be read");
           assert.deepEqual(engine.unreadPackFiles({ kind: "agent" }).map((i) => i.file), [".claude-plugin/plugin.json"]);
         } finally {
           reopenManifest();
@@ -624,7 +625,6 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
   const requests = createPanelRequests(engine);
   const at = (file: string) => path.join(packFilesRoot(homes.packdeck, pack.id), file);
 
-  // Close all four individual part/config files before first mount.
   const closedFiles = ["hooks/hooks.json", ".mcp.json", "commands/deploy.md", "agents/tester.md"] as const;
   const reopen = closedFiles.map((file) => denyRead(at(file)));
   try {
@@ -711,7 +711,7 @@ test("panel UI keeps affected tabs visible at count 0, renders amber notices nam
       assert.ok(!doc.querySelector(`section[aria-label="${region}"]`), `${tab} clears notice once readable`);
     }
 
-    // Reopen hooks/hooks.json and click Refresh: Hooks notice disappears and the hook is listed.
+    // Reopen hooks/hooks.json and click Re-scan: Hooks notice disappears and the hook is listed.
     reopen.pop()!();
     doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:hooks"]')!.click();
     await tick();

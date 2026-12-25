@@ -725,8 +725,8 @@ export function unreadPackFilesForTab(files: readonly UnreadPackFile[] | undefin
 
 export function unreadPackTitle(files: readonly UnreadPackFile[]): string {
   const folders = files.filter((item) => item.is === "folder" || item.is === "part-folder").length
-  const noun = folders === 0 ? "pack file" : folders === files.length ? "pack folder" : "pack file or folder"
-  return `${count(files.length, noun)} could not be ${folders === files.length ? "opened" : "read"}`
+  if (folders === files.length) return `${count(folders, "pack folder")} could not be opened`
+  return `${folders === 0 ? count(files.length, "pack file") : count(files.length, "pack file or folder", "pack files or folders")} could not be read`
 }
 
 export const isUpdatablePack = (pack: Pick<Pack, "id" | "manifestHome" | "builtWithAi" | "source" | "refresh">): boolean =>

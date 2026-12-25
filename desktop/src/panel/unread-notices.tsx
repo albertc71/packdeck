@@ -1,4 +1,5 @@
-// Names each folder Packdeck could not open and each installed SKILL.md it could not read, above what it could.
+// Names each folder Packdeck could not open, each installed SKILL.md it could not read, and each library pack file or
+// folder that keeps parts out of a tab, above what it could.
 import { TriangleAlertIcon } from "@/components/icons"
 
 import { count, keptInPlace, skillFile, unreadPackFilesForTab, unreadPackTitle } from "./model"

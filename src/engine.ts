@@ -3357,7 +3357,7 @@ export function openEngine(options: EngineOptions) {
     // The files and folders that keep parts of one kind out of its list, for the same filters that list takes.
     unreadPackFiles(filters: { kind: PartKind; harness?: HarnessId; sourceKind?: "installed" | "library" | "policy"; agentKind?: AgentKind }): UnreadPackFile[] {
       if (filters.sourceKind && filters.sourceKind !== "library") return [];
-      if (filters.agentKind === "persona") return [];
+      if (filters.agentKind && filters.agentKind !== "agent") return [];
       if (filters.harness && !libraryHarnesses()[filters.kind].includes(filters.harness)) return [];
       const allowPackageRunners = packageRunnersAllowed(options.home);
       return loadPacks(options.home)
