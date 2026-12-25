@@ -825,7 +825,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     if (action === "on" || action === "off") {
-      const id = required(rest[1], `mcp ${action} needs an MCP server id`);
+      const id = required(positionalArgs(rest.slice(1))[0], `mcp ${action} needs an MCP server id`);
       const existing = engine.mcpServers().find((item) => item.id === id);
       if (existing?.sourceKind === "library") {
         throw new PackdeckError(`cannot toggle library MCP server ${id} via mcp ${action}; use \`packdeck parts ${action === "on" ? "allow" : "deny"} ${id}\` instead`);
