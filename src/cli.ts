@@ -2245,6 +2245,7 @@ function printProfileImportPreview(preview: ProfileImportPreview): void {
     if (unchangedButPicked(preview, profile)) console.log("      members unchanged; the pack you pick can change which part loads");
     if (profile.missingPartRefs.length > 0) console.log(`      missing parts: ${profile.missingPartRefs.map(literal).join(", ")}`);
     if (profile.uncheckedPartRefs.length > 0) console.log(`      not looked for, a folder could not be listed: ${profile.uncheckedPartRefs.map(literal).join(", ")}`);
+    if (profile.unreadPartRefs.length > 0) console.log(`      not checked, a settings file could not be read: ${profile.unreadPartRefs.map(literal).join(", ")}`);
   }
   if (preview.packChoices.length > 0) {
     console.log(`Pack choices (${preview.packChoices.length}, pick each with --use <choice>=<pack> when you --apply):`);
