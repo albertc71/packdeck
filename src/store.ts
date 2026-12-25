@@ -799,14 +799,31 @@ function authorsFromSkills(
   return { author, pluginNames: [...new Set(names)], skills: next };
 }
 
-function keepsHeldSkills(home: string, packId: string, names: string[]): void {
+// Every switch resolves the skills each profile holds by name, so a second, different copy of one would stop them all, and
+// a skill gone from the path its profile recorded would stop that profile. A path the pack already lacked, as an imported
+// profile can hold, is not lost here.
+function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord): void {
   for (const profile of loadProfiles(home)) {
     for (const member of profile.members) {
-      if (member.packId !== packId) continue;
-      if (member.kind === "hook" || member.kind === "agent" || member.kind === "mcp" || member.kind === "command") continue;
-      if (!member.skillName || !names.includes(member.skillName)) {
-        throw new PackdeckError(`${profile.name} holds ${member.skillName ?? "the whole pack"}`);
+      if (member.packId !== after.id || !isSkillMember(member)) continue;
+      const { skillName, relativePath } = member;
+      if (!skillName || !after.skills.some((skill) => skill.name === skillName)) {
+        throw new PackdeckError(`${profile.name} holds ${skillName ?? "the whole pack"}`);
       }
+      const held = (skill: SkillRecord) => skill.name === skillName && (!relativePath || skill.relativePath === relativePath);
+      if (after.skills.some(held)) {
+        try {
+          copiesOf(after, skillName, undefined, relativePath);
+        } catch (error) {
+          throw new PackdeckError(`${profile.name} holds ${skillName}, but ${(error as Error).message}`, { cause: error });
+        }
+        continue;
+      }
+      const lost = before.skills.find(held);
+      if (!lost || !relativePath) continue;
+      const root = path.join(packFilesRoot(home, after.id), after.sourceSubpath ?? "");
+      const folder = path.relative(root, path.join(lost.directory, path.relative(relativePath, "."))).split(path.sep).join("/") || ".";
+      throw new PackdeckError(`${profile.name} holds ${skillName} by its path in ${folder}; name ${folder} with --skills, or remove ${skillName} from ${profile.name}`);
     }
   }
 }
@@ -911,7 +928,7 @@ function reopen(home: string, existing: PackRecord, skillFolders: string[], subp
   const directory = path.join(packDir(home, existing.id), "files");
   const fallback = existing.id.split("/")[0] ?? existing.id;
   const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, existing.branch, existing.defaultBranch, skillFolders, subpath);
-  keepsHeldSkills(home, existing.id, pack.skills.map((skill) => skill.name));
+  keepsHeldSkills(home, existing, pack);
   if (existing.refresh) pack.refresh = {
     ...existing.refresh, folders: skillFolders,
     ...(existing.refresh.kind === "add" ? { gitTrees: gitSkillTrees(directory, pack) } : {}),

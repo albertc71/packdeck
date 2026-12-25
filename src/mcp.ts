@@ -1787,10 +1787,10 @@ export function toggleMcpServer(
   options: ApplyOptions,
   id: string,
   enabled: boolean,
-  _harness?: HarnessId,
+  harness?: HarnessId,
   partActions?: McpPartActions,
 ): McpToggleResult {
-  const done = switchMcpServer(home, options, scanMcpServers(options.homes, home), id, enabled, partActions);
+  const done = switchMcpServer(home, options, scanMcpServers(options.homes, home), id, enabled, harness, partActions);
   return done.changed ? asNowListed(done, id, scanMcpServers(options.homes, home)) : done;
 }
 
@@ -1801,9 +1801,17 @@ function asNowListed(done: McpToggleResult, id: string, servers: McpServerRecord
 // The given servers only say where the entry is. The entry, the ownership record, the refusal and the approval are read
 // again right before they are used, here or by the approval handler, so one look may serve a whole set. A changed result
 // still holds the record from before the switch.
-function switchMcpServer(home: string, options: ApplyOptions, servers: McpServerRecord[], id: string, enabled: boolean, partActions?: McpPartActions): McpToggleResult {
+function switchMcpServer(home: string, options: ApplyOptions, servers: McpServerRecord[], id: string, enabled: boolean, harness?: HarnessId, partActions?: McpPartActions): McpToggleResult {
   const target = servers.find((item) => item.id === id);
   if (!target) throw new PackdeckError(`no MCP server found: ${id}`);
+  // No server has a switch per agent: only its one entry, or a library server's one yes, can change. Passing over the
+  // named agent would switch another agent's server.
+  if (harness !== undefined && target.sourceKind === "library") {
+    throw new PackdeckError(`library MCP server ${id} has one yes for every agent, so it cannot be switched for ${harness} alone; nothing was changed`);
+  }
+  if (harness !== undefined && !target.harnesses.includes(harness)) {
+    throw new PackdeckError(`MCP server ${id} is in the settings of ${target.harnesses.join(", ")}, not ${harness}; nothing was changed`);
+  }
 
   if (target.sourceKind === "library") {
     const partId = target.partId ?? target.id;
@@ -2284,7 +2292,7 @@ export function toggleMcpServersMany(
   const errors: Array<{ id: string; error: string }> = [];
   const asked = new Set<string>();
   let servers: McpServerRecord[] | undefined;
-  for (const { id, enabled, approvalHash } of items) {
+  for (const { id, enabled, harness, approvalHash } of items) {
     // A server named twice is looked at again: its first switch changed what the last look says, or found it out of date.
     if (asked.has(id)) {
       servers = undefined;
@@ -2293,7 +2301,7 @@ export function toggleMcpServersMany(
     asked.add(id);
     try {
       servers ??= scanMcpServers(options.homes, home);
-      results.push(switchMcpServer(home, options, servers, id, enabled, { ...partActions, ...(approvalHash ? { approvalHash } : {}) }));
+      results.push(switchMcpServer(home, options, servers, id, enabled, harness, { ...partActions, ...(approvalHash ? { approvalHash } : {}) }));
     } catch (error) {
       errors.push({ id, error: error instanceof Error ? error.message : String(error) });
     }

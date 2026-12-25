@@ -239,9 +239,9 @@ test("packdeck skill on or off with several names says which skill it would leav
     run += 1;
     if (stops.length) {
       refused += 1;
-      // One name that no agent can switch gets its reason alone, as it does without --harness all.
+      // One name that no agent can switch names every kept-on agent and the reason, as it does without --harness all.
       const alone = line.length === 1 && stops[0].startsWith("bundle cannot be switched");
-      assert.equal(result.stderr, alone ? "Contains nested skills; cannot quarantine" : `${stops.join("; ")}; nothing was switched`, said);
+      assert.equal(result.stderr, alone ? "bundle was not switched for GitHub Copilot CLI: Contains nested skills; cannot quarantine" : `${stops.join("; ")}; nothing was switched`, said);
       assert.equal(result.status, 1, said);
       assert.equal(result.stdout, "", said);
       assert.deepEqual(files(), before, said);
@@ -352,7 +352,7 @@ test("packdeck skill off with several names offers --anyway only where it lets t
   // Grok Build reads the folder too and has a setting for a skill, so with no agent named the folder stays only for Cursor.
   const some = await packdeck("skill", "off", "suite", "lint");
   assert.equal(some.status, 0, some.stderr);
-  assert.ok(some.stderr.split("\n").includes(`${kept}.`), some.stderr);
+  assert.ok(some.stderr.split("\n").includes(`suite was not switched for Grok Build desktop: ${kept}.`), some.stderr);
   assert.ok(fs.existsSync(cursor("suite")));
   assert.equal((await packdeck("skill", "on", "suite", "lint")).status, 0);
   for (const scope of [[], ["--harness", "cursor"], ["--harness", "all"]]) {
