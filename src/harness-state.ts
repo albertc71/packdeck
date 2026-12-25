@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
-import { skillRootMeta } from "./paths.ts";
+import { skillLinkName, skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, readSwitches } from "./store.ts";
 import { CodexSkillConfigError, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
@@ -429,6 +429,16 @@ export function antigravityExcludes(homes: Homes, read: SettingsReader = readIf)
   } catch {
     return [];
   }
+}
+
+// Grok Build's own list goes by a skill's name and Antigravity's by its folder's name, whoever brings the skill, so they
+// also hold off the copy a profile's plugin gives the agent. That copy's folder has the skill's name.
+export function profileCopiesHeldOff(homes: Homes): (harness: HarnessId, name: string) => boolean {
+  const excludes = antigravityExcludes(homes);
+  const { disabled, ignored } = homes.inactiveAgents?.includes("grok") || blockedSettingsAgents(homes).has("grok")
+    ? { disabled: new Set<string>(), ignored: new Set<string>() } : readGrokDisabled(path.join(homes.grok, "config.toml"), readIf);
+  return (harness, name) => harness === "grok" ? disabled.has(name) || ignored.has(name)
+    : harness === "antigravity" && excludes.some((entry) => isExactExcludeMatch(entry, skillLinkName(name)));
 }
 
 function readGrokDisabled(file: string, read: SettingsReader): { disabled: Set<string>; ignored: Set<string> } {
