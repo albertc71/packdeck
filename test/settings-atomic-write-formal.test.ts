@@ -801,6 +801,8 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
         extended: true,
       },
     );
+    assert.equal(parseDarwinLsAcl("-rw-r--r--? 1 alice  staff  17 Dec 24 12:00 settings.json\n"), null);
+    assert.equal(parseDarwinLsAcl("lrwxr-xr-x  1 alice  staff  17 Dec 24 12:00 settings.json -> x\n"), null);
 
     const inh1 = parseWindowsIcaclsSddl("\uFEFFsettings.json\r\nD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)\r\n")!;
     const inh2 = parseWindowsIcaclsSddl("\uFEFFsettings.json\r\nD:AI(A;ID;FA;;;SY)(A;ID;FR;;;S-1-5-32-545)\r\n")!;
@@ -814,6 +816,14 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     assert.equal(
       parseWindowsDirOwner("12/25/2026  02:00 AM                17 DESKTOP\\alice          settings.json\r\n", "settings.json"),
       "DESKTOP\\alice",
+    );
+    assert.equal(
+      parseWindowsDirOwner("12/25/2026  02:00 AM                17 MYPC\\Jane Doe          settings.json\r\n", "settings.json"),
+      "MYPC\\Jane Doe",
+    );
+    assert.equal(
+      parseWindowsDirOwner("12/25/2026  02:00 AM                17 ...                    settings.json\r\n", "settings.json"),
+      null,
     );
     assert.equal(formatWindowsIcaclsRestore(".tmp", "D:P(A;;FA;;;SY)").toString("utf16le"), "\uFEFF.tmp\r\nD:P(A;;FA;;;SY)\r\n");
   }
@@ -1025,13 +1035,28 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
       if (secondaryGid !== undefined) assert.equal(fs.lstatSync(created.files.claude).gid, secondaryGid);
     }
 
-    // Parent directory with a default ACL must not leak that ACL onto a plain 0o600 settings file.
+    // Parent directory with a default ACL must not leak that ACL onto a plain 0o600 settings file;
+    // when getfacl/setfacl cannot run, the inherited default ACL on the temp file refuses untouched instead of widening access.
     {
       const def = makeHomes(t, true);
       fs.chmodSync(def.files.claude, 0o600);
       const setDef = spawnSync("setfacl", ["-P", "-d", "-m", "u:nobody:r", "--", def.homes.claude], { encoding: "utf8" });
       assert.equal(setDef.status, 0, setDef.stderr);
       def.engine.on("Daily");
+      assert.equal(settingsAclOps.readAcl(def.files.claude), null);
+      assert.equal(fs.lstatSync(def.files.claude).mode & 0o777, 0o600);
+
+      const noAclBin = path.join(def.root, "no-acl-bin");
+      fs.mkdirSync(noAclBin);
+      fs.writeFileSync(path.join(noAclBin, "getfacl"), "#!/bin/sh\necho 'getfacl: Operation not supported' >&2\nexit 1\n", { mode: 0o755 });
+      const oldPath = process.env.PATH;
+      try {
+        process.env.PATH = `${noAclBin}:${oldPath ?? ""}`;
+        assert.throws(() => def.engine.off("Daily"), /clear inherited access rules/);
+        assert.equal(fs.readFileSync(def.files.claude, "utf8"), def.v.claudeOn);
+      } finally {
+        process.env.PATH = oldPath;
+      }
       assert.equal(settingsAclOps.readAcl(def.files.claude), null);
       assert.equal(fs.lstatSync(def.files.claude).mode & 0o777, 0o600);
     }

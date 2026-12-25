@@ -255,16 +255,15 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   const nextNode = source === undefined ? null : node(source);
   const settingsAccess = options.settingsAccess;
   let backupNode: string | null | undefined;
+  let stagedBackup: ReturnType<typeof createPrivateOwnedFile> | undefined;
   const publishedNode = settingsAccess ? (source === undefined ? null : fileNode(source)) : undefined;
   if (old !== ABSENT && !parked) {
     if (settingsAccess) {
       // Lock private access on an empty recovery copy before writing bytes, then apply and verify the original access rules.
-      const stagedBackup = createPrivateOwnedFile(file, backup, fs.readFileSync(file), "fd");
+      stagedBackup = createPrivateOwnedFile(file, backup, fs.readFileSync(file), "fd");
       try {
         applySettingsAccess(file, backup, settingsAccess);
-        if (writeDigest(backup) !== old) {
-          throw new Error(`${file} changed while Packdeck prepared its recovery copy`);
-        }
+        if (writeDigest(backup) !== old) throw new Error(`${file} changed while Packdeck prepared its recovery copy`);
         backupNode = fileNode(backup);
       } catch (error) {
         try { stagedBackup.cleanup(); } catch { /* report original error */ }
@@ -308,7 +307,13 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     current.pending.steps.pop();
     current.pending.tracked = current.pending.trackedBefore;
     save(current.home, current.pending);
-    if (old !== ABSENT && !parked) removeTree(backup);
+    if (old !== ABSENT && !parked) {
+      if (stagedBackup) {
+        try { stagedBackup.cleanup(); } catch { /* report original error */ }
+      } else {
+        removeTree(backup);
+      }
+    }
     throw error;
   }
   if (parked) {
@@ -534,43 +539,34 @@ function restore(step: Step, record: () => void): void {
   if ((now !== next || identity !== step.nextNode) && !inTransit) throw new Error(`${file} changed outside Packdeck; its recovery copy was kept`);
   if (old !== ABSENT && !sameBackup) throw new Error(`the recovery copy for ${file} is missing or changed`);
   const verifySettingsRecovery = (liveStat?: fs.BigIntStats, backupStat?: fs.BigIntStats) => {
-    if (!step.settingsAccess || old === ABSENT) return;
+    const access = step.settingsAccess;
+    if (!access || old === ABSENT) return;
+    const accessChanged = `${file} changed permissions, owner, or access rules after Packdeck wrote it; its recovery copy was kept`;
     // Run slow external ACL checks first, then cheap identity, metadata, and digest checks right before rename(2).
-    verifySettingsAclExternal(backup, step.settingsAccess);
+    verifySettingsAclExternal(backup, access);
     if (now !== ABSENT) {
-      try {
-        verifySettingsAclExternal(file, step.settingsAccess);
-      } catch {
-        throw new Error(`${file} changed permissions, owner, or access rules after Packdeck wrote it; its recovery copy was kept`);
-      }
+      try { verifySettingsAclExternal(file, access); } catch { throw new Error(accessChanged); }
     }
     const curBackup = fs.lstatSync(backup, { bigint: true, throwIfNoEntry: false });
-    if (!curBackup || !curBackup.isFile() || (step.backupNode && fileNode(backup) !== step.backupNode)) {
+    if (!curBackup?.isFile() || (step.backupNode && fileNode(backup) !== step.backupNode)) {
       throw new Error(`the recovery copy for ${file} is missing or changed`);
     }
-    verifySettingsFastStat(backup, step.settingsAccess, backupStat, curBackup);
+    verifySettingsFastStat(backup, access, backupStat, curBackup);
     if (writeDigest(backup) !== old) throw new Error(`the recovery copy for ${file} is missing or changed`);
+    let curLive: fs.BigIntStats | undefined;
     if (now !== ABSENT) {
-      const curLive = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      curLive = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
       assertPlainWritableSettingsTarget(file, curLive);
-      if (step.publishedNode && fileNode(file) !== step.publishedNode) {
-        throw new Error(`${file} was replaced after Packdeck wrote it; its recovery copy was kept`);
-      }
-      try {
-        verifySettingsFastStat(file, step.settingsAccess, liveStat, curLive);
-      } catch {
-        throw new Error(`${file} changed permissions, owner, or access rules after Packdeck wrote it; its recovery copy was kept`);
-      }
+      if (step.publishedNode && fileNode(file) !== step.publishedNode) throw new Error(`${file} was replaced after Packdeck wrote it; its recovery copy was kept`);
+      try { verifySettingsFastStat(file, access, liveStat, curLive); } catch { throw new Error(accessChanged); }
       if (writeDigest(file) !== next) throw new Error(`${file} changed outside Packdeck; its recovery copy was kept`);
     }
-    return { curLive: now !== ABSENT ? fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }) : undefined, curBackup };
+    return { curLive, curBackup };
   };
   const checked = verifySettingsRecovery();
   step.phase = "restoring";
   record();
-  if (step.settingsAccess && old !== ABSENT) {
-    verifySettingsRecovery(checked?.curLive, checked?.curBackup);
-  }
+  if (step.settingsAccess && old !== ABSENT) verifySettingsRecovery(checked?.curLive, checked?.curBackup);
   // Retire a new directory whole before restoring its predecessor. A recursive removal may fail part way through.
   if (now !== ABSENT && (parked || old === ABSENT)) {
     const retired = step.returnTo ?? `${backup}.discard`;
