@@ -494,7 +494,8 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         ...(stashError ? { mcpStashError: stashError } : {}),
         commands,
         dedupe,
-        skillsLoaded,
+        // Without the profiles, what they wrote for each agent is not known, and a list short of it reads as skills that are off.
+        ...(status.profilesError ? {} : { skillsLoaded }),
         keptByPlugin,
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),

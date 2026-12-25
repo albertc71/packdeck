@@ -127,22 +127,24 @@ for (const { name, field, damaged, readable } of both) {
     const file = at(name), other = field === "profilesError" ? "stateError" : "profilesError";
     // rest is the library itself: everything besides the profiles, the errors, the two checks of the agents' copies, which
     // then have nothing to compare a copy with and say so, who switched a skill off in Grok Build's settings, which only
-    // state.json tells, and the pack's tool server, which activity tells as the list and as its own page have it.
+    // state.json tells, the pack's tool server, which activity tells as the list and as its own page have it, and the
+    // skills each agent loads, which the profiles' own copies are part of.
     const read = () => {
-      const { profiles: list, profilesError, stateError, bindings, bindingsError, dedupe, grokSkillsOff, mcpServers, ...rest } = requests["packdeck.snapshot"]();
+      const { profiles: list, profilesError, stateError, bindings, bindingsError, dedupe, grokSkillsOff, mcpServers, skillsLoaded, ...rest } = requests["packdeck.snapshot"]();
       const { warnings, clean, grokFallbacks, ...duplicates } = dedupe;
       const parts = rest.partSummaries.filter((item) => item.kind !== "unknown"), unchecked = rest.partSummaries.filter((item) => item.kind === "unknown").map((item) => item.id);
       const servers = mcpServers.map(({ duplicateStatus, ...server }) => server.id === ticketsId ? ticketsId : server);
       const tickets = mcpServers.find((item) => item.id === ticketsId)!, opened = engine.readMcpServer(ticketsId).mcp;
       const activity = [tickets, { ...opened, duplicateStatus: tickets.duplicateStatus }].map((server) =>
         [mcpStateBadgeText(server)!, resolveMcpConfigState(server).detail, resolveMcpConfigScope(server).detail, server.duplicateStatus.detail!].map(says));
-      return { list, profilesError, stateError, bindings, bindingsError, warnings, clean, grokFallbacks, unchecked, activity, rest: { ...rest, mcpServers: servers, partSummaries: parts, duplicates, grokSkillsOff: grokSkillsOff.map((item) => item.name) } };
+      return { list, profilesError, stateError, bindings, bindingsError, warnings, clean, grokFallbacks, unchecked, activity, skillsLoaded, rest: { ...rest, mcpServers: servers, partSummaries: parts, duplicates, grokSkillsOff: grokSkillsOff.map((item) => item.name) } };
     };
     const saved = read();
     assert.deepEqual([saved.list.map((profile) => profile.name), saved.profilesError, saved.stateError, saved.warnings], [["Daily", "Review"], undefined, undefined, []]);
     assert.deepEqual([saved.rest.installed.map((item) => item.name), saved.rest.hooks.length, saved.rest.mcpServers.length, saved.rest.subagents.length], [["code-review", "release-notes"], 3, 3, 1]);
     const every = (word: string) => [Array(4).fill(word), Array(4).fill(word)];
     assert.deepEqual(saved.activity, every("active"));
+    assert.ok(saved.skillsLoaded?.claude.includes("test-first"), "the profile that is on gives Claude Code the pack's skill");
 
     for (const [what, text] of readable) {
       fs.writeFileSync(file, text);
@@ -165,6 +167,7 @@ for (const { name, field, damaged, readable } of both) {
       assert.deepEqual(shown.list.map((profile) => profile.name), name === "profiles.json" ? [] : ["Daily", "Review"], what);
       assert.equal(shown.bindingsError, name === "profiles.json" ? error : undefined, what);
       assert.deepEqual(shown.rest, saved.rest, what);
+      assert.deepEqual(shown.skillsLoaded, name === "profiles.json" ? undefined : saved.skillsLoaded, what);
       assert.deepEqual(shown.activity, every(name === "profiles.json" ? "unknown" : "active"), what);
       assert.deepEqual(shown.grokFallbacks, [], what);
       const expectedUnchecked = (id: string) => id.includes(`cannot ${name === "profiles.json" ? "work out" : "look for"} (${error})`);
