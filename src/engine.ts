@@ -3351,7 +3351,15 @@ export function openEngine(options: EngineOptions) {
       return reapply(options, part.packId, approvals);
     },
     denyPart(id: string): ApplyReport | { effects: string[] } {
-      const approvals = loadApprovals(options.home);
+      const { approvals, error } = readApprovals(options.home);
+      if (error !== undefined) {
+        // An interrupted plugin write may hold a recovery copy with this yes; recording the withdrawal keeps finishing that
+        // write from giving it back once approvals.json reads again, while leaving the damaged file untouched.
+        const recorded = releasePluginRecovery(options.home, path.join(options.home, "approvals.json"), [id]);
+        throw new PackdeckError(recorded
+          ? `${error}. Packdeck recorded the withdrawal against an interrupted write and will take ${id} out once the file reads again`
+          : error);
+      }
       const found = approvals.find((approval) => approval.id === id);
       if (!found) {
         // A yes an interrupted write took out of the ledger is not there to deny, yet finishing that write would bring it

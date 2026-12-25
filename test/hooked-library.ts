@@ -127,7 +127,7 @@ export function hookedLibrary(t: TestContext) {
   };
   // Leaves a write of Daily's plugin that failed before it could put approvals.json back, with the yes for the hook on Stop
   // taken back since: the next write owes a rebuild without that yes. What blocked the file is gone again.
-  const interruptWithdrawal = () => {
+  const interruptWithdrawal = (deny = true) => {
     const plugin = at("generated", "marketplace", "plugins", "pd-daily"), ledger = at("approvals.json"), pending = at(".plugin-write.json");
     const rename = fs.renameSync;
     const blocked = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
@@ -142,7 +142,7 @@ export function hookedLibrary(t: TestContext) {
       replacePluginPath(ledger, empty, { expected: writeDigest(ledger) });
       throw new Error("a later step failed");
     }), /could not put back approvals\.json/);
-    engine.denyPart(part("Stop").id);
+    if (deny) engine.denyPart(part("Stop").id);
     blocked.mock.restore();
     assert.equal(fs.existsSync(pending), true);
     return { plugin, pending };
