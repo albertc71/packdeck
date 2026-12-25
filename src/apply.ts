@@ -19,7 +19,7 @@ import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, is
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
-import { assertPlainWritableSettingsTarget, captureSettingsAccess, verifySettingsAccessUnchanged, type SettingsAccess } from "./settings-access.ts";
+import { assertPlainWritableSettingsTarget, captureSettingsAccess, verifySettingsAclExternal, verifySettingsFastStat, type SettingsAccess } from "./settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "./transaction.ts";
 import { assignmentValue, CodexSkillConfigError, editTomlStringArray, hasDottedTableConflict, removeAssignment, replaceAssignmentValue, skillsConfigValue, tableExists, tableIsBare, tableIsEmpty, arrayIsBare, tomlArrayValueItems, tomlKeyExists, tomlStringArrayItems, tomlTableHeaders, upsertSkillsConfig, upsertTable } from "./toml-edit.ts";
 import type { AgentId, ApplyReport, Clash, CommandRunner, FileJournal, GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, ProfileMember, SkillRecord, SkillSwitch, StateFile } from "./types.ts";
@@ -1448,7 +1448,8 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
     const present = writable(profile, packs);
     return { name: pluginSlug(profile.name), description: describe(present.profile, present.packs) };
   });
-  atomicWrite(
+  const write = pluginWriteActive() ? atomicWrite : fs.writeFileSync;
+  write(
     path.join(directory, ".claude-plugin", "marketplace.json"),
     JSON.stringify(
       {
@@ -1460,7 +1461,7 @@ function writeMarketplace(home: string, profiles: Profile[], packs: PackRecord[]
       2,
     ) + "\n",
   );
-  atomicWrite(
+  write(
     path.join(directory, ".agents", "plugins", "marketplace.json"),
     JSON.stringify(
       {
@@ -4984,7 +4985,10 @@ function backupFirst(home: string, state: StateFile, given: string, original: st
     const backup = path.join(home, "backups", `${path.basename(file)}.${createHash("sha256").update(file).digest("hex")}`);
     if (!insideRoot(backup, options.allowRoots)) throw new PackdeckError(`refusing to write outside Packdeck's homes: ${backup}`);
     ensurePluginDirectory(path.dirname(backup));
-    if (!fs.existsSync(backup)) atomicWrite(backup, original);
+    if (!fs.existsSync(backup)) {
+      if (pluginWriteActive()) atomicWrite(backup, original);
+      else fs.writeFileSync(backup, original);
+    }
     journal.backup = backup;
     if (!journal.created && (!original.trim() || jsonFileEmpty(original))) journal.emptyOriginal = original;
   }
@@ -5006,25 +5010,29 @@ function commitRemove(
   confirm?.();
   samePlace(file, place, options);
   checkPresent?.();
-  const initial = fs.lstatSync(place, { throwIfNoEntry: false });
+  const initial = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
   if (!initial) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
   assertPlainWritableSettingsTarget(place, initial);
   const access = captureSettingsAccess(place, initial);
+  // Run slow external ACL check first, then cheap content, path, and stat checks immediately before removal.
   const finalRemoveGuard = () => {
+    verifySettingsAclExternal(place, access);
     samePlace(file, place, options);
     checkPresent?.();
     confirm?.();
     samePlace(file, place, options);
     checkPresent?.();
-    const now = fs.lstatSync(place, { throwIfNoEntry: false });
+    const now = fs.lstatSync(place, { bigint: true, throwIfNoEntry: false });
     if (!now) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
-    assertPlainWritableSettingsTarget(place, now);
-    verifySettingsAccessUnchanged(place, access, now);
+    verifySettingsFastStat(place, access, initial, now);
     const current = fs.readFileSync(place, "utf8");
     if (current !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
   };
-  if (pluginWriteActive()) replacePluginPath(place, undefined, { confirm: finalRemoveGuard, settingsAccess: access });
-  else {
+  if (pluginWriteActive()) {
+    const current = fs.existsSync(place) ? fs.readFileSync(place, "utf8") : null;
+    if (current !== read) throw new PackdeckError(`${path.basename(file)} changed while Packdeck was reading it; ${path.basename(file)} was not removed`);
+    replacePluginPath(place, undefined, { confirm: finalRemoveGuard, settingsAccess: access });
+  } else {
     finalRemoveGuard();
     fs.rmSync(place, { force: true });
   }
