@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { isLeftOut } from "./closed-folders.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
 import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillQuarantineRoots } from "./paths.ts";
@@ -79,6 +80,8 @@ export function ensureHome(home: string): void {
 // one skill (requested) is about to read it, so it finds none then.
 function checkedSource(home: string, pack: PackRecord, requested?: (skill: SkillRecord) => boolean): PackRecord {
   if (!pack.manifestHome) return pack;
+  // Nothing in a folder a switch leaves out is read while it runs, so a profile goes on without the skills there.
+  if (isLeftOut(pack.source)) return { ...pack, skills: [] };
   const plain = routeLeaf(pack.source, pack.manifestHome)?.isDirectory() && !pathsOverlap(pack.source, home);
   const selected = requested && pack.skills.find(requested);
   const skills = requested ? (selected ? [selected] : []) : pack.skills;

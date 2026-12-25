@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { closedBy, closedWhileShowing, isShowing } from "./closed-folders.ts";
+import { closedBy, closedWhileShowing, isLeftOut, isShowing } from "./closed-folders.ts";
 import { blockedByPlainFile } from "./paths.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
@@ -58,6 +58,7 @@ export interface HarnessReport {
 // A file where an agent's folder belongs does not make the agent found: switching for it could move a folder another
 // agent reads. statSync, not lstatSync: for a path under a file, lstatSync throws ENOTDIR even with throwIfNoEntry false.
 export const isFolder = (dir: string): boolean => {
+  if (isLeftOut(dir)) return false;
   try {
     return fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
   } catch (error) {
@@ -108,7 +109,7 @@ export function harnessReports(homes: Homes, specs = HARNESSES): HarnessReport[]
     const home = spec.settings && homes[spec.settings.home];
     const deciding = spec.id === "gemini-cli" ? [geminiCliFolder(homes)] : ownHomeDirs(spec, homes);
     // A manifest names its skill folders, and Packdeck checked each is a folder, so a shared one counts for it too.
-    const folderFound = !blocked.has(spec.id) && !(home && closedWhileShowing(home)) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isOpenFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))));
+    const folderFound = !blocked.has(spec.id) && !(home && (isLeftOut(home) || closedWhileShowing(home))) && (spec.id === "gemini-cli" ? geminiCliFound(homes) : ownHomeDirs(spec, homes).some(isOpenFolder) || roots.some((root) => root.exists && (spec.own.includes(root.id) || Boolean(spec.manifest))));
     return {
       id: spec.id,
       label: spec.label,

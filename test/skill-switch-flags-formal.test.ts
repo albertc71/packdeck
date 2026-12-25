@@ -13,6 +13,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { homesFromEnv } from "../src/paths.ts";
+import { passesThrough } from "./agent-folders.ts";
 import { commandHome } from "./command-home.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 
@@ -402,6 +403,45 @@ test("packdeck skill names a flag typed with a long dash, an agent beside one na
     assert.equal(result.status, 1, said);
   }
   assert.deepEqual(files(), before);
+});
+
+// Intent: README.md, "names any agent folder it could not open, since the skill may be inside". A name found only in a closed
+// folder cannot be told from a mistyped one, so it stops the others too, and they switch once it is left out.
+test("packdeck skill names the closed folder a name it cannot match may be in and switches nothing, and switches the others without that name", { skip: readsEverything || passesThrough }, async (t) => {
+  const { home, packdeck, files, off, skill } = setup(t);
+  skill(".claude/skills/code-review");
+  skill(".codex/skills/deploy");
+  skill(".codex/skills/.system/sys");
+  assert.equal((await packdeck("scan")).status, 0);
+  const claude = path.join(home, ".claude");
+  // Any command, scan too, drops Packdeck's list of the skills in a folder it cannot open. The next scan writes it again.
+  const kept = () => files().filter(([file]) => file !== ".packdeck/library/installed--claude/pack.json");
+  const before = kept();
+  const whileClosed = async (...words: string[]) => {
+    const open = denyRead(claude);
+    try { return await packdeck(...words); } finally { open(); }
+  };
+  const unopened = `Packdeck could not open ${claude} (EACCES)`;
+  for (const [words, said] of [
+    [["tidy", "code-review", "review"], `no skill code-review; ${unopened}; nothing was switched`],
+    [["tidy", "code-review", "--pack", "installed:claude"], `${unopened}, so it cannot switch the skills in it`],
+    [["code-review"], `no skill code-review; ${unopened}`],
+    [["code-review", "--pack", "installed:claude"], `${unopened}, so it cannot switch the skills in it`],
+    // Both Grok Build apps read ~/.claude/skills too, so a copy of deploy may be there for it.
+    [["deploy", "--harness", "grok"], `deploy is not loaded by grok; ${unopened}`],
+    // The closed folder is not why this one stays on, so it is not named.
+    [["tidy", "sys"], "sys is a system skill, switched off only by itself or with --harness; nothing was switched"],
+  ] as Array<[string[], string]>) {
+    const refused = await whileClosed("skill", "off", ...words);
+    assert.equal(refused.stderr, said);
+    assert.equal(refused.status, 1, said);
+  }
+  assert.deepEqual(kept(), before);
+
+  const others = await whileClosed("skill", "off", "tidy", "review");
+  assert.equal(others.status, 0, others.stderr);
+  assert.ok(others.stdout.includes(unopened), others.stdout);
+  assert.deepEqual(off(), { claude: [], codex: [".agents/skills/drafts/tidy", ".agents/skills/review", ".agents/skills/tidy", ".codex/skills/review"], grok: ["review", "tidy"] });
 });
 
 // The command always gives a name, so the engine is asked directly, as code that uses it can ask.
