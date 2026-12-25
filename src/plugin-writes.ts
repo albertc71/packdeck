@@ -298,11 +298,10 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   save(current.home, current.pending);
   try {
     checkWriteRoute(file);
+    options.confirm?.();
     if (writeDigest(file) !== old || node(file) !== oldNode || (source !== undefined && (writeDigest(source) !== next || node(source) !== nextNode))) {
       throw new Error(`${file} or its replacement changed before it could be written`);
     }
-    // Run options.confirm last so its final fast metadata/content checks sit directly before rename(2).
-    options.confirm?.();
   } catch (error) {
     current.pending.steps.pop();
     current.pending.tracked = current.pending.trackedBefore;
