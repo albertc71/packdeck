@@ -1311,6 +1311,11 @@ export function antigravityMatcher(matcher: string | undefined): string | null |
   return [...new Set(names.flatMap((item) => ANTIGRAVITY_TOOLS[item]))].join("|");
 }
 
+// Antigravity groups tool events under a matcher and writes lifecycle events (SessionStart, Stop) as bare entries.
+export function antigravityHookGrouped(event: string | undefined): boolean {
+  return event === "PreToolUse" || event === "PostToolUse";
+}
+
 // Characters a POSIX shell neither expands nor splits outside quotes, so a word of only these needs no quoting.
 export const PLAIN_WORD = /^[A-Za-z0-9_./:@%+=,-]+$/;
 const shellWord = (word: string) => (PLAIN_WORD.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`);

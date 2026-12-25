@@ -604,10 +604,12 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
   assert.deepEqual([checked, marked], process.platform === "win32" ? [3840, 960] : [5040, 1260]);
 });
 
-// Intent: beside Antigravity's settings the list compares a pack's hook by Antigravity's own tool names, as packdeck dedupe
-// does with a copy installed there. Rule: a settings hook there is the pack's hook exactly when its matcher is the one
-// Packdeck writes for Antigravity. The settings are given the matchers in that copy, not ones a table here repeats.
-test("bounded check: a hook in Antigravity's settings is the pack's hook exactly when it names the tools as Packdeck writes them for Antigravity (every one or two of 10 tools, both ways to name every tool, 2 ways to name the tools, with and without a copy in Antigravity)", (t) => {
+// Intent: beside Antigravity's settings the list, packdeck dedupe omissions and generated Antigravity hooks.json
+// compare a pack's hook by Antigravity's own tool names, as packdeck dedupe does with a copy installed there. Rule:
+// a settings hook there is the pack's hook (and omits it from generated hooks.json and packdeck dedupe omissions)
+// exactly when its matcher is the one Packdeck writes for Antigravity, never when Packdeck leaves the hook out for
+// Antigravity. The settings are given the matchers in that copy, not ones a table here repeats.
+test("bounded check: a hook in Antigravity's settings matches a pack's hook in the list, packdeck dedupe omissions and generated hooks.json exactly when it names the tools as Packdeck writes them for Antigravity (every one or two of 10 tools, both ways to name every tool, 2 ways to name the tools, with and without a copy in Antigravity)", (t) => {
   const { homes, plugin, panel, add, allowAll, profileOn } = open(t);
   // Packdeck knows no Antigravity name for the last one, so it writes Antigravity no hook that names it.
   const tools = ["Bash", "Edit", "MultiEdit", "Write", "Read", "Grep", "Glob", "WebFetch", "Task", "NotebookEdit"];
@@ -637,7 +639,21 @@ test("bounded check: a hook in Antigravity's settings is the pack's hook exactly
       const wanted = (status: string | null) => matchers.map((_, index) => `hook${index} ${status && same.includes(`hook${index}`) ? `${status} antigravity` : "unique"}`).sort();
       assert.deepEqual(marks("library"), wanted(held ? "active-duplicate" : "inactive-duplicate"), `the pack's hooks: ${where}`);
       assert.deepEqual(marks("installed"), wanted(held ? "active-duplicate" : null), `the settings hooks: ${where}`);
-      assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, items }) => `${harness} ${word(items[1].hookMeta!.target)}`).sort(), held ? same.map((item) => `antigravity ${item}`) : [], `packdeck dedupe: ${where}`);
+      const report = panel["packdeck.dedupe"]({});
+      assert.deepEqual(report.activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, items }) => `${harness} ${word(items[1].hookMeta!.target)}`).sort(), held ? same.map((item) => `antigravity ${item}`) : [], `packdeck dedupe: ${where}`);
+      assert.deepEqual(report.omissions.filter(({ kind }) => kind === "hook").map(({ harness, name }) => `${harness} ${word(name)} ${name.split(":")[1]}`).sort(), same.map((item) => `antigravity ${item} ${written.get(item) || "*"}`).sort(), `packdeck dedupe omissions: ${where}`);
+      if (!held) {
+        panel["packdeck.dedupe"]({ fix: true });
+        const expectedKept = wordsOf(known).filter((item) => !same.includes(item));
+        const generatedHooks = path.join(plugin, "hooks.json");
+        if (expectedKept.length === 0) assert.equal(fs.existsSync(generatedHooks), false, `generated hooks.json omitted: ${where}`);
+        else {
+          const kept: string[] = [];
+          for (const { PreToolUse } of Object.values(JSON.parse(fs.readFileSync(generatedHooks, "utf8"))) as { PreToolUse: { hooks: { command: string }[] }[] }[]) kept.push(word(PreToolUse[0].hooks[0].command));
+          assert.deepEqual(kept.sort(), expectedKept, `generated hooks.json: ${where}`);
+        }
+        assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), [], `activeCopies: ${where}`);
+      }
       checked += matchers.length;
     }
   }
@@ -645,14 +661,14 @@ test("bounded check: a hook in Antigravity's settings is the pack's hook exactly
 });
 
 // Intent: profile hook deduplication and packdeck dedupe omissions compare a pack's hook with Antigravity's settings by
-// Antigravity's own tool names, leaving hooks Packdeck does not write for Antigravity out of Antigravity omissions.
-// Rule: for Antigravity, a pack hook is omitted from generated hooks.json and listed as an antigravity omission in
-// packdeck dedupe exactly when Packdeck writes that hook for Antigravity and Antigravity's settings already run the
-// same hook with the matcher Packdeck writes for Antigravity.
-test("bounded check: profile hook deduplication omits a pack's hook from Antigravity's generated hooks.json and packdeck dedupe omissions exactly when Antigravity's settings match the written Antigravity hook (every one or two of 10 tools, both wildcards, PostToolUse, SessionStart, Stop, UserPromptSubmit, quoted command, and pack scripts across 3 settings states)", (t) => {
+// Antigravity's own tool names, collapse same-profile hooks that translate to the same Antigravity hook, and leave
+// hooks Packdeck does not write for Antigravity out of Antigravity omissions.
+// Rule: for Antigravity, profile hook deduplication omits an approved pack hook from generated hooks.json and lists an
+// Antigravity omission in packdeck dedupe exactly when Packdeck writes that hook for Antigravity and either
+// Antigravity's settings already run the same hook with the matcher Packdeck writes for Antigravity or an earlier hook
+// in the same profile is written identically for Antigravity.
+test("bounded check: profile hook deduplication omits an Antigravity hook from generated hooks.json and packdeck dedupe omissions exactly when covered by Antigravity settings or an earlier hook in the same profile (PreToolUse, PostToolUse, SessionStart, Stop, UserPromptSubmit, unknown tool, quoted command, pack scripts and same-profile Bash|Bash collapse across 3 settings states)", (t) => {
   const { homes, plugin, panel, add, allowAll, profileOn, held } = open(t);
-  const tools = ["Bash", "Edit", "MultiEdit", "Write", "Read", "Grep", "Glob", "WebFetch", "Task", "NotebookEdit"];
-  const preToolMatchers = ["", "*", ...tools, ...tools.flatMap((first, index) => tools.slice(index + 1).map((second) => `${first}|${second}`))];
   const script = "#!/bin/sh\nexit 0\n";
   const ownScript = path.join(homes.userHome!, "own", "check.sh");
   write(ownScript, script);
@@ -661,45 +677,44 @@ test("bounded check: profile hook deduplication omits a pack's hook from Antigra
 
   type Case = {
     tag: string;
+    pack: "guard" | "twin";
     event: string;
     matcher?: string;
     packCommand: string;
-    settingsCommand: string;
+    settingsCommand?: string;
     antigravityWrites: boolean;
+    sameProfileDuplicate?: boolean;
     claudeMatchesAntigravity: boolean;
     claudeOnlyMatcher?: string;
   };
   const cases: Case[] = [
-    ...preToolMatchers.map((matcher, index): Case => ({
-      tag: `hook${index}`,
-      event: "PreToolUse",
-      matcher,
-      packCommand: `echo hook${index}`,
-      settingsCommand: `echo hook${index}`,
-      antigravityWrites: !matcher.includes("NotebookEdit"),
-      claudeMatchesAntigravity: matcher === "" || matcher === "*",
-    })),
-    { tag: "post-bash", event: "PostToolUse", matcher: "Bash", packCommand: "echo post-bash", settingsCommand: "echo post-bash", antigravityWrites: true, claudeMatchesAntigravity: false },
-    { tag: "post-edit", event: "PostToolUse", matcher: "Edit", packCommand: "echo post-edit", settingsCommand: "echo post-edit", antigravityWrites: true, claudeMatchesAntigravity: false },
-    { tag: "session-plain", event: "SessionStart", packCommand: "echo session-plain", settingsCommand: "echo session-plain", antigravityWrites: true, claudeMatchesAntigravity: true },
-    { tag: "session-bash", event: "SessionStart", matcher: "Bash", packCommand: "echo session-bash", settingsCommand: "echo session-bash", antigravityWrites: true, claudeMatchesAntigravity: false },
-    { tag: "stop-plain", event: "Stop", packCommand: "echo stop-plain", settingsCommand: "echo stop-plain", antigravityWrites: true, claudeMatchesAntigravity: true },
-    { tag: "prompt-unsupported", event: "UserPromptSubmit", packCommand: "echo prompt-unsupported", settingsCommand: "echo prompt-unsupported", antigravityWrites: false, claudeMatchesAntigravity: false },
-    { tag: "glob-quoted", event: "PreToolUse", matcher: "Glob", packCommand: `echo 'say "hi"'`, settingsCommand: `echo 'say "hi"'`, antigravityWrites: false, claudeMatchesAntigravity: false, claudeOnlyMatcher: "find_by_name" },
-    { tag: "grep-interp", event: "PreToolUse", matcher: "Grep", packCommand: `sh "${ROOT}/check.sh" --strict`, settingsCommand: `sh ${ownRef} --strict`, antigravityWrites: true, claudeMatchesAntigravity: false },
-    ...(process.platform === "win32" ? [] : [{ tag: "read-direct", event: "PreToolUse", matcher: "Read", packCommand: `"${ROOT}/check.sh" --direct`, settingsCommand: `${ownRef} --direct`, antigravityWrites: true, claudeMatchesAntigravity: false }]),
+    { tag: "pre-bash", pack: "guard", event: "PreToolUse", matcher: "Bash", packCommand: "echo pre-bash", settingsCommand: "echo pre-bash", antigravityWrites: true, claudeMatchesAntigravity: false },
+    { tag: "pre-bash-twin", pack: "twin", event: "PreToolUse", matcher: "Bash|Bash", packCommand: "echo pre-bash", antigravityWrites: true, sameProfileDuplicate: true, claudeMatchesAntigravity: false },
+    { tag: "pre-notebook", pack: "guard", event: "PreToolUse", matcher: "NotebookEdit", packCommand: "echo pre-notebook", settingsCommand: "echo pre-notebook", antigravityWrites: false, claudeMatchesAntigravity: false },
+    { tag: "post-bash", pack: "guard", event: "PostToolUse", matcher: "Bash", packCommand: "echo post-bash", settingsCommand: "echo post-bash", antigravityWrites: true, claudeMatchesAntigravity: false },
+    { tag: "post-edit", pack: "guard", event: "PostToolUse", matcher: "Edit", packCommand: "echo post-edit", settingsCommand: "echo post-edit", antigravityWrites: true, claudeMatchesAntigravity: false },
+    { tag: "session-plain", pack: "guard", event: "SessionStart", packCommand: "echo session-plain", settingsCommand: "echo session-plain", antigravityWrites: true, claudeMatchesAntigravity: true },
+    { tag: "session-bash", pack: "guard", event: "SessionStart", matcher: "Bash", packCommand: "echo session-bash", settingsCommand: "echo session-bash", antigravityWrites: true, claudeMatchesAntigravity: false },
+    { tag: "stop-plain", pack: "guard", event: "Stop", packCommand: "echo stop-plain", settingsCommand: "echo stop-plain", antigravityWrites: true, claudeMatchesAntigravity: true },
+    { tag: "prompt-unsupported", pack: "guard", event: "UserPromptSubmit", packCommand: "echo prompt-unsupported", settingsCommand: "echo prompt-unsupported", antigravityWrites: false, claudeMatchesAntigravity: false },
+    { tag: "glob-quoted", pack: "guard", event: "PreToolUse", matcher: "Glob", packCommand: `echo 'say "hi"'`, settingsCommand: `echo 'say "hi"'`, antigravityWrites: false, claudeMatchesAntigravity: false, claudeOnlyMatcher: "find_by_name" },
+    { tag: "grep-interp", pack: "guard", event: "PreToolUse", matcher: "Grep", packCommand: `sh "${ROOT}/check.sh" --strict`, settingsCommand: `sh ${ownRef} --strict`, antigravityWrites: true, claudeMatchesAntigravity: false },
+    ...(process.platform === "win32" ? [] : [{ tag: "read-direct", pack: "guard" as const, event: "PreToolUse", matcher: "Read", packCommand: `"${ROOT}/check.sh" --direct`, settingsCommand: `${ownRef} --direct`, antigravityWrites: true, claudeMatchesAntigravity: false }]),
   ];
 
-  add("guard", cases.map(({ event, matcher, packCommand }) => ({ event, ...(matcher !== undefined ? { matcher } : {}), command: packCommand })), { "check.sh": script });
+  add("guard", cases.filter((item) => item.pack === "guard").map(({ event, matcher, packCommand }) => ({ event, ...(matcher !== undefined ? { matcher } : {}), command: packCommand })), { "check.sh": script });
+  add("twin", cases.filter((item) => item.pack === "twin").map(({ event, matcher, packCommand }) => ({ event, ...(matcher !== undefined ? { matcher } : {}), command: packCommand })));
   allowAll();
+
   const idByTag = new Map<string, string>();
   const tagById = new Map<string, string>();
   for (const record of panel["packdeck.hooks.list"]({ sourceKind: "library" })) {
     const found = cases.find((item) => {
-      if (record.rawEvent !== item.event || (record.matcher ?? "") !== (item.matcher ?? "")) return false;
+      if (record.packId !== item.pack || record.rawEvent !== item.event || (record.matcher ?? "") !== (item.matcher ?? "")) return false;
       if (item.tag === "glob-quoted") return record.command?.includes('say "hi"');
       if (item.tag === "grep-interp") return record.command?.includes("--strict");
       if (item.tag === "read-direct") return record.command?.includes("--direct");
+      if (item.tag === "pre-bash-twin") return record.command?.endsWith(" pre-bash");
       return record.command?.endsWith(` ${item.tag}`);
     });
     assert.ok(found, `could not match library hook ${record.id}`);
@@ -727,8 +742,9 @@ test("bounded check: profile hook deduplication omits a pack's hook from Antigra
 
   // Derive every expected Antigravity matcher from the plugin Packdeck itself wrote with empty Antigravity settings.
   const baseline = readAgyHooks();
-  const writableTags = cases.filter((item) => item.antigravityWrites).map((item) => item.tag).sort();
-  assert.deepEqual([...baseline.keys()].sort(), writableTags);
+  const writtenWithEmptySettings = cases.filter((item) => item.antigravityWrites && !item.sameProfileDuplicate).map((item) => item.tag).sort();
+  assert.deepEqual([...baseline.keys()].sort(), writtenWithEmptySettings);
+  const matcherFor = (tag: string) => baseline.get(tag === "pre-bash-twin" ? "pre-bash" : tag)!.matcher;
 
   const claudeCountBefore = held("claude", "");
   const codexCountBefore = held("codex", "");
@@ -752,6 +768,7 @@ test("bounded check: profile hook deduplication omits a pack's hook from Antigra
       .map((om) => `${om.harness} ${tagById.get(om.partId!)} ${om.name.split(":")[1]}`)
       .sort();
 
+  const settingsCases = cases.filter((item) => item.settingsCommand !== undefined);
   const states: Array<{
     label: string;
     settings: { event: string; matcher?: string; command: string }[];
@@ -759,40 +776,40 @@ test("bounded check: profile hook deduplication omits a pack's hook from Antigra
   }> = [
     {
       label: "Antigravity's own tool names",
-      settings: cases.map((item) => {
+      settings: settingsCases.map((item) => {
         const written = baseline.get(item.tag);
         if (written) {
           return {
             event: written.event,
             ...(written.event === "PreToolUse" || written.event === "PostToolUse" ? { matcher: written.matcher } : {}),
-            command: item.settingsCommand,
+            command: item.settingsCommand!,
           };
         }
-        return { event: item.event, matcher: item.claudeOnlyMatcher ?? item.matcher, command: item.settingsCommand };
+        return { event: item.event, matcher: item.claudeOnlyMatcher ?? item.matcher, command: item.settingsCommand! };
       }),
-      expectedOmitted: writableTags,
+      expectedOmitted: cases.filter((item) => item.antigravityWrites).map((item) => item.tag).sort(),
     },
     {
       label: "Claude Code's tool names",
-      settings: cases.map((item) => ({ event: item.event, matcher: item.matcher, command: item.settingsCommand })),
-      expectedOmitted: cases.filter((item) => item.antigravityWrites && item.claudeMatchesAntigravity).map((item) => item.tag).sort(),
+      settings: settingsCases.map((item) => ({ event: item.event, matcher: item.matcher, command: item.settingsCommand! })),
+      expectedOmitted: cases.filter((item) => item.antigravityWrites && (item.claudeMatchesAntigravity || item.sameProfileDuplicate)).map((item) => item.tag).sort(),
     },
     {
       label: "no Antigravity settings hooks",
       settings: [],
-      expectedOmitted: [],
+      expectedOmitted: cases.filter((item) => item.sameProfileDuplicate).map((item) => item.tag).sort(),
     },
   ];
 
   let checked = 0;
   for (const state of states) {
     writeAgySettings(state.settings);
-    const expectedEntries = state.expectedOmitted.map((tag) => `antigravity ${tag} ${baseline.get(tag)!.matcher || "*"}`).sort();
+    const expectedEntries = state.expectedOmitted.map((tag) => `antigravity ${tag} ${matcherFor(tag) || "*"}`).sort();
     assert.deepEqual(omissionTags("antigravity"), expectedEntries, `dedupe --check antigravity omissions (${state.label})`);
     assert.deepEqual(omissionTags().filter((line) => !line.startsWith("antigravity ")), [], `non-antigravity omissions (${state.label})`);
 
     panel["packdeck.dedupe"]({ fix: true });
-    const expectedKept = writableTags.filter((tag) => !state.expectedOmitted.includes(tag)).sort();
+    const expectedKept = writtenWithEmptySettings.filter((tag) => !state.expectedOmitted.includes(tag)).sort();
     if (expectedKept.length === 0) {
       assert.equal(fs.existsSync(agyHooksPath), false, `hooks.json should be omitted when every writable hook is covered (${state.label})`);
     } else {
@@ -802,13 +819,12 @@ test("bounded check: profile hook deduplication omits a pack's hook from Antigra
     assert.deepEqual(activeCopies(homes.packdeck, homes, loadApprovals(homes.packdeck)), [], `activeCopies clean (${state.label})`);
     checked += cases.length;
   }
-  assert.equal(checked, 3 * (process.platform === "win32" ? 65 : 66));
+  assert.equal(checked, 3 * (process.platform === "win32" ? 11 : 12));
 });
 
-test("Antigravity hook deduplication collapses same-profile matcher duplicates, respects enabled: false groups, and preserves left-out notices for unwritten hooks", (t) => {
+test("Antigravity hook deduplication respects enabled: false groups and preserves left-out notices for unwritten hooks", (t) => {
   const { homes, plugin, panel, add, allowAll } = open(t);
   add("first", [{ matcher: "Bash", command: "echo hi" }, { matcher: "NotebookEdit", command: "echo nb" }, { event: "UserPromptSubmit", command: "echo prompt" }, { matcher: "Glob", command: `echo 'say "hi"'` }]);
-  add("second", [{ matcher: "Bash|Bash", command: "echo hi" }]);
   allowAll();
 
   write(path.join(homes.gemini, "hooks.json"), JSON.stringify({
@@ -827,24 +843,17 @@ test("Antigravity hook deduplication collapses same-profile matcher duplicates, 
   }, null, 2));
 
   panel["packdeck.profile.create"]({ name: "Work" });
-  for (const pack of new Set(panel["packdeck.hooks.list"]({ sourceKind: "library" }).map((h) => h.packId!))) {
-    panel["packdeck.profile.add"]({ name: "Work", pack });
-  }
+  panel["packdeck.profile.add"]({ name: "Work", pack: "first" });
   const applied = panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
   const effects = applied.effects.join("\n");
   assert.match(effects, /Antigravity: left out the hook on PreToolUse matching NotebookEdit/);
   assert.match(effects, /Antigravity: left out the hook on UserPromptSubmit/);
   assert.match(effects, /Antigravity: left out the hook on PreToolUse matching Glob/);
 
-  // Bash|Bash collapses to run_command beside first's Bash in Antigravity, while Claude Code keeps both matchers.
   const agyOmissions = panel["packdeck.dedupe"]({}).omissions.filter((om) => om.harness === "antigravity" && om.kind === "hook");
-  assert.equal(agyOmissions.length, 1);
-  assert.match(agyOmissions[0].name, /^pretooluse:run_command:/);
-  assert.match(agyOmissions[0].reason, /already receives identical hook/);
+  assert.equal(agyOmissions.length, 0);
   const agyHooksPath = path.join(plugin, "hooks.json");
   assert.equal(Object.keys(JSON.parse(fs.readFileSync(agyHooksPath, "utf8"))).length, 1);
-  const claudeHooks = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "hooks.json"), "utf8"));
-  assert.equal(claudeHooks.hooks.PreToolUse.length, 4);
 
   write(path.join(homes.gemini, "hooks.json"), JSON.stringify({
     "enabled-group": {
@@ -854,7 +863,9 @@ test("Antigravity hook deduplication collapses same-profile matcher duplicates, 
   }, null, 2));
   panel["packdeck.dedupe"]({ fix: true });
   assert.equal(fs.existsSync(agyHooksPath), false);
-  assert.equal(panel["packdeck.dedupe"]({}).omissions.filter((om) => om.harness === "antigravity" && om.kind === "hook").length, 2);
+  const enabledOmissions = panel["packdeck.dedupe"]({}).omissions.filter((om) => om.harness === "antigravity" && om.kind === "hook");
+  assert.equal(enabledOmissions.length, 1);
+  assert.match(enabledOmissions[0].name, /^pretooluse:run_command:/);
 });
 
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
