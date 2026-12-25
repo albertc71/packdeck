@@ -739,7 +739,7 @@ function readNamedSkillFolders(directory: string, packId: string, author: string
   });
 }
 
-const manifestFiles = ["plugin.json", path.join(".claude-plugin", "plugin.json"), path.join(".cursor-plugin", "plugin.json"), path.join(".codex-plugin", "plugin.json")];
+const manifestFiles = ["plugin.json", path.join(".claude-plugin", "plugin.json"), path.join(".cursor-plugin", "plugin.json"), path.join(".codex-plugin", "plugin.json"), path.join(".grok-plugin", "plugin.json")];
 
 // The two fields attribution reads from a plugin manifest.
 type Attribution = { name?: string; author?: string };

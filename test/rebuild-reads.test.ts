@@ -11,6 +11,7 @@ import { createLiveWatcher, readsForWatchEnv } from "../desktop/src/file-watcher
 import { createLastRead } from "../desktop/src/last-read.ts";
 import { engineFromEnv } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { MANIFESTS } from "../src/plugin-parts.ts";
 import { claudeServersDigest, type RebuildReads } from "../src/rebuild-reads.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
@@ -565,7 +566,7 @@ test("finding the scripts looks around a settings file only for a script named w
   assert.deepEqual(lookups([1, 2, 3].map((n) => `node "${path.join(home, `guard-${n}.mjs`)}"`)), []);
   assert.deepEqual(lookups([1, 2, 3].map((n) => `node checks/guard-${n}.mjs`)), process.platform === "win32"
     ? [".codex/hooks.json"]
-    : [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"].map((name) => `.codex/${name}`));
+    : MANIFESTS.map((name) => `.codex/${name}`));
 });
 
 // Looking for the folders to follow runs after every refresh.
