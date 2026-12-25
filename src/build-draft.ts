@@ -8,6 +8,7 @@ import { agentLabels, AMBIGUOUS_PATH, ambiguousPathIn, assertNoCredential, files
 import { describeTree, directory, keptPartKinds, listTree, studioOwnership, partFilesOf, runChecks, skillFileOf, treeHash, type ImportDraft } from "./import-draft.ts";
 import { lineDiff, type DiffRow } from "./line-diff.ts";
 import { packDir, routeLeaf, sameEntry } from "./paths.ts";
+import { MANIFESTS } from "./plugin-parts.ts";
 import { pluginEffects } from "./plugins.ts";
 import { getPrompt, promptVersions } from "./prompts.ts";
 import { checkReplyPaths, FILES_REPLY_LIMITS, parseFilesReply, parseReplyText, type FilesReply } from "./replies.ts";
@@ -410,8 +411,7 @@ function checkKind(preview: ImportDraft, reply: FilesReply, kind: BuildKind): vo
     if (preview.choices.length !== 1 || preview.choices[0].folder !== reply.name) throw new PackdeckError("invalid reply: a skill reply must hold exactly one skill, in the folder its name gives");
     return;
   }
-  const top = new Set(["plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"]);
-  if (!preview.manifests.some((manifest) => top.has(manifest.replaceAll("\\", "/")))) throw new PackdeckError("invalid reply: a plugin reply needs .claude-plugin/plugin.json");
+  if (!preview.manifests.some((manifest) => MANIFESTS.includes(manifest.replaceAll("\\", "/")))) throw new PackdeckError("invalid reply: a plugin reply needs .claude-plugin/plugin.json");
 }
 
 // The draft folder that holds a preview's files: a revision folder, or files for a draft saved before them.
