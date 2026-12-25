@@ -60,6 +60,7 @@ test("testRunnerEnv clears agent overrides and points home folders at the scratc
     PACKDECK_CLAUDE_HOME: "/canary/pd-claude",
     PACKDECK_COPILOT_SKILLS: "/canary/copilot-skills",
     PACKDECK_GROK_SYSTEM_DIR: "/canary/grok-system",
+    PACKDECK_CLI_SYSTEM_DIRS: "/canary/cli-system",
     PACKDECK_WIN_PATH_FILE: "/canary/win-path",
     PACKDECK_TEST_CONCURRENCY: "2",
     PACKDECK_REGISTER_CLI: "0",
@@ -136,6 +137,7 @@ test("run-tests.mjs clears canary overrides, removes its scratch HOME, and fails
     PACKDECK_ACCOUNTS_HOME: canary,
     PACKDECK_COPILOT_SKILLS: canary,
     PACKDECK_GROK_SYSTEM_DIR: canary,
+    PACKDECK_CLI_SYSTEM_DIRS: canary,
     PACKDECK_WIN_PATH_FILE: canary,
     PACKDECK_TEST_CONCURRENCY: "1",
   };
@@ -150,7 +152,7 @@ test("run-tests.mjs clears canary overrides, removes its scratch HOME, and fails
     "PI_CODING_AGENT_DIR", "GEMINI_CLI_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
     "XDG_DATA_HOME", "XDG_CACHE_HOME",
     "PACKDECK_HOME", "PACKDECK_ACCOUNTS_HOME", "PACKDECK_COPILOT_SKILLS",
-    "PACKDECK_GROK_SYSTEM_DIR", "PACKDECK_WIN_PATH_FILE",
+    "PACKDECK_GROK_SYSTEM_DIR", "PACKDECK_CLI_SYSTEM_DIRS", "PACKDECK_WIN_PATH_FILE",
   ]) {
     assert.equal(child[key], undefined, `${key} leaked into child test`);
   }

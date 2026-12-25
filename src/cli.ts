@@ -2132,7 +2132,7 @@ function printTerminalEnvironment(envInfo: TerminalEnvironment): void {
   console.log(`Workspace:  ${visible(envInfo.defaultCwd)}`);
   console.log("Harness CLIs:");
   for (const h of envInfo.harnesses) {
-    console.log(`  ${h.id.padEnd(12)} ${h.binary.padEnd(10)} ${h.detected ? `detected (${visible(h.binaryPath ?? "")})` : "not found on PATH"}`);
+    console.log(`  ${h.id.padEnd(12)} ${h.binary.padEnd(10)} ${h.detected ? `detected (${visible(h.binaryPath ?? "")})` : "not found"}`);
   }
   console.log("Native terminals:");
   if (envInfo.terminals.length === 0) {
@@ -2147,7 +2147,7 @@ function printTerminalEnvironment(envInfo: TerminalEnvironment): void {
 
 function printTerminalLaunchPreview(preview: TerminalLaunchPreview): void {
   console.log(`Target:     ${preview.target.kind} ${visible(preview.target.name)} (${visible(preview.target.id)})`);
-  console.log(`Harness:    ${visible(preview.harness.label)} (${preview.harness.binary}) — ${preview.harness.detected ? `detected at ${visible(preview.harness.binaryPath ?? "")}` : "NOT FOUND on PATH"}`);
+  console.log(`Harness:    ${visible(preview.harness.label)} (${preview.harness.binary}) — ${preview.harness.detected ? `detected at ${visible(preview.harness.binaryPath ?? "")}` : "NOT FOUND"}`);
   console.log(`Workspace:  ${visible(preview.cwd)}${preview.cwdValid ? "" : ` (invalid: ${visible(preview.cwdError ?? "unavailable")})`}`);
   console.log(`Terminal:   ${preview.terminal ? `${visible(preview.terminal.label)} (${preview.terminal.id})` : "none detected"}`);
   console.log(`Prompt:     ${visible(preview.prompt)}`);

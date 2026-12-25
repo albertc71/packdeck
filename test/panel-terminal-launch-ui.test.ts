@@ -14,10 +14,11 @@ import { assertLaunch, launchFolder, macos, makeCli, standInTerminal, windows } 
 
 async function setupTerminalPanel(
   t: test.TestContext,
-  opts: { detectedClis?: string[]; includeTerminal?: boolean } = {},
+  opts: { detectedClis?: string[]; localBinClis?: string[]; includeTerminal?: boolean } = {},
 ) {
   const { dir, dom, mount } = panelWindow(t);
   const detectedClis = opts.detectedClis ?? ["grok", "claude", "codex", "agy", "pi"];
+  const localBinClis = opts.localBinClis ?? [];
   const includeTerminal = opts.includeTerminal ?? true;
 
   // Apart from the panel's folder, whose removal does not wait for Windows to let go of what a launch touched.
@@ -25,6 +26,8 @@ async function setupTerminalPanel(
   const binDir = path.join(launches, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   for (const bin of detectedClis) makeCli(binDir, bin);
+  const localBin = path.join(dir, ".local", "bin");
+  for (const bin of localBinClis) makeCli(localBin, bin);
 
   const launchLog = path.join(launches, "launch-log.json");
   const terminalEnv = includeTerminal ? standInTerminal(binDir, launchLog) : {};
@@ -65,6 +68,7 @@ async function setupTerminalPanel(
   const env: NodeJS.ProcessEnv = {
     HOME: dir,
     PATH: binDir,
+    PACKDECK_CLI_SYSTEM_DIRS: "",
     ...terminalEnv,
     // Windows PowerShell is found in the Windows folder; one without it leaves Windows with no terminal.
     ...(windows && !includeTerminal ? { SystemRoot: path.join(dir, "windows") } : {}),
@@ -299,4 +303,18 @@ test("Zero detected CLIs and zero detected terminals still allow preview, edit, 
   doc.querySelector<HTMLButtonElement>('[data-testid="terminal-copy-command"]')!.click();
   await tick();
   assert.equal(copied.at(-1), cmdInput.value);
+});
+
+// Intent: Test in terminal dialog detects an agent installed in ~/.local/bin even when PATH omits it.
+test("Test in terminal dialog detects ~/.local/bin agents when PATH is short", { skip: windows && "POSIX fallback folders" }, async (t) => {
+  const { dir, doc } = await setupTerminalPanel(t, { detectedClis: [], localBinClis: ["agy"], includeTerminal: true });
+
+  doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-terminal:"]')!.click();
+  await waitForDom(doc, "agy detected status", () => doc.querySelector('[data-testid="terminal-cli-status"]'));
+
+  const agyBtn = doc.querySelector<HTMLButtonElement>('[data-testid="terminal-harness:antigravity"]')!;
+  assert.equal(agyBtn.dataset.detected, "true");
+  assert.equal(doc.querySelector<HTMLButtonElement>('[data-testid="terminal-harness:copilot"]')!.dataset.detected, "false");
+  assert.ok(doc.querySelector('[data-testid="terminal-cli-status"]')!.textContent!.includes(path.join(dir, ".local", "bin", "agy")));
+  assert.equal(doc.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]')!.disabled, false);
 });
