@@ -1,12 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText } from "./front-matter.ts";
+import { MANIFESTS } from "./plugin-parts.ts";
 import { FILES_REPLY_LIMITS, type FilesReply } from "./replies.ts";
 import { PackdeckError } from "./store.ts";
 
 // Folders walked before a folder of files is refused as too deep or wide to be a build.
 const FOLDER_LIMIT = 400;
-const PLUGIN_MANIFESTS = [".claude-plugin/plugin.json", "plugin.json", ".codex-plugin/plugin.json", ".cursor-plugin/plugin.json"];
 
 function fail(message: string): never {
   throw new PackdeckError(`invalid folder: ${message}`);
@@ -107,7 +107,7 @@ function skillReply(files: FilesReply["files"]): FilesReply {
 }
 
 function pluginReply(files: FilesReply["files"]): FilesReply {
-  const manifest = PLUGIN_MANIFESTS.map((name) => files.find((file) => file.path === name)).find(Boolean);
+  const manifest = MANIFESTS.map((name) => files.find((file) => file.path === name)).find(Boolean);
   if (!manifest) fail("a plugin needs .claude-plugin/plugin.json");
   let value: unknown;
   try {
