@@ -10,10 +10,10 @@ import { setImmediate } from "node:timers/promises";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadEntityQuarantine } from "../src/store.ts";
-import { giveName, makeFolders, removeEntries, WindowsEntryError } from "../src/windows-entries.ts";
+import { diskKind, giveName, makeFolders, removeEntries, WindowsEntryError } from "../src/windows-entries.ts";
 import { denyRead } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { afterPowerShell, type Asked, asOn, asOnWindows, beside, clearBeside, exactly, forPowerShell, found, ignoresCase, isCopy, isHidden, lookAlikes, makesFile, moveTest, onAnotherDisk, openAll, putAlike, reason, stand, streamsFail, whenHidden, withoutChangeTime } from "./two-disks.ts";
+import { afterPowerShell, type Asked, asOn, asOnWindows, beside, clearBeside, CLOSED, dropHidden, exactly, failsAsItGoes, forPowerShell, HIDDEN, ignoresCase, isAtRest, isCopy, isHidden, LAST_LOOKS, lookAlikes, makeHidden, makesFile, moveTest, onAnotherDisk, openAll, putAlike, reason, STAMP, stand, under, whenHidden, withoutChangeTime } from "./two-disks.ts";
 
 const windows = process.platform === "win32";
 const agentMd = "---\nname: planner\ndescription: Plans the next release from the merged pull requests\n---\n\nStart from templates/minor.md.\n";
@@ -83,8 +83,6 @@ function setupOn(t: TestContext, system: string) {
   const all = setup(t);
   return { ...all, whole: onSystem(t, system, all.live) };
 }
-
-const under = (folder: string) => fs.existsSync(folder) ? (fs.readdirSync(folder, { recursive: true }) as string[]).filter((file) => !fs.lstatSync(path.join(folder, file)).isDirectory()).map((file) => file.replaceAll("\\", "/")).sort() : [];
 
 // What keeps the folder at `from` from being copied to `to`: puts it there, and returns what the message must name and how
 // to take it away.
@@ -266,8 +264,9 @@ const moveAway = (file: string) => fs.renameSync(file, `${file}-moved`);
 const stays = "Packdeck left its copy of planner at \\S+release-notes\\. Check it and move it away before you try again$";
 const gone = "Packdeck no longer finds its copy of planner at \\S+release-notes, and left what is there as it is$";
 const refused = "Cannot switch planner: ENOSPC: refused by the disk\\. ";
-const leftIn = (inside = "") => `Packdeck could not clean up its copy of (planner|reviewer)\\. Check \\S+packdeck-move[-/\\\\][0-9a-f-]+${inside && `([\\\\/][0-9a-f-]{36})?${inside.replaceAll("/", "[\\\\/]").replaceAll(".", "\\.")}`}\\.$`;
-const leftHidden = new RegExp(`^Cannot switch (planner|reviewer): \\S+packdeck-move[-/\\\\][0-9a-f-]+([\\\\/][0-9a-f-]{36})? was moved, changed or replaced, or could not be checked\\. ${leftIn()}`);
+const hiddenAt = "\\S+packdeck-move([-/\\\\][0-9a-f-]{36})?";
+const leftIn = (inside = "") => `Packdeck could not clean up its copy of (planner|reviewer)\\. Check ${hiddenAt}${inside.replaceAll("/", "[\\\\/]").replaceAll(".", "\\.")}\\.$`;
+const leftHidden = new RegExp(`^Cannot switch (planner|reviewer): ${hiddenAt} was moved, changed or replaced, or could not be checked\\. ${leftIn()}`);
 const mismatch = "Cannot switch planner: its copy does not match \\S+release-notes, which is left as it was";
 const mishaps: Mishap[] = [
   { what: "loses a file on the way", copied: ({ hidden }) => fs.rmSync(path.join(hidden, "templates", "minor.md")), place: { hidden: whole.filter((file) => file !== "templates/minor.md") }, byHand: ["hidden/templates"], says: new RegExp(`^${mismatch}\\. ${leftIn("/templates")}`) },
@@ -330,8 +329,6 @@ for (const on of [false, true]) for (const { what, made, copied, checked, looked
     });
     assert.throws(() => turn(on), (error: Error) => { assert.match(reason(error.message), says); return true; });
     assert.ok(handled);
-    // What Packdeck leaves of its own can be looked into.
-    if (place.hidden) assert.equal(found(hidden), hidden);
     const names = Object.keys(place).map((name) => path.relative(path.dirname(to), name.startsWith("hidden") ? shown : at(name)));
     assert.deepEqual([under(from), beside(to), Object.entries(place).map(([name, files]) => files && under(at(name))), recorded(), standing()], [left, names, Object.values(place), before, put ?? []]);
 
@@ -427,27 +424,28 @@ for (const on of [false, true]) for (const { when, inside, after, entry } of lin
 
 // Intent: VISION.md, "A file or folder that someone edited by hand is left as it is and named, never overwritten or
 // removed", while Packdeck is taking its own unfinished copy away. Bounded check of it on the real engine: before every step
-// of that on Linux, and before the closed folder is opened in the end, somebody puts something in place of the closed folder, which
-// is all they can find, or in it, or gives it another mode, for an instant or to put something in the folder it holds.
+// of that on Linux, and before Packdeck looks at the closed folder for the last time, somebody puts something in place of the closed
+// folder, which is all they can find, or in it, or gives it another mode, for an instant or to put something in the folder it holds.
 const moveAside = (place: string, put: () => void) => { moveAway(place); put(); return place; };
 const inClosed: Record<string, (closed: string, next: string) => string> = {
   "a folder that looks like it": (closed) => moveAside(closed, () => putAlike(`${closed}-moved`, closed)),
   "an empty folder": (closed) => moveAside(closed, () => fs.mkdirSync(closed)),
   "a file": (closed) => moveAside(closed, () => fs.writeFileSync(closed, "Kept by hand")),
   "a file in it": (closed) => { const file = path.join(closed, "notes.md"); fs.writeFileSync(file, "Kept by hand"); return file; },
+  // Once nothing of the copy is left, these two only open the folder.
   "a file in the copy in it": (closed) => {
     fs.chmodSync(closed, 0o700);
-    const copy = path.join(closed, ...fs.readdirSync(closed));
+    const [name] = fs.readdirSync(closed).filter((name) => name !== STAMP), copy = path.join(closed, name ?? "");
+    if (!name) return closed;
     fs.chmodSync(copy, 0o700);
     fs.writeFileSync(path.join(copy, "notes.md"), "Kept by hand");
     return path.join(copy, "notes.md");
   },
   "another mode on it": (closed) => { fs.chmodSync(closed, 0o750); return closed; },
-  "a look into it": (closed) => { fs.chmodSync(closed, 0o700); fs.chmodSync(closed, 0o300); return closed; },
-  // Once nothing else is left there, they only open it.
+  "a look into it": (closed) => { fs.chmodSync(closed, 0o700); fs.chmodSync(closed, CLOSED); return closed; },
   "another text in a file that goes later": (closed, next) => {
     fs.chmodSync(closed, 0o700);
-    const file = (fs.readdirSync(closed, { recursive: true }) as string[]).map((name) => path.join(closed, name)).find((name) => path.basename(name) !== path.basename(next) && fs.lstatSync(name).isFile());
+    const file = (fs.readdirSync(closed, { recursive: true }) as string[]).map((name) => path.join(closed, name)).find((name) => ![STAMP, path.basename(next)].includes(path.basename(name)) && fs.lstatSync(name).isFile());
     if (!file) return closed;
     rewriteAlike(file);
     return file;
@@ -467,7 +465,13 @@ if (process.platform === "linux") for (const on of [false, true]) for (const nam
   t.mock.method(fs, "fchmodSync", (handle: number, mode: fs.Mode) => { fchmodSync(handle, mode); if (failing && ++left === all) { step = 0; failWith("ENOSPC"); } });
   for (const call of ["chmodSync", "rmdirSync", "unlinkSync"] as const) {
     const run = fs[call] as (...args: unknown[]) => void;
-    t.mock.method(fs, call, (...args: unknown[]) => { if (`${path.resolve(String(args[0]))}${path.sep}`.startsWith(closed + path.sep)) count(String(args[0])); run(...args); });
+    t.mock.method(fs, call, (...args: unknown[]) => {
+      const at = path.resolve(String(args[0]));
+      if (at.startsWith(closed + path.sep)) count(at);
+      run(...args);
+      // The copy itself goes last, and only a look at the closed folder follows.
+      if (call !== "chmodSync" && path.dirname(at) === closed) count(at);
+    });
   }
   const failed = (label: string) => {
     let message = "";
@@ -475,39 +479,43 @@ if (process.platform === "linux") for (const on of [false, true]) for (const nam
     assert.throws(() => switchTo(on), (error: Error) => { message = error.message; return true; }, label);
     return message;
   };
-  // A subagent that is switched off also has one beside the original, where Packdeck tried out the way back.
-  const named = `Cannot switch ${name}: ENOSPC: refused by the disk`, emptied = (message: string) => reason(message) === named && message.startsWith(`${named}. Packdeck left ${on ? "an empty folder" : "empty folders"} at ${closed}`);
-  const alone = failed("alone");
-  assert.ok(emptied(alone), alone);
+  const named = `Cannot switch ${name}: ENOSPC: refused by the disk`, emptied = `${named}. Packdeck left its hidden folder at ${path.join(path.dirname(to), HIDDEN)}`;
+  assert.equal(failed("again"), named);
+  clearBeside(to);
+  assert.equal(failed("alone"), emptied);
+  clearBeside(to);
   const steps = step;
-  // The entries of the copy that were made by then, the mode of the one read-only folder and that of the closed folder.
+  // The entries of the copy that were made by then, the mode of the one read-only folder and the last look at the closed folder.
   assert.ok(steps >= (folder ? Object.keys(files).length + 5 : 1) + 1, `${steps} steps`);
   for (awaited = 0; awaited < steps; awaited += 1) for (const [what, put] of Object.entries(inClosed)) {
     if (!folder && what === "a file in the copy in it") continue;
     let theirs = "", put_: unknown;
     hand = (next) => { theirs = put(closed, next); put_ = theirs === closed && !fs.existsSync(`${closed}-moved`) ? fs.lstatSync(closed).mode : exactly(theirs); };
     const label = `${what} before step ${awaited} of ${steps}`, message = failed(label);
-    const { mode } = fs.lstatSync(closed);
-    // The last step opens the folder, which is empty by then. Linux joins the report of a mode somebody gives it in the instant before
-    // that with the one of Packdeck's own.
-    const opens = awaited === steps - 1 && typeof put_ === "number";
-    assert.ok(theirs && (opens ? emptied(message) : message.startsWith(`${named}. Packdeck could not clean up its copy of ${name}. Check ${closed}`)), `${label}: ${message}`);
-    // What stays of the closed folder can be looked into, unless somebody gave it another mode.
-    if (what === "a file in it") assert.deepEqual([fs.readFileSync(theirs, "utf8"), mode & 0o777], ["Kept by hand", 0o700], label);
-    else if (typeof put_ === "number") assert.equal(mode & 0o777, opens ? 0o700 : put_ & 0o777, label);
+    // Packdeck knows what it put in the folder by names that nobody else can find out, so a file that somebody adds there is in
+    // nobody's way.
+    if (what === "a file in it") assert.equal(message, emptied, label);
+    else assert.ok(theirs && message.startsWith(`${named}. Packdeck could not clean up its copy of ${name}. Check ${closed}`), `${label}: ${message}`);
+    if (typeof put_ === "number") assert.equal(fs.lstatSync(closed).mode, put_, label);
     else assert.deepEqual(exactly(theirs), put_, label);
     assert.deepEqual([stand(from), entries()], [original, before], label);
     clearBeside(to);
   }
-  failing = false;
+  [failing, awaited] = [false, -1];
   switchTo(on);
   assert.deepEqual([stand(to), beside(to), fs.existsSync(from), entries().length], [original, [path.basename(to)], false, on ? 0 : 1]);
+});
+
+// What Packdeck says where its closed folder is not as it left that. It makes no other one there.
+const refusesChanged = (run: () => void, name: string, closed: string) => assert.throws(run, (error: Error) => {
+  assert.equal(reason(error.message), `Cannot switch ${name}: ${closed} is not as Packdeck left it. Check it and move it away before you try again`);
+  return true;
 });
 
 // Intent: the same, when somebody opens the closed folder while Packdeck writes in it: from then on they could put something in
 // the copy that Packdeck would take for its own. That goes for an instant too, between two looks of Packdeck, and the folder keeps
 // the mode they gave it.
-if (process.platform === "linux") for (const on of [false, true]) for (const { how, modes } of [{ how: "opens", modes: [0o700] }, { how: "opens for an instant", modes: [0o700, 0o300] }, { how: "gives another mode", modes: [0o750] }]) for (const name of ["planner", "reviewer"]) moveTest(`a closed folder that somebody ${how} as Packdeck makes the copy of ${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} stays and is named, and a later try works`, (t) => {
+if (process.platform === "linux") for (const on of [false, true]) for (const { how, modes } of [{ how: "opens", modes: [0o700] }, { how: "opens for an instant", modes: [0o700, CLOSED] }, { how: "gives another mode", modes: [0o750] }]) for (const name of ["planner", "reviewer"]) moveTest(`a closed folder that somebody ${how} as Packdeck makes the copy of ${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} stays and is named, and a later try works once it is out of the way`, (t) => {
   const { live, file, planner, turn, entries } = single(t), folder = name === "planner", switchTo = folder ? planner : turn, at = folder ? live : file;
   switchTo(false);
   const [{ quarantinePath: parked }] = entries();
@@ -516,14 +524,12 @@ if (process.platform === "linux") for (const on of [false, true]) for (const { h
   let opened = "", within: string[] = [];
   const make = folder ? "mkdirSync" : "openSync", run = fs[make] as (...args: unknown[]) => unknown;
   t.mock.method(fs, make, (...args: unknown[]) => {
-    const closed = path.dirname(path.resolve(String(args[0])));
-    // Packdeck tries out a second name with a file that has no mode of its own.
-    if (opened || !isHidden(closed) || (!folder && args[2] !== 0o600)) return run(...args);
-    opened = closed;
+    if (opened || !isCopy(String(args[0]))) return run(...args);
+    opened = path.dirname(path.resolve(String(args[0])));
     const made = run(...args);
     for (const mode of modes) {
-      fs.chmodSync(closed, mode);
-      if (mode & 0o400) within = fs.readdirSync(closed);
+      fs.chmodSync(opened, mode);
+      if (mode & 0o400) within = fs.readdirSync(opened);
     }
     return made;
   });
@@ -531,12 +537,14 @@ if (process.platform === "linux") for (const on of [false, true]) for (const { h
     assert.equal(reason(error.message), `Cannot switch ${name}: ${opened} was moved, changed or replaced, or could not be checked. Packdeck could not clean up its copy of ${name}. Check ${opened}.`);
     return true;
   });
-  assert.equal(fs.lstatSync(opened).mode & 0o777, modes.at(-1));
-  fs.chmodSync(opened, 0o700);
-  assert.equal(within.length, 1);
-  assert.deepEqual([fs.readdirSync(opened), beside(to), stand(from), entries()], [within, [path.relative(path.dirname(to), opened)], original, before]);
+  assert.deepEqual([fs.lstatSync(opened).mode & 0o7777, within.length], [modes.at(-1), 2]);
+  const theirs = exactly(opened);
+  refusesChanged(() => switchTo(on), name, opened);
+  assert.deepEqual([exactly(opened), beside(to), stand(from), entries()], [theirs, [HIDDEN], original, before]);
+  moveAway(opened);
   switchTo(on);
-  assert.deepEqual([stand(to), fs.existsSync(from), fs.readdirSync(opened)], [original, false, within]);
+  fs.chmodSync(`${opened}-moved`, 0o700);
+  assert.deepEqual([stand(to), fs.existsSync(from), fs.readdirSync(`${opened}-moved`)], [original, false, within]);
 });
 
 // Intent: the same, on Windows, where Packdeck looks at each entry of the copy and then has PowerShell look again and remove them.
@@ -591,9 +599,9 @@ for (const on of [false, true]) for (const back of windows ? [""] : ["", " and s
 });
 
 // Intent: the same, for a stream somebody gives an entry as it is about to go, once Packdeck has looked at all of them: then, and when
-// Windows does not tell the streams again, the entry stays with those it has. It is the first or the last to go, or a file from the
-// web by itself.
-for (const on of [false, true]) for (const how of ["others", "unread"] as const) for (const { name, which } of [{ name: "planner", which: "first" }, { name: "planner", which: "last" }, { name: "reviewer", which: "only" }]) moveTest(`the ${which} entry of the copy of ${name} switched ${on ? "back on" : "off"} on Windows stays and is named when ${how === "others" ? "it has another stream" : "its streams cannot be read"} as Packdeck removes it`, (t) => {
+// Windows does not tell the streams again or let the entry go, the entry stays with those it has. It is the first or the last to
+// go, or a file from the web by itself.
+for (const on of [false, true]) for (const how of Object.keys(LAST_LOOKS) as (keyof typeof LAST_LOOKS)[]) for (const { name, which } of [{ name: "planner", which: "first" }, { name: "planner", which: "last" }, { name: "reviewer", which: "only" }]) moveTest(`the ${which} entry of the copy of ${name} switched ${on ? "back on" : "off"} on Windows stays and is named when ${LAST_LOOKS[how]} as Packdeck removes it`, (t) => {
   const { live, file, planner, turn, entries } = single(t), folder = name === "planner", switchTo = folder ? planner : turn, at = folder ? live : file;
   let going: ((file: string) => void) | undefined;
   onSystem(t, " on Windows", live, undefined, (entry) => going?.(entry));
@@ -610,12 +618,12 @@ for (const on of [false, true]) for (const how of ["others", "unread"] as const)
     if (what === "remove" && windows) put = stand(awaited);
     return undefined;
   });
-  if (windows) streamsFail(t, row, how);
+  if (windows) failsAsItGoes(t, row, how);
   else going = (entry) => {
     if (entry !== awaited) return;
     if (how === "others") addStream(entry, "notes");
     put = stand(entry);
-    if (how === "unread") failWith("ERROR_MORE_DATA");
+    if (how !== "others") failWith("refused by Windows");
   };
   assert.throws(() => switchTo(on), (error: Error) => {
     assert.equal(error.message, `Cannot switch ${name}: ENOSPC: refused by the disk. Packdeck could not clean up its copy of ${name}. Check ${awaited}.`);
@@ -629,14 +637,14 @@ for (const on of [false, true]) for (const how of ["others", "unread"] as const)
 
 // Intent: the ruling that Packdeck does nothing to an entry of somebody else, and "The identifier ... and the volume serial number
 // uniquely identify a file on a single computer" in Microsoft's description of BY_HANDLE_FILE_INFORMATION: whatever Packdeck has
-// PowerShell make, name or remove on Windows goes by both numbers of the entry.
+// PowerShell look at, make, name or remove on Windows goes by both numbers of the entry.
 for (const name of ["planner", "reviewer"]) moveTest(`Packdeck tells the entries of the copy of ${name === "planner" ? "a subagent" : "a subagent in a single file"} from those of another volume on Windows`, (t) => {
   const { live, file, planner, turn, entries } = single(t), folder = name === "planner", switchTo = folder ? planner : turn;
   onSystem(t, " on Windows", live);
   const original = stand(folder ? live : file), asked: string[] = [], wrong: unknown[] = [], { fchmodSync } = fs;
   forPowerShell(t, ({ what, rows }) => {
-    if (what === "disk" || what === "extras") return undefined;
-    asked.push(what);
+    if (what === "extras") return undefined;
+    if (what !== "disk") asked.push(what);
     for (const [entry, which] of what === "make" ? rows.slice(0, 1) : rows) {
       const { dev, ino } = fs.lstatSync(entry, { bigint: true });
       if (which !== `${dev}:${ino}`) wrong.push([what, entry, which]);
@@ -651,15 +659,26 @@ for (const name of ["planner", "reviewer"]) moveTest(`Packdeck tells the entries
   switchTo(true);
   assert.deepEqual(stand(folder ? live : file), original);
 });
-if (windows) for (const step of ["make", "name", "remove"] as const) test(`Windows does not ${step} anything by the number of an entry on another volume`, (t) => {
+if (windows) for (const step of ["ask about", "make", "name", "remove"] as const) test(`Windows does not ${step} anything by the number of an entry on another volume`, (t) => {
   const root = scratchFolder(t, "packdeck-volumes-"), file = path.join(root, "reviewer.md"), named = path.join(root, "planner.md");
   fs.writeFileSync(file, "Kept by hand");
   const which = (at: string, other: bigint) => { const { dev, ino } = fs.lstatSync(at, { bigint: true }); return `${dev ^ other}:${ino}`; }, kept = stand(root);
-  const run = (other: bigint) => step === "make" ? void makeFolders(root, which(root, other), [{ into: 0, name: "drafts" }]) : step === "name" ? giveName(file, which(file, other), named) : removeEntries([{ file, which: which(file, other) }]);
+  const run = (other: bigint) => step === "ask about" ? void diskKind(root, which(root, other)) : step === "make" ? void makeFolders(root, which(root, other), [{ into: 0, name: "drafts" }]) : step === "name" ? giveName(file, which(file, other), named) : removeEntries([{ file, which: which(file, other) }]);
   assert.throws(() => run(1n), (error: Error) => { assert.equal((error as WindowsEntryError).at, 0); assert.equal(error.message, "it was changed or replaced"); return true; });
   assert.deepEqual(stand(root), kept);
   run(0n);
-  assert.deepEqual(fs.readdirSync(root).sort(), { make: ["drafts", "reviewer.md"], name: ["planner.md"], remove: [] }[step]);
+  assert.deepEqual(fs.readdirSync(root).sort(), { "ask about": ["reviewer.md"], make: ["drafts", "reviewer.md"], name: ["planner.md"], remove: [] }[step]);
+});
+
+// Intent: the ruling that a removal Packdeck cannot finish leaves the entry as it was, for the folders of a copy it takes away again
+// since not all could be made: the last one stays, and can still be written to, when it has a stream by then, or Windows does not tell.
+if (windows) for (const [how, why] of Object.entries(LAST_LOOKS) as [keyof typeof LAST_LOOKS, string][]) test(`a folder that Packdeck made on Windows stays open to its owner when ${why} as Packdeck takes it away again`, (t) => {
+  const root = scratchFolder(t, "packdeck-undo-"), { dev, ino } = fs.lstatSync(root, { bigint: true });
+  failsAsItGoes(t, () => 0, how);
+  assert.throws(() => makeFolders(root, `${dev}:${ino}`, [{ into: 0, name: "drafts" }, { into: 0, name: "notes" }, { into: 0, name: "Drafts" }]));
+  assert.deepEqual(fs.readdirSync(root).sort(), ["drafts", "notes"]);
+  fs.writeFileSync(path.join(root, "notes", "minor.md"), "Kept by hand");
+  assert.equal(fs.readFileSync(path.join(root, "notes", "minor.md"), "utf8"), "Kept by hand");
 });
 
 // Intent: the ruling that Packdeck protects replacements in its hidden copy and refuses a move it cannot verify. Bounded check
@@ -671,6 +690,7 @@ for (const on of [false, true]) for (const system of systems) moveTest(`no entry
   if (on) turn(false);
   const [from, to] = on ? [parked, live] : [live, parked];
   const original = stand(from), before = recorded();
+  if (on) dropHidden(to);
   let awaited: string | undefined, theirs = "", put: unknown;
   const theirsAt = (file: string) => [fs.lstatSync(file, { bigint: true }).ino, fs.lstatSync(file, { bigint: true }).ctimeNs, stand(file)];
   whenHidden(t, to, (made) => {
@@ -690,7 +710,7 @@ for (const on of [false, true]) for (const system of systems) moveTest(`no entry
       assert.equal(reason(error.message), `Cannot switch planner: ${theirs} was moved, changed or replaced, or could not be checked. Packdeck could not clean up its copy of planner. Check ${theirs}.`, entry);
       return true;
     });
-    assert.deepEqual([theirsAt(theirs), stand(from), beside(to).length, recorded()], [put, original, 1, before], entry);
+    assert.deepEqual([theirsAt(theirs), stand(from), fs.readdirSync(path.dirname(to)).length, recorded()], [put, original, 1, before], entry);
     clearBeside(to);
   }
   turn(on);
@@ -725,11 +745,8 @@ for (const on of [false, true]) for (const system of systems) for (const name of
       last = !reached;
       if (theirs) {
         assert.deepEqual(exactly(theirs), put, label);
-        // The hidden folder is opened only once the copy is at its place.
-        const done = !full && process.platform === "linux" && isHidden(theirs) && message === "";
-        assert.ok(done || (message.startsWith(`Cannot switch ${name}: `) && message.includes(theirs)), label);
-        assert.deepEqual(done ? [stand(to), fs.existsSync(from)] : [stand(from), entries()], done ? [original, false] : [original, before], label);
-        if (done) switchTo(!on);
+        assert.ok(message.startsWith(`Cannot switch ${name}: `) && message.includes(theirs), label);
+        assert.deepEqual([stand(from), entries()], [original, before], label);
         for (const at of [to, path.join(`${path.dirname(to)}-moved`, "any")]) if (fs.existsSync(path.dirname(at))) { clearBeside(at); fs.rmdirSync(path.dirname(at)); }
         fs.mkdirSync(path.dirname(to), { recursive: true });
       } else if (full) assert.deepEqual([message, stand(from), entries(), beside(to)], [`Cannot switch ${name}: ENOSPC: refused by the disk`, original, before, []], label);
@@ -743,6 +760,84 @@ for (const on of [false, true]) for (const system of systems) for (const name of
   }
 });
 
+// Intent: the same ruling, for the looks with which Packdeck finds its closed folder, or makes it, and takes it for its own from then
+// on, and for a mode that somebody gives it at any time. Bounded check of it on the real engine: before every call that looks at the
+// folder, goes into it or changes something in it, and before every look at what was reported beside it, somebody puts an empty folder in
+// its place or in place of the folder it is in, on this same disk, or gives it another mode. The tests above have one that looks like it.
+// That goes for a folder that is new and for one from an earlier move, until the copy is made in it, and for the mode of the latter until
+// the switch is over. What they did stays, the switch names it unless it needed that folder no more, and the next one that needs it is
+// refused. The same goes for a mode that is there for an instant only, with times as Linux gave them before version 6.13, which are the
+// same for changes up to 10 ms apart: whoever opened the folder could go on listing it.
+const atClosed: Record<string, (closed: string) => string> = {
+  "an empty folder in its place": (closed) => { if (fs.existsSync(closed)) moveAway(closed); fs.mkdirSync(closed); return closed; },
+  "another mode on it": (closed) => { if (!fs.existsSync(closed)) return ""; fs.chmodSync(closed, 0o750); return closed; },
+  "another mode for an instant on it": (closed) => { fs.chmodSync(closed, 0o700); fs.chmodSync(closed, CLOSED); return closed; },
+  "an empty folder in place of the one it is in": (closed) => { moveAway(path.dirname(closed)); fs.mkdirSync(path.dirname(closed)); return path.dirname(closed); },
+};
+if (process.platform === "linux") for (const { on, off } of [{ on: false, off: false }, { on: false, off: true }, { on: true, off: false }]) for (const isNew of [true, false]) for (const [what, put] of Object.entries(atClosed).filter(([what]) => what !== (isNew ? "another mode for an instant on it" : "an empty folder in place of the one it is in"))) moveTest(`${what}, for the ${isNew ? "new " : ""}closed folder beside ${off ? "a subagent in a single file" : `the new place of a subagent in a single file switched ${on ? "back on" : "off"}`}, stays as it is whenever somebody puts it there`, (t) => {
+  const mode = what.startsWith("another mode"), instant = mode && what.includes("instant"), toEnd = !isNew && mode;
+  const { chdir } = process, { closeSync, lstatSync, readSync, readlinkSync, renameSync, rmSync } = fs;
+  if (instant) t.mock.method(fs, "lstatSync", (at: string, options?: fs.StatSyncOptions) => {
+    const info = lstatSync(at, options);
+    if (isHidden(at) && typeof info?.mtimeMs === "bigint") for (const time of ["birthtimeNs", "mtimeNs", "ctimeNs"] as const) (info as fs.BigIntStats)[time] -= (info as fs.BigIntStats)[time] % 10_000_000n;
+    return info;
+  });
+  const { file, turn, entries } = single(t);
+  turn(false);
+  const [{ quarantinePath: parked }] = entries();
+  if (!on) turn(true);
+  const [from, to] = on ? [parked, file] : [file, parked], place = off ? from : to, closed = path.join(path.dirname(place), HIDDEN);
+  const original = stand(from), before = entries();
+  let step = 0, awaited = -1, begun = false, hand = () => {};
+  const count = () => { if (awaited >= 0 && step++ === awaited) hand(); };
+  const isThere = (at: unknown) => { const name = path.resolve(String(at)); return name === closed || path.dirname(name) === closed; };
+  t.mock.method(process, "chdir", (at: string) => { if (isThere(at)) count(); chdir(at); });
+  for (const call of ["lstatSync", "mkdirSync", "openSync", "unlinkSync", "linkSync", "readdirSync", "futimesSync"] as const) {
+    const run = fs[call] as (...args: unknown[]) => unknown;
+    t.mock.method(fs, call, (...args: unknown[]) => {
+      if (!toEnd && call === "openSync" && isCopy(String(args[0]))) awaited = -1;
+      // The time goes to the file in either closed folder.
+      if (call === "futimesSync" ? begun : isThere(args[0])) { begun = true; count(); }
+      return run(...args);
+    });
+  }
+  t.mock.method(fs, "readSync", (...args: Parameters<typeof readSync>) => { if (begun && readlinkSync(`/proc/self/fd/${args[0]}`) === "anon_inode:inotify") count(); return readSync(...args); });
+  t.mock.method(fs, "closeSync", (handle: number) => { if (begun) count(); closeSync(handle); });
+  // Packdeck can still put its own file in the folder that somebody just gave another mode.
+  const look = (theirs: string) => mode ? [fs.lstatSync(theirs).ino, fs.lstatSync(theirs).mode] : exactly(theirs);
+  let rounds = 0;
+  for (let reached = true; reached; rounds += 1) {
+    dropHidden(place);
+    if (!isNew) makeHidden(place);
+    // Packdeck waits as long at the end of a move.
+    if (instant) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    let theirs = "", put_: unknown, message = "";
+    [step, awaited, begun, reached] = [0, rounds, false, false];
+    hand = () => { [awaited, reached, theirs] = [-1, true, put(closed)]; if (theirs) put_ = look(theirs); };
+    try { turn(on); } catch (error) { message = reason((error as Error).message); }
+    awaited = -1;
+    const over = message === "", stayed = message.includes(`. Packdeck left its copy of reviewer at ${to}. `), label = `before call ${rounds}: ${message}`;
+    if (theirs) {
+      assert.deepEqual(look(theirs), put_, label);
+      assert.ok(over ? off || toEnd : message.startsWith("Cannot switch reviewer: ") && message.includes(theirs), label);
+      if (theirs !== closed) { rmSync(theirs, { recursive: true }); renameSync(`${theirs}-moved`, theirs); }
+    }
+    assert.deepEqual([stand(over ? to : from), fs.existsSync(over ? from : to), over || entries()], [original, stayed, over || before], label);
+    if (stayed) rmSync(to);
+    // Switched back on, the subagent needs no folder where it was.
+    const back = over && (on || off);
+    if (over && !back) turn(!on);
+    if (theirs === closed) {
+      if (over) refusesChanged(() => turn(back ? !on : on), "reviewer", closed);
+      assert.deepEqual(look(theirs), put_, label);
+      dropHidden(place);
+      if (fs.existsSync(`${closed}-moved`)) { openAll(`${closed}-moved`); rmSync(`${closed}-moved`, { recursive: true }); }
+    }
+    if (back) turn(!on);
+  }
+  assert.ok(rounds > 20, `${rounds} rounds`);
+});
+
 // Intent: the same ruling, for the folder that Packdeck tries out where the subagent is, to know that it can come back. Bounded check
 // of it on the real engine: right before every step of that, somebody puts a folder that looks just like it, or an empty one, in its
 // place or of the last one they can find on the way there.
@@ -751,23 +846,28 @@ if (process.platform === "linux") for (const name of ["planner", "reviewer"]) fo
   switchTo(false);
   const [{ quarantinePath: parked }] = entries();
   switchTo(true);
-  const all = path.join(path.dirname(at), ".packdeck-move"), somebody = lookAlikes(t, all, exactly);
+  const tried = path.join(path.dirname(at), HIDDEN), somebody = lookAlikes(t, tried, exactly);
   let round = 0;
   for (let last = false; !last; round += 1) {
     let message = "";
     const { reached, theirs, put } = somebody.during(round, () => { try { switchTo(false); } catch (error) { message = reason((error as Error).message); } }, empty), label = `step ${round}: ${message}`;
     last = !reached;
-    if (last) assert.deepEqual([message, stand(parked), fs.existsSync(at)], ["", original, false], label);
-    else {
-      assert.ok(theirs && message.startsWith(`Cannot switch ${name}: `) && message.includes(theirs), label);
-      assert.deepEqual([exactly(theirs), stand(at), entries(), beside(parked)], [put, original, [], []], label);
-      for (const left of [all, `${all}-moved`]) if (fs.existsSync(left)) { openAll(left); fs.rmSync(left, { recursive: true }); }
-      fs.mkdirSync(all);
+    if (last) {
+      assert.deepEqual([message, stand(parked), fs.existsSync(at)], ["", original, false], label);
+      continue;
     }
+    assert.ok(theirs && message.startsWith(`Cannot switch ${name}: `) && message.includes(theirs), label);
+    assert.deepEqual([exactly(theirs), stand(at), entries(), beside(parked)], [put, original, [], []], label);
+    // Each round finds the folder there and at rest, as nearly every move does.
+    dropHidden(at);
+    openAll(`${tried}-moved`);
+    fs.rmSync(`${tried}-moved`, { recursive: true });
+    switchTo(false);
+    switchTo(true);
   }
-  // It enters the folder for all of them, makes one in it, enters that to look, for a single file to try out a second name, and to
-  // open it, and gives it its mode.
-  assert.ok(round > (folder ? 5 : 10), `${round} steps`);
+  // Packdeck enters the folder to open its file and to look into it, and for a single file to give that a second name and to take
+  // it away again.
+  assert.ok(round > (folder ? 2 : 5), `${round} steps`);
 });
 
 // Intent: the same ruling, when somebody puts another folder in place of the one that Packdeck watches, just before it makes its
@@ -776,33 +876,31 @@ if (process.platform === "linux") for (const on of [false, true]) moveTest(`a co
   const { live, parked, recorded, turn } = setup(t);
   if (on) turn(false);
   const [from, to] = on ? [parked, live] : [live, parked], original = stand(from), before = recorded(), { mkdirSync } = fs;
+  if (on) dropHidden(to);
   let theirs = "";
   t.mock.method(fs, "mkdirSync", (file: string, options?: fs.MakeDirectoryOptions) => {
-    if (theirs || !isHidden(file) || path.dirname(path.dirname(path.resolve(file))) !== path.dirname(to)) return mkdirSync(file, options);
+    if (theirs || !isHidden(file) || path.dirname(path.resolve(file)) !== path.dirname(to)) return mkdirSync(file, options);
     theirs = path.resolve(file);
     moveAway(path.dirname(theirs));
     mkdirSync(path.dirname(theirs));
-    const first = mkdirSync(file, options);
-    if (!fs.existsSync(theirs)) mkdirSync(theirs, options);
-    return first;
+    mkdirSync(theirs, options);
+    return mkdirSync(file, options);
   });
   assert.throws(() => turn(on), (error: Error) => {
     assert.equal(reason(error.message), `Cannot switch planner: ${theirs} was moved, changed or replaced, or could not be checked. Packdeck could not clean up its copy of planner. Check ${theirs}.`);
     return true;
   });
-  // Nobody has closed this one, and Packdeck has not opened it either.
-  assert.deepEqual([fs.lstatSync(theirs).mode & 0o777, stand(from), recorded()], [0o300, original, before]);
+  assert.deepEqual([fs.lstatSync(theirs).mode & 0o7777, stand(from), recorded()], [CLOSED, original, before]);
   fs.chmodSync(theirs, 0o700);
   assert.deepEqual(fs.readdirSync(theirs), []);
 });
 
-// Has somebody change something in a folder each time Packdeck is about to read what changed there, but for the first few times,
-// until the returned step. A Packdeck that waits for a quiet moment gets one after 10,000 times.
-function neverQuiet(t: TestContext, folder: string, quiet = 0): () => void {
+// Has somebody change something in a folder each time Packdeck is about to read what changed there, until the returned step. A Packdeck that waits for a quiet moment gets one after 10,000 times.
+function neverQuiet(t: TestContext, folder: string): () => void {
   const { readSync } = fs, draft = path.join(folder, "draft");
   let left = 10_000;
   t.mock.method(fs, "readSync", (...args: Parameters<typeof readSync>) => {
-    if (left > 0 && fs.readlinkSync(`/proc/self/fd/${args[0]}`) === "anon_inode:inotify" && quiet-- <= 0) {
+    if (left > 0 && fs.readlinkSync(`/proc/self/fd/${args[0]}`) === "anon_inode:inotify") {
       left -= 1;
       fs.mkdirSync(draft);
       fs.rmdirSync(draft);
@@ -813,15 +911,15 @@ function neverQuiet(t: TestContext, folder: string, quiet = 0): () => void {
 }
 
 // Intent: the same ruling, when Linux had to drop reports, since too many waited to be read or there was no memory for one:
-// whether Packdeck made its closed folder can no longer be told, so nothing is moved. It then queues one report without a name.
-const droppedReports: { when: string; drop: (t: TestContext, closed: string) => void | (() => void) }[] = [
+// whether its closed folder is still its own can no longer be told, so nothing is moved. It then queues one report without a name.
+const droppedReports: { when: string; isNew?: true; drop: (t: TestContext, closed: string) => void | (() => void) }[] = [
   { when: "changes beside its closed folder come in as fast as Packdeck reads of them", drop: (t, closed) => neverQuiet(t, path.dirname(closed)) },
   { when: "too much happens beside its closed folder for the system to report", drop: (_, closed) => {
     const most = Number(fs.readFileSync("/proc/sys/fs/inotify/max_queued_events", "utf8"));
     // Each round is two reports.
-    for (let round = 0; round * 2 < most; round += 1) { fs.mkdirSync(`${closed}-drafts`); fs.rmdirSync(`${closed}-drafts`); }
+    for (let round = 0; round * 2 <= most; round += 1) { fs.mkdirSync(`${closed}-drafts`); fs.rmdirSync(`${closed}-drafts`); }
   } },
-  { when: "the system has no memory to report what happens to its closed folder", drop: (t, closed) => {
+  { when: "the system has no memory to report what happens to its closed folder", isNew: true, drop: (t, closed) => {
     const { mode } = fs.lstatSync(closed), { readSync } = fs;
     fs.rmdirSync(closed);
     fs.mkdirSync(closed, mode);
@@ -839,19 +937,26 @@ const droppedReports: { when: string; drop: (t: TestContext, closed: string) => 
     });
   } },
 ];
-if (process.platform === "linux") for (const on of [false, true]) for (const { when, drop } of droppedReports) moveTest(`a subagent switched ${on ? "back on" : "off"} stays where it was when ${when}, and a later try works`, (t) => {
+if (process.platform === "linux") for (const on of [false, true]) for (const { when, isNew: only, drop } of droppedReports) for (const isNew of only ? [true] : [true, false]) moveTest(`a subagent switched ${on ? "back on" : "off"} stays where it was when ${when}${isNew ? ", which is new" : ""}, and a later try works${isNew ? "" : " once that is out of the way"}`, (t) => {
   const { live, parked, recorded, turn } = setup(t);
-  if (on) turn(false);
+  turn(false);
+  if (!on) turn(true);
   const [from, to] = on ? [parked, live] : [live, parked];
   const original = stand(from), before = recorded();
+  if (isNew) dropHidden(to);
   let closed = "", stop: void | (() => void) = undefined;
   whenHidden(t, to, (made) => { if (!closed) { closed = made; stop = drop(t, made); } });
   assert.throws(() => turn(on), (error: Error) => {
     assert.equal(reason(error.message), `Cannot switch planner: ${closed} was moved, changed or replaced, or could not be checked. Packdeck could not clean up its copy of planner. Check ${closed}.`);
     return true;
   });
-  assert.deepEqual([stand(from), beside(to), recorded()], [original, [path.relative(path.dirname(to), closed)], before]);
+  // Nothing was ever put in one that is new. In another one there is the copy, and somebody could have opened it meanwhile.
+  assert.deepEqual([stand(from), beside(to), recorded()], [original, isNew ? [] : [HIDDEN], before]);
   (stop as (() => void) | undefined)?.();
+  if (!isNew) {
+    refusesChanged(() => turn(on), "planner", closed);
+    moveAway(closed);
+  }
   turn(on);
   assert.deepEqual([stand(to), under(from), recorded()], [original, [], on ? [] : ["planner"]]);
 });
@@ -864,7 +969,7 @@ for (const on of [false, true]) for (const system of systems) moveTest(`a subage
   const [from, to] = on ? [parked, live] : [live, parked], before = recorded(), { openSync } = fs, folder = path.join(from, "templates");
   let added = false;
   t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => {
-    if (!added && makesFile(flags)) { added = true; addByHand(path.join(folder, "drafts")); }
+    if (!added && makesFile(flags) && path.basename(file) !== STAMP) { added = true; addByHand(path.join(folder, "drafts")); }
     return openSync(file, flags ?? "r", mode);
   });
   assert.throws(() => turn(on), (error: Error) => { assert.equal(reason(error.message), `Cannot switch planner: ${folder} changed while Packdeck moved it`); return true; });
@@ -881,7 +986,7 @@ if (process.platform === "linux") moveTest("a program that watches the folder of
   const { live, parked, turn } = setup(t), heard: string[] = [];
   const watchers = [live, parked].map((file) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    return fs.watch(path.dirname(file), (kind, name) => { if (kind === "rename" && !name!.startsWith(".packdeck-move")) heard.push(`${file === live ? "live" : "parked"} ${name}`); });
+    return fs.watch(path.dirname(file), (kind, name) => { if (kind === "rename" && !name!.startsWith(HIDDEN)) heard.push(`${file === live ? "live" : "parked"} ${name}`); });
   });
   t.after(() => watchers.forEach((watcher) => watcher.close()));
   turn(false);
@@ -900,33 +1005,53 @@ const unknownDisk = (t: TestContext, folder: string) => {
   // UDF is on some discs that Windows writes to, and the number is that of a disk a program provides.
   if (windows) return forPowerShell(t, ({ what, rows }) => what === "disk" && rows[0][0] === folder ? "UDF\r\ndone\r\n" : undefined);
   const { statfsSync } = fs;
-  t.mock.method(fs, "statfsSync", (at: string) => Object.assign(statfsSync(at), at === folder ? { type: 0x65735546 } : {}));
+  t.mock.method(fs, "statfsSync", (at: string) => Object.assign(statfsSync(at), path.resolve(at) === folder ? { type: 0x65735546 } : {}));
 };
 // Exact rights are only there for a disk that keeps them: others give every folder the same.
 const withoutRights = (t: TestContext, folder: string) => {
   const { mkdirSync } = fs;
   t.mock.method(fs, "mkdirSync", (file: string, options?: fs.MakeDirectoryOptions) => mkdirSync(file, path.resolve(file).startsWith(folder + path.sep) ? { ...options, mode: 0o755 } : options));
 };
-// The folder in which Packdeck makes each closed one.
-const roomFor = (folder: string) => { const all = path.join(folder, ".packdeck-move"); fs.mkdirSync(all, { recursive: true }); return all; };
-const unlisted = (folder: string) => { fs.chmodSync(folder, 0o300); return () => fs.chmodSync(folder, 0o755); };
+// Linux can give a program a right to look into every folder, whatever its mode.
+const mayLook = (t: TestContext, folder: string) => {
+  const { readdirSync } = fs;
+  t.mock.method(fs, "readdirSync", (at: string, options?: { withFileTypes: true }) => path.resolve(at) === path.join(folder, HIDDEN) ? [STAMP] : readdirSync(at, options!));
+};
+// Listing a folder is what a watch on it needs, and moving what is in it does not. Packdeck asks whether it may write there right
+// before, and by then it has found the subagent there.
+const unlisted = (t: TestContext, folder: string) => {
+  const { accessSync } = fs;
+  t.mock.method(fs, "accessSync", (at: string, mode?: number) => { accessSync(at, mode); if (path.resolve(at) === folder) fs.chmodSync(folder, 0o300); });
+  return () => fs.chmodSync(folder, 0o755);
+};
+const inSeconds = (t: TestContext, folder: string) => {
+  const { lstatSync } = fs;
+  t.mock.method(fs, "lstatSync", (at: string, options?: fs.StatSyncOptions) => {
+    const info = lstatSync(at, options);
+    if (typeof info?.mtimeMs === "bigint" && path.resolve(at) === folder) (info as fs.BigIntStats).ctimeNs -= (info as fs.BigIntStats).ctimeNs % 1_000_000_000n;
+    return info;
+  });
+};
 const copyIn = "make sure that nobody else changes its copy in", putBack = "put it back in";
-const unknownWhy = "it cannot tell for sure there which entries are its own", busyWhy = "more changes there than it can follow";
+const unknownWhy = "it cannot tell for sure there which entries are its own", busyWhy = "more changes there than it can follow", openWhy = "others could look into a closed folder there";
 type Refusal = { way: string; on: boolean; refused: string; why: string; refuse: (t: TestContext, here: string, there: string) => void | (() => void) };
 const toBoth = (way: string, why: string, refuse: Refusal["refuse"]): Refusal[] => [false, true].map((on) => ({ way: `${on ? "back on" : "off"} ${way}`, on, refused: copyIn, why, refuse }));
 const refusals: Refusal[] = [
   ...toBoth("to a disk of an unknown kind", unknownWhy, (t, _, there) => unknownDisk(t, there)),
   { way: "off a disk of an unknown kind", on: false, refused: putBack, why: unknownWhy, refuse: (t, here) => unknownDisk(t, here) },
   ...(windows ? [] : [
-    ...toBoth("to a disk that keeps no access rights", "others could look into a closed folder there", (t, _, there) => withoutRights(t, there)),
-    { way: "off a disk that keeps no access rights", on: false, refused: putBack, why: "others could look into a closed folder there", refuse: (t: TestContext, here: string) => withoutRights(t, here) },
-    // Listing a folder is what a watch on it needs, and moving what is in it does not.
-    ...toBoth("where the system refuses a watch", "EACCES: .+", (_, __, there) => unlisted(roomFor(there))),
-    { way: "off from a folder on which the system refuses a watch", on: false, refused: putBack, why: "EACCES: .+", refuse: (_: TestContext, here: string) => unlisted(roomFor(here)) },
+    ...toBoth("to a disk that keeps no access rights", openWhy, (t, _, there) => withoutRights(t, there)),
+    { way: "off a disk that keeps no access rights", on: false, refused: putBack, why: openWhy, refuse: (t: TestContext, here: string) => withoutRights(t, here) },
+    ...toBoth("by a program that may look into every folder", openWhy, (t, _, there) => mayLook(t, there)),
+    { way: "off from a folder by a program that may look into every folder", on: false, refused: putBack, why: openWhy, refuse: (t: TestContext, here: string) => mayLook(t, here) },
+    ...toBoth("where the system refuses a watch", "EACCES: .+", (t, _, there) => unlisted(t, there)),
+    { way: "off from a folder on which the system refuses a watch", on: false, refused: putBack, why: "EACCES: .+", refuse: (t: TestContext, here: string) => unlisted(t, here) },
+    ...toBoth("to a disk that keeps times in whole seconds", unknownWhy, (t, _, there) => inSeconds(t, there)),
+    { way: "off a disk that keeps times in whole seconds", on: false, refused: putBack, why: unknownWhy, refuse: (t: TestContext, here: string) => inSeconds(t, here) },
   ]),
   ...(process.platform === "linux" ? [
-    ...toBoth("to a folder where somebody changes something all the time", busyWhy, (t, _, there) => neverQuiet(t, roomFor(there))),
-    { way: "off from a folder where somebody changes something all the time", on: false, refused: putBack, why: busyWhy, refuse: (t: TestContext, here: string) => neverQuiet(t, roomFor(here)) },
+    ...toBoth("to a folder where somebody changes something all the time", busyWhy, (t, _, there) => neverQuiet(t, there)),
+    { way: "off from a folder where somebody changes something all the time", on: false, refused: putBack, why: busyWhy, refuse: (t: TestContext, here: string) => neverQuiet(t, here) },
   ] : []),
 ];
 for (const name of ["planner", "reviewer"]) for (const { way, on, refused, why, refuse } of refusals) moveTest(`${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${way} stays where it was, the message says why and a later try works`, (t) => {
@@ -936,13 +1061,20 @@ for (const name of ["planner", "reviewer"]) for (const { way, on, refused, why, 
   if (!on) switchTo(true);
   const [from, to] = on ? [parked, at] : [at, parked], original = stand(from), recorded = entries(), here = beside(from);
   fs.mkdirSync(path.dirname(to), { recursive: true });
+  // That a disk keeps no rights shows in the folder that Packdeck makes there, which is not closed then. It stays and is named.
+  const place = refused === putBack ? from : to, open = way.includes("keeps no access rights"), hidden = path.join(path.dirname(place), HIDDEN);
+  if (open) dropHidden(place);
   const again = refuse(t, path.dirname(from), path.dirname(to)) as (() => void) | undefined;
   assert.throws(() => switchTo(on), (error: Error) => {
-    assert.match(reason(error.message), new RegExp(`^Cannot switch ${name}: Packdeck could not ${refused} \\S+agents ${refused === putBack ? "later " : ""}\\(${why}\\), so it moved nothing$`));
-    assert.ok(error.message.includes(` ${path.dirname(refused === putBack ? from : to)} `));
+    const said = open ? error.message.replace(`. Packdeck left its hidden folder at ${hidden}`, "") : reason(error.message);
+    assert.equal(said !== error.message, open);
+    assert.match(said, new RegExp(`^Cannot switch ${name}: Packdeck could not ${refused} \\S+agents ${refused === putBack ? "later " : ""}\\(${why}\\), so it moved nothing$`));
+    assert.ok(error.message.includes(` ${path.dirname(place)} `));
     return true;
   });
   again?.();
+  if (open) assert.deepEqual([fs.lstatSync(hidden).mode & 0o7777, fs.readdirSync(hidden)], [0o755, []]);
+  if (open) dropHidden(place);
   assert.deepEqual([stand(from), beside(from), beside(to), entries()], [original, here, [], recorded]);
   restore(t);
   onAnotherDisk(t, homes.packdeck);
@@ -951,31 +1083,143 @@ for (const name of ["planner", "reviewer"]) for (const { way, on, refused, why, 
 });
 
 // Intent: the ruling that Packdeck does nothing to what somebody else put beside its copy, for something of theirs that has the name
-// of the folder in which Packdeck makes each closed one on Linux: beside the new place or, when there would be no way back, beside the
-// original.
+// of Packdeck's closed folder on Linux: beside the new place or, when there would be no way back, beside the original.
 const ofThatName: Record<string, (at: string, root: string) => void> = {
   "a file": (at) => fs.writeFileSync(at, "Kept by hand"),
+  "an empty folder": (at) => fs.mkdirSync(at),
+  "a folder with a file": (at) => addByHand(at),
+  "a closed folder": (at) => { fs.mkdirSync(at, { mode: 0o300 }); fs.writeFileSync(path.join(at, "notes.md"), "Kept by hand"); },
   "a link to a folder": (at, root) => { fs.mkdirSync(path.join(root, "notes")); fs.symlinkSync(path.join(root, "notes"), at); },
 };
 if (process.platform === "linux") for (const [what, put] of Object.entries(ofThatName)) for (const { on, off } of [{ on: false, off: false }, { on: false, off: true }, { on: true, off: false }]) moveTest(`a subagent switched ${on ? "back on" : "off"} stays where it was while ${what} has the name of Packdeck's own folder beside ${off ? "it" : "the new place"}, which stays too`, (t) => {
   const { homes, live, parked, recorded, turn } = setup(t);
   turn(false);
   if (!on) turn(true);
-  const [from, to] = on ? [parked, live] : [live, parked], theirs = path.join(path.dirname(off ? from : to), ".packdeck-move"), notes = path.join(path.dirname(homes.packdeck), "notes");
-  clearBeside(to);
-  fs.rmSync(theirs, { recursive: true, force: true });
+  const [from, to] = on ? [parked, live] : [live, parked], theirs = path.join(path.dirname(off ? from : to), HIDDEN), notes = path.join(path.dirname(homes.packdeck), "notes");
+  dropHidden(off ? from : to);
   put(theirs, path.dirname(homes.packdeck));
   const original = stand(from), before = recorded(), kept = exactly(theirs);
-  assert.throws(() => turn(on), (error: Error) => { assert.equal(reason(error.message), `Cannot switch planner: ${theirs} already exists`); return true; });
+  refusesChanged(() => turn(on), "planner", theirs);
   assert.deepEqual([exactly(theirs), under(notes), stand(from), fs.existsSync(to), recorded()], [kept, [], original, false, before]);
-  fs.rmSync(theirs);
+  moveAway(theirs);
+  turn(on);
+  assert.deepEqual([stand(to), fs.existsSync(from)], [original, false]);
+});
+
+// Intent: the ruling that Packdeck reuses its work folder, so that a move that keeps failing takes no more and more room of the
+// disk, and that taking away what was in the way is enough for a later try.
+if (process.platform === "linux") for (const on of [false, true]) for (const name of ["planner", "reviewer"]) moveTest(`${name === "planner" ? "a subagent" : "a subagent in a single file"} that a full disk keeps from being switched ${on ? "back on" : "off"} again and again leaves the same one closed folder, and moves once there is room`, (t) => {
+  const { live, file, planner, turn, entries } = single(t), switchTo = name === "planner" ? planner : turn, at = name === "planner" ? live : file;
+  switchTo(false);
+  const [{ quarantinePath: parked }] = entries();
+  if (!on) switchTo(true);
+  const [from, to] = on ? [parked, at] : [at, parked], original = stand(from), { fchmodSync } = fs;
+  dropHidden(from);
+  dropHidden(to);
+  let full = true;
+  t.mock.method(fs, "fchmodSync", (handle: number, mode: fs.Mode) => full ? failWith("ENOSPC") : fchmodSync(handle, mode));
+  const hidden = [to, from].map((place) => path.join(path.dirname(place), HIDDEN)), left = on ? hidden.slice(0, 1) : hidden, there: unknown[] = [];
+  for (let round = 0; round < 10; round += 1) {
+    assert.throws(() => switchTo(on), (error: Error) => {
+      assert.equal(error.message, `Cannot switch ${name}: ENOSPC: refused by the disk${round ? "" : `. Packdeck left its hidden folder${on ? "" : "s"} at ${left.join(" and ")}`}`);
+      return true;
+    });
+    assert.deepEqual([beside(from), beside(to)], [[path.basename(from)], []]);
+    there.push([from, to].map((place) => fs.readdirSync(path.dirname(place), { withFileTypes: true }).filter((entry) => entry.isDirectory()).map((entry) => [entry.name, fs.lstatSync(path.join(entry.parentPath, entry.name)).ino])));
+  }
+  assert.deepEqual([left.map(isAtRest), there], [left.map(() => true), there.map(() => there[0])]);
+  full = false;
+  switchTo(on);
+  assert.deepEqual([stand(to), fs.existsSync(from), beside(to)], [original, false, [path.basename(to)]]);
+});
+
+// Intent: the same choice, "a later try works" when the disk had no room left for the file in the closed folder, or not for its time.
+const withoutStamp: Record<string, (t: TestContext) => void> = {
+  "has no room for the file in it": (t) => {
+    const { openSync } = fs;
+    let refusing = 1;
+    t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => makesFile(flags) && path.basename(file) === STAMP && refusing-- > 0 ? failWith("ENOSPC") : openSync(file, flags ?? "r", mode));
+  },
+  "takes no time for that file until a file of the copy is there": (t) => {
+    const { futimesSync, openSync } = fs;
+    let refusing = true, copy: number | undefined = -1;
+    t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => { const handle = openSync(file, flags ?? "r", mode); if (copy && makesFile(flags) && path.basename(file) === "config") copy = handle; return handle; });
+    t.mock.method(fs, "futimesSync", (handle: number, ...times: [fs.TimeLike, fs.TimeLike]) => {
+      if (handle === copy) { [refusing, copy] = [false, undefined]; failWith("ENOSPC"); }
+      return refusing ? failWith("ENOSPC") : futimesSync(handle, ...times);
+    });
+  },
+};
+if (process.platform === "linux") for (const on of [false, true]) for (const [what, refuse] of Object.entries(withoutStamp)) moveTest(`a subagent moves ${on ? "back on" : "off"} at the next try after a disk that ${what}`, (t) => {
+  const { live, parked, recorded, turn } = setup(t);
+  if (on) turn(false);
+  const [from, to] = on ? [parked, live] : [live, parked], original = stand(from), before = recorded();
+  dropHidden(from);
+  dropHidden(to);
+  refuse(t);
+  assert.throws(() => turn(on), (error: Error) => { assert.equal(reason(error.message), "Cannot switch planner: ENOSPC: refused by the disk"); return true; });
+  assert.deepEqual([stand(from), beside(to), recorded()], [original, [], before]);
+  turn(on);
+  assert.deepEqual([stand(to), fs.existsSync(from)], [original, false]);
+});
+
+// Intent: the same choice, "freeing the original obstacle should be enough to retry", where folders hand their group down to what is
+// made in them, as in one that several people share: the closed folder takes that on, and is still Packdeck's own.
+if (process.platform === "linux") moveTest("a subagent moves to another disk and back again and again between folders that hand their group down", (t) => {
+  const { live, parked, turn } = setup(t), original = stand(live), places = [parked, live], closed = places.map((place) => path.join(path.dirname(place), HIDDEN));
+  turn(false);
+  turn(true);
+  for (const place of places) { dropHidden(place); fs.chmodSync(path.dirname(place), 0o2755); }
+  let numbers: number[] = [];
+  for (let round = 0; round < 4; round += 1) {
+    turn(round % 2 === 1);
+    assert.deepEqual([stand(places[round % 2]), fs.existsSync(places[1 - round % 2])], [original, false]);
+    if (round === 0) numbers = closed.map((folder) => fs.lstatSync(folder).ino);
+  }
+  assert.deepEqual(closed.map((folder) => [fs.lstatSync(folder).ino, fs.lstatSync(folder).mode & 0o7777]), numbers.map((number) => [number, 0o2000 | CLOSED]));
+});
+
+// Intent: the same choice, "refuse without allocating another folder when it cannot be reused safely", for whatever somebody does to
+// the closed folder between two moves, from which on they could follow what Packdeck puts in it: Packdeck names it, changes nothing of
+// it and moves nothing until it is out of the way.
+const between: Record<string, (closed: string) => void> = {
+  "looked into it": (closed) => { fs.chmodSync(closed, 0o700); fs.chmodSync(closed, CLOSED); },
+  "opened it": (closed) => fs.chmodSync(closed, 0o700),
+  "gave it another mode": (closed) => fs.chmodSync(closed, 0o750),
+  "added a file": (closed) => fs.writeFileSync(path.join(closed, "notes.md"), "Kept by hand"),
+  "removed its file": (closed) => fs.unlinkSync(path.join(closed, STAMP)),
+  "put a link in place of its file": (closed) => { fs.unlinkSync(path.join(closed, STAMP)); fs.symlinkSync("../elsewhere.md", path.join(closed, STAMP)); },
+  // Opening a pipe waits for its other end.
+  "put a pipe in place of its file": (closed) => { fs.unlinkSync(path.join(closed, STAMP)); execFileSync("mkfifo", [path.join(closed, STAMP)]); },
+  "gave its file another time": (closed) => fs.utimesSync(path.join(closed, STAMP), new Date(), new Date()),
+  "moved it away and back": (closed) => { moveAway(closed); fs.renameSync(`${closed}-moved`, closed); },
+  "put another one in its place": (closed) => { moveAway(closed); putAlike(`${closed}-moved`, closed); },
+  "put a copy in its place": (closed) => {
+    moveAway(closed);
+    fs.mkdirSync(closed, { mode: CLOSED });
+    fs.cpSync(path.join(`${closed}-moved`, STAMP), path.join(closed, STAMP), { preserveTimestamps: true });
+  },
+};
+if (process.platform === "linux") for (const { on, off } of [{ on: false, off: false }, { on: false, off: true }, { on: true, off: false }]) for (const [what, change] of Object.entries(between)) moveTest(`a subagent switched ${on ? "back on" : "off"} stays where it was once somebody ${what}, the closed folder beside ${off ? "it" : "the new place"}, and moves when that is out of the way`, (t) => {
+  const { live, parked, recorded, turn } = setup(t);
+  turn(false);
+  if (!on) turn(true);
+  const [from, to] = on ? [parked, live] : [live, parked], place = off ? from : to, closed = path.join(path.dirname(place), HIDDEN);
+  assert.ok(isAtRest(closed));
+  // The time that a change gets can be the same as that of one right before it.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+  change(closed);
+  const original = stand(from), before = recorded(), theirs = exactly(closed), all = () => fs.readdirSync(path.dirname(place)).sort(), there = all();
+  for (let tries = 0; tries < 2; tries += 1) refusesChanged(() => turn(on), "planner", closed);
+  assert.deepEqual([exactly(closed), all(), stand(from), recorded()], [theirs, there, original, before]);
+  fs.renameSync(closed, `${closed}-theirs`);
   turn(on);
   assert.deepEqual([stand(to), fs.existsSync(from)], [original, false]);
 });
 
 // Intent: the same, when it only shows as Packdeck tries out its closed folder that somebody changes something all the time where
 // the subagent is, so that Packdeck can no longer tell whether that folder is its own.
-if (process.platform === "linux") moveTest("a subagent switched off from a folder where somebody starts to change something all the time stays where it was, what is left there is named and a later try works", (t) => {
+if (process.platform === "linux") moveTest("a subagent switched off from a folder where somebody starts to change something all the time stays where it was, the closed folder is named and a later try works", (t) => {
   const { live, parked, recorded, turn } = setup(t), original = stand(live);
   let tried = "", stop = () => {};
   whenHidden(t, live, (made) => { if (!tried) { tried = made; stop = neverQuiet(t, path.dirname(made)); } });
@@ -984,7 +1228,7 @@ if (process.platform === "linux") moveTest("a subagent switched off from a folde
     return true;
   });
   stop();
-  assert.deepEqual([stand(live), beside(live).sort(), beside(parked), recorded()], [original, [path.relative(path.dirname(live), tried), path.basename(live)], [], []]);
+  assert.deepEqual([stand(live), beside(live), beside(parked), recorded()], [original, [path.basename(live)], [], []]);
   turn(false);
   assert.deepEqual([stand(parked), fs.existsSync(live), recorded()], [original, false, ["planner"]]);
 });
@@ -1022,6 +1266,30 @@ if (!windows) moveTest("a subagent whose own folder is read-only moves to anothe
   assert.deepEqual([stand(parked), beside(parked), fs.existsSync(live), recorded()], [original, [path.basename(parked)], false, ["planner"]]);
   turn(true);
   assert.deepEqual([stand(live), beside(live), fs.existsSync(parked), recorded()], [original, [path.basename(live)], false, []]);
+});
+
+// Intent: the ruling that Packdeck changes nothing of somebody else, for a mode somebody gives such a folder as soon as it is at its
+// place, where anybody can find it: Packdeck has made it writable to move it, and gives it its own mode back only while nobody else
+// gave it one.
+if (!windows) for (const on of [false, true]) moveTest(`a mode somebody gives the copy of a subagent whose own folder is read-only, switched ${on ? "back on" : "off"}, as it takes its place stays, and a later try works`, (t) => {
+  const { live, parked, recorded, turn } = setup(t);
+  t.after(() => { for (const folder of [live, parked]) if (fs.existsSync(folder)) fs.chmodSync(folder, 0o755); });
+  fs.chmodSync(live, 0o555);
+  if (on) turn(false);
+  const [from, to] = on ? [parked, live] : [live, parked], original = stand(from), before = recorded(), { renameSync } = fs;
+  let given = false;
+  t.mock.method(fs, "renameSync", (at: string, place: string) => {
+    renameSync(at, place);
+    if (!given && path.resolve(place) === to) { given = true; fs.chmodSync(to, 0o700); }
+  });
+  assert.throws(() => turn(on), (error: Error) => {
+    assert.equal(reason(error.message), `Cannot switch planner: ${to} was moved, changed or replaced, or could not be checked. Packdeck left its copy of planner at ${to}. Check it and move it away before you try again`);
+    return true;
+  });
+  assert.deepEqual([fs.lstatSync(to).mode & 0o7777, beside(to), stand(from), recorded()], [0o700, [path.basename(to)], original, before]);
+  clearBeside(to);
+  turn(on);
+  assert.deepEqual([stand(to), fs.existsSync(from)], [original, false]);
 });
 
 // Intent: "leaves no partial copy behind", "names the subagent and what was in the way" and "a later try works" when a disk
@@ -1278,7 +1546,6 @@ const unanswered: Unanswered[] = [
   { when: "PowerShell does not answer", what: "disk", told: "", says: (_, to) => `Packdeck could not ${copyIn} ${path.dirname(to)} (PowerShell did not answer), so it moved nothing` },
   // Two entries can have one number on ReFS, and on the others the number of one goes by where its name is.
   ...["UDF", "ReFS", "FAT32", "exFAT"].map((kind): Unanswered => ({ when: `the other disk is of the kind ${kind}`, what: "disk", told: `${kind}\r\ndone\r\n`, says: (_, to) => `Packdeck could not ${copyIn} ${path.dirname(to)} (${unknownWhy}), so it moved nothing` })),
-  { when: "Windows does not call a removal off there", what: "disk", told: `stopped\t0\t0\t${Buffer.from("Windows does not call a removal off there").toString("base64")}\r\n`, says: (_, to) => `Packdeck could not ${copyIn} ${path.dirname(to)} (Windows does not call a removal off there), so it moved nothing` },
   { when: "Windows limits PowerShell", what: "disk", told: "limited\r\n", says: (_, to) => `Packdeck could not ${copyIn} ${path.dirname(to)} (Windows limits PowerShell on this PC), so it moved nothing` },
 ];
 for (const on of [false, true]) for (const { when, what, told, says } of unanswered) for (const name of ["planner", "reviewer"]) moveTest(`${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} on Windows stays where it was when ${when}, and a later try works`, (t) => {
@@ -1296,6 +1563,33 @@ for (const on of [false, true]) for (const { when, what, told, says } of unanswe
   silent = false;
   switchTo(on);
   assert.deepEqual([stand(to), fs.existsSync(from), entries().length], [original, false, on ? 0 : 1]);
+});
+
+// Intent: the ruling that Packdeck does nothing to what somebody else put in place of what it noted, for the folder that a copy goes to,
+// or back to: somebody puts another one there right before PowerShell tells what kind of disk it is on.
+for (const { on, off } of [{ on: false, off: false }, { on: false, off: true }, { on: true, off: false }]) moveTest(`a folder somebody puts in place of the one ${off ? "a subagent would come back to" : `a subagent switched ${on ? "back on" : "off"} goes to`} as Windows tells its disk stays as it is, and a later try works`, (t) => {
+  const { live, parked, recorded, turn } = setupOn(t, " on Windows");
+  if (on) turn(false);
+  const [from, to] = on ? [parked, live] : [live, parked], original = stand(from), before = recorded(), theirs = path.dirname(off ? from : to);
+  let put: unknown;
+  forPowerShell(t, ({ what, rows }) => {
+    if (what === "disk" && !put && rows[0][0] === theirs) {
+      moveAway(theirs);
+      fs.mkdirSync(theirs);
+      put = exactly(theirs);
+    }
+    return undefined;
+  });
+  assert.throws(() => turn(on), (error: Error) => {
+    assert.equal(reason(error.message), `Cannot switch planner: Packdeck could not ${off ? putBack : copyIn} ${theirs}${off ? " later" : ""} (it was changed or replaced), so it moved nothing`);
+    return true;
+  });
+  assert.deepEqual([exactly(theirs), recorded()], [put, before]);
+  fs.rmdirSync(theirs);
+  fs.renameSync(`${theirs}-moved`, theirs);
+  assert.deepEqual(stand(from), original);
+  turn(on);
+  assert.deepEqual([stand(to), under(from)], [original, []]);
 });
 
 // Intent: "names the subagent and what was in the way, leaves no partial copy behind, and a later try works", when a folder of
@@ -1399,21 +1693,22 @@ for (const on of [false, true]) moveTest(`a subagent stays whole when Packdeck i
     console.log("not stopped");`;
   const { status, stdout, stderr } = spawnSync(process.execPath, ["--input-type=module", "-e", script, JSON.stringify([homes, path.dirname(homes.packdeck), id, on])], { encoding: "utf8" });
   assert.deepEqual([status === 0, stdout, stderr.replaceAll(/\(node:\d+\) ExperimentalWarning.*\n.*\n/g, "")], [false, "", ""]);
-  const [hidden, ...others] = beside(to).map((name) => path.join(path.dirname(to), name));
+  const [name, ...others] = beside(to), hidden = path.join(path.dirname(to), name);
   assert.deepEqual([stand(from), recorded(), others, agents()], [original, before, [], listed]);
+  turn(on);
+  assert.deepEqual([stand(to), beside(to).sort(), under(from), recorded()], [original, [name, path.basename(to)].sort(), [], on ? [] : ["planner"]]);
   // On Linux the hidden folder is a closed one, which its owner can open.
   if (!windows) fs.chmodSync(hidden, 0o700);
   assert.equal(under(hidden).filter((name) => Object.keys(files).some((file) => name.endsWith(file))).length, 2);
-  turn(on);
-  assert.deepEqual([stand(to), under(from), recorded()], [original, [], on ? [] : ["planner"]]);
 });
 
 // Intent: "leaves no partial copy behind, and a later try works" on a disk that fills. Bounded check of it on the real
 // engine. Entries: the switch is refused, with nothing at the place, for every number from none to one less than the copy
 // takes. Folders: the same, since a full disk can still have an entry for an empty file but no block for a folder. Bytes are
 // sampled: it is refused for every multiple of the smallest file's size below what the files take, and for one byte less than
-// they take. With room for exactly the entries, the folders or the bytes, it works.
-for (const on of [false, true]) moveTest(`a subagent switched ${on ? "back on" : "off"} leaves nothing on a disk with room for too few entries or folders, or for sampled numbers of too few bytes, and works with just enough`, (t) => {
+// they take. With room for exactly the entries, the folders or the bytes, it works. On Windows PowerShell makes the folders, out of
+// reach of a stand-in, so there it is bytes only.
+for (const on of [false, true]) moveTest(`a subagent switched ${on ? "back on" : "off"} leaves nothing on a disk with room for ${windows ? "" : "too few entries or folders, or for "}sampled numbers of too few bytes, and works with just enough`, (t) => {
   const { live, parked, recorded, turn } = setup(t);
   if (on) turn(false);
   const [from, to] = on ? [parked, live] : [live, parked];
@@ -1445,9 +1740,10 @@ for (const on of [false, true]) moveTest(`a subagent switched ${on ? "back on" :
     return handle;
   });
   const texts = Object.values(files).map((text) => text.length);
-  // The closed folder is one more, and so is the one for all of them.
-  const enough = { entries: 3 + (fs.readdirSync(from, { recursive: true })).length, folders: 3 + 5, bytes: texts.reduce((sum, each) => sum + each) };
+  // The closed folder is one more, and so is the file in it.
+  const enough = { entries: 3 + (fs.readdirSync(from, { recursive: true })).length, folders: 2 + 5, bytes: texts.reduce((sum, each) => sum + each) };
   for (const [what, step] of [["entries", 1], ["folders", 1], ["bytes", Math.min(...texts)]] as const) {
+    if (windows && what !== "bytes") continue;
     const tooLittle = Array.from({ length: Math.ceil(enough[what] / step) }, (_, i) => i * step);
     for (const amount of new Set([...tooLittle, enough[what] - 1])) {
       room[what] = amount;
@@ -1566,7 +1862,7 @@ for (const on of [false, true]) moveTest(`a subagent with a file too large to re
   assert.throws(() => turn(on), (error: Error) => { assert.match(reason(error.message), new RegExp(`^Cannot switch planner: \\S+release-notes changed while Packdeck moved it\\. ${stays}`)); return true; });
   limited = false;
   assert.deepEqual([change, stand(from), recorded()], [undefined, original, before]);
-  setModes(path.dirname(to), 0o755);
+  setModes(to, 0o755);
   fs.rmSync(to, { recursive: true });
   limited = true;
   turn(on);
@@ -1587,7 +1883,7 @@ moveTest("a subagent switched back on keeps the switched-off folder when the fol
 });
 
 // Intent: "names the subagent and what was in the way". Packdeck names what it writes from the folder it is in, and the system then
-// names it so in its error. A folder for its closed ones that is there already does not hide that until the copy is made.
+// names it so in its error. The closed folder that is there already does not hide that until the copy is made.
 for (const on of [false, true]) for (const name of ["planner", "reviewer"]) moveTest(`${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} to a folder nobody may write in names that folder, and a later try works`, { skip: windows && "POSIX access bits to close a folder for writing" }, (t) => {
   const { live, file, planner, turn, entries } = single(t), switchTo = name === "planner" ? planner : turn, at = name === "planner" ? live : file, original = stand(at);
   switchTo(false);
@@ -1610,8 +1906,9 @@ for (const on of [false, true]) for (const name of ["planner", "reviewer"]) move
   assert.deepEqual([stand(to), fs.existsSync(from)], [original, false]);
 });
 
-// Intent: "names the subagent and what was in the way", when the disk refuses to remove the copy again. What stays can be looked into.
-moveTest("a hidden copy of a subagent that cannot be removed again is named", { skip: windows && "PowerShell, which removes it there, out of reach of a stand-in" }, (t) => {
+// Intent: "names the subagent and what was in the way", when the disk refuses to remove the copy again. On Windows PowerShell removes
+// it, out of reach of a stand-in for these calls, and a test above has Windows refuse that.
+if (!windows) moveTest("a hidden copy of a subagent that cannot be removed again is named", (t) => {
   const { live, parked, turn } = setup(t);
   let full = false;
   t.mock.method(fs, "writeSync", () => { full = true; failWith("ENOSPC"); });
@@ -1621,9 +1918,12 @@ moveTest("a hidden copy of a subagent that cannot be removed again is named", { 
   }
   let message = "";
   assert.throws(() => turn(false), (error: Error) => { message = reason(error.message); return true; });
-  const [hidden, ...others] = beside(parked), closed = path.join(path.dirname(parked), hidden);
-  assert.deepEqual([others, under(live), fs.readdirSync(closed).length], [[], whole, 1]);
-  assert.ok(message.startsWith(`Cannot switch planner: ENOSPC: refused by the disk. Packdeck could not clean up its copy of planner. Check ${path.join(closed, ...fs.readdirSync(closed))}`), message);
+  const closed = path.join(path.dirname(parked), HIDDEN);
+  assert.deepEqual([beside(parked), under(live)], [[HIDDEN], whole]);
+  fs.chmodSync(closed, 0o700);
+  const copies = fs.readdirSync(closed).filter((name) => name !== STAMP);
+  assert.equal(copies.length, 1);
+  assert.ok(message.startsWith(`Cannot switch planner: ENOSPC: refused by the disk. Packdeck could not clean up its copy of planner. Check ${path.join(closed, ...copies)}`), message);
 });
 
 // Intent: the ruling "refuse only moves Packdeck cannot verify", for a disk that does not tell files apart, on which Packdeck
@@ -1693,8 +1993,7 @@ moveTest("a subagent in a single file moves to another disk and back with nothin
   const { openSync, renameSync } = fs;
   let recordable = true, copies = 0;
   t.mock.method(fs, "openSync", (at: string, flags: string, mode?: number) => {
-    // Packdeck tries out a second name with a file that has no mode of its own.
-    if (makesFile(flags) && isCopy(at) && mode === 0o600) copies += 1;
+    if (makesFile(flags) && isCopy(at)) copies += 1;
     return openSync(at, flags, mode);
   });
   t.mock.method(fs, "renameSync", (from: string, to: string) => {

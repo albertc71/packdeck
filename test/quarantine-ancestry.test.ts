@@ -7,6 +7,7 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { restoreQuarantinedSkill, switchRoutes, undoMergedRestore } from "../src/quarantine.ts";
 import { cliCodeOf, loadQuarantine } from "../src/store.ts";
+import { openAll } from "./two-disks.ts";
 
 // VISION: switches must match what Packdeck found, including after a sync replaces a parent.
 // Schedule the sync at completed filesystem operations so no case depends on a timer.
@@ -25,7 +26,7 @@ for (const bulk of [false, true]) for (const kind of ["folder", "link", "copy"])
       : `leaves the ${kind} alone when a parent changes after ${moment}`;
     test(`${bulk ? "bulk" : "single"} switch ${outcome}`, (t) => {
       const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-route-")));
-      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      t.after(() => { openAll(base); fs.rmSync(base, { recursive: true, force: true }); });
       const homes = defaultHomes(base);
       const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
       const root = homes.skillRoots.find((r) => r.id === "cursor")!.path;
@@ -116,7 +117,7 @@ for (const bulk of [false, true]) for (const kind of ["folder", "link", "copy"])
 for (const failure of ["bulk undo", "link undo", "manifest save", "copy cleanup", "source removal"]) {
   test(`partial switch names the retained change after failed ${failure}`, (t) => {
     const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-undo-")));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    t.after(() => { openAll(base); fs.rmSync(base, { recursive: true, force: true }); });
     const homes = defaultHomes(base);
     const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [base], registerWithCli: false });
     const team = path.join(homes.skillRoots.find((r) => r.id === "cursor")!.path, "team");

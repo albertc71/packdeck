@@ -69,19 +69,22 @@ Packdeck never renames, changes or removes what someone else puts beside or in p
 - on a network disk, or a disk that a program provides
 - on Linux when you run Packdeck as root, and on a disk without access rights, as with most USB sticks
 - on Linux for a hook or subagent that is a single file, on a disk without hard links
+- on Linux on a disk that keeps times only in whole seconds
 - on a Windows disk that is not NTFS, such as a Dev Drive or most USB sticks
 - on a Windows PC that limits PowerShell
 - while other programs change more beside the copy than Packdeck can follow
 
 Switching off needs this on both disks, since the hook or subagent could not come back otherwise.
 
-On Linux each move leaves an empty folder in `.packdeck-move`, beside the new place and, when you switch something off, beside the original too. Linux can remove a folder only by its name, and by then something of someone else could have that name. You can delete `.packdeck-move` whenever Packdeck is not moving anything.
+On Linux Packdeck keeps that hidden folder, `.packdeck-move`, for the next move. There is one beside the new place and, when you switch something off, one beside the original too, each with only an empty file named `stamp` in it between moves. The folder stays closed, so tools such as `git status` can warn that they cannot open it, and a folder that has it inside cannot be deleted until you run `chmod u+r` on `.packdeck-move`.
+
+If someone opens, changes or replaces `.packdeck-move`, Packdeck cannot be sure of it any more. It then moves nothing there, names the folder and makes no other one, until you have moved that one away. To look inside, run `chmod u+r` on it. If it holds nothing but the empty `stamp`, you can delete it. Check anything else before you decide what to remove, since it can be an unfinished copy or something that another program put there.
 
 On Windows a copied file keeps the mark that it came from the web. When the other disk cannot keep that mark, or a file holds other data in a stream of its own, is encrypted, or is marked as hidden or as a system file, nothing moves and the message names the file. The same goes for a folder with a link in it. What Windows marks on a folder itself is not copied.
 
 The finished copy takes its new place in one step and never replaces a file or folder that is already there. The one exception, outside Windows, is an empty folder made in the instant before that step. From then on Packdeck removes nothing there. If a later step fails, such as saving the switch, the message names the copy, and you move it away before you try again.
 
-If someone changes the unfinished copy, Packdeck leaves it and names it. It also stays when Packdeck itself is stopped part way. On Linux it is in `.packdeck-move` beside the new place, and on Windows it is beside the new place under a name that starts with `.packdeck-move-`. Look inside before you delete it, since another program can have put something there. If Linux does not let you look, run `chmod u+r` on the folder first.
+If someone changes the unfinished copy, Packdeck leaves it and names it. It also stays when Packdeck itself is stopped part way, which does not keep the next move from working. On Linux it is in `.packdeck-move` beside the new place, and on Windows it is beside the new place under a name that starts with `.packdeck-move-`. Look inside before you delete it, since another program can have put something there.
 
 ## Testing a hook
 

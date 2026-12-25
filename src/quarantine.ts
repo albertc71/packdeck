@@ -155,6 +155,7 @@ class MoveRefusedError extends Error {}
 
 const lost = (file: string) => new MoveRefusedError(`${file} was moved, changed or replaced, or could not be checked`);
 const taken = (place: string) => new MoveRefusedError(`${place} already exists`);
+const spoiled = (place: string) => new MoveRefusedError(`${place} is not as Packdeck left it. Check it and move it away before you try again`);
 
 const hiddenIn = (folder: string) => path.join(folder, `.packdeck-move-${randomUUID()}`);
 
@@ -203,20 +204,22 @@ const LINUX_DISKS = new Set(Object.values({
 }));
 
 type Refuse = (why: string) => Error;
-const OPEN_TO_OTHERS = "others could look into a closed folder there";
+const OPEN_TO_OTHERS = "others could look into a closed folder there", BUSY = "more changes there than it can follow";
 
 // macOS joins its reports about one name, so there Packdeck can tell on no disk. checkWriteRoute, which comes first, lets no
 // drive letter through that stands for a network disk.
-function confirmDisk(folder: string, refuse: Refuse): void {
+function confirmDisk(folder: string, made: string | null, refuse: Refuse): void {
+  if (!made) throw lost(folder);
   let known = false;
   if (process.platform === "linux") {
     // Nothing is closed to an administrator.
     if (process.getuid!() === 0) throw refuse(OPEN_TO_OTHERS);
-    known = LINUX_DISKS.has(fs.statfsSync(folder).type);
+    // One that keeps times in whole seconds, as an old ext3 does, does not show that a folder changed twice in one.
+    known = within(folder, made, () => LINUX_DISKS.has(fs.statfsSync(".").type) && fs.lstatSync(".", { bigint: true }).ctimeNs % 1_000_000_000n !== 0n);
   }
   else if (process.platform === "win32" && !folder.startsWith("\\\\")) {
     try {
-      known = diskKind(folder) === "NTFS";
+      known = diskKind(folder, whichOf(made)) === "NTFS";
     } catch (error) {
       throw refuse((error as Error).message);
     }
@@ -289,25 +292,47 @@ function watchHere(refuse: Refuse): { reports: () => (string | null)[]; end: () 
   throw refuse(told.why);
 }
 
-// A folder of Packdeck's own on Linux, which has no call that changes or removes an entry by anything but its name. This one
-// can be entered but neither listed nor watched, so nobody finds out the random name Packdeck gives to what it makes in it, and
-// under that name nobody has anything else, wherever somebody moves the folder. The name of the folder itself anybody can find
-// out, and put another folder there at any instant. So Packdeck never removes it: it stays, open and empty, in one that is there
-// for all of them. The reports of what happens beside it tell that Packdeck made it, and that nobody has opened it since, not
-// even for an instant. What Packdeck does in it brings no such report.
-function closedFolder(folder: string, refuse: Refuse, known = entityIdentity(folder)) {
-  const all = path.join(folder, ".packdeck-move"), file = path.join(all, randomUUID());
-  let watch: ReturnType<typeof watchHere> | undefined, made: string | null = null;
-  // Not there yet, still closed, or by now open and empty. Of anything else Packdeck keeps its hands off.
-  let state: "none" | "closed" | "open" | "unsure" = "none";
-  const reported = () => watch!.reports().filter((report) => report === null || report === path.basename(file));
-  const isOneChange = () => {
-    const told = reported();
-    return told.length === 1 && told[0] !== null && entityIdentity(file) === made;
+// The one folder of Packdeck's own beside a place on Linux, in which every move to that place makes its copy. Linux has no call
+// that changes or removes an entry by anything but its name. This folder can be entered but neither listed nor watched, so nobody
+// finds out the random name Packdeck gives to what it makes in it, and under that name nobody has anything else. That holds only
+// as long as nobody has ever opened it, not even for an instant, since who did can go on listing it. While a move runs, the reports
+// of what happens beside it tell that. Between two moves its change time does, which nobody can set back: Packdeck keeps it as the
+// time of a file in the folder, and setting that changes nothing of the folder itself. The name of the folder anybody can find out,
+// and put another folder there or give it another mode at any instant. So Packdeck never removes or opens it: it stays, closed, for
+// the next move, and where it is not as Packdeck left it, Packdeck makes no other. known tells which folder all this happens in.
+// The first digit of the mode means nothing for a folder of one owner, and tells it from a closed folder of somebody else.
+const CLOSED = 0o1300, STAMP = "./stamp";
+
+function closedFolder(folder: string, known: string | null, refuse: Refuse) {
+  const file = path.join(folder, ".packdeck-move");
+  let watch: ReturnType<typeof watchHere> | undefined, made: string | null = null, isNew = false;
+  let stamp: number | undefined, noted: bigint | undefined;
+  // Of one that is not closed any more, or not surely its own, Packdeck keeps its hands off.
+  let state: "none" | "closed" | "unsure" = "none";
+  const reports = () => {
+    const told = watch!.reports();
+    // Somebody who changes something there all the time could hide what happens to this name.
+    return told.includes(null) ? undefined : told.filter((report) => report === path.basename(file)).length;
   };
   const confirm = () => {
-    if (state === "closed" && reported().length) state = "unsure";
-    if (state !== "closed" || entityIdentity(file) !== made) throw lost(file);
+    if (state === "closed") {
+      state = "unsure";
+      if (reports() === 0 && entityIdentity(file) === made) state = "closed";
+    }
+    if (state !== "closed") throw lost(file);
+  };
+  // The time is read before the reports, so that none is kept that somebody who opened the folder gave it. Another Packdeck can
+  // work in it too, so it looks again after each time it keeps. A disk that refuses the time, as a full one can, is asked again
+  // the next time Packdeck looks.
+  const keepTime = () => {
+    for (let looks = 0; looks < 8; looks += 1) {
+      const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      confirm();
+      if (stamp === undefined || !info || info.ctimeNs === noted) return;
+      const seconds = Number(info.ctimeNs) / 1e9;
+      try { fs.futimesSync(stamp, seconds, seconds); } catch { return; }
+      noted = info.ctimeNs;
+    }
   };
   // Packdeck writes in the folder itself only from here.
   const enter = <T>(step: () => T): T => {
@@ -315,37 +340,59 @@ function closedFolder(folder: string, refuse: Refuse, known = entityIdentity(fol
     try {
       return within(file, made, step);
     } finally {
-      confirm();
+      keepTime();
     }
+  };
+  // Looks once more, and tells how the folder stands.
+  const look = () => {
+    if (state === "closed") try { keepTime(); } catch {}
+    return state;
+  };
+  // Opens the file with the time of a folder that stood like this. Something can have kept Packdeck from making the file, such as a
+  // full disk, and then the folder has not changed since it was made. A time that Node sets is less than 2 microseconds off.
+  const openStamp = ({ birthtimeNs, mtimeNs, ctimeNs }: fs.BigIntStats): number => {
+    const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+    let handle: number;
+    try {
+      handle = fs.openSync(STAMP, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT" || !(isNew || (birthtimeNs === ctimeNs && mtimeNs === ctimeNs))) throw spoiled(file);
+      return fs.openSync(STAMP, "wx", 0o600);
+    }
+    const info = fs.fstatSync(handle, { bigint: true }), off = info.mtimeNs - ctimeNs;
+    if (info.isFile() && off > -2000n && off < 2000n) return handle;
+    fs.closeSync(handle);
+    throw spoiled(file);
   };
   return {
     file,
     confirm,
     enter,
-    stays: () => state === "open",
+    look,
+    isNew: () => isNew,
     // links tells whether this disk has to give a file a second name, as Packdeck does to put a single file at its place.
     make: (links: boolean) => {
-      within(folder, known, () => {
+      const info = within(folder, known, () => {
         // The finished copy goes here in the end, when it is too late to find out that nobody may write here.
         fs.accessSync(".", fs.constants.W_OK | fs.constants.X_OK);
-        try {
-          fs.mkdirSync(inFolder(all));
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        }
-      });
-      const info = fs.lstatSync(all, { bigint: true, throwIfNoEntry: false });
-      if (!info?.isDirectory() || info.dev !== fs.lstatSync(folder, { bigint: true }).dev) throw taken(all);
-      within(all, identityOf(info), () => {
         watch = watchHere(refuse);
-        // Somebody who changes something there all the time could hide what happens to this folder.
-        if (watch.reports().includes(null)) throw refuse("more changes there than it can follow");
-        fs.mkdirSync(inFolder(file), { mode: 0o300 });
-        state = "unsure";
-        made = entityIdentity(inFolder(file));
-        if (made && isOneChange()) state = "closed";
+        if (reports() === undefined) throw refuse(BUSY);
+        const stands = () => fs.lstatSync(inFolder(file), { bigint: true, throwIfNoEntry: false }), there = stands();
+        if (!there) {
+          fs.mkdirSync(inFolder(file), { mode: CLOSED });
+          [isNew, state] = [true, "unsure"];
+        }
+        const info = there ?? stands();
+        if (!info || reports() !== (isNew ? 1 : 0)) throw lost(file);
+        made = identityOf(info);
+        if (isNew) state = "closed";
+        // A folder can take on the bit that hands its group down.
+        if (info.isDirectory() && (Number(info.mode) & 0o5777) === CLOSED && info.dev === fs.lstatSync(".", { bigint: true }).dev) return info;
+        throw isNew ? refuse(OPEN_TO_OTHERS) : spoiled(file);
       });
-      confirm();
+      stamp = within(file, made, () => openStamp(info));
+      state = "closed";
+      keepTime();
       let listed = true;
       try {
         enter(() => fs.readdirSync("."));
@@ -353,36 +400,29 @@ function closedFolder(folder: string, refuse: Refuse, known = entityIdentity(fol
         if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
         listed = false;
       }
-      // Some disks keep no access rights.
+      // Some rights of a program open every folder to it.
       if (listed) throw refuse(OPEN_TO_OTHERS);
       if (links) enter(() => {
-        const first = `./${randomUUID()}`, second = `./${randomUUID()}`;
-        fs.closeSync(fs.openSync(first, "wx"));
+        const second = `./${randomUUID()}`;
         try {
-          fs.linkSync(first, second);
-          fs.unlinkSync(second);
+          fs.linkSync(STAMP, second);
         } catch (error) {
           throw refuse(`a file cannot get a second name there, ${(error as NodeJS.ErrnoException).code}`);
-        } finally {
-          fs.unlinkSync(first);
         }
+        fs.unlinkSync(second);
       });
     },
-    // Lets the person look into the folder, unless somebody else did something to it. Returns whether nothing is left to check.
-    open: (): boolean => {
-      if (state === "closed") try {
-        confirm();
-        state = "unsure";
-        const empty = within(file, made, () => {
-          // Linux joins reports in a row that say the same, so one of a mode somebody set in the instant before is lost here.
-          fs.chmodSync(".", 0o700);
-          return !fs.readdirSync(".").length;
-        });
-        if (empty && isOneChange()) state = "open";
-      } catch {}
-      return state === "none" || state === "open";
+    end: () => {
+      if (stamp !== undefined) {
+        look();
+        // Linux can give the same time to changes up to 10 ms apart. Whatever comes after this wait has another one, and what
+        // came before it has been reported.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        try { confirm(); } catch { try { fs.futimesSync(stamp, 0, 0); } catch {} }
+        fs.closeSync(stamp);
+      }
+      watch?.end();
     },
-    end: () => watch?.end(),
   };
 }
 
@@ -653,8 +693,10 @@ interface DiskCopy {
 function copyToOtherDisk(home: string, from: string, to: string, { name, returns, confirm, verify, record, explain = (error) => error }: DiskCopy): void {
   const beside = path.dirname(to), windows = process.platform === "win32";
   const refuse: Refuse = (why) => new MoveRefusedError(`Packdeck could not make sure that nobody else changes its copy in ${beside} (${why}), so it moved nothing`);
-  const own: Own = new Map(), known = entityIdentity(beside);
-  const closed = windows ? undefined : closedFolder(beside, refuse, known), rooms = closed ? [closed] : [];
+  const back = path.dirname(from), refuseBack: Refuse = (why) => new MoveRefusedError(`Packdeck could not put it back in ${back} later (${why}), so it moved nothing`);
+  // Nothing goes to another folder that somebody puts at one of these two places from here on.
+  const own: Own = new Map(), known = entityIdentity(beside), knownBack = entityIdentity(back);
+  const closed = windows ? undefined : closedFolder(beside, known, refuse), rooms = closed ? [closed] : [];
   const copy = closed ? path.join(closed.file, randomUUID()) : hiddenIn(beside);
   let left = closed?.file ?? copy, begun = false, recorded = false;
   let placed: string | null | undefined;
@@ -675,29 +717,27 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
     confirmMade(copy, own);
     checkWriteRoute(copy);
   };
-  // Returns the hidden folders in which somebody did something, which the person has to check.
-  const openRooms = () => rooms.filter((room) => !room.open());
   // A copy that is no longer there although Packdeck made it went somewhere with somebody, so that one is named too.
   const removeCopy = () => {
-    if (!begun || (!own.size && !fs.lstatSync(copy, { throwIfNoEntry: false }))) return;
-    checkWriteRoute(copy);
-    confirmClosed();
-    removeMade(copy, own, inside, (file) => { left = file; });
-    own.clear();
+    if (begun && (own.size || fs.lstatSync(copy, { throwIfNoEntry: false }))) {
+      checkWriteRoute(copy);
+      confirmClosed();
+      removeMade(copy, own, inside, (file) => { left = file; });
+      own.clear();
+    }
+    left = "";
   };
   try {
     confirm();
     checkWriteRoute(to);
     const original = stampOf(from), info = fs.lstatSync(from);
-    confirmDisk(beside, refuse);
+    confirmDisk(beside, known, refuse);
     if (returns) {
-      const back = path.dirname(from), refuseBack: Refuse = (why) => new MoveRefusedError(`Packdeck could not put it back in ${back} later (${why}), so it moved nothing`);
-      confirmDisk(back, refuseBack);
+      confirmDisk(back, knownBack, refuseBack);
       if (closed) {
-        const trial = closedFolder(back, refuseBack);
+        const trial = closedFolder(back, knownBack, refuseBack);
         rooms.push(trial);
         trial.make(info.isFile());
-        if (!trial.open()) throw lost(trial.file);
       }
     }
     if (windows) confirmCarried(from);
@@ -721,10 +761,11 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
     if (fs.lstatSync(to, { throwIfNoEntry: false })) throw taken(to);
     const { made } = own.get(copy)!, hidden = `./${path.relative(beside, copy)}`;
     // Linux moves a folder into another one only while it can be written to.
-    const readOnly = !windows && info.isDirectory() && !(info.mode & 0o200);
-    if (readOnly) {
+    let movable: bigint | undefined;
+    if (!windows && info.isDirectory() && !(info.mode & 0o200)) {
       inside(copy, () => fs.chmodSync(".", info.mode | 0o200));
       note(own, copy);
+      movable = confirmMade(copy, own).mode;
     }
     inside(beside, () => {
       try {
@@ -740,12 +781,16 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
       }
     });
     placed = made;
+    closed?.look();
     if (windows || info.isDirectory()) own.clear();
     // The second name moved the change time on.
     else note(own, copy);
-    if (readOnly) within(to, placed, () => fs.chmodSync(".", info.mode));
+    if (movable !== undefined) within(to, placed, () => {
+      // By now anybody can find the folder, and give it a mode of their own.
+      if (fs.lstatSync(".", { bigint: true }).mode !== movable) throw lost(to);
+      fs.chmodSync(".", info.mode);
+    });
     removeCopy();
-    openRooms();
     record.save();
     recorded = true;
     // The original goes next, so nothing may be missing from the copy by now, nor be new in the original, not even something
@@ -766,20 +811,14 @@ function copyToOtherDisk(home: string, from: string, to: string, { name, returns
       () => `Packdeck could not clean up its copy of ${name}. Check ${recorded ? path.join(home, "disabled") : left}.`,
       () => {
         if (recorded) record.undo();
-        try {
-          removeCopy();
-        } catch (failure) {
-          openRooms();
-          throw failure;
-        }
-        const [other] = openRooms();
-        if (!other) return;
-        left = other.file;
-        throw lost(left);
+        removeCopy();
+        // Nothing of the copy is there any more once it is at its place.
+        left = placed === undefined ? rooms.find((room) => room.look() === "unsure")?.file ?? "" : "";
+        if (left) throw lost(left);
       },
       () => {
-        const empty = rooms.filter((room) => room.stays()).map((room) => room.file);
-        return empty.length ? `Packdeck left ${empty.length > 1 ? "empty folders" : "an empty folder"} at ${empty.join(" and ")}` : "";
+        const stay = rooms.filter((room) => room.look() === "closed" && room.isNew() && !left.startsWith(room.file)).map((room) => room.file);
+        return stay.length ? `Packdeck left its hidden folder${stay.length > 1 ? "s" : ""} at ${stay.join(" and ")}` : "";
       },
     );
   } finally {

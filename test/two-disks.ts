@@ -6,8 +6,8 @@ import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 
-// Ahead of any stand-in for another system.
-const windows = process.platform === "win32";
+// Ahead of any stand-in for another system or another call.
+const windows = process.platform === "win32", { chmodSync } = fs;
 
 // Packdeck moves nothing between disks where it cannot keep others out of its copy: on macOS, and for root on Linux, who can look
 // into any folder. That it refuses there is tested for a subagent, and tests of a move are only there where there is one.
@@ -89,18 +89,21 @@ export function forPowerShell(t: TestContext, answer: (asked: Asked) => string |
   });
 }
 
-// Has the C# that goes to PowerShell to remove entries find other streams, or none that it can read, when it looks at those of one
-// entry for the second time, which is once that is about to go. Of so many entries it looks at all, and then again from the last to
-// the first. Windows lets nobody add a stream from then on, so that this is the way to see what follows on Windows itself.
-export function streamsFail(t: TestContext, entry: (rows: string[][]) => number, how: "others" | "unread"): void {
+// Has the C# that goes to PowerShell fail for one entry at the end of its removal, once nobody else can open that: it finds other
+// streams, or none that it can read, or Windows refuses to let the entry go. Of the entries it is asked to remove it looks at the
+// streams of all, and then again from the last to the first as it removes them. Folders it made and takes away again it only looks
+// at then. Windows lets nobody add a stream by then, so that this is the way to see what follows on Windows itself.
+export const LAST_LOOKS = { others: "it has another stream", unread: "its streams cannot be read", refused: "Windows refuses to let it go" };
+export function failsAsItGoes(t: TestContext, entry: (rows: string[][]) => number, how: keyof typeof LAST_LOOKS): void {
   standInForPowerShell(t, (options, start) => {
     const { what, rows } = askedOf(options);
-    if (what !== "remove") return start();
-    const [csharp, ...rest] = String(options.input).split("\n"), looked = "static string StreamsOf(SafeFileHandle entry) {";
-    const text = Buffer.from(csharp, "base64").toString();
-    assert.ok(text.includes(looked));
-    const then = how === "others" ? 'return ":notes:$DATA\\n";' : "throw new Win32Exception(234);";
-    options.input = [Buffer.from(text.replace(looked, `static int looks;\n  ${looked}\n    if (++looks == ${2 * rows.length - entry(rows)}) ${then}`)).toString("base64"), ...rest].join("\n");
+    if (what !== "remove" && what !== "make") return start();
+    const [csharp, ...rest] = String(options.input).split("\n"), text = Buffer.from(csharp, "base64").toString();
+    const step = how === "refused" ? "static void Mark(SafeFileHandle entry) {" : "static string StreamsOf(SafeFileHandle entry) {";
+    assert.ok(text.includes(step));
+    const turn = what === "make" ? 1 : (how === "refused" ? rows.length : 2 * rows.length) - entry(rows);
+    const then = how === "others" ? 'return ":notes:$DATA\\n";' : `throw new Win32Exception(${how === "unread" ? 234 : 5});`;
+    options.input = [Buffer.from(text.replace(step, `static int turns;\n  ${step}\n    if (++turns == ${turn}) ${then}`)).toString("base64"), ...rest].join("\n");
     return start();
   });
 }
@@ -120,7 +123,7 @@ export function asOn(t: TestContext, name: NodeJS.Platform): void {
 }
 
 // Tells whether a file is opened to make it, for which a move between disks gives Windows flags that have no letters.
-export const makesFile = (flags: unknown): boolean => flags === "wx" || typeof flags === "number";
+export const makesFile = (flags: unknown): boolean => flags === "wx" || (typeof flags === "number" && Boolean(flags & fs.constants.O_CREAT));
 
 // The folder on the way to a file that somebody can find who only looks into folders: the file itself, unless one of the
 // folders it is in lets nobody look into it.
@@ -152,7 +155,12 @@ export function putAlike(like: string, at: string): void {
     else fs.cpSync(from, to, { preserveTimestamps: true });
   }
   fs.writeFileSync(path.join(at, "notes.md"), "Kept by hand");
-  fs.chmodSync(at, mode);
+  // Linux can give the same time to changes up to 10 ms apart, and Packdeck takes a closed folder that never changed for its own.
+  let made: fs.BigIntStats;
+  do {
+    fs.chmodSync(at, mode);
+    made = fs.lstatSync(at, { bigint: true });
+  } while (process.platform === "linux" && made.ctimeNs === made.birthtimeNs);
 }
 
 // Somebody who, right before one step of a move between disks after another, puts a folder that looks just like it, or an empty
@@ -179,7 +187,7 @@ export function lookAlikes(t: TestContext, folder: string, look: (file: string) 
   t.mock.method(process, "chdir", (to: string) => { ahead(path.resolve(to), true); chdir(to); });
   t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
     const info = lstatSync(file, options);
-    if (step === 0 && file === folder && options?.bigint) ahead(folder, true);
+    if (step === 0 && options?.bigint && path.resolve(file) === folder) ahead(folder, true);
     return info;
   });
   for (const [call, named] of Object.entries({ mkdirSync: 0, openSync: 0, symlinkSync: 1, linkSync: 1, renameSync: 1, lutimesSync: 0, chmodSync: 0, unlinkSync: 0, rmdirSync: 0, writeFileSync: 0 })) {
@@ -208,7 +216,8 @@ export function lookAlikes(t: TestContext, folder: string, look: (file: string) 
 // goes, and a path with a colon leads to one. PowerShell passes most texts on as the numbers of their letters. A folder has to be
 // one that can be written to, since on Windows its mode keeps nothing from being removed. What Packdeck has a handle do on
 // Windows happens here in one go, with the calls as they are by now. Nobody comes in between there but for a stream of an entry
-// that Packdeck has looked at and is about to remove: going runs then, and throws where Windows would not list the streams again.
+// that Packdeck has looked at and is about to remove: going runs then, and throws where Windows would not list the streams again or
+// let the entry go.
 // kept tells what else Windows keeps with a file.
 export function asOnWindows(t: TestContext, kept = (_file: string): string | undefined => undefined, going = (_file: string): void => {}): void {
   if (process.platform === "win32") return;
@@ -254,9 +263,12 @@ export function asOnWindows(t: TestContext, kept = (_file: string): string | und
       && [...streams(file)].every(([stream, text]) => stream === "Zone.Identifier" && mark !== "-" && Buffer.from(mark, "base64").indexOf(text) === 0);
   };
   forPowerShell(t, ({ what, rows }) => {
-    const told: string[] = [], stopped = (at: number, code = 0) => `${[...told, ["stopped", at, code, Buffer.from("refused").toString("base64")].join("\t")].join("\r\n")}\r\n`;
+    const told: string[] = [], stopped = (at: number, code = 0) => `${[...told, ["stopped", at, code, Buffer.from(code ? "refused" : "it was changed or replaced").toString("base64")].join("\t")].join("\r\n")}\r\n`;
     if (what === "extras") return [...extras(rows[0][0]), ["", ""]].map((told) => `${told.map((text) => [...text].map((letter) => letter.charCodeAt(0)).join(" ")).join("|")}\r\n`).join("");
-    if (what === "disk") told.push("NTFS");
+    if (what === "disk") {
+      if (which(about(rows[0][0])) !== rows[0][1]) return stopped(0);
+      told.push("NTFS");
+    }
     if (what === "make") {
       const [[folder, it], ...folders] = rows, places = [folder];
       if (which(about(folder)) !== it) return stopped(0);
@@ -299,49 +311,93 @@ export function asOnWindows(t: TestContext, kept = (_file: string): string | und
 }
 
 // Packdeck names what it writes in a copy from the folder that is the current one by then, so a stand-in that waits for one entry
-// looks at the whole path. On Windows the copy is hidden beside its place. On Linux it is in a closed folder, under a name nobody
-// can find out, and the closed folder is in one beside that place where Packdeck leaves all of them, empty.
-const ALL = ".packdeck-move";
+// looks at the whole path. On Windows the copy is hidden beside its place. On Linux it is in a closed folder there, under a name
+// nobody can find out, and that folder stays for the next move with only the file in it whose time tells whether it changed.
+export const HIDDEN = ".packdeck-move", STAMP = "stamp", CLOSED = 0o1300;
 export const isHidden = (file: string) => {
-  const at = path.resolve(file);
-  return process.platform === "linux" ? path.basename(path.dirname(at)) === ALL : path.basename(at).startsWith(`${ALL}-`);
+  const name = path.basename(path.resolve(file));
+  return process.platform === "linux" ? name === HIDDEN : name.startsWith(`${HIDDEN}-`);
 };
-export const isCopy = (file: string) => isHidden(process.platform === "linux" ? path.dirname(path.resolve(file)) : file);
+export const isCopy = (file: string) => {
+  const at = path.resolve(file);
+  return process.platform === "linux" ? isHidden(path.dirname(at)) && path.basename(at) !== STAMP : isHidden(at);
+};
 
-// Runs something as soon as Packdeck has made what is hidden beside a place, and tells which entry that is.
+// Runs something as soon as Packdeck has made what is hidden beside a place, or has made its copy there in a folder that was hidden
+// there already, and tells which entry is hidden.
 export function whenHidden(t: TestContext, to: string, run: (shown: string) => void): void {
-  if (process.platform === "win32") return afterPowerShell(t, ({ what, rows }) => { if (what === "make") run(path.join(rows[0][0], rows[1][1])); });
-  const { mkdirSync } = fs;
+  if (process.platform === "win32") return afterPowerShell(t, ({ what, rows }) => { if (what === "make" && rows[0][0] === path.dirname(to)) run(path.join(rows[0][0], rows[1][1])); });
+  const { mkdirSync, openSync } = fs, hidden = path.join(path.dirname(to), HIDDEN);
+  const made = (file: string) => { const at = path.resolve(file); if (at === hidden || (isCopy(at) && path.dirname(at) === hidden)) run(hidden); };
   t.mock.method(fs, "mkdirSync", (file: string, options?: fs.MakeDirectoryOptions) => {
-    const first = mkdirSync(file, options), at = path.resolve(file);
-    if (isHidden(file) && path.dirname(path.dirname(at)) === path.dirname(to)) run(at);
+    const first = mkdirSync(file, options);
+    made(file);
     return first;
   });
-}
-
-const isEmpty = (folder: string) => {
-  try {
-    return (fs.lstatSync(folder).mode & 0o777) === 0o700 && !fs.readdirSync(folder).length;
-  } catch {
-    return false;
-  }
-};
-
-// Everything beside a place and that itself, from the folder both are in, but for the empty folders Packdeck leaves on Linux.
-export function beside(place: string): string[] {
-  const folder = path.dirname(place);
-  if (!fs.existsSync(folder)) return [];
-  return fs.readdirSync(folder).flatMap((name) => {
-    const at = path.join(folder, name);
-    return name === ALL && fs.lstatSync(at).isDirectory() ? fs.readdirSync(at).filter((one) => !isEmpty(path.join(at, one))).map((one) => path.join(name, one)) : [name];
+  t.mock.method(fs, "openSync", (file: string, flags?: fs.OpenMode, mode?: fs.Mode) => {
+    const handle = openSync(file, flags ?? "r", mode);
+    if (makesFile(flags)) made(file);
+    return handle;
   });
 }
 
-// What Packdeck says of a move that failed, without the empty folders it left, which have to be there.
+// Whether Packdeck will use its closed folder again: the time of the file in it is that of its last change.
+const isKept = (folder: string) => {
+  const stamp = fs.lstatSync(path.join(folder, STAMP), { bigint: true, throwIfNoEntry: false }), off = stamp && stamp.mtimeNs - fs.lstatSync(folder, { bigint: true }).ctimeNs;
+  return off !== undefined && off > -2000n && off < 2000n;
+};
+
+// Gives the file in Packdeck's closed folder the time of that again, as if nobody had changed the folder.
+export function keepAgain(folder: string): void {
+  const seconds = Number(fs.lstatSync(folder, { bigint: true }).ctimeNs) / 1e9;
+  fs.utimesSync(path.join(folder, STAMP), seconds, seconds);
+}
+
+// Makes a closed folder beside a place as Packdeck leaves one there.
+export function makeHidden(place: string): void {
+  const folder = path.join(path.dirname(place), HIDDEN);
+  fs.mkdirSync(folder, { mode: CLOSED });
+  fs.writeFileSync(path.join(folder, STAMP), "", { mode: 0o600 });
+  keepAgain(folder);
+}
+
+// Whether a folder is one that Packdeck left for the next move, closed and with no copy in it. A look into it changes it, so its
+// time is kept again if that was right before.
+export function isAtRest(folder: string): boolean {
+  const info = fs.lstatSync(folder, { bigint: true, throwIfNoEntry: false });
+  if (!isHidden(folder) || !info?.isDirectory() || Number(info.mode & 0o7777n) !== CLOSED) return false;
+  // Nothing has ever been put in it.
+  if (info.birthtimeNs === info.ctimeNs && info.mtimeNs === info.ctimeNs) return true;
+  const kept = isKept(folder);
+  chmodSync(folder, 0o700);
+  try {
+    return !fs.readdirSync(folder).some((name) => name !== STAMP);
+  } finally {
+    chmodSync(folder, CLOSED);
+    if (kept) keepAgain(folder);
+  }
+}
+
+// Everything beside a place and that itself, from the folder both are in, but for the folder Packdeck leaves for the next move.
+export function beside(place: string): string[] {
+  const folder = path.dirname(place);
+  return fs.existsSync(folder) ? fs.readdirSync(folder).filter((name) => !isAtRest(path.join(folder, name))) : [];
+}
+
+// All files in a folder, without what is in a folder Packdeck leaves for the next move.
+export function under(folder: string): string[] {
+  const all = (at: string): string[] => fs.readdirSync(at, { withFileTypes: true }).flatMap((entry) => {
+    const file = path.join(at, entry.name);
+    return !entry.isDirectory() ? [path.relative(folder, file).replaceAll("\\", "/")] : isAtRest(file) ? [] : all(file);
+  });
+  return fs.existsSync(folder) ? all(folder).sort() : [];
+}
+
+// What Packdeck says of a move that failed, without the hidden folders that it made for it and left, which have to be at rest.
 export function reason(message: string): string {
-  return message.replace(/\.? Packdeck left (an empty folder|empty folders) at (.+?)(\.?)$/, (_, many: string, at: string, end: string) => {
+  return message.replace(/\.? Packdeck left its hidden (folders?) at (.+?)(\.?)$/, (_, many: string, at: string, end: string) => {
     const folders = at.split(" and ");
-    assert.deepEqual([folders.length > 1, folders.filter((folder) => !isHidden(folder) || !isEmpty(folder))], [many === "empty folders", []]);
+    assert.deepEqual([folders.length > 1, folders.filter((folder) => !isAtRest(folder))], [many === "folders", []]);
     return end;
   });
 }
@@ -374,6 +430,14 @@ export const openAll = (folder: string) => {
   fs.chmodSync(folder, 0o755);
   for (const entry of fs.readdirSync(folder, { withFileTypes: true })) if (entry.isDirectory()) openAll(path.join(folder, entry.name));
 };
+
+// Takes away the closed folder that Packdeck left beside a place, if one is there.
+export function dropHidden(place: string): void {
+  const folder = path.join(path.dirname(place), HIDDEN);
+  if (!fs.existsSync(folder)) return;
+  openAll(folder);
+  fs.rmSync(folder, { recursive: true });
+}
 
 // Takes away all that is beside a place, also what cannot be looked into.
 export function clearBeside(place: string): void {

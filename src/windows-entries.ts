@@ -50,8 +50,8 @@ function ask(what: string, rows: (string | number)[][]): string[] {
   throw error ?? new Error("PowerShell did not answer");
 }
 
-// The kind of disk a folder is on, such as NTFS. There it also tries out in the folder whether Windows calls a removal off again.
-export const diskKind = (folder: string): string => ask("disk", [[place(folder)]])[0];
+// The kind of disk a folder is on, such as NTFS.
+export const diskKind = (folder: string, which: string): string => ask("disk", [[place(folder), which]])[0];
 
 // Makes folders, each in the one its row names, where 0 is the folder there already and 1 the first new one. It makes all of
 // them or none, and returns which ones they are.
@@ -101,12 +101,16 @@ public static class PackdeckEntries {
   static extern bool SetFileInformationByHandle(SafeFileHandle entry, int kind, byte[] info, int size);
   [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   static extern bool GetVolumeInformationByHandleW(SafeFileHandle entry, IntPtr name, int size, IntPtr serial, IntPtr longest, IntPtr flags, StringBuilder kind, int length);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  static extern bool GetKernelObjectSecurity(SafeFileHandle entry, uint part, byte[] access, int size, out int needed);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  static extern bool SetKernelObjectSecurity(SafeFileHandle entry, uint part, byte[] access);
   [DllImport("ntdll.dll")]
   static extern int NtCreateFile(out SafeFileHandle entry, uint access, ref Place place, byte[] status, IntPtr size, uint attributes, uint share, uint how, uint options, IntPtr extra, uint length);
   [DllImport("ntdll.dll")]
   static extern int RtlNtStatusToDosError(int status);
 
-  const uint Delete = 0x10000, Read = 0x80000000, WriteAttributes = 0x100, ReadOnly = 1;
+  const uint Delete = 0x10000, Read = 0x80000000, WriteAttributes = 0x100, WriteAccess = 0x40000, ReadOnly = 1;
   static readonly List<IDisposable> held = new List<IDisposable>();
   static int at;
 
@@ -149,37 +153,55 @@ public static class PackdeckEntries {
     Marshal.StructureToPtr(text, place.name, false);
     place.flags = 0x40; // OBJ_CASE_INSENSITIVE
     SafeFileHandle made;
-    // DELETE, SYNCHRONIZE, FILE_READ_ATTRIBUTES, FILE_TRAVERSE and FILE_LIST_DIRECTORY, shared with readers and writers, so that
-    // nobody moves it while it is open; FILE_CREATE, which opens nothing that is there; and FILE_DIRECTORY_FILE with
-    // FILE_SYNCHRONOUS_IO_NONALERT.
-    int status = NtCreateFile(out made, 0x1100a1, ref place, new byte[16], IntPtr.Zero, 0, 3, 2, 0x21, IntPtr.Zero, 0);
+    // DELETE, READ_CONTROL, WRITE_DAC, SYNCHRONIZE, FILE_READ_ATTRIBUTES, FILE_TRAVERSE and FILE_LIST_DIRECTORY, shared with readers
+    // and writers, so that nobody moves it while it is open; FILE_CREATE, which opens nothing that is there; and FILE_DIRECTORY_FILE
+    // with FILE_SYNCHRONOUS_IO_NONALERT.
+    int status = NtCreateFile(out made, 0x1700a1, ref place, new byte[16], IntPtr.Zero, 0, 3, 2, 0x21, IntPtr.Zero, 0);
     if (status != 0) throw new Win32Exception(RtlNtStatusToDosError(status));
     return Hold(made);
   }
 
-  static void Dispose(SafeFileHandle entry, bool gone) {
+  // Whom Windows lets open an entry: a SECURITY_DESCRIPTOR in one piece that holds nothing but the access list. Microsoft advises
+  // against these two calls for files since they give a new list to nothing in a folder, which is what Packdeck wants here.
+  static byte[] AccessOf(SafeFileHandle entry) {
+    // The list can be 65535 bytes long, after 20 bytes of its own.
+    byte[] access = new byte[65555];
+    int needed;
+    Check(GetKernelObjectSecurity(entry, 4, access, access.Length, out needed));
+    // Of its flags in byte 3, Windows takes the one that the list came from the folder above, 4, only along with 1.
+    if ((access[3] & 4) != 0) access[3] |= 1;
+    return access;
+  }
+  static void SetAccess(SafeFileHandle entry, byte[] access) { Check(SetKernelObjectSecurity(entry, 4, access)); }
+  static readonly byte[] Nobody = { 1, 0, 4, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 2, 0, 8, 0, 0, 0, 0, 0 };
+
+  // Removes an entry, unless it has other streams by now than those told of, or a second name, under which it would stay without
+  // its access list. Nobody can give it either once that list is empty, so Packdeck looks for the last time then. Only after that
+  // does it mark the entry to go when its handle closes, since Windows does not surely take such a mark back.
+  static void Discard(SafeFileHandle entry, string streams) {
+    byte[] access = AccessOf(entry);
+    SetAccess(entry, Nobody);
+    try {
+      // BY_HANDLE_FILE_INFORMATION holds the number of its names at byte 40.
+      Confirm(StreamsOf(entry) == streams && BitConverter.ToUInt32(About(entry), 40) < 2);
+      Mark(entry);
+    } catch {
+      SetAccess(entry, access);
+      throw;
+    }
+    entry.Dispose();
+  }
+
+  // It refuses a folder that is not empty.
+  static void Mark(SafeFileHandle entry) {
+    uint attributes = BitConverter.ToUInt32(Basic(entry), 32);
+    if ((attributes & ReadOnly) != 0) SetAttributes(entry, attributes & ~ReadOnly);
     // FileDispositionInfoEx with FILE_DISPOSITION_DELETE and FILE_DISPOSITION_POSIX_SEMANTICS: its name goes with this handle,
     // also while a virus scanner still reads it. Some disks know only the older FileDispositionInfo.
-    if (SetFileInformationByHandle(entry, 21, BitConverter.GetBytes(gone ? 3 : 0), 4)) return;
-    Check(SetFileInformationByHandle(entry, 4, BitConverter.GetBytes(gone), 1));
-  }
-
-  static void CallOff(SafeFileHandle entry) {
-    Dispose(entry, false);
-    // FILE_STANDARD_INFO tells at byte 20 whether the entry is about to go.
-    byte[] info = new byte[24];
-    Check(GetFileInformationByHandleEx(entry, 1, info, info.Length));
-    if (info[20] != 0) throw new IOException("Windows does not call a removal off there");
-  }
-
-  // Removes an entry, unless it has other streams by now than those told of. Nobody can open it to give it one once it is about
-  // to go, and it goes when its handle closes, so whatever keeps Packdeck from looking calls that off first.
-  static void Discard(SafeFileHandle entry, string streams) {
-    Dispose(entry, true);
-    bool same = false;
-    try { same = StreamsOf(entry) == streams; } finally { if (!same) CallOff(entry); }
-    Confirm(same);
-    entry.Dispose();
+    if (SetFileInformationByHandle(entry, 21, BitConverter.GetBytes(3), 4) || SetFileInformationByHandle(entry, 4, new byte[] { 1 }, 1)) return;
+    Win32Exception refused = new Win32Exception();
+    if ((attributes & ReadOnly) != 0) SetAttributes(entry, attributes);
+    throw refused;
   }
 
   static void SetAttributes(SafeFileHandle entry, uint attributes) {
@@ -232,7 +254,7 @@ public static class PackdeckEntries {
     string[] streams = new string[rows.Length];
     for (at = 0; at < rows.Length; at++) {
       string path = Text(rows[at][0]);
-      SafeFileHandle entry = entries[at] = Open(path, Read | Delete | WriteAttributes, 1);
+      SafeFileHandle entry = entries[at] = Open(path, Read | Delete | WriteAttributes | WriteAccess, 1);
       Confirm(IsLeft(entry, rows[at]));
       streams[at] = StreamsOf(entry);
       if (streams[at] == "") continue;
@@ -242,17 +264,7 @@ public static class PackdeckEntries {
       Confirm(found.Length <= mark.Length);
       for (int i = 0; i < found.Length; i++) Confirm(found[i] == mark[i]);
     }
-    for (at = rows.Length - 1; at >= 0; at--) {
-      uint attributes = BitConverter.ToUInt32(Basic(entries[at]), 32);
-      if ((attributes & ReadOnly) != 0) SetAttributes(entries[at], attributes & ~ReadOnly);
-      try {
-        // It refuses a folder that is not empty.
-        Discard(entries[at], streams[at]);
-      } catch {
-        if ((attributes & ReadOnly) != 0) SetAttributes(entries[at], attributes);
-        throw;
-      }
-    }
+    for (at = rows.Length - 1; at >= 0; at--) Discard(entries[at], streams[at]);
   }
 
   static void MakeAll(string[][] rows) {
@@ -278,16 +290,11 @@ public static class PackdeckEntries {
     Check(SetFileInformationByHandle(entry, 3, info, info.Length));
   }
 
-  static void TellDisk(string path) {
+  static void TellDisk(string[] row) {
     StringBuilder kind = new StringBuilder(64);
-    SafeFileHandle folder = Open(path, Read, 7);
+    SafeFileHandle folder = Open(Text(row[0]), Read, 7);
+    Confirm(Which(About(folder)) == row[1]);
     Check(GetVolumeInformationByHandleW(folder, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, kind, kind.Capacity));
-    if (kind.ToString() == "NTFS") {
-      SafeFileHandle trial = Make(folder, ".packdeck-move-" + Guid.NewGuid());
-      Dispose(trial, true);
-      CallOff(trial);
-      Discard(trial, "");
-    }
     Console.WriteLine(kind);
   }
 
@@ -297,7 +304,7 @@ public static class PackdeckEntries {
     string[][] rows = new string[lines.Length - 1][];
     for (int i = 1; i < lines.Length; i++) rows[i - 1] = lines[i].Split('\\t');
     try {
-      if (lines[0] == "disk") TellDisk(Text(rows[0][0]));
+      if (lines[0] == "disk") TellDisk(rows[0]);
       if (lines[0] == "make") MakeAll(rows);
       if (lines[0] == "name") GiveName(rows[0]);
       if (lines[0] == "remove") Remove(rows);
