@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { discoverSkills } from "../src/skills.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
@@ -91,7 +92,9 @@ test("whatever links lead to what a skill's folder has in it, no way of switchin
       let refused = "", said: string[] = [];
       try { said = switchOff().effects; } catch (error) { refused = (error as Error).message; }
       assert.equal(fs.existsSync(path.join(suite, "SKILL.md")), stays, `suite's folder ${stays ? "stays" : "is moved"} by ${label}: ${refused}`);
-      if (asked.length === 1) assert.match(refused, { held: /contains nested skills/i, linked: /^suite links to another skill \(/, none: /^$/ }[other], label);
+      const namesAgent = way === "the skill's switch" || way === "skill off" || way === "skill off --harness all";
+      const prefix = namesAgent ? `suite was not switched for ${agentName("cursor")}: ` : "";
+      if (asked.length === 1) assert.match(refused, { held: namesAgent ? new RegExp(`^${prefix}Contains nested skills; cannot quarantine$`) : /contains nested skills/i, linked: new RegExp(`^${prefix}suite links to another skill \\(`), none: /^$/ }[other], label);
       else assert.equal(refused, "", label);
       if (asked.length > 1) assert.equal(said.some((line) => line.startsWith("suite links to another skill (")), other === "linked", `says why suite stays on, ${label}`);
       assert.equal(fs.existsSync(path.join(cursor, "release-notes")), asked.length === 1, `release-notes by ${label}`);

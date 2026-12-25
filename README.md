@@ -107,7 +107,7 @@ You can still add skills and packs to a profile that holds a skill that is gone,
 
 If library packs of a profile that is on lost their folders in `~/.packdeck/library`, add each one again, in any order; the profile can stay on. Until all of them are back, other switches are refused with the name of a missing pack. A skill switch that only moves the skill's folder, as for OpenCode, still goes through and names the pack. You can still turn that profile off, unless another profile that is on also misses a pack; **Turn off all profiles** then turns them off together.
 
-If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. If Packdeck cannot read another file in a skill's folder, or cannot open a folder in it, the skill loads without that file or folder. A subagent or slash command whose file Packdeck cannot read is left out. If Packdeck cannot read a library pack's `plugin.json`, `hooks/hooks.json` or `.mcp.json`, the profile loads without the hooks, tool servers, subagents or commands that need that file. Each skill or profile switch, All off and Restore then name what was left out and the file, and the first skill or profile switch once it can be read puts it back. After Restore, hooks and tool servers need a new yes first.
+If a profile holds a skill whose `SKILL.md` Packdeck cannot read, the profile loads without that skill. If Packdeck cannot read another file in a skill's folder, or cannot open a folder in it, the skill loads without that file or folder. A subagent or slash command whose file Packdeck cannot read is left out. If Packdeck cannot read a library pack's `plugin.json`, `hooks/hooks.json` or `.mcp.json`, the profile loads without the hooks, tool servers, subagents or commands that need that file. The same happens when the file's JSON is broken, when it is a link or in a linked folder, or when it is larger than 5 MB. Each skill or profile switch, All off and Restore then name what was left out, the file and the reason, and the first skill or profile switch once it can be read puts it back. After Restore, hooks and tool servers need a new yes first.
 
 A `SKILL.md` that is a link loads with the text of the file it leads to, also after switching the skill off has moved its folder. If that file is gone, the skill is left out and named. Other links in a skill's folder are not followed, so the files they lead to are not in the profile. Each skill or profile switch and All off then name the links left out. To include such a file, put a copy of it in the skill's folder in place of the link. Anything in a skill's folder named `.git`, `node_modules`, `.trash` or `.staging` is always left out, and no switch names it.
 
@@ -117,7 +117,7 @@ A `SKILL.md` that is a link loads with the text of the file it leads to, also af
 
 **Folder bindings** tie a local directory to a profile. You can also set them with `packdeck bind`. They are kept in `~/.packdeck/bindings.json`, so nothing is written into your project repositories. `packdeck use` looks for a binding on the directory you are in, then on each one above it, and switches to the first profile it finds in one step. It turns other profiles off unless you add `--stack`. Exact-byte approvals and `packdeck restore` work as before. Bindings stay on this computer and are never part of a profile export. Renaming or deleting a profile that is off updates or clears its bindings.
 
-**Export** and **Import** move profiles between computers as portable JSON. The commands are `packdeck profile export` and `packdeck profile import`. The same profiles always export to the same file. It holds the pack sources with their pinned commits, the profile members and the tags. It never holds `approvals.json`, `plugin-history.json`, `state.json`, `.code-views`, local paths or accounts. If Packdeck cannot read a pack's `plugin.json`, `hooks/hooks.json` or `.mcp.json`, the export goes ahead without the hooks and tool servers that need that file, and a warning names the file and what is left out.
+**Export** and **Import** move profiles between computers as portable JSON. The commands are `packdeck profile export` and `packdeck profile import`. The same profiles always export to the same file. It holds the pack sources with their pinned commits, the profile members and the tags. It never holds `approvals.json`, `plugin-history.json`, `state.json`, `.code-views`, local paths or accounts. If Packdeck cannot read a pack's `plugin.json`, `hooks/hooks.json` or `.mcp.json`, or the file is broken, linked or too large as described above, the export goes ahead without the hooks and tool servers that need that file. A warning names the file, the reason and what is left out.
 
 An import never fetches or approves anything by itself. Its preview shows:
 
@@ -536,7 +536,7 @@ packdeck account list
 packdeck account disconnect codex|grok
 ```
 
-`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself and without `--harness all`. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. If you give either command a flag it does not know, such as `--agent`, or leave out a flag's value, it stops, names the flag and changes nothing. It does the same when a name matches no skill it can switch, or when `--harness` names an agent it cannot switch skills for: it says which one, and the other names are not switched either.
+`packdeck skill on|off` accepts several names of installed skills before the flags, so you can switch them together. Switch a library skill by itself and without `--harness all`. The command also takes `--harness all` and `--path <relpath>`. `packdeck skill off` also takes `--anyway`, for a skill whose folder only links to another skill. When a name matches no skill it can switch, or `--harness` names an agent it cannot switch skills for, it stops, says which one and changes nothing: the other names are not switched either.
 
 When you give several names, or one name with `--harness all`, the command also stops, gives the reason and changes nothing if one of them would not be switched as you asked:
 
@@ -544,9 +544,11 @@ When you give several names, or one name with `--harness all`, the command also 
 - A skill that is locked for the agent you name, or for every agent that reads it, stays as it is. The other names switch once you leave it out.
 - A skill that is also in your library is switched by itself and without `--harness all`, which switches both copies. To switch only the installed copy, add `--pack` with the pack the message names.
 
-If such a switch is for every agent and only some of them can switch a skill, the command switches it for those and says why it was left on for the rest.
+When `packdeck skill on|off` has no named agent (for one skill, several skills, or with `--harness all`) and only some agents can switch a skill, the command switches it for those, names each agent that was not switched and gives the reason. Switching one such skill off by itself in the desktop app shows the same notice.
 
-`on`, `off`, `pack on|off`, `profile add`, `restore`, and the list, read and switch forms of `hooks`, `agents`, `mcp` and `commands` also stop at a flag they do not know or one without its value, name it and change nothing. None of them has a dry run, so `packdeck restore --dry-run` is refused.
+If you give any command a flag it does not know, an extra word it would not use, or a flag without its value, it stops, names it and changes nothing. So `packdeck skill off tidy --agent codex`, `packdeck on work drafts` and `packdeck restore --dry-run` are refused. Only `packdeck use` and `packdeck hooks test` take `--dry-run`. A flag that takes one value can be given once, and one that does nothing without another, such as `--preview-hash` without `--launch`, is refused too.
+
+`packdeck mcp on|off` takes `--harness` as a check, since each installed server is in one agent's settings file. If you name an agent whose settings do not hold the server, it stops, names the agent whose settings do, and changes nothing. The Grok Build terminal can also load the servers in Claude Code's `~/.claude.json` and the Grok Build desktop app's `~/.cursor/mcp.json`, so switching one there can switch it for the terminal too.
 
 ### Finding skills an agent does not see
 
@@ -684,7 +686,7 @@ The desktop panel keeps one step per affected agent until you dismiss the notice
 | A commit or a branch | That version |
 
 - You cannot add the same pack from a different branch.
-- Adding the same pack again with `--skills` reads those folders from the copy already on this computer. It is refused if a profile still holds a skill those folders drop.
+- Adding the same pack again with `--skills` reads those folders from the copy already on this computer. It is refused if a profile still holds a skill those folders drop. It is also refused if they bring a second, different copy of a skill a profile holds by name, or no longer have that skill at the path the profile recorded.
 - A profile cannot hold two skills with the same name. If two profiles that are on hold the same name, `status` names both profiles.
 
 ### Updating a pack
@@ -864,7 +866,7 @@ To approve a library hook or MCP server, review its full SHA-256 hash in the des
 
 Packdeck refuses a part that runs a program which is neither inside the pack nor installed on this computer. It also refuses a part that starts through a package runner, unless you turn on Allow package runners in Settings. That setting is off by default. With it on, you can approve only direct `npx`, `uvx`, `bunx`, `pnpm dlx` and `pipx run` invocations pinned to an exact version. The yes then covers the command and the pack files, not the downloaded package or its dependencies. On Windows, `npx` and `pnpm` stay refused because they are `.cmd` batch files. Downloaders and wrappers such as `env` and `cmd` are always refused.
 
-A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, names each plugin manifest, hook file and tool server file it cannot read with the parts it therefore cannot show, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify. Both also remove the generated plugin of each profile you deleted or renamed.
+A profile that holds single skills from a pack carries none of its parts. `packdeck parts` lists every part with its exact command, a remote server's host and its status, names each plugin manifest, hook file and tool server file it cannot read, or that is broken, linked or too large, with the parts it therefore cannot show, and `packdeck parts deny <part-id>` takes a yes back. `packdeck restore` takes back every yes and removes every hook and tool server from the generated plugins it can verify. Both also remove the generated plugin of each profile you deleted or renamed.
 
 [Plugin parts](docs/plugin-parts.md) gives every rule, including what each agent is given, front matter declarations, what is refused, how the agents' copies are checked and what Restore does.
 

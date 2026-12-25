@@ -141,6 +141,25 @@ test("a refused server and a wrong approval stop only themselves in a set", (t) 
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(path.join(root, ".claude.json"), "utf8")).mcpServers), ["postgres", "sentry"]);
 });
 
+// Intent: a fixed bug - mcp on and off passed over the agent named. A server is switched for that agent only, or not at all.
+// A library server's yes counts for every agent.
+test("a library server named with one agent keeps its yes as it is, alone and in a set", (t) => {
+  const root = scratchFolder(t, "packdeck-mcp-set-");
+  setUp(root);
+  const engine = open(root);
+  const server = () => engine.mcpServers().find((item) => item.name === "changelog")!;
+  const { id, approvalHash } = server();
+  const error = `library MCP server ${id} has one yes for every agent, so it cannot be switched for claude alone; nothing was changed`;
+  for (const [enabled, status] of [[true, "needs-yes"], [false, "allowed"]] as const) {
+    if (!enabled) engine.toggleMcpServer(id, true, undefined, approvalHash);
+    const before = files(root);
+    assert.throws(() => engine.toggleMcpServer(id, enabled, "claude", approvalHash), { message: error });
+    assert.deepEqual(engine.toggleMcpServersMany([{ id, enabled, harness: "claude", approvalHash }]).errors, [{ id, error }]);
+    assert.equal(server().approvalStatus, status);
+    assert.deepEqual(files(root), before);
+  }
+});
+
 test("a set of servers takes one look before it and one after it, however many it holds", (t: TestContext) => {
   const root = scratchFolder(t, "packdeck-mcp-set-");
   setUp(root);
