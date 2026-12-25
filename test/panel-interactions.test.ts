@@ -1073,8 +1073,8 @@ test('a search keeps the headings of the packs it finds, and clearing it brings 
   assert.ok(![...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Confirm remove'), 'no Remove question');
 });
 
-// The live check of the new Home gives the intent: what is typed right after a menu opened a form must reach that form. In
-// the Library a menu also opens two questions, which the keyboard cannot answer from outside.
+// The live check of the new Home gives the intent: what is typed right after a menu opened a form must reach that form,
+// and View's custom finalFocus must not pull the keyboard back from the Turn off all skills question.
 test('a form or question a Library menu opens has the keyboard, both while the menu fades out and after', async t => {
   const { requests, doc, nav, until, tick, refresh } = await setup(t);
   // Turn off all skills can be chosen only while a skill is on.
@@ -1087,32 +1087,33 @@ test('a form or question a Library menu opens has the keyboard, both while the m
       return this.matches('[role="menu"][data-closed]') ? [{ playState: 'running', effect: { getTiming: () => ({ duration: 100, iterations: 1 }) }, finished: fade }] : [];
     },
   });
-  const inside = () => Boolean(doc.activeElement?.closest('[role="dialog"]'));
-  const keyboard = async (menu: string, choice: string) => {
+  const keyboard = async (menu: string, choice: string, field?: string) => {
     let faded = () => {};
     fade = new Promise(done => { faded = done; });
     await chooseMenu(doc, menu, choice);
     await until(`${choice} opens`, () => doc.querySelector('[role="dialog"]'));
+    const holds = () => field ? doc.activeElement === doc.querySelector(field) : Boolean(doc.activeElement?.closest('[role="dialog"]'));
     const fading = Boolean(doc.querySelector('[role="menu"][data-closed]'));
-    const during = inside();
+    const during = holds();
     faded();
     await until(`the menu closes behind ${choice}`, () => !doc.querySelector('[role="menu"]'));
     await tick();
-    const after = inside();
+    const after = holds();
     doc.querySelector('[role="dialog"]')!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     await until(`${choice} closes`, () => !doc.querySelector('[role="dialog"]'));
     return { choice, fading, during, after };
   };
-  await nav('library');
-  const seen = [await keyboard('More for matt', 'Remove pack'), await keyboard('View', 'Turn off all skills')];
   await nav('skills');
+  const seen = [await keyboard('View', 'Turn off all skills')];
   skillRow(doc, 'matt:skills/tdd')!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
   await tick();
-  seen.push(await keyboard('Add to profile', 'New profile'));
-  assert.deepEqual(seen, ['Remove pack', 'Turn off all skills', 'New profile'].map(choice => ({ choice, fading: true, during: true, after: true })));
+  seen.push(await keyboard('Add to profile', 'New profile', '#input-name'));
+  assert.deepEqual(seen, ['Turn off all skills', 'New profile'].map(choice => ({ choice, fading: true, during: true, after: true })));
 
   await chooseMenu(doc, 'View', 'Refresh');
   await until('the keyboard is back at View', () => doc.activeElement?.id === 'library-view');
+  await chooseMenu(doc, 'View', 'Filter by tag…');
+  await until('Filter by tag takes the keyboard', () => doc.activeElement?.getAttribute('data-focus-key') === 'library-filter:tag');
 });
 
 // The search stays editable while Refresh waits for its snapshot.
