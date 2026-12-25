@@ -904,7 +904,8 @@ function loadingAgents(record: McpServerRecord): HarnessId[] {
   return record.states.filter((state) => state.status === "still-active").map((state) => state.harness);
 }
 
-function assignDuplicateStatuses(records: McpServerRecord[]): void {
+export function assignDuplicateStatuses(records: McpServerRecord[]): void {
+  for (const rec of records) rec.duplicateStatus = { status: "unique" };
   const byName = new Map<string, McpServerRecord[]>();
   for (const rec of records) {
     const key = rec.name.toLowerCase();
@@ -918,19 +919,25 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
     for (let i = 0; i < group.length; i++) {
       const current = group[i];
       const others = group.filter((_, idx) => idx !== i);
-      const sameReal = realPaths[i] !== null && others.some((other) => other.sourceKind === "installed" && safeRealPath(other.sourceFile) === realPaths[i] && other.rootId !== current.rootId);
+      const linkedOthers = realPaths[i] !== null
+        ? group.filter((other, idx) => idx !== i && other.sourceKind === "installed" && realPaths[idx] === realPaths[i] && other.rootId !== current.rootId)
+        : [];
+      const overlappingOthers = others.filter((other) => other.harnesses.some((h) => current.harnesses.includes(h)));
       const overlappingHarnesses = [...new Set(
-        others.flatMap((other) => other.harnesses.filter((h) => current.harnesses.includes(h))),
+        overlappingOthers.flatMap((other) => other.harnesses.filter((h) => current.harnesses.includes(h))),
       )];
       const loading = loadingAgents(current);
       const loadedToo = others
         .map((other) => ({ file: other.relativePath, agents: loadingAgents(other).filter((h) => loading.includes(h)) }))
         .filter(({ agents }) => agents.length > 0);
-      if (sameReal) {
+      if (linkedOthers.length > 0) {
+        const linkedHarnesses = [...new Set(
+          linkedOthers.flatMap((other) => other.harnesses.filter((h) => current.harnesses.includes(h))),
+        )];
         current.duplicateStatus = {
           status: "symlink-alias",
-          harnesses: overlappingHarnesses,
-          detail: `Also reached through a linked config file (${others.map((o) => o.relativePath).join(", ")})`,
+          harnesses: linkedHarnesses,
+          detail: `Also reached through a linked config file (${linkedOthers.map((o) => o.relativePath).join(", ")})`,
         };
       } else if (loadedToo.length > 0) {
         current.duplicateStatus = {
@@ -938,15 +945,15 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
           harnesses: [...new Set(loadedToo.flatMap(({ agents }) => agents))],
           detail: `Active in ${loadedToo.length + 1} sources for overlapping agents (${loadedToo.map(({ agents, file }) => `${agents.join("/")}: ${file}`).join("; ")})`,
         };
-      } else {
-        const otherHarnesses = [...new Set(others.flatMap((o) => o.harnesses))];
+      } else if (overlappingHarnesses.length > 0) {
+        // Same-name servers in disjoint agents do not hide each other, so shadowed applies only to overlapping agents.
         const approvedInactive = current.sourceKind === "library" && current.approvalStatus === "allowed" && !current.effectiveActive;
         current.duplicateStatus = {
           status: "shadowed",
-          harnesses: overlappingHarnesses.length ? overlappingHarnesses : otherHarnesses,
+          harnesses: overlappingHarnesses,
           detail: approvedInactive
-            ? `Approved in library (not active in any running profile); same name also appears in ${others.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`
-            : `Same server name also appears in ${others.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`,
+            ? `Approved in library (not active in any running profile); same name also appears in ${overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`
+            : `Same server name also appears in ${overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`,
         };
       }
     }
