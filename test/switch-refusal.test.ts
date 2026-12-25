@@ -210,3 +210,38 @@ test("a refused switch whose check another Packdeck made says only that somethin
   const other = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
   assert.throws(() => other.plugins.apply(SWITCH_ON, shown), { message: "what this set would do differs from what was shown, so nothing changed; review it again" });
 });
+
+// A switch writes no kept names, so letting a gone name go from another profile leaves it unrefused.
+test("releasing a kept skill name from another profile does not refuse a switch", (t) => {
+  const root = path.join(scratchFolder(t, "packdeck-refusal-kept-switch-"), "home");
+  fs.mkdirSync(root);
+  const { engine, claude } = library(root);
+  engine.addToProfile("Everything", "installed:claude");
+  fs.rmSync(claude("skills", "code-review"), { recursive: true });
+  engine.scan();
+  assert.deepEqual(engine.status().goneNames.map((item) => item.name), ["code-review"]);
+  const shown = engine.plugins.check(SWITCH_ON).digest;
+  engine.removeFromProfile("Everything", "installed:claude", "code-review");
+  assert.deepEqual(engine.status().goneNames, []);
+  engine.plugins.apply(SWITCH_ON, shown);
+  assert.equal(engine.status().profiles.find(({ name }) => name === "Daily")?.on, true);
+});
+
+// Taking a whole folder out of a profile frees its kept names, so a change to them refuses and says why.
+test("taking a whole folder out of a profile refuses and says why when its kept skill names changed", (t) => {
+  const root = path.join(scratchFolder(t, "packdeck-refusal-kept-remove-"), "home");
+  fs.mkdirSync(root);
+  const { engine, claude } = library(root);
+  engine.addToProfile("Everything", "installed:claude");
+  fs.rmSync(claude("skills", "code-review"), { recursive: true });
+  engine.scan();
+  const set = { operations: [{ op: "remove-member", profile: "profile:Everything", pack: "pack:installed:claude" }] };
+  const shown = engine.plugins.check(set).digest;
+  engine.removeFromProfile("Everything", "installed:claude", "code-review");
+  assert.throws(
+    () => engine.plugins.apply(set, shown),
+    { message: "what this set would do differs from what was shown, so nothing changed: the kept skill names that would be freed changed. Review it again" },
+  );
+  engine.plugins.apply(set, engine.plugins.check(set).digest);
+  assert.deepEqual(engine.status().profiles.find(({ name }) => name === "Everything")?.members, []);
+});
