@@ -303,14 +303,15 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     const closed = engine.closedAgentFolders();
     // Two skill roots can hold the same folder, which is named once.
     const unopened = new Map<string, UnopenedFolder>(closed.map(({ path, error }) => [path, { path, code: error.code ?? "error", agentFolder: true }]));
+    const named = (holds: Omit<UnopenedFolder, "path" | "code">) => (folder: string, { code }: NodeJS.ErrnoException) => {
+      if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error", ...holds });
+    };
     // Outside the shared reads, because taking the write lock can first finish an interrupted write.
-    const installed = engine.installed(undefined, (folder, { code }) => {
-      if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error" });
-    });
+    const installed = engine.installed(undefined, named({}));
     return reads.during(() => {
-      const subagents = engine.agents(undefined, (folder, { code }) => {
-        if (!insideClosed(closed, folder)) unopened.set(folder, { path: folder, code: code ?? "error", subagentFolder: true });
-      });
+      const subagents = engine.agents(undefined, named({ subagentFolder: true }));
+      const hooks = engine.hooks(undefined, named({ hookFolder: true }));
+      const commands = engine.commands(undefined, named({ commandFolder: true }));
       // A damaged plugins.json must not blank the whole app, so the panel then shows nothing hidden or off.
       let pluginsOff: string[] = [];
       try { pluginsOff = engine.plugins.off(); } catch { /* shown in the Plugins view */ }
@@ -325,12 +326,12 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         packs,
         installed,
         unopenedFolders: [...unopened.values()],
-        hooks: engine.hooks(),
+        hooks,
         subagents,
         mcpServers: mcpServers.map((server) => ({ ...server, reach: mcpReach(server) })),
         partSummaries,
         ...(stashError ? { mcpStashError: stashError } : {}),
-        commands: engine.commands(),
+        commands,
         dedupe,
         drift: engine.snapshotDrift(installed),
         crew: engine.crewPanel(installed, packs),

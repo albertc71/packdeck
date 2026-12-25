@@ -39,6 +39,8 @@ export function ClosedAgentFolders() {
   const unopened = state.data?.unopenedFolders ?? []
   const agents = unopened.filter((folder) => folder.agentFolder)
   const subagents = unopened.filter((folder) => folder.subagentFolder)
+  const hooks = unopened.filter((folder) => folder.hookFolder)
+  const commands = unopened.filter((folder) => folder.commandFolder)
   const refuses = (it: string) => `Packdeck may refuse to switch skills and profiles until you can open ${it} again.`
   const them = (folders: unknown[]) => (folders.length === 1 ? "it" : "them")
   return (
@@ -59,13 +61,29 @@ export function ClosedAgentFolders() {
           items={subagents.map((folder) => ({ key: folder.path, ...folder }))}
         />
       ) : null}
+      {hooks.length ? (
+        <UnreadNotice
+          label="Hook folders Packdeck could not open"
+          title={`${count(hooks.length, "hook folder")} could not be opened.`}
+          detail={`Anything inside ${them(hooks)} is missing here.`}
+          items={hooks.map((folder) => ({ key: folder.path, ...folder }))}
+        />
+      ) : null}
+      {commands.length ? (
+        <UnreadNotice
+          label="Command folders Packdeck could not open"
+          title={`${count(commands.length, "command folder")} could not be opened.`}
+          detail={`Any command inside ${them(commands)} is missing here.`}
+          items={commands.map((folder) => ({ key: folder.path, ...folder }))}
+        />
+      ) : null}
     </>
   )
 }
 
 export function UnreadNotices() {
   const { state, installed } = usePanel()
-  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder && !folder.subagentFolder)
+  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder && !folder.subagentFolder && !folder.hookFolder && !folder.commandFolder)
   const skills = installed.filter((skill) => skill.unreadable)
   const held = installed.filter((skill) => keptInPlace(skill))
   return (

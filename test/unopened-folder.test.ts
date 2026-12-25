@@ -370,6 +370,140 @@ test("a subagent folder is named by its link, inside a closed agent's folder onl
   }
 });
 
+// Every folder Packdeck reads hooks or commands from, each with a file. Where Packdeck also looks in the folders inside it,
+// one of those holds another. The app lists a hook or command from every file but those marked unlisted: the first is a
+// script that Claude Code's settings may start, and only the duplicate check reads the second.
+const HOOK_AND_COMMAND_FOLDERS: Array<{ folder: string; file: string; inside?: string; unlisted?: true }> = [
+  { folder: ".claude/hooks", file: "format.sh", unlisted: true }, { folder: ".config/opencode/hooks", file: "format.json", unlisted: true },
+  { folder: ".grok/hooks", file: "deploy.json" }, { folder: ".codex/hooks", file: "notify.sh" }, { folder: ".gemini/config/hooks", file: "screenshot.sh" },
+  { folder: ".copilot/hooks", file: "label.sh" }, { folder: ".kimi/hooks", file: "translate.sh" }, { folder: ".kimi-code/hooks", file: "benchmark.sh" },
+  { folder: ".cursor/hooks", file: "lint.sh" }, { folder: ".agents/hooks", file: "notify.sh" },
+  { folder: ".pi/agent/extensions", file: "status.ts", inside: "review/index.ts" }, { folder: ".config/opencode/plugins", file: "notify.js", inside: "guard/index.ts" },
+  { folder: ".claude/commands", file: "release.md", inside: "git/commit.md" }, { folder: ".grok/commands", file: "triage.md", inside: "logs/tail.md" },
+  { folder: ".cursor/commands", file: "explain.md", inside: "docs/outline.md" }, { folder: ".pi/agent/prompts", file: "summarize.md", inside: "issues/label.md" },
+  { folder: ".config/opencode/commands", file: "migrate.md", inside: "db/seed.md" },
+];
+
+function hookAndCommandFolders(t: TestContext) {
+  const { home, homes, snapshot } = agentFolders(t);
+  const at = (file: string) => path.join(home, file);
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+    fs.writeFileSync(at(file), text);
+  };
+  for (const { folder, file, inside } of HOOK_AND_COMMAND_FOLDERS) for (const name of inside ? [file, inside] : [file]) {
+    write(`${folder}/${name}`, name.endsWith(".json") ? JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `npm run ${path.parse(name).name}` }] }] } })
+      : name.endsWith(".md") ? `---\ndescription: Works on ${path.parse(name).name}\n---\n\nName each file you read.\n`
+      : name.endsWith(".sh") ? "#!/bin/sh\nprintf 'done\\n'\n" : "export default () => {};\n");
+  }
+  // What the app and packdeck blind-spots each name, by path from the home folder.
+  const names = (app = snapshot(), agentHomes = homes) => {
+    const { warnings, generatedAt: _, ...findings } = computeBlindSpots(agentHomes, homes.packdeck);
+    return {
+      app, findings,
+      named: app.unopenedFolders.map(({ path: folder, ...rest }) => ({ path: path.relative(home, folder), ...rest })).sort((a, b) => a.path < b.path ? -1 : 1),
+      warned: warnings.map((warning) => [path.relative(home, warning.path ?? ""), warning.message]).sort(),
+    };
+  };
+  return { home, homes, at, write, names };
+}
+
+// What both must say of the given hook and command folders, and of nothing else.
+const isCommands = (folder: string) => /\/(?:commands|prompts)(?:\/|$)/.test(folder);
+const saysOf = (folders: string[]) => ({
+  named: [...folders].sort().map((folder) => ({ path: folder, code: "EACCES", ...(isCommands(folder) ? { commandFolder: true } : { hookFolder: true }) })),
+  warned: [...folders].sort().map((folder) => [folder, `Could not open a ${isCommands(folder) ? "command" : "hook"} folder: EACCES: permission denied`]),
+});
+
+// Intent: a review of the subagent folders above found that a closed folder of hooks or commands, such as ~/.grok/hooks or
+// ~/.claude/commands, left what it holds out of the app and packdeck blind-spots with nothing saying so. Both must name that
+// folder and still show everything else.
+// Bounded check of one rule on the real scans: whichever folders of hooks or commands, or folders inside them, cannot be
+// opened, the app and packdeck blind-spots both name exactly those, one inside another only by the outer, and show
+// everything outside them. Each of the twenty-four folders is tried alone, every two of the seven inner ones, each inner one
+// with the one around it, and all at once.
+test("whichever hook or command folders, or folders inside them, cannot be opened, the app and packdeck blind-spots name exactly those and show everything else", { skip: readsEverything || passesThrough }, (t) => {
+  const { home, at, names } = hookAndCommandFolders(t);
+  const nested = HOOK_AND_COMMAND_FOLDERS.flatMap(({ folder, inside }) => inside ? [[folder, `${folder}/${path.dirname(inside)}`]] : []);
+  const inner = nested.map(([, folder]) => folder);
+  const folders = [...HOOK_AND_COMMAND_FOLDERS.map(({ folder }) => folder), ...inner];
+  const sets = [[], ...folders.map((folder) => [folder]), ...inner.flatMap((one, index) => inner.slice(index + 1).map((two) => [one, two])), ...nested, folders];
+  assert.equal(sets.length, 54);
+  // Each listed file, with the hooks that agents' settings hold outside these folders.
+  const files = [".agents/hooks.json", ".claude/settings.json", ".cursor/hooks.json", ...HOOK_AND_COMMAND_FOLDERS.flatMap(({ folder, file, inside, unlisted }) => unlisted ? [] : [file, ...(inside ? [inside] : [])].map((name) => `${folder}/${name}`))].sort();
+  const others = ({ app, findings }: ReturnType<typeof names>) => ({
+    skills: app.installed.map((item) => item.key), subagents: app.subagents.map((agent) => [agent.id, agent.harnesses]), servers: app.mcpServers.map((server) => [server.name, server.harnesses]), agents: app.agents, findings,
+  });
+  const open = names();
+  assert.deepEqual([open.app.installed.length, open.app.subagents.length, open.app.mcpServers.length], [12, 3, 2]);
+  const agentsOf = new Map([...open.app.hooks, ...open.app.commands].map((item) => [item.id, item.harnesses]));
+
+  for (const shut of sets) {
+    const label = `closed: ${shut.join(", ") || "none"}`;
+    const within = (file: string) => shut.some((folder) => file.startsWith(`${folder}/`));
+    closed(shut.map(at), () => {
+      const now = names();
+      assert.deepEqual({ named: now.named, warned: now.warned }, saysOf(shut.filter((folder) => !within(folder))), label);
+      const listed = [...now.app.hooks, ...now.app.commands];
+      // An OpenCode plugin that is a folder is listed by that folder.
+      assert.deepEqual(listed.map((item) => path.relative(home, item.sourceFile).replace(/\/guard$/, "/guard/index.ts")).sort(), files.filter((file) => !within(file)), `the app's hooks and commands, ${label}`);
+      for (const item of listed) assert.deepEqual(item.harnesses, agentsOf.get(item.id), `the agents ${item.id} is shown for, ${label}`);
+      assert.deepEqual(others(now), others(open), `everything else, ${label}`);
+    });
+  }
+});
+
+test("a hook or command folder is named by its link, inside a closed agent's folder only by that folder, once for two agents that share it, and not when nothing in it is missing", { skip: readsEverything || passesThrough }, (t) => {
+  const { homes, at, write, names } = hookAndCommandFolders(t);
+  const link = (target: string, from: string) => fs.symlinkSync(at(target), at(from));
+  const says = () => { const { named, warned } = names(); return { named, warned }; };
+  write(".pi/agent/extensions/bundle/package.json", JSON.stringify({ name: "bundle", pi: { extensions: ["./dist/pi/main.js"] } }));
+  write(".pi/agent/extensions/bundle/dist/pi/main.js", "export default () => {};\n");
+  write("team/review/index.ts", "export default () => {};\n");
+  write("team/commands/deploy.md", "Deploy the current branch.\n");
+  fs.renameSync(at(".copilot/hooks"), at("team/hooks"));
+  link("team/hooks", ".copilot/hooks");
+  link("team/review", ".pi/agent/extensions/team-review");
+  link("team/review", ".config/opencode/plugins/team-review");
+  // Packdeck lists nothing from any of these, whether or not they can be opened.
+  fs.renameSync(at(".grok/commands"), at("team/grok-commands"));
+  link("team/grok-commands", ".grok/commands");
+  link("team/commands", ".claude/commands/team");
+  link("removed", ".pi/agent/extensions/removed");
+  link(".pi/agent/extensions/itself", ".pi/agent/extensions/itself");
+  for (const file of [".codex/hooks/lib/shared.sh", ".pi/agent/extensions/node_modules/index.ts", ".pi/agent/extensions/.retired/index.ts"]) write(file, "exit 0\n");
+  assert.deepEqual(says(), saysOf([]));
+
+  const linked = [".config/opencode/plugins/team-review", ".copilot/hooks", ".pi/agent/extensions/team-review"];
+  for (const [shut, named] of [
+    [["team/hooks"], [".copilot/hooks"]], [["team/review"], linked.filter((folder) => folder !== ".copilot/hooks")], [["team"], linked],
+    [["team/grok-commands", "team/commands", ".codex/hooks/lib", ".pi/agent/extensions/node_modules", ".pi/agent/extensions/.retired"], []],
+    [[".pi/agent/extensions/bundle/dist/pi"], [".pi/agent/extensions/bundle/dist/pi"]], [[".pi/agent/extensions/bundle/dist"], [".pi/agent/extensions/bundle/dist"]],
+  ]) closed(shut.map(at), () => assert.deepEqual(says(), saysOf(named), `closed: ${shut}`));
+
+  closed([".claude", ".claude/commands", ".claude/hooks"].map(at), () => assert.deepEqual(says(), {
+    named: [{ path: ".claude", code: "EACCES", agentFolder: true }], warned: [[".claude", "Could not open an agent's folder: EACCES: permission denied"]],
+  }));
+  closed([at(".kimi/hooks")], () => {
+    const shared = { ...homes, kimiCode: homes.kimi };
+    const engine = openEngine({ home: homes.packdeck, homes: shared, allowRoots: [homes.userHome!], registerWithCli: false });
+    const { named, warned } = names(createPanelRequests(engine)["packdeck.snapshot"](), shared);
+    assert.deepEqual({ named, warned }, saysOf([".kimi/hooks"]));
+  });
+
+  // Listing and entering a folder are two permissions. Packdeck needs both where it lists a folder, and only the second
+  // where it opens a file by a name it already knows.
+  const opensByName = [".claude/hooks", ".pi/agent/extensions/review", ".config/opencode/plugins/guard"];
+  for (const folder of [...opensByName, ".grok/hooks", ".config/opencode/hooks", ".pi/agent/extensions", ".config/opencode/plugins", ".claude/commands", ".claude/commands/git"]) for (const mode of [0o444, 0o111]) {
+    fs.chmodSync(at(folder), mode);
+    try {
+      assert.deepEqual(says(), saysOf(mode === 0o111 && opensByName.includes(folder) ? [] : [folder]), `${folder} at mode ${mode.toString(8)}`);
+    } finally {
+      fs.chmodSync(at(folder), 0o755);
+    }
+  }
+});
+
 // A person adds another agent by naming its folders in a manifest. A review found that such an agent dropped out of the app
 // while its folder was closed, with nothing naming the folder.
 test("a closed folder that holds what an added agent's manifest names is named, and a folder that is gone is not", { skip: readsEverything || passesThrough }, (t) => {

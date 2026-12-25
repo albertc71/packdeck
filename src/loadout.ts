@@ -7,6 +7,7 @@ import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory } from "./harness-state.ts";
+import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
@@ -1532,6 +1533,11 @@ const withoutPath = (error: Error): string => error.message.split(", ")[0];
 function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions): LoadoutReport {
   const closed = closedAgentFolders(homes);
   const warnings: LoadoutWarning[] = closed.map(({ path: folder, error }) => ({ path: folder, scope: "user", message: `Could not open an agent's folder: ${withoutPath(error)}` }));
+  // Two agents can share a folder, which is named once.
+  const unopened = (what: string) => (folder: string, error: NodeJS.ErrnoException) => {
+    if (insideClosed(closed, folder) || warnings.some((warning) => warning.path === folder)) return;
+    warnings.push({ path: folder, scope: "user", message: `Could not open ${what}: ${withoutPath(error)}` });
+  };
   const readSkillCost = makeSkillCostReader(warnings);
   const paused = new Set(homes.inactiveAgents ?? []);
   const pendingSet = new Set(options.pendingReloads ?? []);
@@ -1568,9 +1574,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
     try {
       installedSkills.push(...rootSkills(root, quarantine, {
         knownName: recordedName(home, root),
-        unopened: (directory, error) => {
-          if (!insideClosed(closed, directory)) warnings.push({ path: directory, scope: "user", message: `Could not open a folder in ${root.id} skills: ${withoutPath(error)}` });
-        },
+        unopened: unopened(`a folder in ${root.id} skills`),
       }));
     } catch (error) {
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
@@ -1579,15 +1583,13 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
   const installedInventory = buildInstalledInventory(homes, home, installedSkills);
   let hooks: ReturnType<typeof scanHooks> = [];
   try {
-    hooks = scanHooks(homes, home);
+    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder") });
   } catch (error) {
     warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
   }
-  const subagents = scanAgents(homes, home, {
-    unopened: (folder, error) => {
-      if (!insideClosed(closed, folder)) warnings.push({ path: folder, scope: "user", message: `Could not open a subagent folder: ${withoutPath(error)}` });
-    },
-  });
+  const subagents = scanAgents(homes, home, { unopened: unopened("a subagent folder") });
+  // The loadout counts no installed command, so this only names the folders of commands that could not be opened.
+  installedCommandFiles(homes, unopened("a command folder"));
 
   const workspace = options.workspaceDir ? scanWorkspaceOverrides(options.workspaceDir, readSkillCost) : null;
   if (workspace) warnings.push(...workspace.warnings);
