@@ -11,12 +11,12 @@ import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
 import { forgetInstalls } from "./agent-installs.ts";
-import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
+import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, pluginRemovedSettingsAccess, preparePluginCopy, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isStrictDescendant } from "./quarantine.ts";
-import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
+import { capture, digest, isSettingsTarget, putBack, putBackSettings, savedCopy, type Saved, type Target } from "./snapshot.ts";
 import { assertCanAdd, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import type { ProfileOutcome } from "./apply.ts";
@@ -1071,10 +1071,12 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       summary: checked.steps.map((step) => step.text),
       targets: saved.map((item, index) => {
         const after = pluginExpectedDigest(item.path);
-        if (!item.journal || item.before === after) return { ...item, after };
+        const beforeAccess = isSettingsTarget(item) && item.before !== "-" && after === "-" ? pluginRemovedSettingsAccess(item.path) : undefined;
+        const withAccess = beforeAccess ? { ...item, after, beforeAccess } : { ...item, after };
+        if (!item.journal || item.before === after) return withAccess;
         const beforeJournal = journalView(savedCopy(path.join(folder, "before"), item, index));
         const afterJournal = journalView(item.path);
-        return { ...item, after, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
+        return { ...withAccess, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
           ...(afterJournal?.digest === after ? { afterJournal: afterJournal.reversible } : {}) };
       }),
       ...(checked.note ? { note: checked.note } : {}),
@@ -1145,19 +1147,23 @@ function pruneSaves(home: string, sets: HistoryEntry[], id: string): void {
 
 // A set that writes plain files of its own, such as one harness skill switch, kept in History like a change set so it has
 // the same Undo, conflict refusal and interrupted-write recovery. The caller holds the library write lock.
-export function applyFileSet(home: string, summary: string, files: string[], write: () => void, now = new Date()): string {
+export function applyFileSet(home: string, summary: string, files: Array<string | Target>, write: () => void, now = new Date()): string {
   const history = readHistory(home);
   const historyPath = path.join(home, HISTORY_FILE);
   const historyText = readText(historyPath);
   const id = newId();
   const folder = saves(home, id);
   try {
-    const saved = capture(files.map((file) => ({ path: file })), path.join(folder, "before"));
+    const saved = capture(files.map((file) => (typeof file === "string" ? { path: file } : file)), path.join(folder, "before"));
     if (historyText !== null) fs.writeFileSync(path.join(folder, "history.json"), historyText);
     withPluginWrites(home, () => {
       write();
       const entry: HistoryEntry = { id, at: now.toISOString(), summary: [summary], touchesSettings: false,
-        targets: saved.map((item) => ({ ...item, after: pluginExpectedDigest(item.path) })) };
+        targets: saved.map((item) => {
+          const after = pluginExpectedDigest(item.path);
+          const beforeAccess = isSettingsTarget(item) && item.before !== "-" && after === "-" ? pluginRemovedSettingsAccess(item.path) : undefined;
+          return beforeAccess ? { ...item, after, beforeAccess } : { ...item, after };
+        }) };
       atomicWrite(historyPath, JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
         if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while this set ran");
       });
@@ -1348,8 +1354,10 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     const copies = path.join(folder, "before");
     // Undo sends no command, so after one that puts settings or plugins back, the next switch asks for every install again.
     if (entry.touchesSettings) forgetInstalls(home);
-    const settings = (item: Saved) => Boolean(item.journal || item.backups || item.consent || item.agentSettings || item.grokCopy);
-    putBack(entry.targets, copies, (item) => !changed(item) || settings(item));
+    const special = (item: Saved) => Boolean(item.journal || item.backups || item.consent || item.agentSettings || item.grokCopy);
+    const isSettings = (item: Saved) => isSettingsTarget(item, home);
+    putBack(entry.targets, copies, (item) => !changed(item) || special(item) || isSettings(item));
+    putBackSettings(entry.targets, copies, (item) => !changed(item) || special(item) || !isSettings(item));
     // The saved generated tree once Undo has checked or rebuilt it: what the plugins it puts back are verified against.
     const verifiedGenerated: { root: string; copy: string }[] = [];
     putBack(entry.targets, copies, (item) => !changed(item) || item.consent !== true, (item, copy) => {
@@ -1440,17 +1448,14 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
         grokBound.set(item.path, { key, custody: live });
       } else grokBound.set(item.path, { key, custody: live });
     }
-    putBack(entry.targets, copies, (item) => !changed(item) || !item.agentSettings, (item, copy, staged) => {
-      const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, item.before === "-" ? "" : fs.readFileSync(copy, "utf8"));
+    putBackSettings(entry.targets, copies, (item) => !changed(item) || !item.agentSettings, (item, copyBytes) => {
+      const checked = host.safeUndoAgentSettings(item.agentSettings!, item.path, copyBytes === undefined ? "" : copyBytes.toString("utf8"));
       if (checked.held.length === 0) return undefined;
       effects.push(...checked.held);
       if (checked.journal) ownership.files[checked.journal.path] = checked.journal;
-      const mode = fs.statSync(item.before === "-" ? item.path : copy).mode;
-      preparePluginCopy(staged, [heldFile(checked.text)]);
-      fs.writeFileSync(staged, checked.text, { flag: "wx", mode });
-      return staged;
-    }, (item, replacement) => {
-      if (item.agentSettings === "antigravity") host.confirmUndoAntigravitySettings(item.path, replacement === undefined ? "" : fs.readFileSync(replacement, "utf8"));
+      return checked.text;
+    }, (item, replacementText) => {
+      if (item.agentSettings === "antigravity") host.confirmUndoAntigravitySettings(item.path, replacementText);
     });
     putBack(entry.targets, copies, (item) => !changed(item) || !(item.journal || item.backups), (item, copy, staged) => {
       if (item.journal) {
@@ -1495,7 +1500,7 @@ export function undoNewest(home: string, host: Host, expected?: string): { id: s
     } else {
       const file = JSON.parse(earlier) as HistoryFile;
       const live = new Map(history.sets.map((saved) => [saved.id, saved]));
-      const replacements = entry.targets.filter((item) => changed(item) && settings(item)).map((item) => ({ ...item, restored: pluginExpectedDigest(item.path) }));
+      const replacements = entry.targets.filter((item) => changed(item) && special(item)).map((item) => ({ ...item, restored: pluginExpectedDigest(item.path) }));
       const usable = file.sets.filter((item) => fs.existsSync(saves(home, item.id))).map((item) => ({
         ...item,
         targets: (live.get(item.id) ?? item).targets.map((target) => {

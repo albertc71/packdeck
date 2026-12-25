@@ -182,6 +182,16 @@ export function pluginExpectedDigest(file: string): string {
   throw new Error(`Packdeck did not track ${file} in this set`);
 }
 
+export function pluginRemovedSettingsAccess(file: string): SettingsAccess | undefined {
+  if (!current) return undefined;
+  const resolved = path.resolve(file);
+  for (let i = current.pending.steps.length - 1; i >= 0; i--) {
+    const step = current.pending.steps[i];
+    if (step.file === resolved && step.settingsAccess !== undefined) return step.settingsAccess;
+  }
+  return undefined;
+}
+
 function save(home: string, pending: Pending): void {
   const file = pendingPath(home);
   checkWriteRoute(file);

@@ -322,6 +322,7 @@ export interface AtomicWriteSettingsOptions {
   createMode?: number;
   restoreAccess?: SettingsAccess;
   expectedAccess?: SettingsAccess;
+  expected?: string;
 }
 
 // Publishes an agent settings file atomically while verifying private staging access before bytes land and keeping
@@ -381,9 +382,53 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
       options.confirm?.();
       options.checkFolder?.();
     }
-    replacePluginPath(file, temporary, { confirm: finalConfirm, ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}) });
+    replacePluginPath(file, temporary, {
+      ...(options.expected !== undefined ? { expected: options.expected } : {}),
+      confirm: finalConfirm,
+      ...(priorStat && priorAccess ? { settingsAccess: priorAccess } : {}),
+    });
     return priorAccess;
   } catch (error) { refuse(error); }
+}
+
+export interface AtomicRemoveSettingsOptions {
+  confirm?: () => void;
+  checkFolder?: () => void;
+  expected?: string;
+}
+
+// Removes a Packdeck-created agent settings file after checking plain-file writability and access rules, passing
+// settingsAccess to replacePluginPath so durable rollback preserves permissions, owner, group, and ACLs.
+export function atomicRemoveSettings(file: string, options: AtomicRemoveSettingsOptions = {}): SettingsAccess {
+  options.checkFolder?.();
+  const inPluginWrite = pluginWriteActive();
+  if (inPluginWrite) checkWriteRoute(file);
+  const initial = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  assertPlainWritableSettingsTarget(file, initial);
+  if (!initial) throw new Error(`${file} disappeared while Packdeck was preparing to remove it`);
+  const access = captureSettingsAccess(file, initial);
+  // Run slow external ACL probe first, then cheap content and stat checks immediately before removal.
+  const finalRemoveGuard = () => {
+    assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
+    verifySettingsAclExternal(file, access);
+    options.confirm?.();
+    options.checkFolder?.();
+    const now = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    verifySettingsFastStat(file, access, initial, now);
+  };
+  if (inPluginWrite) {
+    options.confirm?.();
+    options.checkFolder?.();
+    replacePluginPath(file, undefined, {
+      ...(options.expected !== undefined ? { expected: options.expected } : {}),
+      confirm: finalRemoveGuard,
+      settingsAccess: access,
+    });
+  } else {
+    finalRemoveGuard();
+    fs.rmSync(file, { force: true });
+  }
+  return access;
 }
 
 export async function atomicWriteYielding(file: string, contents: string, confirm: () => void, settle?: () => Promise<void>): Promise<void> {
