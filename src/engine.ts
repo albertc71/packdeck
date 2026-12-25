@@ -65,7 +65,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { couldNotRead, gateFrontMatter, lostWith, packParts, shownEntries, unlistedFolder, unreadFor, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { couldNotRead, gateFrontMatter, lostWith, packParts, shownEntries, unlistedFolder, unreadMayHold, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
@@ -3434,12 +3434,18 @@ export function openEngine(options: EngineOptions) {
           }));
           return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
         });
-        // A manifest or config it could not read is listed too, unless every part picked that the file may hold is shown.
-        const lost = new Set(profileFilter?.members.filter((member) => member.packId === pack.id && !met.has(member) && !listed.has(member.memberId ?? "")).map(({ kind }) => (kind === "mcp" ? "server" : kind)));
-        const unread = unreadFor(read.unreadConfigs, (kind) => isWhole || lost.has(kind)).map((found) => ({
-          ...(found.is === "folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.place } : { kind: "unread" as const, packId: pack.id, file: found.place }),
-          reason: `${lostWith(found)} cannot be shown; Packdeck ${couldNotRead(found)}`,
-        }));
+        // A manifest, config or linked folder it could not read is listed too, unless every part picked that it may hold is shown.
+        const missing = profileFilter?.members.filter((member) => member.packId === pack.id && !met.has(member) && !listed.has(member.memberId ?? "")) ?? [];
+        const unread = read.unreadConfigs
+          .map((found) => ({
+            ...found,
+            kinds: found.kinds.filter((kind) => isWhole || missing.some((member) => (member.kind === "mcp" ? "server" : member.kind) === kind && unreadMayHold(found, kind, pack.id, member.memberId))),
+          }))
+          .filter(({ kinds }) => kinds.length > 0)
+          .map((found) => ({
+            ...(found.is === "folder" || found.is === "part-folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.place } : { kind: "unread" as const, packId: pack.id, file: found.place }),
+            reason: `${lostWith(found)} cannot be shown; Packdeck ${couldNotRead(found)}`,
+          }));
         return [...partRows, ...unsearched, ...unread];
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
