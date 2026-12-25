@@ -79,6 +79,8 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
     const found: { id: string; packId: string; name?: string }[] = m.kind === "hook" ? all.hooks : m.kind === "mcp" ? all.servers : m.kind === "agent" ? all.subagents : all.commands
     return !found.some((item) => named(item.id, item.name ?? "")(m) && (Boolean(m.memberId) || item.packId === m.packId))
   })
+  // Skills gone from an installed folder held whole still keep their names taken until released here.
+  const gone = (state.data?.goneNames ?? []).filter((item) => item.profile === p.name)
   // A whole pack kept only for its manifest brings nothing to list, so the pack itself takes the row that can remove it.
   const bare = p.members.filter((m) => isWholePackMember(m) && packFor(m.packId) && ![all.skills, all.hooks, all.servers, all.subagents, all.commands].some((items) => items.some((item) => item.packId === m.packId)))
   const empty = !p.members.length
@@ -150,6 +152,15 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
             const label = m.memberName ?? m.skillName ?? m.memberId ?? m.packId
             return <ItemRow key={`lost:${index}`} name={m.kind === "command" ? `/${label}` : label} detail={`From ${packFor(m.packId) ? packTitle(packFor(m.packId)!) : m.packId}, no longer in your library`}
               menu={[{ label: `Remove from ${p.name}`, run: remove(m), focusKey: `member-remove:${p.name}:${m.packId}:${m.skillName ?? m.memberId ?? ""}` }]}><Badge variant="warning">Unavailable</Badge></ItemRow>
+          })}
+          {gone.map((item) => {
+            const pack = packFor(item.packId)
+            return (
+              <ItemRow key={`gone:${item.packId}\n${item.name}`} name={item.name} detail={`Gone from ${pack ? packTitle(pack) : item.packId}, name still taken`} menu={[]}>
+                <Badge variant="warning" className="h-6 px-2.5">Name taken</Badge>
+                <Button variant="outline" className={SMALL} disabled={busy} aria-label={`Remove ${item.name} from ${p.name}`} data-focus-key={`member-remove:${p.name}:${item.packId}:${item.name}`} onClick={remove({ packId: item.packId, skillName: item.name })}>Remove</Button>
+              </ItemRow>
+            )
           })}
         </ul>
       )}
