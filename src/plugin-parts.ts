@@ -190,7 +190,7 @@ export function unreadMayHold(found: UnreadConfig, kind: PartKind, packId: strin
   const root = rest.slice(0, split);
   const file = rest.slice(split + 1);
   const target = root === "." ? file : `${root}/${file}`;
-  return found.place === "." || target.startsWith(`${found.place}/`);
+  return found.place === "." || target === found.place || target.startsWith(`${found.place}/`);
 }
 
 function posix(value: string): string {
@@ -1212,6 +1212,7 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
   const parts = new Map<string, TextPart>();
   const failed = new Map<string, UnreadPart>();
   const plainFolders: string[] = [];
+  const deferredFolderLinks: { target: string; error: string }[] = [];
   const errorOf = (file: string) => context.reader.unread.get(path.resolve(context.root, file));
   const noteFolderLink = (target: string, error: string) => {
     const relRoot = posix(path.relative(context.root, target)) || ".";
@@ -1234,7 +1235,7 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
         const linked = context.reader.linkFault(context.root, start);
         if (linked) {
           handledLink = true;
-          if (linkTarget(start) === "dir") noteFolderLink(start, linked);
+          if (linkTarget(start) === "dir") deferredFolderLinks.push({ target: start, error: linked });
           else noteFileLink(path.posix.basename(place), place, linked);
         }
       }
@@ -1248,8 +1249,8 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
         }
         const linked = context.reader.linkFault(context.root, current);
         if (linked) {
-          // A linked default or extra folder that points at a plain folder already read for the same kind takes nothing away.
-          if (!(current === start && plainFolders.some((plain) => leadsTo(current, plain)))) noteFolderLink(current, linked);
+          if (current === start) deferredFolderLinks.push({ target: current, error: linked });
+          else noteFolderLink(current, linked);
           return;
         }
         if (current === start && context.reader.folder(current)) plainFolders.push(current);
@@ -1274,6 +1275,11 @@ function textParts(kind: "command" | "agent", context: RootContext, declared: un
       if (!bytes || parts.has(file)) continue;
       parts.set(file, { kind, packId: context.packId, name, bytes, ...textFile(context, file, bytes, inText, kind) });
     }
+  }
+  // Checked after every place is visited so a linked manifest-declared folder pointing at the plain default folder, or at
+  // a later plain declared folder, is recognized as taking nothing away regardless of declaration order.
+  for (const { target, error } of deferredFolderLinks) {
+    if (!plainFolders.some((plain) => leadsTo(target, plain))) noteFolderLink(target, error);
   }
   unread.push(...failed.values());
   return [...parts.values()];
