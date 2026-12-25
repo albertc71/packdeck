@@ -9,7 +9,21 @@ import { openEngine } from "../src/engine.ts";
 import { scanNativePlugins } from "../src/native-plugins.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
+
+const passesThrough = process.platform === "win32" && "Windows lets a path pass through a folder it may not list";
+
+function closed(folders: string[], check: () => void): void {
+  const inner = [...folders].sort((a, b) => b.length - a.length);
+  const reopen: Array<() => void> = [];
+  try {
+    for (const folder of inner) reopen.unshift(denyRead(folder));
+    check();
+  } finally {
+    for (const open of reopen) open();
+  }
+}
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
 const SECRET = "SK_TEST_SECRET_SENTINEL_9f8e7d6c";
@@ -368,4 +382,409 @@ test("scanNativePlugins handles empty home, IPC parity, and CLI parity without i
   const cliReport = JSON.parse(res.stdout);
   assert.deepEqual(cliReport, ipcReport);
   assert.equal(fs.existsSync(cliLog), false, "native-plugins must never invoke claude, codex, grok, or agy");
+});
+
+// Intent: a report that closing a folder inside a third-party plugin made the Third-party plugins tab drop its parts
+// with no warning. VISION.md: "When a file cannot be read or matched to Packdeck's record, Packdeck leaves it alone
+// and says so." Whichever folders inside a third-party plugin, or the plugin's own folder, cannot be opened,
+// scanNativePlugins must name exactly those folders (outermost only when nested), keep every part outside them, and
+// leave all other plugins and files on disk unchanged.
+// Bounded check of that rule on the real scanNativePlugins code: all 64 subsets of the 6 core folders
+// (.claude-plugin, skills, skills/tidy, agents, commands, hooks) plus 20 single, nested, root and all-closed states
+// covering all 14 inspectable folders inside the plugin (84 states in total).
+test("bounded check: whichever folders inside a third-party plugin, or its root, cannot be opened, scanNativePlugins names exactly those and keeps everything outside them", { skip: readsEverything || passesThrough }, (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const pluginRoot = path.join(homes.claude, "plugins", "cache", "tools", "review-tools", "1.0.0");
+  const siblingRoot = path.join(homes.claude, "plugins", "cache", "tools", "keep-open", "1.0.0");
+
+  writeJson(path.join(pluginRoot, ".claude-plugin", "plugin.json"), {
+    name: "review-tools",
+    version: "1.0.0",
+    description: "Checks pull requests",
+    skills: ["./extra/nested"],
+    hooks: "./custom-hooks/hooks.json",
+    mcpServers: "./custom-mcp/mcp.json",
+  });
+  writeText(path.join(pluginRoot, "skills", "tidy", "SKILL.md"), "---\nname: tidy\n---\n");
+  writeText(path.join(pluginRoot, "skills", "lint", "SKILL.md"), "---\nname: lint\n---\n");
+  writeText(path.join(pluginRoot, "extra", "nested", "deep-skill", "SKILL.md"), "---\nname: deep-skill\n---\n");
+  writeText(path.join(pluginRoot, "agents", "reader.md"), "# Reader\n");
+  writeText(path.join(pluginRoot, "agent", "helper.md"), "# Helper\n");
+  writeText(path.join(pluginRoot, "commands", "check.md"), "# Check\n");
+  writeJson(path.join(pluginRoot, "hooks", "hooks.json"), {
+    hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: `echo ${SECRET}` }] }] },
+  });
+  writeJson(path.join(pluginRoot, "custom-hooks", "hooks.json"), {
+    hooks: { Stop: [{ hooks: [{ type: "command", command: "echo done" }] }] },
+  });
+  writeJson(path.join(pluginRoot, ".mcp.json"), {
+    mcpServers: { "base-mcp": { command: "node", env: { TOKEN: SECRET } } },
+  });
+  writeJson(path.join(pluginRoot, "custom-mcp", "mcp.json"), {
+    mcpServers: { "extra-mcp": { command: "node", env: { TOKEN: SECRET } } },
+  });
+  for (const [dir, file] of [
+    ["rules", "style.md"],
+    ["output-styles", "brief.md"],
+    ["themes", "calm.json"],
+    ["workflows", "release.yml"],
+    ["monitors", "watch.json"],
+  ]) {
+    writeText(path.join(pluginRoot, dir, file), "content\n");
+  }
+
+  writeJson(path.join(siblingRoot, ".claude-plugin", "plugin.json"), { name: "keep-open", version: "1.0.0" });
+  writeText(path.join(siblingRoot, "skills", "always-here", "SKILL.md"), "---\nname: always-here\n---\n");
+
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), {
+    version: 2,
+    plugins: {
+      "review-tools@tools": [{ scope: "user", installPath: pluginRoot, version: "1.0.0" }],
+      "keep-open@tools": [{ scope: "user", installPath: siblingRoot, version: "1.0.0" }],
+    },
+  });
+  writeJson(path.join(homes.claude, "settings.json"), {
+    enabledPlugins: { "review-tools@tools": true, "keep-open@tools": true },
+  });
+
+  const baselineReport = scanNativePlugins(homes, homes.packdeck);
+  const baselineSibling = baselineReport.plugins.find((p) => p.id === "claude:keep-open@tools");
+  assert.ok(baselineSibling);
+
+  const coreFolders = [".claude-plugin", "skills", "skills/tidy", "agents", "commands", "hooks"] as const;
+  const extraStates: string[][] = [
+    ["agent"],
+    ["extra"],
+    ["extra/nested"],
+    ["extra", "extra/nested"],
+    ["custom-hooks"],
+    ["custom-mcp"],
+    ["rules"],
+    ["output-styles"],
+    ["themes"],
+    ["workflows"],
+    ["monitors"],
+    ["."],
+    [".", "commands"],
+    [".", "skills"],
+    [".", "hooks"],
+    [".", ".claude-plugin"],
+    ["skills", "skills/tidy", "commands", "hooks"],
+    [".claude-plugin", "extra", "custom-hooks", "custom-mcp"],
+    ["rules", "output-styles", "themes", "workflows", "monitors"],
+    [".", ".claude-plugin", "skills", "skills/tidy", "extra", "extra/nested", "agents", "agent", "commands", "hooks", "custom-hooks", "custom-mcp", "rules", "output-styles", "themes", "workflows", "monitors"],
+  ];
+
+  const states: string[][] = [];
+  for (let mask = 0; mask < (1 << coreFolders.length); mask += 1) {
+    states.push(coreFolders.filter((_, idx) => (mask & (1 << idx)) !== 0));
+  }
+  states.push(...extraStates);
+  assert.equal(states.length, 84);
+
+  for (const shut of states) {
+    const label = `closed: ${shut.join(", ") || "none"}`;
+    const isShut = (rel: string) => shut.includes(".") || shut.some((folder) => rel === folder || rel.startsWith(`${folder}/`));
+    const manifestClosed = isShut(".claude-plugin");
+    // Manifest-referenced folders are only discovered when .claude-plugin/plugin.json could be read.
+    const reachableShut = shut.filter((folder) => {
+      if (folder === ".") return true;
+      if (manifestClosed && (folder === "extra" || folder === "extra/nested" || folder === "custom-hooks" || folder === "custom-mcp")) return false;
+      return true;
+    });
+    const expectedFolders = reachableShut
+      .filter((folder) => {
+        if (folder === ".") return true;
+        if (reachableShut.includes(".")) return false;
+        return !reachableShut.some((other) => other !== "." && other !== folder && folder.startsWith(`${other}/`));
+      })
+      .sort((a, b) => a.localeCompare(b));
+
+    const expectedSkills = [
+      ...(isShut("skills/tidy") ? [] : ["tidy"]),
+      ...(isShut("skills") ? [] : ["lint"]),
+      ...(manifestClosed || isShut("extra/nested") ? [] : ["deep-skill"]),
+    ].sort((a, b) => a.localeCompare(b));
+    const expectedAgents = [
+      ...(isShut("agents") ? [] : ["reader"]),
+      ...(isShut("agent") ? [] : ["helper"]),
+    ].sort((a, b) => a.localeCompare(b));
+    const expectedCommands = isShut("commands") ? [] : ["check"];
+    const expectedHookEvents = [
+      ...(isShut("hooks") ? [] : ["PreToolUse"]),
+      ...(manifestClosed || isShut("custom-hooks") ? [] : ["Stop"]),
+    ].sort((a, b) => a.localeCompare(b));
+    const expectedMcp = [
+      ...(isShut(".") ? [] : ["base-mcp"]),
+      ...(manifestClosed || isShut("custom-mcp") ? [] : ["extra-mcp"]),
+    ].sort((a, b) => a.localeCompare(b));
+    const expectedOther = [
+      ...(isShut("monitors") ? [] : [{ kind: "monitors", count: 1 }]),
+      ...(isShut("output-styles") ? [] : [{ kind: "output-styles", count: 1 }]),
+      ...(isShut("rules") ? [] : [{ kind: "rules", count: 1 }]),
+      ...(isShut("themes") ? [] : [{ kind: "themes", count: 1 }]),
+      ...(isShut("workflows") ? [] : [{ kind: "workflows", count: 1 }]),
+    ];
+
+    closed(shut.map((rel) => (rel === "." ? pluginRoot : path.join(pluginRoot, ...rel.split("/")))), () => {
+      const report = scanNativePlugins(homes, homes.packdeck);
+      assert.equal(JSON.stringify(report).includes(SECRET), false, `no secret leaked, ${label}`);
+      const plugin = report.plugins.find((p) => p.id === "claude:review-tools@tools");
+      assert.ok(plugin, label);
+      assert.deepEqual(
+        plugin.unopenedFolders ?? [],
+        expectedFolders.map((folder) => ({
+          folder,
+          path: folder === "." ? pluginRoot : path.join(pluginRoot, ...folder.split("/")),
+          code: "EACCES",
+        })),
+        `unopenedFolders, ${label}`,
+      );
+      assert.deepEqual(
+        plugin.warnings,
+        expectedFolders.map((folder) =>
+          folder === "."
+            ? "Could not open plugin folder (permission denied, EACCES); anything inside it is missing here"
+            : `Could not open ${folder}/ (permission denied, EACCES); anything inside it is missing here`,
+        ),
+        `warnings, ${label}`,
+      );
+      assert.equal(report.summary.warnings, expectedFolders.length, `summary.warnings, ${label}`);
+      assert.deepEqual(plugin.parts.skills, expectedSkills, `skills, ${label}`);
+      assert.deepEqual(plugin.parts.agents, expectedAgents, `agents, ${label}`);
+      assert.deepEqual(plugin.parts.commands, expectedCommands, `commands, ${label}`);
+      assert.deepEqual(plugin.parts.hooks, { count: expectedHookEvents.length, events: expectedHookEvents }, `hooks, ${label}`);
+      assert.deepEqual(plugin.parts.mcpServers, expectedMcp, `mcpServers, ${label}`);
+      assert.deepEqual(plugin.parts.other, expectedOther, `other, ${label}`);
+      assert.deepEqual(report.plugins.find((p) => p.id === "claude:keep-open@tools"), baselineSibling, `sibling unchanged, ${label}`);
+    });
+  }
+});
+
+// Intent: closed plugin folders must be named across all four agents (including Claude skills-dir and Codex
+// direct/versioned cache), permission modes (0o000, 0o444, 0o111), internal vs escaping symlinks, and CLI/IPC parity.
+test("closed plugin folders are named across all four agents, permission modes, symlinks, and CLI/IPC parity", { skip: readsEverything || passesThrough }, (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+
+  // Claude installed_plugins.json plugin + behind-closed-parent plugin + skills-dir plugin
+  const claudeMain = path.join(homes.claude, "plugins", "cache", "acme", "main-tool", "1.0.0");
+  writeJson(path.join(claudeMain, ".claude-plugin", "plugin.json"), { name: "main-tool", version: "1.0.0", skills: ["./skills/tidy"] });
+  writeText(path.join(claudeMain, "skills", "tidy", "SKILL.md"), "---\nname: tidy\n---\n");
+  writeText(path.join(claudeMain, "skills", ".hidden", "SKILL.md"), "---\nname: hidden\n---\n");
+  writeText(path.join(claudeMain, "agents", "reader.md"), "# Reader\n");
+  writeText(path.join(claudeMain, "commands", "check.md"), "# Check\n");
+  writeText(path.join(claudeMain, "commands", "notes", "readme.txt"), "not a command\n");
+  writeText(path.join(claudeMain, "rules", "style.md"), "# Style\n");
+  writeJson(path.join(claudeMain, "hooks", "hooks.json"), { hooks: { PreToolUse: [{ hooks: [{ type: "command", command: "echo ok" }] }] } });
+
+  const privateParent = path.join(root, "private-plugins");
+  const claudeBehind = path.join(privateParent, "behind-tool");
+  writeJson(path.join(claudeBehind, "plugin.json"), { name: "behind-tool" });
+
+  const skillsDirPlugin = path.join(homes.claude, "skills", "gamma-pack");
+  writeJson(path.join(skillsDirPlugin, ".claude-plugin", "plugin.json"), { name: "gamma-pack", version: "1.0.0" });
+  writeText(path.join(skillsDirPlugin, "commands", "run.md"), "# Run\n");
+
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), {
+    version: 2,
+    plugins: {
+      "main-tool@acme": [{ scope: "user", installPath: claudeMain, version: "1.0.0" }],
+      "behind-tool@acme": [{ scope: "user", installPath: claudeBehind, version: "1.0.0" }],
+    },
+  });
+  writeJson(path.join(homes.claude, "settings.json"), {
+    enabledPlugins: { "main-tool@acme": true, "behind-tool@acme": true },
+  });
+
+  // Codex versioned plugin + direct-layout plugin
+  const codexVersionedParent = path.join(homes.codex, "plugins", "cache", "mkt", "cx-ver");
+  const codexVersioned = path.join(codexVersionedParent, "1.0.0");
+  writeJson(path.join(codexVersioned, ".codex-plugin", "plugin.json"), { name: "cx-ver", version: "1.0.0" });
+  writeText(path.join(codexVersioned, "commands", "plan.md"), "# Plan\n");
+
+  const codexDirect = path.join(homes.codex, "plugins", "cache", "mkt", "cx-direct");
+  writeJson(path.join(codexDirect, ".codex-plugin", "plugin.json"), { name: "cx-direct", version: "1.0.0" });
+  writeText(path.join(codexDirect, "skills", "direct-skill", "SKILL.md"), "---\nname: direct-skill\n---\n");
+
+  writeText(path.join(homes.codex, "config.toml"), '[plugins."cx-ver@mkt"]\nenabled = true\n[plugins."cx-direct@mkt"]\nenabled = true\n');
+
+  // Grok Build plugin with internal + escaping symlinks + broken internal link + loop
+  const outsideVault = path.join(root, "outside-vault");
+  writeText(path.join(outsideVault, "secret-skill", "SKILL.md"), `---\nname: secret\n---\n${SECRET}\n`);
+  const grokPlugin = path.join(homes.grok, "plugins", "grok-sym");
+  writeJson(path.join(grokPlugin, ".grok-plugin", "plugin.json"), { name: "grok-sym", version: "1.0.0" });
+  writeText(path.join(grokPlugin, "shared", "local-skill", "SKILL.md"), "---\nname: local-skill\n---\n");
+  writeText(path.join(grokPlugin, "agents", "triager.md"), "# Triager\n");
+  fs.mkdirSync(path.join(grokPlugin, "skills"), { recursive: true });
+  fs.symlinkSync(path.join(outsideVault, "secret-skill"), path.join(grokPlugin, "skills", "escape"), "dir");
+  fs.symlinkSync(path.join("..", "shared", "local-skill"), path.join(grokPlugin, "skills", "linked"), "dir");
+  fs.symlinkSync(path.join("..", "missing-inside"), path.join(grokPlugin, "skills", "broken"), "dir");
+  fs.symlinkSync(path.join(grokPlugin, "skills", "self-loop"), path.join(grokPlugin, "skills", "self-loop"), "dir");
+  writeText(path.join(homes.grok, "config.toml"), '[plugins]\nenabled = ["grok-sym"]\n');
+
+  // Antigravity plugin with script-only hooks/ and direct-SKILL.md skills/
+  const agyPlugin = path.join(homes.gemini, "plugins", "agy-scripts");
+  writeJson(path.join(agyPlugin, "plugin.json"), { name: "agy-scripts", version: "2.0.0" });
+  writeText(path.join(agyPlugin, "hooks", "notify.sh"), "#!/bin/sh\necho ok\n");
+  writeText(path.join(agyPlugin, "skills", "SKILL.md"), "---\nname: direct-agy\n---\n");
+  writeJson(path.join(homes.gemini, "config.json"), { plugins: { "agy-scripts": { enabled: true } } });
+
+  // 1. Permission-bit precision on main-tool & agy-scripts: 0o444 vs 0o111
+  const modeCases: Array<[folder: string, pluginId: string, mode: number, expectedFolder: string | null]> = [
+    [path.join(claudeMain, "agents"), "claude:main-tool@acme", 0o444, "agents"],
+    [path.join(claudeMain, "agents"), "claude:main-tool@acme", 0o111, "agents"],
+    [path.join(claudeMain, "commands"), "claude:main-tool@acme", 0o444, "commands"],
+    [path.join(claudeMain, "commands"), "claude:main-tool@acme", 0o111, "commands"],
+    [path.join(claudeMain, "rules"), "claude:main-tool@acme", 0o444, "rules"],
+    [path.join(claudeMain, "rules"), "claude:main-tool@acme", 0o111, "rules"],
+    [path.join(claudeMain, "skills", "tidy"), "claude:main-tool@acme", 0o444, "skills/tidy"],
+    [path.join(claudeMain, "skills", "tidy"), "claude:main-tool@acme", 0o111, null],
+    [path.join(claudeMain, "hooks"), "claude:main-tool@acme", 0o444, "hooks"],
+    [path.join(claudeMain, "hooks"), "claude:main-tool@acme", 0o111, null],
+    [claudeMain, "claude:main-tool@acme", 0o444, "."],
+    [claudeMain, "claude:main-tool@acme", 0o111, null],
+    [path.join(agyPlugin, "hooks"), "antigravity:agy-scripts", 0o111, "hooks"],
+    [path.join(agyPlugin, "hooks"), "antigravity:agy-scripts", 0o444, "hooks"],
+    [path.join(agyPlugin, "skills"), "antigravity:agy-scripts", 0o444, "skills"],
+    [path.join(agyPlugin, "skills"), "antigravity:agy-scripts", 0o111, null],
+    [codexVersionedParent, "codex:cx-ver@mkt", 0o444, "."],
+    [codexVersionedParent, "codex:cx-ver@mkt", 0o111, "."],
+    // Hidden/ignored folders inside skills/ or commands/ never produce false warnings
+    [path.join(claudeMain, "skills", ".hidden"), "claude:main-tool@acme", 0, null],
+    [path.join(claudeMain, "commands", "notes"), "claude:main-tool@acme", 0, null],
+  ];
+  for (const [folder, pluginId, mode, expectedFolder] of modeCases) {
+    fs.chmodSync(folder, mode);
+    try {
+      const report = scanNativePlugins(homes, homes.packdeck);
+      const plugin = report.plugins.find((p) => p.id === pluginId);
+      assert.ok(plugin, `${pluginId} at ${folder} (${mode.toString(8)})`);
+      assert.deepEqual(
+        (plugin.unopenedFolders ?? []).map((u) => u.folder),
+        expectedFolder ? [expectedFolder] : [],
+        `${pluginId} ${folder} at ${mode.toString(8)}`,
+      );
+      assert.equal(
+        plugin.warnings.some((w) => /symlink outside/i.test(w)),
+        false,
+        `no bogus symlink warning for ${folder} at ${mode.toString(8)}: ${JSON.stringify(plugin.warnings)}`,
+      );
+    } finally {
+      fs.chmodSync(folder, 0o755);
+    }
+  }
+
+  // When an outer skills folder is unlistable (0o111) and an inner manifest-declared folder inside it is closed (0o000),
+  // both lookups fail independently and finalize() must still report only the outer folder.
+  fs.chmodSync(path.join(claudeMain, "skills", "tidy"), 0);
+  fs.chmodSync(path.join(claudeMain, "skills"), 0o111);
+  try {
+    const report = scanNativePlugins(homes, homes.packdeck);
+    const plugin = report.plugins.find((p) => p.id === "claude:main-tool@acme");
+    assert.deepEqual(plugin?.unopenedFolders?.map((u) => u.folder), ["skills"]);
+  } finally {
+    fs.chmodSync(path.join(claudeMain, "skills"), 0o755);
+    fs.chmodSync(path.join(claudeMain, "skills", "tidy"), 0o755);
+  }
+
+  // 2. Closed parent above installPath, skills-dir closed .claude-plugin, Codex direct closed .codex-plugin,
+  // escaping symlink into closed outside dir vs internal symlink into closed inside dir, and CLI/IPC parity.
+  closed(
+    [
+      privateParent,
+      path.join(skillsDirPlugin, ".claude-plugin"),
+      path.join(codexDirect, ".codex-plugin"),
+      outsideVault,
+      path.join(grokPlugin, "shared"),
+      path.join(claudeMain, "commands"),
+    ],
+    () => {
+      const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+      const ipcReport = createPanelRequests(engine)["packdeck.nativePlugins.list"]();
+      const cliJson = spawnSync(process.execPath, ["--experimental-strip-types", bin, "native-plugins", "--json"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: root,
+          PACKDECK_HOME: homes.packdeck,
+          PACKDECK_CLAUDE_HOME: homes.claude,
+          PACKDECK_CODEX_HOME: homes.codex,
+          PACKDECK_GROK_HOME: homes.grok,
+          PACKDECK_GEMINI_HOME: homes.gemini,
+          PACKDECK_REGISTER_CLI: "0",
+        },
+      });
+      assert.equal(cliJson.status, 0, cliJson.stderr);
+      assert.deepEqual(JSON.parse(cliJson.stdout), ipcReport);
+      assert.equal(cliJson.stdout.includes("outside-vault"), false, "closed outside folder never leaked");
+      assert.equal(cliJson.stdout.includes(SECRET), false, "secrets never leaked");
+
+      const behind = ipcReport.plugins.find((p) => p.id === "claude:behind-tool@acme");
+      assert.ok(behind);
+      assert.equal(behind.warnings.some((w) => /does not exist/i.test(w)), false);
+      assert.ok(behind.warnings.some((w) => w.includes(claudeBehind) && /EACCES/.test(w)));
+
+      const gamma = ipcReport.plugins.find((p) => p.id === "claude:gamma-pack@skills-dir");
+      assert.ok(gamma, "skills-dir plugin with closed .claude-plugin still listed");
+      assert.deepEqual(gamma.parts.commands, ["run"]);
+      assert.deepEqual(gamma.unopenedFolders?.map((u) => u.folder), [".claude-plugin"]);
+
+      const cxDirect = ipcReport.plugins.find((p) => p.id === "codex:cx-direct@mkt");
+      assert.ok(cxDirect, "Codex direct plugin with closed .codex-plugin keeps direct layout");
+      assert.deepEqual(cxDirect.parts.skills, ["direct-skill"]);
+      assert.deepEqual(cxDirect.unopenedFolders?.map((u) => u.folder), [".codex-plugin"]);
+
+      const grokSym = ipcReport.plugins.find((p) => p.id === "grok:grok-sym");
+      assert.ok(grokSym);
+      assert.ok(grokSym.warnings.some((w) => /Skipped skill symlink outside plugin root: escape/.test(w)));
+      assert.equal(grokSym.warnings.some((w) => /symlink outside plugin root: linked/.test(w)), false);
+      assert.deepEqual(grokSym.unopenedFolders?.map((u) => u.folder), ["shared"]);
+
+      const cliText = spawnSync(process.execPath, ["--experimental-strip-types", bin, "native-plugins"], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          HOME: root,
+          PACKDECK_HOME: homes.packdeck,
+          PACKDECK_CLAUDE_HOME: homes.claude,
+          PACKDECK_CODEX_HOME: homes.codex,
+          PACKDECK_GROK_HOME: homes.grok,
+          PACKDECK_GEMINI_HOME: homes.gemini,
+          PACKDECK_REGISTER_CLI: "0",
+        },
+      });
+      assert.equal(cliText.status, 0, cliText.stderr);
+      assert.match(cliText.stdout, /warning: Could not open commands\/ \(permission denied, EACCES\)/);
+      assert.match(cliText.stdout, /warning: Could not open shared\/ \(permission denied, EACCES\)/);
+    },
+  );
+});
+
+// Cross-platform listing check (runs on Windows too where denyRead denies Read Data on directories).
+test("closing a plugin's commands folder names it in warnings and unopenedFolders without losing other parts", { skip: readsEverything }, (t) => {
+  const root = makeTemp(t);
+  const homes = defaultHomes(root);
+  const pluginRoot = path.join(homes.claude, "plugins", "cache", "tools", "review-tools", "1.0.0");
+  writeJson(path.join(pluginRoot, ".claude-plugin", "plugin.json"), { name: "review-tools", version: "1.0.0" });
+  writeText(path.join(pluginRoot, "commands", "check.md"), "# Check\n");
+  writeText(path.join(pluginRoot, "agents", "reader.md"), "# Reader\n");
+  writeJson(path.join(homes.claude, "plugins", "installed_plugins.json"), {
+    version: 2,
+    plugins: { "review-tools@tools": [{ scope: "user", installPath: pluginRoot, version: "1.0.0" }] },
+  });
+  writeJson(path.join(homes.claude, "settings.json"), { enabledPlugins: { "review-tools@tools": true } });
+
+  closed([path.join(pluginRoot, "commands")], () => {
+    const report = scanNativePlugins(homes, homes.packdeck);
+    const plugin = report.plugins.find((p) => p.id === "claude:review-tools@tools");
+    assert.ok(plugin);
+    assert.deepEqual(plugin.parts.commands, []);
+    assert.deepEqual(plugin.parts.agents, ["reader"]);
+    assert.equal(plugin.unopenedFolders?.length, 1);
+    assert.equal(plugin.unopenedFolders?.[0]?.folder, "commands");
+    assert.match(plugin.unopenedFolders?.[0]?.code ?? "", /^(EACCES|EPERM)$/);
+    assert.ok(plugin.warnings.some((w) => w.includes("commands/") && /permission denied/.test(w)));
+  });
 });
