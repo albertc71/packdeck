@@ -172,10 +172,12 @@ function marketplaceRoot(url: URL): { owner: string; repo: string; filePath: str
   if (url.hostname === "github.com" && parts[2] === "blob" && parts.length > 4) [owner, repo, rest] = [parts[0], parts[1], parts.slice(3)];
   else if (url.hostname === "raw.githubusercontent.com" && parts.length > 3) [owner, repo, rest] = [parts[0], parts[1], parts.slice(2)];
   else return null;
-  // The marketplace file sits in .claude-plugin/ or .agents/plugins/ under the marketplace root.
-  const tail = rest.slice(-3).join("/");
-  const dropped = tail === ".agents/plugins/marketplace.json" ? 3 : rest.at(-2) === ".claude-plugin" ? 2 : 1;
-  return { owner, repo, filePath: rest.join("/"), fileDepth: dropped };
+  // Agent-specific catalog directories hold metadata; relative entries are rooted outside them.
+  const directory = rest.at(-2);
+  const fileDepth = rest.slice(-3).join("/") === ".agents/plugins/marketplace.json" ? 3
+    : directory === ".claude-plugin" || directory === ".grok-plugin" ? 2
+    : 1;
+  return { owner, repo, filePath: rest.join("/"), fileDepth };
 }
 
 // The repository holding a GitHub marketplace file, to fetch at the file's revision; the entry
