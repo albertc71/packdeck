@@ -4,7 +4,7 @@ import path from "node:path";
 import { scanAgents } from "./agents.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, HOOK_ROOTS, isInterpreterName, normalizeHookEvent } from "./dedupe.ts";
+import { AGENT_ROOTS, comparableMatcher, HOOK_ROOTS, isInterpreterName, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, profileCopiesHeldOff, type SettingsReader } from "./harness-state.ts";
@@ -13,7 +13,7 @@ import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders
 import { harnessReports } from "./harnesses.ts";
 import { parseJsonOrJsonc, scanHooks } from "./hooks.ts";
 import { packFilesRoot, reachedThroughLink } from "./paths.ts";
-import { commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
+import { antigravityHookGrouped, antigravityMatcher, commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
 import type { HarnessId, Homes, PackRecord, Profile, SkillRecord } from "./types.ts";
@@ -809,7 +809,7 @@ function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; 
 
 function hookIdentityKey(event: string, matcher: string | undefined, kind: string, target: string): string {
   const normEvent = normalizeHookEvent(event || "hook");
-  const normMatcher = (matcher ?? "").trim().toLowerCase();
+  const normMatcher = comparableMatcher(matcher ?? "");
   const normTarget = target.trim().replace(/\s+/g, " ").toLowerCase();
   return `hook:${normEvent}:${normMatcher}:${kind}:${normTarget}`;
 }
@@ -1470,6 +1470,16 @@ function execPartToMcpEntry(
   };
 }
 
+// Packdeck writes Antigravity's grouped tool events under Antigravity's own tool names and its lifecycle events
+// (SessionStart, Stop) as bare entries without a matcher, matching src/apply.ts and src/dedupe.ts.
+function hookMatcherForHarness(hookPart: ExecPart, harness: HarnessId): string | undefined {
+  if (harness !== "antigravity") return hookPart.matcher;
+  if (!antigravityHookGrouped(hookPart.event)) return undefined;
+  const translated = antigravityMatcher(hookPart.matcher);
+  if (translated === null) return hookPart.matcher;
+  return translated || undefined;
+}
+
 function execPartToHookEntry(
   hookPart: ExecPart,
   harness: HarnessId,
@@ -1481,10 +1491,11 @@ function execPartToHookEntry(
   const isApproved = approvedNow(approvals, hookPart);
   const isRefused = hookPart.refused !== null;
   const kind = hookPart.host ? "http" : "command";
+  const matcher = hookMatcherForHarness(hookPart, harness);
   const display = safeHookDisplay({
     kind,
     event: hookPart.event ?? "Hook",
-    matcher: hookPart.matcher,
+    matcher,
     command: hookPart.host ? undefined : hookPart.command,
     url: hookPart.host ? `https://${hookPart.host}` : undefined,
     host: hookPart.host,
@@ -1493,7 +1504,7 @@ function execPartToHookEntry(
   const target = hookPart.host ?? hookPart.command;
   return {
     id: `${profileName ? `profile:${profileName}` : `lib:${packId}`}:hook:${harness}:${hookPart.id}`,
-    identityKey: hookIdentityKey(hookPart.event ?? "Hook", hookPart.matcher, kind, target),
+    identityKey: hookIdentityKey(hookPart.event ?? "Hook", matcher, kind, target),
     kind: "hook",
     name: display.name,
     scope: "profile",
@@ -1508,7 +1519,7 @@ function execPartToHookEntry(
         ? { ineligibleResolution: "needs-approval" as const, statusDetail: "Needs exact-byte approval before loading" }
         : {}),
     event: hookPart.event,
-    ...(hookPart.matcher ? { matcher: hookPart.matcher } : {}),
+    ...(matcher ? { matcher } : {}),
     commandSummary: display.summary,
     ...(profileName ? { profileName } : {}),
     packId,
