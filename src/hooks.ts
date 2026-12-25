@@ -20,6 +20,7 @@ import { closedBy, folderEntries, outermostClosed, reportClosedEntry } from "./c
 import {
   canonicalHookIdentity,
   comparableMatcher,
+  hookClashName,
   isGrokHookDisabled,
   isInterpreterName,
   loadedPlugins,
@@ -1655,6 +1656,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[]): { 
           rawEvent: hook.event,
           matcher,
           ...(command !== undefined ? { command } : {}),
+          clashName: hookClashName(hook),
           ...(hook.launch || argv.length > 0 ? { argv } : {}),
           ...(url !== undefined ? { url, host: hook.host } : {}),
           sourceFile: path.join(parts.root, hook.config),
