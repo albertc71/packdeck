@@ -1163,8 +1163,9 @@ function restorePackFiles(
     });
     // Staging copied the whole source, whichever folders were named, so a skill they only left out is still there and one
     // the source lost is not. Reading the recorded folders, not every skill, also shows that naming them brings it back.
+    // A folder that became a link in the source is not read, since it can lead outside the staged copy.
     const sourcePairs = leftOut.length === 0 ? [] : pairsIn(readNamedSkillFolders(fromFiles, existing.id, existing.author,
-      foldersFor(toName(leftOut), candidate.sourceSubpath || null).filter((folder) => fs.existsSync(insidePack(fromFiles, folder)))));
+      foldersFor(toName(leftOut), candidate.sourceSubpath || null).filter((folder) => routeLeaf(insidePack(fromFiles, folder), fromFiles)?.isDirectory())));
     assertRestoredSkills(home, existing, [...candidatePairs, ...sourcePairs], fromFiles);
     if (leftOut.length > 0) {
       const skills = [...new Set(leftOut.map((skill) => `${skill.name} in ${packRelative(root, skill.directory)}`))].join(", ");

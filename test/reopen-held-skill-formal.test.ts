@@ -259,6 +259,24 @@ test("putting a pack's lost files back with --skills keeps the held skill, and i
   }
 });
 
+// README Adding packs: a pack's folders are plain folders. Following a recorded folder that became a link in the source
+// would read outside the staged copy and blame --skills for a skill found there.
+test("a restore refused over --skills says the source lost a skill whose recorded folder became a link", (t) => {
+  for (const target of ["elsewhere", path.join("team-pack", "set-b")]) {
+    const { root, engine, source, record, filesRoot } = setup(t, GRAPHQL);
+    if (!canLinkFiles(t, root)) return;
+    engine.add(source, ["set-a"]);
+    const before = fs.readFileSync(record, "utf8");
+    fs.rmSync(filesRoot, { recursive: true });
+    fs.renameSync(path.join(source, "set-a"), path.join(root, "elsewhere"));
+    fs.symlinkSync(path.join(root, target), path.join(source, "set-a"), "dir");
+    assert.throws(() => engine.add(source, ["set-b"]),
+      refusal("team-pack cannot be restored because the source no longer has api-design in its recorded folder; Packdeck left the library copy alone"), target);
+    assert.equal(fs.readFileSync(record, "utf8"), before);
+    assert.equal(fs.existsSync(filesRoot), false);
+  }
+});
+
 test("refusals for a GitHub subfolder pack name folders relative to its subfolder", (t) => {
   const root = scratchFolder(t, "packdeck-reopen-subpath-");
   const repo = path.join(root, "repo");
@@ -430,7 +448,8 @@ for (const { mode, label, second, scriptB } of MODES) for (const lost of [false,
 // exactly when its recorded folder there no longer holds it. Otherwise it names every recorded skill the named folders
 // leave out, and naming exactly the folders it gives puts back every skill the record lists.
 // Bounded check: every start and every new ordered choice of one or two of the six folders, with a whole source and with
-// each set of the pack's three skill folders deleted from it.
+// each set of the pack's three skill folders deleted from it, for a pack no profile holds. Where a profile holds a name
+// that the record has in two different copies, the held-skill rule above still refuses the folders this refusal gives.
 const SKILL_NAMES: Record<string, string> = {
   "set-a/api-design": "api-design",
   "set-b/api-design": "api-design",
