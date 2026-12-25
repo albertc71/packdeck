@@ -17,7 +17,7 @@ import path from "node:path";
 import { text as readAll } from "node:stream/consumers";
 import test, { type TestContext } from "node:test";
 import { resolveMcpConfigScope } from "../desktop/src/panel/mcp-guidance.ts";
-import type { Approval } from "../src/approvals.ts";
+import { saveApprovals, type Approval } from "../src/approvals.ts";
 import { formatLoadoutText } from "../src/loadout.ts";
 import { claudeJsonPath } from "../src/mcp.ts";
 import type { StashedHookEntry } from "../src/types.ts";
@@ -193,6 +193,8 @@ for (const { name, field, damaged, readable } of both) {
     for (const [what, text, error] of damaged) {
       fs.writeFileSync(file, text);
       assert.throws(ledger ? needYeses["a yes for a hook"] : needStash["an agent's hook off"], { message: error }, what);
+      // Every change reads the yeses before it writes; the write refuses by itself too, should one ever not.
+      if (ledger) assert.throws(() => saveApprovals(homes.packdeck, []), { message: error }, what);
       assert.deepEqual(files(), new Map([...working, [file, Buffer.from(text).toString("base64")]]), what);
     }
     for (const [what, text, error] of damaged.filter(whole)) {
