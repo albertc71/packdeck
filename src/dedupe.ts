@@ -711,7 +711,7 @@ export function canonicalSkillIdentity(
     return null;
   }
 
-  const files: Array<{ rel: string; real: string }> = [];
+  const files: Array<{ rel: string; real: string; full: string; isSymlink: boolean }> = [];
   const activeAncestors = new Set<string>([normalizePath(realRoot)]);
   let limitHit = false;
   const parked = parkedNames();
@@ -741,7 +741,7 @@ export function canonicalSkillIdentity(
         walk(full, rel);
         activeAncestors.delete(key);
       } else if (entry.isFile()) {
-        files.push({ rel, real: full });
+        files.push({ rel, real: full, full, isSymlink: false });
         if (files.length > MAX_DIR_FILES) {
           limitHit = true;
           pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
@@ -768,7 +768,7 @@ export function canonicalSkillIdentity(
           walk(target, rel);
           activeAncestors.delete(key);
         } else if (stat.isFile()) {
-          files.push({ rel, real: target });
+          files.push({ rel, real: target, full, isSymlink: true });
           if (files.length > MAX_DIR_FILES) {
             limitHit = true;
             pushWarningOnce(warnings, { code: "unreadable-path", harness, path: directory, message: `${directory} exceeds the deduplication file count limit` });
@@ -803,7 +803,7 @@ export function canonicalSkillIdentity(
     try {
       bytes = fs.readFileSync(item.real);
     } catch (error) {
-      pushWarningOnce(warnings, { code: "unreadable-path", harness, path: item.real, message: `${item.real} could not be read (${(error as NodeJS.ErrnoException)?.code ?? "error"})` });
+      pushLinkWarning(warnings, item.full, error, harness, item.isSymlink);
       return null;
     }
     totalBytes += bytes.length;
@@ -1429,19 +1429,18 @@ export function isInterpreterName(token: string): boolean {
 function readJsonSafe(filePath: string, warnings: DedupeWarning[], harness?: HarnessId, within?: string): Record<string, unknown> | null {
   const lstat = within !== undefined ? lstatIf(filePath) : fs.lstatSync(filePath, { throwIfNoEntry: false });
   if (!lstat) return null;
-  if (lstat.isSymbolicLink()) {
-    try {
-      fs.statSync(filePath);
-    } catch (error) {
-      pushLinkWarning(warnings, filePath, error, harness);
-      return null;
-    }
+  let text: string;
+  try {
+    text = fs.readFileSync(filePath, "utf8");
+  } catch (error) {
+    pushLinkWarning(warnings, filePath, error, harness, lstat.isSymbolicLink());
+    return null;
   }
   try {
-    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const raw = JSON.parse(text);
     return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
   } catch (error) {
-    warnings.push({ code: "unreadable-path", harness, path: filePath, message: `${filePath} is not valid JSON (${(error as Error).message})` });
+    pushWarningOnce(warnings, { code: "unreadable-path", harness, path: filePath, message: `${filePath} is not valid JSON (${(error as Error).message})` });
     return null;
   }
 }
