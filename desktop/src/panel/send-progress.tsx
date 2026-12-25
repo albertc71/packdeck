@@ -1,4 +1,4 @@
-// What a Send shows while it runs and in its menu; shared by AI Studio's Send card (and Live tab), Ask, Ask Packdeck
+// What a Send shows while it runs and in its menu; shared by Create's Send card (and Live tab), Ask, Ask Packdeck
 // and the Library Organizer.
 import * as React from "react"
 

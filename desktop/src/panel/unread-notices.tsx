@@ -1,11 +1,8 @@
 // Names each folder Packdeck could not open and each installed SKILL.md it could not read, above what it could.
 import { TriangleAlertIcon } from "@/components/icons"
 
-import { count, keptInPlace, type InstalledSkill } from "./model"
+import { count, keptInPlace, skillFile } from "./model"
 import { usePanel } from "./panel-state"
-
-export const skillFile = (skill: Pick<InstalledSkill, "directory">) =>
-  `${skill.directory}${skill.directory.includes("\\") ? "\\" : "/"}SKILL.md`
 
 const reason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
 

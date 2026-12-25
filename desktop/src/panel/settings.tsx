@@ -280,7 +280,7 @@ function PackUpdates() {
 }
 
 export function Settings() {
-  const { state, set, run, agents, actions } = usePanel()
+  const { state, set, keep, run, agents, actions } = usePanel()
   const busy = state.busy
   const takeover = state.data?.singleSkillSwitch === "on"
   const batchLibrary = state.data?.batchLibrarySwitch !== "off"
@@ -316,6 +316,13 @@ export function Settings() {
   }, [busy])
   React.useEffect(() => () => { fingerprintSeq.current++ }, [])
   const restore = React.useRef<HTMLElement>(null)
+  const agentsPanel = React.useRef<HTMLElement>(null)
+  React.useLayoutEffect(() => {
+    if (!state.focusAgents) return
+    agentsPanel.current?.focus()
+    agentsPanel.current?.scrollIntoView?.({ block: "start" })
+    keep({ focusAgents: false })
+  }, [state.focusAgents, keep])
   React.useLayoutEffect(() => {
     if (state.confirmRestore) restore.current?.scrollIntoView?.({ block: "nearest" })
   }, [state.confirmRestore])
@@ -326,10 +333,10 @@ export function Settings() {
         <section className="flex flex-col gap-2">
           <Cap>Display</Cap>
           <Card size="sm" className="gap-0 py-0">
-            <Setting title="Talk panel" detail="Where Ask Packdeck opens when you press Ctrl+J: docked beside every view, or as a thread in AI Studio.">
+            <Setting title="Talk panel" detail="Where Ask Packdeck opens when you press Ctrl+J: docked beside every view, or as a thread in Create.">
               <NativeSelect aria-label="Talk panel" size="sm" value={askPanel} disabled={busy} onChange={(e) => { const place = e.target.value; void run(() => request("packdeck.setting.askPanel", { place }), "Saving setting") }}>
                 <NativeSelectOption value="dock">Dock beside every view</NativeSelectOption>
-                <NativeSelectOption value="studio">Thread in AI Studio</NativeSelectOption>
+                <NativeSelectOption value="studio">Thread in Create</NativeSelectOption>
               </NativeSelect>
             </Setting>
             <Setting title="Loadout view" detail="Show the read-only Loadout tab in the sidebar and command palette to inspect active items, overlap winners and context cost.">
@@ -397,7 +404,7 @@ export function Settings() {
             ))}
           </Card>
         </section>
-        <section className="flex flex-col gap-2" data-testid="settings-agents-panel">
+        <section ref={agentsPanel} tabIndex={-1} className="flex flex-col gap-2 outline-none" data-testid="settings-agents-panel">
           <Cap>Agents</Cap>
           <Card size="sm" className="py-0">
             <Table>
@@ -506,7 +513,7 @@ export function Settings() {
           </Card>
         </section>
         <section className="flex flex-col gap-2">
-          <Cap>AI Studio</Cap>
+          <Cap>Create</Cap>
           <Card size="sm" className="gap-0 py-0">
             <Setting title="Live reply" detail="Where a reply shows while an AI writes it during a Send: under its request in the thread, or in a Live tab in the sidebar.">
               <div role="radiogroup" aria-label="Live reply" className="flex gap-1.5">
@@ -565,7 +572,7 @@ export function Settings() {
         <section ref={restore} className="flex flex-col gap-2">
           <Cap>Danger zone</Cap>
           <Card size="sm" className="gap-0 py-0 ring-destructive/30">
-            <Setting title="Restore agent settings" detail="Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved AI Studio copies. Packdeck will turn off profiles, return quarantined folders and put back the settings it changed. This also returns quarantined commands, restores installed MCP server entries, removes hooks and tool servers from generated plugins and clears their approvals. If a config file was changed by hand after Packdeck edited it, Restore reports the conflict and leaves that stash for you to review. Your library stays intact.">
+            <Setting title="Restore agent settings" detail="Restore releases skill switches that changed agent settings. It keeps the local enablement choices for saved Create copies. Packdeck will turn off profiles, return quarantined folders and put back the settings it changed. This also returns quarantined commands, restores installed MCP server entries, removes hooks and tool servers from generated plugins and clears their approvals. If a config file was changed by hand after Packdeck edited it, Restore reports the conflict and leaves that stash for you to review. Your library stays intact.">
               {state.confirmRestore ? (
                 <>
                   <Button variant="destructive" size="sm" disabled={busy} onClick={() => void run(async () => { const result = await request("packdeck.restore"); set({ confirmRestore: false }); return result }, "Restoring settings")}>Confirm restore</Button>

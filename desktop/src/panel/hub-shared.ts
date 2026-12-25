@@ -10,6 +10,7 @@ import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerReco
 import type { CatalogSkill, HarnessSkillState, InstalledSkill, Member, Pack, PartItem, Profile } from "./model"
 import type { HubTab } from "./panel-state"
 
+export const count = (n: number, noun: string, plural = `${noun}s`) => `${n} ${n === 1 ? noun : plural}`
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
 export const inProfile = (profile: Profile | undefined, pack: string, skill: string) =>

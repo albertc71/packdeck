@@ -1,8 +1,6 @@
 import * as React from "react"
 import { cn } from "cn"
 
-import { Badge } from "@/components/ui/badge"
-
 function PackdeckLogo({ className, ...props }: React.ComponentProps<"svg">) {
   const gradientId = React.useId()
   return (
@@ -31,32 +29,16 @@ function PackdeckLogo({ className, ...props }: React.ComponentProps<"svg">) {
   )
 }
 
-// The sidebar header: logo, name and how many profiles are on. In the collapsed icon rail only the
-// logo shows, because the rail is too narrow for the badge and would squeeze the logo.
-function PackdeckBrand({
-  active,
-  className,
-  ...props
-}: React.ComponentProps<"div"> & { active: number }) {
+// The sidebar header: logo and name. In the collapsed icon rail only the logo shows.
+function PackdeckBrand({ className, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="packdeck-brand"
-      className={cn(
-        "flex min-h-8 min-w-0 flex-wrap items-center gap-x-2 gap-y-1.5 px-2 text-sidebar-accent-foreground group-data-[collapsible=icon]:h-8 group-data-[collapsible=icon]:flex-nowrap group-data-[collapsible=icon]:px-[7px]",
-        className
-      )}
+      className={cn("flex min-w-0 items-center gap-2.5 text-foreground group-data-[collapsible=icon]:justify-center", className)}
       {...props}
     >
-      <PackdeckLogo />
-      <b className="shrink-0 text-sm font-semibold tracking-tight group-data-[collapsible=icon]:hidden">
-        Packdeck
-      </b>
-      <Badge
-        variant={active ? "success" : "secondary"}
-        className="shrink-0 group-data-[collapsible=icon]:hidden"
-      >
-        {active ? (active === 1 ? "1 profile on" : `${active} profiles on`) : "No profiles on"}
-      </Badge>
+      <PackdeckLogo className="size-[26px]" />
+      <b className="text-base font-[650] tracking-tight group-data-[collapsible=icon]:hidden">Packdeck</b>
     </div>
   )
 }

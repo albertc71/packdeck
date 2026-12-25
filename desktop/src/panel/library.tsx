@@ -129,7 +129,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
           {profiles.map((q) => <NativeSelectOption key={q.name} value={q.name}>{q.name}</NativeSelectOption>)}
         </NativeSelect>
         <Button variant="ghost" size="sm" data-focus-key="view-profile"
-          onClick={() => set({ view: "profiles", selected: target.name, create: false, confirmPack: "" })}>
+          onClick={() => set({ view: "profiles", profileOpen: target.name, selected: target.name, create: false, confirmPack: "" })}>
           View profile
         </Button>
         <Button variant={whole ? "outline" : "brand"} size="sm" aria-label={whole ? `Whole pack added to ${target.name}` : `Add whole pack to ${target.name}`} data-focus-key={`pack-add:${p.id}`} disabled={busy || whole} onClick={() => actions.addMember(p.id)}>
@@ -252,8 +252,8 @@ function PackDetail({ pack: p, skills, switchInfo }: {
       {state.confirmPack === p.id ? (
         <div className="flex flex-col items-start gap-2 text-xs">
           <p>{`Remove ${title} from the library? Its source files stay.`}</p>
-          {holders.length ? <div className="flex flex-wrap items-center gap-2"><span>First remove this pack from each profile:</span>{holders.map((profile) => <Button key={profile.name} variant="outline" size="xs" onClick={() => set({ view: "profiles", selected: profile.name, target: profile.name, create: false, confirmPack: "" })}>{`Open ${profile.name}`}</Button>)}</div> : null}
-          {switched ? <div className="flex flex-wrap items-center gap-2"><span>Restore settings before removing this pack.</span><Button variant="outline" size="xs" onClick={() => set({ view: "settings", confirmRestore: true })}>Review Restore</Button></div> : null}
+          {holders.length ? <div className="flex flex-wrap items-center gap-2"><span>First remove this pack from each profile:</span>{holders.map((profile) => <Button key={profile.name} variant="outline" size="xs" onClick={() => set({ view: "profiles", profileOpen: profile.name, selected: profile.name, target: profile.name, create: false, confirmPack: "" })}>{`Open ${profile.name}`}</Button>)}</div> : null}
+          {switched ? <div className="flex flex-wrap items-center gap-2"><span>Restore settings before removing this pack.</span><Button variant="outline" size="xs" onClick={() => set({ restoreOpen: true })}>Review Restore</Button></div> : null}
           <div className="flex flex-wrap gap-2">
             <Button variant="destructive" size="sm" disabled={busy || Boolean(holders.length || switched)} onClick={() => void run(async () => { const removed = await request("packdeck.pack.remove", { pack: p.id }); set({ confirmPack: "", pack: "" }); return removed }, `Removing ${title}`)}>Confirm remove</Button>
             <Button variant="outline" size="sm" onClick={() => set({ confirmPack: "" })}>Cancel</Button>

@@ -38,6 +38,7 @@ import {
   SHARED_FOLDER_WARNING,
 } from "./model"
 import { usePanel, viewOn, type InspectorTab, type ReaderTarget } from "./panel-state"
+import { PanelMessage } from "./undo"
 import { movesSharedFolder } from "./virtual"
 import { builtLabel, builtTitle, Cap, PanelSwitch, SharedSwitchBadge, switchLabel } from "./parts"
 
@@ -165,6 +166,7 @@ export function Reader() {
             : r.kind === "mcp" ? <McpInspector key={r.mcpId} mcpId={r.mcpId} />
             : <CommandInspector key={r.commandId} commandId={r.commandId} />}
           <InspectorAlerts reader={r} />
+          <PanelMessage />
         </DialogContent>
         {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
       </Dialog>
@@ -615,6 +617,7 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
           ) : null}
         </div>
         <InspectorAlerts reader={r} />
+        <PanelMessage />
       </DialogContent>
       {typeof state.confirmOff === "object" && state.confirmOff ? <SwitchOffAnyway skill={state.confirmOff} /> : null}
       {state.terminalTarget ? <TerminalLaunchDialog target={state.terminalTarget} /> : null}
