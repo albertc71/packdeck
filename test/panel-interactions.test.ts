@@ -820,7 +820,7 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   await chooseFilter(doc, 'Filter by agent', 'all');
   assert.doesNotMatch(grokConfig(), /"tdd"/, "Grok's settings leave tdd on");
   for (const pack of ['matt', 'pstack']) {
-    assert.match(card(pack).textContent!, new RegExp(`${GROK} kept on`));
+    assert.equal(card(pack).textContent!.split(`${GROK} kept on`).length, 2, 'said once, also with Show details on');
     assert.doesNotMatch(card(pack).textContent!, new RegExp(`${GROK} off|\\d\\/4 on`));
   }
   assert.match(card('matt').querySelector('[title^="Kept on"]')!.getAttribute('title')!, new RegExp(`^Kept on: another skill named tdd is in a folder ${GROK} reads`));
@@ -829,8 +829,13 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   await chooseFilter(doc, 'Filter by status', 'all');
   await openItem(doc, card('matt'));
   await openPart(doc, 'agents');
-  assert.equal(switchReason(doc), "Packdeck's switch is not applied: profiles decide");
-  assert.match(agentLine(doc, 'grok')!, new RegExp(`^Kept on: another skill named tdd is in a folder ${GROK} reads`));
+  assert.equal(switchReason(doc), `Packdeck switched it off, but ${GROK} still has tdd`);
+  assert.equal(agentLine(doc, 'grok'), `Kept on: another skill named tdd is in a folder ${GROK} reads, and ${GROK} switches by name`);
+  button('Close panel').click(); await tick();
+  // No switch is saved for pstack's tdd, and matt's reaches it by name.
+  await openItem(doc, card('pstack'));
+  await openPart(doc, 'agents');
+  assert.equal(switchReason(doc), `Packdeck switched it off, but ${GROK} still has tdd`);
   button('Close panel').click(); await tick();
   // The main switch asks every agent to switch tdd off; Grok keeps it, so the row counts Grok on and the switch shows
   // Packdeck's own request, off.

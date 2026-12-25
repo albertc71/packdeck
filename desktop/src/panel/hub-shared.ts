@@ -2,7 +2,7 @@
 // can exercise every state combination directly.
 
 import type { AgentIdentity } from "@/components/harness-icons"
-import { agentName } from "../../../src/harness-registry.ts"
+import { agentName, HARNESSES } from "../../../src/harness-registry.ts"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord, UnreadPackFile } from "../../../src/types"
@@ -15,6 +15,10 @@ export const nameList = (names: string[], most = names.length) => {
   const shown = names.length > most ? [...names.slice(0, most), `${names.length - most} more`] : names
   return shown.length > 1 ? `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}` : shown[0] ?? ""
 }
+export const wordList = (words: string[]) =>
+  words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join("")
+export const HARNESS_LABELS: Record<string, string> = Object.fromEntries(HARNESSES.map((agent) => [agent.id, agent.short]))
+export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
 export const isSkillMember = (m: Member) => !m.kind || m.kind === "skill"
 export const isWholePackMember = (m: Member) => isSkillMember(m) && !m.skillName
 // A pack can hold two skills of one name in different folders. A profile that names a folder holds the one there alone.

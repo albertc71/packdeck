@@ -12,8 +12,8 @@ import type { Reached, SwitchIndex } from "./skill-switches"
 import { HARNESSES, oldAgentNames } from "../../../src/harness-registry"
 import { harnessIconKeyFromPackId, type AgentIdentity, type HarnessIconKey } from "@/components/harness-icons"
 
-import { count, followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, profileActivity, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle } from "./hub-shared"
-export { followsSwitch, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle }
+import { agentList, count, followsSwitch, HARNESS_LABELS, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, profileActivity, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle, wordList } from "./hub-shared"
+export { agentList, followsSwitch, HARNESS_LABELS, hubTabShown, inProfile, installedOn, isSkillMember, isWholePackMember, keptByLink, keptInPlace, lockReasons, NO_READER_NOTE, packSwitchState, readerless, restorable, skillSwitchText, unreadPackFilesForTab, unreadPackTitle, wordList }
 export type { AgentRecord, DedupeReport, DuplicateStatus, GrokDedupeMode, HealthReport, HookDialect, HookRecord, HookTestPreview, HookTestResult, McpDriftRecord, McpServerRecord, McpTransportKind, ProfileMemberKind, SkillDriftRecord, SlashCommandRecord, SnapshotDrift, TerminalTestTarget, UnreadPackFile }
 export type HookSourceRead = { hook: HookRecord; content: string; scriptPath?: string; scriptContent?: string; reach?: ReachCard }
 export type AgentSourceRead = { agent: AgentRecord; content: string; frontmatter?: Record<string, unknown>; body: string }
@@ -175,8 +175,6 @@ export function timeLeft(expires: number | null, now = Date.now()): string {
   return minutes >= 60 ? `${Math.floor(minutes / 60)} h left` : `${minutes} min left`
 }
 
-export const HARNESS_LABELS: Record<string, string> = Object.fromEntries(HARNESSES.map((agent) => [agent.id, agent.short]))
-
 declare global {
   interface Window {
     packdeckRequest: (name: string, input?: unknown) => Promise<any>
@@ -310,11 +308,6 @@ export function packTitle(pack: Pick<Pack, "sourceHarness" | "agent" | "id" | "a
 export function packName({ packId, pack }: { packId: string; pack?: Pack }): string {
   return packTitle(pack ?? { id: packId, author: "", source: "" })
 }
-
-export const wordList = (words: string[]) =>
-  words.length > 1 ? `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}` : words.join("")
-
-export const agentList = (agents: HarnessId[]) => wordList(agents.map((agent) => HARNESS_LABELS[agent]))
 
 // Why an agent still has a skill its library switch is off for: its own installed plugin, when one is named, or another
 // skill of that name.
