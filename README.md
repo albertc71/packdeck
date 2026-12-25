@@ -544,7 +544,7 @@ When you give several names, or one name with `--harness all`, the command also 
 - A skill that is locked for the agent you name, or for every agent that reads it, stays as it is. The other names switch once you leave it out.
 - A skill that is also in your library is switched by itself and without `--harness all`, which switches both copies. To switch only the installed copy, add `--pack` with the pack the message names.
 
-When `packdeck skill on|off` has no named agent (for one skill, several skills, or with `--harness all`) and only some agents can switch a skill, the command switches it for those, names each agent that was not switched and gives the reason. Switching that skill off in the desktop app shows the same notice.
+When `packdeck skill on|off` has no named agent (for one skill, several skills, or with `--harness all`) and only some agents can switch a skill, the command switches it for those, names each agent that was not switched and gives the reason. Switching one such skill off by itself in the desktop app shows the same notice.
 
 `on`, `off`, `pack on|off`, `profile add`, `restore`, and the list, read and switch forms of `hooks`, `agents`, `mcp` and `commands` also stop at a flag they do not know or one without its value, name it and change nothing. None of them has a dry run, so `packdeck restore --dry-run` is refused.
 

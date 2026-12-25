@@ -125,9 +125,11 @@ for (const { packId, agents, readers } of [
         if (!staying.includes(name)) continue;
         const { named, more, met: reason } = met.get(name)!;
         const kept = action.endsWith("for one agent") ? (id === "agents" ? "Kimi Code CLI" : agentName("cursor")) : readers;
+        const allReaders = id === "agents" ? `Codex, ${readers}` : readers;
+        const noAgentOne = action === "one skill off" || action === "one skill off by name for all agents";
         const prefix = reason
-          ? !refused && action.startsWith("one skill off") && reason === "Packdeck could not open"
-            ? `${name} was not switched for ${kept}: ${reason} ${named[0]} (`
+          ? noAgentOne
+            ? `${name} was not switched for ${reason === "Packdeck could not read" ? allReaders : kept}: ${reason} ${named[0]} (`
             : `${reason} ${named[0]} (`
           : `${name} stays on for ${kept}: `;
         assert.ok(lines[0].startsWith(prefix), `${label}: ${lines[0]}`);

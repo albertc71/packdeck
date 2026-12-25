@@ -239,9 +239,9 @@ test("packdeck skill on or off with several names says which skill it would leav
     run += 1;
     if (stops.length) {
       refused += 1;
-      // One name that no agent can switch gets its reason alone, as it does without --harness all.
+      // One name that no agent can switch names every kept-on agent and the reason, as it does without --harness all.
       const alone = line.length === 1 && stops[0].startsWith("bundle cannot be switched");
-      assert.equal(result.stderr, alone ? "Contains nested skills; cannot quarantine" : `${stops.join("; ")}; nothing was switched`, said);
+      assert.equal(result.stderr, alone ? "bundle was not switched for GitHub Copilot CLI: Contains nested skills; cannot quarantine" : `${stops.join("; ")}; nothing was switched`, said);
       assert.equal(result.status, 1, said);
       assert.equal(result.stdout, "", said);
       assert.deepEqual(files(), before, said);

@@ -626,7 +626,8 @@ test("whichever folders inside a skill are closed, no way of switching a skill o
         const stopped = (item: Asked[number]) => item.holds.filter(([folder]) => shut.includes(folder)).map(([, name]) => name);
         assert.deepEqual(moved, asked.filter((item) => item.name !== "suite" && !stopped(item).length).map(({ name }) => name), `moved by ${label}`);
         assert.ok(linkLeads, `Claude Code's link still leads to suite/lint after ${label}`);
-        const named = said.split("\n").filter((line) => line.startsWith("Packdeck could not open ")).flatMap((line) => [...line.matchAll(/(?:open|or) (.+?) \((?:EACCES|EPERM)\)/g)].map((match) => match[1]));
+        const kept = route === "the skill's switch" || route === "skill off" || route === "skill off --harness all" ? `${asked[0].name} was not switched for ${agentName("cursor")}: ` : "";
+        const named = said.split("\n").filter((line) => line.startsWith(`${kept}Packdeck could not open `)).flatMap((line) => [...line.slice(kept.length).matchAll(/(?:open|or) (.+?) \((?:EACCES|EPERM)\)/g)].map((match) => match[1]));
         assert.deepEqual(named.sort(), asked.flatMap(stopped).sort(), `named by ${label}: ${said}`);
         tried += 1;
       };
