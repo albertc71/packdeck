@@ -67,6 +67,8 @@ for (const [name, notice, what] of [["approvals.json", "approvals-error", "a lis
       write(text);
       await waitForDom(doc, `${text} is named`, () => said().startsWith(`${name} is not ${what}; ${ADVICE}.`));
       const { told, listed, choices } = await approvals();
+      // Only Skills, still open here, draws what the duplicate check found.
+      assert.ok(!doc.querySelector('[data-testid="dedupe-banner"]'), "the duplicate check does not name the file a second time");
       for (const words of told) assert.deepEqual([words.includes("Approval not read"), /needs approval|approval required|re-approve/i.test(words)], [ledger, false], words);
       assert.deepEqual([listed, choices], [ledger, ledger ? [true, true, true, true] : [true, false, true, false]]);
       await open("loadout", "code-review");
@@ -77,7 +79,6 @@ for (const [name, notice, what] of [["approvals.json", "approvals-error", "a lis
       await open("studio", "Your drafts and replies will appear here.");
       await open("profiles", "Daily");
       assert.ok(said(), "the last screen keeps the error in sight");
-      assert.ok(!doc.querySelector('[data-testid="dedupe-banner"]'), "the duplicate check does not name the file a second time");
 
       write(saved);
       await waitForDom(doc, "the error goes once the file is back", () => said() === "");

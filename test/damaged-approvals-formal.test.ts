@@ -152,6 +152,8 @@ for (const { name, field, damaged, readable } of both) {
   test(`bounded check: no change replaces a damaged ${name}, each that needs it names it, and every other goes through`, (t) => {
     const { root, engine, requests, homes, pack, part, at, files, lint, remind, tickets, inSettings } = library(t);
     const file = at(name), saved = fs.readFileSync(file, "utf8"), allowed = part("Stop"), asked = part("PreToolUse");
+    // Off is what a new library starts with, so switching them off would change nothing.
+    engine.setPackageRunners(true);
     const setup = requests["packdeck.profile.export"]({});
     const server = engine.mcpServers().find((item) => item.sourceKind === "installed")!, agent = engine.agents().find((item) => item.name === "reviewer")!, command = engine.commands().find((item) => item.name === "ship")!;
     // Every change that writes a plugin or an agent's settings from the yeses, or that gives, takes back or copies one.
