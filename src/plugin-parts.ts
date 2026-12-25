@@ -149,6 +149,9 @@ export interface PluginParts {
   unread: UnreadPart[];
   // Manifests and configs that are there but could not be read or used, for the caller to name.
   unreadConfigs: UnreadConfig[];
+  // The SKILL.md, command and subagent files that are there but could not be read, as configs of the hooks and tool
+  // servers their front matter may declare. They stay out of unreadConfigs, whose callers name such files elsewhere.
+  unreadTexts: UnreadConfig[];
 }
 
 // name and file are what the part's TextPart would have.
@@ -193,8 +196,25 @@ export function unreadMayHold(found: UnreadConfig, kind: PartKind, packId: strin
   return found.place === "." || target === found.place || target.startsWith(`${found.place}/`);
 }
 
+// One entry for each place: one file can declare both hooks and tool servers, one linked folder can be declared for both
+// commands and subagents, and one closed folder can hide several files.
+export function onePerPlace(configs: readonly UnreadConfig[]): UnreadConfig[] {
+  const byPlace = new Map<string, UnreadConfig>();
+  for (const found of configs) {
+    const prior = byPlace.get(found.place);
+    const kinds = prior?.kinds ?? [];
+    byPlace.set(found.place, { ...found, is: prior?.is === "folder" ? "folder" : found.is, kinds: PART_KINDS.filter((kind) => kinds.includes(kind) || found.kinds.includes(kind)) });
+  }
+  return [...byPlace.values()];
+}
+
 function posix(value: string): string {
   return value.replaceAll("\\", "/");
+}
+
+// Whether a path is a folder or sits in it, both relative to the pack's files.
+export function within(inner: string, folder: string): boolean {
+  return folder === "." || inner === folder || inner.startsWith(`${folder}/`);
 }
 
 function sha256(value: Buffer | string): string {
@@ -1301,11 +1321,17 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     return { bytes, record: parsed };
   };
   const inText: ExecPart[] = [];
+  const unreadTexts: UnreadConfig[] = [];
+  const noteUnreadText = (file: string) => {
+    const found = reader.unread.has(path.resolve(root, file)) ? reader.unreadConfig(root, file, ["hook", "server"]) : null;
+    if (found) unreadTexts.push(found);
+  };
   const skills = skillFiles.flatMap((file) => {
     const bytes = reader.read(path.join(root, file));
+    if (!bytes) noteUnreadText(file);
     return bytes ? [textFile(context, file, bytes, inText, "skill")] : [];
   });
-  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [], unread: [], unreadConfigs: [] };
+  if (skillsOnly) return { root, commands: [], agents: [], skills, hooks: inText.filter((part) => part.kind === "hook"), servers: inText.filter((part) => part.kind === "server"), declarations: [], unlisted: [], unread: [], unreadConfigs: [], unreadTexts };
   const manifestFile = MANIFESTS.find((file) => readConfig(file) !== null) ?? null;
   const record = manifestFile ? readConfig(manifestFile)!.record : {};
   const configs = new Set<string>(MANIFESTS.filter((file) => keeps.takes(file) && reader.read(path.join(root, file))));
@@ -1322,6 +1348,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
   const unread: UnreadPart[] = [];
   const commands = textParts("command", context, record.commands, inText, unread, unreadConfigs);
   const agents = textParts("agent", context, record.agents, inText, unread, unreadConfigs);
+  for (const { file } of unread) noteUnreadText(file);
   const hooks: ExecPart[] = inText.filter((part) => part.kind === "hook");
   const servers: ExecPart[] = inText.filter((part) => part.kind === "server");
   const hookFiles = new Set<string>();
@@ -1390,7 +1417,7 @@ export function readPluginParts(packId: string, root: string, filesRoot: string,
     } else noteUnread(AGENT_PLUGIN_MCP_FILE, ["server"]);
   }
   const declarations = [...new Set([...configs, ...commands.map((part) => part.file), ...agents.map((part) => part.file)])].sort();
-  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: [...new Set(context.unlisted)], unread, unreadConfigs };
+  return { root, commands, agents, skills, hooks, servers, declarations, unlisted: [...new Set(context.unlisted)], unread, unreadConfigs, unreadTexts };
 }
 
 // The plugin roots of the manifests in a pack's files, for a plugin that brings parts and no skills. A manifest in a
@@ -1426,9 +1453,8 @@ const MANIFEST_FOLDERS = MANIFESTS.filter((manifest) => manifest.includes("/")).
 // cannot find a plugin root at or under that folder, or one whose manifest folder it is, nor a config file in it. A
 // part elsewhere in the pack is found whatever that folder holds.
 export function unsearchedHides(folder: string, root: string, config: string): boolean {
-  const holds = (inner: string) => folder === "." || inner === folder || inner.startsWith(`${folder}/`);
   const at = posix(root);
-  return holds(at) || holds(path.posix.join(at, posix(config))) || MANIFEST_FOLDERS.some((name) => folder === path.posix.join(at, name));
+  return within(at, folder) || within(path.posix.join(at, posix(config)), folder) || MANIFEST_FOLDERS.some((name) => folder === path.posix.join(at, name));
 }
 
 export type UnreadConfigScope = Pick<UnreadConfig, "place" | "is" | "kinds">;
@@ -1442,43 +1468,39 @@ function isPortableServerManifest(found: UnreadConfigScope): boolean {
   return found.is === "manifest" && found.kinds.length === 1 && found.kinds[0] === "server";
 }
 
-function embeddedCrossesManifest(owner: string, at: string, config: string): boolean {
-  return owner === "." || at.startsWith(`${owner}/`) || path.posix.join(at, posix(config)).startsWith(`${owner}/`);
-}
-
 // Whether an unreadable manifest, config or closed folder may hide a part of this kind at root/config, all relative to
-// the pack's files. A config hides only parts declared in that file; a server-only plugin.json beside another manifest
-// hides only mcp.json at that root; any other manifest hides parts of that plugin root and an embedded part whose
-// plugin root changes when a manifest above its file cannot be read.
-export function unreadConfigHides(
-  found: UnreadConfigScope,
-  kind: PartKind,
-  root: string,
-  config: string,
-  embedded = false,
-): boolean {
+// the pack's files, from the side that could not read it. A config hides only parts declared in that file; a server-only
+// plugin.json beside another manifest hides only mcp.json at that root; any other manifest hides the parts of its own
+// plugin root, since without it the side finds no plugin there or reads a later manifest.
+export function unreadConfigHides(found: UnreadConfigScope, kind: PartKind, root: string, config: string): boolean {
   if (!found.kinds.includes(kind)) return false;
   const place = posix(found.place);
   const at = posix(root);
   if (found.is === "folder") return unsearchedHides(place, at, config);
   if (found.is === "config") return path.posix.join(at, posix(config)) === place;
-  const owner = manifestRoot(place);
-  if (isPortableServerManifest(found)) return at === owner && posix(config) === AGENT_PLUGIN_MCP_FILE;
-  return at === owner || (embedded && embeddedCrossesManifest(owner, at, config));
+  return at === manifestRoot(place) && (!isPortableServerManifest(found) || posix(config) === AGENT_PLUGIN_MCP_FILE);
 }
 
-// Whether an unreadable manifest on the same side that read an embedded part could have changed which plugin root that
-// part was assigned to, so its id cannot be matched with the other side.
-export function manifestSplitsEmbedded(
-  found: UnreadConfigScope,
-  kind: PartKind,
-  root: string,
-  config: string,
-): boolean {
+// Whether a plugin's config or front matter file is read whichever of its manifests Packdeck reads, so an unreadable one
+// changes nothing about its parts. Only a portable plugin.json leaves .mcp.json unread.
+export function readUnderAnyManifest(config: string, embedded: boolean, manifest?: string): boolean {
+  const file = posix(config);
+  if (embedded) return path.posix.basename(file) === "SKILL.md" || within(file, "commands") || within(file, "agents");
+  return file === "hooks/hooks.json" || (file === ".mcp.json" && manifest !== "plugin.json");
+}
+
+// Whether a side lists a part at root/config only because it could not read this manifest, so the other side cannot be
+// expected to list it: a later manifest of the same plugin declared it, or a front matter file took its plugin root from
+// a manifest further up, or, for a skill's SKILL.md at its own root, from no manifest at all.
+export function unreadManifestAdds(found: UnreadConfigScope, kind: PartKind, root: string, config: string, embedded: boolean): boolean {
   if (found.is !== "manifest" || !found.kinds.includes(kind) || isPortableServerManifest(found)) return false;
-  const owner = manifestRoot(found.place);
+  const place = posix(found.place);
+  const owner = manifestRoot(place);
   const at = posix(root);
-  return at !== owner && embeddedCrossesManifest(owner, at, config);
+  const file = posix(config);
+  if (at === owner) return !readUnderAnyManifest(file, embedded, path.posix.relative(owner, place));
+  if (!embedded) return false;
+  return file === "SKILL.md" ? within(at, owner) : within(owner, at) && within(path.posix.join(at, file), owner);
 }
 
 // The parts each pack holds, read once for one operation, so a profile listing, a write of every profile's plugin and
@@ -1541,16 +1563,8 @@ function readPackParts(filesRoot: string, pack: PackRecord, allowPackageRunners:
     ...roots.map((root) => readPluginParts(pack.id, root, filesRoot, reader, skillsAt.get(root) ?? [], false, KEEP_ALL, allowPackageRunners)),
     ...[...loose].sort().map((folder) => readPluginParts(pack.id, folder, filesRoot, reader, ["SKILL.md"], true, KEEP_ALL, allowPackageRunners)),
   ];
-  // One file can declare both hooks and tool servers, one linked folder can be declared for both commands and subagents,
-  // and one closed folder can hide several files.
-  const byPlace = new Map<string, UnreadConfig>();
-  for (const found of [...unreadConfigs, ...parts.flatMap((group) => group.unreadConfigs)]) {
-    const prior = byPlace.get(found.place);
-    const kinds = prior?.kinds ?? [];
-    byPlace.set(found.place, { ...found, is: prior?.is === "folder" ? "folder" : found.is, kinds: PART_KINDS.filter((kind) => kinds.includes(kind) || found.kinds.includes(kind)) });
-  }
   // Finding manifests and reading a plugin's commands can both meet one folder that refuses listing; it is named once.
-  return Object.assign(parts, { unsearched: [...new Set([...unsearched, ...parts.flatMap((group) => group.unlisted)])], unreadConfigs: [...byPlace.values()] });
+  return Object.assign(parts, { unsearched: [...new Set([...unsearched, ...parts.flatMap((group) => group.unlisted)])], unreadConfigs: onePerPlace([...unreadConfigs, ...parts.flatMap((group) => group.unreadConfigs)]) });
 }
 
 export type Target = "claude" | "codex" | "antigravity";

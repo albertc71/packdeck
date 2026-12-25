@@ -14,7 +14,7 @@ import {
   parsePortableProfileBundle,
   previewPortableProfileImport,
 } from "../src/profile-sync.ts";
-import { ensureHome, savePack, saveProfiles } from "../src/store.ts";
+import { ensureHome, savePack, saveProfiles, saveTags } from "../src/store.ts";
 import type { PackRecord, Profile, SkillRecord } from "../src/types.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
@@ -38,6 +38,22 @@ const hookJson = (groups: Array<{ matcher: string; script: string }>) =>
       })),
     },
   }, null, 2) + "\n";
+
+// A skill, command or subagent file whose front matter declares one hook.
+const hookedText = (name: string, matcher: string) => [
+  "---",
+  `name: ${name}`,
+  "description: Finds slow queries",
+  "hooks:",
+  "  PreToolUse:",
+  `    - matcher: ${matcher}`,
+  "      hooks:",
+  "        - type: command",
+  '          command: "node ${CLAUDE_PLUGIN_ROOT}/scripts/guard.js"',
+  "---",
+  "",
+  "Read the query plan first.",
+].join("\n") + "\n";
 
 const mcpJson = (names: readonly string[]) =>
   JSON.stringify({
@@ -91,6 +107,38 @@ function makePackHome(
 }
 
 const stripErrno = (line: string) => line.replaceAll(/ \((?:EACCES|EPERM)\)/g, "");
+
+type Preview = ReturnType<typeof previewPortableProfileImport>;
+
+// Exports from one computer and previews on another, with the given files closed on one of them only.
+function previewWith(src: HomeFixture, dst: HomeFixture, side: "exporting" | "this", closed: readonly string[]): Preview {
+  const reopen = closed.map((file) => denyRead((side === "exporting" ? src : dst).at(file)));
+  const allow = () => reopen.splice(0).forEach((open) => open());
+  try {
+    const { json } = exportPortableProfiles(src.home);
+    if (side === "exporting") allow();
+    return previewPortableProfileImport(dst.home, json);
+  } finally {
+    allow();
+  }
+}
+
+// What the preview says of one pack's parts, by the names a person reads. A part only this computer holds has no row
+// but its id, so those are named from this computer's own export.
+function differences(preview: Preview, dst: HomeFixture) {
+  const labels = new Map([
+    ...exportPortableProfiles(dst.home).bundle.packs.flatMap((pack) => pack.parts.map((part) => [part.id, part.label] as const)),
+    ...preview.executablePartsNeedingApproval.map((part) => [part.id, part.label] as const),
+  ]);
+  const [diff] = preview.partDifferences;
+  return {
+    missing: (diff?.missingLocally ?? []).map((id) => labels.get(id)).sort(),
+    extra: (diff?.extraLocally ?? []).map((id) => labels.get(id)).sort(),
+    notCompared: (diff?.notCompared ?? []).map((item) => `${item.label}: ${stripErrno(item.reason)}`).sort(),
+  };
+}
+
+const daily = (packId: string): Profile[] => [{ name: "Daily", on: false, members: [{ packId }] }];
 
 // Bounded check of one rule on the real engine: whichever combination of a pack's plugin.json, hooks/hooks.json and
 // .mcp.json cannot be read on either the exporting or the importing computer, a profile import preview never calls a
@@ -437,23 +485,9 @@ test("two plugins in one pack, portable mcp.json, embedded skill hooks, missing 
   );
 
   // 2. Embedded skill hook when .claude-plugin/plugin.json is unreadable on either side: never falsely missing or extra.
-  const embeddedSkill = [
-    "---",
-    "name: sql-tuning",
-    "description: Finds slow queries",
-    "hooks:",
-    "  PreToolUse:",
-    "    - matcher: Bash",
-    "      hooks:",
-    "        - type: command",
-    '          command: "node ${CLAUDE_PLUGIN_ROOT}/scripts/guard.js"',
-    "---",
-    "",
-    "Read the query plan first.",
-  ].join("\n") + "\n";
   const embeddedFiles = {
     ".claude-plugin/plugin.json": JSON.stringify({ name: "embed-pack" }),
-    "skills/sql-tuning/SKILL.md": embeddedSkill,
+    "skills/sql-tuning/SKILL.md": hookedText("sql-tuning", "Bash"),
     "scripts/guard.js": SCRIPTS["scripts/guard.js"],
   };
   const srcEmb = makePackHome(t, "packdeck-emb-src-", "embed-pack", embeddedFiles, ["skills/sql-tuning"], [{ name: "Daily", on: false, members: [{ packId: "embed-pack" }] }]);
@@ -614,4 +648,163 @@ test("parsePortableProfileBundle validates pack.unread strictly and canonicalize
     { place: ".claude-plugin/plugin.json", is: "manifest", kinds: ["hook", "server"], reason: "EACCES" },
     { place: "hooks/hooks.json", is: "config", kinds: ["hook"], reason: "EACCES" },
   ]);
+});
+
+// Intent: PACK-890 goal, for a pack that holds a manifest for more than one agent: the later manifest is read when the
+// first cannot be, so that computer lists parts the other one, reading the first, does not.
+test("a part listed only because an earlier manifest could not be read is not compared, and the rest of that plugin still is", { skip: readsEverything }, (t) => {
+  const files = (matcher: string) => ({
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "two-agents" }),
+    ".codex-plugin/plugin.json": JSON.stringify({ name: "two-agents", hooks: "./hooks/codex.json", mcpServers: "./servers/codex.json" }),
+    "hooks/hooks.json": hookJson([{ matcher: "Bash", script: "scripts/guard.js" }, { matcher, script: "scripts/extra.js" }]),
+    "hooks/codex.json": hookJson([{ matcher: "Read", script: "scripts/guard.js" }]),
+    "servers/codex.json": mcpJson(["notes"]),
+    "skills/sql-tuning/SKILL.md": hookedText("sql-tuning", "Grep"),
+    ...SCRIPTS,
+  });
+  const make = (prefix: string, matcher: string) => makePackHome(t, prefix, "two-agents", files(matcher), ["skills/sql-tuning"], daily("two-agents"));
+  const [src, same, changed] = [make("packdeck-agents-src-", "Write"), make("packdeck-agents-same-", "Write"), make("packdeck-agents-dst-", "Edit")];
+  const closed = [".claude-plugin/plugin.json"];
+  const blamed = (who: string) => ["hook on PreToolUse matching Read", "tool server notes"].map((label) => `${label}: ${who} could not read .claude-plugin/plugin.json`);
+  for (const [side, who] of [["this", "this computer"], ["exporting", "the exporting computer"]] as const) {
+    assert.deepEqual(differences(previewWith(src, same, side, closed), same), { missing: [], extra: [], notCompared: blamed(who) }, `identical copies, closed on ${who}`);
+  }
+  assert.deepEqual(
+    differences(previewWith(src, changed, "this", closed), changed).extra,
+    ["hook on PreToolUse matching Edit"],
+    "a hook only this computer's hooks/hooks.json declares stays extra",
+  );
+  assert.deepEqual(
+    differences(previewWith(src, changed, "exporting", closed), changed).missing,
+    ["hook on PreToolUse matching Write"],
+    "a hook only the exporting computer's hooks/hooks.json declares stays missing",
+  );
+
+  // A portable plugin.json leaves .mcp.json unread, so a computer that cannot read it lists servers the other does not.
+  const portable = {
+    "plugin.json": JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json", name: "portable" }),
+    ".codex-plugin/plugin.json": JSON.stringify({ name: "portable" }),
+    ".mcp.json": mcpJson(["notes"]),
+    "skills/sql-tuning/SKILL.md": SQL,
+    ...SCRIPTS,
+  };
+  const [from, to] = ["src", "dst"].map((side) => makePackHome(t, `packdeck-portable-${side}-`, "portable", portable, ["skills/sql-tuning"], daily("portable")));
+  for (const [side, who] of [["this", "this computer"], ["exporting", "the exporting computer"]] as const) {
+    assert.deepEqual(
+      differences(previewWith(from, to, side, ["plugin.json"]), to),
+      { missing: [], extra: [], notCompared: [`tool server notes: ${who} could not read plugin.json`] },
+      `portable plugin.json closed on ${who}`,
+    );
+  }
+});
+
+// Intent: PACK-890 goal: only a part whose declaring file could not be read is set aside, so a plugin with its own
+// readable manifest is compared whatever a manifest above it holds.
+test("an unreadable manifest above a plugin leaves that plugin's front matter hooks compared, and its own sets them aside", { skip: readsEverything }, (t) => {
+  const files = (matcher: string) => ({
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "outer" }),
+    "skills/page-speed/SKILL.md": SQL.replace("sql-tuning", "page-speed"),
+    "plugins/db/.claude-plugin/plugin.json": JSON.stringify({ name: "db" }),
+    "plugins/db/skills/sql-tuning/SKILL.md": hookedText("sql-tuning", matcher),
+    "plugins/db/scripts/guard.js": SCRIPTS["scripts/guard.js"],
+    "scripts/guard.js": SCRIPTS["scripts/guard.js"],
+  });
+  const make = (prefix: string, matcher: string) => makePackHome(t, prefix, "nested", files(matcher), ["skills/page-speed", "plugins/db/skills/sql-tuning"], daily("nested"));
+  const [src, same, changed] = [make("packdeck-nested-src-", "Write"), make("packdeck-nested-same-", "Write"), make("packdeck-nested-dst-", "Edit")];
+  for (const side of ["this", "exporting"] as const) {
+    assert.deepEqual(differences(previewWith(src, changed, side, [".claude-plugin/plugin.json"]), changed), {
+      missing: ["hook on PreToolUse matching Write in skills/sql-tuning/SKILL.md"],
+      extra: ["hook on PreToolUse matching Edit in skills/sql-tuning/SKILL.md"],
+      notCompared: [],
+    }, `outer manifest closed on ${side} computer`);
+    const own = differences(previewWith(src, same, side, ["plugins/db/.claude-plugin/plugin.json"]), same);
+    assert.deepEqual([own.missing, own.extra], [[], []], `own manifest closed on ${side} computer`);
+    assert.equal(own.notCompared.length, 2, "the hook is listed under the outer plugin on one computer and under its own on the other");
+  }
+});
+
+// Intent: PACK-890 goal, "the file that declares them": a skill, command or subagent file declares hooks in its front
+// matter as hooks/hooks.json does in its own.
+test("a hook declared in a SKILL.md, command or subagent file that cannot be read is not compared, and the file is named", { skip: readsEverything }, (t) => {
+  const declaring = { "skills/sql-tuning/SKILL.md": "Bash", "commands/deploy.md": "Write", "agents/tester.md": "Edit" };
+  const files = {
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }),
+    ...Object.fromEntries(Object.entries(declaring).map(([file, matcher]) => [file, hookedText("sql-tuning", matcher)])),
+    ...SCRIPTS,
+  };
+  const [src, dst] = ["src", "dst"].map((side) => makePackHome(t, `packdeck-text-${side}-`, "team-pack", files, ["skills/sql-tuning"], daily("team-pack")));
+  const skillHook = exportPortableProfiles(src.home).bundle.packs[0].parts.find((part) => part.config === "skills/sql-tuning/SKILL.md")!;
+  saveProfiles(src.home, [{ name: "Picked", on: false, members: [{ packId: "team-pack", kind: "hook", memberId: skillHook.id, memberName: skillHook.label }] }]);
+
+  for (const [file, matcher] of Object.entries(declaring)) {
+    for (const [side, who] of [["this", "this computer"], ["exporting", "the exporting computer"]] as const) {
+      const preview = previewWith(src, dst, side, [file]);
+      assert.deepEqual(differences(preview, dst), {
+        missing: [], extra: [], notCompared: [`hook on PreToolUse matching ${matcher} in ${file}: ${who} could not read ${file}`],
+      }, `${file} closed on ${who}`);
+      assert.deepEqual(
+        preview.unreadFiles.map(stripErrno),
+        [`Any hooks and tool servers declared in ${file} from team-pack could not be compared; ${who} could not read ${file}`],
+      );
+    }
+  }
+
+  const picked = previewWith(src, dst, "this", ["skills/sql-tuning/SKILL.md"]).profiles[0];
+  assert.deepEqual([picked.missingPartRefs, picked.unreadPartRefs], [[], [`team-pack ${skillHook.label}`]]);
+
+  const reopen = denyRead(src.at("commands/deploy.md"));
+  const { warnings } = exportPortableProfiles(src.home);
+  reopen();
+  assert.deepEqual(warnings.filter((line) => line.startsWith("This export")).map(stripErrno), ["This export leaves out any hooks and tool servers declared in commands/deploy.md from team-pack; this computer could not read commands/deploy.md."]);
+
+  const closedFolder = previewWith(src, dst, "this", ["skills/sql-tuning"]);
+  assert.equal(closedFolder.unreadFiles.length, 1, `one closed folder is named once, got ${closedFolder.unreadFiles.join(" | ")}`);
+});
+
+// Intent: the portable format 0.3.0 reads and writes: an export it made stays importable, and only the new unread reasons
+// get a stricter check. The text is the one the engine gives a hook that runs a file its pack does not hold.
+test("an export that names state.json in a sentence, as 0.3.0 writes it, still imports and is still written that way", (t) => {
+  const files = {
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }),
+    "skills/sql-tuning/SKILL.md": SQL,
+    "hooks/hooks.json": hookJson([{ matcher: "Bash", script: "state.json" }]),
+  };
+  const [src, dst] = ["src", "dst"].map((side) => makePackHome(t, `packdeck-older-${side}-`, "team-pack", files, ["skills/sql-tuning"], daily("team-pack")));
+  saveTags(src.home, { "team-pack": ["writes state.json"] });
+  const exported = exportPortableProfiles(src.home);
+  const older = structuredClone(exported.bundle);
+  older.packs[0].parts[0].unreadable = "state.json is not a regular file in the pack";
+  older.tags = { "team-pack": ["writes state.json"] };
+  assert.equal(previewPortableProfileImport(dst.home, JSON.stringify(older)).canApply, true);
+  assert.deepEqual([exported.bundle.packs[0].parts[0].unreadable, exported.bundle.tags], [older.packs[0].parts[0].unreadable, older.tags]);
+});
+
+// Intent: the choice made for PACK-890, "Warn at export that 0.3.0 and older cannot import it": 0.3.0 knows a pack's
+// unsearched folders but refuses a file with unread ones, so only the second kind of export says so, once.
+test("an export says 0.3.0 and older cannot import it when a file could not be read, and not when all could or only a commands folder was closed", { skip: readsEverything }, (t) => {
+  const files = {
+    ".claude-plugin/plugin.json": JSON.stringify({ name: "team-pack" }),
+    "skills/sql-tuning/SKILL.md": SQL,
+    "hooks/hooks.json": hookJson([{ matcher: "Bash", script: "scripts/guard.js" }]),
+    ".mcp.json": mcpJson(["notes"]),
+    "commands/deploy.md": hookedText("deploy", "Write"),
+    ...SCRIPTS,
+  };
+  const { home, at } = makePackHome(t, "packdeck-older-reader-", "team-pack", files, ["skills/sql-tuning"], daily("team-pack"));
+  const exportWith = (...closed: string[]) => {
+    const reopen = closed.map((file) => denyRead(at(file)));
+    try {
+      const { bundle, warnings } = exportPortableProfiles(home);
+      return { fields: Object.keys(bundle.packs[0]).filter((key) => key.startsWith("un")), older: warnings.filter((line) => line.includes("0.3.0")) };
+    } finally {
+      reopen.forEach((open) => open());
+    }
+  };
+  assert.deepEqual(exportWith(), { fields: [], older: [] });
+  // Denying a folder's listing on Windows still lets each file in it be opened, so nothing is unsearched there.
+  if (process.platform !== "win32") assert.deepEqual(exportWith("commands"), { fields: ["unsearched"], older: [] });
+  assert.deepEqual(exportWith("hooks/hooks.json", ".mcp.json"), {
+    fields: ["unread"],
+    older: ["Packdeck 0.3.0 and older cannot import this export. To make one they can import, fix each file or folder named here and export again."],
+  });
 });
