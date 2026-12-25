@@ -12,7 +12,6 @@ import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import { createRequire } from "node:module";
-import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import test, { describe, type TestContext, type TestOptions } from "node:test";
@@ -32,6 +31,7 @@ import { saveProfiles } from "../../src/store.ts";
 import { addMessage, closeThread, createThread } from "../../src/threads.ts";
 import { denyRead, readsEverything } from "../../test/deny-read.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
+import { plainFolder } from "../../test/scratch-folder.ts";
 import { standInTerminal } from "../../test/terminal-stand-ins.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -214,7 +214,7 @@ const launched = new Map<string, Stop[]>();
 // Makes a test's scratch folder and registers its cleanup before anything that can fail, so a test that fails while it
 // sets up its folders or launches the app still removes the folder.
 function scratchRoot(t: import("node:test").TestContext, prefix = "packdeck-desktop-"): string {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const root = plainFolder(prefix);
   const stops: Stop[] = [];
   launched.set(root, stops);
   t.after(async () => {
