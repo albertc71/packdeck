@@ -29,9 +29,11 @@ import {
   readGrokDisabledHookNames,
   homeWrittenOut,
   localScriptPlace,
+  quotedShellWords,
   resolveLocalScriptBytesFromTokens,
   sameContent,
   splitShellWords,
+  unquoteShellWord,
   writtenHookIdentity,
   type CanonicalIdentity,
 } from "./dedupe.ts";
@@ -1949,7 +1951,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
       if (script) scripts.add(script.file);
       if (words.length > 0 && path.isAbsolute(words[0])) programFolders.add(path.dirname(words[0]));
     }
-    for (const word of Object.values(shownScriptWords(hook))) {
+    for (const word of Object.values(shownScriptWords(hook, hookHome.everywhere))) {
       const file = path.isAbsolute(word) ? word : path.resolve(shownScriptBase(hook, realOf, around), word);
       // The screen refuses a file outside the agents' folders, such as the installed node a command names by its path.
       if (!fs.existsSync(file) || insideRoot(realOf(file), roots)) scripts.add(file);
@@ -2576,15 +2578,17 @@ function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "c
 // The words of a settings hook's command that the open hook's screen looks up as its script. own comes first: a script the
 // command starts by its path is what runs, also when it is named like an interpreter. A compiled program there, as in a
 // Python environment, is the interpreter itself, and a bare name is looked up on PATH.
-function shownScriptWords(hook: Pick<HookRecord, "command" | "argv" | "explicitArgv" | "pluginRoot">): { own?: string; named?: string } {
+function shownScriptWords(hook: Pick<HookRecord, "command" | "argv" | "explicitArgv" | "pluginRoot">, home: HomeReader | null): { own?: string; named?: string } {
   const { pluginRoot } = hook;
   const expand = (text: string) => pluginRoot
     ? text.replaceAll("${CLAUDE_PLUGIN_ROOT}", () => pluginRoot).replaceAll("${PLUGIN_ROOT}", () => pluginRoot)
     : text;
-  // A hook written with a list of arguments keeps them there; its command has them joined, where a space splits a path.
+  // A hook written with a list of arguments keeps them there; its command has them joined, where a space splits a path. No
+  // shell reads that list, so a ~ or $HOME in it names no home folder.
+  const quoted = quotedShellWords(expand(hook.command ?? ""), { posixBlanks: process.platform !== "win32" });
   const words = hook.explicitArgv && hook.argv
     ? hook.argv.map(expand)
-    : splitShellWords(expand(hook.command ?? ""), { posixBlanks: process.platform !== "win32" });
+    : quoted.map((word, at) => unquoteShellWord(home?.(quoted, at) ?? word));
   const named = words[scriptWordIndex(words)];
   return { ...(/[\\/]/.test(words[0] ?? "") ? { own: words[0] } : {}), ...(named ? { named } : {}) };
 }
@@ -2644,7 +2648,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
 
   let script: ReturnType<typeof readScript> = null;
   if (hook.command && hook.storage !== "standalone-file") {
-    const { own, named } = shownScriptWords(hook);
+    const { own, named } = shownScriptWords(hook, readHookHome(homes).everywhere);
     const baseDir = shownScriptBase(hook, () => resolved);
     const read = (word: string | undefined, startsItself = false) => word ? readScript(path.resolve(baseDir, word), allowRoots, startsItself) : null;
     script = read(own, true) ?? read(named);

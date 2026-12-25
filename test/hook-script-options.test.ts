@@ -3,6 +3,7 @@
 // code, an option read differently by version and the value of a listed option do not pass for the script. For Node the
 // list covers versions 22 to 26, not the options a later version adds.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -10,7 +11,21 @@ import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
 import { scriptWordIndex } from "../src/script-word.ts";
+import type { Homes } from "../src/types.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+
+type SettingsHook = { command: string; args?: string[] };
+
+// What the open hook's screen shows for each hook of Claude Code's settings. Its matcher is its place in the list, which
+// finds it again.
+function readEach(homes: Homes, hooks: SettingsHook[]) {
+  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
+    hooks: { PreToolUse: hooks.map(({ command, args }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command, args }] })) },
+  }));
+  const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
+  const listed = panel["packdeck.hooks.list"]({});
+  return hooks.map((_, index) => panel["packdeck.hooks.read"]({ id: listed.find((hook) => hook.matcher === `Tool${index}`)!.id }));
+}
 
 // The options were run in the programs themselves: Node 22.18, 24.24 and 26.15, Python 3.14, bash 5.3, dash 0.5.13,
 // zsh 5.9.3 and PowerShell 7.7.1. Those of Windows PowerShell 5.1 are the ones Microsoft documents for it.
@@ -84,7 +99,7 @@ test("Source and Capability reach read the script a settings hook runs, behind i
   const homes = defaultHomes(path.join(scratchFolder(t, "packdeck-hook-options-"), "First Last"));
   const scripts = path.join(homes.claude, "my hooks");
   const guard = (name: string) => JSON.stringify(path.join(scripts, name).replaceAll("\\", "/"));
-  const hooks: { command: string; args?: string[]; script: string | null }[] = [
+  const hooks: (SettingsHook & { script: string | null })[] = [
     { command: `powershell.exe -NoProfile -File ${guard("guard.ps1")}`, script: "guard.ps1" },
     { command: `powershell.exe -NoProfile -ExecutionPolicy Bypass -File ${guard("guard.ps1")} -Strict`, script: "guard.ps1" },
     { command: `node --no-warnings ${guard("guard.mjs")}`, script: "guard.mjs" },
@@ -110,15 +125,47 @@ test("Source and Capability reach read the script a settings hook runs, behind i
   for (const [name, content] of Object.entries(text)) fs.writeFileSync(path.join(scripts, name), content);
   // The programs above without a folder are found on PATH, never beside the settings file.
   fs.writeFileSync(path.join(homes.claude, "node"), text.bash);
-  fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({
-    hooks: { PreToolUse: hooks.map(({ command, args }, index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command, ...(args ? { args } : {}) }] })) },
-  }));
-  const panel = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false }));
-  for (const [index, { command, script }] of hooks.entries()) {
-    const { id } = panel["packdeck.hooks.list"]({}).find((hook) => hook.matcher === `Tool${index}`)!;
-    const { scriptPath, scriptContent, reach } = panel["packdeck.hooks.read"]({ id });
+  for (const [index, { scriptPath, scriptContent, reach }] of readEach(homes, hooks).entries()) {
+    const { command, script } = hooks[index];
     const file = script ? path.join(scripts, script) : undefined;
     assert.deepEqual({ scriptPath, scriptContent }, { scriptPath: file, scriptContent: script ? text[script] : undefined }, command);
     assert.deepEqual(reach.privateData.examples.filter((example) => example.file === file), script ? [{ what: ".env files", file, line: 2 }] : [], command);
   }
+});
+
+// Intent: on macOS and Linux Source and packdeck hooks read show the script of a settings hook that names it through ~/ or
+// "$HOME/…", as they do for its full path. Rule: the script shown is the one sh starts for that command, and none is shown
+// when sh starts none or the script is outside the agents' folders. sh itself is asked, not the reader under test.
+test("bounded check: Source shows the script a settings hook names through the home folder exactly when sh starts it from the agents' folders (2 homes, 47 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
+  const at = ".claude/hooks/check.sh", other = "~/.claude/hooks/other.sh";
+  const words = [
+    `~/${at}`, `~/"${at}"`, `"$HOME/${at}"`, `"\${HOME}"/${at}`, `$HOME/${at}`, `"~/${at}"`, `'$HOME/${at}'`, "~/.claude/hooks/missing.sh", "~/elsewhere/check.sh",
+  ];
+  const hooks: SettingsHook[] = [
+    ...["", "sh ", "sh -e ", "sh -o errexit ", "sh -- "].flatMap((start) => words.map((word) => ({ command: `${start}${word} ${other}` }))),
+    { command: "sh", args: [`~/${at}`, other] }, { command: "sh", args: ["-e", `$HOME/${at}`, other] },
+  ];
+  const shown = ["plain", "First $& O'Last"].map((name) => {
+    const home = path.join(scratchFolder(t, "packdeck-hook-home-"), name), homes = defaultHomes(home);
+    const text = (says: string) => `#!/bin/sh\necho ${says}\n`;
+    const scripts: Record<string, string> = {
+      check: path.join(home, at), other: path.join(homes.claude, "hooks", "other.sh"), elsewhere: path.join(home, "elsewhere", "check.sh"),
+    };
+    for (const [says, file] of Object.entries(scripts)) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text(says), { mode: 0o755 });
+    }
+    let count = 0;
+    for (const [index, { scriptPath, scriptContent }] of readEach(homes, hooks).entries()) {
+      const { command, args } = hooks[index];
+      const says = spawnSync("/bin/sh", args ?? ["-c", command], { cwd: homes.claude, env: { HOME: home, PATH: "/usr/bin:/bin" }, encoding: "utf8" }).stdout.trim();
+      const expected = says && says !== "elsewhere" ? { scriptPath: scripts[says], scriptContent: text(says) } : { scriptPath: undefined, scriptContent: undefined };
+      assert.deepEqual({ scriptPath, scriptContent }, expected, `${[command, ...(args ?? [])].join(" ")} in a home named ${name}`);
+      if (scriptPath) count++;
+    }
+    return count;
+  });
+  // Each of the five starts shows the first five words, and only four in a home whose name holds a space, which splits a
+  // bare $HOME.
+  assert.deepEqual(shown, [5 * 5, 5 * 4]);
 });

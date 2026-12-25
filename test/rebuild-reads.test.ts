@@ -476,6 +476,11 @@ test("a script behind its program's options, or named like a program, is reporte
     { matcher: "Read", hook: { command: "node", args: ["--no-warnings", at("my guard.mjs")] }, shows: at("my guard.mjs") },
     { matcher: "Glob", hook: { command: `"${at("python")}" -u "${at("next.mjs")}"` }, shows: at("python") },
     { matcher: "Grep", hook: { command: `"${node}" --no-warnings "${at("strict.mjs")}"` }, shows: at("strict.mjs") },
+    // Packdeck reads the home folder in these on macOS and Linux only.
+    ...(process.platform === "win32" ? [] : [
+      { matcher: "Task", hook: { command: "node --no-warnings ~/.codex/checks/tilde.mjs" }, shows: at("tilde.mjs") },
+      { matcher: "WebFetch", hook: { command: 'node --no-warnings "$HOME/.codex/checks/variable.mjs"' }, shows: at("variable.mjs") },
+    ]),
   ];
   for (const file of [...cases.map(({ shows }) => shows), at("next.mjs"), at(".env"), node]) put(file, "first\n");
   put(path.join(codex, "hooks.json"), JSON.stringify({ hooks: { PreToolUse: cases.map(({ matcher, hook }) => ({ matcher, hooks: [{ type: "command", ...hook }] })) } }));
