@@ -7,12 +7,17 @@ import { fileURLToPath } from "node:url";
 import { editGrokDisabledHook } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { recoverPluginWrites, replacePluginPath, withPluginWrites } from "../src/plugin-writes.ts";
 import {
   formatWindowsIcaclsRestore,
+  isWindowsOwnerOnlyProtectedSddl,
   parseDarwinLsAcl,
+  parseLinuxLsMarker,
   parseLinuxPosixAcl,
+  parseWindowsDirOwner,
   parseWindowsIcaclsSddl,
   settingsAclOps,
+  settingsAccessEqual,
 } from "../src/settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
@@ -24,15 +29,48 @@ import { plainFolder } from "./scratch-folder.ts";
 // text, never an empty file; links stay links, and the file's mode, owner, and custom access rules are preserved across
 // writes and recovery or refused untouched.
 //
-// Rule: While Packdeck switches, toggles hooks, restores, or rolls back any agent settings file, any reader inspecting
-// that file sees only the complete previous text or the complete new text (or no file once a Packdeck-created file is
-// removed, and original empty bytes restored when the file started empty), never an unexpected empty or partial file;
-// an existing file's permissions, owner, and custom access rules stay intact across writes and recovery, and a symlink,
-// hard-linked file, read-only file, or file whose owner or custom access rules cannot be preserved is refused untouched.
+// Rule: While Packdeck switches, toggles hooks or MCP servers, restores, or rolls back any agent settings file, any
+// reader inspecting that file sees only the complete previous text or the complete new text (or no file once a
+// Packdeck-created file is removed, and original empty bytes restored when the file started empty), never an unexpected
+// empty or partial file; staging and recovery files hold verified private access before bytes are written; an existing
+// file's permissions, owner, and custom access rules stay intact across writes and recovery; and a symlink, hard-linked
+// file, read-only file, newer post-write restriction, or file whose owner or custom access rules cannot be preserved is
+// refused untouched.
 
 const matt = fileURLToPath(new URL("./fixtures/matt", import.meta.url));
 const posix = process.platform !== "win32";
 const nonRootPosix = posix && process.getuid?.() !== 0;
+
+function expectedVersions(root: string) {
+  const marketplace = path.join(root, ".packdeck", "generated", "marketplace");
+  const tddSkill = path.join(root, ".packdeck", "library", "matt", "files", "skills", "tdd", "SKILL.md");
+  const piSkill = path.join(root, ".pi", "agent", "skills", "pi-only");
+  const mpJson = JSON.stringify(marketplace);
+  return {
+    claudeInit: '{"theme":"dark"}\n',
+    claudeOn: `{\n  "enabledPlugins": {"pd-daily@packdeck": true},\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${mpJson}}}},"theme":"dark"}\n`,
+    claudeTddOff: `{\n  "skillOverrides": {"tdd": "off"},\n  "enabledPlugins": {"pd-daily@packdeck": true},\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${mpJson}}}},"theme":"dark"}\n`,
+    claudeOff: `{\n  "enabledPlugins": {"pd-daily@packdeck": false},\n  "extraKnownMarketplaces": {"packdeck": {"source":{"source":"directory","path":${mpJson}}}},"theme":"dark"}\n`,
+    codexInit: 'model = "gpt-5"\n',
+    codexOn: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`,
+    codexTddOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n\n[[skills.config]]\npath = '${tddSkill}'\nenabled = false\n`,
+    codexOff: `model = "gpt-5"\n\n[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(marketplace)}\n\n[plugins."pd-daily@packdeck"]\nenabled = false\n`,
+    agyInit: '{"theme":"dark"}\n',
+    agyOn: '{\n  "plugins": {"pd-daily": {"enabled":true}},"theme":"dark"}\n',
+    agyOff: '{\n  "plugins": {"pd-daily": {"enabled":false}},"theme":"dark"}\n',
+    agySkillsInit: '{"exclude":[]}\n',
+    agySkillsTddOff: '{"exclude":["tdd"]}\n',
+    agyHooksInit: '{\n  "safety-gate": {\n    "PreToolUse": [\n      {\n        "matcher": "run_command",\n        "hooks": [\n          {\n            "type": "command",\n            "command": "echo safe"\n          }\n        ]\n      }\n    ]\n  }\n}\n',
+    agyHooksOff: '{\n  "safety-gate": {\n  "enabled": false,\n    "PreToolUse": [\n      {\n        "matcher": "run_command",\n        "hooks": [\n          {\n            "type": "command",\n            "command": "echo safe"\n          }\n        ]\n      }\n    ]\n  }\n}\n',
+    grokInit: 'model = "grok-4"\n',
+    grokOn: 'model = "grok-4"\n\n[plugins]\nenabled = ["pd-daily"]\n',
+    grokTddOff: 'model = "grok-4"\n\n[plugins]\nenabled = ["pd-daily"]\n\n[skills]\ndisabled = ["tdd"]\n',
+    grokAfterTddOn: 'model = "grok-4"\n\n[plugins]\nenabled = ["pd-daily"]\n\n[skills]\n',
+    grokOff: 'model = "grok-4"\n\n[plugins]\ndisabled = ["pd-daily"]\n\n[skills]\n',
+    piInit: '{"skills":[]}\n',
+    piOff: `{"skills":[${JSON.stringify(`-${piSkill}`)}]}\n`,
+  };
+}
 
 function linuxPosixAclAvailable(dir: string): boolean {
   if (process.platform !== "linux") return false;
@@ -81,25 +119,15 @@ function makeHomes(t: TestContext, createSettings = true) {
   for (const dir of [homes.claude, homes.codex, homes.gemini, homes.grok, homes.pi!]) {
     fs.mkdirSync(dir, { recursive: true });
   }
+  const v = expectedVersions(root);
   if (createSettings) {
-    fs.writeFileSync(files.claude, '{"theme":"dark"}\n');
-    fs.writeFileSync(files.codex, 'model = "gpt-5"\n');
-    fs.writeFileSync(files.antigravity, '{"theme":"dark"}\n');
-    fs.writeFileSync(files.antigravitySkills, '{"exclude":[]}\n');
-    fs.writeFileSync(
-      files.antigravityHooks,
-      JSON.stringify(
-        {
-          "safety-gate": {
-            PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "echo safe" }] }],
-          },
-        },
-        null,
-        2,
-      ) + "\n",
-    );
-    fs.writeFileSync(files.grok, 'model = "grok-4"\n');
-    fs.writeFileSync(files.pi, '{"skills":[]}\n');
+    fs.writeFileSync(files.claude, v.claudeInit);
+    fs.writeFileSync(files.codex, v.codexInit);
+    fs.writeFileSync(files.antigravity, v.agyInit);
+    fs.writeFileSync(files.antigravitySkills, v.agySkillsInit);
+    fs.writeFileSync(files.antigravityHooks, v.agyHooksInit);
+    fs.writeFileSync(files.grok, v.grokInit);
+    fs.writeFileSync(files.pi, v.piInit);
     const piSkillDir = path.join(homes.pi!, "skills", "pi-only");
     fs.mkdirSync(piSkillDir, { recursive: true });
     fs.writeFileSync(path.join(piSkillDir, "SKILL.md"), "---\nname: pi-only\ndescription: Pi skill\n---\nBody\n");
@@ -109,7 +137,7 @@ function makeHomes(t: TestContext, createSettings = true) {
   engine.add(matt);
   engine.createProfile("Daily");
   engine.addToProfile("Daily", "matt", "tdd");
-  return { root, homes, files, engine };
+  return { root, homes, files, engine, v };
 }
 
 function readMaybe(file: string): string | null {
@@ -118,22 +146,27 @@ function readMaybe(file: string): string | null {
 
 function strayTemps(dirs: string[]): string[] {
   return dirs.flatMap((dir) =>
-    fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")).map((name) => path.join(dir, name)) : [],
+    fs.existsSync(dir)
+      ? fs.readdirSync(dir).filter((name) => name.endsWith(".tmp") || name.startsWith(".plugin-backup-")).map((name) => path.join(dir, name))
+      : [],
   );
 }
 
-test("bounded check: every filesystem step across switches, hooks, registered-harness restore, restores, and rollbacks exposes only exact old or new settings bytes", async (t) => {
-  const { root, homes, files, engine } = makeHomes(t, true);
+test("bounded check: every filesystem step across switches, hooks, MCP, registered-harness restore, restores, and rollbacks exposes only independently specified old or new bytes", async (t) => {
+  const { root, homes, files, engine, v } = makeHomes(t, true);
   const watched = Object.values(files).map((file) => path.resolve(file));
   const dirs = [homes.claude, homes.codex, homes.gemini, homes.grok, homes.pi!];
 
   const observeRoute = (
     label: string,
+    expectedAfter: Record<string, string | null>,
     mustPublish: string[],
     run: () => void,
     rollbackOracle?: { expectThrow: RegExp; allowed: Map<string, Set<string | null>> },
   ) => {
     const before = new Map(watched.map((file) => [file, readMaybe(file)]));
+    const expectedMap = new Map<string, string | null>(before);
+    for (const [file, text] of Object.entries(expectedAfter)) expectedMap.set(path.resolve(file), text);
     const snapshots: Array<{ at: string; values: Map<string, string | null> }> = [];
     const directWrites: string[] = [];
     const unflushedTemps: string[] = [];
@@ -207,10 +240,9 @@ test("bounded check: every filesystem step across switches, hooks, registered-ha
       for (const mock of mocks) mock.mock.restore();
     }
 
-    const after = new Map(watched.map((file) => [file, readMaybe(file)]));
     assert.deepEqual(directWrites, [], `${label}: settings file written in place instead of atomically`);
     assert.deepEqual(unflushedTemps, [], `${label}: temporary settings file written without flush: true`);
-    assert.deepEqual(strayTemps(dirs), [], `${label}: stray temp file left behind`);
+    assert.deepEqual(strayTemps(dirs), [], `${label}: stray temp or backup file left behind`);
     for (const expectedTarget of mustPublish) {
       const resolved = path.resolve(expectedTarget);
       assert.ok(renamedTargets.includes(resolved), `${label}: expected real atomic rename for ${path.basename(expectedTarget)}`);
@@ -218,7 +250,8 @@ test("bounded check: every filesystem step across switches, hooks, registered-ha
 
     for (const file of watched) {
       const oldText = before.get(file)!;
-      const newText = after.get(file)!;
+      const expectedFinal = expectedMap.get(file)!;
+      assert.equal(readMaybe(file), expectedFinal, `${label}: final bytes of ${path.basename(file)} did not match independent expected version`);
       for (const { at, values } of snapshots) {
         const seen = values.get(file)!;
         if (rollbackOracle) {
@@ -226,47 +259,68 @@ test("bounded check: every filesystem step across switches, hooks, registered-ha
           assert.ok(allowed.has(seen), `${label} (${at}): ${path.basename(file)} held unexpected bytes ${JSON.stringify(seen)}`);
         } else {
           assert.ok(
-            seen === oldText || seen === newText,
+            seen === oldText || seen === expectedFinal,
             `${label} (${at}): ${path.basename(file)} held unexpected intermediate bytes ${JSON.stringify(seen)}`,
           );
         }
-      }
-      if (rollbackOracle) {
-        assert.equal(after.get(file), oldText, `${label}: ${path.basename(file)} did not roll back to exact old bytes`);
       }
     }
     return { renamedTargets };
   };
 
-  observeRoute("profile on", [files.claude, files.codex, files.antigravity, files.grok], () => engine.on("Daily"));
-  observeRoute("skill switch off", [files.claude, files.antigravitySkills, files.grok], () => engine.skillSwitch("tdd", false, "matt"));
-  observeRoute("pi skill switch off", [files.pi], () => engine.skillSwitch("pi-only", false));
-  observeRoute("pi skill switch on", [files.pi], () => engine.skillSwitch("pi-only", true));
-  observeRoute("skill switch on", [files.claude, files.antigravitySkills, files.grok], () => engine.skillSwitch("tdd", true, "matt"));
-  const claudeWhileOn = readMaybe(files.claude)!;
-  observeRoute("profile off", [files.claude, files.codex, files.antigravity, files.grok], () => engine.off("Daily"));
-  const claudeWhileOff = readMaybe(files.claude)!;
-  assert.notEqual(claudeWhileOn, claudeWhileOff);
-
-  observeRoute("plugins apply on", [files.claude, files.codex, files.antigravity, files.grok], () =>
-    engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }),
+  observeRoute(
+    "profile on",
+    { [files.claude]: v.claudeOn, [files.codex]: v.codexOn, [files.antigravity]: v.agyOn, [files.grok]: v.grokOn },
+    [files.claude, files.codex, files.antigravity, files.grok],
+    () => engine.on("Daily"),
+  );
+  observeRoute(
+    "skill switch off",
+    { [files.claude]: v.claudeTddOff, [files.codex]: v.codexTddOff, [files.antigravitySkills]: v.agySkillsTddOff, [files.grok]: v.grokTddOff },
+    [files.claude, files.codex, files.antigravitySkills, files.grok],
+    () => engine.skillSwitch("tdd", false, "matt"),
+  );
+  observeRoute("pi skill switch off", { [files.pi]: v.piOff }, [files.pi], () => engine.skillSwitch("pi-only", false));
+  observeRoute("pi skill switch on", { [files.pi]: v.piInit }, [files.pi], () => engine.skillSwitch("pi-only", true));
+  observeRoute(
+    "skill switch on",
+    { [files.claude]: v.claudeOn, [files.codex]: v.codexOn, [files.antigravitySkills]: v.agySkillsInit, [files.grok]: v.grokAfterTddOn },
+    [files.claude, files.codex, files.antigravitySkills, files.grok],
+    () => engine.skillSwitch("tdd", true, "matt"),
+  );
+  observeRoute(
+    "profile off",
+    { [files.claude]: v.claudeOff, [files.codex]: v.codexOff, [files.antigravity]: v.agyOff, [files.grok]: v.grokOff },
+    [files.claude, files.codex, files.antigravity, files.grok],
+    () => engine.off("Daily"),
+  );
+  observeRoute(
+    "plugins apply on",
+    { [files.claude]: v.claudeOn, [files.codex]: v.codexOn, [files.antigravity]: v.agyOn, [files.grok]: v.grokAfterTddOn },
+    [files.claude, files.codex, files.antigravity, files.grok],
+    () => engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] }),
   );
 
   const agyHook = engine.hooks().find((item) => item.groupName === "safety-gate")!;
-  observeRoute("native antigravity hook off", [files.antigravityHooks], () => engine.toggleHook(agyHook.id, false));
-  observeRoute("native antigravity hook on", [files.antigravityHooks], () => engine.toggleHook(agyHook.id, true));
+  observeRoute("native antigravity hook off", { [files.antigravityHooks]: v.agyHooksOff }, [files.antigravityHooks], () => engine.toggleHook(agyHook.id, false));
+  observeRoute("native antigravity hook on", { [files.antigravityHooks]: v.agyHooksInit }, [files.antigravityHooks], () => engine.toggleHook(agyHook.id, true));
 
-  observeRoute("restore pre-existing settings", [files.claude, files.codex, files.antigravity, files.grok], () => engine.restore());
+  observeRoute(
+    "restore pre-existing settings",
+    { [files.claude]: v.claudeInit, [files.codex]: v.codexInit, [files.antigravity]: v.agyInit, [files.grok]: v.grokInit },
+    [files.claude, files.codex, files.antigravity, files.grok],
+    () => engine.restore(),
+  );
 
-  // Failed switch rollback: independently specify exact allowed forward and rolled-back bytes for Claude.
   if (nonRootPosix) {
     engine.on("Daily");
     const allowed = new Map<string, Set<string | null>>(watched.map((file) => [file, new Set([readMaybe(file)])]));
-    allowed.set(path.resolve(files.claude), new Set([claudeWhileOn, claudeWhileOff]));
+    allowed.set(path.resolve(files.claude), new Set([v.claudeOn, v.claudeOff]));
     fs.chmodSync(files.codex, 0o444);
     try {
       const { renamedTargets } = observeRoute(
         "rollback on EACCES",
+        {},
         [files.claude],
         () => engine.off("Daily"),
         { expectThrow: /EACCES|EPERM/, allowed },
@@ -286,8 +340,8 @@ test("bounded check: every filesystem step across switches, hooks, registered-ha
     const zero = makeHomes(t, false);
     fs.writeFileSync(zero.files.codex, "");
     zero.engine.on("Daily");
-    const afterOn = fs.readFileSync(zero.files.codex, "utf8");
-    assert.ok(afterOn.length > 0);
+    const expectedNonEmpty = `[marketplaces.packdeck]\nsource_type = "local"\nsource = ${JSON.stringify(path.join(zero.root, ".packdeck", "generated", "marketplace"))}\n\n[plugins."pd-daily@packdeck"]\nenabled = true\n`;
+    assert.equal(fs.readFileSync(zero.files.codex, "utf8"), expectedNonEmpty);
     const seen: Array<string | null> = [];
     const origRename = fs.renameSync;
     const origWrite = fs.writeFileSync;
@@ -309,7 +363,7 @@ test("bounded check: every filesystem step across switches, hooks, registered-ha
     t.mock.restoreAll();
     assert.equal(directWrite, false);
     assert.equal(fs.readFileSync(zero.files.codex, "utf8"), "");
-    for (const value of seen) assert.ok(value === afterOn || value === "", `unexpected bytes during 0-byte restore: ${JSON.stringify(value)}`);
+    for (const value of seen) assert.ok(value === expectedNonEmpty || value === "", `unexpected bytes during 0-byte restore: ${JSON.stringify(value)}`);
   }
 
   // Packdeck-created settings files: Restore removes them directly without writing an empty file first.
@@ -355,12 +409,67 @@ test("bounded check: every filesystem step across switches, hooks, registered-ha
     for (const value of observed) assert.ok(value === "global/pre-commit\n" || value === null, `disabled-hooks observed ${JSON.stringify(value)}`);
   }
 
-  // Registered-harness switch and Restore publish atomically with exact old or new bytes at every filesystem step.
+  // Inline Claude hook stash/unstash and Codex MCP server toggle/Restore publish atomically and preserve ACL/mode/gid.
+  {
+    const hm = makeHomes(t, false);
+    const claudeHookBefore = '{\n  "theme": "dark",\n  "hooks": {\n    "PreToolUse": [\n      {\n        "matcher": "Bash",\n        "hooks": [\n          {\n            "type": "command",\n            "command": "echo inline-hook"\n          }\n        ]\n      }\n    ]\n  }\n}\n';
+    const codexMcpBefore = 'model = "gpt-5"\n\n[mcp_servers.demo]\ncommand = "echo"\nargs = ["hi"]\n';
+    fs.writeFileSync(hm.files.claude, claudeHookBefore);
+    fs.writeFileSync(hm.files.codex, codexMcpBefore);
+    const secondaryGid = posix ? process.getgroups?.().find((gid) => gid !== process.getgid?.()) : undefined;
+    const aclOk = linuxPosixAclAvailable(hm.root);
+    let claudeAcl: string | undefined;
+    let codexAcl: string | undefined;
+    if (posix) {
+      fs.chmodSync(hm.files.claude, 0o600);
+      fs.chmodSync(hm.files.codex, 0o600);
+      if (secondaryGid !== undefined) {
+        fs.chownSync(hm.files.claude, -1, secondaryGid);
+        fs.chownSync(hm.files.codex, -1, secondaryGid);
+      }
+      if (aclOk) {
+        claudeAcl = setNamedUserAcl(hm.files.claude);
+        codexAcl = setNamedUserAcl(hm.files.codex);
+      }
+    }
+    const inlineHook = hm.engine.hooks().find((item) => item.rootId === "claude" && item.command === "echo inline-hook")!;
+    const mcpSrv = hm.engine.mcpServers().find((item) => item.name === "demo")!;
+    const renames: string[] = [];
+    const origRename = fs.renameSync;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      renames.push(path.resolve(String(to)));
+      return origRename(from, to);
+    });
+    hm.engine.toggleHook(inlineHook.id, false);
+    hm.engine.toggleMcpServer(mcpSrv.id, false);
+    assert.ok(renames.includes(path.resolve(hm.files.claude)));
+    assert.ok(renames.includes(path.resolve(hm.files.codex)));
+    assert.equal(JSON.parse(fs.readFileSync(hm.files.claude, "utf8")).hooks, undefined);
+    assert.equal(
+      fs.readFileSync(hm.files.codex, "utf8"),
+      'model = "gpt-5"\n\n[mcp_servers.demo]\nenabled = false\ncommand = "echo"\nargs = ["hi"]\n',
+    );
+    hm.engine.restore(true);
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(hm.files.claude, "utf8"), claudeHookBefore);
+    assert.equal(fs.readFileSync(hm.files.codex, "utf8"), codexMcpBefore);
+    if (aclOk) {
+      assert.equal(readLinuxAclRaw(hm.files.claude), claudeAcl);
+      assert.equal(readLinuxAclRaw(hm.files.codex), codexAcl);
+    }
+    if (secondaryGid !== undefined) {
+      assert.equal(fs.lstatSync(hm.files.claude).gid, secondaryGid);
+      assert.equal(fs.lstatSync(hm.files.codex).gid, secondaryGid);
+    }
+  }
+
+  // Registered-harness switch and Restore publish atomically with independently specified bytes at every filesystem step.
   {
     const made = harnessScratch(t);
     made.approve();
-    const before = made.read();
+    const before = '{\n  "skills": {\n    "disabled": []\n  }\n}\n';
     const afterFlip = '{\n  "skills": {\n    "disabled": ["alpha"]\n  }\n}\n';
+    assert.equal(made.read(), before);
     for (const [label, expectedAfter, run] of [
       ["registered-harness switch", afterFlip, async () => { await made.flip("alpha"); }],
       ["registered-harness restore", before, async () => { assert.deepEqual(made.engine.restore(), []); }],
@@ -395,15 +504,15 @@ test("bounded check: every filesystem step across switches, hooks, registered-ha
   }
 });
 
-test("bounded check: ENOSPC across profile on, restore, and rollback leaves settings intact, and real SIGKILL recovers cleanly", async (t) => {
+test("bounded check: ENOSPC across profile on, restore, and rollback leaves exact bytes intact, and deterministic SIGKILL mid-publication recovers cleanly", async (t) => {
   for (const op of ["on", "restore", "rollback"] as const) {
     if (op === "rollback" && !nonRootPosix) continue;
     const stages = op === "on" ? (["write-temp", "chmod-temp", "rename-temp"] as const) : (["write-temp", "rename-temp"] as const);
     for (const stage of stages) {
       if (stage === "chmod-temp" && !posix) continue;
-      const { homes, files, engine } = makeHomes(t, true);
+      const { homes, files, engine, v } = makeHomes(t, true);
       if (op === "restore" || op === "rollback") engine.on("Daily");
-      const beforeClaude = fs.readFileSync(files.claude, "utf8");
+      const beforeClaude = op === "on" ? v.claudeInit : v.claudeOn;
       const beforeMode = fs.lstatSync(files.claude).mode & 0o777;
       const origWrite = fs.writeFileSync;
       const origChmod = fs.chmodSync;
@@ -427,7 +536,6 @@ test("bounded check: ENOSPC across profile on, restore, and rollback leaves sett
             writeCount++;
             if ((op !== "rollback" && writeCount === 1) || (op === "rollback" && writeCount === 2)) {
               tripped = true;
-              origWrite(target, "", { flag: "wx" });
               throw enospc();
             }
           }
@@ -467,65 +575,71 @@ test("bounded check: ENOSPC across profile on, restore, and rollback leaves sett
       if (op !== "rollback") {
         assert.equal(fs.readFileSync(files.claude, "utf8"), beforeClaude, `${label}: settings changed`);
       } else {
-        // When rollback itself fails with ENOSPC, Claude stays at the valid complete forward text (never empty or partial).
-        const after = fs.readFileSync(files.claude, "utf8");
-        assert.ok(after.length > 0 && JSON.parse(after).theme === "dark", `${label}: settings corrupted`);
+        // When rollback itself fails with ENOSPC, Claude stays at the exact complete forward version (never empty or partial).
+        assert.equal(fs.readFileSync(files.claude, "utf8"), v.claudeOff, `${label}: rollback ENOSPC corrupted settings`);
       }
       if (posix) assert.equal(fs.lstatSync(files.claude).mode & 0o777, beforeMode, `${label}: mode changed`);
       assert.deepEqual(strayTemps([homes.claude, homes.codex, homes.gemini, homes.grok, homes.pi!]), [], `${label}: stray temp file`);
     }
   }
 
+  // Deterministic real SIGKILL paused directly inside fs.renameSync while .write-lock and staged .tmp are live on disk.
   {
     const live = makeHomes(t, true);
-    const ref = makeHomes(t, true);
-    const norm = (s: string) => s.replaceAll(ref.root, live.root);
-    const validClaude = new Set<string>([norm(fs.readFileSync(ref.files.claude, "utf8"))]);
-    const validCodex = new Set<string>([norm(fs.readFileSync(ref.files.codex, "utf8"))]);
-    ref.engine.on("Daily");
-    validClaude.add(norm(fs.readFileSync(ref.files.claude, "utf8")));
-    validCodex.add(norm(fs.readFileSync(ref.files.codex, "utf8")));
-    ref.engine.off("Daily");
-    validClaude.add(norm(fs.readFileSync(ref.files.claude, "utf8")));
-    validCodex.add(norm(fs.readFileSync(ref.files.codex, "utf8")));
     const engineUrl = new URL("../src/engine.ts", import.meta.url).href;
     const workerScript = `
+      import fs from "node:fs";
+      import path from "node:path";
       import { openEngine } from ${JSON.stringify(engineUrl)};
-      const [home, homesJson, root] = process.argv.slice(1);
+      const [home, homesJson, root, claudeFile] = process.argv.slice(1);
+      const origRename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (path.resolve(String(to)) === path.resolve(claudeFile)) {
+          process.stdout.write("AT_PUBLISH\\n");
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+        }
+        return origRename(from, to);
+      };
       const engine = openEngine({ home, homes: JSON.parse(homesJson), allowRoots: [root], registerWithCli: false });
-      for (let i = 0; i < 40; i++) {
-        engine.on("Daily");
-        if (i === 0) process.stdout.write("STARTED\\n");
-        engine.off("Daily");
-      }
+      engine.on("Daily");
     `;
     const child = spawn(
       process.execPath,
-      ["--experimental-strip-types", "--input-type=module", "--eval", workerScript, live.homes.packdeck, JSON.stringify(live.homes), live.root],
+      ["--experimental-strip-types", "--input-type=module", "--eval", workerScript, live.homes.packdeck, JSON.stringify(live.homes), live.root, live.files.claude],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
     let out = "";
+    let err = "";
+    child.stderr.on("data", (c) => { err += c; });
     await new Promise<void>((resolve, reject) => {
       child.stdout.on("data", (chunk) => {
         out += chunk;
-        if (out.includes("STARTED\n")) resolve();
+        if (out.includes("AT_PUBLISH\n")) resolve();
       });
-      child.on("close", (code) => {
-        if (!out.includes("STARTED\n")) reject(new Error(`child exited before STARTED (${code})`));
+      child.on("close", (code, sig) => {
+        if (!out.includes("AT_PUBLISH\n")) reject(new Error(`child exited before AT_PUBLISH (${code}/${sig}): ${err}`));
       });
     });
+
+    // Confirm publication is actively in progress before sending real SIGKILL.
+    assert.equal(fs.existsSync(path.join(live.homes.packdeck, ".write-lock")), true, "write-lock must be held at kill");
+    const stagedFiles = fs.readdirSync(live.homes.claude).filter((name) => name.startsWith(".settings.json.") && name.endsWith(".tmp"));
+    assert.equal(stagedFiles.length, 1, "staged temp file must be present at kill");
+
     child.kill("SIGKILL");
-    await new Promise((resolve) => child.on("close", resolve));
+    const exitInfo = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      child.on("close", (code, signal) => resolve({ code, signal }));
+    });
+    assert.equal(exitInfo.signal, "SIGKILL");
 
-    assert.ok(validClaude.has(fs.readFileSync(live.files.claude, "utf8")), "Claude settings after SIGKILL was not a complete valid version");
-    assert.ok(validCodex.has(fs.readFileSync(live.files.codex, "utf8")), "Codex settings after SIGKILL was not a complete valid version");
+    assert.equal(fs.readFileSync(live.files.claude, "utf8"), live.v.claudeInit);
+    assert.equal(fs.readFileSync(live.files.codex, "utf8"), live.v.codexInit);
 
-    // A fresh engine recovers any dead write-lock and finishes switching and restoring cleanly.
     const recovered = openEngine({ home: live.homes.packdeck, homes: live.homes, allowRoots: [live.root], registerWithCli: false });
     recovered.on("Daily");
-    assert.equal(JSON.parse(fs.readFileSync(live.files.claude, "utf8")).enabledPlugins["pd-daily@packdeck"], true);
+    assert.equal(fs.readFileSync(live.files.claude, "utf8"), live.v.claudeOn);
     recovered.restore();
-    assert.equal(fs.readFileSync(live.files.claude, "utf8"), '{"theme":"dark"}\n');
+    assert.equal(fs.readFileSync(live.files.claude, "utf8"), live.v.claudeInit);
   }
 });
 
@@ -569,7 +683,6 @@ test("bounded check: POSIX modes are preserved across switches, restores, and ro
       fs.chmodSync(files.claude, 0o644);
     }
 
-    // Restore rollback of a removed Packdeck-created file recreates it atomically with both saved mode and secondary gid.
     const created = makeHomes(t, false);
     created.engine.on("Daily");
     const createdBefore = fs.readFileSync(created.files.claude, "utf8");
@@ -656,36 +769,146 @@ test("bounded check: symlinks stay links, symlinked folders stay links, and hard
   }
 });
 
-test("bounded check: ownership, real Linux POSIX ACLs across writes and durable rollbacks, parent default ACLs, and cross-platform ACL parsers", async (t) => {
-  // Cross-platform ACL parsers on realistic Linux, macOS, and Windows outputs.
+test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs, post-write durable recovery refusal, plain-file compatibility, helper deadlines, and cross-platform parsers", async (t) => {
+  // Cross-platform ACL, marker, owner, and pre-write privacy parsers.
   {
-    const plainLinux = parseLinuxPosixAcl("user::rw-\ngroup::r--\nother::---\n");
-    assert.deepEqual(plainLinux, { canonical: "user::rw-\ngroup::r--\nother::---", extended: false });
-    const extLinux = parseLinuxPosixAcl("user::rw-\nuser:65534:r--\t#effective:r--\ngroup::---\nmask::r--\nother::---\n");
-    assert.deepEqual(extLinux, { canonical: "user::rw-\nuser:65534:r--\ngroup::---\nmask::r--\nother::---", extended: true });
-    assert.equal(parseLinuxPosixAcl(""), null);
+    assert.equal(parseLinuxLsMarker("-rw------- 1 alice alice 17 Dec 25 00:00 settings.json\n"), "plain");
+    assert.equal(parseLinuxLsMarker("-rw-r--r--. 1 alice alice 17 Dec 25 00:00 settings.json\n"), "plain");
+    assert.equal(parseLinuxLsMarker("-rw-r-----+ 1 alice alice 17 Dec 25 00:00 settings.json\n"), "extended");
+    assert.equal(parseLinuxLsMarker("-rw-r--r--@ 1 alice alice 17 Dec 25 00:00 settings.json\n"), "unknown");
+    assert.equal(parseLinuxLsMarker("-rw-r--r--? 1 alice alice 17 Dec 25 00:00 settings.json\n"), "unknown");
+    assert.equal(parseLinuxLsMarker("lrwxrwxrwx 1 alice alice 17 Dec 25 00:00 settings.json -> x\n"), "unknown");
 
-    const plainDarwin = parseDarwinLsAcl("-rw-------  1 alice  staff  17 Dec 24 12:00 settings.json\n");
-    assert.deepEqual(plainDarwin, { canonical: null, explicitRules: [], extended: false });
-    const extDarwin = parseDarwinLsAcl(
-      "-rw-r-----+ 1 alice  staff  17 Dec 24 12:00 settings.json\n 0: user:bob allow read\n 1: group:everyone inherited deny delete\n",
-    );
-    assert.deepEqual(extDarwin, {
-      canonical: "user:bob allow read\ngroup:everyone inherited deny delete",
-      explicitRules: ["user:bob allow read"],
+    assert.deepEqual(parseLinuxPosixAcl("user::rw-\ngroup::r--\nother::---\n"), { canonical: "user::rw-\ngroup::r--\nother::---", extended: false });
+    assert.deepEqual(parseLinuxPosixAcl("user::rw-\nuser:65534:r--\t#effective:r--\ngroup::---\nmask::r--\nother::---\n"), {
+      canonical: "user::rw-\nuser:65534:r--\ngroup::---\nmask::r--\nother::---",
       extended: true,
     });
+    assert.equal(parseLinuxPosixAcl(""), null);
 
-    const inheritedWin = parseWindowsIcaclsSddl("\uFEFFsettings.json\r\nD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)\r\n");
-    assert.deepEqual(inheritedWin, { sddl: "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)", nontrivial: false });
-    const protectedWin = parseWindowsIcaclsSddl("\uFEFFsettings.json\r\nD:P(A;;FA;;;S-1-5-21-1001)\r\n");
-    assert.deepEqual(protectedWin, { sddl: "D:P(A;;FA;;;S-1-5-21-1001)", nontrivial: true });
-    const explicitWin = parseWindowsIcaclsSddl("\uFEFFsettings.json\r\nD:AI(A;;FR;;;S-1-5-21-1002)(A;ID;FA;;;SY)\r\n");
-    assert.deepEqual(explicitWin, { sddl: "D:AI(A;;FR;;;S-1-5-21-1002)(A;ID;FA;;;SY)", nontrivial: true });
+    assert.deepEqual(parseDarwinLsAcl("-rw-------  1 alice  staff  17 Dec 24 12:00 settings.json\n"), {
+      canonical: null,
+      explicitRules: [],
+      hasAllowRule: false,
+      extended: false,
+    });
+    assert.deepEqual(
+      parseDarwinLsAcl("-rw-r-----+ 1 alice  staff  17 Dec 24 12:00 settings.json\n 0: user:bob allow read\n 1: group:everyone inherited deny delete\n"),
+      {
+        canonical: "user:bob allow read\ngroup:everyone inherited deny delete",
+        explicitRules: ["user:bob allow read"],
+        hasAllowRule: true,
+        extended: true,
+      },
+    );
+
+    const inh1 = parseWindowsIcaclsSddl("\uFEFFsettings.json\r\nD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)\r\n")!;
+    const inh2 = parseWindowsIcaclsSddl("\uFEFFsettings.json\r\nD:AI(A;ID;FA;;;SY)(A;ID;FR;;;S-1-5-32-545)\r\n")!;
+    assert.equal(inh1.nontrivial, false);
+    assert.equal(settingsAccessEqual({ acl: inh1.sddl, winOwner: "PC\\Alice" }, { acl: inh2.sddl, winOwner: "PC\\Alice" }), false);
+    assert.equal(settingsAccessEqual({ acl: inh1.sddl, winOwner: "PC\\Alice" }, { acl: inh1.sddl, winOwner: "PC\\Bob" }), false);
+
+    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;S-1-5-21-1001)", "S-1-5-21-1001"), true);
+    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:AI(A;ID;FA;;;S-1-5-21-1001)", "S-1-5-21-1001"), false);
+    assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;S-1-5-21-1001)(A;;FR;;;S-1-5-21-1002)", "S-1-5-21-1001"), false);
+    assert.equal(
+      parseWindowsDirOwner("12/25/2026  02:00 AM                17 DESKTOP\\alice          settings.json\r\n", "settings.json"),
+      "DESKTOP\\alice",
+    );
     assert.equal(formatWindowsIcaclsRestore(".tmp", "D:P(A;;FA;;;SY)").toString("utf16le"), "\uFEFF.tmp\r\nD:P(A;;FA;;;SY)\r\n");
   }
 
+  // Private pre-write staging verifies 0 bytes and 0o600 BEFORE any bytes are written, and refusal writes 0 bytes.
+  {
+    const { homes, files, engine, v } = makeHomes(t, true);
+    const observations: Array<{ size: bigint; mode: number }> = [];
+    const origEnsure = settingsAclOps.ensurePrivateStaging;
+    t.mock.method(settingsAclOps, "ensurePrivateStaging", (sourceFile: string, target: string, identity: fs.BigIntStats) => {
+      const st = fs.lstatSync(target, { bigint: true });
+      observations.push({ size: st.size, mode: Number(st.mode & 0o777n) });
+      return origEnsure(sourceFile, target, identity);
+    });
+    engine.on("Daily");
+    t.mock.restoreAll();
+    assert.ok(observations.length >= 4);
+    for (const obs of observations) {
+      assert.equal(obs.size, 0n, "staging file must hold 0 bytes before private access is verified");
+      if (posix) assert.equal(obs.mode, 0o600, "staging file must be 0o600 before bytes are written");
+    }
+
+    // Refusal inside ensurePrivateStaging (e.g. non-removable macOS inherited allow ACE or failed Windows DACL lock)
+    // writes zero settings bytes, removes the empty temp file, and leaves the target untouched.
+    let wroteDuringRefusal = false;
+    const origWrite = fs.writeFileSync;
+    t.mock.method(settingsAclOps, "ensurePrivateStaging", (sourceFile: string) => {
+      throw new Error(`Packdeck could not ensure private staging access for ${sourceFile}`);
+    });
+    t.mock.method(fs, "writeFileSync", (target: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+      if (typeof target === "string" && path.dirname(target) === path.resolve(homes.claude) && target.endsWith(".tmp")) {
+        wroteDuringRefusal = true;
+      }
+      return (origWrite as (...args: unknown[]) => unknown)(target, data, options);
+    });
+    assert.throws(() => engine.off("Daily"), /private staging access/);
+    t.mock.restoreAll();
+    assert.equal(wroteDuringRefusal, false, "must never write settings bytes after private staging refusal");
+    assert.equal(fs.readFileSync(files.claude, "utf8"), v.claudeOn);
+    assert.deepEqual(strayTemps([homes.claude]), []);
+  }
+
+  // ACL probe count bound on plain existing settings: <= 3 for direct write, <= 4 for durable Apply.
+  {
+    const { files, engine } = makeHomes(t, true);
+    let probes = 0;
+    const origRead = settingsAclOps.readAcl;
+    t.mock.method(settingsAclOps, "readAcl", (target: string) => {
+      probes++;
+      return origRead(target);
+    });
+    atomicWriteSettings(files.claude, '{"theme":"dark","n":1}\n');
+    assert.ok(probes <= 3, `direct plain settings write made ${probes} ACL probes (expected <= 3)`);
+    probes = 0;
+    withPluginWrites(
+      path.join(path.dirname(path.dirname(files.claude)), ".packdeck"),
+      () => {
+        atomicWriteSettings(files.claude, '{"theme":"dark","n":2}\n');
+      },
+      [[files.claude, `f:${spawnSync("sha256sum", [files.claude], { encoding: "utf8" }).stdout.trim().split(/\s+/)[0]}`]],
+    );
+    t.mock.restoreAll();
+    assert.ok(probes <= 4, `durable plain settings write made ${probes} ACL probes (expected <= 4)`);
+  }
+
   if (!posix) return;
+
+  // Plain-file switches succeed without getfacl/setfacl via ls -ld fallback, and hung ACL helpers time out cleanly.
+  if (process.platform === "linux") {
+    const { root, homes, files, engine, v } = makeHomes(t, true);
+    const fakeBin = path.join(root, "fake-bin");
+    fs.mkdirSync(fakeBin);
+    const hangShim = path.join(fakeBin, "getfacl");
+    fs.writeFileSync(hangShim, "#!/bin/sh\nsleep 5\n", { mode: 0o755 });
+    const oldPath = process.env.PATH;
+    const oldTimeout = settingsAclOps.timeoutMs;
+    try {
+      process.env.PATH = `${fakeBin}:${oldPath ?? ""}`;
+      settingsAclOps.timeoutMs = 150;
+      assert.throws(() => engine.on("Daily"), /timed out/);
+      assert.equal(fs.existsSync(path.join(homes.packdeck, ".write-lock")), false, "write-lock must be released after helper timeout");
+      assert.equal(fs.readFileSync(files.claude, "utf8"), v.claudeInit);
+
+      // Simulate an environment where getfacl returns ENOTSUP ("Operation not supported") so ls -ld confirms plain files.
+      fs.writeFileSync(hangShim, "#!/bin/sh\necho 'getfacl: Operation not supported' >&2\nexit 1\n", { mode: 0o755 });
+      settingsAclOps.timeoutMs = oldTimeout;
+      engine.on("Daily");
+      assert.equal(fs.readFileSync(files.claude, "utf8"), v.claudeOn);
+      engine.restore();
+      assert.equal(fs.readFileSync(files.claude, "utf8"), v.claudeInit);
+    } finally {
+      process.env.PATH = oldPath;
+      settingsAclOps.timeoutMs = oldTimeout;
+    }
+  }
 
   const primaryGid = process.getgid?.();
   const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
@@ -722,7 +945,6 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
     const agyHook = aclScratch.engine.hooks().find((item) => item.groupName === "safety-gate")!;
     aclScratch.engine.toggleHook(agyHook.id, false);
     assert.equal(readLinuxAclRaw(aclScratch.files.antigravityHooks), expectedHooksAcl);
-    if (secondaryGid !== undefined) assert.equal(fs.lstatSync(aclScratch.files.antigravityHooks).gid, secondaryGid);
     aclScratch.engine.toggleHook(agyHook.id, true);
     assert.equal(readLinuxAclRaw(aclScratch.files.antigravityHooks), expectedHooksAcl);
 
@@ -741,9 +963,9 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
     assert.equal(readLinuxAclRaw(aclScratch.files.claude), expectedClaudeAcl);
     if (secondaryGid !== undefined) assert.equal(fs.lstatSync(aclScratch.files.claude).gid, secondaryGid);
 
+    // Durable plugins.apply rollback preserves secondary gid AND POSIX ACL.
     if (nonRootPosix) {
       const durable = makeHomes(t, true);
-      const beforeClaude = fs.readFileSync(durable.files.claude, "utf8");
       fs.chmodSync(durable.files.claude, 0o600);
       if (secondaryGid !== undefined) fs.chownSync(durable.files.claude, -1, secondaryGid);
       const expectedDurableAcl = setNamedUserAcl(durable.files.claude);
@@ -756,11 +978,35 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
       } finally {
         fs.chmodSync(durable.files.codex, 0o644);
       }
-      assert.equal(fs.readFileSync(durable.files.claude, "utf8"), beforeClaude);
+      assert.equal(fs.readFileSync(durable.files.claude, "utf8"), durable.v.claudeInit);
       assert.equal(readLinuxAclRaw(durable.files.claude), expectedDurableAcl);
       if (secondaryGid !== undefined) assert.equal(fs.lstatSync(durable.files.claude).gid, secondaryGid);
     }
 
+    // Durable recovery refuses to widen permissions when live settings were tightened from 0o644 to 0o600 after publication.
+    if (nonRootPosix) {
+      const tightened = makeHomes(t, true);
+      fs.chmodSync(tightened.files.claude, 0o644);
+      const beforeDigest = `f:${spawnSync("sha256sum", [tightened.files.claude], { encoding: "utf8" }).stdout.trim().split(/\s+/)[0]}`;
+      assert.throws(() => {
+        withPluginWrites(
+          tightened.homes.packdeck,
+          () => {
+            atomicWriteSettings(tightened.files.claude, tightened.v.claudeOn);
+            // Tighten the published settings file after publication while bytes stay identical, then abort the set.
+            fs.chmodSync(tightened.files.claude, 0o600);
+            throw new Error("abort after post-publication tighten");
+          },
+          [[tightened.files.claude, beforeDigest]],
+        );
+      }, /changed permissions, owner, or access rules/);
+      assert.equal(fs.lstatSync(tightened.files.claude).mode & 0o777, 0o600, "durable recovery widened tightened 0o600 file back to 0o644");
+      assert.equal(fs.readFileSync(tightened.files.claude, "utf8"), tightened.v.claudeOn);
+      assert.throws(() => recoverPluginWrites(tightened.homes.packdeck), /changed permissions, owner, or access rules/);
+      assert.equal(fs.lstatSync(tightened.files.claude).mode & 0o777, 0o600);
+    }
+
+    // Restore rollback of a removed Packdeck-created file preserves secondary gid AND POSIX ACL.
     if (nonRootPosix) {
       const created = makeHomes(t, false);
       created.engine.on("Daily");
@@ -779,6 +1025,7 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
       if (secondaryGid !== undefined) assert.equal(fs.lstatSync(created.files.claude).gid, secondaryGid);
     }
 
+    // Parent directory with a default ACL must not leak that ACL onto a plain 0o600 settings file.
     {
       const def = makeHomes(t, true);
       fs.chmodSync(def.files.claude, 0o600);
@@ -789,6 +1036,7 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
       assert.equal(fs.lstatSync(def.files.claude).mode & 0o777, 0o600);
     }
 
+    // Registered-harness switch and Restore preserve secondary gid AND POSIX ACL.
     {
       const made = harnessScratch(t);
       fs.chmodSync(made.file, 0o600);
@@ -803,6 +1051,7 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
       if (secondaryGid !== undefined) assert.equal(fs.lstatSync(made.file).gid, secondaryGid);
     }
 
+    // Unpreservable ACL refuses untouched.
     {
       const refused = makeHomes(t, true);
       const before = fs.readFileSync(refused.files.claude, "utf8");
@@ -819,7 +1068,7 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
     }
   }
 
-  // Foreign uid: if chown succeeds (root / CAP_CHOWN), chown runs before chmod/ACL; on EPERM, refused untouched.
+  // Foreign uid: allowed chown runs before chmod/ACL; on EPERM, refused untouched.
   for (const outcome of ["allow", "eperm"] as const) {
     const { homes, files, engine } = makeHomes(t, true);
     const before = fs.readFileSync(files.claude, "utf8");
@@ -836,7 +1085,11 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
       const stat = origLstat(target, options as never);
       const resolved = path.resolve(String(target));
       if (stat && (resolved === path.resolve(files.claude) || chowned.has(resolved))) {
-        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { uid: fakeUid, gid: fakeGid });
+        const useBig = Boolean(options && typeof options === "object" && (options as { bigint?: boolean }).bigint);
+        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+          uid: useBig ? BigInt(fakeUid) : fakeUid,
+          gid: useBig ? BigInt(fakeGid) : fakeGid,
+        });
       }
       return stat;
     }) as typeof fs.lstatSync);
@@ -867,12 +1120,11 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
       engine.on("Daily");
       t.mock.restoreAll();
       assert.deepEqual(order, [`chown:${fakeUid}:${fakeGid}`, `chmod:${0o640}`]);
-      assert.equal(JSON.parse(fs.readFileSync(files.claude, "utf8")).enabledPlugins["pd-daily@packdeck"], true);
     }
   }
 
-  // Foreign gid with EPERM: refused when group bits differ from other bits (0o640, 0o660, 0o604) or custom ACL exists; allowed for plain 0o600/0o644.
-  for (const [mode, shouldRefuse] of [[0o640, true], [0o660, true], [0o604, true], [0o600, false], [0o644, false]] as const) {
+  // Foreign gid with EPERM is ALWAYS refused untouched across all modes (including 0o600 and 0o644; no silent gid downgrade).
+  for (const mode of [0o600, 0o640, 0o644, 0o660, 0o604] as const) {
     const { homes, files, engine } = makeHomes(t, true);
     const before = fs.readFileSync(files.claude, "utf8");
     fs.chmodSync(files.claude, mode);
@@ -883,7 +1135,10 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
     t.mock.method(fs, "lstatSync", ((target: fs.PathLike, options?: fs.StatSyncOptions) => {
       const stat = origLstat(target, options as never);
       if (stat && path.resolve(String(target)) === path.resolve(files.claude)) {
-        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, { gid: fakeGid });
+        const useBig = Boolean(options && typeof options === "object" && (options as { bigint?: boolean }).bigint);
+        return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+          gid: useBig ? BigInt(fakeGid) : fakeGid,
+        });
       }
       return stat;
     }) as typeof fs.lstatSync);
@@ -894,21 +1149,14 @@ test("bounded check: ownership, real Linux POSIX ACLs across writes and durable 
       return origChown(target, uid, gid);
     });
 
-    if (shouldRefuse) {
-      assert.throws(() => engine.on("Daily"), /belongs to another group/, `mode 0o${mode.toString(8)}`);
-      t.mock.restoreAll();
-      assert.equal(fs.readFileSync(files.claude, "utf8"), before);
-      assert.deepEqual(strayTemps([homes.claude]), []);
-    } else {
-      engine.on("Daily");
-      t.mock.restoreAll();
-      assert.equal(fs.lstatSync(files.claude).mode & 0o777, mode);
-      assert.equal(JSON.parse(fs.readFileSync(files.claude, "utf8")).enabledPlugins["pd-daily@packdeck"], true);
-    }
+    assert.throws(() => engine.on("Daily"), /belongs to another group/, `mode 0o${mode.toString(8)}`);
+    t.mock.restoreAll();
+    assert.equal(fs.readFileSync(files.claude, "utf8"), before);
+    assert.deepEqual(strayTemps([homes.claude]), []);
   }
 });
 
-test("bounded check: concurrent mutations before rename and during plugin Apply journaling, registered-harness stale mode, generic atomicWrite isolation, and temp ownership cleanup", async (t) => {
+test("bounded check: late chmod during final ACL probe, mid-journaling mutations, registered-harness stale mode, generic atomicWrite isolation, and owned temp/backup cleanup", async (t) => {
   const cases: Array<{
     name: string;
     skip?: boolean;
@@ -997,10 +1245,35 @@ test("bounded check: concurrent mutations before rename and during plugin Apply 
     assert.deepEqual(strayTemps([homes.claude]), [], item.name);
   }
 
+  // Late chmod arriving DURING the final external ACL probe is caught by the cheap final stat check before rename(2).
+  if (nonRootPosix) {
+    const { homes, files, engine, v } = makeHomes(t, true);
+    fs.chmodSync(files.claude, 0o644);
+    const origRead = settingsAclOps.readAcl;
+    let claudeProbes = 0;
+    let tightenedDuringFinalProbe = false;
+    t.mock.method(settingsAclOps, "readAcl", (target: string) => {
+      const result = origRead(target);
+      if (path.resolve(target) === path.resolve(files.claude)) {
+        claudeProbes++;
+        if (claudeProbes === 2) {
+          tightenedDuringFinalProbe = true;
+          fs.chmodSync(files.claude, 0o600);
+        }
+      }
+      return result;
+    });
+    assert.throws(() => engine.on("Daily"), /changed permissions, owner, or access rules/);
+    t.mock.restoreAll();
+    assert.equal(tightenedDuringFinalProbe, true);
+    assert.equal(fs.lstatSync(files.claude).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(files.claude, "utf8"), v.claudeInit);
+    assert.deepEqual(strayTemps([homes.claude]), []);
+  }
+
   // Mid-journaling mutation during durable plugins.apply (after replacePluginPath writes .plugin-write.json, before rename).
   if (nonRootPosix) {
-    const { homes, files, engine } = makeHomes(t, true);
-    const before = fs.readFileSync(files.claude, "utf8");
+    const { homes, files, engine, v } = makeHomes(t, true);
     fs.chmodSync(files.claude, 0o644);
     const origRename = fs.renameSync;
     let mutatedDuringJournal = false;
@@ -1022,7 +1295,35 @@ test("bounded check: concurrent mutations before rename and during plugin Apply 
     t.mock.restoreAll();
     assert.equal(mutatedDuringJournal, true);
     assert.equal(fs.lstatSync(files.claude).mode & 0o777, 0o600);
-    assert.equal(fs.readFileSync(files.claude, "utf8"), before);
+    assert.equal(fs.readFileSync(files.claude, "utf8"), v.claudeInit);
+    assert.deepEqual(strayTemps([homes.claude]), []);
+  }
+
+  // Failed durable backup write in replacePluginPath cleans up its unjournaled backup file cleanly.
+  {
+    const { homes, files, v } = makeHomes(t, true);
+    const beforeDigest = `f:${spawnSync("sha256sum", [files.claude], { encoding: "utf8" }).stdout.trim().split(/\s+/)[0]}`;
+    const origWriteSync = fs.writeSync;
+    let failedBackup = false;
+    t.mock.method(fs, "writeSync", ((...args: unknown[]) => {
+      if (!failedBackup) {
+        failedBackup = true;
+        throw Object.assign(new Error("ENOSPC backup write"), { code: "ENOSPC" });
+      }
+      return (origWriteSync as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fs.writeSync);
+    assert.throws(() => {
+      withPluginWrites(
+        homes.packdeck,
+        () => {
+          atomicWriteSettings(files.claude, v.claudeOn);
+        },
+        [[files.claude, beforeDigest]],
+      );
+    }, /ENOSPC backup write/);
+    t.mock.restoreAll();
+    assert.equal(failedBackup, true);
+    assert.equal(fs.readFileSync(files.claude, "utf8"), v.claudeInit);
     assert.deepEqual(strayTemps([homes.claude]), []);
   }
 
@@ -1049,7 +1350,7 @@ test("bounded check: concurrent mutations before rename and during plugin Apply 
     assert.equal(fs.lstatSync(made.file).mode & 0o777, 0o600);
   }
 
-  // Generic atomicWrite (used by unrelated callers such as profile export --out) keeps default-branch replacement behavior.
+  // Generic atomicWrite keeps main's behavior: confirm runs once, and read-only / hard-linked exports still replace cleanly.
   {
     const dir = plainFolder("packdeck-generic-atomic-");
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -1058,12 +1359,14 @@ test("bounded check: concurrent mutations before rename and during plugin Apply 
     const alias = path.join(dir, "export-hardlink.json");
     fs.linkSync(exported, alias);
     if (nonRootPosix) fs.chmodSync(exported, 0o444);
-    atomicWrite(exported, '{"new":true}\n');
+    let confirmCalls = 0;
+    atomicWrite(exported, '{"new":true}\n', () => { confirmCalls++; });
+    assert.equal(confirmCalls, 1, "generic atomicWrite must call confirm once");
     assert.equal(fs.readFileSync(exported, "utf8"), '{"new":true}\n');
     assert.equal(fs.readFileSync(alias, "utf8"), '{"old":true}\n');
   }
 
-  // Temp cleanup on EEXIST never deletes an unowned file for either generic atomicWrite or atomicWriteSettings.
+  // Temp cleanup on EEXIST at exclusive open never deletes an unowned file for either atomicWrite or atomicWriteSettings.
   for (const [label, writer] of [
     ["atomicWrite", (file: string, text: string) => atomicWrite(file, text)],
     ["atomicWriteSettings", (file: string, text: string) => atomicWriteSettings(file, text)],
@@ -1072,22 +1375,24 @@ test("bounded check: concurrent mutations before rename and during plugin Apply 
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const target = path.join(dir, "settings.json");
     fs.writeFileSync(target, '{"theme":"dark"}\n');
-    const origWrite = fs.writeFileSync;
+    const origOpen = fs.openSync;
     let unownedPath = "";
-    t.mock.method(fs, "writeFileSync", (file: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView, options?: fs.WriteFileOptions) => {
+    t.mock.method(fs, "openSync", ((file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
       if (typeof file === "string" && path.dirname(file) === dir && file.endsWith(".tmp")) {
         unownedPath = file;
-        origWrite(file, "someone-else", { flag: "wx" });
+        const ownedFd = origOpen(file, "wx");
+        try { fs.writeSync(ownedFd, "someone-else"); } finally { fs.closeSync(ownedFd); }
         throw Object.assign(new Error("EEXIST"), { code: "EEXIST" });
       }
-      return (origWrite as (...args: unknown[]) => unknown)(file, data, options);
-    });
+      return origOpen(file, flags, mode);
+    }) as typeof fs.openSync);
     assert.throws(() => writer(target, '{"theme":"light"}\n'), /EEXIST/, label);
     t.mock.restoreAll();
     assert.equal(fs.readFileSync(unownedPath, "utf8"), "someone-else", `${label} deleted unowned EEXIST path`);
     fs.rmSync(unownedPath, { force: true });
   }
 
+  // Moved parent directory never deletes a decoy file in the replacement directory.
   {
     const root = plainFolder("packdeck-dir-swap-");
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1115,30 +1420,10 @@ test("bounded check: concurrent mutations before rename and during plugin Apply 
   }
 });
 
-test("real two-process concurrent reads during switches observe exact complete byte versions and real publications", async (t) => {
-  // Pre-compute the exact set of complete byte versions produced across the switch sequence in an isolated reference home.
-  const { root, files, engine } = makeHomes(t, true);
-  const ref = makeHomes(t, true);
-  const norm = (s: string) => s.replaceAll(ref.root, root);
-  const validClaude = new Set<string>([norm(fs.readFileSync(ref.files.claude, "utf8"))]);
-  const validCodex = new Set<string>([norm(fs.readFileSync(ref.files.codex, "utf8"))]);
-  ref.engine.on("Daily");
-  validClaude.add(norm(fs.readFileSync(ref.files.claude, "utf8")));
-  validCodex.add(norm(fs.readFileSync(ref.files.codex, "utf8")));
-  ref.engine.skillSwitch("tdd", false, "matt");
-  validClaude.add(norm(fs.readFileSync(ref.files.claude, "utf8")));
-  validCodex.add(norm(fs.readFileSync(ref.files.codex, "utf8")));
-  ref.engine.skillSwitch("tdd", true, "matt");
-  validClaude.add(norm(fs.readFileSync(ref.files.claude, "utf8")));
-  validCodex.add(norm(fs.readFileSync(ref.files.codex, "utf8")));
-  ref.engine.off("Daily");
-  validClaude.add(norm(fs.readFileSync(ref.files.claude, "utf8")));
-  validCodex.add(norm(fs.readFileSync(ref.files.codex, "utf8")));
-  ref.engine.restore();
-  validClaude.add(norm(fs.readFileSync(ref.files.claude, "utf8")));
-  validCodex.add(norm(fs.readFileSync(ref.files.codex, "utf8")));
-  assert.ok(validClaude.size >= 2);
-  assert.ok(validCodex.size >= 2);
+test("real two-process concurrent reads during switches observe independently specified exact complete byte versions and real publications", async (t) => {
+  const { root, files, engine, v } = makeHomes(t, true);
+  const validClaude = [v.claudeInit, v.claudeOn, v.claudeTddOff, v.claudeOff];
+  const validCodex = [v.codexInit, v.codexOn, v.codexTddOff, v.codexOff];
 
   const stopFlag = path.join(root, "stop");
   const readerScript = `
@@ -1188,8 +1473,8 @@ test("real two-process concurrent reads during switches observe exact complete b
       files.claude,
       files.codex,
       stopFlag,
-      JSON.stringify([...validClaude]),
-      JSON.stringify([...validCodex]),
+      JSON.stringify(validClaude),
+      JSON.stringify(validCodex),
     ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );

@@ -3,7 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
 import { removeLink, removeTree } from "./remove-tree.ts";
-import { applySettingsAccess, assertPlainWritableSettingsTarget, settingsAccessMatches, type SettingsAccess } from "./settings-access.ts";
+import {
+  applySettingsAccess,
+  assertPlainWritableSettingsTarget,
+  createPrivateOwnedFile,
+  verifySettingsAclExternal,
+  verifySettingsFastStat,
+  type SettingsAccess,
+} from "./settings-access.ts";
 import { isGone } from "./skills.ts";
 
 const ABSENT = "-";
@@ -82,11 +89,16 @@ export function checkWriteRoute(file: string): void {
   }
 }
 
-type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; settingsAccess?: SettingsAccess; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null; keep?: string[]; keepAt?: string; keepNode?: string | null }; disposing?: Partial<Record<"backup" | "discard", string>> };
+type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; settingsAccess?: SettingsAccess; publishedNode?: string | null; backupNode?: string | null; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null; keep?: string[]; keepAt?: string; keepNode?: string | null }; disposing?: Partial<Record<"backup" | "discard", string>> };
 
 function node(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   if (!info || info.isFile() || info.ino === 0n) return null;
+  return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+}
+function fileNode(file: string): string | null {
+  const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!info || !info.isFile() || info.ino === 0n) return null;
   return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
 // A copy a set is making. parent is the folder it stands in, and holds every line it may come to hold, so that a half-made
@@ -241,18 +253,21 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   // A folder checked as Packdeck's is replaced only while it is still that folder, not one with the same bytes.
   if (options.expectedNode !== undefined && oldNode !== options.expectedNode) throw new Error(`${file} is no longer the folder that was checked`);
   const nextNode = source === undefined ? null : node(source);
-  let effectiveSettingsAccess = options.settingsAccess;
+  const settingsAccess = options.settingsAccess;
+  let backupNode: string | null | undefined;
+  const publishedNode = settingsAccess ? (source === undefined ? null : fileNode(source)) : undefined;
   if (old !== ABSENT && !parked) {
-    if (options.settingsAccess) {
-      // Stage recovery backup with owner-only permissions first, then apply exact owner, mode, and access rules.
-      fs.writeFileSync(backup, fs.readFileSync(file), { flag: "wx", mode: 0o600, flush: true });
+    if (settingsAccess) {
+      // Lock private access on an empty recovery copy before writing bytes, then apply and verify the original access rules.
+      const stagedBackup = createPrivateOwnedFile(file, backup, fs.readFileSync(file), "fd");
       try {
-        effectiveSettingsAccess = applySettingsAccess(file, backup, options.settingsAccess);
-        if (writeDigest(backup) !== old || !settingsAccessMatches(backup, effectiveSettingsAccess)) {
+        applySettingsAccess(file, backup, settingsAccess);
+        if (writeDigest(backup) !== old) {
           throw new Error(`${file} changed while Packdeck prepared its recovery copy`);
         }
+        backupNode = fileNode(backup);
       } catch (error) {
-        fs.rmSync(backup, { force: true });
+        try { stagedBackup.cleanup(); } catch { /* report original error */ }
         throw error;
       }
     } else {
@@ -262,6 +277,8 @@ export function replacePluginPath(file: string, source?: string, options: { expe
         throw new Error(`${file} changed while Packdeck prepared its recovery copy`);
       }
     }
+  } else if (old !== ABSENT && parked && settingsAccess) {
+    backupNode = fileNode(file);
   }
   // What each checked folder holds once this step is done, saved with the step: recovery accepts a live tree that holds only that
   // state, or the one before it when the stop came between the step's two records, and keeps any other.
@@ -271,16 +288,22 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   current.pending.tracked = { ...current.pending.tracked, ...Object.fromEntries([...updates].map(([root, tree]) => [root, treeDigest(tree)])) };
   // Every state a checked folder has held in this set, since recovery undoing a nested step itself leaves the folder in an earlier one.
   current.pending.seen = { ...current.pending.seen, ...Object.fromEntries([...updates].map(([root]) => [root, [...new Set([...(current!.pending.seen?.[root] ?? []), current!.pending.tracked![root]!, current!.pending.trackedBefore?.[root] ?? current!.pending.tracked![root]!])]])) };
-  const step: Step = { file, old, next, backup, parked, oldNode, nextNode, phase: "prepared", ...(options.retain ? { retain: true as const } : {}), ...(options.returnSource ? { returnTo: source } : {}), ...(effectiveSettingsAccess ? { settingsAccess: effectiveSettingsAccess } : {}) };
+  const step: Step = {
+    file, old, next, backup, parked, oldNode, nextNode, phase: "prepared",
+    ...(options.retain ? { retain: true as const } : {}),
+    ...(options.returnSource ? { returnTo: source } : {}),
+    ...(settingsAccess ? { settingsAccess, publishedNode, backupNode } : {}),
+  };
   current.pending.steps.push(step);
   if (prepared) prepared.made = nextNode;
   save(current.home, current.pending);
   try {
     checkWriteRoute(file);
-    options.confirm?.();
     if (writeDigest(file) !== old || node(file) !== oldNode || (source !== undefined && (writeDigest(source) !== next || node(source) !== nextNode))) {
       throw new Error(`${file} or its replacement changed before it could be written`);
     }
+    // Run options.confirm last so its final fast metadata/content checks sit directly before rename(2).
+    options.confirm?.();
   } catch (error) {
     current.pending.steps.pop();
     current.pending.tracked = current.pending.trackedBefore;
@@ -510,14 +533,44 @@ function restore(step: Step, record: () => void): void {
   const inTransit = now === ABSENT && parked && sameBackup && step.phase !== "applied";
   if ((now !== next || identity !== step.nextNode) && !inTransit) throw new Error(`${file} changed outside Packdeck; its recovery copy was kept`);
   if (old !== ABSENT && !sameBackup) throw new Error(`the recovery copy for ${file} is missing or changed`);
-  if (step.settingsAccess && old !== ABSENT) {
-    if (!settingsAccessMatches(backup, step.settingsAccess)) {
-      throw new Error(`the recovery copy for ${file} no longer matches its saved permissions, owner, or access rules`);
+  const verifySettingsRecovery = (liveStat?: fs.BigIntStats, backupStat?: fs.BigIntStats) => {
+    if (!step.settingsAccess || old === ABSENT) return;
+    // Run slow external ACL checks first, then cheap identity, metadata, and digest checks right before rename(2).
+    verifySettingsAclExternal(backup, step.settingsAccess);
+    if (now !== ABSENT) {
+      try {
+        verifySettingsAclExternal(file, step.settingsAccess);
+      } catch {
+        throw new Error(`${file} changed permissions, owner, or access rules after Packdeck wrote it; its recovery copy was kept`);
+      }
     }
-    if (now !== ABSENT) assertPlainWritableSettingsTarget(file, stat(file));
-  }
+    const curBackup = fs.lstatSync(backup, { bigint: true, throwIfNoEntry: false });
+    if (!curBackup || !curBackup.isFile() || (step.backupNode && fileNode(backup) !== step.backupNode)) {
+      throw new Error(`the recovery copy for ${file} is missing or changed`);
+    }
+    verifySettingsFastStat(backup, step.settingsAccess, backupStat, curBackup);
+    if (writeDigest(backup) !== old) throw new Error(`the recovery copy for ${file} is missing or changed`);
+    if (now !== ABSENT) {
+      const curLive = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      assertPlainWritableSettingsTarget(file, curLive);
+      if (step.publishedNode && fileNode(file) !== step.publishedNode) {
+        throw new Error(`${file} was replaced after Packdeck wrote it; its recovery copy was kept`);
+      }
+      try {
+        verifySettingsFastStat(file, step.settingsAccess, liveStat, curLive);
+      } catch {
+        throw new Error(`${file} changed permissions, owner, or access rules after Packdeck wrote it; its recovery copy was kept`);
+      }
+      if (writeDigest(file) !== next) throw new Error(`${file} changed outside Packdeck; its recovery copy was kept`);
+    }
+    return { curLive: now !== ABSENT ? fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }) : undefined, curBackup };
+  };
+  const checked = verifySettingsRecovery();
   step.phase = "restoring";
   record();
+  if (step.settingsAccess && old !== ABSENT) {
+    verifySettingsRecovery(checked?.curLive, checked?.curBackup);
+  }
   // Retire a new directory whole before restoring its predecessor. A recursive removal may fail part way through.
   if (now !== ABSENT && (parked || old === ABSENT)) {
     const retired = step.returnTo ?? `${backup}.discard`;
