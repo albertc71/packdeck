@@ -2433,7 +2433,7 @@ export function openEngine(options: EngineOptions) {
 
       let inventory: ReturnType<typeof engine.installed> | undefined;
       const configOps: SkillSwitch[] = [];
-      const quarantineOps: Array<{ skill: SkillRecord; harness?: HarnessId; enabled: boolean; readers?: HarnessId[]; anyway?: boolean }> = [];
+      const quarantineOps: Array<{ skill: SkillRecord; harness?: HarnessId; enabled: boolean; readers?: HarnessId[]; anyway?: boolean; originalPath?: string }> = [];
 
       for (const target of targets) {
         const matches = allPackSkills.filter(
@@ -2475,9 +2475,9 @@ export function openEngine(options: EngineOptions) {
               }
             }
           }
-          const isQuarantined = quarantineEntries.some((e) => e.packId === skill.packId && e.relativePath === rel);
-          if (target.enabled && isQuarantined) {
-            quarantineOps.push({ skill, enabled: true });
+          const quarantinedEntry = quarantineEntries.find((e) => e.packId === skill.packId && e.relativePath === rel);
+          if (target.enabled && quarantinedEntry) {
+            quarantineOps.push({ skill, enabled: true, originalPath: quarantinedEntry.originalPath });
             const toEnableConfig = harness
               ? (allowedConfig.includes(harness) ? [harness] : [])
               : allowedConfig;
@@ -2517,9 +2517,10 @@ export function openEngine(options: EngineOptions) {
       let leftOn: string[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
       let rescanned = false;
-      // Restore outer skills before skills inside them so each folder moves back whole, and rollback re-quarantines inner first.
+      // Restore outer skills before skills inside them using their live originalPath (not quarantinePath or symlinkTarget)
+      // so each folder moves back whole, and rollback re-quarantines inner skills first.
       const orderedRestores = orderQuarantineRestores(
-        quarantineOps.filter((op) => op.enabled).map((op) => ({ op, originalPath: op.skill.directory })),
+        quarantineOps.filter((op) => op.enabled).map((op) => ({ op, originalPath: op.originalPath ?? op.skill.directory })),
       ).map(({ op }) => op);
       let restoreIndex = 0;
       const orderedQuarantineOps = quarantineOps.map((op) => (op.enabled ? orderedRestores[restoreIndex++] : op));

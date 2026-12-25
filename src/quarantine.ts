@@ -385,6 +385,7 @@ export function undoMergedRestore(
       movedOuter = true;
     }
     fs.renameSync(aside, entry.originalPath);
+    routes.replaced(entry.originalPath);
   } catch (error) {
     if (!movedOuter) {
       undoOrReport(error, `Packdeck could not put ${entry.originalPath} back as it was. Check ${aside}.`, () => {
@@ -1011,7 +1012,7 @@ export function restoreAllQuarantinedEntities(
 function pruneEmptyDirs(dir: string, stopAt: string): void {
   const stop = path.resolve(stopAt);
   let current = path.resolve(dir);
-  while (current !== stop && current.startsWith(stop + path.sep)) {
+  while (isStrictDescendant(current, stop)) {
     try {
       const info = fs.lstatSync(current);
       if (info.isSymbolicLink() || !info.isDirectory()) break;
