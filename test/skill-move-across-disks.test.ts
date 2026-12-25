@@ -190,6 +190,24 @@ test("a skill that stays on since a file in it cannot be read leaves an empty fo
   assert.deepEqual(look(), before);
 });
 
+// Intent: "a later try works", for a skill whose place on the other disk holds only the folder that the move of a skill inside it
+// left there for the next one.
+moveTest("a skill goes off and on again after the skill inside it was switched off and on and then deleted", (t) => {
+  const { engine, disabled, skill, skillRoot, homes } = setup(t, "cursor"), skills = skillRoot("cursor"), suite = path.join(skills, "release"), notes = path.join(suite, "notes");
+  skill(suite, "release");
+  skill(notes, "notes");
+  const go = (relativePath: string, enabled: boolean) => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath, harness: "cursor", enabled });
+  go("release/notes", false);
+  go("release/notes", true);
+  assert.deepEqual(under(suite), [...whole, ...whole.map((file) => `notes/${file}`)].sort());
+  fs.rmSync(notes, { recursive: true });
+  go("release", false);
+  const [{ quarantinePath }] = loadQuarantine(homes.packdeck);
+  assert.deepEqual([fs.readdirSync(skills), under(quarantinePath)], [[], whole]);
+  go("release", true);
+  assert.deepEqual([under(suite), loadQuarantine(homes.packdeck), under(disabled)], [whole, [], []]);
+});
+
 // Intent: "leave no partial copy behind", and VISION.md: "A switch that fails part way is undone". A copy that cannot be
 // written, as on a full disk, stops the switch, which must leave nothing in the next one's way. The failure is real: the
 // skill's deepest folder is as long as a path may be, and its copy's path is longer. On Node 22.18 the copy Node makes in

@@ -868,7 +868,8 @@ function nestedSlotName(rel: string): string {
 }
 
 // Primary path matches the skill's relative path; the flat .nested slot is used only when the primary path
-// overlaps a recorded quarantined skill (such as an outer skill moved after a skill inside it).
+// overlaps a recorded quarantined skill (such as an outer skill moved after a skill inside it), or holds only
+// closed folders that moves to another disk left there.
 export function skillQuarantinePaths(home: string, rootId: string, rel: string): { primary: string; nested: string } {
   const norm = rel.replaceAll("\\", "/");
   return {
@@ -886,11 +887,22 @@ export function orderQuarantineRestores<T extends { originalPath: string }>(entr
   return [...entries].sort((a, b) => pathDepth(a.originalPath) - pathDepth(b.originalPath));
 }
 
+// A closed folder stays where a skill inside this one was once moved to another disk, and would keep this one from its place for
+// good. Packdeck neither removes nor opens it, so what is there by any other name, or cannot be listed, still counts as taken.
+function holdsOnlyClosed(folder: string): boolean {
+  try {
+    const entries = fs.readdirSync(folder, { withFileTypes: true });
+    return entries.length > 0 && entries.every((entry) => entry.isDirectory() && (entry.name === ".packdeck-move" || holdsOnlyClosed(path.join(folder, entry.name))));
+  } catch {
+    return false;
+  }
+}
+
 function chooseQuarantinePath(home: string, rootId: string, rel: string, manifest: readonly QuarantineEntry[]): string {
   const { primary, nested } = skillQuarantinePaths(home, rootId, rel);
   const primaryNorm = normalizePath(primary);
-  // Use the disjoint .nested slot whenever a recorded non-link entry overlaps the primary path,
-  // leaving any unrelated entry already inside the primary folder untouched.
+  // Use the disjoint .nested slot whenever a recorded non-link entry overlaps the primary path or only closed
+  // folders are there, leaving any unrelated entry already inside the primary folder untouched.
   const overlapsRecorded = manifest.some(
     (entry) =>
       !entry.isSymlink &&
@@ -898,7 +910,7 @@ function chooseQuarantinePath(home: string, rootId: string, rel: string, manifes
         isStrictDescendant(primary, entry.quarantinePath) ||
         isStrictDescendant(entry.quarantinePath, primary)),
   );
-  return overlapsRecorded ? nested : primary;
+  return overlapsRecorded || (!isLink(primary) && holdsOnlyClosed(primary)) ? nested : primary;
 }
 
 // Removes empty shell directories created when an inner skill was restored while an outer skill stayed quarantined.
