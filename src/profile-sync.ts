@@ -221,7 +221,7 @@ export interface ProfileImportEntryPreview {
   // hold, so turning the profile on here brings nothing for them; the profile keeps them as the bundle chose them.
   missingPartRefs: string[];
   // Those this computer did not find but could not rule out, because it could not list a folder of the pack that may
-  // hold them; incompleteSearches names the folder.
+  // hold them; incompleteSearches or unreadFiles names the folder.
   uncheckedPartRefs: string[];
   // Those this computer did not find but could not rule out, because it could not read or use a settings file of the
   // pack that may declare them; unreadFiles names the file.

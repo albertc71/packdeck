@@ -508,8 +508,9 @@ test("two plugins in one pack, portable mcp.json, embedded skill hooks, missing 
     [["hook on PreToolUse matching Bash", "the exporting computer could not read a file whose name is not shared"]],
   );
 
-  // 5. Portable plugin.json beside .claude-plugin/plugin.json: closing plugin.json sets aside mcp.json tool servers
-  // while leaving a real missing/extra hook in hooks/hooks.json reported as missing/extra in both directions.
+  // 5. Portable plugin.json beside .claude-plugin/plugin.json: closing plugin.json sets aside only mcp.json tool
+  // servers while leaving real missing/extra hooks in hooks/hooks.json AND real missing/extra servers in readable
+  // .mcp.json reported as missing/extra in both directions.
   const portableFiles = {
     ".claude-plugin/plugin.json": JSON.stringify({ name: "port-pack" }),
     "plugin.json": JSON.stringify({ $schema: "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json", name: "port-pack" }),
@@ -517,6 +518,7 @@ test("two plugins in one pack, portable mcp.json, embedded skill hooks, missing 
       $schema: "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
       mcpServers: { notes: { type: "stdio", command: "node", args: ["${PLUGIN_ROOT}/scripts/notes.js"] } },
     }),
+    ".mcp.json": mcpJson(["shared-srv", "src-srv"]),
     "hooks/hooks.json": hookJson([{ matcher: "Bash", script: "scripts/guard.js" }, { matcher: "Write", script: "scripts/extra.js" }]),
     "skills/sql-tuning/SKILL.md": SQL,
     ...SCRIPTS,
@@ -524,14 +526,25 @@ test("two plugins in one pack, portable mcp.json, embedded skill hooks, missing 
   const srcPort = makePackHome(t, "packdeck-port-src-", "port-pack", portableFiles, ["skills/sql-tuning"], [{ name: "Daily", on: false, members: [{ packId: "port-pack" }] }]);
   const dstPort = makePackHome(t, "packdeck-port-dst-", "port-pack", {
     ...portableFiles,
+    ".mcp.json": mcpJson(["shared-srv", "dst-srv"]),
     "hooks/hooks.json": hookJson([{ matcher: "Bash", script: "scripts/guard.js" }, { matcher: "Edit", script: "scripts/extra.js" }]),
   }, ["skills/sql-tuning"]);
   const cleanPort = exportPortableProfiles(srcPort.home);
+  const labelsOf = (preview: ReturnType<typeof previewPortableProfileImport>, ids: readonly string[]) =>
+    ids.map((id) => preview.executablePartsNeedingApproval.find((p) => p.id === id)?.label).sort();
   const reopenPortDst = denyRead(dstPort.at("plugin.json"));
   const portPreviewLocal = previewPortableProfileImport(dstPort.home, cleanPort.json);
   reopenPortDst();
-  assert.equal(portPreviewLocal.partDifferences[0].missingLocally.length, 1, "missing Write hook in readable hooks/hooks.json stays missing");
-  assert.equal(portPreviewLocal.partDifferences[0].extraLocally.length, 1, "extra Edit hook in readable hooks/hooks.json stays extra");
+  assert.deepEqual(
+    labelsOf(portPreviewLocal, portPreviewLocal.partDifferences[0].missingLocally),
+    ["hook on PreToolUse matching Write", "tool server src-srv"],
+    "missing hook and missing .mcp.json server stay missing when only portable plugin.json is closed",
+  );
+  assert.deepEqual(
+    labelsOf(portPreviewLocal, portPreviewLocal.partDifferences[0].extraLocally),
+    ["hook on PreToolUse matching Edit", "tool server dst-srv"],
+    "extra hook and extra .mcp.json server stay extra when only portable plugin.json is closed",
+  );
   assert.deepEqual(
     portPreviewLocal.partDifferences[0].notCompared.map((n) => [n.label, stripErrno(n.reason)]),
     [["tool server notes", "this computer could not read plugin.json"]],
@@ -540,8 +553,16 @@ test("two plugins in one pack, portable mcp.json, embedded skill hooks, missing 
   const partialPort = exportPortableProfiles(srcPort.home);
   reopenPortSrc();
   const portPreviewRemote = previewPortableProfileImport(dstPort.home, partialPort.json);
-  assert.equal(portPreviewRemote.partDifferences[0].missingLocally.length, 1, "missing Write hook stays missing when exporting plugin.json closed");
-  assert.equal(portPreviewRemote.partDifferences[0].extraLocally.length, 1, "extra Edit hook stays extra when exporting plugin.json closed");
+  assert.deepEqual(
+    labelsOf(portPreviewRemote, portPreviewRemote.partDifferences[0].missingLocally),
+    ["hook on PreToolUse matching Write", "tool server src-srv"],
+    "missing hook and missing .mcp.json server stay missing when exporting portable plugin.json is closed",
+  );
+  assert.deepEqual(
+    labelsOf(portPreviewRemote, portPreviewRemote.partDifferences[0].extraLocally),
+    ["hook on PreToolUse matching Edit", "tool server dst-srv"],
+    "extra hook and extra .mcp.json server stay extra when exporting portable plugin.json is closed",
+  );
   assert.deepEqual(
     portPreviewRemote.partDifferences[0].notCompared.map((n) => [n.label, stripErrno(n.reason)]),
     [["tool server notes", "the exporting computer could not read plugin.json"]],
