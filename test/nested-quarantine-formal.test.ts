@@ -9,6 +9,7 @@ import test, { type TestContext } from "node:test";
 import { packSwitchState } from "../desktop/src/panel/hub-shared.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
+import { restoreQuarantinedSkill, switchRoutes, undoMergedRestore } from "../src/quarantine.ts";
 import { loadQuarantine } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -438,6 +439,82 @@ test("rollback of a merge-restore puts only the outer skill back in quarantine a
   assert.deepEqual(tree(suiteAfter.quarantinePath), qTreeBefore, "quarantined outer copy restored whole on rollback");
   if (process.platform !== "win32") {
     assert.equal(fs.lstatSync(suiteAfter.quarantinePath).mode & 0o777, 0o700, "outer folder permissions preserved on rollback");
+  }
+});
+
+test("multi-skill restore orders outer before inner by originalPath, rolls back cleanly when both start off, and undoMergedRestore updates replaced routes", (t) => {
+  // 1. Both skills start off; caller passes inner first where quarantine paths have equal depth.
+  {
+    const { home, homes, skills, engine, packId } = setupPlace(t, places[1], layouts[0]);
+    engine.toggleInstalledSkill({ packId, relativePath: "suite/lint", enabled: false });
+    engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: false });
+    const qBefore = new Map(loadQuarantine(homes.packdeck).map((e) => [e.relativePath, tree(e.quarantinePath)]));
+
+    const renameTargets: string[] = [];
+    const origRename = fs.renameSync;
+    const mockRename = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      renameTargets.push(String(to));
+      origRename(from, to);
+    });
+
+    let tripped = false;
+    const failingEngine = openEngine({
+      home: homes.packdeck,
+      homes,
+      allowRoots: [home],
+      registerWithCli: false,
+      beforeWrite: (file) => {
+        if (file.endsWith("config.toml")) {
+          tripped = true;
+          throw new Error("Simulated config write failure");
+        }
+      },
+    });
+    assert.throws(
+      () => failingEngine.toggleInstalledMany({
+        items: [
+          { packId, relativePath: "suite/lint" },
+          { packId, relativePath: "suite" },
+        ],
+        enabled: true,
+      }),
+      (error: Error) => {
+        assert.match(error.message, /Simulated config write failure/);
+        assert.doesNotMatch(error.message, /rollback had errors/i);
+        return true;
+      },
+    );
+    mockRename.mock.restore();
+    assert.equal(tripped, true);
+    const suiteIdx = renameTargets.indexOf(path.join(skills, "suite"));
+    const lintIdx = renameTargets.indexOf(path.join(skills, "suite", "lint"));
+    assert.ok(suiteIdx >= 0 && lintIdx > suiteIdx, `outer suite must restore before suite/lint: ${JSON.stringify(renameTargets)}`);
+    assert.ok(!renameTargets.some((target) => path.basename(target).startsWith(".packdeck-merge-")), "no merge-restore needed when both start off");
+    assert.deepEqual(tree(skills), [], "neither skill stranded on disk after multi-skill rollback");
+    const after = loadQuarantine(homes.packdeck);
+    assert.equal(after.length, 2, "both skills remain recorded in manifest after rollback");
+    for (const entry of after) {
+      assert.deepEqual(tree(entry.quarantinePath), qBefore.get(entry.relativePath));
+      if (entry.relativePath === "suite" && process.platform !== "win32") {
+        assert.equal(fs.lstatSync(entry.quarantinePath).mode & 0o777, 0o700);
+      }
+    }
+  }
+
+  // 2. undoMergedRestore updates routes for the replaced outer directory so subsequent rollback steps on inner skills pass routes.confirm.
+  {
+    const { home, homes, skills, engine, packId } = setupPlace(t, places[0], layouts[1]);
+    engine.toggleInstalledSkill({ packId, relativePath: "suite/tools/lint", enabled: false });
+    engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: false });
+    engine.toggleInstalledSkill({ packId, relativePath: "suite/tools/lint", enabled: true });
+    const suiteEntry = loadQuarantine(homes.packdeck).find((e) => e.relativePath === "suite")!;
+    const lintPath = path.join(skills, "suite", "tools", "lint");
+    const routes = switchRoutes(lintPath);
+    const mergeUndo = restoreQuarantinedSkill(homes.packdeck, suiteEntry, [home]);
+    assert.ok(mergeUndo, "merge-restore returned undo metadata");
+    routes.replaced(suiteEntry.originalPath);
+    undoMergedRestore(homes.packdeck, suiteEntry, mergeUndo, routes);
+    assert.doesNotThrow(() => routes.confirm(lintPath, "lint", "folder"));
   }
 });
 
