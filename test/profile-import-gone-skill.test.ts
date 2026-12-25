@@ -226,12 +226,12 @@ test("whatever has become of installed skills a profile holds by name, merging a
             checked += 1;
 
             if (item.refusedSkill !== null) {
-              const expectedError = `${profileName} already holds a skill named ${item.refusedSkill}`;
               assert.equal(preview.canApply, false, label);
               assert.deepEqual(preview.blockedProfiles, [profileName], label);
               const entry = preview.profiles.find((p) => p.name === profileName)!;
               assert.equal(entry.blockReason, "clash", label);
-              assert.equal(entry.blockDetail, expectedError, label);
+              const expectedError = entry.blockDetail!;
+              assert.match(expectedError, new RegExp(`^${profileName} already holds a skill named ${item.refusedSkill}, from installed:claude( \\(.+\\))?; the other is from ${item.members[0].packId}$`), label);
               assert.ok(preview.warnings.includes(expectedError), label);
               assert.throws(
                 () => applyPortableProfileImport(homes.packdeck, json, { mode: "merge", digest: preview.digest }),
@@ -293,11 +293,11 @@ test("merging a profile file refuses a pack whose skill shares a link name with 
   assert.equal(byNamePreview.canApply, false);
   assert.equal(
     byNamePreview.profiles[0].blockDetail,
-    "Daily already holds ops:release, which links as ops-release",
+    "Daily already holds ops:release, which links as ops-release, from installed:claude; the other is from notes",
   );
   assert.throws(
     () => applyPortableProfileImport(homes.packdeck, byNameFile, { mode: "merge", digest: byNamePreview.digest }),
-    { message: "Daily already holds ops:release, which links as ops-release" },
+    { message: "Daily already holds ops:release, which links as ops-release, from installed:claude; the other is from notes" },
   );
   assert.deepEqual(snapshot(), before);
 
@@ -306,7 +306,7 @@ test("merging a profile file refuses a pack whose skill shares a link name with 
   assert.equal(wholePreview.canApply, false);
   assert.equal(
     wholePreview.profiles[0].blockDetail,
-    `Whole already holds ops:release, which links as ops-release. ops:release is gone from ${claude}, which Whole holds whole; remove ops:release from Whole to free the name`,
+    `Whole already holds ops:release, which links as ops-release, from installed:claude; the other is from notes. ops:release is gone from ${claude}, which Whole holds whole; remove ops:release from Whole to free the name`,
   );
   assert.throws(
     () => applyPortableProfileImport(homes.packdeck, wholeFile, { mode: "merge", digest: wholePreview.digest }),
@@ -355,10 +355,12 @@ test("merging a profile file refuses a clashing pack for an added Agent folder w
       const before = snapshot();
       const preview = previewPortableProfileImport(homes.packdeck, clashJson, { mode: "merge" });
       assert.equal(preview.canApply, false, `${profile}, ${label}`);
-      const expected = profile === "Whole" && expectWholeGoneDetail
-        ? `Whole already holds a skill named release-notes. release-notes is gone from ${agentSkills}, which Whole holds whole; remove release-notes from Whole to free the name`
-        : `${profile} already holds a skill named release-notes`;
-      assert.equal(preview.profiles[0].blockDetail, expected, `${profile}, ${label}`);
+      const expected = preview.profiles[0].blockDetail!;
+      const gone = profile === "Whole" && expectWholeGoneDetail
+        ? `. release-notes is gone from ${agentSkills}, which Whole holds whole; remove release-notes from Whole to free the name`
+        : "";
+      assert.ok(expected.startsWith(`${profile} already holds a skill named release-notes, from ${packId}`), `${profile}, ${label}: ${expected}`);
+      assert.ok(expected.endsWith(`; the other is from notes${gone}`), `${profile}, ${label}: ${expected}`);
       assert.throws(
         () => applyPortableProfileImport(homes.packdeck, clashJson, { mode: "merge", digest: preview.digest }),
         { message: expected },
@@ -447,7 +449,7 @@ test("profile import keeps active-first refusal, allows non-skill members, repla
   const beforeOff = snapshot();
   assert.throws(
     () => applyPortableProfileImport(homes.packdeck, clashFile, { mode: "merge", digest: stalePreview.digest }),
-    { message: "Daily already holds a skill named release-notes" },
+    { message: "Daily already holds a skill named release-notes, from installed:claude; the other is from notes" },
   );
   assert.deepEqual(snapshot(), beforeOff);
 
