@@ -222,7 +222,7 @@ test("Loadout lists all an agent loads for its whole name, old ones included, an
 test("the notices of a closed agent folder and a closed subagent folder both say that switches still work", {
   skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
 }, async (t) => {
-  const { dir, doc, button, nav } = await setup(t);
+  const { dir, doc, nav } = await setup(t);
   const reviewer = path.join(dir, "claude", "agents", "reviewer");
   fs.mkdirSync(reviewer, { recursive: true });
   fs.writeFileSync(path.join(reviewer, "agent.md"), "---\nname: reviewer\ndescription: Reviews a change before it is merged\n---\n\nReport each problem with its line.\n");
@@ -234,12 +234,13 @@ test("the notices of a closed agent folder and a closed subagent folder both say
   const reopen = [denyRead(path.join(dir, "codex"))];
   try {
     nav("skills");
-    button("Refresh").click();
+    await waitForDom(doc, "the View menu's button", () => doc.querySelector("#library-view"));
+    await chooseMenu(doc, "View", "Refresh");
     await waitForDom(doc, "the closed agent folder", agents);
     const works = /Switches, profile changes, Undo and Restore still work for your other agents and change nothing in it/;
     assert.match(agents(), works);
     reopen.push(denyRead(reviewer));
-    button("Refresh").click();
+    await chooseMenu(doc, "View", "Refresh");
     await waitForDom(doc, "the closed subagent folder", subagents);
     assert.match(subagents(), /Switches, profile changes, Undo and Restore still work for everything outside it and change nothing in it until you can open it again/);
     assert.match(agents(), works);
