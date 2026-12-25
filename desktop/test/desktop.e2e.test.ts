@@ -1350,7 +1350,7 @@ journey("a hook or command folder the app cannot open is named on every tab whil
         await page.locator("#content").getByText(item).first().waitFor();
         await namesClosed(page, kind, folder, `the ${id} tab, closed: ${folder}`);
         assert.equal(await page.getByRole("region", { name: /could not open$/ }).count(), 1, `the ${id} tab shows no other notice, closed: ${folder}`);
-        assert.equal(await page.getByTestId("dedupe-banner").count(), 0, "the folder is not named a second time as a duplicate check's warning");
+        assert.equal(await page.locator('#nav [data-focus-key="nav:profiles"]').getAttribute("aria-label"), "Home", "Home does not count the folder a second time as a duplicate check's warning");
       }
     };
     const listed = async (id: string, items: string, all: string[]) => {
