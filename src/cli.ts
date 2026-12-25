@@ -1516,8 +1516,8 @@ function isFlag(word: string): boolean {
   return /^-[^\s\d]/.test(word);
 }
 
-// Whether the word after a flag that takes a value is that value. Every command takes --json, so --json there is a value
-// the command refuses: read as the output flag, it would let the word after it become the value.
+// Whether the word after a flag that takes a value is that value. --json there always is: free text keeps it, and after
+// any other flag the command refuses it. Read as the output flag, it would let the word after it become the value.
 function isValueOf(name: string, next: string | undefined): next is string {
   return next !== undefined && (next === "--json" || FREE.includes(name) || !isFlag(next));
 }
@@ -1590,7 +1590,7 @@ function refuseUnusedWords(command: string | undefined, words: string[]): void {
     if (!form.valued.includes(word)) continue;
     const value = line[index + 1];
     if (value === undefined || (!FREE.includes(word) && (!value.trim() || isFlag(value)))) empty ??= word;
-    // A flag where a value belongs is checked as a flag too, so one the command does not know is the one named.
+    // Any flag but --json where a value belongs is checked as a flag too, so one the command does not know is the one named.
     if (isValueOf(word, value)) index += 1;
   }
   if (given.includes("--anyway") && said === "skill on") throw new PackdeckError("--anyway goes with skill off");
