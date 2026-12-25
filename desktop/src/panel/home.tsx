@@ -67,7 +67,7 @@ function Decks({ onImport }: { onImport: () => void }) {
           <ScreenHeading className="text-2xl">{on.length ? `${count(on.length, "profile")} on` : "Nothing is on"}</ScreenHeading>
           <p className="mt-[5px] text-muted-foreground">{!on.length ? "Flip a profile to use its skills" : !held.length ? "No skills in it yet" : !ready.length ? "No skills ready in your agents" : `${count(ready.length, "skill")} ready ${!everywhere ? "in your agents" : reached.length === 1 ? `in ${reached[0].display}` : `in all ${reached.length} agents`}`}</p>
         </div>
-        <DropdownMenu>
+        <DropdownMenu onOpenChange={menu.onOpenChange}>
           <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="brand" className={MEDIUM} data-focus-key="home-new" />}><PlusIcon data-icon="inline-start" />New</DropdownMenuTrigger>
           <DropdownMenuContent align="end" sideOffset={6} finalFocus={menu.finalFocus} className={MENU}>
             <DropdownMenuItem className={MENU_ITEM} data-focus-key="new-profile" onClick={actions.startCreate}><PlusIcon />New profile</DropdownMenuItem>

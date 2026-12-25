@@ -91,7 +91,7 @@ export function ProfilePage({ profile: p, onExport }: { profile: Profile; onExpo
           <ScreenHeading className="text-2xl">{p.name}</ScreenHeading>
           <p className="mt-[5px] text-muted-foreground">{p.on ? reached.length ? `On in ${count(reached.length, "agent")}` : "On" : "Off"}</p>
         </div>
-        <DropdownMenu>
+        <DropdownMenu onOpenChange={menu.onOpenChange}>
           <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="ghost" size="icon-lg" className="rounded-[9px] text-muted-foreground" aria-label="More for this profile" data-focus-key="profile-more" />}><EllipsisIcon /></DropdownMenuTrigger>
           <DropdownMenuContent align="end" sideOffset={6} finalFocus={menu.finalFocus} className={MENU}>
             <DropdownMenuItem className={MENU_ITEM} disabled={busy} onClick={() => { set({ error: "" }); setAction("rename") }}><PencilIcon />Rename</DropdownMenuItem>

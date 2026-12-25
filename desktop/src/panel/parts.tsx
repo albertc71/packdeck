@@ -73,7 +73,7 @@ export function IconButton({ label, size = "icon", children, ...props }: Omit<Re
 export function SwitchActions({ label, action, disabled, onAction }: { label: string; action: string; disabled?: boolean; onAction: () => void }) {
   const menu = useMenuFocus()
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={menu.onOpenChange}>
       <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="outline" size="xs" aria-label={label} />}>More</DropdownMenuTrigger>
       <DropdownMenuContent align="end" finalFocus={menu.finalFocus}>
         <DropdownMenuItem disabled={disabled} onClick={onAction}>{action}</DropdownMenuItem>
