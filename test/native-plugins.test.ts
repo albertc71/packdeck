@@ -9,6 +9,7 @@ import { openEngine } from "../src/engine.ts";
 import { scanNativePlugins } from "../src/native-plugins.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 
@@ -368,7 +369,7 @@ test("scanNativePlugins handles empty home, IPC parity, and CLI parity without i
   const res = spawnSync(process.execPath, ["--experimental-strip-types", bin, "native-plugins", "--json"], {
     encoding: "utf8",
     env: {
-      ...process.env,
+      ...stripAgentEnv(),
       PATH: `${fakeBin}${path.delimiter}${process.env.PATH ?? ""}`,
       PACKDECK_HOME: homes.packdeck,
       PACKDECK_CLAUDE_HOME: homes.claude,
@@ -763,7 +764,7 @@ test("closed plugin folders are named across all four agents, permission modes, 
       const cliJson = spawnSync(process.execPath, ["--experimental-strip-types", bin, "native-plugins", "--json"], {
         encoding: "utf8",
         env: {
-          ...process.env,
+          ...stripAgentEnv(),
           HOME: root,
           PACKDECK_HOME: homes.packdeck,
           PACKDECK_CLAUDE_HOME: homes.claude,
@@ -824,7 +825,7 @@ test("closed plugin folders are named across all four agents, permission modes, 
       const cliText = spawnSync(process.execPath, ["--experimental-strip-types", bin, "native-plugins"], {
         encoding: "utf8",
         env: {
-          ...process.env,
+          ...stripAgentEnv(),
           HOME: root,
           PACKDECK_HOME: homes.packdeck,
           PACKDECK_CLAUDE_HOME: homes.claude,

@@ -1475,6 +1475,9 @@ journey("a closed folder inside a third-party plugin is named on the Third-party
   write(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), JSON.stringify({
     enabledPlugins: { "review-tools@tools": true, "only-skills@tools": true },
   }));
+  // The scratch settings name plugins that have no folder. Each carries a warning, which would join the tab's count.
+  write(path.join(env.PACKDECK_CODEX_HOME!, "config.toml"), "");
+  write(path.join(env.PACKDECK_GEMINI_HOME!, "config.json"), "{}");
 
   const commandsDir = path.join(reviewRoot, "commands");
   const agentsDir = path.join(reviewRoot, "agents");
@@ -1515,7 +1518,7 @@ journey("a closed folder inside a third-party plugin is named on the Third-party
     assert.match(reviewText1, /1 skill/);
     assert.match(reviewText1, /1 hook/);
     assert.match(reviewText1, /1 agent/);
-    assert.match(await page.locator("#content").innerText(), /1 warning/);
+    assert.match(await page.locator("#content").innerText(), /\b1 warning\b/);
     await reviewCard.locator("details summary").first().click();
     assert.ok((await reviewCard.locator("details").innerText()).includes(commandsDir), "Details names the full commands path");
     await reviewCard.locator("details summary").first().click();
@@ -1533,7 +1536,7 @@ journey("a closed folder inside a third-party plugin is named on the Third-party
     const onlyText2 = await onlyCard.innerText();
     assert.match(onlyText2, /Could not open skills\/ \(permission denied, EACCES\)/);
     assert.doesNotMatch(onlyText2, /No contributed parts detected\./);
-    assert.match(await page.locator("#content").innerText(), /2 warnings/);
+    assert.match(await page.locator("#content").innerText(), /\b2 warnings\b/);
     await shot(page, "closed-plugin-agents-0444-and-skills");
 
     // Closing the plugin root together with commands/ inside it names only the plugin folder.
