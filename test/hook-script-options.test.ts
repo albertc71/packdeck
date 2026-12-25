@@ -137,16 +137,20 @@ test("Source and Capability reach read the script a settings hook runs, behind i
 // Intent: on macOS and Linux Source and packdeck hooks read show the script of a settings hook that names it through ~/ or
 // "$HOME/…", as they do for its full path. Rule: the script shown is the one sh starts for that command, and none is shown
 // when sh starts none or the script is outside the agents' folders. sh itself is asked, not the reader under test.
-test("bounded check: Source shows the script a settings hook names through the home folder exactly when sh starts it from the agents' folders (2 homes, 56 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
+test("bounded check: Source shows the script a settings hook names through the home folder exactly when sh starts it from the agents' folders (2 homes, 60 commands)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
   const at = ".claude/hooks/check.sh", other = "~/.claude/hooks/other.sh";
   const words = [
     `~/${at}`, `~/"${at}"`, `"$HOME/${at}"`, `"\${HOME}"/${at}`, `$HOME/${at}`, `"~/${at}"`, `'$HOME/${at}'`, "~/.claude/hooks/missing.sh", "~/elsewhere/check.sh",
     `"$HOME/${at}`,
   ];
-  // sh runs the first three, whose quotes all close, and refuses the last.
-  const endings = [" # don't stop", " it\\'s", ' "a\\" b"', ' "a\\"'];
+  // sh starts the script in the first four. In the others a quote stays open, # is part of the script's name, and a comment
+  // holds the script's path, which leaves bash's option without its value.
+  const quotesAndComments = [
+    `sh ~/${at} # don't stop`, `sh ~/${at} it\\'s`, `sh ~/${at} "a\\" b"`, `# Don't stop\nsh ~/${at}`,
+    `sh ~/${at} "a\\"`, `sh ~/${at}#2`, `bash --rcfile # "$HOME/${at}"`, `bash --rcfile ;# ~/${at}`,
+  ];
   const hooks: (SettingsHook & { command: string })[] = [
-    ...endings.map((ending) => ({ command: `sh ~/${at}${ending}` })),
+    ...quotesAndComments.map((command) => ({ command })),
     ...["", "sh ", "sh -e ", "sh -o errexit ", "sh -- "].flatMap((start) => words.map((word) => ({ command: `${start}${word} ${other}` }))),
     { command: "sh", args: [`~/${at}`, other] }, { command: "sh", args: ["-e", `$HOME/${at}`, other] },
   ];
@@ -172,7 +176,7 @@ test("bounded check: Source shows the script a settings hook names through the h
   });
   // Each of the five starts shows the first five words, and only four in a home whose name holds a space, which splits a
   // bare $HOME.
-  assert.deepEqual(shown, [3 + 5 * 5, 3 + 5 * 4]);
+  assert.deepEqual(shown, [4 + 5 * 5, 4 + 5 * 4]);
 });
 
 // Intent: showing no script is safer than showing one the hook does not run. Claude Code's hook documentation: a prompt or
@@ -193,6 +197,7 @@ test("Source shows no script for a home path that sh does not read, or that a ho
   assert.deepEqual(shows((prompt) => ({ type: "agent", prompt })), none, "an agent hook");
   assert.deepEqual(shows((command) => ({ command, env: { HOME: away } })), none, "HOME in the hook's own env");
   assert.deepEqual(shows((command) => ({ command }), { HOME: away }), none, "HOME in settings.json");
+  assert.deepEqual(shows(() => ({ command: `sh "${script}"` }), { HOME: away }), both, "the full path, which no HOME changes");
   for (const [text, expected] of [
     [JSON.stringify({ env: { HOME: away } }), none], ['{ "env": { "HOME": ', none], ['{ "env": { "MODE": "strict" } } // mine\n', both], ["", both],
   ] as const) {

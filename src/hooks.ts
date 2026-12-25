@@ -40,7 +40,7 @@ import {
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
-import { isPlainFile, readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
+import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { antigravityMatcher, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
@@ -1944,7 +1944,7 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
   const around = oncePerFile(manifestsAround);
   const realOf = oncePerFile((file) => safeRealPath(file) ?? file);
   const roots = shownSourceRoots(homes, home);
-  const shownHome = homeInShownCommand(homes, hookHome.everywhere);
+  const shownHome = homeInShownCommand(homes);
   for (const hook of [...found.inSettings, ...takenOut]) {
     if (hook.kind !== "command" || hook.command === undefined) continue;
     // The hook list and the lookup of overlaps each split a one-line command in their own way.
@@ -2581,14 +2581,18 @@ function shownScriptBase(hook: Pick<HookRecord, "pluginRoot" | "sourceFile" | "c
   return process.platform === "win32" ? path.dirname(realOf(hook.sourceFile)) : (detectHookPluginRoot(hook, around) ?? path.dirname(hook.sourceFile));
 }
 
-// sh refuses a command with a quote left open, and quotedShellWords drops such a quote. A comment may hold an apostrophe.
-const quotesClose = (command: string) =>
-  !/['"]/.test(command.replace(/\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?<![^ \t\n;&|()])#.*/g, ""));
+// What sh reads of a command: all but its comments, or null when a quote is left open, since sh then refuses the command.
+// quotedShellWords knows neither: it takes a comment for words and drops an open quote.
+function withoutComments(command: string): string | null {
+  const commentOrWord = /#.*|(?:\\[\s\S]|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t\n;&|()<>'"\\])+/g;
+  return /['"]/.test(command.replace(commentOrWord, "")) ? null : command.replace(commentOrWord, (part) => (part.startsWith("#") ? "" : part));
+}
 
 // How the open hook's screen, and the watcher that follows the script it shows, read the home folder in a hook's command: as
 // sh does, or null to take it as written where sh does not read it or may be given another home, since showing no script
 // is safer than showing one that does not run.
-function homeInShownCommand(homes: Homes, sh: HomeReader | null) {
+function homeInShownCommand(homes: Homes) {
+  const sh = readShHome(homes);
   const claudeSettings = ["settings.json", "settings.local.json"].map((name) => path.join(homes.claude, name));
   const keepsHome = (env: unknown) => env === undefined || (isRecord(env) && (env.HOME === undefined || env.HOME === homes.userHome));
   // Claude Code gives its hooks the variables that either of its settings files sets.
@@ -2599,11 +2603,12 @@ function homeInShownCommand(homes: Homes, sh: HomeReader | null) {
     return isRecord(settings) && keepsHome(settings.env);
   });
   return (hook: FoundCommand & Pick<Partial<HookRecord>, "sourceKind">): HomeReader | null => {
+    const { command = "" } = hook;
     // A switched-off hook's screen shows its entry, never its script.
-    const shCommand = hook.kind === "command" && !hook.prompt && hook.sourceKind !== "library" && !hook.stashed
-      && (hook.shell === undefined || hook.shell === "bash") && quotesClose(hook.command ?? "");
-    const sameHome = keepsHome(hook.env) && (!claudeSettings.includes(hook.sourceFile) || claudeSettings.every(settingsKeepHome));
-    return shCommand && sameHome ? sh : null;
+    const readBySh = /~\/|\$\{?HOME/.test(command) && !hook.explicitArgv && hook.kind === "command" && !hook.prompt && hook.sourceKind !== "library"
+      && !hook.stashed && (hook.shell === undefined || hook.shell === "bash") && withoutComments(command) !== null;
+    if (!sh || !readBySh || !keepsHome(hook.env)) return null;
+    return !claudeSettings.includes(hook.sourceFile) || claudeSettings.every(settingsKeepHome) ? sh : null;
   };
 }
 
@@ -2617,7 +2622,8 @@ function shownScriptWords(hook: Pick<HookRecord, "command" | "argv" | "explicitA
     : text;
   // A hook written with a list of arguments keeps them there; its command has them joined, where a space splits a path. No
   // shell reads that list, so a ~ or $HOME in it names no home folder.
-  const quoted = quotedShellWords(expand(hook.command ?? ""), { posixBlanks: process.platform !== "win32" });
+  const command = hook.command ?? "";
+  const quoted = quotedShellWords(expand((home && withoutComments(command)) ?? command), { posixBlanks: process.platform !== "win32" });
   const words = hook.explicitArgv && hook.argv
     ? hook.argv.map(expand)
     : quoted.map((word, at) => unquoteShellWord(home?.(quoted, at) ?? word));
@@ -2680,7 +2686,7 @@ export function readHookSource(homes: Homes, home: string, id: string): HookSour
 
   let script: ReturnType<typeof readScript> = null;
   if (hook.command && hook.storage !== "standalone-file") {
-    const { own, named } = shownScriptWords(hook, homeInShownCommand(homes, readHookHome(homes).everywhere)(hook));
+    const { own, named } = shownScriptWords(hook, homeInShownCommand(homes)(hook));
     const baseDir = shownScriptBase(hook, () => resolved);
     const read = (word: string | undefined, startsItself = false) => word ? readScript(path.resolve(baseDir, word), allowRoots, startsItself) : null;
     script = read(own, true) ?? read(named);

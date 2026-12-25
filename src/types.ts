@@ -206,7 +206,7 @@ export interface HookRecord {
   explicitArgv?: boolean;
   // Set when command holds the text a hook gives a model, which no shell reads.
   prompt?: true;
-  // The shell the hook's own entry asks Claude Code for.
+  // The shell the hook's own entry asks for.
   shell?: string;
   url?: string;
   host?: string | null;
