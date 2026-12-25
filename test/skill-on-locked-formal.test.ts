@@ -214,8 +214,10 @@ test("bounded check: Switching one skill on never suggests --anyway or a switch-
               expectedError = new RegExp(`Packdeck could not read ${shutFile.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`);
             } else if (spec.inLibrary && harness === "all" && !pack && !relPath) {
               expectedError = /^hybrid is also a library skill in team-pack, switched only by itself and without --harness all \(add --pack installed:copilot for the installed copy alone\); nothing was switched$/;
-            } else if (spec.grokIgnored && (harness === "grok" || (!harness && !spec.hasSwitchable))) {
+            } else if (spec.grokIgnored && harness === "grok") {
               expectedError = /^Disabled in ~\/\.grok\/config\.toml$/;
+            } else if (spec.grokIgnored && !harness && !spec.hasSwitchable) {
+              expectedError = new RegExp(`^${spec.name} was not switched for Grok Build terminal: Disabled in ~/\\.grok/config\\.toml$`);
             }
 
             if (expectedError) {
@@ -291,20 +293,22 @@ test("engine switch-on routes never throw LinkedSkillKept and name only the bloc
 
   assert.deepEqual(engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "mixed", harness: "cursor", enabled: true }).effects, []);
   assert.deepEqual(engine.skillSwitchMany([{ packId: "installed:cursor", relativePath: "mixed", name: "mixed", harness: "cursor", enabled: true }]).effects, []);
-  const checkGrokRefusal = (label: string, fn: () => unknown) => {
+  const checkGrokRefusal = (label: string, expected: string, fn: () => unknown) => {
     assert.throws(fn, (error: unknown) => {
       assert.ok(error instanceof PackdeckError, `${label}: expected PackdeckError`);
       assert.equal(error instanceof LinkedSkillKept, false, `${label}: must not throw LinkedSkillKept on enabled=true`);
-      assert.equal(error.message, "Disabled in ~/.grok/config.toml", label);
+      assert.equal(error.message, expected, label);
       return true;
     });
   };
-  checkGrokRefusal("toggleInstalledSkill(all)", () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "mixed", enabled: true }));
-  checkGrokRefusal("toggleInstalledSkill(grok)", () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "mixed", harness: "grok", enabled: true }));
-  checkGrokRefusal("skillSwitch(all)", () => engine.skillSwitch("mixed", true));
-  checkGrokRefusal("skillSwitch(grok)", () => engine.skillSwitch("mixed", true, undefined, { harness: "grok" }));
-  checkGrokRefusal("skillSwitchMany(grok)", () => engine.skillSwitchMany([{ packId: "installed:cursor", relativePath: "mixed", name: "mixed", harness: "grok", enabled: true }]));
-  checkGrokRefusal("toggleInstalledMany(single item)", () => engine.toggleInstalledMany({ items: [{ packId: "installed:cursor", relativePath: "mixed", harness: "all" }], enabled: true }));
+  const namedGrok = "mixed was not switched for Grok Build terminal: Disabled in ~/.grok/config.toml";
+  const bareGrok = "Disabled in ~/.grok/config.toml";
+  checkGrokRefusal("toggleInstalledSkill(all)", namedGrok, () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "mixed", enabled: true }));
+  checkGrokRefusal("toggleInstalledSkill(grok)", bareGrok, () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "mixed", harness: "grok", enabled: true }));
+  checkGrokRefusal("skillSwitch(all)", namedGrok, () => engine.skillSwitch("mixed", true));
+  checkGrokRefusal("skillSwitch(grok)", bareGrok, () => engine.skillSwitch("mixed", true, undefined, { harness: "grok" }));
+  checkGrokRefusal("skillSwitchMany(grok)", bareGrok, () => engine.skillSwitchMany([{ packId: "installed:cursor", relativePath: "mixed", name: "mixed", harness: "grok", enabled: true }]));
+  checkGrokRefusal("toggleInstalledMany(single item)", namedGrok, () => engine.toggleInstalledMany({ items: [{ packId: "installed:cursor", relativePath: "mixed", harness: "all" }], enabled: true }));
 });
 
 test("skill off still offers --anyway, restores via skill on and stays idempotent, while skill on --anyway and readerless skills stay refused", async (t) => {
@@ -341,11 +345,13 @@ test("skill off still offers --anyway, restores via skill on and stays idempoten
 
   assert.equal((await packdeck("skill", "off", "mixed", "--anyway")).status, 0);
   assert.equal(fs.existsSync(mixedDir), false);
-  assert.equal((await packdeck("skill", "on", "mixed")).status, 0);
+  const mixedRestored = await packdeck("skill", "on", "mixed");
+  assert.equal(mixedRestored.status, 0, mixedRestored.stderr);
+  assert.ok(mixedRestored.stderr.split("\n").includes("mixed was not switched for Grok Build terminal: Disabled in ~/.grok/config.toml."), mixedRestored.stderr);
   assert.equal(fs.existsSync(path.join(mixedDir, "related", "SKILL.md")), true);
   const mixedAgain = await packdeck("skill", "on", "mixed");
   assert.equal(mixedAgain.status, 1);
-  assert.equal(mixedAgain.stderr, "Disabled in ~/.grok/config.toml");
+  assert.equal(mixedAgain.stderr, "mixed was not switched for Grok Build terminal: Disabled in ~/.grok/config.toml");
 
   const customOn = await packdeck("skill", "on", "custom-suite");
   assert.equal(customOn.status, 0, customOn.stderr);
@@ -383,7 +389,7 @@ test("packdeck skill off still offers --anyway beside an uncheckable Codex confi
 
   const onRefused = await packdeck("skill", "on", "suite");
   assert.equal(onRefused.status, 1);
-  assert.equal(onRefused.stderr, "more than one Codex setting names this skill file");
+  assert.equal(onRefused.stderr, "suite was not switched for Codex: more than one Codex setting names this skill file");
   assert.doesNotMatch(onRefused.stderr, /--anyway|off anyway/i);
   assert.deepEqual(files(), before);
 
