@@ -35,11 +35,11 @@ let cliWorkerDir: string | undefined;
 
 async function main(): Promise<void> {
   const [command, ...rest] = args;
+  // Refused before the engine opens, so nothing is made on disk.
+  refuseUnusedWords(command, rest);
   // Antigravity asks the person for permissions during a Send, so only a person at a terminal may start one.
   if (command === "send" && options(rest, "send").get("--agent") === "antigravity" && !interactive()) throw new PackdeckError("an Antigravity Send asks you about its permissions; run it yourself in a terminal, not from a script or an agent");
-  // These are refused before the engine opens, so nothing is made on disk for them.
   if (command === "account" && rest[0] === "connect" && rest[1] === "antigravity") throw new PackdeckError("Packdeck does not sign in to Antigravity; run agy in a terminal and sign in there");
-  refuseUnknownFlags(command, rest);
   if (command === "skill") parseSkillArgs(rest);
   if (command === "plugins" && (["inspect", "deny"].includes(rest[0]) || (["on", "off"].includes(rest[0]) && rest[1]?.startsWith("code:")))) {
     if (rest.length !== 2) throw new PackdeckError("Expected exactly one code:name");
@@ -62,7 +62,6 @@ async function main(): Promise<void> {
     const home = homesFromEnv(process.env).packdeck;
     const profiles = loadProfiles(home);
     if (rest.length === 0 || rest[0] === "list") {
-      if (rest.length > 1) throw new PackdeckError("usage: packdeck bind [list]");
       const list = listBindingViews(home, profiles);
       if (asJson) emit(list);
       else if (!list.length) console.log("No folder bindings saved.");
@@ -78,7 +77,6 @@ async function main(): Promise<void> {
       }
       return;
     }
-    if (rest.length > 2) throw new PackdeckError("usage: packdeck bind resolve [dir]");
     const targetDir = rest[1] ?? process.cwd();
     const result = resolveBindingReadOnly(home, profiles, targetDir);
     if (asJson) emit(result);
@@ -138,7 +136,7 @@ async function main(): Promise<void> {
       if (word !== "--threshold") throw new PackdeckError(`doctor does not take ${word}; use --check, --json or --threshold <0 to 1>`);
       if (threshold !== undefined) throw new PackdeckError("--threshold is given more than once");
       threshold = Number(rest[index + 1] ?? Number.NaN);
-      if (!(Number.isFinite(threshold) && threshold > 0 && threshold <= 1)) throw new PackdeckError("--threshold needs a number above 0 and at most 1");
+      if (!(Number.isFinite(threshold) && threshold > 0 && threshold <= 1)) throw new PackdeckError(`--threshold needs a number above 0 and at most 1${notThis(rest[index + 1])}`);
       index += 1;
     }
     const base = homesFromEnv(process.env);
@@ -185,9 +183,8 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "stage" && rest[0] === "import") {
     const link = required(rest[1], "import needs a public https link or owner/repo");
     const running = (id: string) => console.error(`draft ${id} is running`);
-    const given = options(rest, "import");
+    const given = options(rest, "stage import");
     if (!given.has("--source")) {
-      if (given.has("--destination")) throw new PackdeckError("--destination goes with --source");
       emit(await engine.stageImport(link, running, given.get("--entry")));
       return;
     }
@@ -210,8 +207,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "stage" && rest[0] === "build") {
-    const agents = (flag(rest, "--for") ?? "").split(",").map((agent) => agent.trim()).filter(Boolean);
-    emit(engine.stageBuild(required(flag(rest, "--text"), "build needs --text"), agents, flag(rest, "--kind") ?? "skill", { agent: true }));
+    const given = options(rest, "stage build");
+    const agents = (given.get("--for") ?? "").split(",").map((agent) => agent.trim()).filter(Boolean);
+    emit(engine.stageBuild(required(given.get("--text"), "build needs --text"), agents, given.get("--kind") ?? "skill", { agent: true }));
     return;
   }
   if (command === "stage" && rest[0] === "mix") {
@@ -408,15 +406,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "profile" && rest[0] === "export") {
     const outFile = flag(rest.slice(1), "--out");
     const selectedProfiles = flags(rest.slice(1), "--profile");
-    for (let i = 1; i < rest.length; i += 1) {
-      const arg = rest[i];
-      if (arg === "--out" || arg === "--profile") {
-        if (rest[i + 1] === undefined) throw new PackdeckError(`${arg} needs a value`);
-        i += 1;
-        continue;
-      }
-      throw new PackdeckError(`unknown option for profile export: ${arg}`);
-    }
     const exported = engine.exportProfiles(selectedProfiles.length > 0 ? { profiles: selectedProfiles } : undefined);
     if (outFile) {
       atomicWrite(outFile, exported.json);
@@ -562,7 +551,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   if (command === "bind") {
     const sub = rest[0];
     if (sub === "remove") {
-      if (rest.length > 2) throw new PackdeckError("usage: packdeck bind remove [dir]");
       const targetDir = rest[1] ?? process.cwd();
       const result = engine.unbindFolder(targetDir);
       if (asJson) emit(result);
@@ -570,7 +558,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     if (sub === "add") {
-      if (rest.length < 2 || rest.length > 3) throw new PackdeckError("usage: packdeck bind add <profile> [dir]");
+      if (rest.length < 2) throw new PackdeckError("usage: packdeck bind add <profile> [dir]");
       const profileName = rest[1];
       const targetDir = rest[2] ?? process.cwd();
       const result = engine.bindFolder(targetDir, profileName);
@@ -580,7 +568,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         : `Bound ${result.binding.directory} to ${result.binding.profile}.`);
       return;
     }
-    if (!sub || sub.startsWith("-") || rest.length > 2) {
+    if (!sub) {
       throw new PackdeckError("usage: packdeck bind [list | add <profile> [dir] | resolve [dir] | remove [dir] | <profile> [dir]]");
     }
     const targetDir = rest[1] ?? process.cwd();
@@ -676,6 +664,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         printReport({ ...result, effects: [...result.effects, ...result.notices] });
         return;
       }
+      requireIds("hook", ids, engine.hooks());
       const result = engine.toggleHooksMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
       emit(result);
       printReport({ ...result, effects: [...result.effects, ...result.notices] });
@@ -772,7 +761,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       }
       return;
     }
-    throw new PackdeckError("hooks needs list, on <id>, off <id>, read <id>, or test <id>");
   }
   if (command === "mcp") {
     const action = rest[0];
@@ -798,9 +786,9 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     if (action === "translate") {
-      const [, file, apply, hashFlag, pinned, ...extra] = rest;
+      const [, file, apply, hashFlag, pinned] = rest;
       if (!file || file.startsWith("--") || (apply !== undefined && apply !== "--apply") ||
-        (hashFlag !== undefined && (hashFlag !== "--hash" || !pinned || !/^[a-f0-9]{64}$/.test(pinned))) || extra.length) {
+        (hashFlag !== undefined && (hashFlag !== "--hash" || !pinned || !/^[a-f0-9]{64}$/.test(pinned)))) {
         throw new PackdeckError("usage: packdeck mcp translate <spec.json> [--apply [--hash <preview-sha256>]]");
       }
       if (apply && !interactive()) throw new PackdeckError("mcp translate --apply needs an interactive terminal; nothing was written");
@@ -834,7 +822,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       emit(res);
       return;
     }
-    throw new PackdeckError("mcp needs list, read <id>, on <id>, off <id>, or translate <spec.json>");
   }
   if (command === "commands") {
     const action = rest[0];
@@ -872,7 +859,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       printReport({ effects: result.effects, commands: result.commands });
       return;
     }
-    throw new PackdeckError("commands needs list, read <id>, on <id>, or off <id>");
   }
   if (command === "agents") {
     const action = rest[0];
@@ -912,6 +898,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
         printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
         return;
       }
+      requireIds("agent", ids, engine.agents());
       const result = engine.toggleAgentsMany(ids.map((itemId) => ({ id: itemId, enabled: action === "on", ...(harness ? { harness } : {}) })));
       emit(result);
       printReport({ effects: [...result.effects, ...result.notices], commands: result.commands });
@@ -927,7 +914,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       }
       return;
     }
-    throw new PackdeckError("agents needs list, on <id>, off <id>, or read <id>");
   }
   if (command === "installed") {
     emit(engine.installed({ harness: flag(rest, "--harness"), status: flag(rest, "--status") }));
@@ -1002,9 +988,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     return;
   }
   if (command === "dedupe") {
-    const allowed = new Set(["--check", "--fix", "--verify-grok"]);
-    const unknown = rest.filter((arg) => !allowed.has(arg));
-    if (unknown.length > 0) throw new PackdeckError(`dedupe takes --check, --fix, or --verify-grok (unknown: ${unknown.join(", ")})`);
     const fix = rest.includes("--fix");
     const check = rest.includes("--check");
     if (fix && check) throw new PackdeckError("dedupe takes either --check or --fix, not both");
@@ -1165,7 +1148,6 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       printReport(undone);
       return;
     }
-    throw new PackdeckError("plugins needs list, inspect <code:id>, deny <code:id>, on <id>, off <id>, check <file>, stage <file>, apply <file>, history or undo");
   }
   if (command === "pack" && (rest[0] === "on" || rest[0] === "off")) {
     const report = engine.packSwitch(required(rest[1], `pack ${rest[0]} needs a pack`), rest[0] === "on");
@@ -1261,8 +1243,10 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
     for (const w of report.warnings) console.log(`warning: ${w}`);
     return;
   }
-  throw new PackdeckError("commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, trigger test, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, bind, use, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command");
+  throw new PackdeckError(COMMANDS);
 }
+
+const COMMANDS = "commands: plugins, add, update, setting pack-updates, remove, stage import, stage folder, stage build, stage mix, inspect, check, doctor, trigger test, prompts, request, send, validate, confirm, cancel, routes, account connect, account list, account disconnect, list, scan, profile create, profile add, profile remove, profile export, profile import, bind, use, on, off, pack on, pack off, skill on, skill off, hooks, agents, mcp, commands, native-plugins, instructions, launch-cmd, read, status, setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting grok-dedupe, dedupe, blind-spots, fingerprint, parts, parts allow, parts deny, restore. skill on and skill off take --pack when the name is shared; profile add and profile remove take --hook, --agent, --mcp or --command";
 
 function showMcpTranslation(preview: ReturnType<typeof previewMcpTranslation>, line: (text: string) => void): void {
   line(`MCP translation: ${preview.name}`);
@@ -1432,7 +1416,7 @@ function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: 
     if (arg === "--dir") {
       if (dir !== undefined) throw new PackdeckError("--dir is given more than once");
       const value = argv[++index];
-      if (value === undefined || !value.trim() || value.startsWith("--")) throw new PackdeckError("--dir needs a folder");
+      if (value === undefined || !value.trim() || isFlag(value)) throw new PackdeckError(`--dir needs a folder${notThis(value)}`);
       dir = value;
     } else if (arg === "--stack") {
       stack = true;
@@ -1451,58 +1435,184 @@ function parseUseArgs(argv: string[]): { profile?: string; dir?: string; stack: 
   return { ...(profile !== undefined ? { profile } : {}), ...(dir !== undefined ? { dir } : {}), stack, dryRun };
 }
 
-// The flags these commands take, each with its value after it. hooks, agents, mcp and commands alone stand for their list
-// too, and on stands for off. hooks test and mcp translate check their own words.
-const SWITCH_FLAGS = new Map<string, string[]>([
-  ["on", []],
-  ["off", []],
-  ["restore", []],
-  ["pack on", []],
-  ["skill on", ["--pack", "--harness", "--path"]],
-  ["hooks", ["--harness", "--source", "--event"]],
-  ["hooks on", ["--harness"]],
-  ["hooks read", []],
-  ["agents", ["--harness", "--source", "--kind"]],
-  ["agents on", ["--harness"]],
-  ["agents read", []],
-  ["mcp", ["--harness", "--source", "--transport"]],
-  ["mcp on", ["--harness"]],
-  ["mcp read", []],
-  ["commands", ["--harness", "--source"]],
-  ["commands on", []],
-  ["commands read", []],
-  ["profile add", ["--pack", "--skill", "--hook", "--agent", "--mcp", "--command", "--kind", "--member"]],
-]);
+// What each command reads after its name: its words in order, a flag ending in = with the value after it, and a flag that
+// stands alone. use, doctor, blind-spots and trigger check their own words.
+const FORMS = new Map(Object.entries({
+  "scan, list, status, fingerprint, harnesses, native-plugins, instructions, routes, restore": "",
+  "installed": "--harness= --status=",
+  "dedupe": "--check --fix --verify-grok",
+  "loadout": "--workspace= --agent=",
+  "read": "[pack:skill] --pack= --skill= --file=",
+  "add": "<link-or-folder> --skills=",
+  "update, remove, pack on, pack off": "<pack>",
+  "on, off, profile create": "<profile>",
+  "profile add, profile remove": "<profile> --pack= --skill= --hook= --agent= --mcp= --command= --kind= --member=",
+  "profile export": "--out= --profile=",
+  "profile import": "<file> --file= --preview --apply --mode= --digest= --use=",
+  "bind": "<profile> [dir]",
+  "bind list": "",
+  "bind add": "<profile> [dir]",
+  "bind resolve, bind remove": "[dir]",
+  "skill on": "<skill>... --pack= --harness= --path=",
+  "skill off": "<skill>... --pack= --harness= --path= --anyway",
+  "hooks, hooks list": "--harness= --source= --event=",
+  "hooks on, hooks off": "<hook-id>... --harness=",
+  "hooks read": "<hook-id>",
+  "hooks test": "<hook-id> --run --preview --dry-run --verify --list-cases --save-case= --remove-case= --expect= --allow-http --dialect= --event= --preset= --stdin= --stdin-file= --cwd= --timeout= --preview-hash= --env-opt-in= --env=",
+  "agents, agents list": "--harness= --source= --kind=",
+  "agents on, agents off": "<agent-id>... --harness=",
+  "agents read": "<agent-id>",
+  "mcp, mcp list": "--harness= --source= --transport=",
+  "mcp on, mcp off": "<mcp-id> --harness=",
+  "mcp read": "<mcp-id>",
+  "mcp translate": "<spec.json> --apply --hash=",
+  "commands, commands list": "--harness= --source=",
+  "commands on, commands off, commands read": "<command-id>",
+  "plugins, plugins list": "--kind=",
+  "plugins on, plugins off": "<id>",
+  "plugins inspect, plugins deny": "<code:id>",
+  "plugins check, plugins stage": "<file>",
+  "plugins apply": "<file> --digest=",
+  "plugins history, plugins undo": "",
+  "parts": "[profile]",
+  "parts allow, parts deny": "<part-id>",
+  "setting single-skill-switch, setting withdraw-before-removal, setting package-runners, setting pack-updates": "<on|off>",
+  "setting grok-dedupe": "<smart-omission|disable-compat>",
+  "launch-cmd": "[name] --list-harnesses --skill= --agent= --pack= --path= --harness= --cwd= --prompt= --command= --terminal= --launch --preview-hash=",
+  "stage import": "<link> --entry= --source= --destination=",
+  "stage folder": "<folder>",
+  "stage mix": "--name= --profile=",
+  "stage build": "--text= --for= --kind=",
+  "inspect, confirm, cancel": "<draft-id>",
+  "check": "<draft-id> --review= --reply=",
+  "prompts": "[prompt-id]",
+  "validate": "<draft-id> --draft= --folder=",
+  "request": "<draft-id> --text= --fix --review= --route=",
+  "send": "<draft-id> --agent= --route= --request= --destination= --text= --fix --review= --model=",
+  "account connect, account disconnect": "<codex|grok>",
+  "account list": "",
+}).flatMap(([names, takes]) => names.split(", ").map((name) => {
+  const parts = takes.split(" ").filter(Boolean);
+  const flags = parts.filter((part) => part.startsWith("--"));
+  return [name, {
+    words: parts.filter((part) => !part.startsWith("--")),
+    flags: flags.map((part) => part.replace("=", "")),
+    valued: flags.filter((part) => part.endsWith("=")).map((part) => part.slice(0, -1)),
+  }] as const;
+})));
+// The value of these is the person's own text or JSON, so it may look like a flag or be empty.
+const FREE = ["--text", "--prompt", "--stdin"];
+const REPEATED = ["--skills", "--profile", "--use", "--env", "--env-opt-in"];
 
-// Every word is checked before any is read as a value. An option passed over here would widen what the command does:
-// --agent codex for --harness codex switches an item for every agent, and restore --dry-run restores.
-function refuseUnknownFlags(command: string, words: string[]): void {
-  // pack is a command only with on or off, so alone it has no flags to offer instead.
-  if (command === "pack" && words[0]?.startsWith("-")) throw new PackdeckError(`pack does not take ${words[0]}; use pack on or pack off`);
-  const action = ["on", "off", "restore"].includes(command) || words[0]?.startsWith("-") ? undefined : words[0];
-  const said = action === undefined ? command : `${command} ${action}`;
-  const valued = SWITCH_FLAGS.get(action === "off" ? `${command} on` : action === "list" ? command : said);
-  if (!valued) return;
-  // --anyway takes no value and is never one. Only skill off takes it.
-  const alone = command === "skill" ? ["--anyway"] : [];
-  const unknown = words.find((word) => word.startsWith("-") && !valued.includes(word) && !alone.includes(word));
-  if (unknown) {
-    // Library MCP approvals require interactive terminal confirmation via `packdeck parts allow` (or the desktop inspector).
-    if (unknown === "--hash" && (said === "mcp on" || said === "mcp off")) {
-      throw new PackdeckError("mcp on/off does not accept --hash; approve library MCP servers interactively with `packdeck parts allow <id>` or in the desktop inspector");
+// A dash alone stands for standard input, and one before a number or a space opens a value.
+function isFlag(word: string): boolean {
+  return /^-[^\s\d]/.test(word);
+}
+
+function either(names: string[]): string {
+  return names.length > 1 ? `${names.slice(0, -1).join(", ")} or ${names.at(-1)}` : names.join("");
+}
+
+function notThis(value: string | undefined): string {
+  return value?.trim() ? `, not ${value}` : "";
+}
+
+// Every word is checked before the command reads any. One passed over would make it do something else than was asked:
+// --agent codex for --harness codex switches an item for every agent, remove --dry-run removes, and on with two profiles
+// turns on the first.
+function refuseUnusedWords(command: string | undefined, words: string[]): void {
+  if (command === undefined) return;
+  if (isFlag(command)) throw new PackdeckError(`packdeck does not take ${command} before a command; ${COMMANDS}`);
+  const said = FORMS.has(`${command} ${words[0]}`) ? `${command} ${words[0]}` : command;
+  const actions = [...FORMS.keys()].filter((name) => name.startsWith(`${command} `));
+  const form = FORMS.get(said);
+  if (!form) {
+    if (actions.length && words.length) throw new PackdeckError(`${command} does not take ${words[0] || '""'}; use ${either(actions)}`);
+    return;
+  }
+  const known = form.flags.length ? `use ${either(form.flags)}` : "its only flag is --json";
+  const loose: string[] = [];
+  const given: string[] = [];
+  let empty: string | undefined;
+  const line = said === command ? words : words.slice(1);
+  for (let index = 0; index < line.length; index += 1) {
+    const word = line[index];
+    if (!isFlag(word)) {
+      loose.push(word);
+      continue;
     }
-    const attached = valued.find((name) => unknown.startsWith(`${name}=`));
-    if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
-    const takes = said === "skill off" ? [...valued, ...alone] : valued;
-    const last = takes.at(-1);
-    const known = takes.length > 1 ? `use ${takes.slice(0, -1).join(", ")} or ${last}` : last ? `use ${last}` : "its only flag is --json";
-    throw new PackdeckError(`${said} does not take ${unknown}; ${known}`);
+    given.push(word);
+    if (!form.flags.includes(word)) {
+      if (said === "skill on" && word === "--anyway") continue;
+      // Library MCP approvals require interactive terminal confirmation via `packdeck parts allow` (or the desktop inspector).
+      if (word === "--hash" && (said === "mcp on" || said === "mcp off")) {
+        throw new PackdeckError("mcp on/off does not accept --hash; approve library MCP servers interactively with `packdeck parts allow <id>` or in the desktop inspector");
+      }
+      const attached = form.valued.find((name) => word.startsWith(`${name}=`));
+      if (attached) throw new PackdeckError(`${attached} takes its value as the next argument, after a space`);
+      throw new PackdeckError(`${said} does not take ${word}; ${known}`);
+    }
+    if (!form.valued.includes(word)) continue;
+    const value = line[index + 1];
+    if (value === undefined || (!FREE.includes(word) && (!value.trim() || isFlag(value)))) empty ??= word;
+    // A flag where a value belongs is checked as a flag too, so one the command does not know is the one named.
+    if (value !== undefined && (FREE.includes(word) || !isFlag(value))) index += 1;
   }
-  if (said === "skill on" && words.includes("--anyway")) throw new PackdeckError("--anyway goes with skill off");
-  for (const [index, word] of words.entries()) {
-    const value = words[index + 1];
-    if (valued.includes(word) && (!value?.trim() || valued.includes(value) || alone.includes(value))) throw new PackdeckError(`${word} needs a value`);
+  if (given.includes("--anyway") && said === "skill on") throw new PackdeckError("--anyway goes with skill off");
+  if (empty) throw new PackdeckError(`${empty} needs a value`);
+  if (loose.length > form.words.length && !form.words[0]?.endsWith("...")) {
+    const extra = loose[form.words.length] || '""';
+    throw new PackdeckError(`${said} does not take ${extra}; ${form.words.length ? `it takes only ${form.words.join(" ")}` : actions.length && said === command ? `use ${either(actions)}` : known}`);
   }
+  const twice = form.valued.find((name) => !REPEATED.includes(name) && given.indexOf(name) !== given.lastIndexOf(name));
+  if (twice) throw new PackdeckError(`${twice} is given more than once`);
+  refuseUnusedPair(said, given, loose, flag(line, "--kind"));
+}
+
+// Two of these at once name two things, and the command would read only one of them.
+const ONE_OF: Record<string, string[][]> = {
+  "profile add": [["--skill", "--hook", "--agent", "--mcp", "--command", "--member"]],
+  "profile remove": [["--skill", "--hook", "--agent", "--mcp", "--command", "--member"]],
+  "profile import": [["--file", "<file>"]],
+  "launch-cmd": [["--skill", "--agent", "[name]"], ["--agent", "--path"]],
+  "read": [["--pack", "[pack:skill]"]],
+  "stage import": [["--source", "--entry"]],
+  "hooks test": [["--event", "--preset"]],
+};
+
+// The first of each two is read only beside the second.
+const GOES_WITH: Record<string, [string, string][]> = {
+  "profile import": [["--digest", "--apply"], ["--use", "--apply"]],
+  "hooks test": [["--preview-hash", "--run"]],
+  "launch-cmd": [["--preview-hash", "--launch"]],
+  "mcp translate": [["--hash", "--apply"]],
+  "stage import": [["--destination", "--source"]],
+  "send": [["--destination", "--route"]],
+};
+
+function refuseUnusedPair(said: string, given: string[], loose: string[], kind: string | undefined): void {
+  if (given.includes("--list-harnesses")) {
+    const other = [...given, ...loose].find((word) => word !== "--list-harnesses");
+    if (other !== undefined) throw new PackdeckError(`launch-cmd --list-harnesses does not take ${other}; its only flag is --json`);
+  }
+  for (const group of ONE_OF[said] ?? []) {
+    const [first, second] = group.flatMap((name) => name.startsWith("--") ? given.filter((word) => word === name) : loose);
+    if (second !== undefined) throw new PackdeckError(`${said} does not take ${second} with ${first}`);
+  }
+  const alone = GOES_WITH[said]?.find(([word, other]) => given.includes(word) && !given.includes(other));
+  if (alone) throw new PackdeckError(`${alone[0]} goes with ${alone[1]}`);
+  if (said === "read" && loose[0]?.includes(":") && given.includes("--skill")) throw new PackdeckError(`read does not take ${loose[0]} with --skill`);
+  if (said !== "profile add" && said !== "profile remove") return;
+  if (given.includes("--member") && (kind === undefined || kind === "skill")) throw new PackdeckError("--member goes with --kind hook, agent, mcp or command; name a skill with --skill");
+  const named = ["--skill", "--hook", "--agent", "--mcp", "--command"].find((name) => given.includes(name));
+  if (!named && kind === "skill") throw new PackdeckError("--kind skill goes with --skill");
+  if (named && kind !== undefined && `--${kind}` !== named) throw new PackdeckError(`${said} does not take --kind ${kind} with ${named}`);
+}
+
+// Each id is looked up before the first is switched, so an id that matches nothing leaves the others as they were.
+function requireIds(kind: "hook" | "agent", ids: string[], known: { id: string }[]): void {
+  const missing = ids.find((id) => !known.some((item) => item.id === id));
+  if (missing !== undefined) throw new PackdeckError(`no ${kind} found with id ${missing}`);
 }
 
 function parseSkillArgs(argv: string[]): { enabled: boolean; names: string[]; pack?: string; harness?: HarnessId | "all"; relPath?: string; anyway: boolean } {
@@ -1513,7 +1623,7 @@ function parseSkillArgs(argv: string[]): { enabled: boolean; names: string[]; pa
 
 function parseTriggerArgs(argv: string[]): { request: string; agent?: string; expect?: string } {
   const usage = 'usage: packdeck trigger test "<request>" [--expect <skill>] [--agent <agent>] [--json]';
-  if (argv[0] !== "test") throw new PackdeckError(usage);
+  if (argv[0] !== "test") throw new PackdeckError(argv[0] === undefined ? usage : `trigger does not take ${argv[0]}; ${usage}`);
   let request: string | undefined;
   const given: { agent?: string; expect?: string } = {};
   for (let index = 1; index < argv.length; index += 1) {
@@ -1522,10 +1632,11 @@ function parseTriggerArgs(argv: string[]): { request: string; agent?: string; ex
       const key = word === "--expect" ? "expect" : "agent";
       const value = argv[++index];
       if (given[key] !== undefined) throw new PackdeckError(`${word} is given more than once`);
-      if (!value?.trim() || value.startsWith("--")) throw new PackdeckError(`${word} needs ${key === "expect" ? "a skill name" : "an agent, such as claude"}`);
+      if (!value?.trim() || isFlag(value)) throw new PackdeckError(`${word} needs ${key === "expect" ? "a skill name" : "an agent, such as claude"}${notThis(value)}`);
       given[key] = value.trim();
-    } else if (word.startsWith("--")) throw new PackdeckError(`trigger test does not take ${word}; ${usage}`);
-    else if (request !== undefined) throw new PackdeckError(`put the whole request in quotes; ${usage}`);
+    // A quoted request may open with a dash, as in "-v prints nothing"; one word that does is a flag.
+    } else if (word.startsWith("--") || (isFlag(word) && !/\s/.test(word))) throw new PackdeckError(`trigger test does not take ${word}; ${usage}`);
+    else if (request !== undefined) throw new PackdeckError(`trigger test does not take ${word || '""'}; put the whole request in quotes; ${usage}`);
     else request = word.trim();
   }
   if (!request) throw new PackdeckError(usage);
@@ -1544,11 +1655,11 @@ function parseBlindSpotsArgs(argv: string[]): { workspaceDir?: string; contextWi
       if ((arg === "--workspace" ? workspaceDir : contextWindowTokens) !== undefined) throw new PackdeckError(`${arg} is given more than once`);
       const value = argv[++index];
       if (arg === "--workspace") {
-        if (value === undefined || !value.trim() || value.startsWith("--")) throw new PackdeckError("--workspace needs a folder");
+        if (value === undefined || !value.trim() || isFlag(value)) throw new PackdeckError(`--workspace needs a folder${notThis(value)}`);
         workspaceDir = value;
       } else {
         const tokens = Number(value);
-        if (value === undefined || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(tokens)) throw new PackdeckError("--context-window needs a positive whole number of tokens");
+        if (value === undefined || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(tokens)) throw new PackdeckError(`--context-window needs a positive whole number of tokens${notThis(value)}`);
         contextWindowTokens = tokens;
       }
     } else if (arg.startsWith("-")) {
@@ -1566,31 +1677,14 @@ function requestOptions(given: Map<string, string | undefined>): { text?: string
   return { text: given.get("--text"), fix: given.has("--fix"), review: review as "security" | "compatibility" | undefined };
 }
 
-// The options that take the argument after them, for each command that reads them by position.
-const VALUED = {
-  import: ["--destination", "--entry", "--source"],
-  request: ["--review", "--route", "--text"],
-  send: ["--agent", "--destination", "--model", "--request", "--review", "--route", "--text"],
-};
-
-// --text is free words, so what follows it stays text even when it looks like an option. Any other option followed
-// by one of its command's options has no value: taking that one would pass over a --source or --route. A code
-// plugin's option written --source=code:name would be passed over too, and the link fetched without the parser.
-function options(argv: string[], command: keyof typeof VALUED): Map<string, string | undefined> {
-  const valued = VALUED[command];
+// Each option with its value. --text is free words, so what follows it stays text even when it is the name of another
+// option.
+function options(argv: string[], command: "stage import" | "stage build" | "request" | "send"): Map<string, string | undefined> {
+  const { valued } = FORMS.get(command)!;
   const given = new Map<string, string | undefined>();
-  // The option a word spells, alone or with its value attached.
-  const spelled = (word: string) => /^(--(?:source|destination|route))=/.exec(word)?.[1] ?? word;
   for (let index = 0; index < argv.length; index += 1) {
     const name = argv[index];
-    if (spelled(name) !== name && valued.includes(spelled(name))) throw new PackdeckError(`${spelled(name)} takes its value as the next argument, after a space`);
-    let value: string | undefined;
-    if (valued.includes(name)) {
-      value = argv[++index];
-      if (name !== "--text" && value !== undefined && valued.includes(spelled(value))) throw new PackdeckError(`${name} needs a value`);
-    }
-    // The first of a repeated option counts, as for every other command.
-    if (!given.has(name)) given.set(name, value);
+    given.set(name, valued.includes(name) ? argv[++index] : undefined);
   }
   return given;
 }
@@ -1690,8 +1784,6 @@ function parseHookTestArgs(argv: string[]): {
       if (eq <= 0) throw new PackdeckError("--env needs NAME=VALUE");
       extraEnv[raw.slice(0, eq)] = raw.slice(eq + 1);
       i += 1;
-    } else if (arg.startsWith("--")) {
-      throw new PackdeckError(`unknown option for hooks test: ${arg}`);
     } else {
       positionals.push(arg);
     }
@@ -1700,7 +1792,6 @@ function parseHookTestArgs(argv: string[]): {
   if (run && previewOnly) {
     throw new PackdeckError("hooks test cannot combine --run with --preview or --dry-run");
   }
-  if (positionals.length > 1) throw new PackdeckError("hooks test takes exactly one hook ID");
   const saving = caseName !== undefined;
   const removing = removeCase !== undefined;
   const listing = listCases || removing;
@@ -1708,14 +1799,13 @@ function parseHookTestArgs(argv: string[]): {
     throw new PackdeckError("Choose only one of --verify, --list-cases, --save-case and --remove-case");
   }
   if (saving !== (expect !== undefined)) throw new PackdeckError("--save-case and --expect allow|deny go together");
-  if ((listing || saving) && (run || previewOnly || previewHash !== undefined)) throw new PackdeckError("Listing, saving and removing guardrails cannot run or preview a hook");
+  if ((listing || saving) && (run || previewOnly)) throw new PackdeckError("Listing, saving and removing guardrails cannot run or preview a hook");
   if ((listing || saving || verify) && (cwd !== undefined || timeoutSec !== undefined || allowHttp || envOptIn.length || Object.keys(extraEnv).length)) {
     throw new PackdeckError("Saved guardrails use a scratch folder, the hook's timeout, and no environment overrides or HTTP opt-in");
   }
   if ((listing || verify) && [dialect, event, preset, stdinJson, stdinFile].some((value) => value !== undefined)) {
     throw new PackdeckError("Listing, removing and verifying guardrails do not take test input options");
   }
-  if (verify && !run && previewHash !== undefined) throw new PackdeckError("Pass --preview-hash with --verify --run");
   if (stdinJson !== undefined && stdinFile !== undefined) {
     throw new PackdeckError("hooks test cannot combine --stdin with --stdin-file");
   }
@@ -1893,21 +1983,9 @@ function parseLaunchCmdArgs(argv: string[]): ParsedLaunchCmdArgs {
     } else if (arg === "--preview-hash") {
       previewHash = needVal(i, arg);
       i += 1;
-    } else if (arg.startsWith("--")) {
-      throw new PackdeckError(`unknown option for launch-cmd: ${arg}`);
     } else {
       positionals.push(arg);
     }
-  }
-
-  if (skill && agent) {
-    throw new PackdeckError("launch-cmd cannot combine --skill with --agent");
-  }
-  if (listHarnesses && (skill || agent || positionals.length > 0 || launch)) {
-    throw new PackdeckError("launch-cmd --list-harnesses cannot be combined with a target or --launch");
-  }
-  if (positionals.length > 1) {
-    throw new PackdeckError(`launch-cmd accepts at most one target name (got: ${positionals.join(", ")})`);
   }
 
   return {
@@ -2092,15 +2170,11 @@ function parseProfileImportArgs(argv: string[]): {
       const id = pick.slice(0, split);
       if (picks[id] !== undefined) throw new PackdeckError(`--use names pack choice ${id} twice`);
       picks[id] = pick.slice(split + 1);
-    } else if (arg === "-" || !arg.startsWith("--")) {
-      if (file !== undefined) throw new PackdeckError(`unexpected extra argument for profile import: ${arg}`);
-      file = arg;
     } else {
-      throw new PackdeckError(`unknown option for profile import: ${arg}`);
+      file = arg;
     }
   }
   if (previewFlag && applyFlag) throw new PackdeckError("profile import takes either --preview or --apply, not both");
-  if (!applyFlag && Object.keys(picks).length > 0) throw new PackdeckError("--use goes with --apply");
   return {
     file: required(file, "profile import needs a JSON file path (or - for stdin)"),
     apply: applyFlag,
