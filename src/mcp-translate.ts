@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ApplyOptions } from "./apply.ts";
 import { programKind, setsStartupEnv } from "./checks.ts";
+import { leftOutAt } from "./closed-folders.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { geminiCliFound, isFolder } from "./harnesses.ts";
 import { assertUnambiguousMcpJson, insertMcpJson, loadStashedMcp, mcpArgsHideValues, redactMcpUrl, removeMcpJson, resolveSafeMcpFile } from "./mcp.ts";
@@ -381,6 +382,9 @@ export function restoreMcpTranslations(options: Options): { notices: string[]; e
   const initial = loadJournal(options.home);
   for (const item of initial.entries.toReversed()) {
     try {
+      // An agent whose folder is left out reads as absent, so its settings location would seem to have changed.
+      const folder = leftOutAt(item.file);
+      if (folder) throw new PackdeckError(`could not open ${folder.path} (${folder.error.code})`);
       const target = known.find((entry) => entry.key === item.target);
       if (!target || safeTarget(target.file, options) !== item.file) throw new PackdeckError("the destination no longer matches the configured settings location");
       const before = read(item.file, SETTINGS_LIMIT);
