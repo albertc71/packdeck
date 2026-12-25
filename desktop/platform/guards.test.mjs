@@ -611,3 +611,86 @@ test('the deb declares every library the app links, and a list without ALSA and 
   assert.deepEqual(undeclaredLibraries(linked, depends), []);
   assert.deepEqual(undeclaredLibraries([...linked, 'libpipewire-0.3.so.0'], depends), ['libpipewire-0.3.so.0']);
 });
+
+// Intent: defaultUserData resolves Electron's default userData folder on macOS (~/Library/Application Support) and
+// Linux ($XDG_CONFIG_HOME when absolute, otherwise ~/.config), never reading APPDATA on non-Windows and failing closed
+// when HOME is needed but missing, empty, or relative.
+test('defaultUserData resolves Linux XDG or .config and macOS Application Support without reading APPDATA', async () => {
+  const { defaultUserData } = await import('./packages.mjs');
+  const homes = [
+    { value: '/trial/home', base: '/trial/home' },
+    { value: '/Users/trial/', base: '/Users/trial' },
+    { value: '/trial/home café', base: '/trial/home café' },
+    { value: undefined, base: null },
+    { value: '', base: null },
+    { value: '   ', base: null },
+    { value: 'relative/home', base: null },
+    { value: 'C:\\Users\\trial', base: null },
+  ];
+  const xdgs = [
+    { value: '/trial/xdg', base: '/trial/xdg' },
+    { value: '/trial/xdg/', base: '/trial/xdg' },
+    { value: '/trial/café config', base: '/trial/café config' },
+    { value: undefined, base: null },
+    { value: '', base: null },
+    { value: '   ', base: null },
+    { value: 'relative/xdg', base: null },
+    { value: ' /trial/xdg', base: null },
+    { value: 'C:\\Users\\trial\\AppData\\Roaming', base: null },
+  ];
+  const noises = [
+    {},
+    { APPDATA: '/canary/appdata' },
+    { appdata: '/canary/lower' },
+    { AppData: '/canary/mixed' },
+    { APPDATA: '/canary/appdata', xdg_config_home: '/canary/lower-xdg', home: '/canary/lower-home' },
+  ];
+  const productNames = [undefined, 'Packdeck', 'Packdeck Beta'];
+  let cases = 0;
+  for (const platform of ['linux', 'darwin', 'freebsd']) {
+    for (const home of homes) {
+      for (const xdg of xdgs) {
+        for (const noise of noises) {
+          for (const productName of productNames) {
+            const env = { ...noise };
+            if (home.value !== undefined) env.HOME = home.value;
+            if (xdg.value !== undefined) env.XDG_CONFIG_HOME = xdg.value;
+            const call = () => defaultUserData(productName, { platform, env });
+            const name = productName ?? 'Packdeck';
+            const label = JSON.stringify({ platform, env, productName });
+            if (platform === 'darwin') {
+              if (home.base === null) assert.throws(call, assert.AssertionError, label);
+              else assert.equal(call(), `${home.base}/Library/Application Support/${name}`, label);
+            } else if (xdg.base !== null) {
+              assert.equal(call(), `${xdg.base}/${name}`, label);
+            } else if (home.base === null) {
+              assert.throws(call, assert.AssertionError, label);
+            } else {
+              assert.equal(call(), `${home.base}/.config/${name}`, label);
+            }
+            cases++;
+          }
+        }
+      }
+    }
+  }
+  assert.equal(cases, 3 * 8 * 9 * 5 * 3);
+
+  // Spawn a clean child process so default process.env lookup is checked without mutating this runner's environment.
+  if (process.platform !== 'win32') {
+    const { execFileSync } = await import('node:child_process');
+    const mod = new URL('./packages.mjs', import.meta.url).href;
+    const probe = env => execFileSync(process.execPath, ['--input-type=module', '-e',
+      `import { defaultUserData } from ${JSON.stringify(mod)}; console.log(defaultUserData());`],
+      { env, encoding: 'utf8' }).trim();
+    const withoutXdg = probe({ HOME: '/trial/home', APPDATA: '/canary/appdata' });
+    const withXdg = probe({ HOME: '/trial/home', APPDATA: '/canary/appdata', XDG_CONFIG_HOME: '/trial/xdg' });
+    if (process.platform === 'darwin') {
+      assert.equal(withoutXdg, '/trial/home/Library/Application Support/Packdeck');
+      assert.equal(withXdg, '/trial/home/Library/Application Support/Packdeck');
+    } else {
+      assert.equal(withoutXdg, '/trial/home/.config/Packdeck');
+      assert.equal(withXdg, '/trial/xdg/Packdeck');
+    }
+  }
+});
