@@ -6,6 +6,7 @@ import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
 import { loadProfiles, PackdeckError } from "../src/store.ts";
+import type { PackRecord } from "../src/types.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { localGitTransport } from "./local-git-transport.ts";
@@ -258,7 +259,7 @@ test("putting a pack's lost files back with --skills keeps the held skill, and i
   }
 });
 
-test("a GitHub subfolder pack swap refusal names folders relative to the pack's subfolder", (t) => {
+test("refusals for a GitHub subfolder pack name folders relative to its subfolder", (t) => {
   const root = scratchFolder(t, "packdeck-reopen-subpath-");
   const repo = path.join(root, "repo");
   const write = (file: string, text: string) => {
@@ -311,6 +312,10 @@ test("a GitHub subfolder pack swap refusal names folders relative to the pack's 
   engine.addToProfile("Writing", pack.id, "api-design");
   assert.throws(() => engine.add(link, ["set-b"]),
     refusal("Writing holds api-design from set-a/api-design, not set-b/api-design; keep set-a/api-design with --skills, or remove api-design from Writing first"));
+  fs.rmSync(path.join(packDir(homes.packdeck, pack.id), "files"), { recursive: true });
+  assert.throws(() => engine.add(link, ["set-b"]),
+    refusal("acme/repo/catalog cannot be restored because the folders named with --skills leave out api-design in set-a/api-design, so Packdeck left the library copy alone; name set-a with --skills instead"));
+  engine.add(link, ["set-a"]);
 });
 
 // Rule: adding a pack again with --skills is refused, with the pack's record left byte for byte as it was, when a skill a
@@ -383,7 +388,7 @@ for (const { mode, label, second, scriptB } of MODES) for (const lost of [false,
           const refused = dropped || gone || ambiguous || lostPath || swapped;
           if (refused) {
             assert.throws(() => engine.add(source, next), (error) => error instanceof PackdeckError
-              && error.message.startsWith(dropped ? "team-pack cannot be restored" : "Writing holds api-design"), says);
+              && error.message.startsWith(dropped ? "team-pack cannot be restored because the folders named with --skills leave out" : "Writing holds api-design"), says);
             assert.equal(fs.readFileSync(record, "utf8"), start.text, says);
             if (lost) assert.equal(fs.existsSync(filesRoot), false, says);
             outcomes.refused++;
@@ -417,5 +422,88 @@ for (const { mode, label, second, scriptB } of MODES) for (const lost of [false,
     }
     t.diagnostic(`${outcomes.accepted} accepted, ${outcomes.refused} refused, ${switched.size} states switched`);
     assert.equal(outcomes.accepted + outcomes.refused, PATHS.length * starts.length * CHOICES.length);
+  });
+}
+
+// Goal of the restore refusal: a person whose source is whole must not be sent looking for a skill in it.
+// Rule: when --skills keeps a pack's lost files from being put back, the refusal says the source lost a recorded skill
+// exactly when its recorded folder there no longer holds it. Otherwise it names every recorded skill the named folders
+// leave out, and naming exactly the folders it gives puts back every skill the record lists.
+// Bounded check: every start and every new ordered choice of one or two of the six folders, with a whole source and with
+// each set of the pack's three skill folders deleted from it.
+const SKILL_NAMES: Record<string, string> = {
+  "set-a/api-design": "api-design",
+  "set-b/api-design": "api-design",
+  "set-b/release-notes": "release-notes",
+};
+const LOSSES = [0, 1, 2, 3, 4, 5, 6, 7].map((mask) => Object.keys(SKILL_NAMES).filter((_, index) => mask & (1 << index)));
+
+for (const whole of [true, false]) {
+  test(`a restore refused over --skills blames ${whole ? "those folders when the source is whole" : "the source only for the skills it lost"}`, (t) => {
+    const { engine, source, record, filesRoot } = setup(t, GRAPHQL);
+    const holds = (folder: string, skill: string) => folder === "." || skill === folder || skill.startsWith(`${folder}/`);
+    const under = (folders: string[]) => [...new Set(folders.flatMap((folder) => Object.keys(SKILL_NAMES).filter((skill) => holds(folder, skill))))];
+    engine.add(source);
+    const starts = CHOICES.map((folders) => {
+      engine.add(source, folders);
+      return { folders, text: fs.readFileSync(record, "utf8") };
+    });
+    const listed = (text: string) => (JSON.parse(text) as PackRecord).skills;
+    const outcomes = { accepted: 0, leftOut: 0, lost: 0, noFolder: 0 };
+    for (const loss of LOSSES.filter((folders) => (folders.length === 0) === whole)) {
+      const kept = loss.map((folder) => ({ folder: path.join(source, folder), text: fs.readFileSync(path.join(source, folder, "SKILL.md")) }));
+      for (const { folder } of kept) fs.rmSync(folder, { recursive: true });
+      for (const start of starts) {
+        const recorded = under(start.folders);
+        const lost = recorded.filter((skill) => loss.includes(skill));
+        let followed = false;
+        for (const next of CHOICES) {
+          const says = `${start.folders.join(" + ")} to ${next.join(" + ")}, source without ${loss.join(" + ") || "nothing"}`;
+          fs.writeFileSync(record, start.text);
+          fs.rmSync(filesRoot, { recursive: true, force: true });
+          const leftOut = recorded.filter((skill) => !under(next).includes(skill));
+          const noFolder = next.find((folder) => loss.includes(folder));
+          let message = "";
+          try {
+            engine.add(source, next);
+          } catch (error) {
+            assert.ok(error instanceof PackdeckError, says);
+            message = error.message;
+            assert.equal(fs.readFileSync(record, "utf8"), start.text, says);
+            assert.equal(fs.existsSync(filesRoot), false, says);
+          }
+          if (noFolder) {
+            assert.equal(message, `no skill folder ${noFolder}`, says);
+            outcomes.noFolder++;
+          } else if (lost.length > 0) {
+            const names = /^team-pack cannot be restored because the source no longer has (.+) in its recorded folder;/.exec(message)?.[1];
+            assert.deepEqual(names?.split(", "), [...new Set(lost.map((skill) => SKILL_NAMES[skill]))], says);
+            outcomes.lost++;
+          } else if (leftOut.length > 0) {
+            const words = /^team-pack cannot be restored because the folders named with --skills leave out (.+), so Packdeck left the library copy alone; name (.+) with --skills instead$/.exec(message);
+            assert.deepEqual(words?.[1].split(", "), leftOut.map((skill) => `${SKILL_NAMES[skill]} in ${skill}`), says);
+            const advice = words![2].split(" and ");
+            assert.deepEqual(advice, start.folders, says);
+            outcomes.leftOut++;
+            // The advice depends on the start alone, so it is followed once for each.
+            if (!followed) {
+              engine.add(source, advice);
+              assert.deepEqual(listed(fs.readFileSync(record, "utf8")), listed(start.text), says);
+              for (const skill of recorded) assert.ok(fs.existsSync(path.join(filesRoot, skill, "SKILL.md")), says);
+              followed = true;
+            }
+          } else {
+            assert.equal(message, "", says);
+            outcomes.accepted++;
+          }
+        }
+      }
+      for (const { folder, text } of kept) {
+        fs.mkdirSync(folder);
+        fs.writeFileSync(path.join(folder, "SKILL.md"), text);
+      }
+    }
+    t.diagnostic(`${outcomes.leftOut} left out by --skills, ${outcomes.lost} lost by the source, ${outcomes.noFolder} naming no folder, ${outcomes.accepted} accepted`);
+    assert.equal(outcomes.leftOut + outcomes.lost + outcomes.noFolder + outcomes.accepted, starts.length * CHOICES.length * (whole ? 1 : 7));
   });
 }
