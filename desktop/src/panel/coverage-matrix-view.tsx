@@ -305,7 +305,7 @@ export function CoverageMatrixView({
                 <tr>
                   <th
                     scope="col"
-                    className="sticky left-0 z-30 min-w-[190px] max-w-[260px] border-b bg-surface px-3 py-2 font-medium text-muted-foreground"
+                    className="sticky left-0 z-30 min-w-[190px] max-w-[190px] border-b bg-surface px-3 py-2 font-medium text-muted-foreground"
                   >
                     Name
                   </th>
@@ -320,7 +320,7 @@ export function CoverageMatrixView({
                       <div className="flex flex-col items-center gap-1">
                         <div className={`flex items-center gap-1.5 ${col.detected ? "text-foreground" : "text-muted-foreground"}`}>
                           <HarnessIcon harness={col.id} className="size-3.5 shrink-0" />
-                          <span className="font-medium">{col.label}</span>
+                          <span className="max-w-[72px] text-left leading-tight font-medium">{col.label}</span>
                         </div>
                         {!col.detected ? <span className={`font-normal ${col.closed ? "text-warning-foreground" : "text-muted-foreground"}`}>{col.closed ? "Can't open" : "Not found"}</span> : null}
                       </div>
@@ -340,7 +340,7 @@ export function CoverageMatrixView({
                     >
                       <th
                         scope="row"
-                        className="sticky left-0 z-10 min-w-[190px] max-w-[260px] border-b bg-card px-3 py-1.5 text-left font-normal"
+                        className="sticky left-0 z-10 min-w-[190px] max-w-[190px] border-b bg-card px-3 py-1.5 text-left font-normal"
                       >
                         <div className="flex items-start gap-2">
                           <Icon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
