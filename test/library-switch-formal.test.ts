@@ -112,11 +112,14 @@ for (const [saved, alone] of [["every agent", false], ["its agent alone", true]]
       const label = `off: ${[...off].map((at) => `${switches[at].pack} for ${switches[at].harness ?? "every agent"}`).join(", ") || "none"}`;
       const snapshot = requests["packdeck.snapshot"]();
       const enabled = indexSkillSwitches(snapshot);
+      assert.equal(snapshot.switches.some(({ packId, harness, enabled: on }) => !on && !harness && packId.startsWith("installed:")), !alone && (isOff("installed:claude") || isOff("installed:codex")), `an own copy's switch saved for every agent, ${label}`);
       const has = (agent: Agent) => snapshot.skillsLoaded[agent]?.includes("plan-first") === true;
       const claude = !isOff(alpha, "claude") && !isOff(beta), codex = !isOff(alpha, "codex");
       assert.equal(enabled(alpha, "plan-first", "claude"), claude, `the window for Claude Code, ${label}`);
       assert.equal(enabled(alpha, "plan-first", "codex"), codex, `the window for Codex, ${label}`);
-      assert.deepEqual(enabled.offElsewhere(alpha, "plan-first").filter(({ agents }) => agents.includes("claude")).map(({ packId }) => packId), isOff(beta) ? [beta] : [], `the switches named for Claude Code, ${label}`);
+      const named = (agent: Agent) => enabled.offElsewhere(alpha, "plan-first").filter(({ agents }) => agents.includes(agent)).map(({ packId }) => packId);
+      assert.deepEqual(named("claude"), isOff(beta) ? [beta] : [], `the switches named for Claude Code, ${label}`);
+      assert.deepEqual(named("codex"), [], `the switches named for Codex, ${label}`);
       // A library switch goes by name in Claude Code's settings and so takes the own copy too; in Codex it leaves that copy on.
       assert.equal(has("claude"), claude, `what Claude Code has, ${label}`);
       assert.equal(has("codex"), codex || !isOff("installed:codex"), `what Codex has, ${label}`);
@@ -125,7 +128,8 @@ for (const [saved, alone] of [["every agent", false], ["its agent alone", true]]
       states.add([...off].sort().join());
       const at = Math.log2(step & -step);
       if (at === switches.length) break;
-      engine.skillSwitch("plan-first", off.has(at), switches[at].pack, { harness: switches[at].harness });
+      // Unlike skillSwitch, which saves a switch per agent for an own copy, this saves one for every agent when none is named.
+      engine.skillSwitchMany([{ packId: switches[at].pack, name: "plan-first", harness: switches[at].harness, enabled: off.has(at) }]);
       if (!off.delete(at)) off.add(at);
     }
     assert.equal(states.size, 2 ** 7);
