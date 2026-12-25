@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { parseConcurrency, selectTestArgs, testRunnerEnv } from "./run-tests.mjs";
+import { scratchFolder } from "./scratch-folder.ts";
 
 test("the runner runs four files at once unless PACKDECK_TEST_CONCURRENCY overrides it", () => {
   assert.equal(parseConcurrency(undefined), 4);
@@ -17,18 +18,17 @@ test("the runner runs four files at once unless PACKDECK_TEST_CONCURRENCY overri
 
 // Intent (PACK-966, PACK-969): the root test runner accepts named test files so one file can run inside the same
 // cleaned environment as the full suite.
-test("selectTestArgs runs only named test files and keeps value-taking flags paired", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-select-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+test("selectTestArgs treats only arguments before the first flag as named test files", (t) => {
+  const dir = scratchFolder(t, "packdeck-select-");
   fs.writeFileSync(path.join(dir, "a.test.ts"), "");
   fs.writeFileSync(path.join(dir, "b.test.ts"), "");
   assert.deepEqual(selectTestArgs([], dir, dir), { flags: [], files: [path.join(dir, "a.test.ts"), path.join(dir, "b.test.ts")] });
-  assert.deepEqual(selectTestArgs(["--test-name-pattern", "b.test.ts"], dir, dir), {
-    flags: ["--test-name-pattern", "b.test.ts"],
+  assert.deepEqual(selectTestArgs(["--test-coverage-exclude", "**/*.test.ts"], dir, dir), {
+    flags: ["--test-coverage-exclude", "**/*.test.ts"],
     files: [path.join(dir, "a.test.ts"), path.join(dir, "b.test.ts")],
   });
-  assert.deepEqual(selectTestArgs(["--test-name-pattern=foo", "test/a.test.ts"], dir, dir), {
-    flags: ["--test-name-pattern=foo"],
+  assert.deepEqual(selectTestArgs(["test/a.test.ts", "--test-name-pattern", "foo"], dir, dir), {
+    flags: ["--test-name-pattern", "foo"],
     files: ["test/a.test.ts"],
   });
 });
@@ -89,8 +89,7 @@ test("testRunnerEnv clears agent overrides and points home folders at the scratc
 });
 
 test("run-tests.mjs clears canary overrides, removes its scratch HOME, and fails on writes to default agent folders", (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "packdeck-runner-canary-"));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const root = scratchFolder(t, "packdeck-runner-canary-");
   // Mirror the runner layout with one probe test so this check starts a single Node child rather than the whole suite.
   fs.mkdirSync(path.join(root, "test"), { recursive: true });
   fs.mkdirSync(path.join(root, "desktop", "platform"), { recursive: true });
