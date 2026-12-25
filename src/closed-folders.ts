@@ -161,9 +161,9 @@ export function refuseLeftOut(target: string): void {
   if (folder) throw new Error(couldNotOpen(folder));
 }
 
-// The folder left out that holds an installed hook or subagent, which no scan lists while it is closed. An id starts with
-// the name of the agent folder its file is in, and a subagent's ends with the file's place there, since the folder of
-// subagents can be closed alone.
+// The folder left out that holds an installed hook, subagent or slash command, which no scan lists while it is closed. An
+// id starts with the name of the agent folder its file is in, and a subagent's ends with the file's place there, since the
+// folder of subagents can be closed alone.
 export function leftOutItem(homes: Homes, id: string): ClosedFolder | undefined {
   const [root, kind, ...place] = id.split(":");
   const name = root.replace(/-(.)/g, (_, letter: string) => letter.toUpperCase());

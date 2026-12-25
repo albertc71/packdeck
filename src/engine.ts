@@ -1069,9 +1069,9 @@ export function openEngine(options: EngineOptions) {
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T, outcome?: Outcome): T => leavingClosed(run, named, outcome);
-  // A command switch or turning package runners off leaves out only a folder that is gone, replaced, emptied or a missing
-  // linked Grok folder: a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the
-  // line says what refreshes a pack's part instead.
+  // Turning package runners off leaves out only a folder that is gone, replaced, emptied or a missing linked Grok folder:
+  // a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the line says what
+  // refreshes a pack's part instead.
   const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named,
     (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again or, for a pack's hook or tool server, switch its profile off and on.`,
     undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record || folder.emptied || folder.missing), subagents: [], geminiCliFiles: [] });
@@ -4198,13 +4198,13 @@ export function openEngine(options: EngineOptions) {
       return result;
     }),
     toggleCommand: (...args: Parameters<typeof engine.toggleCommand>) => locked(() => {
-      const result = besideLost(() => engine.toggleCommand(...args));
+      const result = switching(() => engine.toggleCommand(...args), nextSwitch);
       const [id, on] = args;
       recordDirectReceipt(options.home, "command", `Switch command ${id} ${on ? "on" : "off"}`, result.effects, "Toggle the command back, or use Restore agent settings.");
       return result;
     }),
     toggleCommandsMany: (...args: Parameters<typeof engine.toggleCommandsMany>) => locked(() => {
-      const result = besideLost(() => engine.toggleCommandsMany(...args));
+      const result = switching(() => engine.toggleCommandsMany(...args));
       recordDirectReceipt(options.home, "command", `Switch ${args[0].length} command${args[0].length === 1 ? "" : "s"}`, result.effects, "Toggle those commands back, or use Restore agent settings.");
       return result;
     }),

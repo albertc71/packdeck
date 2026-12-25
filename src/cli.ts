@@ -1129,7 +1129,7 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
   }
   if (command === "parts" && rest[0] === "allow") {
     const id = required(rest[1], "parts allow needs a hook or tool server id");
-    const part = engine.parts().find((item) => "hash" in item && item.id === id);
+    const part = whileShowing(() => engine.parts()).find((item) => "hash" in item && item.id === id);
     if (!part || !("hash" in part)) throw new PackdeckError(`no hook or tool server ${id}`);
     if (part.refused) throw new PackdeckError(`the ${part.label} cannot be switched on: ${part.refused}`);
     // The yes is a person's: a script or an agent without a terminal cannot give it.

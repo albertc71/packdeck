@@ -8,7 +8,7 @@
 // because Grok Build also reads ~/.cursor/hooks.json as a compatibility hook file, Restore leaves a stashed Cursor hook
 // off and names ~/.grok/disabled-hooks (EACCES) while ~/.grok cannot be opened, then puts it back once ~/.grok opens.
 // Another: Undo, a change to a profile that is on, a switch of a hook, tool server or subagent and a mixed change set still
-// refused in the same way, and a subagent's switch went on but left the saved profiles unwritten.
+// refused in the same way, and a subagent's or slash command's switch went on but left the saved profiles unwritten.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -42,6 +42,7 @@ const outer = folders.filter((folder) => !folders.some((other) => folder.startsW
 function prepared(t: TestContext, linked: string[] = [], everywhere = false) {
   const { home, homes, engine, write, skill, snapshot } = agentFolders(t);
   for (const folder of subagentFolders) write(`${folder}/${subagent}/agent.md`, `---\nname: ${subagent}\ndescription: Runs the checks a release needs, from ${folder}\n---\n\nReport each check that fails.\n`);
+  write(".cursor/commands/ship.md", "Run the release checks.\n");
   for (const folder of linked) {
     fs.mkdirSync(path.dirname(path.join(home, "dotfiles", folder)), { recursive: true });
     fs.renameSync(path.join(home, folder), path.join(home, "dotfiles", folder));
@@ -97,10 +98,17 @@ const LEFT = {
 
 // A hook's id holds where this computer keeps the program it runs, so it is looked up by its command.
 const hookId = (engine: World["engine"], command: string) => createPanelRequests(engine)["packdeck.snapshot"]().hooks.find((hook) => hook.command === command)!.id;
-// The tool server and subagents the agents' own folders hold, as every list names them.
+// The tool server, subagents and slash command the agents' own folders hold, as every list names them.
 const DOCS = "codex:mcp:docs";
 const REVIEWER = "claude:agent:agents/reviewer.md";
 const PLANNER = "cursor:agent:agents/planner.md";
+const SHIP = "cursor:command:ship.md";
+
+// The packdeck command as a script starts it, with no terminal to ask in.
+function packdeck(home: string, ...line: string[]) {
+  const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...line], { env: fileOnlyEnv(home), encoding: "utf8" });
+  return { status, stdout, stderr: stderr.trim() };
+}
 
 // What a person selects in the app beside a skill Packdeck moved out of its folder earlier, as it did with issue-triage.
 const selected = { ".copilot": "issue-triage", ".cursor": "refactor" };
@@ -110,7 +118,7 @@ const selection = (engine: World["engine"], enabled: boolean, without: string[] 
 // A set that edits one profile and switches another, checked and then applied as the person was shown it.
 const mixed = [{ op: "add-member", profile: "profile:Daily", pack: "pack:bugs" }, { op: "switch", id: "profile:Release", enabled: true }];
 const applySet = (engine: World["engine"], operations: object[]) => engine.plugins.apply({ operations }, engine.plugins.check({ operations }).digest).effects;
-const hookYes = (engine: World["engine"], yes: boolean) => engine.parts().filter((part) => part.kind === "hook").flatMap(({ id, hash }) => (yes ? engine.allowPart(id, hash!) : engine.denyPart(id)).effects);
+const hookYes = (engine: World["engine"], yes: boolean) => createPanelRequests(engine)["packdeck.parts"]().filter((part) => part.kind === "hook").flatMap(({ id, hash }) => (yes ? engine.allowPart(id, hash!) : engine.denyPart(id)).effects);
 
 // Each switch and edit the app and the command line offer. One of something installed needs the folders it names, and a
 // selection can be asked for without the skills in some folders. "moves" is each skill it moves, by the folder that holds
@@ -133,6 +141,8 @@ const switches: Array<{ name: string; needs?: string[]; moves?: Record<string, s
   { name: "a tool server off", left: LEFT.edit, needs: [".codex"], run: (engine) => engine.toggleMcpServer(DOCS, false).effects },
   { name: "a subagent on", left: LEFT.edit, needs: [".claude/agents"], run: (engine) => engine.toggleAgent(REVIEWER, true).effects },
   { name: "a subagent off", left: LEFT.edit, needs: [".claude/agents"], run: (engine) => engine.toggleAgent(REVIEWER, false).effects },
+  { name: "a slash command off", left: LEFT.edit, needs: [".cursor"], run: (engine) => engine.toggleCommand(SHIP, false).effects },
+  { name: "a slash command on", left: LEFT.edit, needs: [".cursor"], run: (engine) => engine.toggleCommand(SHIP, true).effects },
   { name: "a library skill off", run: (engine) => engine.skillSwitch("triage", false).effects },
   { name: "a library skill on", again: true, run: (engine) => engine.skillSwitch("glossary", true).effects },
   { name: "a library skill on in the app", again: true, run: (engine, writing) => engine.skillSwitchMany([{ packId: writing, name: "outline", enabled: true }]).effects },
@@ -809,8 +819,11 @@ test("the check of a set that edits a profile and switches another names the clo
 
 // Nothing is left to go on with when all that is asked for is in the closed folder. The Grok Build terminal also
 // loads the hooks and subagents in ~/.cursor, but its own folder decides which.
-test("a hook, tool server or subagent kept in a closed folder is refused with the folder's name, and does not stop the others selected with it", { skip }, (t) => {
-  const { home, engine, snapshot } = agentFolders(t);
+test("a hook, tool server, subagent or slash command kept in a closed folder is refused with the folder's name, and does not stop the others selected with it", { skip }, (t) => {
+  const { home, engine, write, snapshot } = agentFolders(t);
+  const deploy = "claude:command:deploy.md";
+  write(".claude/commands/deploy.md", "Deploy the branch that is checked out.\n");
+  write(".cursor/commands/ship.md", "Run the release checks.\n");
   snapshot();
   const [lint, format] = ["npm run lint", "npm run format"].map((command) => hookId(engine, command));
   const refused = (folder: string, what: string) => ({ message: `Packdeck could not open ${path.join(home, folder)} (EACCES), so it cannot switch ${what}` });
@@ -821,6 +834,7 @@ test("a hook, tool server or subagent kept in a closed folder is refused with th
     assert.throws(() => engine.toggleHooksMany([{ id: lint, enabled: false }]), refused(".claude", "the hooks in it"));
     assert.throws(() => engine.toggleAgent(REVIEWER, false), refused(".claude", "the subagents in it"));
     assert.throws(() => engine.toggleAgentsMany([{ id: REVIEWER, enabled: false }]), refused(".claude", "the subagents in it"));
+    assert.throws(() => engine.toggleCommand(deploy, false), refused(".claude", "the slash commands in it"));
   });
   closed([path.join(home, ".claude/agents")], () => assert.throws(() => engine.toggleAgent(REVIEWER, false), refused(".claude/agents", "the subagents in it")));
   closed([path.join(home, ".codex")], () => assert.throws(() => engine.toggleMcpServer(DOCS, false), refused(".codex", "the MCP servers in it")));
@@ -833,6 +847,9 @@ test("a hook, tool server or subagent kept in a closed folder is refused with th
   closed([path.join(home, ".claude")], () => {
     assert.ok(engine.toggleHooksMany([{ id: lint, enabled: false }, { id: format, enabled: false }]).effects.includes(named(".claude")));
     assert.ok(engine.toggleAgentsMany([{ id: REVIEWER, enabled: false }, { id: PLANNER, enabled: false }]).effects.includes(named(".claude")));
+    const { effects, errors } = engine.toggleCommandsMany([{ id: deploy, enabled: false }, { id: SHIP, enabled: false }]);
+    assert.ok(effects.includes(named(".claude")));
+    assert.deepEqual(errors, [{ id: deploy, error: refused(".claude", "the slash commands in it").message }]);
   });
   closed([path.join(home, ".claude/agents")], () => {
     assert.ok(engine.toggleAgentsMany([{ id: REVIEWER, enabled: false }, { id: PLANNER, enabled: true }, { id: PLANNER, enabled: false }]).effects.includes(named(".claude/agents")));
@@ -844,7 +861,39 @@ test("a hook, tool server or subagent kept in a closed folder is refused with th
   });
   const changed = [...filesOf(home)].filter(([file, text]) => before.get(file) !== text).map(([file]) => file);
   const gone = [...before.keys()].filter((file) => !fs.existsSync(path.join(home, file)));
-  assert.deepEqual([changed.sort(), gone], [[".claude.json", ".cursor/hooks.json"], [".cursor/agents/planner.md"]]);
+  assert.deepEqual([changed.sort(), gone.sort()], [[".claude.json", ".cursor/hooks.json"], [".cursor/agents/planner.md", ".cursor/commands/ship.md"]]);
+});
+
+// A command a profile holds is published from where Packdeck moved it, so its switch can write the saved profiles too.
+test("a slash command a profile holds is switched beside another agent's closed folder as with every folder open, and names the folder", { skip }, (t) => {
+  const release = "claude:command:release.md";
+  const steps = (shut?: string) => {
+    const { home, engine, write, snapshot } = agentFolders(t);
+    write(".claude/commands/release.md", "---\ndescription: Runs the release checks\n---\n\nRun the release checks and report each one that fails.\n");
+    snapshot();
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", "", undefined, undefined, { kind: "command", memberId: release });
+    engine.on("Daily");
+    const seen: Array<{ said: string[]; files: Map<string, string> }> = [];
+    const switched = () => {
+      for (const enabled of [false, true]) {
+        const said = engine.toggleCommand(release, enabled).effects.map((line) => line.replaceAll(home, "~"));
+        assert.equal(fs.existsSync(path.join(home, ".claude/commands/release.md")), enabled);
+        seen.push({ said, files: filesOf(home, shut ? [shut] : []) });
+      }
+    };
+    if (shut) closed([path.join(home, shut)], switched);
+    else switched();
+    return seen;
+  };
+  const open = steps();
+  for (const shut of [".codex", ".cursor/agents"]) {
+    const expected = open.map(({ said, files }) => ({
+      said: [...said, `Packdeck could not open ~/${shut} (EACCES), ${LEFT.edit}`],
+      files: new Map([...files].filter(([file]) => !inside(file, [shut]))),
+    }));
+    assert.deepEqual(steps(shut), expected, `closed: ${shut}`);
+  }
 });
 
 // The command first asks where the server comes from, before the switch that leaves the folder out.
@@ -852,35 +901,45 @@ test("packdeck mcp off switches a tool server beside a closed folder and names t
   const { home } = agentFolders(t);
   const at = path.join(home, ".claude");
   closed([at], () => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), "mcp", "off", DOCS], { env: fileOnlyEnv(home), encoding: "utf8" });
+    const { status, stdout, stderr } = packdeck(home, "mcp", "off", DOCS);
     assert.equal(status, 0, stderr);
     assert.ok((JSON.parse(stdout) as { effects: string[] }).effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.edit}`), stdout);
   });
   assert.match(fs.readFileSync(path.join(home, ".codex/config.toml"), "utf8"), /\[mcp_servers\.docs\][^[]*enabled = false/);
 });
 
+// The yes itself is a person's, given in a terminal, so what a script is told shows how far the command came.
+test("packdeck parts allow finds a pack's hook beside a closed folder and asks for the yes in a terminal", { skip }, (t) => {
+  const { home } = prepared(t);
+  const parts = JSON.parse(packdeck(home, "parts").stdout) as Array<{ id?: string; kind: string }>;
+  const id = parts.find((part) => part.kind === "hook")!.id!;
+  closed([path.join(home, ".claude")], () => {
+    assert.deepEqual(packdeck(home, "parts", "allow", id), { status: 1, stdout: "", stderr: "parts allow asks you in a terminal; run it yourself, not from a script or an agent" });
+  });
+});
+
 // Intent: the maintainer's ruling for a command that names several skills, one of them kept off by a closed folder. It
 // switches nothing and is run again without that one, so a script never reads success for a switch that was not made.
 // Hooks and subagents follow the same ruling.
 test("packdeck hooks off and agents off with several ids switch none while one of them is in a closed folder, and the others once it is left out", { skip }, (t) => {
-  const { home, engine, snapshot } = agentFolders(t);
-  snapshot();
-  const [lint, format] = ["npm run lint", "npm run format"].map((command) => hookId(engine, command));
-  const run = (...line: string[]) => {
-    const { status, stdout, stderr } = spawnSync(process.execPath, [fileURLToPath(new URL("../src/cli.ts", import.meta.url)), ...line], { env: fileOnlyEnv(home), encoding: "utf8" });
-    return { status, stdout, stderr: stderr.trim() };
-  };
+  const { home } = agentFolders(t);
+  // The id of a hook depends on which programs its reader finds, so it is taken from the command's own list.
+  const hooks = JSON.parse(packdeck(home, "hooks", "list", "--json").stdout) as Array<{ id: string; command?: string }>;
+  const [lint, format] = ["npm run lint", "npm run format"].map((command) => hooks.find((hook) => hook.command === command)!.id);
   const at = path.join(home, ".claude");
   const before = filesOf(home);
   closed([at], () => {
     for (const [line, id, other] of [["hooks", lint, format], ["agents", REVIEWER, PLANNER]]) {
       const why = `${id} cannot be switched: Packdeck could not open ${at} (EACCES); nothing was switched`;
-      assert.deepEqual(run(line, "off", other, id), { status: 1, stdout: "", stderr: why }, line);
+      assert.deepEqual(packdeck(home, line, "off", other, id), { status: 1, stdout: "", stderr: why }, line);
     }
   });
   assert.deepEqual(filesOf(home), before);
   closed([at], () => {
-    for (const [line, other] of [["hooks", format], ["agents", PLANNER]]) assert.equal(run(line, "off", other).status, 0, line);
+    for (const [line, other] of [["hooks", format], ["agents", PLANNER]]) {
+      const { status, stderr } = packdeck(home, line, "off", other);
+      assert.equal(status, 0, `${line}: ${stderr}`);
+    }
   });
   const files = filesOf(home);
   const changed = [...new Set([...before.keys(), ...files.keys()])].filter((file) => before.get(file) !== files.get(file)).sort();

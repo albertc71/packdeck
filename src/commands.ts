@@ -4,7 +4,7 @@ import path from "node:path";
 import { applyAfterMove, type ApplyOptions } from "./apply.ts";
 import { AGENTS, PACKDECK_WRITES_FOR, RULES } from "./compatibility.ts";
 import { commandPublications } from "./command-publication.ts";
-import { folderEntries } from "./closed-folders.ts";
+import { couldNotOpen, folderEntries, leftOutItem } from "./closed-folders.ts";
 import { codexCopy, type DedupeWarning } from "./dedupe.ts";
 import { frontMatterText } from "./front-matter.ts";
 import { agentName, HARNESSES, reloadLine } from "./harness-registry.ts";
@@ -751,6 +751,8 @@ function switchCommand(
   enabled: boolean,
 ): CommandSwitch {
   const qState = commandQuarantineState(options.homes, home, id);
+  const closed = leftOutItem(options.homes, id);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch the slash commands in it`);
   if (id.endsWith("#quarantined") || qState?.status === "occupied" || (enabled && qState?.status === "unverified")) {
     const baseId = id.endsWith("#quarantined") ? id.slice(0, -"#quarantined".length) : id;
     const baseState = commandQuarantineState(options.homes, home, baseId);
