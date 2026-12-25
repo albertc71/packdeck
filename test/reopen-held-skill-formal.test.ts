@@ -7,6 +7,7 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes, packDir } from "../src/paths.ts";
 import { loadProfiles, PackdeckError } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
+import { canLinkFiles } from "./link-swap.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
@@ -200,6 +201,24 @@ test("adding a pack again refuses switching folders when the previously held cop
   }
 });
 
+test("adding a pack again refuses switching folders when either copy holds a linked file", (t) => {
+  const linked = setup(t, API);
+  if (!canLinkFiles(t, linked.root)) return;
+  linked.engine.add(linked.source, ["set-a"]);
+  linked.engine.createProfile("Writing");
+  linked.engine.addToProfile("Writing", "team-pack", "api-design");
+  fs.writeFileSync(path.join(linked.filesRoot, "set-a", "notes.md"), "REST notes.\n");
+  fs.writeFileSync(path.join(linked.filesRoot, "set-b", "notes.md"), "GraphQL notes.\n");
+  // Both folders use the same relative target spelling, but each resolves inside its own folder.
+  fs.symlinkSync("../notes.md", path.join(linked.filesRoot, "set-a", "api-design", "notes.md"), "file");
+  fs.symlinkSync("../notes.md", path.join(linked.filesRoot, "set-b", "api-design", "notes.md"), "file");
+  const before = fs.readFileSync(linked.record, "utf8");
+  assert.throws(() => linked.engine.add(linked.source, ["set-b"]),
+    refusal("Writing holds api-design from set-a/api-design, not set-b/api-design; keep set-a/api-design with --skills, or remove api-design from Writing first"));
+  assert.equal(fs.readFileSync(linked.record, "utf8"), before);
+  linked.engine.add(linked.source, ["set-a"]);
+});
+
 test("narrowing an already-ambiguous pack to one of its copies is allowed, while swapping to a third different copy is refused", (t) => {
   const { engine, source, home, record, published } = setup(t, GRAPHQL, { third: GRPC });
   engine.add(source, ["set-a", "set-b"]);
@@ -279,12 +298,12 @@ test("a GitHub subfolder pack swap refusal names folders relative to the pack's 
 });
 
 // Rule: adding a pack again with --skills is refused, with the pack's record left byte for byte as it was, when a skill a
-// profile holds by name would be gone, would have two different copies, would leave the path the profile recorded, or would
-// be replaced by a different skill from another folder; any other is accepted, every profile whose skills the pack has can
-// be turned on, and a profile that held a single skill before still publishes that same skill.
-// Bounded check: every start and every new choice of one or two of these six folders, a profile with no recorded path and
-// with each path a copy can have, and a second copy with different SKILL.md, identical SKILL.md with a different script,
-// or byte-identical files.
+// profile holds by name would be gone, would have two copies with different SKILL.md files, would leave the path the
+// profile recorded, or would resolve to a different skill from another folder; any other is accepted, every profile whose
+// skills the pack has can be turned on, and a profile that held a single skill before still publishes that same skill.
+// Bounded check: every start and every new ordered choice of one or two distinct folders among these six, a profile with
+// no recorded path and with each path a copy can have, and a second copy with different SKILL.md, identical SKILL.md with
+// a different script, or byte-identical files.
 
 // Where each folder named with --skills puts the pack's two api-design copies, typed from how the files lie.
 const COPIES: Record<string, { copy: "a" | "b"; at: string }[]> = {
@@ -296,7 +315,7 @@ const COPIES: Record<string, { copy: "a" | "b"; at: string }[]> = {
   "set-b/release-notes": [],
 };
 const FOLDERS = Object.keys(COPIES);
-const CHOICES = FOLDERS.flatMap((first, index) => [[first], ...FOLDERS.slice(index + 1).map((second) => [first, second])]);
+const CHOICES = FOLDERS.flatMap((first) => [[first], ...FOLDERS.filter((second) => second !== first).map((second) => [first, second])]);
 const PATHS = [undefined, "set-a/api-design", "set-b/api-design", "api-design", "."];
 
 type CopyMode = "different-text" | "different-script" | "identical";

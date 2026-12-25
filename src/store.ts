@@ -839,10 +839,10 @@ function sameSkillFolder(left: string, right: string): boolean {
   return path.resolve(left) === path.resolve(right) || sameFolderSpelledPlainly(left, right);
 }
 
-// Two library skill folders are the same copy only when SKILL.md and every published file and link entry match byte for
-// byte inside filesRoot. A missing, linked or unreadable file leaves that unconfirmed, so it is not treated as the same.
+// Two library skill folders are the same copy only when SKILL.md and every published file in them match byte for byte
+// inside filesRoot. A missing, linked or unreadable file leaves that unconfirmed, so it is not treated as the same.
 function sameSkillCopy(filesRoot: string, left: SkillRecord, right: SkillRecord): boolean {
-  const read = (skill: SkillRecord): { files: string[]; links: [string, string][]; bytes: Map<string, Buffer> } | null => {
+  const read = (skill: SkillRecord): { files: string[]; bytes: Map<string, Buffer> } | null => {
     if (!routeLeaf(skill.directory, filesRoot)?.isDirectory()) return null;
     let unopened = false;
     const rawLinks: string[] = [];
@@ -852,7 +852,7 @@ function sameSkillCopy(filesRoot: string, left: SkillRecord, right: SkillRecord)
     } catch {
       return null;
     }
-    if (unopened || !files.includes("SKILL.md")) return null;
+    if (unopened || rawLinks.length > 0 || !files.includes("SKILL.md")) return null;
     const bytes = new Map<string, Buffer>();
     for (const file of files) {
       try {
@@ -861,21 +861,11 @@ function sameSkillCopy(filesRoot: string, left: SkillRecord, right: SkillRecord)
         return null;
       }
     }
-    const links: [string, string][] = [];
-    for (const link of rawLinks.sort()) {
-      try {
-        links.push([link, fs.readlinkSync(path.join(skill.directory, link))]);
-      } catch {
-        return null;
-      }
-    }
-    return { files, links, bytes };
+    return { files, bytes };
   };
   const first = read(left);
   const second = read(right);
-  if (!first || !second) return false;
-  if (first.files.length !== second.files.length || first.links.length !== second.links.length) return false;
-  if (first.links.some(([name, target], index) => name !== second.links[index][0] || target !== second.links[index][1])) return false;
+  if (!first || !second || first.files.length !== second.files.length) return false;
   return first.files.every((file, index) => file === second.files[index] && first.bytes.get(file)!.equals(second.bytes.get(file)!));
 }
 
