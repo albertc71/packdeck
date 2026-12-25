@@ -4,8 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-const POSIX = process.platform !== "win32";
-export const ACL_HELPER_TIMEOUT_MS = process.platform === "win32" ? 15_000 : 5_000;
+// Capture the real host OS at module load so tests overriding process.platform for path rules still invoke this host's OS tools.
+const HOST_PLATFORM = process.platform;
+const POSIX = HOST_PLATFORM !== "win32";
+export const ACL_HELPER_TIMEOUT_MS = HOST_PLATFORM === "win32" ? 15_000 : 5_000;
 
 export interface SettingsAccess {
   uid?: number;
@@ -51,7 +53,7 @@ export function sameParentDirectory(parent: string, before: fs.BigIntStats | und
   if (!before || !now?.isDirectory() || !parentRealBefore) return false;
   let real: string;
   try { real = fs.realpathSync.native(parent); } catch { return false; }
-  const sameReal = process.platform === "win32" ? real.toLowerCase() === parentRealBefore.toLowerCase() : real === parentRealBefore;
+  const sameReal = HOST_PLATFORM === "win32" ? real.toLowerCase() === parentRealBefore.toLowerCase() : real === parentRealBefore;
   return sameReal && (before.ino === 0n || (now.dev === before.dev && now.ino === before.ino));
 }
 
@@ -412,24 +414,24 @@ function applyWindowsAcl(file: string, target: string, access: SettingsAccess): 
 export const settingsAclOps = {
   timeoutMs: ACL_HELPER_TIMEOUT_MS,
   readAcl: (file: string): string | null =>
-    process.platform === "linux" ? readLinuxAcl(file) :
-    process.platform === "darwin" ? readDarwinParsed(file).canonical :
-    process.platform === "win32" ? readWindowsDaclIcacls(file) : null,
+    HOST_PLATFORM === "linux" ? readLinuxAcl(file) :
+    HOST_PLATFORM === "darwin" ? readDarwinParsed(file).canonical :
+    HOST_PLATFORM === "win32" ? readWindowsDaclIcacls(file) : null,
   readWindowsSecurity: readWindowsSecurityMany,
   currentWindowsSid: currentWindowsUserSid,
   resetNewFileAcl(file: string, target: string): void {
-    if (process.platform === "win32") resetWindowsNewFileAcl(file, target);
+    if (HOST_PLATFORM === "win32") resetWindowsNewFileAcl(file, target);
   },
   ensurePrivateStaging(sourceFile: string, target: string, identity: fs.BigIntStats): void {
     const now = assertOwnedTemp(target, identity, `Packdeck could not verify private staging file for ${sourceFile}`, { expectZero: true });
     if (POSIX && (now.mode & 0o777n) !== 0o600n) throw new Error(`Packdeck could not verify private 0o600 staging permissions for ${sourceFile}`);
-    if (process.platform === "darwin") ensureDarwinPrivateStaging(sourceFile, target);
-    else if (process.platform === "win32") ensureWindowsPrivateStaging(sourceFile, target);
+    if (HOST_PLATFORM === "darwin") ensureDarwinPrivateStaging(sourceFile, target);
+    else if (HOST_PLATFORM === "win32") ensureWindowsPrivateStaging(sourceFile, target);
   },
   applyAcl(file: string, target: string, access: SettingsAccess): void {
-    if (process.platform === "linux") applyLinuxAcl(file, target, access);
-    else if (process.platform === "darwin") applyDarwinAcl(file, target, access);
-    else if (process.platform === "win32") applyWindowsAcl(file, target, access);
+    if (HOST_PLATFORM === "linux") applyLinuxAcl(file, target, access);
+    else if (HOST_PLATFORM === "darwin") applyDarwinAcl(file, target, access);
+    else if (HOST_PLATFORM === "win32") applyWindowsAcl(file, target, access);
     else if (POSIX && access.mode !== undefined) fs.chmodSync(target, access.mode);
   },
 };
@@ -489,7 +491,7 @@ export function createPrivateOwnedFile(
 }
 
 export function captureSettingsAccess(file: string, stat: fs.Stats | fs.BigIntStats = fs.lstatSync(file)): SettingsAccess {
-  if (process.platform === "win32") {
+  if (HOST_PLATFORM === "win32") {
     const { owner, dacl } = settingsAclOps.readWindowsSecurity([file])[0];
     return { acl: dacl, winOwner: owner };
   }
@@ -534,7 +536,7 @@ export function verifySettingsAclExternal(file: string, expected: SettingsAccess
 // both owner and DACL together in one batched Get-Acl call.
 export function verifySettingsAclExternalMany(items: Array<{ file: string; expected: SettingsAccess; errorMessage: string }>): void {
   if (items.length === 0) return;
-  if (process.platform === "win32") {
+  if (HOST_PLATFORM === "win32") {
     const results = settingsAclOps.readWindowsSecurity(items.map((item) => item.file));
     for (let i = 0; i < items.length; i++) {
       const { expected, errorMessage } = items[i];
