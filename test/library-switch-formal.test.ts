@@ -262,6 +262,137 @@ test("a yes taken back while switches.json is damaged leaves each skill with the
   }
 });
 
+// Intent: when a profile holds two distinct copies with the same skillLinkName (such as a library pack beside a whole
+// installed pack that later gains a skill of that name), withdrawing a yes while switches.json is damaged must neither
+// crash with EEXIST nor restore the switched-off copy; identical copies that cannot be told apart by published digest are
+// left alone and named instead.
+test("a yes taken back while switches.json is damaged resolves duplicate skill names by published digest and leaves ambiguous copies alone", (t) => {
+  const { scratch, homes, engine, given } = setup(t);
+  const write = (file: string, text: string, mode?: number) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text, mode ? { mode } : undefined); };
+  const handbookSrc = path.join(scratch, "handbook");
+  write(path.join(handbookSrc, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "handbook", version: "1.0.0" }));
+  write(path.join(handbookSrc, "hooks", "check.sh"), "#!/bin/sh\nexit 0\n", 0o755);
+  write(path.join(handbookSrc, "hooks", "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/check.sh" }] }] } }));
+  write(path.join(handbookSrc, "skills", "changelog", "SKILL.md"), "---\nname: changelog\ndescription: Library changelog rules\n---\n\nFollow library rules.\n");
+  const handbook = engine.add(handbookSrc).id;
+
+  const twinSrc = path.join(scratch, "twin");
+  const sameBody = "---\nname: notes\ndescription: Shared notes rules\n---\n\nKeep notes short.\n";
+  write(path.join(twinSrc, "skills", "notes", "SKILL.md"), sameBody);
+  const twin = engine.add(twinSrc).id;
+
+  // An installed pack is already in both profiles before skills sharing those names appear in its folder.
+  write(path.join(homes.codex, "skills", "starter", "SKILL.md"), "---\nname: starter\ndescription: Starter skill\n---\n\nStart cleanly.\n");
+  engine.scan();
+
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", handbook);
+  engine.addToProfile("Daily", "installed:codex");
+  engine.createProfile("Twin");
+  engine.addToProfile("Twin", handbook);
+  engine.addToProfile("Twin", twin);
+  engine.addToProfile("Twin", "installed:codex");
+
+  write(path.join(homes.codex, "skills", "alt-changelog", "SKILL.md"), "---\nname: changelog\ndescription: Installed changelog rules\n---\n\nFollow installed rules.\n");
+  write(path.join(homes.codex, "skills", "alt-notes", "SKILL.md"), sameBody);
+  engine.scan();
+
+  // Off for Claude, Antigravity and Grok leaves handbook's changelog only in Codex and installed:codex's copy only in
+  // Antigravity (different folder name); twin's notes stays off for Antigravity while installed:codex's identical copy stays on there.
+  engine.skillSwitchMany([
+    { packId: handbook, name: "changelog", harness: "claude", enabled: false },
+    { packId: handbook, name: "changelog", harness: "antigravity", enabled: false },
+    { packId: handbook, name: "changelog", harness: "grok", enabled: false },
+    { packId: twin, name: "notes", enabled: false },
+  ]);
+  engine.on("Daily");
+  engine.on("Twin");
+
+  const hook = engine.parts().find((part) => part.kind === "hook") as { id: string; hash: string };
+  engine.allowPart(hook.id, hook.hash);
+  const at = (...names: string[]) => path.join(homes.packdeck, ...names);
+  const dailyPlugin = at("generated", "marketplace", "plugins", "pd-daily");
+  const twinPlugin = at("generated", "marketplace", "plugins", "pd-twin");
+  assert.deepEqual(given("pd-daily", "changelog"), ["codex", "antigravity"]);
+  assert.match(fs.readFileSync(path.join(dailyPlugin, "codex-skills", "changelog", "SKILL.md"), "utf8"), /Follow library rules/);
+  assert.match(fs.readFileSync(path.join(dailyPlugin, "antigravity-skills", "changelog", "SKILL.md"), "utf8"), /Follow installed rules/);
+  assert.equal(fs.existsSync(path.join(dailyPlugin, "hooks", "hooks.json")), true);
+  assert.equal(fs.existsSync(path.join(twinPlugin, "hooks", "hooks.json")), true);
+
+  fs.writeFileSync(at("switches.json"), "{}\n");
+  const { effects } = engine.denyPart(hook.id);
+  assert.equal(fs.existsSync(path.join(dailyPlugin, "hooks", "hooks.json")), false, effects.join("\n"));
+  assert.deepEqual(given("pd-daily", "changelog"), ["codex", "antigravity"]);
+  assert.match(fs.readFileSync(path.join(dailyPlugin, "codex-skills", "changelog", "SKILL.md"), "utf8"), /Follow library rules/);
+  assert.match(fs.readFileSync(path.join(dailyPlugin, "antigravity-skills", "changelog", "SKILL.md"), "utf8"), /Follow installed rules/);
+  assert.equal(fs.existsSync(path.join(twinPlugin, "hooks", "hooks.json")), true, "identical copies are ambiguous, so Twin is left as it is");
+  assert.ok(effects.some((line) => line.startsWith(`Packdeck left ${twinPlugin} as it is: `)), effects.join("\n"));
+  const unknown = engine.parts().filter((part) => part.kind === "unknown" && part.id.includes("cannot work out")).map((part) => part.id);
+  assert.equal(unknown.some((id) => id.includes("for Twin,")), true, unknown.join("\n"));
+  assert.equal(unknown.some((id) => id.includes("for Daily,")), false, unknown.join("\n"));
+});
+
+// Intent: while switches.json is damaged, withdrawing a yes must not mistake a translated command-skill or a non-written
+// record entry for a switched-off library skill, and must keep dedupe omissions from the apply plan.
+test("a yes taken back while switches.json is damaged ignores command-skills, non-written records and keeps dedupe omissions", (t) => {
+  const { scratch, homes, engine, addPack, given } = setup(t);
+  for (const [folder, file, text, mode] of [
+    ["commands", "plan-first.md", "---\ndescription: Start a plan\n---\n\nAsk for the goal first.\n", undefined],
+    ["hooks", "check.sh", "#!/bin/sh\nexit 0\n", 0o755],
+    ["hooks", "hooks.json", JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/check.sh" }] }] } }), undefined],
+    [".claude-plugin", "plugin.json", JSON.stringify({ name: "alpha", version: "1.0.0" }), undefined],
+  ] as const) {
+    fs.mkdirSync(path.join(scratch, "alpha", folder), { recursive: true });
+    fs.writeFileSync(path.join(scratch, "alpha", folder, file), text, mode ? { mode } : undefined);
+  }
+  const pack = addPack("alpha", { "skills/plan-first": "plan-first", "skills/code-review": "code-review", "skills/changelog": "changelog" });
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", pack);
+  engine.on("Daily");
+  engine.skillSwitch("changelog", false, pack);
+
+  const at = (...names: string[]) => path.join(homes.packdeck, ...names);
+  const plugin = at("generated", "marketplace", "plugins", "pd-daily");
+  const recordFile = at("generated", "published", "pd-daily.json");
+  const claudeOwn = path.join(homes.claude, "skills", "code-review", "SKILL.md");
+  const reviewBytes = fs.readFileSync(path.join(scratch, "alpha", "skills", "code-review", "SKILL.md"));
+
+  for (const [harness, dropCommandRecord] of [["codex", false], ["antigravity", false], ["codex", true]] as const) {
+    engine.skillSwitch("plan-first", false, pack, { harness });
+    const hook = engine.parts().find((part) => part.kind === "hook") as { id: string; hash: string };
+    engine.allowPart(hook.id, hook.hash);
+    assert.match(fs.readFileSync(path.join(plugin, `${harness}-skills`, "plan-first", "SKILL.md"), "utf8"), /Ask for the goal first/);
+
+    if (dropCommandRecord) fs.rmSync(path.join(plugin, ".packdeck-commands.json"));
+    const published = JSON.parse(fs.readFileSync(recordFile, "utf8")) as { folder: unknown; files: [string, unknown[]][]; dirs: unknown };
+    published.files.push(["codex-skills/changelog/SKILL.md", [null, "maybe"]]);
+    fs.writeFileSync(recordFile, JSON.stringify(published) + "\n");
+    fs.mkdirSync(path.dirname(claudeOwn), { recursive: true });
+    fs.writeFileSync(claudeOwn, reviewBytes);
+
+    const saved = fs.readFileSync(at("switches.json"), "utf8");
+    fs.writeFileSync(at("switches.json"), "{}\n");
+    engine.denyPart(hook.id);
+    const label = `${harness} (drop=${dropCommandRecord})`;
+    assert.equal(fs.existsSync(path.join(plugin, "hooks", "hooks.json")), false, label);
+    assert.equal(fs.existsSync(path.join(plugin, "skills", "plan-first", "SKILL.md")), false, `${label}: library skill stays off`);
+    assert.match(fs.readFileSync(path.join(plugin, `${harness}-skills`, "plan-first", "SKILL.md"), "utf8"), /Ask for the goal first/, `${label}: command-skill kept`);
+    for (const keptAgent of AGENTS.filter((agent) => agent !== harness)) {
+      const folder = keptAgent === "grok" ? path.join(homes.grok, "plugins", "pd-daily", "skills") : path.join(plugin, `${keptAgent}-skills`);
+      if (keptAgent !== "grok") assert.match(fs.readFileSync(path.join(folder, "plan-first", "SKILL.md"), "utf8"), /Follow what alpha agreed on/, `${label}: ${keptAgent} keeps library skill`);
+    }
+    assert.deepEqual(given("pd-daily", "changelog"), [], `${label}: non-Wrote record entries stay absent`);
+    assert.deepEqual(given("pd-daily", "code-review"), ["codex", "antigravity", "grok"], `${label}: plan.omitSkills dedupe omission kept`);
+
+    fs.writeFileSync(at("switches.json"), saved);
+    const { skillsLoaded } = createPanelRequests(engine)["packdeck.snapshot"]();
+    assert.deepEqual(AGENTS.filter((agent) => skillsLoaded[agent]?.includes("plan-first")), AGENTS.filter((agent) => agent !== harness), `${label}: snapshot agrees once switches are back`);
+
+    fs.rmSync(path.dirname(claudeOwn), { recursive: true, force: true });
+    engine.skillSwitch("plan-first", true, pack, { harness });
+  }
+});
+
 // Intent: where an agent keeps the skill, the switch says which agent and why. README.md says Packdeck switches an installed
 // plugin only as a whole, so a pack that is also installed in Claude Code or Codex as its own plugin still gives it there.
 test("a library skill switched off is named for each agent whose own installed plugin still gives it", (t) => {
