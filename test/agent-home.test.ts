@@ -44,8 +44,13 @@ for (const mode of ["default", "native", "override"] as const) {
       return home;
     });
     const launches: Array<{ agent: string; action: string; env: NodeJS.ProcessEnv | undefined }> = [];
+    const realSpawnSync = childProcess.spawnSync;
     const launch = t.mock.method(childProcess, "spawnSync", (program: string, programArgs: string[], options: SpawnSyncOptions) => {
       const [agent, ...args] = agentCommand(program, programArgs, options.env);
+      // Let OS access-rule helpers (getfacl, ls, icacls, powershell Get-Acl) run normally while stubbing agent CLIs.
+      if (!["claude", "codex", "grok"].includes(path.basename(agent).replace(/\.exe$/i, ""))) {
+        return realSpawnSync(program, programArgs, options);
+      }
       launches.push({ agent, action: args[1], env: options.env });
       return { pid: 0, status: 0, signal: null, output: [], stdout: agent === "grok" && args[1] === "list" ? "[]" : "", stderr: "" };
     });
