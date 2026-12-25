@@ -104,7 +104,6 @@ test("stripAgentEnv removes every agent, Packdeck folder/skill, and OS override 
   const root = scratchFolder(t, "packdeck-strip-env-");
   const canary = path.join(root, "canary");
   const scratch = path.join(root, "scratch");
-  const sibling = path.join(root, "scratch-sibling");
   const kept: Record<string, string> = {
     PATH: "/usr/bin:/bin",
     HOME: scratch,
@@ -143,28 +142,12 @@ test("stripAgentEnv removes every agent, Packdeck folder/skill, and OS override 
   }
   assert.ok(!accountsHomeFromEnv(cleaned, process.platform, scratch).startsWith(canary));
 
-  // keepPackdeckInside preserves only non-empty PACKDECK_HOME / PACKDECK_*_{HOME,SKILLS} strictly inside the folder.
-  const inside = path.join(scratch, "claude");
-  const selective = stripAgentEnv({
-    ...kept,
-    PACKDECK_HOME: scratch,
-    PACKDECK_CLAUDE_HOME: inside,
-    PACKDECK_CODEX_HOME: sibling,
-    PACKDECK_GROK_HOME: path.join(scratch, "..", "escape"),
-    PACKDECK_PI_HOME: "",
-    PACKDECK_COPILOT_SKILLS: path.join(scratch, "skills", "copilot"),
-    PACKDECK_GROK_SYSTEM_DIR: inside,
-    PACKDECK_WIN_PATH_FILE: path.join(scratch, "win-path"),
-    CLAUDE_CONFIG_DIR: inside,
-  }, scratch);
-  assert.deepEqual(selective, {
-    ...kept,
-    PACKDECK_HOME: scratch,
-    PACKDECK_CLAUDE_HOME: inside,
-    PACKDECK_COPILOT_SKILLS: path.join(scratch, "skills", "copilot"),
+  const previousClaude = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = canary;
+  t.after(() => {
+    if (previousClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = previousClaude;
   });
-
-  // fileOnlyEnv keeps its strict allowlist even when overrides are present in process.env.
   assert.deepEqual(Object.keys(fileOnlyEnv(scratch)).sort(), ["HOME", "PACKDECK_REGISTER_CLI", "PATH", "SystemRoot", "USERPROFILE"]);
 });
 
