@@ -228,7 +228,8 @@ test("bounded check: Switching one skill on never suggests --anyway or a switch-
               succeeded += 1;
               assert.equal(result.status, 0, `${said}: ${result.stderr}`);
               const notSwitched = result.stderr.split("\n").filter((line) => line.includes(" was not switched for "));
-              if (spec.grokIgnored && harness === "all") {
+              const namesGrok = spec.grokIgnored && (harness === "all" || (!harness && spec.hasSwitchable));
+              if (namesGrok) {
                 assert.deepEqual(notSwitched, [`${spec.name} was not switched for Grok Build terminal: Disabled in ~/.grok/config.toml.`], said);
                 if (!startOff && !spec.hasSwitchable) assert.deepEqual(withoutReceipts(files()), withoutReceipts(before), said);
                 else spec.assertOn?.(startOff, harness, pack, relPath);
@@ -251,7 +252,7 @@ test("bounded check: Switching one skill on never suggests --anyway or a switch-
                 // Put switchable copies back on so the next case starts clean.
                 assert.equal((await packdeck("skill", "on", spec.name, ...(spec.inLibrary ? [] : ["--harness", "all"]))).status, 0);
               }
-              if (startOff && spec.grokIgnored && harness === "all") {
+              if (startOff && namesGrok) {
                 assert.equal((await packdeck("skill", "on", spec.name, "--harness", "all")).status, 0);
               }
             }
@@ -377,7 +378,7 @@ test("packdeck skill off still offers --anyway beside an uncheckable Codex confi
   const before = files();
   const offRefused = await packdeck("skill", "off", "suite");
   assert.equal(offRefused.status, 1);
-  assert.match(offRefused.stderr, /^suite links to another skill \(plain\), so Packdeck leaves its folder in place\..*To do that, run the same command with --anyway\.$/);
+  assert.match(offRefused.stderr, /^suite was not switched for Codex: more than one Codex setting names this skill file; suite was not switched for GitHub Copilot CLI: suite links to another skill \(plain\), so Packdeck leaves its folder in place\..*To do that, run the same command with --anyway\.$/);
   assert.deepEqual(files(), before);
 
   const onRefused = await packdeck("skill", "on", "suite");

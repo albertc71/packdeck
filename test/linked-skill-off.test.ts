@@ -41,7 +41,8 @@ test("packdeck skill off warns before it switches off a skill that links to anot
   for (const args of [["suite"], ["suite", "--harness", "cursor"], ["suite", "--harness", "all"]]) {
     const { status, stderr } = packdeck("skill", "off", ...args);
     assert.equal(status, 1);
-    assert.ok(stderr.startsWith(`${reason}. Switching suite off anyway moves its folder until you switch it on again.`), stderr);
+    const prefix = args.includes("cursor") ? "" : `suite was not switched for ${agentName("cursor")}: `;
+    assert.ok(stderr.startsWith(`${prefix}${reason}. Switching suite off anyway moves its folder until you switch it on again.`), stderr);
     assert.match(stderr, /run the same command with --anyway\.\n$/);
     assert.ok(fs.existsSync(suite));
   }
