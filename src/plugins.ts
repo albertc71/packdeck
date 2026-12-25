@@ -15,7 +15,7 @@ import { checkWriteRoute, onPluginRebound, onPluginReturned, pluginExpectedDiges
 import { removeTree } from "./remove-tree.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { capture, digest, putBack, savedCopy, type Saved, type Target } from "./snapshot.ts";
-import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type SlotCheck } from "./store.ts";
+import { assertCanAdd, assertUniqueNames, checkImportSlot, checkPackSlot, isSkillMember, loadSwitches, PackdeckError, retireInventory, loadQuarantine, profileSkills, recordedName, rootSkills, samePackSlot, scanRoot, skillRealFolder, withoutGoneSkills, type HeldNames, type SlotCheck } from "./store.ts";
 import { atomicWrite } from "./transaction.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
 import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, SkillRoot, StateFile } from "./types.ts";
@@ -311,6 +311,8 @@ export interface Library {
   held: QuarantineEntry[];
   packs: PackRecord[];
   profiles: Profile[];
+  // The skill names profiles keep from folders they hold whole.
+  heldNames: HeldNames[];
   // Packs that have a skill in the quarantine folder.
   quarantined: Set<string>;
   // Packs the settings still switch skills of; removing one needs a Restore first.
@@ -452,6 +454,8 @@ function inspectChangeSet(
   sameSkills = new Map<AgentStep, (now: SkillRecord[]) => boolean>(),
 ): Checked {
   const world = virtualWorld(loaded, library);
+  // A hold this set ends takes its kept names with it, as saving the profiles will.
+  let heldNames = library.heldNames;
   // Removal must not free an ID for a different Restore destination within this set.
   const agentIds = new Set(loaded.filter((plugin) => plugin.kind === "agent").map((plugin) => plugin.id));
   // Only this pass can reuse resolutions. The locked review and the final scan each start afresh.
@@ -503,7 +507,7 @@ function inspectChangeSet(
       if (op.op === "add-member") {
         if (profile.members.some((member) => isSkillMember(member) && member.packId === pack && (member.skillName === undefined || member.skillName === op.skill))) return refuse(n, `${op.profile} already holds ${what}`);
         const member: ProfileMember = { packId: pack, ...(op.skill === undefined ? {} : { skillName: op.skill, ...(op.relativePath === undefined ? {} : { relativePath: op.relativePath }) }) };
-        const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()]));
+        const trouble = profileTrouble(() => assertCanAdd(profile, [member], [...world.packs.values()], heldNames));
         if (trouble) return refuse(n, `${op.profile} cannot take ${what}: ${trouble}`);
         profile.members.push(member);
         if (profile.on) settings(n, op);
@@ -513,6 +517,7 @@ function inspectChangeSet(
       if (at < 0) return refuse(n, `${op.profile} does not hold ${what}`);
       const previous = profile.on ? structuredClone([...world.profiles.values()]) : undefined;
       profile.members.splice(at, 1);
+      if (op.skill === undefined) heldNames = heldNames.filter((entry) => entry.profile !== profile.name || entry.packId !== pack);
       if (profile.on) settings(n, op, previous);
       return step(`Remove ${what} from ${op.profile}`);
     }
@@ -659,6 +664,7 @@ function inspectChangeSet(
         if (!profile) return refuse(n, `no profile ${id}`);
         if (profile.on) return refuse(n, `${id} is on; switch it off first in this set`);
         world.profiles.delete(name);
+        heldNames = heldNames.filter((entry) => entry.profile !== name);
         return step(`Remove profile ${name}`);
       }
       if (kind !== "pack") return refuse(n, `${id}: ${known?.locked ? "locked" : "a built-in part is switched off, not removed"}`);
@@ -759,7 +765,8 @@ function inspectChangeSet(
   for (const profile of profiles) for (const { packId } of profile.members) affectedPacks.add(packId);
   const packs = [...affectedPacks].sort().filter((id) => library.packs.some((pack) => pack.id === id))
     .map((id) => [id, library.packStamp(id, set.operations.some((op) => op.op === "remove" && op.id === `pack:${id}`)), library.approved.get(id) ?? []]);
-  const seen = { destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []), operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], restores: [...restores], profiles, packs };
+  const kept = library.heldNames.filter((entry) => profiles.some((profile) => profile.name === entry.profile));
+  const seen = { kept, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []), operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, withdrawals, drafts: [...drafts], restores: [...restores], profiles, packs };
   return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, digest: createHash("sha256").update(JSON.stringify(seen)).digest("hex"), ...(note ? { note } : {}) };
 }
 
@@ -897,6 +904,8 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
     if (agent.writeLogo) track(logoPath(home, agent.record.id.slice(6)));
     for (const root of agent.roots ?? []) {
       refresh.add(root);
+      // The scan of a folder a profile holds whole keeps the names that went from it.
+      track(path.join(home, "held-names.json"));
       const pack = `installed:${root}`;
       checkInventorySlot(library.homes, root);
       const existingQuarantine = library.held.filter((entry) => entry.packId === pack).map((entry) => entry.id);
