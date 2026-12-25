@@ -12,6 +12,9 @@ export async function requireDenied(port) {
   });
 }
 
+export const DEFAULT_AGENT_ROOTS = ['.claude', '.codex', '.gemini', '.grok', '.packdeck', '.pi', '.agents', '.cursor', '.copilot',
+  '.kimi', '.kimi-code', '.config/agents', '.config/opencode', '.local/state/packdeck'];
+
 export function decoys(home) {
   const token = randomBytes(24).toString('hex');
   const defaults = ['.claude/settings.json', '.codex/config.toml', '.gemini/config/config.json', '.grok/config.toml', '.packdeck/decoy'];
@@ -20,9 +23,7 @@ export function decoys(home) {
     fs.mkdirSync(path.dirname(destination), { recursive: true });
     fs.writeFileSync(destination, token, { flag: 'wx' });
   }
-  const roots = ['.claude', '.codex', '.gemini', '.grok', '.packdeck', '.pi', '.agents', '.cursor', '.copilot',
-    '.kimi', '.kimi-code', '.config/agents', '.config/opencode', '.local/state/packdeck'];
-  const snapshot = () => roots.flatMap(relative => {
+  const snapshot = () => DEFAULT_AGENT_ROOTS.flatMap(relative => {
     const directory = path.join(home, relative);
     if (!fs.existsSync(directory)) return [];
     assert.ok(fs.lstatSync(directory).isDirectory());
