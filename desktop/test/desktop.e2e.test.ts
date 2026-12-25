@@ -1192,7 +1192,7 @@ journey("a command switched off in the window stays in the saved profile that ho
   };
   await tab(page, "Installed");
   await page.locator('[data-focus-key="hub-tab:commands"]').click();
-  const command = page.getByRole("switch", { name: "Switch command /deploy" });
+  const command = page.getByRole("switch", { name: "Toggle command /deploy" });
   await command.click();
   await idle(page);
   await shot(page, "command-off-in-profile");
