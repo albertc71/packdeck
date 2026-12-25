@@ -1073,6 +1073,48 @@ test('a search keeps the headings of the packs it finds, and clearing it brings 
   assert.ok(![...doc.querySelectorAll('button')].some(node => node.textContent?.trim() === 'Confirm remove'), 'no Remove question');
 });
 
+// The live check of the new Home gives the intent: what is typed right after a menu opened a form must reach that form. In
+// the Library a menu also opens two questions, which the keyboard cannot answer from outside.
+test('a form or question a Library menu opens has the keyboard, both while the menu fades out and after', async t => {
+  const { requests, doc, nav, until, tick, refresh } = await setup(t);
+  // Turn off all skills can be chosen only while a skill is on.
+  requests['packdeck.skill.switch']({ name: 'blast-radius', enabled: true, pack: 'pstack' });
+  await refresh(); await tick();
+  // jsdom runs no animations, so each menu's fade is held open here until the keyboard has been read.
+  let fade = Promise.resolve();
+  Object.assign(doc.defaultView!.Element.prototype, {
+    getAnimations(this: Element) {
+      return this.matches('[role="menu"][data-closed]') ? [{ playState: 'running', effect: { getTiming: () => ({ duration: 100, iterations: 1 }) }, finished: fade }] : [];
+    },
+  });
+  const inside = () => Boolean(doc.activeElement?.closest('[role="dialog"]'));
+  const keyboard = async (menu: string, choice: string) => {
+    let faded = () => {};
+    fade = new Promise(done => { faded = done; });
+    await chooseMenu(doc, menu, choice);
+    await until(`${choice} opens`, () => doc.querySelector('[role="dialog"]'));
+    const fading = Boolean(doc.querySelector('[role="menu"][data-closed]'));
+    const during = inside();
+    faded();
+    await until(`the menu closes behind ${choice}`, () => !doc.querySelector('[role="menu"]'));
+    await tick();
+    const after = inside();
+    doc.querySelector('[role="dialog"]')!.dispatchEvent(new doc.defaultView!.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await until(`${choice} closes`, () => !doc.querySelector('[role="dialog"]'));
+    return { choice, fading, during, after };
+  };
+  await nav('library');
+  const seen = [await keyboard('More for matt', 'Remove pack'), await keyboard('View', 'Turn off all skills')];
+  await nav('skills');
+  skillRow(doc, 'matt:skills/tdd')!.querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  await tick();
+  seen.push(await keyboard('Add to profile', 'New profile'));
+  assert.deepEqual(seen, ['Remove pack', 'Turn off all skills', 'New profile'].map(choice => ({ choice, fading: true, during: true, after: true })));
+
+  await chooseMenu(doc, 'View', 'Refresh');
+  await until('the keyboard is back at View', () => doc.activeElement?.id === 'library-view');
+});
+
 // The search stays editable while Refresh waits for its snapshot.
 test('a search typed and cleared while Refresh waits shows its own packs', async t => {
   const { doc, nav, tick, holdSnapshot, type, refresh } = await setup(t);
