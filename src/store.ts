@@ -876,9 +876,8 @@ function packRelative(root: string, directory: string): string {
 // Every switch resolves the skills each profile holds by name, so a second, different copy of one would stop them all, a
 // skill gone from the path its profile recorded would stop that profile, and leaving out the held skill's folder for a
 // different copy of the same name would swap it silently. A path the pack already lacked, as an imported profile can hold,
-// is not lost here.
-function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord): void {
-  const filesRoot = packFilesRoot(home, after.id);
+// is not lost here. Both records' skill folders lie inside filesRoot.
+function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord, filesRoot: string): void {
   const root = path.join(filesRoot, after.sourceSubpath ?? "");
   for (const profile of loadProfiles(home)) {
     for (const member of profile.members) {
@@ -1050,7 +1049,7 @@ function reopen(home: string, existing: PackRecord, skillFolders: string[], subp
   const directory = path.join(packDir(home, existing.id), "files");
   const fallback = existing.id.split("/")[0] ?? existing.id;
   const pack = describePack(directory, existing.id, existing.source, fallback, existing.commit, existing.branch, existing.defaultBranch, skillFolders, subpath);
-  keepsHeldSkills(home, existing, pack);
+  keepsHeldSkills(home, existing, pack, directory);
   if (existing.refresh) pack.refresh = {
     ...existing.refresh, folders: skillFolders,
     ...(existing.refresh.kind === "add" ? { gitTrees: gitSkillTrees(directory, pack) } : {}),
@@ -1159,7 +1158,11 @@ function restorePackFiles(
       ...stagedPack,
       skills: stagedPack.skills.map((skill) => ({ ...skill, directory: path.join(to, path.relative(from, skill.directory)) })),
     };
-    if (skillFolders.length > 0) keepsHeldSkills(home, existing, stagedPack);
+    if (skillFolders.length > 0) {
+      // The recorded folders are gone from the library, so the held copies are read where the source just put them back.
+      const returned = existing.skills.map((skill) => ({ ...skill, directory: path.join(from, path.relative(to, skill.directory)) }));
+      keepsHeldSkills(home, { ...existing, skills: returned }, stagedPack, fromFiles);
+    }
     atomicWrite(path.join(from, "pack.json"), packText(pack));
     commitRecoveredPack(home, existing.id, from, binding, () => assertProfilesCompatibleWithPack(home, pack));
     return pack;
