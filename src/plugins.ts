@@ -1344,7 +1344,7 @@ function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwners
   // What the saved journal says about a folder left out is older than what is in it.
   state.files = keepLeftOut(state.files, native.files);
   if (state.antigravityCopies) state.antigravityCopies = keepLeftOut(state.antigravityCopies, native.antigravityCopies);
-  if (state.grokPlugins || Object.keys(native.grokPlugins ?? {}).length) state.grokPlugins = keepLeftOut(state.grokPlugins, native.grokPlugins);
+  if (state.grokPlugins || Object.keys(native.grokPlugins ?? {}).length) state.grokPlugins = { ...keepLeftOut(state.grokPlugins, native.grokPlugins), ...native.grokPlugins };
   for (const [file, nativeBook] of Object.entries(native.files)) {
     const book = (state.files[file] ??= nativeBook);
     book.backup ??= nativeBook.backup;
@@ -1360,7 +1360,7 @@ function restoreJournal(copy: string | null, native: ReturnType<Host["undoOwners
   }
   if (Object.keys(native.antigravityCopies ?? {}).length) state.antigravityCopies = { ...state.antigravityCopies, ...native.antigravityCopies };
   if (native.agentHomes) {
-    // Spread first: the Grok Build homes on record are the saved journal's own, in the order it wrote them, and any left out.
+    // Spread first: the Grok Build homes on record are the saved journal's own, in the order it wrote them, and those of the copies Undo leaves.
     state.agentHomes = {
       ...state.agentHomes,
       codex: [...new Set([...(state.agentHomes?.codex ?? []), ...native.agentHomes.codex])],

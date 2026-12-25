@@ -1075,7 +1075,7 @@ export function openEngine(options: EngineOptions) {
   const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named,
     (once) => `it changed nothing there and kept its record of what it wrote there. ${once}, switch again or, for a pack's hook or tool server, switch its profile off and on.`,
     undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record || folder.emptied || folder.missing), subagents: [], geminiCliFiles: [] });
-  // A change to a profile that is off has no report, since it touches no agent's files.
+  // The folders are named in the change's own report. A change without one wrote no agent's files.
   const changingProfile = <T extends { report: ApplyReport | null },>(run: () => T, outcome = nextSwitch): T =>
     leavingClosed(run, (result, lines) => (result.report ? { ...result, report: named(result.report, lines) } : result), outcome);
   const shownChecks = createShownChecks();

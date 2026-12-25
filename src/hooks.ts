@@ -16,7 +16,7 @@ import {
 } from "./apply.ts";
 import { programKind } from "./checks.ts";
 import { publicHookRecord } from "./hook-env.ts";
-import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutAt, leftOutItem, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { closedBy, couldNotOpen, folderEntries, isLeftOut, isShowing, leftOutItem, leftOutSwitch, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import { parseHookBackground, parseHookOnFailure } from "./hook-blocking.ts";
 import {
   antigravityPluginEnabled,
@@ -5326,8 +5326,8 @@ function switchHook(
   mode?: HookSwitchMode,
   step?: { onUndo?: (undo: HookUndo) => void; onShared?: (shared: HookSharedReaders) => void },
 ): HookToggleResult {
-  const closed = leftOutItem(options.homes, id);
-  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch the hooks in it`);
+  const closed = leftOutSwitch(options.homes, id, harness);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch ${leftOutItem(options.homes, id) ? "the hooks in it" : `hooks for ${agentName("grok")}`}`);
   const hooks = scanHooks(options.homes, home);
   const hook = hooks.find((item) => item.id === id);
   if (!hook) throw new PackdeckError(`no hook found with id ${id}`);
@@ -5379,9 +5379,6 @@ function switchHook(
     ? hook.states.find((s) => s.harness === harness)
     : hook.states[0];
   if (!targetState) {
-    // Grok Build's terminal version also reads other agents' hooks, but none shows as its own while its folder is left out.
-    const grok = harness === "grok" ? leftOutAt(options.homes.grok) : undefined;
-    if (grok) throw new PackdeckError(`${couldNotOpen(grok)}, so it cannot switch hooks for ${agentName("grok")}`);
     throw new PackdeckError(`hook ${hook.id} does not apply to harness ${harness}`);
   }
   if (!targetState.canToggle || targetState.mode === "read-only") {
@@ -5478,7 +5475,7 @@ export function toggleHooksMany(
   },
   mode?: { askShared: true },
 ): HooksToggleManyResult {
-  const open = items.filter((item) => !leftOutItem(options.homes, item.id));
+  const open = items.filter((item) => !leftOutSwitch(options.homes, item.id, item.harness));
   const targets = open.length ? open : items;
   const collectShared = (hooks: HookRecord[]) => {
     const readBy = hookReaders(options.homes, home);
@@ -5743,7 +5740,7 @@ export function switchNamedHooks(
     reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${error instanceof Error ? error.message : String(error)}`);
   };
   for (const id of new Set(ids)) {
-    const closed = leftOutItem(options.homes, id);
+    const closed = leftOutSwitch(options.homes, id, harness);
     if (closed) {
       refuse(id, couldNotOpen(closed));
       continue;

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, settingsPlace, type ApplyOptions } from "./apply.ts";
-import { folderEntries, isLeftOut, reportClosedEntry } from "./closed-folders.ts";
+import { couldNotOpen, folderEntries, isLeftOut, leftOutItem, leftOutSwitch, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
@@ -10,7 +10,6 @@ import {
   SKIP_DIRS,
   type DedupeOverlap,
 } from "./dedupe.ts";
-import { couldNotOpen, leftOutAt, leftOutItem } from "./closed-folders.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
@@ -710,7 +709,7 @@ function withProfiles(home: string, options: ApplyOptions, effects: string[], mo
   return { effects: [...new Set([...effects, ...(report?.effects ?? []), ...(unwritten ? [unwritten] : [])])], commands: report?.commands ?? [], unwritten };
 }
 
-function agentTarget(agent: AgentRecord, harness?: HarnessId, named?: { enabled: boolean }, homes?: ApplyOptions["homes"]) {
+function agentTarget(agent: AgentRecord, harness?: HarnessId, named?: { enabled: boolean }) {
   if (agent.sourceKind === "library") {
     throw new PackdeckError(
       `library agent ${agent.name} (${agent.packId}) is controlled through profiles; use packdeck profile add/remove --agent`,
@@ -721,9 +720,6 @@ function agentTarget(agent: AgentRecord, harness?: HarnessId, named?: { enabled:
     ? agent.states.find((s) => s.harness === harness)
     : agent.states[0];
   if (!targetState) {
-    // Grok Build's terminal version also reads other agents' subagents, but none shows as its own while its folder is left out.
-    const grok = harness === "grok" && homes ? leftOutAt(homes.grok) : undefined;
-    if (grok) throw new PackdeckError(`${couldNotOpen(grok)}, so it cannot switch subagents for ${agentName("grok")}`);
     throw new PackdeckError(`agent ${agent.id} does not apply to harness ${harness}`);
   }
   if ((!targetState.canToggle || targetState.mode === "read-only") && !(named?.enabled && targetState.status === "on")) {
@@ -765,11 +761,11 @@ function switchAgent(
   // names its first agent and means all of them.
   mode?: "named",
 ): Omit<AgentToggleResult, "commands"> & { moved: boolean } {
-  const closed = leftOutItem(options.homes, id);
-  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch the subagents in it`);
+  const closed = leftOutSwitch(options.homes, id, harness);
+  if (closed) throw new PackdeckError(`${couldNotOpen(closed)}, so it cannot switch ${leftOutItem(options.homes, id) ? "the subagents in it" : `subagents for ${agentName("grok")}`}`);
   const agent = scanAgents(options.homes, home).find((item) => item.id === id);
   if (!agent) throw new PackdeckError(`no agent found with id ${id}`);
-  const targetState = agentTarget(agent, harness, undefined, options.homes);
+  const targetState = agentTarget(agent, harness);
   if (harness && mode === "named") {
     const shared = sharedAgentHarness(agentReaders(options.homes), agent, enabled, harness);
     if (shared) throw new PackdeckError(`${shared}; nothing was changed`);
@@ -824,7 +820,7 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
   const grokConfig = grokConfigFile(options);
   let grokText: string | undefined;
   for (const { id, enabled, harness } of new Map(items.map((item) => [item.id, item])).values()) {
-    const closed = leftOutItem(options.homes, id);
+    const closed = leftOutSwitch(options.homes, id, harness);
     if (closed) {
       reasons.push(`${id} cannot be switched${harness ? ` for ${harness}` : ""}: ${couldNotOpen(closed)}`);
       continue;
@@ -899,7 +895,7 @@ export function toggleAgentsMany(
     return withProfiles(home, options, effects, [...last.values()]);
   };
   try {
-    const open = items.filter((item) => !leftOutItem(options.homes, item.id));
+    const open = items.filter((item) => !leftOutSwitch(options.homes, item.id, item.harness));
     for (const item of open.length ? open : items) done.push(switchAgent(home, options, item.id, item.enabled, item.harness));
   } catch (error) {
     // The subagents switched before this one stay switched, so the profiles must match them.

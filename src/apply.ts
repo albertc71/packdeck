@@ -7362,9 +7362,10 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
   const current = loadState(home);
   const files: StateFile["files"] = {};
   for (const [file, book] of Object.entries(current.files)) {
-    // Undo leaves a file in a folder left out as it is, so everything on record about it still holds.
+    // Undo leaves a file in a folder left out as it is, so everything on record about it still holds, and an older set
+    // undone once the folder opens may not reach the file either.
     if (isLeftOut(file)) {
-      files[file] = book;
+      files[file] = { ...book, entries: book.entries.map((entry) => ({ ...entry, undoHeld: true })) };
       continue;
     }
     const codexCopies: Record<string, string> = {};
@@ -7381,7 +7382,9 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
     if (codexInstalls.length > 0) files[file] = { ...book, entries, codexCopies, codexInstalls };
     else if (entries.length > 0) files[file] = { ...book, entries };
   }
-  const antigravityCopies = Object.fromEntries(Object.entries(current.antigravityCopies ?? {}).filter(([folder, recorded]) => {
+  // Every recorded copy still there, or that cannot be checked.
+  const kept = (copies: NonNullable<StateFile["antigravityCopies"]> = {}) => Object.fromEntries(Object.entries(copies).filter((copy): copy is [string, Custody] => {
+    const [folder, recorded] = copy;
     if (!recorded || typeof recorded !== "object" || typeof recorded.identity !== "string" || typeof recorded.hash !== "string") return false;
     if (isLeftOut(folder)) return true;
     const home = path.dirname(path.dirname(folder));
@@ -7395,6 +7398,10 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
     const seen = antigravityCopy(folder);
     return seen === null || (seen.identity === recorded.identity && seen.hash === recorded.hash);
   }));
+  const antigravityCopies = kept(current.antigravityCopies);
+  // Undo binds the Grok Build folders it puts back itself. One it leaves can be from a newer set, undone while its folder
+  // was closed, so the older journal may not name it.
+  const grokPlugins = Object.fromEntries(Object.entries(kept(current.grokPlugins)).filter(([folder]) => !reverting.has(folder)));
   // Native copies outlive Undo. Keep auditing homes where a copy may remain, including ones Packdeck does not own.
   const mayHoldCopies = (agentHome: string, agent: "codex" | "claude" | "antigravity") => {
     // An absent cache at a redirected home says nothing about the place Packdeck recorded.
@@ -7411,9 +7418,7 @@ export function undoNativeOwnership(home: string, reverting: ReadonlySet<string>
   const codex = (current.agentHomes?.codex ?? []).filter((place) => mayHoldCopies(place, "codex"));
   const gemini = (current.agentHomes?.gemini ?? []).filter((place) => mayHoldCopies(place, "antigravity"));
   const claude = (current.agentHomes?.claude ?? []).filter((place) => mayHoldCopies(place, "claude"));
-  // Undo binds the Grok Build folders it puts back itself, so only those it cannot reach are carried over.
-  const grok = (current.agentHomes?.grok ?? []).filter(isLeftOut);
-  const grokPlugins = Object.fromEntries(Object.entries(current.grokPlugins ?? {}).filter(([folder]) => isLeftOut(folder)));
+  const grok = (current.agentHomes?.grok ?? []).filter((place) => isLeftOut(place) || Object.keys(grokPlugins).some((folder) => insideRoot(folder, [place])));
   return { files, antigravityCopies, grokPlugins, ...(codex.length || gemini.length || claude.length || grok.length ? { agentHomes: { codex, gemini, claude, grok } } : {}) };
 }
 

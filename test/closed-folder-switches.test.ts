@@ -754,20 +754,28 @@ test("a switch names no closed folder of subagents for what it never looks in", 
   });
 });
 
+// Two library packs in a profile each, both off, and every file before Packdeck writes one.
+function profilesOff(t: TestContext) {
+  const { home, engine, skill, snapshot } = agentFolders(t);
+  skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+  skill("bugs/skills/triage", "Sorts new bugs by area");
+  for (const [profile, pack] of [["Daily", "team"], ["Release", "bugs"]]) {
+    engine.createProfile(profile);
+    engine.addToProfile(profile, engine.add(path.join(home, pack)).id);
+  }
+  snapshot();
+  return { home, engine, original: filesOf(home) };
+}
+const dailyOn = [{ op: "switch", id: "profile:Daily", enabled: true }];
+// The folder of each agent a profile is turned on in.
+const profileFolders = [".claude", ".codex", ".gemini", ".grok"];
+
 // What Packdeck wrote in a folder is on record only since the set Undo takes back, and the record Undo puts back is older.
-// Each of the four agents a profile is turned on in is closed in turn, before any other change.
+// Each folder is closed in turn, before any other change.
 test("Undo of the sets that first wrote in a folder closed since keeps what they wrote there on record, so Restore still takes it out", { skip }, (t) => {
-  for (const folder of [".claude", ".codex", ".gemini", ".grok"]) {
-    const { home, engine, skill, snapshot } = agentFolders(t);
-    skill("team/skills/sprint-notes", "Writes the notes of a sprint");
-    skill("bugs/skills/triage", "Sorts new bugs by area");
-    for (const [profile, pack] of [["Daily", "team"], ["Release", "bugs"]]) {
-      engine.createProfile(profile);
-      engine.addToProfile(profile, engine.add(path.join(home, pack)).id);
-    }
-    snapshot();
-    const original = filesOf(home);
-    applySet(engine, [{ op: "switch", id: "profile:Daily", enabled: true }]);
+  for (const folder of profileFolders) {
+    const { home, engine, original } = profilesOff(t);
+    applySet(engine, dailyOn);
     applySet(engine, mixed);
     const inFolder = () => new Map([...filesOf(home)].filter(([name]) => inside(name, [folder])));
     const written = inFolder();
@@ -783,6 +791,26 @@ test("Undo of the sets that first wrote in a folder closed since keeps what they
     assert.deepEqual(inFolder(), written, folder);
     engine.restore();
     assert.deepEqual(agentFiles(home), original, folder);
+  }
+});
+
+// Intent: a review's finding. The newer set was undone while the folder was closed, so what it wrote there stayed. Undo of
+// the older set, with the folder open again, then dropped that from the record. When the folder was closed for the older
+// set too, that set wrote nothing there and says nothing of it.
+test("what a set wrote in a folder closed for its Undo stays on record through Undo of an older set once the folder opens, so Restore takes it out", { skip }, (t) => {
+  for (const folder of profileFolders) {
+    for (const shutBefore of [false, true]) {
+      const { home, engine, original } = profilesOff(t);
+      const at = [path.join(home, folder)];
+      const which = `${folder}, the older set applied with it ${shutBefore ? "closed" : "open"}`;
+      closed(shutBefore ? at : [], () => applySet(engine, dailyOn));
+      applySet(engine, mixed);
+      closed(at, () => engine.plugins.undo());
+      engine.plugins.undo();
+      assert.deepEqual(filesOf(home, [folder]), new Map([...original].filter(([name]) => !inside(name, [folder]))), which);
+      engine.restore();
+      assert.deepEqual(agentFiles(home), original, which);
+    }
   }
 });
 
@@ -821,7 +849,8 @@ test("the check of a set that edits a profile and switches another names the clo
 // loads the hooks and subagents in ~/.cursor, but its own folder decides which.
 test("a hook, tool server, subagent or slash command kept in a closed folder is refused with the folder's name, and does not stop the others selected with it", { skip }, (t) => {
   const { home, engine, write, snapshot } = agentFolders(t);
-  const deploy = "claude:command:deploy.md";
+  const [deploy, triager] = ["claude:command:deploy.md", "copilot:agent:agents/triager.md"];
+  write(".copilot/agents/triager.md", "---\nname: triager\ndescription: Sorts new issues\n---\n\nLabel each issue.\n");
   write(".claude/commands/deploy.md", "Deploy the branch that is checked out.\n");
   write(".cursor/commands/ship.md", "Run the release checks.\n");
   snapshot();
@@ -840,7 +869,11 @@ test("a hook, tool server, subagent or slash command kept in a closed folder is 
   closed([path.join(home, ".codex")], () => assert.throws(() => engine.toggleMcpServer(DOCS, false), refused(".codex", "the MCP servers in it")));
   closed([path.join(home, ".grok")], () => {
     assert.throws(() => engine.toggleHook(format, false, "grok"), refused(".grok", "hooks for Grok Build terminal"));
+    assert.throws(() => engine.toggleHooksMany([{ id: format, enabled: false, harness: "grok" }]), refused(".grok", "hooks for Grok Build terminal"));
     assert.throws(() => engine.toggleAgent(PLANNER, false, "grok"), refused(".grok", "subagents for Grok Build terminal"));
+    assert.throws(() => engine.toggleAgentsMany([{ id: PLANNER, enabled: false, harness: "grok" }]), refused(".grok", "subagents for Grok Build terminal"));
+    // It never loads a subagent of Copilot CLI, so its closed folder is not the reason.
+    assert.throws(() => engine.toggleAgent(triager, false, "grok"), { message: `agent ${triager} does not apply to harness grok` });
   });
   assert.deepEqual(filesOf(home), before);
 
@@ -853,6 +886,10 @@ test("a hook, tool server, subagent or slash command kept in a closed folder is 
   });
   closed([path.join(home, ".claude/agents")], () => {
     assert.ok(engine.toggleAgentsMany([{ id: REVIEWER, enabled: false }, { id: PLANNER, enabled: true }, { id: PLANNER, enabled: false }]).effects.includes(named(".claude/agents")));
+  });
+  closed([path.join(home, ".grok")], () => {
+    assert.ok(engine.toggleHooksMany([{ id: lint, enabled: true, harness: "grok" }, { id: format, enabled: true }, { id: format, enabled: false }]).effects.includes(named(".grok")));
+    assert.ok(engine.toggleAgentsMany([{ id: REVIEWER, enabled: false, harness: "grok" }, { id: PLANNER, enabled: true }, { id: PLANNER, enabled: false }]).effects.includes(named(".grok")));
   });
   closed([path.join(home, ".codex")], () => {
     const { effects, errors } = engine.toggleMcpServersMany([{ id: DOCS, enabled: false }, { id: "claude-json:mcp:tracker", enabled: false }]);
@@ -921,18 +958,29 @@ test("packdeck parts allow finds a pack's hook beside a closed folder and asks f
 // Intent: the maintainer's ruling for a command that names several skills, one of them kept off by a closed folder. It
 // switches nothing and is run again without that one, so a script never reads success for a switch that was not made.
 // Hooks and subagents follow the same ruling.
-test("packdeck hooks off and agents off with several ids switch none while one of them is in a closed folder, and the others once it is left out", { skip }, (t) => {
+test("packdeck hooks off and agents off with several ids switch none while one of them needs a closed folder, and the others once it is left out", { skip }, (t) => {
   const { home } = agentFolders(t);
   // The id of a hook depends on which programs its reader finds, so it is taken from the command's own list.
   const hooks = JSON.parse(packdeck(home, "hooks", "list", "--json").stdout) as Array<{ id: string; command?: string }>;
   const [lint, format] = ["npm run lint", "npm run format"].map((command) => hooks.find((hook) => hook.command === command)!.id);
   const at = path.join(home, ".claude");
   const before = filesOf(home);
+  const refused = (ids: string[], folder: string, harness?: string) => ({ status: 1, stdout: "", stderr: `${ids.map((id) => `${id} cannot be switched${harness ? ` for ${harness}` : ""}: Packdeck could not open ${folder} (EACCES)`).join("; ")}; nothing was switched` });
   closed([at], () => {
     for (const [line, id, other] of [["hooks", lint, format], ["agents", REVIEWER, PLANNER]]) {
-      const why = `${id} cannot be switched: Packdeck could not open ${at} (EACCES); nothing was switched`;
-      assert.deepEqual(packdeck(home, line, "off", other, id), { status: 1, stdout: "", stderr: why }, line);
+      assert.deepEqual(packdeck(home, line, "off", other, id), refused([id], at), line);
     }
+  });
+  // The Grok Build terminal's own folder decides which hooks and subagents in ~/.claude and ~/.cursor it loads, but not
+  // which of those in ~/.agents.
+  const [grok, check] = [path.join(home, ".grok"), hooks.find((hook) => hook.command === "npm run check-command")!.id];
+  closed([grok], () => {
+    assert.deepEqual(packdeck(home, "agents", "off", "agents:agent:agents/researcher.md", REVIEWER, PLANNER, "--harness", "grok"), refused([REVIEWER, PLANNER], grok, "grok"), "agents");
+    const grokHooks = packdeck(home, "hooks", "off", check, lint, format, "--harness", "grok");
+    assert.equal(grokHooks.status, 1);
+    assert.equal(grokHooks.stdout, "");
+    assert.ok(grokHooks.stderr.includes(`hook ${check} comes from `) && grokHooks.stderr.includes("cannot be switched for grok alone"), grokHooks.stderr);
+    assert.ok(grokHooks.stderr.endsWith(`; ${refused([lint, format], grok, "grok").stderr}`), grokHooks.stderr);
   });
   assert.deepEqual(filesOf(home), before);
   closed([at], () => {

@@ -5,7 +5,7 @@ import { insideSource, resolveHarnessHomes } from "./paths.ts";
 import { lostFolderSteps, waitingPath, type LostFolderStep } from "./plugin-writes.ts";
 import { resolveLinks, spellOut, stepsBack } from "./resolve-links.ts";
 import { isGone, type DiscoverOptions } from "./skills.ts";
-import type { Homes } from "./types.ts";
+import type { HarnessId, Homes } from "./types.ts";
 
 export interface ClosedFolder {
   path: string;
@@ -169,6 +169,12 @@ export function leftOutItem(homes: Homes, id: string): ClosedFolder | undefined 
   const name = root.replace(/-(.)/g, (_, letter: string) => letter.toUpperCase());
   const folder = Object.entries(resolveHarnessHomes(homes)).find(([key]) => key === name)?.[1];
   return folder ? leftOutAt(path.join(folder, kind === "agent" || kind === "persona" ? place.join(":") : "")) : undefined;
+}
+
+// The folder left out that keeps an installed hook or subagent from being switched for an agent. The Grok Build terminal
+// loads those in ~/.claude and ~/.cursor too, and its own folder decides which.
+export function leftOutSwitch(homes: Homes, id: string, harness?: HarnessId): ClosedFolder | undefined {
+  return leftOutItem(homes, id) ?? (harness === "grok" && ["claude", "cursor"].includes(id.split(":")[0]) ? leftOutAt(homes.grok) : undefined);
 }
 
 // The folder found empty that keeps what is in folder out of sight, if one does.
