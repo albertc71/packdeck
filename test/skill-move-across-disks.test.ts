@@ -12,18 +12,24 @@ import { defaultHomes } from "../src/paths.ts";
 import { loadQuarantine } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { changeTimes, ignoresCase, lookAlikes, onAnotherDisk, withChangeTime } from "./two-disks.ts";
+import { asOnWindows, changeTimes, clearBeside, ignoresCase, isCopy, lookAlikes, onAnotherDisk, openAll, stand, whenHidden, withChangeTime } from "./two-disks.ts";
 
-// macOS joins its reports about one name, so Packdeck moves no folder between disks there. The refusal is tested for a
-// subagent, and tests of a folder that moves are only there where one does.
-const folderTest = (process.platform === "darwin" ? () => {} : test) as typeof test;
+// On macOS Packdeck cannot tell which entries are its own, so nothing moves between disks there. The refusal is tested for a
+// subagent, and tests of a move are only there where there is one.
+const moveTest = (process.platform === "darwin" ? () => {} : test) as typeof test;
+// Packdeck protects its copy on Windows in another way than on Linux, so what goes by that is tried in both.
+const windows = process.platform === "win32", systems = windows ? [""] : ["", " on Windows"];
 
 function setup(t: TestContext, ...agents: ("claude" | "codex" | "kimi" | "opencode" | "cursor")[]) {
+  // Registered ahead of the removal of the scratch folder, which a closed folder would stop.
+  t.after(() => { t.mock.reset(); openAll(root); });
   const root = scratchFolder(t, "packdeck-disks-");
   const homes = defaultHomes(root);
   for (const home of [homes.packdeck, ...agents.map((id) => homes[id]!)]) fs.mkdirSync(home, { recursive: true });
   const disabled = path.join(homes.packdeck, "disabled");
   onAnotherDisk(t, homes.packdeck);
+  // Switches one skill off, as every step in this file that somebody interrupts.
+  const off = () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false });
   const skill = (folder: string, name: string) => {
     fs.mkdirSync(path.join(folder, "templates"), { recursive: true });
     fs.writeFileSync(path.join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: Keeps CHANGELOG.md in order after each merge\n---\n\nStart from templates/minor.md.\n`);
@@ -33,7 +39,7 @@ function setup(t: TestContext, ...agents: ("claude" | "codex" | "kimi" | "openco
     fs.writeFileSync(path.join(folder, ".git", "config"), "[core]\n\tbare = false\n");
   };
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
-  return { root, homes, engine, disabled, skill, skillRoot: (id: string) => homes.skillRoots.find((item) => item.id === id)!.path };
+  return { root, homes, engine, disabled, off, skill, skillRoot: (id: string) => homes.skillRoots.find((item) => item.id === id)!.path };
 }
 
 const under = (folder: string) => fs.existsSync(folder) ? (fs.readdirSync(folder, { recursive: true }) as string[]).filter((file) => !fs.lstatSync(path.join(folder, file)).isDirectory()).map((file) => file.replaceAll("\\", "/")).sort() : [];
@@ -86,7 +92,7 @@ const obstacles: Record<string, Obstacle | undefined> = {
 for (const { packId, agents, readers } of [
   { packId: "installed:agents", agents: ["codex", "kimi", "opencode"], readers: "Kimi Code CLI and OpenCode" },
   { packId: "installed:cursor", agents: ["cursor"], readers: agentName("cursor") },
-] as const) folderTest(`whatever keeps two skills of ${packId} from moving to another disk, each stays on whole and is named, and every other switch goes through`, { skip: readsEverything }, (t) => {
+] as const) moveTest(`whatever keeps two skills of ${packId} from moving to another disk, each stays on whole and is named, and every other switch goes through`, { skip: readsEverything }, (t) => {
   const { homes, engine, disabled, skill, skillRoot } = setup(t, ...agents);
   ignoresCase(t, disabled);
   const id = packId.slice("installed:".length);
@@ -192,7 +198,7 @@ test("a skill that stays on since a file in it cannot be read leaves an empty fo
 // written, as on a full disk, stops the switch, which must leave nothing in the next one's way. The failure is real: the
 // skill's deepest folder is as long as a path may be, and its copy's path is longer. On Node 22.18 the copy Node makes in
 // C++ ends the whole process there.
-folderTest("a copy that fails part way stops the switch, puts back what moved and leaves nothing in the way of the next one", { skip: process.platform === "win32" && "Windows has no path limit that would stop this copy" }, (t) => {
+moveTest("a copy that fails part way stops the switch, puts back what moved and leaves nothing in the way of the next one", { skip: process.platform === "win32" && "Windows has no path limit that would stop this copy" }, (t) => {
   const { engine, disabled, skill, skillRoot } = setup(t, "cursor");
   const skills = skillRoot("cursor");
   const names = ["changelog", "release-notes"];
@@ -218,7 +224,7 @@ folderTest("a copy that fails part way stops the switch, puts back what moved an
 // Intent: VISION.md, "nothing lost" on a switch, for a skill as for a subagent: the original is the only whole one until all
 // of it is at the place. Every entry in turn goes from the copy once Packdeck has looked at the last file there for the last
 // time, just before it would remove the original.
-folderTest("a skill switched off keeps its folder when something goes from the copy just before that folder would be removed", (t) => {
+moveTest("a skill switched off keeps its folder when something goes from the copy just before that folder would be removed", (t) => {
   const { homes, engine, disabled, skill, skillRoot } = setup(t, "cursor");
   const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog");
   skill(from, "changelog");
@@ -249,66 +255,53 @@ folderTest("a skill switched off keeps its folder when something goes from the c
 });
 
 // Intent: VISION.md, "A file or folder that someone edited by hand is left as it is and named, never overwritten or
-// removed", and the ruling that Packdeck protects replacements in its hidden copy, for a skill as for a subagent. Each kind of
-// entry is replaced as soon as Packdeck made it: a folder by a link, and every one by another that looks just like it.
-for (const { what, entry, link } of [
-  { what: "the hidden copy itself", entry: "", link: false },
-  { what: "a folder in it", entry: "templates", link: false },
-  { what: "a folder in it by a link", entry: "templates", link: true },
-  { what: "a file in it", entry: "SKILL.md", link: false },
-]) folderTest(`what somebody puts in place of ${what} while a skill is switched off stays and is named, and a later try works`, (t) => {
-  const { root, engine, disabled, skill, skillRoot } = setup(t, "cursor");
-  const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog"), theirs = path.join(root, "Notes");
-  skill(from, "changelog");
-  fs.mkdirSync(theirs);
-  fs.writeFileSync(path.join(theirs, "notes.md"), "Kept by hand");
-  engine.scan();
-  const { mkdirSync, openSync } = fs;
-  let copy = "", place = "";
-  // Packdeck names what it writes in a copy from the folder that is the current one by then.
-  const made = (at: string, again: (file: string) => void) => {
-    if (place || !copy || path.relative(copy, at) !== entry) return;
-    place = path.resolve(at);
-    fs.rmSync(place, { recursive: true });
-    if (link) fs.symlinkSync(theirs, place, "junction");
-    else again(place);
-  };
-  t.mock.method(fs, "mkdirSync", (folder: string, options?: fs.MakeDirectoryOptions) => {
-    const first = mkdirSync(folder, options);
-    if (path.basename(folder).startsWith(".packdeck-move-")) copy = path.resolve(folder);
-    made(folder, (file) => mkdirSync(file, options));
-    return first;
+// removed", and the ruling that Packdeck protects replacements in its hidden copy, for a skill as for a subagent. What somebody can
+// find of that is replaced as soon as Packdeck made it: by a link, or by another folder that looks just like it. On Linux that is a
+// closed folder, and on Windows the copy and each folder in it.
+for (const { system, entry } of [...systems.map((system) => ({ system, entry: "" })), { system: windows ? "" : " on Windows", entry: "templates" }]) for (const link of [false, true]) {
+  moveTest(`${link ? "a link" : "a folder"} somebody puts in place of ${entry ? "a folder in the hidden copy" : "what is hidden"} while a skill is switched off${system} stays and is named, and a later try works`, (t) => {
+    const { root, disabled, engine, off, skill, skillRoot } = setup(t, "cursor");
+    const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog"), theirs = path.join(root, "Notes");
+    skill(from, "changelog");
+    fs.mkdirSync(theirs);
+    fs.writeFileSync(path.join(theirs, "notes.md"), "Kept by hand");
+    engine.scan();
+    if (system) asOnWindows(t);
+    let place = "";
+    const kept = () => { const { ino, ctimeNs } = fs.lstatSync(place, { bigint: true }); return [ino, ctimeNs, stand(place), stand(theirs)]; };
+    let theirsNow: unknown;
+    whenHidden(t, to, (made) => {
+      if (place) return;
+      place = path.join(made, entry);
+      const { mode } = fs.lstatSync(place);
+      fs.renameSync(place, `${place}-moved`);
+      if (link) fs.symlinkSync(theirs, place, "junction");
+      else fs.mkdirSync(place, mode);
+      theirsNow = kept();
+    });
+    assert.throws(off, (error: Error) => { assert.ok(error.message.endsWith(` was moved, changed or replaced, or could not be checked. Packdeck could not clean up its copy of changelog. Check ${place}`), error.message); return true; });
+    assert.deepEqual([kept(), under(from), fs.existsSync(to)], [theirsNow, whole, false]);
+    off();
+    assert.deepEqual([kept(), fs.existsSync(from), under(to)], [theirsNow, false, whole]);
   });
-  t.mock.method(fs, "openSync", (file: string, flags: string, mode?: number) => {
-    const handle = openSync(file, flags, mode);
-    made(file, (at) => fs.copyFileSync(path.join(from, entry), at));
-    return handle;
-  });
-  const off = () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false });
-  assert.throws(off, (error: Error) => { assert.ok(error.message.endsWith(`Packdeck could not clean up its copy of changelog. Check ${place}`), error.message); return true; });
-  const kept = () => { const { ino, ctimeNs } = fs.lstatSync(place, { bigint: true }); return [ino, ctimeNs, fs.realpathSync(place), under(theirs)]; };
-  const theirsNow = kept();
-  assert.equal(theirsNow[2] === fs.realpathSync(theirs), link);
-  assert.deepEqual([under(from), fs.existsSync(to), theirsNow[3]], [whole, false, ["notes.md"]]);
-  off();
-  assert.deepEqual([kept(), fs.existsSync(from), under(to)], [theirsNow, false, whole]);
-});
+}
 
 // Intent: "leave no partial copy", and VISION.md: "A file or folder that someone edited by hand is left as it is and named,
 // never overwritten or removed", on a disk that fills part way through a file, also where only its content tells that a file
 // was rewritten.
 const refusedBy = "ENOSPC: refused by the disk";
-for (const { disk, changed } of [{ disk: "" }, ...changeTimes]) folderTest(`nothing stays of a skill switched off${disk} when that disk fills part way through a file, but for a file somebody rewrote there meanwhile`, (t) => {
-  const { homes, engine, disabled, skill, skillRoot } = setup(t, "cursor");
+for (const { disk, system, changed } of [...systems.map((system) => ({ disk: "", system, changed: undefined })), ...changeTimes.map((each) => ({ ...each, system: windows ? "" : " on Windows" }))]) moveTest(`nothing stays of a skill switched off${system}${disk} when that disk fills part way through a file, but for a file somebody rewrote there meanwhile`, (t) => {
+  const { homes, engine, disabled, off, skill, skillRoot } = setup(t, "cursor");
   const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog");
   skill(from, "changelog");
   // Whole milliseconds, so that the time somebody sets back is the same.
   for (const file of whole) fs.utimesSync(path.join(from, file), new Date("2026-08-01T10:00:00Z"), new Date("2026-08-01T10:00:00Z"));
   engine.scan();
   if (changed) withChangeTime(t, disabled, changed);
-  const { readdirSync, writeSync } = fs, off = () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false });
+  if (system) asOnWindows(t);
+  const { readdirSync, writeSync } = fs;
   const copies = () => fs.existsSync(path.dirname(to)) ? fs.readdirSync(path.dirname(to)) : [];
-  let parts = 0, full = true, rewrite = "", failed = false;
+  let parts = 0, full = true, rewrite = "", theirs = "", failed = false;
   t.mock.method(fs, "writeSync", (handle: number, part: Buffer, done: number) => {
     if (!full || parts++ === 0) return writeSync(handle, part, done);
     if (parts === 2) return writeSync(handle, part, done, 5);
@@ -317,11 +310,11 @@ for (const { disk, changed } of [{ disk: "" }, ...changeTimes]) folderTest(`noth
   });
   // Packdeck lists the copy as it starts to take it away.
   t.mock.method(fs, "readdirSync", (folder: string, options?: { recursive: boolean }) => {
-    if (failed && rewrite && path.basename(folder).startsWith(".packdeck-move-")) {
-      failed = false;
-      const file = path.join(folder, rewrite), { atime, mtime, size } = fs.lstatSync(file);
-      fs.writeFileSync(file, "x".repeat(size));
-      fs.utimesSync(file, atime, mtime);
+    if (failed && rewrite && isCopy(folder)) {
+      [failed, theirs] = [false, path.join(folder, rewrite)];
+      const { atime, mtime, size } = fs.lstatSync(theirs);
+      fs.writeFileSync(theirs, "x".repeat(size));
+      fs.utimesSync(theirs, atime, mtime);
     }
     return readdirSync(folder, options);
   });
@@ -334,7 +327,7 @@ for (const { disk, changed } of [{ disk: "" }, ...changeTimes]) folderTest(`noth
     [parts, rewrite, failed] = [0, path.normalize(file), false];
     let message = "";
     assert.throws(off, (error: Error) => { message = error.message; return true; });
-    const [left, ...others] = copies().filter((name) => !kept.includes(name)), theirs = path.join(path.dirname(to), left, rewrite);
+    const [left, ...others] = copies().filter((name) => !kept.includes(name));
     assert.equal(message, `${refusedBy}. Packdeck could not clean up its copy of changelog. Check ${theirs}.`);
     assert.match(fs.readFileSync(theirs, "utf8"), file === "SKILL.md" ? /^x{5}$/ : /^x{6,}$/);
     assert.deepEqual([others, under(from), loadQuarantine(homes.packdeck)], [[], whole, []]);
@@ -349,15 +342,15 @@ for (const { disk, changed } of [{ disk: "" }, ...changeTimes]) folderTest(`noth
 // Intent: the ruling that Packdeck protects replacements in its hidden copy, for the folder it is about to write in. Bounded check
 // of it on the real engine: right before every step that makes or changes something in the copy or beside its place, or goes into
 // a folder for that, somebody puts a folder that looks just like it in its place, which stays exactly as it is.
-folderTest("a folder somebody puts where Packdeck is about to write the copy of a skill stays as it is, and a later try works", (t) => {
-  const { homes, engine, disabled, skill, skillRoot } = setup(t, "cursor");
+for (const system of systems) moveTest(`a folder somebody puts where Packdeck is about to write the copy of a skill switched off${system} stays as it is, and a later try works`, { skip: readsEverything }, (t) => {
+  const { homes, engine, disabled, off, skill, skillRoot } = setup(t, "cursor");
   const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog"), beside = path.dirname(to);
   skill(from, "changelog");
   engine.scan();
-  const look = (folder: string) => ["", ...(fs.readdirSync(folder, { recursive: true }) as string[])].sort().map((file) => { const { mode, size, mtimeMs } = fs.lstatSync(path.join(folder, file)); return [file, mode, size, mtimeMs]; });
+  if (system) asOnWindows(t);
   // A time on the millisecond, since the way back on rounds others.
   for (const file of ["", ...(fs.readdirSync(from, { recursive: true }) as string[])].sort().reverse()) fs.utimesSync(path.join(from, file), new Date(2026, 2, 1), new Date(2026, 2, 1));
-  const original = look(from), somebody = lookAlikes(t, beside, look), off = () => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false });
+  const original = stand(from), somebody = lookAlikes(t, beside, stand);
   let round = 0;
   for (let last = false; !last; round += 1) {
     fs.mkdirSync(beside, { recursive: true });
@@ -366,64 +359,62 @@ folderTest("a folder somebody puts where Packdeck is about to write the copy of 
     last = !reached;
     if (theirs) {
       assert.ok(message.includes(theirs), `step ${round}: ${message}`);
-      assert.deepEqual([look(theirs), look(from), loadQuarantine(homes.packdeck)], [put, original, []], `step ${round}: ${message}`);
-      for (const at of [beside, `${beside}-moved`]) fs.rmSync(at, { recursive: true, force: true });
+      assert.deepEqual([stand(theirs), stand(from), loadQuarantine(homes.packdeck)], [put, original, []], `step ${round}: ${message}`);
+      for (const at of [to, path.join(`${beside}-moved`, "any")]) if (fs.existsSync(path.dirname(at))) clearBeside(at);
+      fs.rmSync(`${beside}-moved`, { recursive: true, force: true });
     } else {
-      assert.deepEqual([message, look(to), fs.existsSync(from), fs.readdirSync(beside)], ["", original, false, ["changelog"]], `step ${round}`);
+      assert.deepEqual([message, stand(to), fs.existsSync(from), fs.readdirSync(beside)], ["", original, false, ["changelog"]], `step ${round}`);
       if (!last) engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: true });
     }
   }
-  // Making each entry and going into its folder are steps of their own.
-  assert.ok(round > 2 * original.length, `${round} steps`);
+  // Going into the folder of each of the three files and writing it are steps of their own.
+  assert.ok(round > 2 * whole.length, `${round} steps`);
 });
 
 // Intent: "All off and other switches still go through, name the skill they left on", when what keeps a skill from moving
-// turns up only in the middle of its copy, whether or not a part of that has to stay. Each happens as the last folder of the
-// copy is made or gets its mode, or as the finished copy takes its place, and returns what must stay as it is from then on.
+// turns up only in the middle of its copy, whether or not a part of that has to stay. Each happens as soon as what is hidden is
+// made, as the last folder of the copy gets its mode, or as the finished copy takes its place, and returns what must stay as it is
+// from then on. On Windows somebody can also change what is in the copy.
 const most = process.platform === "linux" ? Number(fs.readFileSync("/proc/sys/fs/inotify/max_queued_events", "utf8")) : 0;
 const keepNotes = (folder: string) => { fs.mkdirSync(folder); fs.writeFileSync(path.join(folder, "notes.md"), "Kept by hand"); return folder; };
 const unsure = (file: string) => `${file} was moved, changed or replaced, or could not be checked`;
 const stayed = (file: string) => `. Packdeck could not clean up its copy of changelog. Check ${file}`;
-const moveOut = { happen: (folder: string) => { const moved = `${path.dirname(folder)}-templates`; fs.renameSync(folder, moved); return moved; }, says: unsure };
-const losses: { what: string; at?: "chmodSync" | "renameSync"; happen: (folder: string, place: string) => string; says: (folder: string, place: string) => string }[] = [
-  { what: "somebody replaces a folder in its copy", happen: (folder) => { fs.renameSync(folder, `${folder}-moved`); fs.mkdirSync(folder); return folder; }, says: (folder) => unsure(folder) + stayed(folder) },
-  { what: "somebody moves a folder out of its copy", ...moveOut },
-  // Windows moves no folder that Packdeck is in.
-  ...(process.platform === "win32" ? [] : [{ what: "somebody moves a folder out of its copy as soon as it has its mode", at: "chmodSync" as const, ...moveOut }]),
-  { what: "somebody edits a file in its copy", happen: (folder) => { const file = path.join(path.dirname(folder), "SKILL.md"); fs.appendFileSync(file, "Kept by hand"); return file; }, says: (folder) => `Quarantine copy verification failed for changelog; original folder left intact${stayed(path.join(path.dirname(folder), "SKILL.md"))}` },
-  { what: "somebody edits a file in its copy where the scan does not look", happen: (folder) => { const file = path.join(path.dirname(folder), ".git", "config"); fs.appendFileSync(file, "Kept by hand"); return file; }, says: (folder) => { const file = path.join(path.dirname(folder), ".git", "config"); return unsure(file) + stayed(file); } },
-  { what: "somebody makes a folder at its place", happen: (_, place) => keepNotes(place), says: (_, place) => `${place} already exists` },
+const edit = (file: string) => { fs.appendFileSync(file, "Kept by hand"); return file; };
+const onWindows = windows ? "" : " on Windows", inCopy = (copy: string, file: string) => path.join(copy, ...file.split("/"));
+const losses: { what: string; systems: string[]; at?: "chmodSync" | "last"; happen: (hidden: string, place: string) => string; says: (hidden: string, place: string) => string }[] = [
+  { what: "somebody replaces what is hidden", systems, happen: (hidden) => { fs.renameSync(hidden, `${hidden}-moved`); return keepNotes(hidden); }, says: (hidden) => unsure(hidden) + stayed(hidden) },
+  { what: "somebody moves away what is hidden", systems: [""], happen: (hidden) => { fs.renameSync(hidden, `${hidden}-moved`); return `${hidden}-moved`; }, says: (hidden) => unsure(hidden) + stayed(hidden) },
+  { what: "somebody replaces a folder in its copy", systems: [onWindows], happen: (hidden) => { const folder = inCopy(hidden, "templates"); fs.renameSync(folder, `${folder}-moved`); return keepNotes(folder); }, says: (hidden) => unsure(inCopy(hidden, "templates")) + stayed(inCopy(hidden, "templates")) },
+  { what: "somebody edits a file in its copy", systems: [onWindows], at: "chmodSync", happen: (hidden) => edit(inCopy(hidden, "SKILL.md")), says: (hidden) => `Quarantine copy verification failed for changelog; original folder left intact${stayed(inCopy(hidden, "SKILL.md"))}` },
+  { what: "somebody edits a file in its copy where the scan does not look", systems: [onWindows], at: "chmodSync", happen: (hidden) => edit(inCopy(hidden, ".git/config")), says: (hidden) => unsure(inCopy(hidden, ".git/config")) + stayed(inCopy(hidden, ".git/config")) },
+  { what: "somebody makes a folder at its place", systems, happen: (_, place) => keepNotes(place), says: (_, place) => `${place} already exists` },
   // On Windows PowerShell takes the last step, out of reach of a stand-in.
-  ...(process.platform === "win32" ? [] : [{ what: "somebody makes a folder at its place at the last instant", at: "renameSync" as const, happen: (_: string, place: string) => keepNotes(place), says: (_: string, place: string) => `${place} already exists` }]),
-  ...(most ? [{ what: "more happens in its copy than the system surely reports", happen: (folder: string) => { for (let round = 0; round * 2 < most; round += 1) { fs.mkdirSync(`${folder}-drafts`); fs.rmdirSync(`${folder}-drafts`); } return folder; }, says: (folder: string) => unsure(folder) + stayed(folder) }] : []),
+  ...(windows ? [] : [{ what: "somebody makes a folder at its place at the last instant", systems: [""], at: "last" as const, happen: (_: string, place: string) => keepNotes(place), says: (_: string, place: string) => `${place} already exists` }]),
+  ...(most ? [{ what: "more happens beside its copy than the system surely reports", systems: [""], happen: (hidden: string) => { for (let round = 0; round * 2 < most; round += 1) { fs.mkdirSync(`${hidden}-drafts`); fs.rmdirSync(`${hidden}-drafts`); } return hidden; }, says: (hidden: string) => unsure(hidden) + stayed(hidden) }] : []),
 ];
-for (const { what, at, happen, says } of losses) folderTest(`All off leaves a skill on when ${what}, says so and switches the other ones`, (t) => {
+for (const { what, systems, at, happen, says } of losses) for (const system of systems) moveTest(`All off${system} leaves a skill on when ${what}, says so and switches the other ones`, (t) => {
   const { homes, engine, disabled, skill, skillRoot } = setup(t, "cursor"), skills = skillRoot("cursor"), names = ["changelog", "release-notes"];
   for (const name of names) skill(path.join(skills, name), name);
   engine.scan();
-  const { chmodSync, mkdirSync, renameSync } = fs, parked = path.join(disabled, "cursor"), place = path.join(parked, "changelog");
-  let made = "", theirs = "", kept: unknown;
-  const theirsNow = () => { const { ino, ctimeNs } = fs.lstatSync(theirs, { bigint: true }); return [ino, ctimeNs]; };
-  const meet = () => { theirs = happen(made, place); kept = theirsNow(); };
-  t.mock.method(fs, "mkdirSync", (folder: string, options?: fs.MakeDirectoryOptions) => {
-    const first = mkdirSync(folder, options);
-    const whole = path.resolve(folder);
-    if (!made && whole.startsWith(disabled) && path.basename(whole) === "templates") { made = whole; if (!at) meet(); }
-    return first;
-  });
-  t.mock.method(fs, "chmodSync", (file: string, mode: fs.Mode) => { const whole = path.resolve(file); chmodSync(file, mode); if (at === "chmodSync" && !theirs && whole === made) meet(); });
-  t.mock.method(fs, "renameSync", (from: string, to: string) => { if (at === "renameSync" && !theirs && path.resolve(to) === place && path.resolve(from) === path.dirname(made)) meet(); renameSync(from, to); });
-  const { effects } = engine.allPacksOff(), [found] = path.relative(parked, theirs).split(path.sep);
-  assert.deepEqual(effects.filter((line) => names.some((name) => line.startsWith(`${name} `))), [`changelog stays on for Cursor: ${says(made, place)}.`]);
-  assert.deepEqual([under(path.join(skills, "changelog")), fs.readdirSync(skills), fs.readdirSync(parked).sort(), under(path.join(parked, "release-notes"))], [whole, ["changelog"], [found, "release-notes"].sort(), whole]);
-  assert.deepEqual([theirsNow(), loadQuarantine(homes.packdeck).map((entry) => entry.name)], [kept, ["release-notes"]]);
-  fs.rmSync(path.join(parked, found), { recursive: true });
+  if (system) asOnWindows(t);
+  const { chmodSync, renameSync } = fs, parked = path.join(disabled, "cursor"), place = path.join(parked, "changelog");
+  let hidden = "", theirs = "", kept: unknown;
+  const meet = () => { theirs = happen(hidden, place); kept = stand(theirs); };
+  whenHidden(t, place, (made) => { if (hidden) return; hidden = made; if (!at) meet(); });
+  t.mock.method(fs, "chmodSync", (file: string, mode: fs.Mode) => { const whole = path.resolve(file); chmodSync(file, mode); if (at === "chmodSync" && !theirs && whole === inCopy(hidden, "templates")) meet(); });
+  t.mock.method(fs, "renameSync", (from: string, to: string) => { if (at === "last" && !theirs && path.resolve(to) === place && path.dirname(path.resolve(from)) === hidden) meet(); renameSync(from, to); });
+  const { effects } = engine.allPacksOff(), [found] = path.relative(parked, theirs).split(path.sep), others = fs.readdirSync(parked).filter((name) => name !== `${path.basename(hidden)}-moved`);
+  assert.deepEqual(effects.filter((line) => names.some((name) => line.startsWith(`${name} `))), [`changelog stays on for Cursor: ${says(hidden, place)}.`]);
+  assert.deepEqual([under(path.join(skills, "changelog")), fs.readdirSync(skills), others.sort(), under(path.join(parked, "release-notes"))], [whole, ["changelog"], [...(found.endsWith("-moved") ? [] : [found]), "release-notes"].sort(), whole]);
+  assert.deepEqual([stand(theirs), loadQuarantine(homes.packdeck).map((entry) => entry.name)], [kept, ["release-notes"]]);
+  openAll(parked);
+  for (const name of fs.readdirSync(parked)) if (name !== "release-notes") fs.rmSync(path.join(parked, name), { recursive: true });
   engine.allPacksOff();
   assert.deepEqual([fs.readdirSync(skills), names.map((name) => under(path.join(parked, name)))], [[], [whole, whole]]);
 });
 
 // Intent: the same ruling, "refuse only moves Packdeck cannot verify", with "All off and other switches still go through, name
-// the skill they left on": here on a disk whose changes the system does not report in full.
+// the skill they left on": here on a disk of a kind on which Packdeck cannot tell its own entries from others.
 if (process.platform === "linux") test("All off names each skill it leaves on because its copy could not be told from somebody else's, and a later one works", (t) => {
   const { engine, disabled, skill, skillRoot } = setup(t, "cursor"), skills = skillRoot("cursor"), names = ["changelog", "release-notes"];
   for (const name of names) skill(path.join(skills, name), name);
@@ -431,7 +422,7 @@ if (process.platform === "linux") test("All off names each skill it leaves on be
   const { statfsSync } = fs;
   const { mock } = t.mock.method(fs, "statfsSync", (at: string) => Object.assign(statfsSync(at), { type: 0x65735546 }));
   const { effects } = engine.allPacksOff();
-  for (const name of names) assert.deepEqual(effects.filter((line) => line.startsWith(`${name} `)), [`${name} stays on for Cursor: Packdeck could not make sure that nobody else changes its copy in ${path.join(disabled, "cursor")} (not every change there is reported), so it moved nothing.`]);
+  for (const name of names) assert.deepEqual(effects.filter((line) => line.startsWith(`${name} `)), [`${name} stays on for Cursor: Packdeck could not make sure that nobody else changes its copy in ${path.join(disabled, "cursor")} (it cannot tell for sure there which entries are its own), so it moved nothing.`]);
   assert.deepEqual([names.map((name) => under(path.join(skills, name))), under(disabled)], [[whole, whole], []]);
   mock.restore();
   engine.allPacksOff();
@@ -439,8 +430,8 @@ if (process.platform === "linux") test("All off names each skill it leaves on be
 });
 
 // Intent: the ruling that switching stays possible, "Keep switching with a verified move": a skill's folder is put back by an
-// ordinary copy, so one that a disk does not report every change of can be switched off, and comes back whole.
-if (process.platform === "linux") test("a skill on a disk that does not report every change is switched off and comes back whole", (t) => {
+// ordinary copy, so one on a disk of an unknown kind can be switched off, and comes back whole.
+if (process.platform === "linux") test("a skill on a disk of an unknown kind is switched off and comes back whole", (t) => {
   const { homes, engine, disabled, skill, skillRoot } = setup(t, "cursor"), skills = skillRoot("cursor"), folder = path.join(skills, "changelog"), parked = path.join(disabled, "cursor", "changelog");
   skill(folder, "changelog");
   engine.scan();
