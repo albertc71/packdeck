@@ -186,7 +186,7 @@ test("a skill that stays on since a file in it cannot be read leaves an empty fo
   fs.mkdirSync(there, { recursive: true, mode: 0o750 });
   const look = () => { const { ino, mode } = fs.lstatSync(there); return [ino, mode, fs.readdirSync(there)]; }, before = look();
   denyRead(path.join(folder, "templates", "minor.md"));
-  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false }), /changelog stays on for Cursor: Packdeck could not read /);
+  assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:cursor", relativePath: "changelog", harness: "cursor", enabled: false }), new RegExp(`changelog stays on for ${agentName("cursor")}: Packdeck could not read `));
   assert.deepEqual(look(), before);
 });
 
@@ -278,7 +278,7 @@ for (const { system, entry } of [...systems.map((system) => ({ system, entry: ""
     assert.deepEqual([kept(), under(from), fs.existsSync(to)], [theirsNow, whole, false]);
     // Packdeck has one name for its closed folder, and on Windows another one for each copy.
     if (process.platform === "linux") {
-      assert.throws(off, (error: Error) => { assert.equal(error.message, `changelog stays on for Cursor: ${place} is not as Packdeck left it. Check it and move it away before you try again`); return true; });
+      assert.throws(off, (error: Error) => { assert.equal(error.message, `changelog stays on for ${agentName("cursor")}: ${place} is not as Packdeck left it. Check it and move it away before you try again`); return true; });
       assert.deepEqual(kept(), theirsNow);
       fs.renameSync(place, `${place}-theirs`);
       place += "-theirs";
@@ -335,7 +335,7 @@ for (const { system, back } of [...systems.map((system) => ({ system, back: "" }
     if (process.platform === "linux" && !system) {
       const closed = path.join(path.dirname(to), HIDDEN);
       assert.equal(isAtRest(closed), false);
-      assert.throws(off, (error: Error) => { assert.equal(error.message, `changelog stays on for Cursor: ${closed} is not as Packdeck left it. Check it and move it away before you try again`); return true; });
+      assert.throws(off, (error: Error) => { assert.equal(error.message, `changelog stays on for ${agentName("cursor")}: ${closed} is not as Packdeck left it. Check it and move it away before you try again`); return true; });
       const aside = `${closed}-kept-${index}`;
       fs.renameSync(closed, aside);
       theirs = path.join(aside, path.relative(closed, theirs));
@@ -422,8 +422,8 @@ for (const { what, systems, at, happen, says } of losses) for (const system of s
   const { effects } = engine.allPacksOff(), others = beside(place).filter((name) => ![theirs, `${hidden}-moved`].some((left) => `${left}${path.sep}`.startsWith(path.join(parked, name, path.sep))));
   const both = isHidden(theirs) && process.platform === "linux" && fs.existsSync(path.join(theirs, "notes.md")), stay = both ? names : ["changelog"], go = both ? [] : ["release-notes"];
   assert.deepEqual(effects.filter((line) => [...names, "triage"].some((name) => line.startsWith(`${name} `))).map(reason), [
-    `changelog stays on for Cursor: ${says(hidden, place)}.`,
-    ...(both ? [`release-notes stays on for Cursor: ${hidden} is not as Packdeck left it. Check it and move it away before you try again.`] : []),
+    `changelog stays on for ${agentName("cursor")}: ${says(hidden, place)}.`,
+    ...(both ? [`release-notes stays on for ${agentName("cursor")}: ${hidden} is not as Packdeck left it. Check it and move it away before you try again.`] : []),
   ]);
   assert.deepEqual([stay.map((name) => under(path.join(skills, name))), fs.readdirSync(skills).sort(), others, go.map((name) => under(path.join(parked, name)))], [stay.map(() => whole), stay, go, go.map(() => whole)]);
   // Packdeck goes on using its folder where only its reports were lost.
@@ -443,7 +443,7 @@ if (process.platform === "linux") moveTest("All off names each skill it leaves o
   const { statfsSync } = fs;
   const { mock } = t.mock.method(fs, "statfsSync", (at: string) => Object.assign(statfsSync(at), { type: 0x65735546 }));
   const { effects } = engine.allPacksOff();
-  for (const name of names) assert.deepEqual(effects.filter((line) => line.startsWith(`${name} `)), [`${name} stays on for Cursor: Packdeck could not make sure that nobody else changes its copy in ${path.join(disabled, "cursor")} (it cannot tell for sure there which entries are its own), so it moved nothing.`]);
+  for (const name of names) assert.deepEqual(effects.filter((line) => line.startsWith(`${name} `)), [`${name} stays on for ${agentName("cursor")}: Packdeck could not make sure that nobody else changes its copy in ${path.join(disabled, "cursor")} (it cannot tell for sure there which entries are its own), so it moved nothing.`]);
   assert.deepEqual([names.map((name) => under(path.join(skills, name))), under(disabled)], [[whole, whole], []]);
   mock.restore();
   engine.allPacksOff();

@@ -12,6 +12,7 @@ import { defaultHomes } from "../src/paths.ts";
 import { restoreQuarantinedSkill, switchRoutes, undoMergedRestore } from "../src/quarantine.ts";
 import { loadQuarantine } from "../src/store.ts";
 import { scratchFolder } from "./scratch-folder.ts";
+import { moveTest, onAnotherDisk, openAll, under } from "./two-disks.ts";
 
 function skill(folder: string, name: string, description: string, extras: Record<string, string> = {}) {
   fs.mkdirSync(folder, { recursive: true });
@@ -379,16 +380,14 @@ test("symlink inner skill switched off, then outer off, then restored inner-firs
   assert.ok(fs.lstatSync(path.join(skills, "suite", "lint")).isSymbolicLink());
 });
 
-test("cross-device EXDEV quarantine and merge-restore copy, verify, and clean up without losing files", (t) => {
+moveTest("cross-device EXDEV quarantine and merge-restore copy, verify, and clean up without losing files", (t) => {
+  let disabled = "";
+  // Registered ahead of the removal of the scratch folder, which a closed folder would stop.
+  t.after(() => { t.mock.reset(); openAll(disabled); });
   const { homes, skills, engine, packId } = setupPlace(t, places[0], layouts[1]);
   const before = tree(skills);
-  const disabled = path.join(homes.packdeck, "disabled");
-  const apart = (file: string) => path.resolve(file).startsWith(path.resolve(disabled) + path.sep);
-  const rename = fs.renameSync;
-  t.mock.method(fs, "renameSync", (from: string, to: string) => {
-    if (apart(from) !== apart(to)) throw Object.assign(new Error("Cross-device rename"), { code: "EXDEV" });
-    rename(from, to);
-  });
+  disabled = path.join(homes.packdeck, "disabled");
+  onAnotherDisk(t, disabled);
 
   engine.toggleInstalledSkill({ packId, relativePath: "suite/tools/lint", enabled: false });
   engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: false });
@@ -399,7 +398,8 @@ test("cross-device EXDEV quarantine and merge-restore copy, verify, and clean up
   engine.toggleInstalledSkill({ packId, relativePath: "suite", enabled: true });
   assert.deepEqual(tree(skills), before);
   assert.deepEqual(loadQuarantine(homes.packdeck), []);
-  assert.deepEqual(tree(disabled), []);
+  // On Linux the folder each move was made in stays closed for the next one.
+  assert.deepEqual(process.platform === "linux" ? under(disabled) : tree(disabled), []);
 });
 
 test("rollback of a merge-restore puts only the outer skill back in quarantine and leaves the inner skill intact", (t) => {
