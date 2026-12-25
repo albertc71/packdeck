@@ -82,8 +82,10 @@ import {
   assertUniqueNames,
   ensureHome,
   fileStep,
+  goneHeldNames,
   goneSkills,
   inventoryOf,
+  loadHeldNames,
   isSkillMember,
   isWholePackMember,
   librarySkills,
@@ -107,11 +109,16 @@ import {
   saveTags,
   saveTagsYielding,
   presentSkills,
+  keepsName,
+  scanRoot,
+  releaseHeldName,
+  settleHeldNames,
   profileSkills,
   readableQuarantine,
   recordedName,
   rootSkills,
   saveProfiles,
+  writeProfiles,
   saveSwitches,
   scanInstalled,
   LinkedSkillKept,
@@ -603,6 +610,7 @@ export function openEngine(options: EngineOptions) {
       homes: baseHomes, held: quarantine,
       packs,
       profiles: loadProfiles(options.home),
+      heldNames: loadHeldNames(options.home),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
       switched: new Set(switches.filter((item) => !isSavedCopy(byId.get(item.packId), item.name)).map((item) => item.packId)),
       approved: loadApprovals(options.home).reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
@@ -627,7 +635,10 @@ export function openEngine(options: EngineOptions) {
     const add = (file: string, extra: Omit<Target, "path"> = {}) => targets.set(file, { path: file, ...extra });
     const quarantine = loadQuarantine(options.home);
     for (const op of operations) {
-      if (op.op === "add-member" || op.op === "remove-member" || ((op.op === "add" || op.op === "remove" || op.op === "switch") && op.id.startsWith("profile:"))) add(path.join(options.home, "profiles.json"));
+      if (op.op === "add-member" || op.op === "remove-member" || ((op.op === "add" || op.op === "remove" || op.op === "switch") && op.id.startsWith("profile:"))) {
+        add(path.join(options.home, "profiles.json"));
+        add(path.join(options.home, "held-names.json"));
+      }
       else if ((op.op === "add" || op.op === "remove") && op.id.startsWith("pack:")) {
         const packId = op.id.slice("pack:".length);
         const existing = op.op === "remove" && loadPack(options.home, packId);
@@ -666,7 +677,7 @@ export function openEngine(options: EngineOptions) {
       if (!hasProfileMember(profile, resolved)) appendProfileMember(profile, resolved);
     }
     const packs = loadPacks(options.home);
-    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs);
+    assertCanAdd({ ...profile, members: held }, profile.members.slice(held.length), packs, loadHeldNames(options.home));
     let report: ApplyReport | null = null;
     if (profile.on) report = apply(options.home, options, { profiles, ...(checkedHomes ? { checkedHomes } : {}) });
     else {
@@ -713,6 +724,17 @@ export function openEngine(options: EngineOptions) {
       }
     } else {
       index = profile.members.findIndex(matchMember);
+    }
+    // A skill gone from a folder the profile holds whole has no member of its own, only its kept name.
+    if (index < 0 && skillName !== undefined && (member?.kind ?? "skill") === "skill" && keepsName(options.home, name, packId, skillName)) {
+      // The folder's record may predate the skill's going, and only a name the folder no longer has can be let go.
+      const root = options.homes.skillRoots.find((item) => `installed:${item.id}` === packId);
+      if (root) scanRoot(options.home, root, new Set(profiles.flatMap((item) => item.members.map((held) => held.packId))), loadQuarantine(options.home));
+      const folder = releaseHeldName(options.home, profile, packId, skillName);
+      if (folder !== null) {
+        const effects = [`${name} no longer keeps the name ${skillName}. A skill of that name put back in ${folder} is part of the profile again`];
+        return { profile, report: { clashes: [], effects, commands: [] } };
+      }
     }
     if (index < 0) throw new PackdeckError(`profile ${name} does not contain that member`);
     const previousProfiles = structuredClone(profiles);
@@ -1704,7 +1726,7 @@ export function openEngine(options: EngineOptions) {
       const trimmed = validateProfileName(profiles, nextName, profile);
       const bindingPlan = prepareBindingProfileRename(options.home, name, trimmed);
       profile.name = trimmed;
-      saveProfiles(options.home, profiles);
+      writeProfiles(options.home, profiles);
       if (bindingPlan.changed) {
         try {
           saveBindings(options.home, bindingPlan.next);
@@ -1713,6 +1735,8 @@ export function openEngine(options: EngineOptions) {
           throw error;
         }
       }
+      // Only now, so a refused rename leaves the kept names as they were.
+      settleHeldNames(options.home, profiles, { from: name, to: trimmed });
       return profile;
     },
     duplicateProfile(name: string, nextName: string): Profile {
@@ -1722,7 +1746,7 @@ export function openEngine(options: EngineOptions) {
       const trimmed = validateProfileName(profiles, nextName);
       const profile = { ...structuredClone(original), name: trimmed, on: false };
       profiles.push(profile);
-      saveProfiles(options.home, profiles);
+      saveProfiles(options.home, profiles, undefined, { from: name, to: trimmed });
       return profile;
     },
     deleteProfile(name: string): void {
@@ -1731,7 +1755,8 @@ export function openEngine(options: EngineOptions) {
       if (!profile) throw new PackdeckError(`no profile ${name}`);
       if (profile.on) throw new PackdeckError(`turn off ${name} before deleting it`);
       const bindingPlan = prepareBindingProfileDelete(options.home, name);
-      saveProfiles(options.home, profiles.filter((item) => item !== profile));
+      const remaining = profiles.filter((item) => item !== profile);
+      writeProfiles(options.home, remaining);
       if (bindingPlan.changed) {
         try {
           saveBindings(options.home, bindingPlan.next);
@@ -1740,6 +1765,7 @@ export function openEngine(options: EngineOptions) {
           throw error;
         }
       }
+      settleHeldNames(options.home, remaining);
     },
     bindings(): BindingView[] {
       return listBindingViews(options.home, loadProfiles(options.home));
@@ -2799,8 +2825,12 @@ export function openEngine(options: EngineOptions) {
       const settings = loadSettings(options.home);
       const profiles = loadProfiles(options.home);
       const { switches, error: switchesError } = readSwitches(options.home);
+      const held = loadHeldNames(options.home);
+      const packs = held.length > 0 ? loadPacks(options.home) : [];
       return {
         profiles,
+        // Skills gone from a folder a profile holds whole, whose names it still keeps.
+        goneNames: profiles.flatMap((profile) => goneHeldNames(profile, packs, held).map(({ packId, name }) => ({ profile: profile.name, packId, name }))),
         clashes: clashes(options.home, profiles, switches),
         switches,
         ...(switchesError ? { switchesError } : {}),

@@ -415,6 +415,7 @@ export function Profiles() {
               const info = pack ? installedPackInfo(pack) : null
               const title = pack ? packTitle(pack) : m.packId
               const sw = pack ? packSwitchState(pack, installed, enabled, profiles) : { total: 0, onCount: 0, activeCount: 0, systemCount: 0, checked: false, statusText: "" }
+              const gone = (state.data?.goneNames ?? []).filter((item) => item.profile === p.name && item.packId === m.packId)
               return (
                 <Card key={m.packId} size="sm" className="gap-0 py-0">
                   <div className="flex flex-wrap items-center gap-2 border-b bg-surface px-3.5 py-2.5">
@@ -446,6 +447,17 @@ export function Profiles() {
                       </Button>
                     ))}
                   </div>
+                  {gone.length ? (
+                    <div className="flex flex-wrap items-center gap-2 border-t px-3.5 py-2.5 text-xs">
+                      <span className="text-muted-foreground">Gone from this folder, name still taken:</span>
+                      {gone.map(({ name }) => (
+                        <span key={name} className="flex max-w-full items-center gap-1 rounded-md border border-dashed pl-2">
+                          <span className="min-w-0 [overflow-wrap:anywhere]">{name}</span>
+                          <IconButton label={`Remove ${name} from ${p.name}`} size="icon-xs" data-focus-key={`member-remove:${p.name}:${m.packId}:${name}`} disabled={busy} onClick={remove({ packId: m.packId, skillName: name })}><XIcon /></IconButton>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
                 </Card>
               )
             })}
