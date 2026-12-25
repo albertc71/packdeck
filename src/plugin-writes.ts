@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { assertCommandsStopped } from "./command-records.ts";
-import { removeTree } from "./remove-tree.ts";
+import { removeLink, removeTree } from "./remove-tree.ts";
 import { isGone } from "./skills.ts";
 
 const ABSENT = "-";
@@ -28,6 +28,17 @@ function treeDigest(tree: Tree): string {
   const hash = createHash("sha256");
   for (const name of [...tree.keys()].sort()) hash.update(`${name}\0${treeDigest(tree.get(name)!)}\0`);
   return `d:${hash.digest("hex")}`;
+}
+
+// One line for each folder, file and link: what it is, and its place in the copy it belongs to.
+const heldSum = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+export const heldFolder = (at = "") => `d ${at}`;
+export const heldFile = (bytes: string | Buffer, at = "") => `f:${heldSum(bytes)} ${at}`;
+export const heldLink = (target: string, at = "") => `l:${heldSum(target)} ${at}`;
+export function heldIn(file: string, at = ""): string[] {
+  const lines = (tree: Tree, place: string): string[] => typeof tree === "string" ? [`${tree} ${place}`]
+    : [heldFolder(place), ...[...tree].flatMap(([name, child]) => lines(child, path.posix.join(place, name)))];
+  return lines(readTree(file), at);
 }
 
 // The digest of a folder and of places below it, all from one read, so they cannot describe different bytes.
@@ -77,7 +88,11 @@ function node(file: string): string | null {
   if (!info || info.isFile() || info.ino === 0n) return null;
   return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }
-type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string; node: string | null }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]> };
+// A copy a set is making. parent is the folder it stands in, and holds every line it may come to hold, so that a half-made
+// copy can still be shown to be Packdeck's. made is the folder it was when it was about to move into use, and left says that
+// the code that made it already refused to remove what stood there.
+type Prepared = { path: string; parent: string | null; holds: string[]; made?: string | null; left?: true };
+type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string; node: string | null }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]>; prepared?: Prepared[] };
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
 
@@ -192,6 +207,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   file = path.resolve(file);
   checkWriteRoute(file);
   if (source !== undefined) checkWriteRoute(source);
+  const prepared = source === undefined ? undefined : preparedAt(source);
   const old = writeDigest(file);
   if (options.expected !== undefined && old !== options.expected) throw new Error(`${file} no longer matches the checked contents`);
   const replacement = source === undefined ? ABSENT : readTree(source);
@@ -241,6 +257,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   current.pending.seen = { ...current.pending.seen, ...Object.fromEntries([...updates].map(([root]) => [root, [...new Set([...(current!.pending.seen?.[root] ?? []), current!.pending.tracked![root]!, current!.pending.trackedBefore?.[root] ?? current!.pending.tracked![root]!])]])) };
   const step: Step = { file, old, next, backup, parked, oldNode, nextNode, phase: "prepared", ...(options.retain ? { retain: true as const } : {}), ...(options.returnSource ? { returnTo: source } : {}) };
   current.pending.steps.push(step);
+  if (prepared) prepared.made = nextNode;
   save(current.home, current.pending);
   checkWriteRoute(file);
   options.confirm?.();
@@ -253,6 +270,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   }
   if (parked) fs.renameSync(file, backup);
   if (source !== undefined) fs.renameSync(source, file);
+  if (prepared) current.pending.prepared = current.pending.prepared!.filter((copy) => copy !== prepared);
   step.phase = "applied";
   save(current.home, current.pending);
   for (const [root, tree] of updates) current.expected.set(root, tree);
@@ -264,6 +282,59 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     if (owed) owed.to = next;
     else (current.pending.rebound ??= []).push({ file, from: old, to: next });
   }
+}
+
+const PREPARED = /[\\/](?:\.packdeck-(?:directory|restore|undo)-[0-9a-f-]{36}|\.[^\\/]+\.packdeck-[0-9a-f]{12}|\.[^\\/]+\.[0-9a-f-]{36}\.tmp|generated[\\/]published[\\/][^\\/]+\.json\.[0-9a-f]{16}\.next)$/;
+
+const preparedAt = (copy: string) => current?.pending.prepared?.find((item) => item.path === path.resolve(copy));
+
+// Records the place, under a new random name, where a set is about to prepare a copy before it moves the copy into use. An
+// agent reads what stands in its folders, so the place is recorded first, and recovery is not over while the copy is there.
+export function preparePluginCopy(copy: string, holds: string[]): string {
+  if (current) {
+    (current.pending.prepared ??= []).push({ path: path.resolve(copy), parent: node(path.dirname(path.resolve(copy))), holds });
+    save(current.home, current.pending);
+  }
+  return copy;
+}
+
+// For the code that made a copy and will not remove what now stands there: recovery then leaves it too.
+export function leavePluginCopy(copy: string): void {
+  const prepared = preparedAt(copy);
+  if (!prepared) return;
+  prepared.left = true;
+  try { save(current!.home, current!.pending); } catch { /* recovery still compares what stands there with what was recorded */ }
+}
+
+function isPrepared(copy: Prepared): boolean {
+  try {
+    checkWriteRoute(copy.path);
+    // A full disk leaves a file it could not write empty, and an empty file holds nothing anyone wrote.
+    const holds = new Set(copy.holds.flatMap((line) => line.startsWith("f:") ? [line, heldFile("", line.slice(heldFile("").length))] : [line]));
+    return !copy.left && node(path.dirname(copy.path)) === copy.parent && (copy.made === undefined || node(copy.path) === copy.made)
+      && heldIn(copy.path).every((line) => holds.has(line));
+  } catch {
+    return false;
+  }
+}
+
+// Removes the copies a stopped set prepared, whole or half made. One it cannot show to be such a copy may be someone's own work:
+// it stays, and recovery stays pending, as for any other place that changed outside Packdeck, until a person moves it away.
+// Returns what kept a copy, so that the steps are still put back before recovery refuses.
+function removePrepared(pending: Pending): { error: unknown } | undefined {
+  let stuck: { error: unknown } | undefined;
+  for (const copy of pending.prepared ?? []) {
+    if (!path.isAbsolute(copy.path) || !PREPARED.test(copy.path)) throw new Error("Packdeck cannot locate a copy that a pending plugin write prepared");
+    try {
+      const found = stat(copy.path);
+      if (!found) continue;
+      if (!isPrepared(copy)) throw new Error(`Packdeck left ${copy.path}, which it could not show is the copy it made there; move it elsewhere, and the next change lets Packdeck finish`);
+      if (found.isDirectory()) removeTree(copy.path, true);
+      else if (found.isSymbolicLink()) removeLink(copy.path);
+      else fs.unlinkSync(copy.path);
+    } catch (error) { stuck ??= { error }; }
+  }
+  return stuck;
 }
 
 type Ledger = { version?: number; approvals?: { id: string }[] };
@@ -392,7 +463,8 @@ export function ensurePluginDirectory(directory: string): void {
   if (stat(directory)) return;
   const parent = path.dirname(directory);
   ensurePluginDirectory(parent);
-  const staging = fs.mkdtempSync(path.join(parent, ".packdeck-directory-"));
+  const staging = preparePluginCopy(path.join(parent, `.packdeck-directory-${randomUUID()}`), [heldFolder()]);
+  fs.mkdirSync(staging, { mode: 0o700 });
   try {
     replacePluginPath(directory, staging, { expected: ABSENT });
   } finally {
@@ -727,6 +799,21 @@ function announceIfFilled(place: string, near = place): void {
 }
 
 function finishSteps(home: string, pending: Pending, hold = false): boolean {
+  // Before the steps: a copy left inside a folder the set made would make that folder read as changed by someone else.
+  const stuck = removePrepared(pending);
+  let withdrew: boolean;
+  try {
+    withdrew = finishEachStep(home, pending, hold);
+  } catch (error) {
+    // The copy may be why the step was refused, so both are said.
+    if (stuck) throw new AggregateError([stuck.error, error], `${String(stuck.error)}; ${String(error)}`);
+    throw error;
+  }
+  if (stuck) throw stuck.error;
+  return withdrew;
+}
+
+function finishEachStep(home: string, pending: Pending, hold: boolean): boolean {
   const kept = hold ? refreshers.get(home) : undefined;
   const managed = kept?.managed;
   let withdrew = false;

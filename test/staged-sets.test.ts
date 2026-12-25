@@ -188,17 +188,38 @@ test("Undo takes an applied staged set back byte for byte, Discard and Close cha
   assert.match(panel["packdeck.plugins.staged.check"]({ id: "../plugins" }).refusals[0].text, /invalid staged set id/);
 });
 
-test("Apply whose outcome is unknown keeps the set off the card's choices, and one that changed nothing puts the choice back", (t) => {
+// Intent (a stopped Apply leaves a staged set you cannot review again): what is left of the set decides, not the error's words.
+test("Apply that stops after the set took effect keeps the set off the card's choices, and one that left nothing puts the choice back", (t) => {
   const { home, engine } = scratch(t);
   const checked = engine.plugins.check(DAILY_SET);
   const record = stageSet(home, { name: "set.json", file: JSON.stringify(DAILY_SET), set: parseChangeSet(DAILY_SET), checked });
+  const recorded = path.join(home, "staged-sets", `${record.id}.json`);
+  const waiting = fs.readFileSync(recorded);
   const decide = (apply: () => never) => decideStaged(home, { id: record.id, decision: "apply", person: true }, apply);
-  assert.throws(() => decide(() => { throw new PackdeckError("the set is refused and nothing changed: test"); }), /nothing changed/);
+  assert.throws(() => decide(() => { throw new Error("the disk went away"); }), /^Error: the disk went away$/);
   assert.equal(readStaged(home, record.id).decision, undefined);
-  const unknown = decide(() => { throw new Error("the disk went away"); });
+  const unknown = decide(() => {
+    engine.plugins.apply(DAILY_SET, checked.digest);
+    throw new Error("the disk went away");
+  });
   assert.match(unknown.warning!, /^Packdeck could not confirm that the set was applied\. Check its History\. the disk went away$/);
   assert.equal(readStaged(home, record.id).decision, "unconfirmed");
   assert.throws(() => decideStaged(home, { id: record.id, decision: "apply", person: true }, () => { throw new Error("never called"); }), /you already chose/);
+  // Then the disk refuses more than the write that stopped Apply: History cannot be read, or the choice cannot be put back.
+  for (const [method, name] of [["readFileSync", "plugin-history.json"], ["renameSync", `${record.id}.json`]] as const) {
+    fs.writeFileSync(recorded, waiting);
+    const real = fs[method] as (...args: unknown[]) => unknown;
+    const closed = decide(() => {
+      t.mock.method(fs, method, (...args: unknown[]) => {
+        if (args.some((arg) => typeof arg === "string" && path.basename(arg) === name)) throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+        return real(...args);
+      });
+      throw new Error("the disk went away");
+    });
+    t.mock.restoreAll();
+    assert.match(closed.warning!, /the disk went away$/, "the card is told why Apply stopped");
+    assert.equal(readStaged(home, record.id).decision, "unconfirmed");
+  }
 });
 
 test("a staged set expires a day after it was staged, and at most twenty wait at once", (t) => {
