@@ -1938,6 +1938,9 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   await details.click();
   await quit(t, app);
 
+  // The next start finds only the demo library's six agents, two of them with the longest names there are, and a skill with a long name.
+  fs.rmSync(path.join(root, "skills"), { recursive: true });
+  writeSkill(env.PACKDECK_CLAUDE_SKILLS, "troubleshoot-kubernetes-deployments", "Finds why a deployment does not start.");
   const again = await launch(root, env);
   await again.page.setViewportSize({ width: 1180, height: 760 });
   await tab(again.page, "Installed");
@@ -1945,6 +1948,10 @@ journey("the Library shows the demo library calmly, its panel leaves the list in
   await reveal(again.page, now);
   assert.match(await now.innerText(), /example.labs[^]*careful/i);
   await shot(again.page, "library-details");
+  await view(again.page, "Who has what");
+  assert.equal(await again.page.locator("[data-matrix-harness]").count(), 6);
+  const [search, button, grid] = await Promise.all([again.page.getByRole("searchbox").locator(".."), again.page.locator("#library-view"), again.page.getByTestId("coverage-matrix").locator("..")].map((part) => part.boundingBox()));
+  assert.deepEqual([grid!.x, grid!.x + grid!.width].map(Math.round), [search!.x, button!.x + button!.width].map(Math.round), "Who has what starts and ends where the search row above it does");
   await tab(again.page, "Settings");
   assert.equal(await again.page.getByRole("switch", { name: "Show details" }).getAttribute("aria-checked"), "true");
   await quit(t, again);
