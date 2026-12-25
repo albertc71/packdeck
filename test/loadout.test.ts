@@ -10,10 +10,11 @@ import { saveApprovals } from "../src/approvals.ts";
 import { openEngine } from "../src/engine.ts";
 import { computeLoadout, estimateTokens, formatLoadoutText } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { packFilesRoot } from "../src/paths.ts";
+import { defaultHomes, packFilesRoot } from "../src/paths.ts";
 import { packParts } from "../src/plugin-parts.ts";
 import { loadPacks } from "../src/store.ts";
-import type { Homes } from "../src/types.ts";
+import type { HarnessId, Homes } from "../src/types.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -459,6 +460,46 @@ test("loadout deduplicates duplicate skill folders, servers, commands, and subag
   assert.equal(profileEntries.filter((e) => e.kind === "mcp" && e.name === "shared-srv").length, 1);
   assert.equal(profileEntries.filter((e) => e.kind === "command" && e.name === "shared-cmd").length, 1);
   assert.equal(profileEntries.filter((e) => e.kind === "agent" && e.name === "shared-agent").length, 1);
+});
+
+// Intent: a library skill switched off leaves every agent the switch names, also through a profile, as the person asked, and
+// Loadout lists what an agent gets. README.md gives each agent's way: Claude Code goes by skill name and Codex by each copy,
+// and the profile's copy steps in for one of the person's own that is off, except where an agent's own list goes by name.
+test("loadout lists a profile's skills for each agent as the switches leave them", (t) => {
+  const root = scratchFolder(t, "packdeck-loadout-switch-");
+  const homes = defaultHomes(root);
+  for (const home of [homes.claude, homes.codex, homes.gemini, homes.grok]) fs.mkdirSync(home, { recursive: true });
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false });
+  writeSkill(path.join(homes.claude, "skills", "code-review"), "code-review", "Reviews a pull request for regressions");
+  engine.scan();
+  for (const id of ["alpha", "beta"]) writeSkill(path.join(root, id, "skills", "plan-first"), "plan-first", `Writes a short plan for ${id}`);
+  writeFile(path.join(root, "alpha", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "alpha", version: "1.0.0" }));
+  writeFile(path.join(root, "alpha", "commands", "plan-first.md"), "---\ndescription: Start a plan\n---\n\nAsk for the goal first.\n");
+  const [alpha, beta] = ["alpha", "beta"].map((id) => engine.add(path.join(root, id)).id);
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", alpha);
+  engine.addToProfile("Daily", "installed:claude", "code-review");
+  engine.on("Daily");
+  engine.createProfile("Weekly");
+  engine.addToProfile("Weekly", beta);
+  engine.on("Weekly");
+  const listed = (harness: HarnessId, kind: string) => computeLoadout(homes, homes.packdeck).agents.find((agent) => agent.harness === harness)!.entries
+    .filter((entry) => entry.scope === "profile" && entry.kind === kind);
+  const skill = (harness: HarnessId, name: string, profile: string) => {
+    const { resolution, statusDetail } = listed(harness, "skill").find((entry) => entry.name === name && entry.profileName === profile)!;
+    return resolution === "disabled" ? statusDetail : "listed";
+  };
+  assert.deepEqual(listed("codex", "command"), [], "the skill has the command's name");
+
+  engine.skillSwitch("plan-first", false, alpha);
+  assert.equal(skill("claude", "plan-first", "Weekly"), "Switched off in Packdeck");
+  assert.equal(skill("codex", "plan-first", "Weekly"), "listed");
+  assert.equal(skill("codex", "plan-first", "Daily"), "Switched off in Packdeck");
+  assert.deepEqual(listed("codex", "command").map((entry) => entry.name), ["plan-first"], "the command takes the name the skill left");
+
+  for (const harness of ["claude", "grok"] as const) engine.skillSwitch("code-review", false, "installed:claude", { harness });
+  assert.equal(skill("claude", "code-review", "Daily"), "listed");
+  assert.equal(skill("grok", "code-review", "Daily"), "Switched off in the agent's own settings");
 });
 
 test("loadoutView setting defaults off, persists on, and clears back to omitted default", (t) => {
