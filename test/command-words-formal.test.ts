@@ -3,6 +3,9 @@
 // profile, and on with two profiles turned on the first. Any command given such a flag or word, or a flag it knows but
 // would not use on that line, must stop, name it and change nothing, and the flags README.md gives a command must still
 // be read.
+// Intent: a report that packdeck dropped --json from any line, so launch-cmd --prompt --json took the next flag as the
+// prompt and printed JSON. --json right after a flag that takes a value must be that value, which --text, --prompt and
+// --stdin keep and every other flag refuses. Anywhere else it must only choose JSON output.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -141,7 +144,7 @@ test("a line that names two things where the command reads one stops before it s
   // A pack beside the start of a skill's key, and text that is the name of a flag, are both read.
   assert.match(await run("read", "team-pack", "--skill", "beta"), /SKILL\.md/);
   assert.equal(JSON.parse(await run("launch-cmd", "--skill", "alpha", "--prompt", "--list-harnesses", "--harness", "claude", "--json")).prompt, "--list-harnesses");
-  for (const text of ["--for", "--kind"]) {
+  for (const text of ["--for", "--kind", "--json"]) {
     const { request, agents } = JSON.parse(await run("stage", "build", "--text", text, "--for", "claude", "--json"));
     assert.deepEqual({ request, agents }, { request: text, agents: ["claude"] });
   }
@@ -177,5 +180,63 @@ test("a flag that is read only beside another, or never beside one that is given
     const { status, stdout, stderr } = await packdeck(...line.split(" "));
     assert.deepEqual({ status, stdout, stderr }, { status: 1, stdout: "", stderr: message }, line);
     assert.deepEqual(files(), before, line);
+  }
+});
+
+// The line with --json put at each place where it is the output flag: anywhere but between a flag and its value.
+const withJson = (parts: string[][]): string[][] => Array.from({ length: parts.length + 1 }, (_, at) => [...parts.slice(0, at), ["--json"], ...parts.slice(at)].flat());
+
+// Bounded check of one rule, for every flag that takes a value in every command: --json right after it is its value. Each
+// line is run with no other --json, and with one at every other place it can stand.
+test("--json right after a flag that takes a value is that value, which only free text keeps", async (t) => {
+  const { packdeck, files } = commandHome(t, "packdeck-json-value-");
+  const before = files();
+  for (const [form, [, takes]] of [...Object.entries(FORMS), ...Object.entries(IN_ORDER)]) {
+    for (const flag of takes?.split(" ").filter((name) => name.endsWith("=")) ?? []) {
+      const name = flag.slice(0, -1);
+      const free = FREE.includes(flag);
+      // An unknown flag after free text shows where that text ended: it is named only if the text was --json alone.
+      const after = free ? [["--bogus"]] : [[], [VALUES[flag] ?? "codex"]];
+      for (const rest of after) {
+        const parts = [...form.split(" ").map((word) => [word]), [name, "--json"], ...rest.length ? [rest] : []];
+        for (const words of [parts.flat(), ...withJson(parts)]) {
+          const { status, stdout, stderr } = await packdeck(...words);
+          const run = `packdeck ${words.join(" ")}: ${stderr}`;
+          assert.deepEqual({ status, stdout }, { status: 1, stdout: "" }, run);
+          assert.ok(stderr.startsWith(free ? `${form} does not take --bogus;` : `${name} needs a`), run);
+        }
+      }
+    }
+  }
+  assert.deepEqual(files(), before);
+});
+
+// Bounded check of the same rule on lines that run: every order of three flags, with text that is --json, the name of
+// another flag or plain words, and --json as the output flag nowhere or at each place it can stand.
+test("free text that is exactly --json is read whole, and the output is JSON only when --json also stands as a flag", async (t) => {
+  const { write, skill, packdeck } = commandHome(t, "packdeck-json-text-");
+  write(".claude/settings.json", JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "echo done" }] }] } }));
+  skill(".claude/skills/alpha");
+  const [hook] = JSON.parse((await packdeck("hooks", "--json")).stdout);
+  const orders = ([a, b, c]: string[][]) => [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]];
+  for (const text of ["--json", "--harness", "--event", "Draft the release notes"]) {
+    const commands = [
+      { start: [["launch-cmd"]], flags: [["--skill", "alpha"], ["--harness", "claude"], ["--prompt", text]], key: "prompt" },
+      { start: [["hooks"], ["test"], [hook.id]], flags: [["--event", "Stop"], ["--dialect", "claude"], ["--stdin", text]], key: "stdinJson" },
+    ];
+    for (const { start, flags, key } of commands) {
+      for (const order of orders(flags)) {
+        const parts = [...start, ...order];
+        const plain = await packdeck(...parts.flat());
+        assert.equal(plain.status, 0, `${parts.flat().join(" ")}: ${plain.stderr}`);
+        assert.throws(() => JSON.parse(plain.stdout), parts.flat().join(" "));
+        assert.ok(plain.stdout.includes(text), plain.stdout);
+        for (const words of withJson(parts)) {
+          const { status, stdout, stderr } = await packdeck(...words);
+          assert.equal(status, 0, `${words.join(" ")}: ${stderr}`);
+          assert.equal(JSON.parse(stdout)[key], text, words.join(" "));
+        }
+      }
+    }
   }
 });
