@@ -62,7 +62,7 @@ for (const [name, notice, what] of [["profiles.json", "profiles-error", "a list 
       told.push(content());
       return told;
     };
-    const badge = () => doc.querySelector('[data-slot="packdeck-brand"] [data-slot="badge"]')?.textContent;
+    const heading = () => doc.querySelector("#content h1")?.textContent?.trim() ?? "";
 
     fs.writeFileSync(file, "{}\n");
     mount(async (request, input) => requests[request](input));
@@ -83,14 +83,14 @@ for (const [name, notice, what] of [["profiles.json", "profiles-error", "a list 
       await open("studio", "Your drafts and replies will appear here.");
       await open("profiles", unread ? "Your profiles cannot be shown" : "Daily");
       assert.ok(said(), "the last screen keeps the error in sight");
-      assert.equal(badge(), unread ? "Profiles not read" : "1 profile on");
-      assert.ok(!button("Create first profile") && !button("Save my current setup"), "the window does not say there are no profiles");
-      assert.ok(!doc.querySelector('[data-testid="dedupe-banner"]'), "the duplicate check does not name the file a second time");
+      assert.equal(heading(), unread ? "Your profiles cannot be shown" : "1 profile on");
+      assert.ok(!button("Create a profile") && !button("Save my current setup"), "the window does not say there are no profiles");
+      assert.ok(!doc.querySelector('[data-need="duplicates"]'), "Home's duplicate check does not name the file a second time");
 
       write(saved);
       await waitForDom(doc, "the error goes once the file is back", () => said() === "");
-      await shown("Profiles", "Review");
-      assert.equal(badge(), "1 profile on");
+      await shown("Home", "Review");
+      assert.equal(heading(), "1 profile on");
     }
   });
 }
@@ -100,14 +100,18 @@ async function pickSkills(t: TestContext, requests: ReturnType<typeof hookedLibr
   const { dom, mount } = panelWindow(t);
   const doc = dom.window.document;
   const card = (key: string) => doc.querySelector(`.skill-card[data-skill-key="${key}"]`);
+  const pick = async () => {
+    doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
+    await waitForDom(doc, "the skills", () => picked.every(card));
+    for (const key of picked) card(key)!.querySelector<HTMLElement>('[role="checkbox"]')!.click();
+    await waitForDom(doc, "the batch bar", () => doc.querySelector(".batch-toolbar"));
+  };
   mount(async (request, input) => requests[request](input));
   await waitForDom(doc, "the window", () => doc.querySelector('#app[aria-busy=false] [data-focus-key="nav:skills"]'));
-  doc.querySelector<HTMLElement>('[data-focus-key="nav:skills"]')!.click();
-  await waitForDom(doc, "the skills", () => picked.every(card));
-  for (const key of picked) card(key)!.querySelector<HTMLElement>('[role="checkbox"]')!.click();
-  await waitForDom(doc, "the batch bar", () => doc.querySelector(".batch-toolbar"));
+  await pick();
   return {
     doc,
+    pick,
     on: (key: string) => card(key)?.querySelector('[role="switch"]')?.getAttribute("aria-checked") === "true",
     press: async (action: string) => {
       [...doc.querySelectorAll<HTMLButtonElement>(".batch-toolbar button")].find((node) => node.textContent?.trim() === action)!.click();
@@ -132,16 +136,24 @@ test("Disable or Enable that a damaged state.json stops half way names the skill
   const own = "installed:cursor:incident-report", other = "installed:cursor:api-changelog", library = "team:skills/test-first";
 
   fs.writeFileSync(file, "{}\n");
-  const { doc, on, press } = await pickSkills(t, requests, other, own, library);
-  const reload = () => [...doc.querySelectorAll("#messages .chip")].map((node) => node.textContent);
+  const { doc, pick, on, press } = await pickSkills(t, requests, other, own, library);
   const refused = "state.json is not a record of changed agent settings; fix it or put back a working copy in the Packdeck folder";
   for (const [action, now, there] of [["Disable", "off", []], ["Enable", "on", ["api-changelog", "incident-report"]]] as const) {
     assert.equal(await press(action), `api-changelog, incident-report are now ${now}, but the selected library skills did not switch: ${refused}`);
     assert.deepEqual(fs.readdirSync(cursorSkills), there);
     assert.deepEqual([on(other), on(own), on(library)], [now === "on", now === "on", true], "each card shows what its skill is now");
-    assert.deepEqual(reload(), ["Grok Build desktop new session"]);
-    doc.querySelector<HTMLElement>('[aria-label="Dismiss reload notice"]')!.click();
-    await waitForDom(doc, "no reload step", () => !reload().length);
+    doc.querySelector<HTMLElement>('#nav [data-focus-key="nav:profiles"]')!.click();
+    await waitForDom(doc, "Home shows the reload step", () => doc.querySelector('[data-need="reload"]'));
+    assert.ok(doc.querySelector('[data-need="reload"]')?.textContent?.includes("Tell Grok Build desktop about the change"));
+    doc.querySelector<HTMLElement>('[data-focus-key="reload-steps"]')!.click();
+    await waitForDom(doc, "the reload instructions open", () => doc.querySelector('[aria-label="How to tell each agent"]'));
+    assert.deepEqual(
+      [...doc.querySelectorAll('[aria-label="How to tell each agent"] li > span')].map((node) => [node.firstChild?.textContent, node.querySelector("span")?.textContent]),
+      [["Grok Build desktop", "start a new session"]],
+    );
+    doc.querySelector<HTMLElement>('[data-focus-key="reload-steps"]')!.click();
+    await waitForDom(doc, "no reload step", () => !doc.querySelector('[data-need="reload"]'));
+    await pick();
   }
   // Its folder cannot move to a place that is taken, so it stays on and is not called switched.
   const taken = at("disabled/cursor/incident-report");
