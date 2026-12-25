@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName } from "./paths.ts";
+import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, readHead, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
@@ -84,7 +84,8 @@ function checkedSource(home: string, pack: PackRecord, requested?: (skill: Skill
   const safe = plain ? skills.filter((skill) => {
     const file = path.join(skill.directory, "SKILL.md");
     let last = null as fs.BigIntStats | null;
-    const leaf = routeLeaf(file, insideSource(file, path.join(home, "disabled", skill.rootId!)) ? home : pack.source, (_, stat) => { last = stat; });
+    const inDisabled = skillQuarantineRoots(home, skill.rootId!).some((root) => insideSource(file, root));
+    const leaf = routeLeaf(file, inDisabled ? home : pack.source, (_, stat) => { last = stat; });
     return leaf ? leaf.isFile() : !requested && last !== null && !last.isSymbolicLink();
   }) : [];
   return { ...pack, skills: safe, ...(plain && safe.length === skills.length ? {} : { libraryOnly: true }) };

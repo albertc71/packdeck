@@ -143,8 +143,7 @@ test("a skill switched off anyway has its own folder moved whole and put back wh
 // that hid suite/lint from the scan, the second switches suite/lint off, and the link that comes back hides it again.
 test("switching a whole folder of skills off, however often, and on again brings every skill back for every agent, also one that a link hides from the scan", (t) => {
   let tried = 0;
-  // Not tried is the layout such a switch refuses: suite once the skill in its folder has been moved by itself.
-  for (const layout of contents) for (const beside of ["a-first", "z-last"]) for (const offs of layout.other === "held" && beside === "z-last" ? [1] : [1, 2, 3]) {
+  for (const layout of contents) for (const beside of ["a-first", "z-last"]) for (const offs of [1, 2, 3]) {
     const home = scratchFolder(t, "packdeck-nested-");
     const homes = defaultHomes(home);
     for (const folder of [homes.packdeck, homes.codex, homes.grok, homes.kimi!, homes.pi!]) fs.mkdirSync(folder, { recursive: true });
@@ -156,7 +155,10 @@ test("switching a whole folder of skills off, however often, and on again brings
     engine.scan();
     const found = () => ({ files: tree(shared), skills: engine.installed().map((item) => [item.relativePath, item.states.map(({ harness, status }) => `${harness} ${status}`)]) });
     const before = found(), label = `${offs} times off, ${layout.what}, ${beside}`;
-    for (let off = 0; off < offs; off++) engine.packSwitch("installed:agents", false);
+    for (let off = 0; off < offs; off++) {
+      const { effects } = engine.packSwitch("installed:agents", false);
+      assert.deepEqual(effects.filter((line) => line.includes("already exists")), [], label);
+    }
     engine.packSwitch("installed:agents", true);
     assert.deepEqual(found(), before, label);
     for (const file of [path.join(homes.codex, "config.toml"), path.join(homes.pi!, "settings.json")]) {
@@ -164,7 +166,7 @@ test("switching a whole folder of skills off, however often, and on again brings
     }
     tried += 1;
   }
-  assert.equal(tried, 8 * 2 * 3 - 2 * 2);
+  assert.equal(tried, 8 * 2 * 3);
 });
 
 test("a skill whose SKILL.md is a link that cannot be followed still keeps the folder it lies in from being moved", {

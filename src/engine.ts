@@ -32,13 +32,13 @@ import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, whileShowing } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
-import { antigravityExcludes, buildInstalledInventory, type InstalledSkillView } from "./harness-state.ts";
+import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
 import { HARNESSES, absentAgents, harnessReports, withPresentAgents } from "./harnesses.ts";
 import { crewBadge, crewScanner, crewSource, crewState, infinitaryDataFolder, readCrewSkills } from "./infinitary-crew.ts";
 import { CREW_ID, CREW_LABEL, CREW_RELOAD, CREW_ROOTS, type CrewBadge, type CrewConfig, type CrewCopy } from "./crew-reader-contract.ts";
-import { checkQuarantineRestore, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, SkillStaysOnError, switchRoutes } from "./quarantine.ts";
+import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pruneQuarantinedAncestors, quarantineSkill, restoreAllQuarantined, restoreAllQuarantinedEntities, restoreQuarantinedSkill, skillQuarantinePaths, SkillStaysOnError, switchRoutes, undoMergedRestore, type MergeRestoreUndo } from "./quarantine.ts";
 import { readHookSource, restoreAllStashedHooks, scanHooks, toggleHook, toggleHooksMany, type HookSourceRead, type HookToggleResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
 import { readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
@@ -353,9 +353,10 @@ export function openEngine(options: EngineOptions) {
     }
     if (!held || held.isSymlink || held.rootId !== root.id) return undefined;
     const disabled = path.join(options.home, "disabled");
-    const expected = path.join(disabled, root.id, ...components);
-    if (held.quarantinePath !== expected || !routeLeaf(expected, disabled)?.isDirectory()) return undefined;
-    return { key, name: held.name, harnesses, directory: expected, boundary: disabled, tags: tags[key] ?? [] };
+    const { primary, nested } = skillQuarantinePaths(options.home, root.id, relativePath);
+    const place = held.quarantinePath === primary || held.quarantinePath === nested ? held.quarantinePath : undefined;
+    if (!place || !routeLeaf(place, disabled)?.isDirectory()) return undefined;
+    return { key, name: held.name, harnesses, directory: place, boundary: disabled, tags: tags[key] ?? [] };
   };
   // Several --skills roots can each register ".". Preserve legacy tag keys, but give every
   // colliding folder a separate, read-only address that a normal relative path cannot spell.
@@ -619,7 +620,16 @@ export function openEngine(options: EngineOptions) {
       offKnown: saved.error === undefined,
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
-      checkQuarantine: (id, only) => quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))).map((entry) => checkQuarantineRestore(entry, options.allowRoots)),
+      checkQuarantine: (id, only) => {
+        const held = orderQuarantineRestores(quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))));
+        return held.map((entry) => {
+          const checked = checkQuarantineRestore(entry, options.allowRoots, true, quarantine);
+          const nestedIn = held
+            .filter((other) => other.id !== entry.id && !other.isSymlink && isStrictDescendant(entry.originalPath, other.originalPath) && (other.heldInside ?? []).some((rel) => normalizePath(path.resolve(other.originalPath, ...rel.split("/"))) === normalizePath(entry.originalPath)))
+            .map((other) => path.resolve(other.originalPath));
+          return nestedIn.length ? { ...checked, nestedIn } : checked;
+        });
+      },
       // Removing a pack first copies each of its files for Undo, so there one that cannot be read refuses the set.
       packStamp: (id, removed) => {
         const folder = packDir(options.home, id);
@@ -648,9 +658,13 @@ export function openEngine(options: EngineOptions) {
         else {
           add(path.join(options.home, "approvals.json"), { undo: false });
           if (loadSwitches(options.home).some((item) => item.packId === packId)) add(path.join(options.home, "switches.json"));
-          for (const entry of quarantine.filter((item) => item.packId === packId)) {
+          const packHeld = quarantine.filter((item) => item.packId === packId);
+          for (const entry of packHeld) {
             add(path.join(options.home, "disabled", "manifest.json"));
-            add(entry.originalPath, { allowsLink: entry.isSymlink });
+            // Tracking an outer folder already tracks every nested skill restored inside it, avoiding overlapping Undo targets.
+            if (!packHeld.some((other) => other.id !== entry.id && !other.isSymlink && isStrictDescendant(entry.originalPath, other.originalPath))) {
+              add(entry.originalPath, { allowsLink: entry.isSymlink });
+            }
             add(entry.quarantinePath);
           }
         }
@@ -769,8 +783,9 @@ export function openEngine(options: EngineOptions) {
     },
     switchProfile: (name, on, checkedHomes) => setProfile(options, name, on, checkedHomes),
     restoreQuarantined: (packId, reviewed, only) => {
-      const held = loadQuarantine(options.home).filter((entry) => entry.packId === packId && (!only || only.includes(entry.id)));
-      if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots).stamp !== reviewed[i])) {
+      const all = loadQuarantine(options.home);
+      const held = orderQuarantineRestores(all.filter((entry) => entry.packId === packId && (!only || only.includes(entry.id))));
+      if (held.length !== reviewed.length || held.some((entry, i) => checkQuarantineRestore(entry, options.allowRoots, true, all).stamp !== reviewed[i])) {
         throw new PackdeckError("the checked quarantine restores changed; review the set again");
       }
       for (const [i, entry] of held.entries()) restoreQuarantinedSkill(options.home, entry, options.allowRoots, reviewed[i]);
@@ -2418,7 +2433,7 @@ export function openEngine(options: EngineOptions) {
 
       let inventory: ReturnType<typeof engine.installed> | undefined;
       const configOps: SkillSwitch[] = [];
-      const quarantineOps: Array<{ skill: SkillRecord; harness?: HarnessId; enabled: boolean; readers?: HarnessId[]; anyway?: boolean }> = [];
+      const quarantineOps: Array<{ skill: SkillRecord; harness?: HarnessId; enabled: boolean; readers?: HarnessId[]; anyway?: boolean; originalPath?: string }> = [];
 
       for (const target of targets) {
         const matches = allPackSkills.filter(
@@ -2460,9 +2475,9 @@ export function openEngine(options: EngineOptions) {
               }
             }
           }
-          const isQuarantined = quarantineEntries.some((e) => e.packId === skill.packId && e.relativePath === rel);
-          if (target.enabled && isQuarantined) {
-            quarantineOps.push({ skill, enabled: true });
+          const quarantinedEntry = quarantineEntries.find((e) => e.packId === skill.packId && e.relativePath === rel);
+          if (target.enabled && quarantinedEntry) {
+            quarantineOps.push({ skill, enabled: true, originalPath: quarantinedEntry.originalPath });
             const toEnableConfig = harness
               ? (allowedConfig.includes(harness) ? [harness] : [])
               : allowedConfig;
@@ -2496,14 +2511,21 @@ export function openEngine(options: EngineOptions) {
       }
 
       const crew = crewReading();
-      const appliedQuarantine: Array<{ entry: QuarantineEntry; action: "quarantine" | "restore" }> = [];
+      const appliedQuarantine: Array<{ entry: QuarantineEntry; action: "quarantine" | "restore"; mergeUndo?: MergeRestoreUndo }> = [];
       // By folder: the agents that asked for it to be moved away and still load it, and why it stayed.
       const staysOn = new Map<string, { name: string; why: string; readers: HarnessId[] }>();
       let leftOn: string[] = [];
       let report: ApplyReport = { clashes: clashes(options.home), effects: [], commands: [] };
       let rescanned = false;
+      // Restore outer skills before skills inside them using their live originalPath (not quarantinePath or symlinkTarget)
+      // so each folder moves back whole, and rollback re-quarantines inner skills first.
+      const orderedRestores = orderQuarantineRestores(
+        quarantineOps.filter((op) => op.enabled).map((op) => ({ op, originalPath: op.originalPath ?? op.skill.directory })),
+      ).map(({ op }) => op);
+      let restoreIndex = 0;
+      const orderedQuarantineOps = quarantineOps.map((op) => (op.enabled ? orderedRestores[restoreIndex++] : op));
       try {
-        for (const op of quarantineOps) {
+        for (const op of orderedQuarantineOps) {
           const rel = op.skill.relativePath ?? path.basename(op.skill.directory);
           if (!op.enabled) {
             const stayed = staysOn.get(op.skill.directory);
@@ -2524,9 +2546,10 @@ export function openEngine(options: EngineOptions) {
           } else {
             const existing = loadQuarantine(options.home).find((e) => e.packId === op.skill.packId && e.relativePath === rel);
             if (existing) {
-              restoreQuarantinedSkill(options.home, existing, options.allowRoots);
-              routes.observe(existing.originalPath);
-              appliedQuarantine.push({ entry: existing, action: "restore" });
+              const mergeUndo = restoreQuarantinedSkill(options.home, existing, options.allowRoots);
+              if (mergeUndo) routes.replaced(existing.originalPath);
+              else routes.observe(existing.originalPath);
+              appliedQuarantine.push({ entry: existing, action: "restore", ...(mergeUndo ? { mergeUndo } : {}) });
             }
           }
         }
@@ -2586,6 +2609,8 @@ export function openEngine(options: EngineOptions) {
                 throw new PackdeckError(`${name} stays switched off because Packdeck could not verify its parent folders. ${kept}`, { cause });
               }
               restoreQuarantinedSkill(options.home, done.entry, options.allowRoots);
+            } else if (done.mergeUndo) {
+              undoMergedRestore(options.home, done.entry, done.mergeUndo, routes);
             } else {
               quarantineSkill(options.home, {
                 packId: done.entry.packId,
@@ -2597,6 +2622,7 @@ export function openEngine(options: EngineOptions) {
                 isSymlink: done.entry.isSymlink,
                 symlinkTarget: done.entry.symlinkTarget,
               }, allSkills, options.allowRoots, done.entry.harness, routes);
+              pruneQuarantinedAncestors(options.home, done.entry.originalPath);
             }
           } catch (rollbackError) {
             rollbackErrors.push(rollbackError);
@@ -2620,6 +2646,10 @@ export function openEngine(options: EngineOptions) {
       }
 
       if (quarantineOps.length > 0) {
+        // Prune empty shell folders only after the switch commits, so rollback never sees a removed parent.
+        for (const done of appliedQuarantine) {
+          if (done.action === "quarantine") pruneQuarantinedAncestors(options.home, done.entry.originalPath);
+        }
         const touched = new Set(appliedQuarantine.map((op) => op.entry.rootId));
         for (const spec of registry().specs) {
           if (spec.reads.some((id) => touched.has(id)) && !options.homes.inactiveAgents?.includes(spec.id) && !missing.has(spec.id) && !report.effects.includes(reloadLine(spec))) report.effects.push(reloadLine(spec));

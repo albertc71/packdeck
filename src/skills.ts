@@ -260,7 +260,10 @@ export function isDeletedSkill(skill: SkillRecord, error: unknown): boolean {
 // folder starts from the old place, even where a file is found from the new one, and a path into an old place leads into
 // the folder that was there. The answer can itself be a link, or missing or closed, so that reading it says why.
 export function linksBefore(switchedOff: readonly QuarantineEntry[]): (file: string) => string {
-  const folders = switchedOff.map((entry) => ({ before: path.resolve(entry.originalPath), now: path.resolve(entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath), linked: entry.isSymlink }));
+  // Longest original path first so a link targeting a nested skill maps to that skill rather than its outer folder.
+  const folders = switchedOff
+    .map((entry) => ({ before: path.resolve(entry.originalPath), now: path.resolve(entry.isSymlink && entry.symlinkTarget ? entry.symlinkTarget : entry.quarantinePath), linked: entry.isSymlink }))
+    .sort((a, b) => b.before.length - a.before.length);
   const inside = (place: string, folder: string) => place.startsWith(folder + path.sep);
   const movedWith = (place: string) => folders.find((folder) => !folder.linked && inside(place, folder.now));
   return (file) => {
