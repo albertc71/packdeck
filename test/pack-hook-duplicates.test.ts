@@ -716,10 +716,12 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
 // Intent: beside Antigravity's settings the list, packdeck dedupe omissions and generated Antigravity hooks.json
 // compare a pack's hook by Antigravity's own tool names, as packdeck dedupe does with a copy installed there, and on
 // SessionStart and Stop without a matcher, since Packdeck writes Antigravity none there. Rule: on each of
-// Antigravity's four events, a settings hook there is the pack's hook (leaving it out of generated hooks.json and
-// listing it as an Antigravity omission in packdeck dedupe) exactly when its matcher is the one Packdeck writes for
-// Antigravity, never when Packdeck leaves the hook out for Antigravity. The settings are given the matchers in that
-// copy, not ones a table here repeats.
+// Antigravity's four events, a settings hook there that runs the same plain words as a hook in a pack's hooks.json is
+// that hook (leaving it out of generated hooks.json and listing it as an Antigravity omission in packdeck dedupe)
+// exactly when it has the matcher Packdeck writes for Antigravity, and never when Packdeck has no Antigravity name for
+// the pack's matcher. Hooks left out for Antigravity for words that need quoting, or declared in front matter, are not
+// covered here: the list marks those beside the same settings hook, while packdeck dedupe has nothing to omit. The
+// settings are given the matchers in that copy, not ones a table here repeats.
 for (const event of ["PreToolUse", "PostToolUse", "SessionStart", "Stop"]) test(`bounded check: a hook in Antigravity's settings matches a pack's ${event} hook in the list, lists it as an Antigravity omission in packdeck dedupe and leaves it out of generated hooks.json exactly when it has the matcher Packdeck writes for Antigravity (every one or two of 10 tools, both ways to name every tool, a session source, 3 ways to write the settings, with and without a copy in Antigravity)`, (t) => {
   const { homes, plugin, panel, add, allowAll, profileOn } = open(t);
   // Packdeck knows no Antigravity name for the last one, so it writes Antigravity no hook that names it.
@@ -745,6 +747,7 @@ for (const event of ["PreToolUse", "PostToolUse", "SessionStart", "Stop"]) test(
   const wordsOf = (keep: (matcher: string) => boolean) => matchers.flatMap((matcher, index) => (keep(matcher) ? [`hook${index}`] : [])).sort();
   assert.deepEqual([...written.keys()].sort(), wordsOf(known));
   const onTools = event === "PreToolUse" || event === "PostToolUse";
+  assert.deepEqual([...new Set([...written.values()].map(({ bare }) => bare === true))], [!onTools]);
   const settingsWith = (formOf: (matcher: string, index: number) => Form) => JSON.stringify({ hooks: { [event]: matchers.map((own, index) => {
     const { matcher, bare } = formOf(own, index), hook = { type: "command", command: `echo hook${index}` };
     return bare ? hook : { ...(matcher ? { matcher } : {}), hooks: [hook] };
@@ -752,7 +755,9 @@ for (const event of ["PreToolUse", "PostToolUse", "SessionStart", "Stop"]) test(
   const layouts: [string, (matcher: string, index: number) => Form, string[]][] = [
     ["as Packdeck writes Antigravity's hooks", (_, index) => written.get(`hook${index}`) ?? { bare: !onTools }, wordsOf(known)],
     ["with Claude Code's matchers", (matcher) => ({ matcher }), wordsOf(everyTool)],
-    ["with no matcher", () => ({ bare: !onTools }), wordsOf(onTools ? everyTool : known)],
+    onTools
+      ? ["with no matcher", () => ({}), wordsOf(everyTool)]
+      : ["with Antigravity's tool names", (matcher) => ({ matcher: antigravityMatcher(matcher) ?? matcher }), wordsOf(everyTool)],
   ];
   const marks = (kind: "installed" | "library") => panel["packdeck.hooks.list"]({ sourceKind: kind }).map(({ command, duplicateStatus: { status, harnesses } }) => `${word(command!)} ${[status, ...(harnesses ?? [])].join(" ")}`).sort();
   let checked = 0;
