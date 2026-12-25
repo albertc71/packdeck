@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { applyAfterMove, editGrokSubagentToggle, type ApplyOptions } from "./apply.ts";
-import { closedBy } from "./closed-folders.ts";
+import { folderEntries, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
   readGrokCompatState,
@@ -16,7 +16,7 @@ import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
-import { isGone, type DiscoverOptions } from "./skills.ts";
+import type { DiscoverOptions } from "./skills.ts";
 import { loadEntityQuarantine, loadPacks, loadState, packageRunnersAllowed, PackdeckError } from "./store.ts";
 import { readTomlTopLevel, tomlTableHeaders } from "./toml-edit.ts";
 import type {
@@ -146,17 +146,6 @@ function scanAgentDir(
     unopened?: DiscoverOptions["unopened"];
   },
 ): void {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch (error) {
-    if (!isGone(error)) opts.unopened?.(dir, error as NodeJS.ErrnoException);
-    return;
-  }
-  // A folder without search permission can still be listed, but nothing in it can be read.
-  const closed = opts.unopened && closedBy(dir);
-  if (closed) return opts.unopened!(dir, closed);
-
   const pushEntry = (
     sourceFile: string,
     quarantineTarget: string,
@@ -246,16 +235,11 @@ function scanAgentDir(
     });
   };
 
-  for (const entry of entries) {
+  for (const entry of folderEntries(dir, opts.unopened)) {
     if (SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
-    // Every folder is asked, also one this list leaves out, because the duplicate check looks for an agent.md in it. A link
-    // that cannot be followed is named as a folder unless its name is a subagent file's; one that only leads back to itself
-    // holds nothing.
-    if (opts.unopened && (entry.isDirectory() || (entry.isSymbolicLink() && !/\.(?:md|toml)$/i.test(entry.name)))) {
-      const error = closedBy(full);
-      if (error && error.code !== "ELOOP") opts.unopened(full, error);
-    }
+    // Every folder is asked, also one this list leaves out, because the duplicate check looks for an agent.md in it.
+    reportClosedEntry(dir, entry, /\.(?:md|toml)$/i, opts.unopened);
     if (entry.name.startsWith(".")) continue;
     let stat: fs.Stats;
     try {
