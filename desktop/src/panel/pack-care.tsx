@@ -9,7 +9,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 
 import { agentName } from "../../../src/harness-registry"
 import { ContentsSummary } from "./contents-summary"
-import { MENU, MENU_ITEM, MEDIUM, Refusal, Sheet, SheetEnd, SMALL, useMenuFocus } from "./home-parts"
+import { MENU, MENU_ITEM, MEDIUM, Refusal, Sheet, SheetEnd, SMALL } from "./home-parts"
 import { isUpdatablePack } from "./hub-shared"
 import { TYPES, type LibraryKind } from "./library-model"
 import { count, grokOnly, installedPackInfo, isWholePackMember, packName, packSwitchState, packTitle, request, type Pack, type Profile } from "./model"
@@ -46,7 +46,6 @@ const UPDATES_OFF = "Pack updates are off by default. Settings has the switch."
 
 export function PackHeading({ packId, size, kind }: { packId: string; size: number; kind: LibraryKind }) {
   const { profiles, packFor } = usePanel()
-  const menu = useMenuFocus()
   const pack = packFor(packId)
   const care = usePackCare(pack)
   const info = pack ? installedPackInfo(pack) : null
@@ -73,9 +72,9 @@ export function PackHeading({ packId, size, kind }: { packId: string; size: numb
       {pack && care ? (
         <>
           {care.updatable || care.remove || joining.length ? (
-            <DropdownMenu onOpenChange={menu.onOpenChange}>
-              <DropdownMenuTrigger ref={menu.trigger} render={<Button variant="ghost" size="icon" className="size-8 rounded-lg" aria-label={`More for ${care.title}`} title={`More for ${care.title}`} data-focus-key={`pack-menu:${packId}`} />}><EllipsisIcon /></DropdownMenuTrigger>
-              <DropdownMenuContent align="end" finalFocus={menu.finalFocus} className={MENU}>
+            <DropdownMenu>
+              <DropdownMenuTrigger render={<Button variant="ghost" size="icon" className="size-8 rounded-lg" aria-label={`More for ${care.title}`} title={`More for ${care.title}`} data-focus-key={`pack-menu:${packId}`} />}><EllipsisIcon /></DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className={MENU}>
                 {care.updatable ? <DropdownMenuItem className={MENU_ITEM} disabled={care.busy} title={care.updates ? undefined : UPDATES_OFF} onClick={care.update}>{care.updates ? "Update pack" : "Enable pack updates"}</DropdownMenuItem> : null}
                 {joining.map((profile) => care.holds(profile)
                   ? <DropdownMenuItem key={profile.name} disabled className={MENU_ITEM}><span className="truncate">{`All of it is in ${profile.name}`}</span></DropdownMenuItem>
