@@ -188,8 +188,8 @@ test("a skill no switch reaches is drawn as its agents load it in the list, unde
   await until("it is switched off", () => idle() && !fs.existsSync(path.join(dir, "shared", "release-notes")));
 });
 
-// Intent: a report that Disable for several skills stopped at one inside a linked folder and left the others on.
-test("Disable for a selection with a skill inside a linked folder switches the others off and names that one", async (t) => {
+// Intent: a report that Turn off for several skills stopped at one inside a linked folder and left the others on.
+test("Turn off for a selection with a skill inside a linked folder switches the others off and names that one", async (t) => {
   const { dir, doc, nav, button, until } = await setup(t, undefined, (dir) => {
     const at = (...parts: string[]) => path.join(dir, ...parts);
     skill(at("shared", "release-notes"), "Drafts release notes from merged pull requests");
@@ -204,7 +204,7 @@ test("Disable for a selection with a skill inside a linked folder switches the o
   const select = (name: string) => doc.querySelector<HTMLElement>(`[aria-label="Select ${name}"]`)!;
   await until("the skills are listed", () => select("changelog"));
   for (const name of ["changelog", "release-notes"]) select(name).click();
-  button("Disable").click();
+  button("Turn off").click();
   await until("release-notes is switched off", () => doc.querySelector("#app[aria-busy=false]") && !fs.existsSync(path.join(dir, "shared", "release-notes")));
   assert.ok(fs.existsSync(path.join(dir, "shared", "team", "changelog", "SKILL.md")));
   const said = doc.querySelector("#messages")!.textContent!;
