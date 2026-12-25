@@ -227,7 +227,7 @@ export function onePerPlace<T extends UnreadConfig>(configs: readonly T[]): T[] 
 // What one unread file or folder of a pack keeps out of a list, and why, narrowed to the kinds that list shows.
 export function unreadPackFileReason({ file, is, kinds, name, code, unlisted }: UnreadPackFile, wanted: readonly PartKind[] = kinds): string {
   const shown = kinds.filter((kind) => wanted.includes(kind));
-  if (unlisted) return `any ${plurals(shown)} in ${file} cannot be shown; Packdeck could not list ${file} (${code})`;
+  if (unlisted) return `any ${plurals(shown)} in the folder ${file} cannot be shown; Packdeck could not list it (${code})`;
   const lost = is === "part" ? `the ${PART_WORDS[kinds[0]]} ${name}` : lostWith({ place: file, is, kinds: shown });
   return `${lost} cannot be shown; Packdeck ${couldNotRead({ place: file, error: code })}`;
 }
