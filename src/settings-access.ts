@@ -34,12 +34,17 @@ export function assertPlainWritableSettingsTarget(file: string, stat: fs.Stats |
 }
 
 export function sameParentDirectory(parent: string, before: fs.BigIntStats | undefined, parentRealBefore: string | undefined): boolean {
-  const now = fs.lstatSync(parent, { bigint: true, throwIfNoEntry: false });
-  if (!before || !now?.isDirectory()) return false;
-  if (before.ino !== 0n) return now.dev === before.dev && now.ino === before.ino;
-  if (!parentRealBefore) return false;
-  const real = fs.realpathSync.native(parent);
-  return process.platform === "win32" ? real.toLowerCase() === parentRealBefore.toLowerCase() : real === parentRealBefore;
+  const now = fs.statSync(parent, { bigint: true, throwIfNoEntry: false });
+  if (!before || !now?.isDirectory() || !parentRealBefore) return false;
+  let real: string;
+  try {
+    real = fs.realpathSync.native(parent);
+  } catch {
+    return false;
+  }
+  const sameReal = process.platform === "win32" ? real.toLowerCase() === parentRealBefore.toLowerCase() : real === parentRealBefore;
+  if (!sameReal) return false;
+  return before.ino === 0n || (now.dev === before.dev && now.ino === before.ino);
 }
 
 export function assertOwnedTemp(
@@ -391,7 +396,7 @@ export function createPrivateOwnedFile(
   checkFolder?: () => void,
 ): OwnedFileHandle {
   const parent = path.dirname(targetPath);
-  const parentStat = fs.lstatSync(parent, { bigint: true });
+  const parentStat = fs.statSync(parent, { bigint: true });
   const parentReal = fs.realpathSync.native(parent);
   const fd = fs.openSync(targetPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0), 0o600);
   let identity: fs.BigIntStats | undefined;

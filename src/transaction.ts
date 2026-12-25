@@ -285,7 +285,7 @@ function preparedWrite(file: string, contents: string | Buffer, checkFolder?: ()
       checkWriteRoute(file);
       preparePluginCopy(temporary, [heldFile(contents)]);
     }
-    dirBefore = fs.lstatSync(parent, { bigint: true });
+    dirBefore = fs.statSync(parent, { bigint: true });
     parentRealBefore = fs.realpathSync.native(parent);
     const prior = checked || mode === undefined ? fs.lstatSync(file, { throwIfNoEntry: false }) : undefined;
     if (checked && prior && !prior.isFile()) throw new Error(`${file} is not a plain settings or library file`);
