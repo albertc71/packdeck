@@ -779,8 +779,7 @@ function inspectChangeSet(
   for (const profile of profiles) for (const { packId } of profile.members) affectedPacks.add(packId);
   const packs = [...affectedPacks].sort().filter((id) => library.packs.some((pack) => pack.id === id))
     .map((id) => ({ id, stamp: library.packStamp(id, set.operations.some((op) => op.op === "remove" && op.id === `pack:${id}`)), yeses: library.approved.get(id) ?? [] }));
-  // Only the kept names this set frees by ending a whole-folder hold; unrelated holds stay untouched on disk.
-  const kept = library.heldNames.filter((entry) => !heldNames.includes(entry));
+  const kept = library.heldNames.filter((entry) => profiles.some((profile) => profile.name === entry.profile));
   const outcome = refusals.length || !written ? undefined : library.profileOutcome(written.homes, written.profiles, written.packs);
   const bound: Bound = {
     operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []),

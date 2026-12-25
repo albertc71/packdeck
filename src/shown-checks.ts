@@ -193,7 +193,6 @@ function changesBetween(was: Bound, now: Bound): string[] {
     ...now.agents.flatMap((agent, index) => (same(was.agents[index], agent) ? [] : [`the settings, folders or skills of ${agent.record.name} changed`])),
     ...now.drafts.flatMap(({ id, stamp }) => (was.drafts.some((item) => item.id === id && item.stamp === stamp) ? [] : [`the import draft ${id} changed`])),
     ...(same(was.restores, now.restores) ? [] : ["the quarantined skills that would go back changed"]),
-    ...(same(was.kept, now.kept) ? [] : ["the kept skill names that would be freed changed"]),
   ];
   return changes.length ? changes : comings(was.steps, now.steps, (step) => `it would now: ${step}`, () => "").filter(Boolean);
 }
