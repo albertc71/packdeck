@@ -9,7 +9,6 @@ import { canonicalSkillIdentity, type DedupeWarning } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
-import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const skillText = (name: string, description = `Handles ${name} tasks`) =>
@@ -35,30 +34,30 @@ function prepareHomes(t: TestContext, prefix: string) {
   return { root, homes, engine };
 }
 
-// Reopens closed directories or files before scratch teardown removes them.
+// Creates a symlink in the given failure state, locks any unreadable target, and returns a cleanup callback to reopen
+// it before scratch teardown removes the folder.
 function plantLink(
   root: string,
   linkPath: string,
   state: FailureState,
   kind: "file" | "dir",
   content = "target content\n",
-): { expectedReal?: string; cleanup: () => void } {
+): () => void {
   fs.mkdirSync(path.dirname(linkPath), { recursive: true });
   fs.rmSync(linkPath, { recursive: true, force: true });
-  const linkType = kind === "dir" ? (process.platform === "win32" ? "junction" : "dir") : "file";
   if (state === "gone-missing") {
-    fs.symlinkSync(path.join(root, "never-existed", path.basename(linkPath)), linkPath, linkType);
-    return { cleanup: () => {} };
+    fs.symlinkSync(path.join(root, "never-existed", path.basename(linkPath)), linkPath, kind);
+    return () => {};
   }
   if (state === "gone-notdir") {
     const plain = path.join(root, "plain-not-a-dir");
     if (!fs.existsSync(plain)) fs.writeFileSync(plain, "plain file\n");
-    fs.symlinkSync(path.join(plain, path.basename(linkPath)), linkPath, linkType);
-    return { cleanup: () => {} };
+    fs.symlinkSync(path.join(plain, path.basename(linkPath)), linkPath, kind);
+    return () => {};
   }
   if (state === "loop") {
-    fs.symlinkSync(path.basename(linkPath), linkPath, linkType);
-    return { cleanup: () => {} };
+    fs.symlinkSync(path.basename(linkPath), linkPath, kind);
+    return () => {};
   }
   if (state === "closed-folder") {
     const vault = path.join(root, "vault", `${path.basename(path.dirname(linkPath))}-${path.basename(linkPath)}`);
@@ -70,9 +69,8 @@ function plantLink(
       fs.mkdirSync(vault, { recursive: true });
       fs.writeFileSync(target, content);
     }
-    fs.symlinkSync(target, linkPath, linkType);
-    const reopen = denyRead(vault);
-    return { cleanup: reopen };
+    fs.symlinkSync(target, linkPath, kind);
+    return denyRead(vault);
   }
   // locked-file: readable parent folder, unreadable target file itself.
   const openDir = path.join(root, "open-targets");
@@ -80,8 +78,7 @@ function plantLink(
   const target = path.join(openDir, `${path.basename(path.dirname(linkPath))}-${path.basename(linkPath)}`);
   fs.writeFileSync(target, content);
   fs.symlinkSync(target, linkPath, "file");
-  const reopen = denyRead(target);
-  return { expectedReal: fs.realpathSync(target), cleanup: reopen };
+  return denyRead(target);
 }
 
 function assertWarningsForState(
@@ -89,15 +86,10 @@ function assertWarningsForState(
   linkPath: string,
   state: FailureState,
   label: string,
-  options?: { expectedReal?: string; expectedCount?: number; jsonReadFallback?: boolean },
 ): void {
   const gone = state === "gone-missing" || state === "gone-notdir";
-  const matched = warnings.filter(
-    (w) => w.path === linkPath || (options?.expectedReal !== undefined && w.path === options.expectedReal),
-  );
-  assert.equal(matched.length, options?.expectedCount ?? 1, `${label}: unexpected warning count for ${linkPath}, got ${JSON.stringify(warnings)}`);
-  const keys = matched.map((w) => `${w.code}\0${w.path}\0${w.message}`);
-  assert.equal(new Set(keys).size, keys.length, `${label}: duplicate warning in ${JSON.stringify(matched)}`);
+  const matched = warnings.filter((w) => w.path === linkPath);
+  assert.equal(matched.length, 1, `${label}: expected 1 warning for ${linkPath}, got ${JSON.stringify(warnings)}`);
 
   if (gone) {
     assert.deepEqual(
@@ -113,15 +105,11 @@ function assertWarningsForState(
     [],
     `${label}: unreadable link was called broken: ${JSON.stringify(warnings)}`,
   );
-  for (const warning of matched) {
-    assert.equal(warning.code, "unreadable-path", `${label}: ${JSON.stringify(warning)}`);
-    if (state === "loop") {
-      assert.equal(warning.message, `${linkPath} could not be read (ELOOP)`, label);
-    } else if (options?.jsonReadFallback && state === "locked-file") {
-      assert.match(warning.message, /EACCES|EPERM/, label);
-    } else {
-      assert.match(warning.message, / could not be read \((?:EACCES|EPERM)\)$/, `${label}: ${warning.message}`);
-    }
+  assert.equal(matched[0].code, "unreadable-path", `${label}: ${JSON.stringify(matched[0])}`);
+  if (state === "loop") {
+    assert.equal(matched[0].message, `${linkPath} could not be read (ELOOP)`, label);
+  } else {
+    assert.match(matched[0].message, new RegExp(`^${linkPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} could not be read \\((?:EACCES|EPERM)\\)$`), `${label}: ${matched[0].message}`);
   }
 }
 
@@ -130,17 +118,10 @@ function assertSwitchNoticesForState(
   linkPath: string,
   state: FailureState,
   label: string,
-  expectedReal?: string,
-  expectedCount = 1,
 ): void {
   const gone = state === "gone-missing" || state === "gone-notdir";
-  const dedupeLines = effects.filter(
-    (line) =>
-      line.startsWith("Dedupe warning: ") &&
-      (line.includes(linkPath) || (expectedReal !== undefined && line.includes(expectedReal))),
-  );
-  assert.equal(dedupeLines.length, expectedCount, `${label}: unexpected Dedupe warnings for ${linkPath}:\n${effects.join("\n")}`);
-  assert.equal(new Set(dedupeLines).size, dedupeLines.length, `${label}: duplicate switch notice:\n${dedupeLines.join("\n")}`);
+  const dedupeLines = effects.filter((line) => line.startsWith("Dedupe warning: ") && line.includes(linkPath));
+  assert.equal(dedupeLines.length, 1, `${label}: expected 1 Dedupe warning for ${linkPath}:\n${effects.join("\n")}`);
   if (gone) {
     assert.deepEqual(dedupeLines, [`Dedupe warning: ${linkPath} is a broken symbolic link`], label);
     return;
@@ -150,23 +131,22 @@ function assertSwitchNoticesForState(
     [],
     `${label}: switch called unreadable link broken:\n${effects.join("\n")}`,
   );
-  for (const line of dedupeLines) {
-    if (state === "loop") assert.equal(line, `Dedupe warning: ${linkPath} could not be read (ELOOP)`, label);
-    else assert.match(line, /^Dedupe warning: .+ could not be read \((?:EACCES|EPERM)\)$/, `${label}: ${line}`);
+  if (state === "loop") {
+    assert.equal(dedupeLines[0], `Dedupe warning: ${linkPath} could not be read (ELOOP)`, label);
+  } else {
+    assert.match(dedupeLines[0], new RegExp(`^Dedupe warning: ${linkPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} could not be read \\((?:EACCES|EPERM)\\)$`), `${label}: ${dedupeLines[0]}`);
   }
 }
 
-// Bounded check of one rule on the real engine and deduplication scanner: across every link place (installed skill
-// SKILL.md, companion file and subfolder, library pack SKILL.md and companion file, moved skill relative SKILL.md,
-// linked skill folder, root-level SKILL.md, linked skill root, linked subagent file and folder, linked hooks.json,
-// linked Grok config.toml, and direct canonicalSkillIdentity root) and every link failure state (missing target ENOENT,
-// target under plain file ENOTDIR, target in closed folder EACCES, unreadable target file EACCES, and symlink loop
-// ELOOP), every dedupe and switch notice names an unreadable link as could not be read with its error code, emits no
-// duplicate warning, and calls a link broken only when its target is gone.
+// Bounded check of one rule on the real engine and deduplication scanner across 65 link-place and failure-state pairs:
+// 5 profile-held skill file places (installed SKILL.md and companion file, library pack SKILL.md and companion file,
+// and switched-off/moved SKILL.md) checked on both dedupe and profile switch; 8 places (installed companion subfolder,
+// linked skill folder, root-level SKILL.md, linked skill root, linked subagent file and directory, linked hooks.json,
+// and linked Grok config.toml) checked on dedupe; and 1 place (direct linked skill folder root) checked on
+// canonicalSkillIdentity. Across missing target (ENOENT), target under plain file (ENOTDIR), target in closed folder
+// (EACCES), unreadable target file (EACCES), and symlink loop (ELOOP), every unreadable link emits one unreadable-path
+// notice on the link path with its error code, and only gone targets emit broken-symlink.
 test("across every link place and failure state, only a link whose target is gone is called broken and every unreadable link says could not be read with its error code", { skip: readsEverything || (process.platform === "win32" && "POSIX folder permissions and file symlinks") }, (t) => {
-  const probe = scratchFolder(t, "packdeck-link-probe-");
-  if (!canLinkFiles(t, probe)) return t.skip("this account cannot make file links");
-
   const fileStates: FailureState[] = ["gone-missing", "gone-notdir", "closed-folder", "locked-file", "loop"];
   const dirStates: FailureState[] = ["gone-missing", "gone-notdir", "closed-folder", "loop"];
   let casesChecked = 0;
@@ -183,13 +163,11 @@ test("across every link place and failure state, only a link whose target is gon
     engine.addToProfile("Daily", "installed:copilot", "triage");
     engine.on("Daily");
 
-    const { expectedReal, cleanup } = plantLink(root, linkPath, state, "file", skillText("triage"));
+    const cleanup = plantLink(root, linkPath, state, "file", skillText("triage"));
     try {
       const label = `installed-skill-md:${state}`;
-      // Locked target files warn once on the link path during root scan and once on the resolved target during profile hashing.
-      const expectedCount = state === "locked-file" ? 2 : 1;
-      assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`, { expectedReal, expectedCount });
-      assertSwitchNoticesForState(engine.on("Empty").effects, linkPath, state, `${label} switch`, expectedReal, expectedCount);
+      assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
+      assertSwitchNoticesForState(engine.on("Empty").effects, linkPath, state, `${label} switch`);
       casesChecked += 1;
     } finally {
       cleanup();
@@ -208,11 +186,11 @@ test("across every link place and failure state, only a link whose target is gon
     engine.on("Daily");
 
     const linkPath = path.join(skillDir, "notes.md");
-    const { expectedReal, cleanup } = plantLink(root, linkPath, state, "file", "Companion notes.\n");
+    const cleanup = plantLink(root, linkPath, state, "file", "Companion notes.\n");
     try {
       const label = `installed-companion-file:${state}`;
-      assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`, { expectedReal });
-      assertSwitchNoticesForState(engine.on("Empty").effects, linkPath, state, `${label} switch`, expectedReal);
+      assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
+      assertSwitchNoticesForState(engine.on("Empty").effects, linkPath, state, `${label} switch`);
       casesChecked += 1;
     } finally {
       cleanup();
@@ -225,7 +203,7 @@ test("across every link place and failure state, only a link whose target is gon
     fs.mkdirSync(skillDir, { recursive: true });
     fs.writeFileSync(path.join(skillDir, "SKILL.md"), skillText("helper"));
     const linkPath = path.join(skillDir, "refs");
-    const { cleanup } = plantLink(root, linkPath, state, "dir");
+    const cleanup = plantLink(root, linkPath, state, "dir");
     try {
       const label = `installed-companion-dir:${state}`;
       assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
@@ -248,11 +226,11 @@ test("across every link place and failure state, only a link whose target is gon
       engine.on("Daily");
 
       const linkPath = path.join(pack.skills[0].directory, targetFile);
-      const { expectedReal, cleanup } = plantLink(root, linkPath, state, "file", targetFile === "SKILL.md" ? skillText("triage") : "Pack notes.\n");
+      const cleanup = plantLink(root, linkPath, state, "file", targetFile === "SKILL.md" ? skillText("triage") : "Pack notes.\n");
       try {
         const label = `library-${targetFile}:${state}`;
-        assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`, { expectedReal });
-        assertSwitchNoticesForState(engine.on("Empty").effects, linkPath, state, `${label} switch`, expectedReal);
+        assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
+        assertSwitchNoticesForState(engine.on("Empty").effects, linkPath, state, `${label} switch`);
         casesChecked += 1;
       } finally {
         cleanup();
@@ -279,7 +257,6 @@ test("across every link place and failure state, only a link whose target is gon
     engine.toggleInstalledSkill({ packId: "installed:copilot", relativePath: "moved-skill", enabled: false });
 
     const movedLink = path.join(homes.packdeck, "disabled", "copilot", "moved-skill", "SKILL.md");
-    let expectedReal: string | undefined;
     let cleanup = () => {};
     if (state === "gone-missing") {
       fs.rmSync(target);
@@ -289,7 +266,6 @@ test("across every link place and failure state, only a link whose target is gon
     } else if (state === "closed-folder") {
       cleanup = denyRead(vault);
     } else if (state === "locked-file") {
-      expectedReal = fs.realpathSync(target);
       cleanup = denyRead(target);
     } else if (state === "loop") {
       fs.rmSync(movedLink);
@@ -297,8 +273,8 @@ test("across every link place and failure state, only a link whose target is gon
     }
     try {
       const label = `moved-skill-md:${state}`;
-      assertWarningsForState(engine.dedupe().warnings, movedLink, state, `${label} dedupe`, { expectedReal });
-      assertSwitchNoticesForState(engine.on("Empty").effects, movedLink, state, `${label} switch`, expectedReal);
+      assertWarningsForState(engine.dedupe().warnings, movedLink, state, `${label} dedupe`);
+      assertSwitchNoticesForState(engine.on("Empty").effects, movedLink, state, `${label} switch`);
       casesChecked += 1;
     } finally {
       cleanup();
@@ -308,7 +284,7 @@ test("across every link place and failure state, only a link whose target is gon
   for (const state of dirStates) {
     const { root, engine } = prepareHomes(t, `packdeck-lnk-root-entry-${state}-`);
     const linkPath = path.join(root, ".codex", "skills", "linked-skill");
-    const { cleanup } = plantLink(root, linkPath, state, "dir");
+    const cleanup = plantLink(root, linkPath, state, "dir");
     try {
       const label = `root-skill-folder:${state}`;
       assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
@@ -322,10 +298,10 @@ test("across every link place and failure state, only a link whose target is gon
   for (const state of fileStates) {
     const { root, engine } = prepareHomes(t, `packdeck-lnk-root-md-${state}-`);
     const linkPath = path.join(root, ".copilot", "skills", "SKILL.md");
-    const { expectedReal, cleanup } = plantLink(root, linkPath, state, "file", skillText("root-skill"));
+    const cleanup = plantLink(root, linkPath, state, "file", skillText("root-skill"));
     try {
       const label = `root-skill-md:${state}`;
-      assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`, { expectedReal });
+      assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
       casesChecked += 1;
     } finally {
       cleanup();
@@ -335,7 +311,7 @@ test("across every link place and failure state, only a link whose target is gon
   for (const state of dirStates) {
     const { root, engine } = prepareHomes(t, `packdeck-lnk-skill-root-${state}-`);
     const linkPath = path.join(root, ".copilot", "skills");
-    const { cleanup } = plantLink(root, linkPath, state, "dir");
+    const cleanup = plantLink(root, linkPath, state, "dir");
     try {
       const label = `skill-root:${state}`;
       assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
@@ -348,7 +324,7 @@ test("across every link place and failure state, only a link whose target is gon
   for (const state of fileStates) {
     const { root, engine } = prepareHomes(t, `packdeck-lnk-agent-file-${state}-`);
     const linkPath = path.join(root, ".cursor", "agents", "reviewer.md");
-    const { cleanup } = plantLink(root, linkPath, state, "file", "---\nname: reviewer\ndescription: Reviews diffs\n---\n");
+    const cleanup = plantLink(root, linkPath, state, "file", "---\nname: reviewer\ndescription: Reviews diffs\n---\n");
     try {
       const label = `agent-file:${state}`;
       assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
@@ -361,7 +337,7 @@ test("across every link place and failure state, only a link whose target is gon
   for (const state of dirStates) {
     const { root, engine } = prepareHomes(t, `packdeck-lnk-agent-dir-${state}-`);
     const linkPath = path.join(root, ".cursor", "agents");
-    const { cleanup } = plantLink(root, linkPath, state, "dir");
+    const cleanup = plantLink(root, linkPath, state, "dir");
     try {
       const label = `agent-dir:${state}`;
       assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
@@ -374,10 +350,10 @@ test("across every link place and failure state, only a link whose target is gon
   for (const state of fileStates) {
     const { root, engine } = prepareHomes(t, `packdeck-lnk-hooks-${state}-`);
     const linkPath = path.join(root, ".codex", "hooks.json");
-    const { cleanup } = plantLink(root, linkPath, state, "file", '{"hooks":{}}\n');
+    const cleanup = plantLink(root, linkPath, state, "file", '{"hooks":{}}\n');
     try {
       const label = `hooks-json:${state}`;
-      assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`, { jsonReadFallback: true });
+      assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
       casesChecked += 1;
     } finally {
       cleanup();
@@ -387,7 +363,7 @@ test("across every link place and failure state, only a link whose target is gon
   for (const state of fileStates) {
     const { root, engine } = prepareHomes(t, `packdeck-lnk-grok-${state}-`);
     const linkPath = path.join(root, ".grok", "config.toml");
-    const { cleanup } = plantLink(root, linkPath, state, "file", "[plugins]\nenabled = []\n");
+    const cleanup = plantLink(root, linkPath, state, "file", "[plugins]\nenabled = []\n");
     try {
       const label = `grok-config:${state}`;
       assertWarningsForState(engine.dedupe().warnings, linkPath, state, `${label} dedupe`);
@@ -400,7 +376,7 @@ test("across every link place and failure state, only a link whose target is gon
   for (const state of dirStates) {
     const root = scratchFolder(t, `packdeck-lnk-canon-root-${state}-`);
     const linkPath = path.join(root, "linked-skill");
-    const { cleanup } = plantLink(root, linkPath, state, "dir");
+    const cleanup = plantLink(root, linkPath, state, "dir");
     try {
       const warnings: DedupeWarning[] = [];
       assert.equal(canonicalSkillIdentity(linkPath, warnings), null, `direct-skill-root:${state}`);
@@ -419,7 +395,6 @@ test("across every link place and failure state, only a link whose target is gon
 // opens again.
 test("a Copilot skill linking into closed ~/.claude gets one unreadable notice with EACCES and never a broken symbolic link notice across switches", { skip: readsEverything || (process.platform === "win32" && "POSIX folder permissions and file symlinks") }, (t) => {
   const { root, homes, engine } = prepareHomes(t, "packdeck-closed-claude-link-");
-  if (!canLinkFiles(t, root)) return t.skip("this account cannot make file links");
 
   const claudeTriage = path.join(homes.claude, "skills", "triage");
   fs.mkdirSync(claudeTriage, { recursive: true });
@@ -496,7 +471,6 @@ test("a Copilot skill linking into closed ~/.claude gets one unreadable notice w
 // symlink-cycle.
 test("a published plugin skill linking into a closed folder reports unreadable-path with EACCES and ancestor directory cycles stay symlink-cycle", { skip: readsEverything || (process.platform === "win32" && "POSIX folder permissions and file symlinks") }, (t) => {
   const { root, homes, engine } = prepareHomes(t, "packdeck-pub-link-");
-  if (!canLinkFiles(t, root)) return t.skip("this account cannot make file links");
 
   const sourcePack = path.join(root, "team-pack");
   fs.mkdirSync(path.join(sourcePack, "skills", "triage"), { recursive: true });
