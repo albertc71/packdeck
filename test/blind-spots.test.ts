@@ -142,14 +142,101 @@ test("descriptions are reported only past each agent's own cap, and an agent wit
 
   const audit = computeBlindSpots(homes, homes.packdeck);
 
+  // Codex omits descriptions by default (0.176.0+), so its 1,025-char description is not clipped until turned back on.
   assert.deepEqual(
     audit.clippedDescriptions.map(({ display, skill, chars, capChars }) => ({ display, skill, chars, capChars })),
+    [
+      { display: "Claude Code", skill: "review-on-request", chars: 1540, capChars: 1536 },
+      { display: "Claude Code", skill: "review-1537", chars: 1537, capChars: 1536 },
+    ],
+  );
+
+  writeFile(path.join(homes.codex, "config.toml"), "[features]\nomit_skill_descriptions = false\n");
+  const withDescriptions = computeBlindSpots(homes, homes.packdeck);
+  assert.deepEqual(
+    withDescriptions.clippedDescriptions.map(({ display, skill, chars, capChars }) => ({ display, skill, chars, capChars })),
     [
       { display: "Claude Code", skill: "review-on-request", chars: 1540, capChars: 1536 },
       { display: "Claude Code", skill: "review-1537", chars: 1537, capChars: 1536 },
       { display: "Codex", skill: "review-1025", chars: 1025, capChars: 1024 },
     ],
   );
+});
+
+// Intent: PACK-1050 — Codex 0.176.0+ omits skill descriptions from its initial list by default, showing only names and
+// locations unless [features] omit_skill_descriptions = false is set in Codex config.toml.
+test("Codex budgets names and locations by default, and adds descriptions when Codex settings turn them back on", (t) => {
+  const { homes } = makeFixture(t);
+  const prefix = "Review a pull request for regressions and check all changed tests. ".repeat(8);
+  const desc500 = `${prefix.slice(0, 499)}.`;
+  const desc1025 = `${prefix.repeat(3).slice(0, 1024)}.`;
+  const names: string[] = [];
+  for (let index = 0; index < 20; index++) {
+    const name = `check-${String(index).padStart(2, "0")}`;
+    names.push(name);
+    writeSkill(path.join(homes.agents, "skills", name), name, desc500);
+  }
+  names.push("review-1025");
+  writeSkill(path.join(homes.agents, "skills", "review-1025"), "review-1025", desc1025);
+
+  const expectedLocationTotal = names.reduce(
+    (sum, name) => sum + name.length + path.join(homes.agents, "skills", name, "SKILL.md").length,
+    0,
+  );
+  const expectedWithDescriptionsTotal = expectedLocationTotal + 20 * 500 + 1024;
+
+  // Default Codex: stays well under the 8,000-character fallback budget and reports no clipped descriptions.
+  const defaultFallback = computeBlindSpots(homes, homes.packdeck);
+  assert.equal(defaultFallback.clippedDescriptions.filter((item) => item.harness === "codex").length, 0);
+  assert.equal(defaultFallback.listingBudgets.filter((item) => item.harness === "codex").length, 0);
+
+  // Under a tight context window (10,000 tokens -> 2% = 200 tokens = 800 chars), Codex overflows from names + paths alone.
+  const tightDefault = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 10_000 });
+  const codexTight = tightDefault.listingBudgets.find((item) => item.harness === "codex");
+  assert.deepEqual(
+    codexTight && { totalChars: codexTight.totalChars, budgetChars: codexTight.budgetChars, overBy: codexTight.overBy, budgetBasis: codexTight.budgetBasis },
+    {
+      totalChars: expectedLocationTotal,
+      budgetChars: 800,
+      overBy: expectedLocationTotal - 800,
+      budgetBasis: "2% of a 10000-token window at about 4 characters per token; names and locations only",
+    },
+  );
+
+  // Enlarging a description changes nothing while Codex omits descriptions.
+  writeSkill(path.join(homes.agents, "skills", "review-1025"), "review-1025", "x".repeat(4000));
+  const afterLongerDesc = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 10_000 });
+  assert.equal(afterLongerDesc.listingBudgets.find((item) => item.harness === "codex")?.totalChars, expectedLocationTotal);
+  assert.equal(afterLongerDesc.clippedDescriptions.filter((item) => item.harness === "codex").length, 0);
+
+  // Turning descriptions back on in config.toml restores the 1,024-char cap and counts descriptions in the budget.
+  writeSkill(path.join(homes.agents, "skills", "review-1025"), "review-1025", desc1025);
+  writeFile(path.join(homes.codex, "config.toml"), "[features]\nomit_skill_descriptions = false\n");
+  const enabledFallback = computeBlindSpots(homes, homes.packdeck);
+  assert.deepEqual(
+    enabledFallback.clippedDescriptions.map(({ harness, skill, chars, capChars }) => ({ harness, skill, chars, capChars })),
+    [{ harness: "codex", skill: "review-1025", chars: 1025, capChars: 1024 }],
+  );
+  const codexEnabled = enabledFallback.listingBudgets.find((item) => item.harness === "codex");
+  assert.deepEqual(
+    codexEnabled && { totalChars: codexEnabled.totalChars, budgetChars: codexEnabled.budgetChars, overBy: codexEnabled.overBy, budgetBasis: codexEnabled.budgetBasis },
+    {
+      totalChars: expectedWithDescriptionsTotal,
+      budgetChars: 8000,
+      overBy: expectedWithDescriptionsTotal - 8000,
+      budgetBasis: "Codex fallback when the context window is unknown; descriptions enabled in Codex config.toml",
+    },
+  );
+});
+
+test("blind-spots warns instead of failing when Codex config.toml is not valid UTF-8", (t) => {
+  const { homes } = makeFixture(t);
+  writeSkill(path.join(homes.agents, "skills", "review"), "review", "x".repeat(1500));
+  fs.writeFileSync(path.join(homes.codex, "config.toml"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("\n[features]\nomit_skill_descriptions = false\n")]));
+
+  const audit = computeBlindSpots(homes, homes.packdeck);
+  assert.equal(audit.clippedDescriptions.length, 0);
+  assert.ok(audit.warnings.some((warning) => warning.path === path.join(homes.codex, "config.toml") && /not valid UTF-8/.test(warning.message)));
 });
 
 test("a SKILL.md longer than the read limit is still measured by its front matter", (t) => {

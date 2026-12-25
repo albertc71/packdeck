@@ -3,9 +3,10 @@ import path from "node:path";
 import { whileShowing } from "./closed-folders.ts";
 import { computeLoadout, entryTextFile, type AgentLoadout, type LoadoutEntry, type LoadoutWarning } from "./loadout.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
+import { readCodexSkillDescriptions } from "./harness-state.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { createMcpAuditContext, redactMcpArgs, redactMcpUrl, scanMcpServers, type McpAuditContext } from "./mcp.ts";
-import { packFilesRoot } from "./paths.ts";
+import { packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
 import { packageRunnersAllowed } from "./store.ts";
 import type { HarnessId, Homes, McpServerRecord } from "./types.ts";
@@ -183,46 +184,70 @@ function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillF
     .sort((a, b) => a.display.localeCompare(b.display) || a.rootId.localeCompare(b.rootId));
 }
 
-function findClipping(agents: AgentLoadout[], contextWindowTokens: number | undefined): { clipped: ClippedDescription[]; budgets: ListingBudget[] } {
+// The SKILL.md path Codex puts in its initial skill list for a skill. Profile skills load from Codex's plugin cache
+// rather than Packdeck's library or quarantine folders.
+function codexListedLocation(entry: Pick<LoadoutEntry, "scope" | "profileName" | "sourcePath" | "name">, homes: Pick<Homes, "codex">): string {
+  if (entry.scope === "profile" && entry.profileName) {
+    return path.join(homes.codex, "plugins", "cache", "packdeck", pluginSlug(entry.profileName), "codex-skills", skillLinkName(entry.name), "SKILL.md");
+  }
+  return path.join(entry.sourcePath, "SKILL.md");
+}
+
+function findClipping(
+  agents: AgentLoadout[],
+  homes: Homes,
+  contextWindowTokens: number | undefined,
+  codexShowsDescriptions: boolean,
+): { clipped: ClippedDescription[]; budgets: ListingBudget[] } {
   const clipped: ClippedDescription[] = [];
   const budgets: ListingBudget[] = [];
   for (const agent of agents) {
     const limits = SKILL_LISTING_LIMITS[agent.harness];
     if (!limits || !agent.folderFound || agent.paused) continue;
+    const omitDescriptions = agent.harness === "codex" && !codexShowsDescriptions;
     let total = 0;
     const sizes: Array<{ skill: string; chars: number }> = [];
     for (const entry of skillEntries(agent)) {
       if (!entry.activeOnSession) continue;
       const text = readHead(entryTextFile(entry), SKILL_MD_BYTES);
       if (text === null) continue;
-      const matter = readFrontMatter(text);
-      const disabled = matter.fields.get("disable-model-invocation");
-      if (agent.harness === "claude" && disabled && !disabled.text && disabled.value === "true") continue;
-      let description = frontMatterText(matter, "description") ?? "";
-      if (agent.harness === "claude") {
-        const whenToUse = frontMatterText(matter, "when_to_use");
-        if (whenToUse) description = [description, whenToUse].filter(Boolean).join(" ");
+      const locationChars = agent.harness === "codex" ? charLength(codexListedLocation(entry, homes)) : 0;
+      let descriptionChars = 0;
+      if (!omitDescriptions) {
+        const matter = readFrontMatter(text);
+        const disabled = matter.fields.get("disable-model-invocation");
+        if (agent.harness === "claude" && disabled && !disabled.text && disabled.value === "true") continue;
+        let description = frontMatterText(matter, "description") ?? "";
+        if (agent.harness === "claude") {
+          const whenToUse = frontMatterText(matter, "when_to_use");
+          if (whenToUse) description = [description, whenToUse].filter(Boolean).join(" ");
+        }
+        const chars = charLength(description);
+        if (chars > limits.perSkillChars) {
+          clipped.push({ harness: agent.harness, display: agent.display, skill: entry.name, source: entry.sourceLabel, chars, capChars: limits.perSkillChars, effect: "past the default per-skill cap" });
+        }
+        descriptionChars = Math.min(chars, limits.perSkillChars);
       }
-      const chars = charLength(description);
-      if (chars > limits.perSkillChars) {
-        clipped.push({ harness: agent.harness, display: agent.display, skill: entry.name, source: entry.sourceLabel, chars, capChars: limits.perSkillChars, effect: "past the default per-skill cap" });
-      }
-      const listed = Math.min(chars, limits.perSkillChars) + charLength(entry.name);
+      const listed = descriptionChars + charLength(entry.name) + locationChars;
       total += listed;
       sizes.push({ skill: entry.name, chars: listed });
     }
     const tokens = contextWindowTokens ?? (agent.harness === "claude" ? DEFAULT_CLAUDE_WINDOW_TOKENS : undefined);
     const budgetChars = tokens === undefined ? DEFAULT_CODEX_BUDGET_CHARS : Math.max(1, Math.floor(tokens / 100 * limits.budgetPercent)) * CHARS_PER_TOKEN;
     if (total > budgetChars) {
+      const baseBasis = tokens === undefined
+        ? "Codex fallback when the context window is unknown"
+        : `${limits.budgetPercent}% of ${contextWindowTokens === undefined ? "an assumed" : "a"} ${tokens}-token window at about ${CHARS_PER_TOKEN} characters per token`;
+      const codexDetail = agent.harness === "codex"
+        ? (omitDescriptions ? "; names and locations only" : "; descriptions enabled in Codex config.toml")
+        : "";
       budgets.push({
         harness: agent.harness,
         display: agent.display,
         totalChars: total,
         budgetChars,
         overBy: total - budgetChars,
-        budgetBasis: tokens === undefined
-          ? "Codex fallback when the context window is unknown"
-          : `${limits.budgetPercent}% of ${contextWindowTokens === undefined ? "an assumed" : "a"} ${tokens}-token window at about ${CHARS_PER_TOKEN} characters per token`,
+        budgetBasis: `${baseBasis}${codexDetail}`,
         largest: sizes.sort((a, b) => b.chars - a.chars || a.skill.localeCompare(b.skill)).slice(0, 5),
       });
     }
@@ -363,7 +388,14 @@ function audit(homes: Homes, home: string, options: BlindSpotOptions): BlindSpot
   const mcp = createMcpAuditContext(homes, home);
   const records = scanMcpServers(homes, home, mcp);
   const skippedFolders = findSkippedFolders(loadout.agents, homes);
-  const { clipped, budgets } = findClipping(loadout.agents, options.contextWindowTokens);
+  const codexAgent = loadout.agents.find((agent) => agent.harness === "codex");
+  const codexSetting = codexAgent && codexAgent.folderFound && !codexAgent.paused
+    ? readCodexSkillDescriptions(homes.codex)
+    : { showDescriptions: false };
+  const warnings = codexSetting.warning
+    ? [...loadout.warnings, { path: codexSetting.warning.path, scope: "user" as const, message: codexSetting.warning.message }]
+    : loadout.warnings;
+  const { clipped, budgets } = findClipping(loadout.agents, homes, options.contextWindowTokens, codexSetting.showDescriptions);
   const bundledSkills = findBundled(home, mcp);
   const competingServers = findCompeting(loadout.agents, records);
   return {
@@ -378,11 +410,11 @@ function audit(homes: Homes, home: string, options: BlindSpotOptions): BlindSpot
     competingServers,
     notes: [
       "Skills listed with a server ship in the same plugin. A server's live skill list (Claude Code 2.1.331+) is unknown: this audit never connects to or starts a server.",
-      "Claude Code and Codex use default limits here. Listing estimates count known names and description text, not paths, formatting, or settings overrides.",
+      "Claude Code and Codex use default limits here. Claude Code's listing estimate counts known names and descriptions, not formatting or settings overrides. Codex omits skill descriptions by default, so its estimate counts names and SKILL.md locations unless [features] omit_skill_descriptions = false is set in Codex config.toml; root path aliasing, formatting, and other custom settings can change the actual listing.",
       "Server overlap is inferred from recognized names and launch metadata, not advertised tools or connection status.",
       "A skill counts as skipped only when a detected agent neither reads its folder nor loads a skill of that name elsewhere.",
     ],
-    warnings: loadout.warnings,
+    warnings,
     summary: {
       skippedFolders: skippedFolders.length,
       clippedDescriptions: clipped.length,

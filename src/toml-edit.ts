@@ -709,24 +709,30 @@ export function readTomlTableBooleans(text: string, tablePath: readonly string[]
   const out: Record<string, boolean> = {};
   if (!text.trim() || tablePath.length === 0) return out;
   let current: string[] = [];
+  let inArrayTable = false;
   for (const statement of tomlStatements(text)) {
     if ("header" in statement) {
-      const inner = statement.header.replace(/^\[+|\]+$/g, "");
+      inArrayTable = statement.header.startsWith("[[");
+      if (inArrayTable) {
+        current = [];
+        continue;
+      }
+      const inner = statement.header.slice(1, -1);
       current = Array.from(inner.matchAll(headerKey), ([token]) => keyName(token) ?? token);
       continue;
     }
-    if (!statement.keys || statement.keys.length === 0) continue;
+    if (inArrayTable || !statement.keys || statement.keys.length === 0) continue;
     const full = [...current, ...statement.keys];
     if (full.length === tablePath.length + 1 && tablePath.every((part, i) => full[i] === part)) {
       const lineEnd = text.indexOf("\n", statement.valueStart);
       const rawLine = text.slice(statement.valueStart, lineEnd < 0 ? text.length : lineEnd);
       const val = stripTomlComment(rawLine).trim();
-      if (val === "true" || val === "false") out[full[tablePath.length]] = val === "true";
+      if (val === "true" || val === "false") setOwnProperty(out, full[tablePath.length], val === "true");
     } else if (full.length === tablePath.length && tablePath.every((part, i) => full[i] === part)) {
       const inline = sliceTomlBalanced(text, statement.valueStart, "{", "}");
       if (inline) {
         for (const [k, v] of parseTomlInlineTable(inline)) {
-          if (typeof v === "boolean") out[k] = v;
+          if (typeof v === "boolean") setOwnProperty(out, k, v);
         }
       }
     } else if (full.length < tablePath.length && full.every((part, i) => tablePath[i] === part)) {
@@ -735,7 +741,7 @@ export function readTomlTableBooleans(text: string, tablePath: readonly string[]
         let cursor: unknown = parseTomlScalar(inline);
         for (const seg of tablePath.slice(full.length)) {
           if (cursor && typeof cursor === "object" && !Array.isArray(cursor)) {
-            cursor = (cursor as Record<string, unknown>)[seg];
+            cursor = Object.hasOwn(cursor, seg) ? (cursor as Record<string, unknown>)[seg] : undefined;
           } else {
             cursor = undefined;
             break;
@@ -743,7 +749,7 @@ export function readTomlTableBooleans(text: string, tablePath: readonly string[]
         }
         if (cursor && typeof cursor === "object" && !Array.isArray(cursor)) {
           for (const [k, v] of Object.entries(cursor as Record<string, unknown>)) {
-            if (typeof v === "boolean") out[k] = v;
+            if (typeof v === "boolean") setOwnProperty(out, k, v);
           }
         }
       }
