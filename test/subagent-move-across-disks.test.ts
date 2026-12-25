@@ -10,9 +10,9 @@ import { setImmediate } from "node:timers/promises";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { loadEntityQuarantine } from "../src/store.ts";
-import { denyRead, readsEverything } from "./deny-read.ts";
+import { denyRead } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { afterPowerShell, type Asked, asOn, asOnWindows, changeTimes, clearBeside, forPowerShell, found, ignoresCase, isCopy, isHidden, lookAlikes, makesFile, onAnotherDisk, openAll, putAlike, stand, whenHidden, withChangeTime } from "./two-disks.ts";
+import { afterPowerShell, type Asked, asOn, asOnWindows, changeTimes, clearBeside, forPowerShell, found, ignoresCase, isCopy, isHidden, lookAlikes, makesFile, moveTest, onAnotherDisk, openAll, putAlike, stand, whenHidden, withChangeTime } from "./two-disks.ts";
 
 const windows = process.platform === "win32";
 const agentMd = "---\nname: planner\ndescription: Plans the next release from the merged pull requests\n---\n\nStart from templates/minor.md.\n";
@@ -34,9 +34,6 @@ const setTimes = (folder: string) => {
   const entries = ["", ...(fs.readdirSync(folder, { recursive: true }) as string[]).filter((file) => !fs.lstatSync(path.join(folder, file)).isSymbolicLink())].sort().reverse();
   entries.forEach((file, day) => fs.utimesSync(path.join(folder, file), new Date(2026, 2, 1 + day), new Date(2026, 2, 1 + day)));
 };
-// On macOS Packdeck cannot tell which entries are its own, so nothing moves between disks there. Refusing is tested below, and
-// tests of a move are only there where there is one.
-const moveTest = (process.platform === "darwin" ? () => {} : test) as typeof test;
 
 // Node undoes stand-ins in the order they were made, so of two for one call the first would stay for the next test.
 const calls = Object.fromEntries(Object.entries(fs).filter(([name]) => name.endsWith("Sync")));
@@ -153,7 +150,7 @@ for (const { way, on, antigravity } of [
   { way: "off", on: false, antigravity: ".gemini" },
   // Longer than Packdeck's own folder, so that the way back is the one that is too long.
   { way: "back on", on: true, antigravity: `${"a".repeat(120)}/.gemini` },
-]) moveTest(`whatever keeps a subagent from moving to another disk when it is switched ${way}, it is named, nothing of a copy stays and a later try works`, { skip: readsEverything }, (t) => {
+]) moveTest(`whatever keeps a subagent from moving to another disk when it is switched ${way}, it is named, nothing of a copy stays and a later try works`, (t) => {
   const { live, parked, recorded, turn } = setup(t, { antigravity });
   if (on) turn(false);
   const [from, to] = on ? [parked, live] : [live, parked];
@@ -455,7 +452,7 @@ const inClosed: Record<string, (closed: string, next: string) => string> = {
     return file;
   },
 };
-if (process.platform === "linux") for (const on of [false, true]) for (const name of ["planner", "reviewer"]) test(`what somebody adds or changes while Packdeck removes the copy of ${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} stays and is named`, { skip: readsEverything }, (t) => {
+if (process.platform === "linux") for (const on of [false, true]) for (const name of ["planner", "reviewer"]) moveTest(`what somebody adds or changes while Packdeck removes the copy of ${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} stays and is named`, (t) => {
   const { live, file, planner, turn, entries } = single(t), folder = name === "planner", switchTo = folder ? planner : turn, at = folder ? live : file;
   switchTo(false);
   const [{ quarantinePath: parked }] = entries();
@@ -509,7 +506,7 @@ if (process.platform === "linux") for (const on of [false, true]) for (const nam
 
 // Intent: the same, when somebody opens the closed folder while Packdeck writes in it: from then on they could put something in
 // the copy that Packdeck would take for its own.
-if (process.platform === "linux") for (const on of [false, true]) for (const name of ["planner", "reviewer"]) test(`a closed folder that somebody opens as Packdeck makes the copy of ${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} stays and is named, and a later try works`, { skip: readsEverything }, (t) => {
+if (process.platform === "linux") for (const on of [false, true]) for (const name of ["planner", "reviewer"]) moveTest(`a closed folder that somebody opens as Packdeck makes the copy of ${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} stays and is named, and a later try works`, (t) => {
   const { live, file, planner, turn, entries } = single(t), folder = name === "planner", switchTo = folder ? planner : turn, at = folder ? live : file;
   switchTo(false);
   const [{ quarantinePath: parked }] = entries();
@@ -621,7 +618,7 @@ for (const on of [false, true]) for (const system of systems) moveTest(`no entry
 // every step that makes, changes or removes something in the copy or beside its place, or goes into a folder for that, somebody
 // puts a folder that looks just like it in its place, or of the last one they can find on the way to it. What they put there
 // stays exactly as it is, also while Packdeck takes away a copy that a full disk stopped, and the subagent stays where it was.
-for (const on of [false, true]) for (const system of systems) for (const name of ["planner", "reviewer"]) for (const empty of [false, true]) moveTest(`${empty ? "an empty" : "a"} folder somebody puts where Packdeck is about to write the copy of a subagent${name === "planner" ? "" : " in a single file"} switched ${on ? "back on" : "off"}${system} stays as it is, and a later try works`, { skip: readsEverything }, (t) => {
+for (const on of [false, true]) for (const system of systems) for (const name of ["planner", "reviewer"]) for (const empty of [false, true]) moveTest(`${empty ? "an empty" : "a"} folder somebody puts where Packdeck is about to write the copy of a subagent${name === "planner" ? "" : " in a single file"} switched ${on ? "back on" : "off"}${system} stays as it is, and a later try works`, (t) => {
   const { live, file, planner, turn, entries } = single(t), folder = name === "planner", switchTo = folder ? planner : turn, at = folder ? live : file;
   onSystem(t, system, live);
   if (process.platform === "win32" && !folder) addStream(file, "Zone.Identifier");
@@ -667,7 +664,7 @@ for (const on of [false, true]) for (const system of systems) for (const name of
 
 // Intent: the same ruling, when somebody puts another folder in place of the one that Packdeck watches, just before it makes its
 // closed folder there, with a look-alike of that one. The system reports the making of the closed folder all the same.
-if (process.platform === "linux") for (const on of [false, true]) test(`a copy of a subagent switched ${on ? "back on" : "off"} that somebody put in another folder at the same place is not taken for the one Packdeck made`, (t) => {
+if (process.platform === "linux") for (const on of [false, true]) moveTest(`a copy of a subagent switched ${on ? "back on" : "off"} that somebody put in another folder at the same place is not taken for the one Packdeck made`, (t) => {
   const { live, parked, recorded, turn } = setup(t);
   if (on) turn(false);
   const [from, to] = on ? [parked, live] : [live, parked], original = stand(from), before = recorded(), { mkdirSync } = fs;
@@ -734,7 +731,7 @@ const droppedReports: { when: string; drop: (t: TestContext, closed: string) => 
     });
   } },
 ];
-if (process.platform === "linux") for (const on of [false, true]) for (const { when, drop } of droppedReports) test(`a subagent switched ${on ? "back on" : "off"} stays where it was when ${when}, and a later try works`, (t) => {
+if (process.platform === "linux") for (const on of [false, true]) for (const { when, drop } of droppedReports) moveTest(`a subagent switched ${on ? "back on" : "off"} stays where it was when ${when}, and a later try works`, (t) => {
   const { live, parked, recorded, turn } = setup(t);
   if (on) turn(false);
   const [from, to] = on ? [parked, live] : [live, parked];
@@ -772,7 +769,7 @@ for (const on of [false, true]) for (const system of systems) moveTest(`a subage
 
 // Intent: README.md, "with nothing lost", for the reports others wait for: the app watches these folders by itself, in
 // desktop/src/file-watcher.ts, and a switch that read its reports would leave the app with an old list.
-if (process.platform === "linux") test("a program that watches the folder of a subagent hears of its move to another disk and back", async (t) => {
+if (process.platform === "linux") moveTest("a program that watches the folder of a subagent hears of its move to another disk and back", async (t) => {
   const { live, parked, turn } = setup(t), heard: string[] = [];
   const watchers = [live, parked].map((file) => {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -810,7 +807,7 @@ const toBoth = (way: string, why: string, refuse: Refusal["refuse"]): Refusal[] 
 const refusals: Refusal[] = [
   ...toBoth("to a disk of an unknown kind", unknownWhy, (t, _, there) => unknownDisk(t, there)),
   { way: "off a disk of an unknown kind", on: false, refused: putBack, why: unknownWhy, refuse: (t, here) => unknownDisk(t, here) },
-  ...(windows || readsEverything ? [] : [
+  ...(windows ? [] : [
     ...toBoth("to a disk that keeps no access rights", "others could look into a closed folder there", (t, _, there) => withoutRights(t, there)),
     { way: "off a disk that keeps no access rights", on: false, refused: putBack, why: "others could look into a closed folder there", refuse: (t: TestContext, here: string) => withoutRights(t, here) },
     // Listing a folder is what a watch on it needs, and moving what is in it does not.
@@ -851,7 +848,7 @@ for (const name of ["planner", "reviewer"]) for (const { way, on, refused, why, 
 
 // Intent: the same, when it only shows as Packdeck tries out its closed folder that somebody changes something all the time where
 // the subagent is, so that Packdeck can no longer tell whether that folder is its own.
-if (process.platform === "linux") test("a subagent switched off from a folder where somebody starts to change something all the time stays where it was, what is left there is named and a later try works", (t) => {
+if (process.platform === "linux") moveTest("a subagent switched off from a folder where somebody starts to change something all the time stays where it was, what is left there is named and a later try works", (t) => {
   const { live, parked, recorded, turn } = setup(t), original = stand(live);
   let tried = "", stop = () => {};
   whenHidden(t, live, (made) => { if (!tried) { tried = made; stop = neverQuiet(t, path.dirname(live)); } });
@@ -1178,7 +1175,7 @@ for (const on of [false, true]) for (const { when, what, told, says } of unanswe
 // Intent: "names the subagent and what was in the way, leaves no partial copy behind, and a later try works", when a folder of
 // Windows that tells apart names that differ only in case, as one of Linux on that PC does, goes to one that does not. Only Linux
 // can stand in for the first.
-if (process.platform === "linux") for (const on of [false, true]) for (const what of ["folders", "files"]) test(`a subagent with two ${what} whose names differ only in case, switched ${on ? "back on" : "off"} on Windows, stays where it was, and a later try works`, (t) => {
+if (process.platform === "linux") for (const on of [false, true]) for (const what of ["folders", "files"]) moveTest(`a subagent with two ${what} whose names differ only in case, switched ${on ? "back on" : "off"} on Windows, stays where it was, and a later try works`, (t) => {
   const { homes, live, parked, recorded, turn } = setup(t);
   const tellApart = ignoresCase(t, on ? path.dirname(live) : homes.packdeck);
   onSystem(t, " on Windows", live);
@@ -1463,7 +1460,7 @@ moveTest("a subagent switched back on keeps the switched-off folder when the fol
 
 // Intent: "names the subagent and what was in the way". Packdeck names what it writes from the folder it is in, and the system then
 // names it so in its error.
-for (const on of [false, true]) for (const name of ["planner", "reviewer"]) moveTest(`${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} to a folder nobody may write in names that folder, and a later try works`, { skip: windows ? "POSIX access bits to close a folder for writing" : readsEverything }, (t) => {
+for (const on of [false, true]) for (const name of ["planner", "reviewer"]) moveTest(`${name === "planner" ? "a subagent" : "a subagent in a single file"} switched ${on ? "back on" : "off"} to a folder nobody may write in names that folder, and a later try works`, { skip: windows && "POSIX access bits to close a folder for writing" }, (t) => {
   const { live, file, planner, turn, entries } = single(t), switchTo = name === "planner" ? planner : turn, at = name === "planner" ? live : file, original = stand(at);
   switchTo(false);
   const [{ quarantinePath: parked }] = entries();
@@ -1485,7 +1482,7 @@ for (const on of [false, true]) for (const name of ["planner", "reviewer"]) move
   assert.deepEqual([stand(to), fs.existsSync(from)], [original, false]);
 });
 
-moveTest("a hidden copy of a subagent that cannot be removed again is named", { skip: windows ? "POSIX access bits to keep a folder from being emptied" : readsEverything }, (t) => {
+moveTest("a hidden copy of a subagent that cannot be removed again is named", { skip: windows && "POSIX access bits to keep a folder from being emptied" }, (t) => {
   const { live, parked, turn } = setup(t);
   t.mock.method(fs, "writeSync", () => {
     fs.chmodSync(path.dirname(parked), 0o555);
@@ -1596,7 +1593,7 @@ moveTest("a subagent in a single file moves to another disk and back with nothin
 
 // Intent: "leaves no partial copy behind, and a later try works" on a disk that gives a file no second name, by which Packdeck gives
 // a single file its place on Linux without replacing anything: nothing is ever written at the place itself.
-if (process.platform === "linux") for (const on of [false, true]) test(`a subagent in a single file switched ${on ? "back on" : "off"} to a disk without hard links stays where it was, nothing is left of the copy and a later try works`, (t) => {
+if (process.platform === "linux") for (const on of [false, true]) moveTest(`a subagent in a single file switched ${on ? "back on" : "off"} to a disk without hard links stays where it was, nothing is left of the copy and a later try works`, (t) => {
   const { file, turn, entries } = single(t), original = stand(file);
   turn(false);
   const [{ quarantinePath: parked }] = entries();

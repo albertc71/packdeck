@@ -12,11 +12,8 @@ import { defaultHomes } from "../src/paths.ts";
 import { loadQuarantine } from "../src/store.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
-import { asOnWindows, changeTimes, clearBeside, ignoresCase, isCopy, lookAlikes, onAnotherDisk, openAll, stand, whenHidden, withChangeTime } from "./two-disks.ts";
+import { asOnWindows, changeTimes, clearBeside, ignoresCase, isCopy, lookAlikes, moveTest, onAnotherDisk, openAll, stand, whenHidden, withChangeTime } from "./two-disks.ts";
 
-// On macOS Packdeck cannot tell which entries are its own, so nothing moves between disks there. The refusal is tested for a
-// subagent, and tests of a move are only there where there is one.
-const moveTest = (process.platform === "darwin" ? () => {} : test) as typeof test;
 // Packdeck protects its copy on Windows in another way than on Linux, so what goes by that is tried in both.
 const windows = process.platform === "win32", systems = windows ? [""] : ["", " on Windows"];
 
@@ -92,7 +89,7 @@ const obstacles: Record<string, Obstacle | undefined> = {
 for (const { packId, agents, readers } of [
   { packId: "installed:agents", agents: ["codex", "kimi", "opencode"], readers: "Kimi Code CLI and OpenCode" },
   { packId: "installed:cursor", agents: ["cursor"], readers: agentName("cursor") },
-] as const) moveTest(`whatever keeps two skills of ${packId} from moving to another disk, each stays on whole and is named, and every other switch goes through`, { skip: readsEverything }, (t) => {
+] as const) moveTest(`whatever keeps two skills of ${packId} from moving to another disk, each stays on whole and is named, and every other switch goes through`, (t) => {
   const { homes, engine, disabled, skill, skillRoot } = setup(t, ...agents);
   ignoresCase(t, disabled);
   const id = packId.slice("installed:".length);
@@ -342,7 +339,7 @@ for (const { disk, system, changed } of [...systems.map((system) => ({ disk: "",
 // Intent: the ruling that Packdeck protects replacements in its hidden copy, for the folder it is about to write in. Bounded check
 // of it on the real engine: right before every step that makes or changes something in the copy or beside its place, or goes into
 // a folder for that, somebody puts a folder that looks just like it in its place, which stays exactly as it is.
-for (const system of systems) moveTest(`a folder somebody puts where Packdeck is about to write the copy of a skill switched off${system} stays as it is, and a later try works`, { skip: readsEverything }, (t) => {
+for (const system of systems) moveTest(`a folder somebody puts where Packdeck is about to write the copy of a skill switched off${system} stays as it is, and a later try works`, (t) => {
   const { homes, engine, disabled, off, skill, skillRoot } = setup(t, "cursor");
   const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog"), beside = path.dirname(to);
   skill(from, "changelog");
@@ -415,7 +412,7 @@ for (const { what, systems, at, happen, says } of losses) for (const system of s
 
 // Intent: the same ruling, "refuse only moves Packdeck cannot verify", with "All off and other switches still go through, name
 // the skill they left on": here on a disk of a kind on which Packdeck cannot tell its own entries from others.
-if (process.platform === "linux") test("All off names each skill it leaves on because its copy could not be told from somebody else's, and a later one works", (t) => {
+if (process.platform === "linux") moveTest("All off names each skill it leaves on because its copy could not be told from somebody else's, and a later one works", (t) => {
   const { engine, disabled, skill, skillRoot } = setup(t, "cursor"), skills = skillRoot("cursor"), names = ["changelog", "release-notes"];
   for (const name of names) skill(path.join(skills, name), name);
   engine.scan();
@@ -431,7 +428,7 @@ if (process.platform === "linux") test("All off names each skill it leaves on be
 
 // Intent: the ruling that switching stays possible, "Keep switching with a verified move": a skill's folder is put back by an
 // ordinary copy, so one on a disk of an unknown kind can be switched off, and comes back whole.
-if (process.platform === "linux") test("a skill on a disk of an unknown kind is switched off and comes back whole", (t) => {
+if (process.platform === "linux") moveTest("a skill on a disk of an unknown kind is switched off and comes back whole", (t) => {
   const { homes, engine, disabled, skill, skillRoot } = setup(t, "cursor"), skills = skillRoot("cursor"), folder = path.join(skills, "changelog"), parked = path.join(disabled, "cursor", "changelog");
   skill(folder, "changelog");
   engine.scan();

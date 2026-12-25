@@ -4,10 +4,14 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
-import type { TestContext } from "node:test";
+import test, { type TestContext } from "node:test";
 
 // Ahead of any stand-in for another system.
 const windows = process.platform === "win32";
+
+// Packdeck moves nothing between disks where it cannot keep others out of its copy: on macOS, and for root on Linux, who can look
+// into any folder. That it refuses there is tested for a subagent, and tests of a move are only there where there is one.
+export const moveTest = (process.platform === "darwin" || process.getuid?.() === 0 ? () => {} : test) as typeof test;
 
 // Tells whether a file is in a folder, also one named from the current folder, as a move between disks names what it writes.
 const isIn = (folder: string) => (file: string) => path.resolve(file).startsWith(folder + path.sep);
