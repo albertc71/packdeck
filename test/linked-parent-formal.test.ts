@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { agentName } from "../src/harness-registry.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { switchOffWays } from "./switch-off-ways.ts";
@@ -83,7 +84,9 @@ test("whichever folders on the way to a skill are links, each way of switching o
       const forGrok = grok && !/one agent|--harness$/.test(way);
       let refused = "", said: string[] = [];
       try { said = switchOff().effects; } catch (error) { refused = (error as Error).message; }
-      if (asked.length === 1 && stays.length && !forGrok) assert.ok(refused.startsWith(kept.get(asked[0])!), `${label} is refused with the reason: ${refused}`);
+      const namesAgent = way === "the skill's switch" || way === "skill off" || way === "skill off --harness all";
+      const prefix = (rel: string) => namesAgent ? `${path.basename(rel)} was not switched for ${agentName("cursor")}: ` : "";
+      if (asked.length === 1 && stays.length && !forGrok) assert.ok(refused.startsWith(`${prefix(asked[0])}${kept.get(asked[0])!}`), `${label} is refused with the reason: ${refused}`);
       else assert.equal(refused, "", label);
       // By path without an agent, Packdeck writes only the settings of the agents that have one.
       const settingsOnly = way === "a switch by path" && grok;
@@ -92,7 +95,7 @@ test("whichever folders on the way to a skill are links, each way of switching o
         // The skill inside lint goes away with lint's own folder.
         const gone = off || (rel === `${lint}/typecheck` && asked.includes(lint) && !stays.includes(lint) && !settingsOnly);
         assert.equal(fs.existsSync(at(`${skills}/${rel}/SKILL.md`)), !gone, `${rel} by ${label}`);
-        if (stays.includes(rel) && !refused && !settingsOnly) assert.ok(said.includes(`${kept.get(rel)}.`), `${label} names ${rel}: ${said.join(" ")}`);
+        if (stays.includes(rel) && !refused && !settingsOnly) assert.ok(said.includes(`${prefix(rel)}${kept.get(rel)}.`), `${label} names ${rel}: ${said.join(" ")}`);
       }
       if (!refused) engine.toggleInstalledMany({ items: asked.map((relativePath) => ({ packId: "installed:cursor", relativePath, harness: "all" })), enabled: true });
       assert.deepEqual({ files: files(), states: states() }, before, `put back after ${label}`);
