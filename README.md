@@ -136,6 +136,7 @@ An import never fetches or approves anything by itself. Its preview shows:
 - packs you are missing
 - differences in skills and parts
 - hooks, subagents, MCP servers and slash commands in the profile that this computer's copy of their pack does not hold
+- subagents and slash commands in the profile whose own file this computer could not read, or whose file or folder in the pack is a link, which Packdeck does not follow (preview and Apply name the file or folder instead of calling them missing; a subagent can also be picked by the name inside its file, so when it is not found, any subagent file of its pack that could not be read is named)
 - parts whose pack files could not be read for comparison, that sit in a pack folder one of the computers could not list, or whose declaring file (`plugin.json`, `hooks/hooks.json`, `.mcp.json`, another file a manifest names, or the skill, subagent or command file whose front matter holds them) either computer could not read or use (export, preview and Apply each name such a folder or file instead of calling those parts missing or extra)
 - executable parts that need a fresh exact-byte approval on this computer
 
