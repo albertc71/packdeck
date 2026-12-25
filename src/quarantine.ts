@@ -298,8 +298,10 @@ function closedFolder(folder: string, refuse: Refuse, known = entityIdentity(fol
     try {
       return within(file, own.get(file)!.made, step);
     } finally {
-      note(own, file);
-      if (confirmMade(file, own).mode !== mode) throw lost(file);
+      // Once somebody opened it, others can find what is in it, and an undo leaves it all.
+      const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (info?.mode === mode) note(own, file, info);
+      confirmMade(file, own);
     }
   };
   return {

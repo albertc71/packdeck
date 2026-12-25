@@ -24,9 +24,10 @@ export function onAnotherDisk(t: TestContext, folder: string): void {
 }
 
 // Has a folder on a disk that ignores case, as disks on Windows and macOS do, as far as looking for a name goes: what is
-// there under the same name in another case is found. That goes for folders whose names can be listed.
-export function ignoresCase(t: TestContext, folder: string): void {
+// there under the same name in another case is found, until the returned step. That goes for folders whose names can be listed.
+export function ignoresCase(t: TestContext, folder: string): () => void {
   const lstat = fs.lstatSync, inside = isIn(folder);
+  let ignoring = true;
   const listed = (at: string): string[] => {
     try {
       return fs.readdirSync(at);
@@ -36,9 +37,10 @@ export function ignoresCase(t: TestContext, folder: string): void {
   };
   t.mock.method(fs, "lstatSync", (file: string, options?: fs.StatSyncOptions) => {
     const beside = path.dirname(file);
-    const found = !inside(file) || lstat(file, { throwIfNoEntry: false }) ? undefined : listed(beside).find((name) => name.toLowerCase() === path.basename(file).toLowerCase());
+    const found = !ignoring || !inside(file) || lstat(file, { throwIfNoEntry: false }) ? undefined : listed(beside).find((name) => name.toLowerCase() === path.basename(file).toLowerCase());
     return lstat(found ? path.join(beside, found) : file, options);
   });
+  return () => { ignoring = false; };
 }
 
 // What a disk that keeps no time of the last change of a file gives for it: Linux the time of the last writing, which anybody
@@ -87,12 +89,11 @@ export function forPowerShell(t: TestContext, answer: (asked: Asked) => string |
   });
 }
 
-// Runs something each time PowerShell has answered.
-export function afterPowerShell(t: TestContext, run: (asked: Asked) => void): void {
+// Runs something each time PowerShell has answered, which can give another answer.
+export function afterPowerShell(t: TestContext, run: (asked: Asked) => string | void): void {
   standInForPowerShell(t, (options, start) => {
-    const answer = start();
-    run(askedOf(options));
-    return answer;
+    const answer = start(), stdout = run(askedOf(options));
+    return stdout === undefined ? answer : Object.assign(answer as object, { stdout });
   });
 }
 
@@ -171,7 +172,7 @@ export function lookAlikes(t: TestContext, folder: string, look: (file: string) 
       const here = process.cwd();
       const writes = call === "openSync" ? makesFile(args[1]) : call === "writeFileSync" ? String(args[0]).endsWith(":Zone.Identifier") : true;
       // Packdeck first tries to move the original itself, by its whole path.
-      if (writes && !path.isAbsolute(String(args[named]))) ahead(holds(here) ? here : path.dirname(path.resolve(String(args[named]))), false);
+      if (writes && !(call === "renameSync" && path.isAbsolute(String(args[0])))) ahead(holds(here) ? here : path.dirname(path.resolve(String(args[named]))), false);
       return run(...args);
     });
   }
