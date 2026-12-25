@@ -167,11 +167,11 @@ export const PART_WORDS: Record<PartKind, string> = { command: "command", agent:
 const wordList = new Intl.ListFormat("en-GB");
 
 // The words every notice of such a file or folder shares: what may be lost with it, and why it was not read.
-export function lostWith({ place, is, kinds }: UnreadConfig): string {
+export function lostWith({ place, is, kinds }: Pick<UnreadConfig, "place" | "is" | "kinds">): string {
   const source = is === "config" ? `declared in ${place}` : is === "manifest" ? `that need ${place}` : is === "part-folder" ? `in ${place}` : "of any plugin in a closed folder";
   return `any ${wordList.format(kinds.map((kind) => `${PART_WORDS[kind]}s`))} ${source}`;
 }
-export const couldNotRead = ({ place, error }: UnreadConfig): string => `could not read ${place} (${(error as NodeJS.ErrnoException).code ?? String(error)})`;
+export const couldNotRead = ({ place, error }: Pick<UnreadConfig, "place" | "error">): string => `could not read ${place} (${(error as NodeJS.ErrnoException).code ?? String(error)})`;
 
 // The files among these that may hold parts of the kinds wanted, each with those kinds alone.
 export const unreadFor = (configs: readonly UnreadConfig[], wanted: (kind: PartKind) => boolean): UnreadConfig[] =>
@@ -1429,6 +1429,49 @@ export function unsearchedHides(folder: string, root: string, config: string): b
   const holds = (inner: string) => folder === "." || inner === folder || inner.startsWith(`${folder}/`);
   const at = posix(root);
   return holds(at) || holds(path.posix.join(at, posix(config))) || MANIFEST_FOLDERS.some((name) => folder === path.posix.join(at, name));
+}
+
+export type UnreadConfigScope = Pick<UnreadConfig, "place" | "is" | "kinds">;
+
+function manifestRoot(place: string): string {
+  const dir = path.posix.dirname(posix(place));
+  return dir !== "." && MANIFEST_FOLDERS.includes(path.posix.basename(dir)) ? path.posix.dirname(dir) : dir;
+}
+
+// Whether an unreadable manifest, config or closed folder may hide a part of this kind at root/config, all relative to
+// the pack's files. A config hides only parts declared in that file; a manifest hides parts of that plugin root and an
+// embedded part whose plugin root changes when a manifest above its file cannot be read.
+export function unreadConfigHides(
+  found: UnreadConfigScope,
+  kind: PartKind,
+  root: string,
+  config: string,
+  embedded = false,
+): boolean {
+  if (!found.kinds.includes(kind)) return false;
+  const place = posix(found.place);
+  const at = posix(root);
+  if (found.is === "folder") return unsearchedHides(place, at, config);
+  if (found.is === "config") return path.posix.join(at, posix(config)) === place;
+  const owner = manifestRoot(place);
+  if (at === owner) return true;
+  if (!embedded) return false;
+  return owner === "." || at.startsWith(`${owner}/`) || path.posix.join(at, posix(config)).startsWith(`${owner}/`);
+}
+
+// Whether an unreadable manifest on the same side that read an embedded part could have changed which plugin root that
+// part was assigned to, so its id cannot be matched with the other side.
+export function manifestSplitsEmbedded(
+  found: UnreadConfigScope,
+  kind: PartKind,
+  root: string,
+  config: string,
+): boolean {
+  if (found.is !== "manifest" || !found.kinds.includes(kind)) return false;
+  const owner = manifestRoot(found.place);
+  const at = posix(root);
+  if (at === owner) return false;
+  return owner === "." || at.startsWith(`${owner}/`) || path.posix.join(at, posix(config)).startsWith(`${owner}/`);
 }
 
 // The parts each pack holds, read once for one operation, so a profile listing, a write of every profile's plugin and
