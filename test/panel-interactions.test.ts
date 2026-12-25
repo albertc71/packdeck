@@ -820,7 +820,8 @@ test('a library Grok switch the engine keeps from a name another Grok folder hol
   await chooseFilter(doc, 'Filter by agent', 'all');
   assert.doesNotMatch(grokConfig(), /"tdd"/, "Grok's settings leave tdd on");
   for (const pack of ['matt', 'pstack']) {
-    assert.equal(card(pack).textContent!.split(`${GROK} kept on`).length, 2, 'said once, also with Show details on');
+    assert.match(card(pack).textContent!, new RegExp(`${GROK} kept on`));
+    assert.equal(card(pack).textContent!.split(GROK).length, 2, 'Show details names Grok no second time');
     assert.doesNotMatch(card(pack).textContent!, new RegExp(`${GROK} off|\\d\\/4 on`));
   }
   assert.match(card('matt').querySelector('[title^="Kept on"]')!.getAttribute('title')!, new RegExp(`^Kept on: another skill named tdd is in a folder ${GROK} reads`));
