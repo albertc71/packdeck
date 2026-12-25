@@ -1,7 +1,7 @@
-// Intent: PACK-977 — when packdeck skill on is given one name and no agent, and an agent's own settings (such as Grok's
-// ignore list, folder-name disabled entry, or an uncheckable Codex config) keep that skill off, the command names that
-// agent and says why using PACK-911's wording (<name> was not switched for <agent(s)>: <reason>). Both the CLI and
-// single-skill desktop switches share this reporting.
+// Intent: when packdeck skill on is given one name and no agent, and an agent's own settings (such as Grok's
+// ignore list, folder-name disabled entry, or an uncheckable Codex config) keep that skill off, the command names
+// that agent and says why using the same wording as skill off (<name> was not switched for <agent(s)>: <reason>).
+// Both the CLI and single-skill desktop switches share this reporting.
 // Rule (bounded check): When packdeck skill on is given one installed or library skill name and no single agent
 // (without a --harness all library-copy refusal), every found agent reading that skill either loads it afterward or is
 // named with the reason its settings keep the skill off (<name> was not switched for <agent(s)>: <reason>); when no
@@ -462,4 +462,23 @@ test("single-agent --harness stays scoped, skill on --anyway stays refused, and 
 
   const libReport = engine.skillSwitch("libfoo", true, "team-pack");
   assert.ok(libReport.effects.includes(`libfoo was not switched for ${agentName("grok")}: ${GROK_OFF}.`), libReport.effects.join("\n"));
+});
+
+test("restoring a quarantined shared Claude skill with a custom-external override emits no false Claude notice", async (t) => {
+  for (const mode of ["name-only", "user-invocable-only"] as const) {
+    const { home, packdeck, skill, read } = setup(t, ["claude", "kimi"]);
+    fs.writeFileSync(path.join(home, ".claude/settings.json"), JSON.stringify({ skillOverrides: { custom: mode } }));
+    skill(".claude/skills/custom");
+    assert.equal((await packdeck("scan")).status, 0);
+
+    const off = await packdeck("skill", "off", "custom");
+    assert.equal(off.status, 0, `${mode} off: ${off.stderr}`);
+    assert.equal(fs.existsSync(path.join(home, ".claude/skills/custom")), false, `${mode}: folder quarantined`);
+
+    const on = await packdeck("skill", "on", "custom");
+    assert.equal(on.status, 0, `${mode} on: ${on.stderr}`);
+    assert.equal(fs.existsSync(path.join(home, ".claude/skills/custom/SKILL.md")), true, `${mode}: folder restored`);
+    assert.equal(JSON.parse(read(".claude/settings.json")).skillOverrides?.custom, mode, `${mode}: override restored`);
+    assert.deepEqual(on.stderr.split("\n").filter((line) => line.includes(" was not switched for ")), [], `${mode}: ${on.stderr}`);
+  }
 });
