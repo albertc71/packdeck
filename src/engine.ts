@@ -931,10 +931,20 @@ export function openEngine(options: EngineOptions) {
     const detail = unopenedInsideDetail(item) ?? linkedInsideDetail(item);
     return detail && states.some((state) => !state.canToggle && state.detail === detail) ? detail : undefined;
   };
+  // A system skill's folder never moves, so an agent that switches skills by moving folders always loads it, though its
+  // state there is read-only.
+  const isAsAsked = (item: InstalledSkillView, state: HarnessSkillState, enabled: boolean) => enabled
+    ? state.status === "on" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
+    : state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined";
   const refusal = (state: HarnessSkillState | undefined, reason: string) =>
     state?.offAnyway ? new LinkedSkillKept(`${reason}. ${state.offAnyway}`) : new PackdeckError(reason);
-  const readOnly = (item: InstalledSkillView) =>
-    refusal(item.states.find((state) => state.offAnyway), heldBy(item) ?? item.states[0]?.detail ?? `${item.name} is read-only`);
+  // Filter to states not yet as asked: offAnyway only sits on an "on" state, so switching on never wraps the refusal in
+  // LinkedSkillKept or blames an already-on link when another agent keeps the skill off.
+  const readOnly = (item: InstalledSkillView, enabled: boolean) => {
+    const left = item.states.filter((state) => !isAsAsked(item, state, enabled));
+    const blocked = left.length ? left : item.states;
+    return refusal(blocked.find((state) => state.offAnyway), heldBy(item, blocked) ?? blocked[0]?.detail ?? `${item.name} is read-only`);
+  };
   // anyway says that the person asked for this switch knowing what offAnyway says. No switch of a whole pack or of
   // every skill passes it.
   const switchable = (state: HarnessSkillState, enabled: boolean, anyway = false) => state.canToggle || (anyway && !enabled && Boolean(state.offAnyway));
@@ -955,11 +965,6 @@ export function openEngine(options: EngineOptions) {
     return inventory.filter((item) =>
       input.names.includes(item.name) && (!input.pack || item.packId === input.pack) && (!input.path || item.relativePath === input.path));
   };
-  // A system skill's folder never moves, so an agent that switches skills by moving folders always loads it, though its
-  // state there is read-only.
-  const isAsAsked = (item: InstalledSkillView, state: HarnessSkillState, enabled: boolean) => enabled
-    ? state.status === "on" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
-    : state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined";
   // A name that would not be switched as asked stops the whole switch before anything changes: whoever reads the exit
   // status takes every name as switched, and a word left over, such as the codex in tidy codex, can mean the switch was
   // meant for one agent and not for all. ops are the switches about to be made, so what they leave out is what stays as
@@ -985,7 +990,7 @@ export function openEngine(options: EngineOptions) {
       const alsoIn = new Set(inLibrary.filter((skill) => (!agent || skillRootMeta(skill).harnesses.includes(agent)) && (!input.path || skill.relativePath === input.path)).map((skill) => skill.packId));
       const stops: string[] = [];
       if (left.length && (agent || left.length === asked.length)) {
-        if (!agent && !alsoIn.size && input.names.length === 1 && copies.length === 1) throw readOnly(copies[0]);
+        if (!agent && !alsoIn.size && input.names.length === 1 && copies.length === 1) throw readOnly(copies[0], input.enabled);
         if (left.every(({ state }) => state.offAnyway)) warnings.push([...new Set(left.map(({ state }) => state.offAnyway))].join(" "));
         stops.push(`${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${left[0].state.detail}`);
       }
@@ -2395,10 +2400,19 @@ export function openEngine(options: EngineOptions) {
           // Without a harness, the ones whose settings the switch writes are checked.
           if (skill.packId.startsWith("installed:")) {
             inventory ??= engine.installed();
-            const states = inventory.find((entry) => entry.packId === skill.packId && entry.relativePath === skill.relativePath)?.states ?? [];
-            for (const checked of harness ? [harness] : allowedConfig) {
-              const state = states.find((s) => s.harness === checked);
-              if (state && !switchable(state, target.enabled, target.anyway)) throw refusal(state, state.detail ?? `${skill.name} is read-only for ${checked}`);
+            const entry = inventory.find((item) => item.packId === skill.packId && item.relativePath === rel);
+            const states = entry?.states ?? [];
+            if (harness) {
+              const state = states.find((s) => s.harness === harness);
+              if (state && !switchable(state, target.enabled, target.anyway)) {
+                if (target.enabled && entry && isAsAsked(entry, state, true)) continue;
+                throw refusal(state, state.detail ?? `${skill.name} is read-only for ${harness}`);
+              }
+            } else {
+              for (const checked of allowedConfig) {
+                const state = states.find((s) => s.harness === checked);
+                if (state && !switchable(state, target.enabled, target.anyway)) throw refusal(state, state.detail ?? `${skill.name} is read-only for ${checked}`);
+              }
             }
           }
           const isQuarantined = quarantineEntries.some((e) => e.packId === skill.packId && e.relativePath === rel);
@@ -2661,7 +2675,6 @@ export function openEngine(options: EngineOptions) {
         const state = item.states.find((s) => s.harness === input.harness);
         if (!state && absentAgents(options.homes).has(input.harness)) throw notFound(input.harness);
         if (!state) throw new PackdeckError(`${item.name} is not loaded by ${input.harness}`);
-        if (!switchable(state, input.enabled, input.anyway)) throw refusal(state, state.detail ?? `${item.name} is read-only for ${input.harness}`);
         return engine.skillSwitchMany([{ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: input.harness, enabled: input.enabled, anyway: input.anyway }], lookup);
       }
       const toggleable = item.states.filter((s) => switchable(s, input.enabled, input.anyway));
@@ -2669,7 +2682,7 @@ export function openEngine(options: EngineOptions) {
         return engine.skillSwitchMany([{ packId: item.packId, relativePath: item.relativePath, name: item.name, enabled: true }], lookup);
       }
       if (!item.states.length) throw noReader(item.name);
-      if (toggleable.length === 0) throw readOnly(item);
+      if (toggleable.length === 0 && !(input.enabled && item.states.every((s) => isAsAsked(item, s, true)))) throw readOnly(item, input.enabled);
       const report = engine.skillSwitchMany(
         toggleable.map((s) => ({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled, anyway: input.anyway })),
         lookup,
@@ -2710,7 +2723,7 @@ export function openEngine(options: EngineOptions) {
         if ("items" in input && items.length === 1 && items[0].harness === "all") {
           const single = inventory.find((entry) => entry.packId === items[0].packId && entry.relativePath === items[0].relativePath);
           if (single && !single.states.length) throw noReader(single.name);
-          if (single) throw readOnly(single);
+          if (single && !(input.enabled && single.states.every((s) => isAsAsked(single, s, true)))) throw readOnly(single, input.enabled);
         }
         return { clashes: clashes(options.home), effects: left, commands: [] };
       }
