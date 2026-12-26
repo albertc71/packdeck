@@ -8,7 +8,7 @@ import path from "node:path";
 import { closedBy } from "./closed-folders.ts";
 import { agentName } from "./harness-registry.ts";
 import { lineDiff, splitLines, type DiffRow } from "./line-diff.ts";
-import { insideRoot, resolveHarnessHomes } from "./paths.ts";
+import { insideRoot, insideSource, resolveHarnessHomes } from "./paths.ts";
 import { isGone } from "./skills.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
@@ -324,13 +324,6 @@ function folderKey(real: string): string {
   return process.platform === "win32" || process.platform === "darwin" ? real.toLowerCase() : real;
 }
 
-function isSameOrInside(target: string, ancestor: string): boolean {
-  const full = folderKey(path.resolve(target));
-  const base = folderKey(path.resolve(ancestor));
-  if (full === base) return true;
-  return full.startsWith(base.endsWith(path.sep) ? base : base + path.sep);
-}
-
 function collectRuleFiles(
   rulesDir: string,
   opts: {
@@ -379,7 +372,6 @@ function collectRuleFiles(
 
   interface AncestorDir {
     key: string;
-    real: string;
     shown: string;
   }
 
@@ -387,6 +379,10 @@ function collectRuleFiles(
   const pendingLinks: Array<{ full: string; real: string; depth: number; ancestors: AncestorDir[] }> = [];
 
   const readRule = (full: string) => {
+    if (found.length >= MAX_RULE_FILES) {
+      noteFileCap();
+      return;
+    }
     const rel = path.relative(rulesDir, full).replaceAll("\\", "/");
     const stem = rel.replace(/\.(mdc|md)$/i, "").toLowerCase();
     found.push(
@@ -403,11 +399,14 @@ function collectRuleFiles(
     );
   };
 
-  const walk = (dir: string, real: string, depth: number, ancestors: AncestorDir[]) => {
+  // Reported together after each scan: a linked folder may hold a package tree with hundreds of folders past the limit.
+  let tooDeep: string[] = [];
+
+  const walk = (dir: string, real: string, depth: number, ancestors: AncestorDir[], linked = false) => {
     const shown = compactPath(dir, opts.userHome);
     const key = folderKey(real);
 
-    const loopOrigin = ancestors.find((anc) => anc.key === key || isSameOrInside(anc.real, real));
+    const loopOrigin = ancestors.find((anc) => insideSource(anc.key, key));
     if (loopOrigin) {
       globalWarnings.push(
         loopOrigin.key === key
@@ -424,12 +423,13 @@ function collectRuleFiles(
     }
 
     if (depth > MAX_RULE_DEPTH) {
-      globalWarnings.push(`Skipped rules folder deeper than ${MAX_RULE_DEPTH} levels: ${shown}`);
+      tooDeep.push(shown);
       return;
     }
 
     if (found.length >= MAX_RULE_FILES) {
       noteFileCap();
+      if (linked) globalWarnings.push(`Skipped rules folder past the ${MAX_RULE_FILES} rule file limit: ${shown}`);
       return;
     }
 
@@ -449,14 +449,10 @@ function collectRuleFiles(
 
     // Record only after listing and search both succeed so a second link to a closed folder still reports EACCES.
     visited.set(key, shown);
-    const nextAncestors: AncestorDir[] = [...ancestors, { key, real, shown }];
+    const nextAncestors: AncestorDir[] = [...ancestors, { key, shown }];
 
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
-      if (found.length >= MAX_RULE_FILES) {
-        noteFileCap();
-        return;
-      }
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         walk(full, path.join(real, entry.name), depth + 1, nextAncestors);
@@ -518,15 +514,20 @@ function collectRuleFiles(
     }
   };
 
-  walk(rulesDir, realDir, 0, []);
-  for (let i = 0; i < pendingLinks.length; i += 1) {
-    const next = pendingLinks[i];
-    if (found.length >= MAX_RULE_FILES) {
-      noteFileCap();
-      break;
+  const scan = (dir: string, real: string, depth: number, ancestors: AncestorDir[], linked: boolean) => {
+    tooDeep = [];
+    walk(dir, real, depth, ancestors, linked);
+    if (tooDeep.length === 1) globalWarnings.push(`Skipped rules folder deeper than ${MAX_RULE_DEPTH} levels: ${tooDeep[0]}`);
+    if (tooDeep.length > 1) {
+      globalWarnings.push(
+        `Skipped ${tooDeep.length} folders deeper than ${MAX_RULE_DEPTH} levels in rules folder: ${compactPath(dir, opts.userHome)} (first ${tooDeep[0]})`,
+      );
     }
-    walk(next.full, next.real, next.depth, next.ancestors);
-  }
+  };
+
+  scan(rulesDir, realDir, 0, [], false);
+  // Scanning a linked folder can add more links, and for...of reaches those too.
+  for (const next of pendingLinks) scan(next.full, next.real, next.depth, next.ancestors, true);
   return found;
 }
 
