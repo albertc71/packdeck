@@ -65,7 +65,6 @@ export const couldNotOpen = (folder: ClosedFolder): string => folder.record
   ? `Packdeck still has to put back what a stopped change wrote in ${folder.path}, and that folder is gone or is another one now`
   : `Packdeck could not open ${folder.path} (${folder.error.code})`;
 
-export const leavesFoldersOut = (): boolean => leftOut.length > 0;
 export const isLeftOut = (target: string): boolean => leftOut.length > 0 && insideClosed(leftOut, target);
 
 // The folder left out that holds target, for a message that has to name it.

@@ -6,9 +6,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { openEngine } from "../src/engine.ts";
 import { loadProfiles } from "../src/store.ts";
 import { agentFolders, closed, passesThrough } from "./agent-folders.ts";
-import { readsEverything } from "./deny-read.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 
 const skip = readsEverything || passesThrough;
 
@@ -26,8 +27,8 @@ function subsets<T>(items: T[]): T[][] {
 }
 
 // A profile that is on, with every skill of a pack and one more, whose switch has the plugin written again.
-function prepared(t: TestContext, skills: string[], own: (world: ReturnType<typeof agentFolders>) => void) {
-  const world = agentFolders(t);
+function prepared(t: TestContext, skills: string[], own: (world: ReturnType<typeof agentFolders>) => void, options?: Parameters<typeof agentFolders>[1]) {
+  const world = agentFolders(t, options);
   const { home, engine, skill } = world;
   for (const name of [...skills, "sprint-notes"]) skill(`team/skills/${name}`, `Does ${name}`);
   own(world);
@@ -35,13 +36,14 @@ function prepared(t: TestContext, skills: string[], own: (world: ReturnType<type
   engine.createProfile("Daily");
   engine.addToProfile("Daily", id);
   engine.on("Daily");
-  return { ...world, rewrite: (enabled: boolean) => engine.skillSwitch("sprint-notes", enabled, id) };
+  return { ...world, id, rewrite: (enabled: boolean) => engine.skillSwitch("sprint-notes", enabled, id) };
 }
 
 // Bounded check of one rule on the real engine: whichever agent folders are closed, a plugin written again gives an agent a
 // skill exactly when the agent loads no copy of its own, as its folders were when a switch could last open them. The bound:
 // - closed: every set of the six folders, one after another with no switch while all are open, and two switches in each; when
-//   Grok Build does not read the folders of Claude Code and Cursor, every set of at most two;
+//   Grok Build does not read the folders of Claude Code and Cursor, every set of at most two; then only the folder of skills
+//   in one of the six, and in all six;
 // - copies: none, in each folder, in each two folders, and in ~/.agents with a link to it in each other folder;
 // - switched off in its own settings: by nobody, or, where one folder has a copy, by one agent that reads it.
 for (const { compat, most } of [{ compat: true, most: folders.length }, { compat: false, most: 2 }]) {
@@ -82,7 +84,8 @@ for (const { compat, most } of [{ compat: true, most: folders.length }, { compat
     }));
     const gives = () => cases.flatMap(({ name }) => agents.map((agent) => `${name}: ${agent} ${given(home, agent, name)}`));
     assert.deepEqual(gives(), expected, "with every folder open");
-    for (const shut of subsets(folders).filter((some) => some.length > 0 && some.length <= most)) {
+    const inner = folders.map(skillsIn);
+    for (const shut of [...subsets(folders).filter((some) => some.length > 0 && some.length <= most), ...inner.map((folder) => [folder]), inner]) {
       for (const on of [false, true]) {
         closed(shut.map((folder) => path.join(home, folder)), () => rewrite(on));
         assert.deepEqual(agents.map((agent) => given(home, agent, "sprint-notes")), agents.map(() => on ? 1 : 0), "the plugin was written again");
@@ -94,32 +97,132 @@ for (const { compat, most } of [{ compat: true, most: folders.length }, { compat
   });
 }
 
-test("a subagent Claude Code has itself is not given to it again by a plugin written while its folder is closed", { skip }, (t) => {
-  const { home, rewrite } = prepared(t, [], ({ home, write }) => {
+const subagentsOf = (home: string) => JSON.parse(fs.readFileSync(path.join(home, ".packdeck/generated/marketplace/plugins/pd-daily/.claude-plugin/plugin.json"), "utf8")).agents;
+
+// The pack holds the subagent Claude Code has in its own folder, and one more.
+function withSubagents(t: TestContext) {
+  const world = prepared(t, [], ({ home, write }) => {
     const reviewer = fs.readFileSync(path.join(home, ".claude/agents/reviewer.md"), "utf8");
     write("team/agents/reviewer.md", reviewer);
     write("team/agents/release-manager.md", reviewer.replace("name: reviewer", "name: release-manager"));
     write("team/.claude-plugin/plugin.json", JSON.stringify({ name: "team", version: "1.0.0", description: "The team's subagents" }));
   });
-  const subagents = () => JSON.parse(fs.readFileSync(path.join(home, ".packdeck/generated/marketplace/plugins/pd-daily/.claude-plugin/plugin.json"), "utf8")).agents;
-  assert.deepEqual(subagents(), ["./agents/release-manager.md"]);
-  closed([path.join(home, ".claude")], () => rewrite(false));
-  assert.equal(given(home, "claude", "sprint-notes"), 0, "the plugin was written again");
-  assert.deepEqual(subagents(), ["./agents/release-manager.md"]);
+  const { id } = world.snapshot().subagents.find(({ name, packId }) => name === "reviewer" && packId === "installed:claude")!;
+  return { ...world, switchReviewer: (enabled: boolean, agent: "claude" | "grok") => world.engine.toggleAgent(id, enabled, agent) };
+}
+
+test("a subagent Claude Code has itself is not given to it again by a plugin written while its folder, or its folder of subagents, is closed", { skip }, (t) => {
+  const { home, rewrite } = withSubagents(t);
+  assert.deepEqual(subagentsOf(home), ["./agents/release-manager.md"]);
+  for (const [folder, on] of [[".claude", false], [".claude/agents", true]] as const) {
+    closed([path.join(home, folder)], () => rewrite(on));
+    assert.equal(given(home, "claude", "sprint-notes"), on ? 1 : 0, "the plugin was written again");
+    assert.deepEqual(subagentsOf(home), ["./agents/release-manager.md"], `with ${folder} closed`);
+  }
 });
 
-// Its own settings had the skill off, a switch turned it on, and Restore put the settings back.
-test("a skill of an agent's own that Restore switched off again still comes with a profile written while the agent's folder is closed", { skip }, (t) => {
-  const { home, engine } = prepared(t, ["code-review"], ({ home, write }) => {
-    write("team/skills/code-review/SKILL.md", fs.readFileSync(path.join(home, ".claude/skills/code-review/SKILL.md"), "utf8"));
-    write(".claude/settings.json", JSON.stringify({ skillOverrides: { "code-review": "off" } }));
+// Its own settings had the skill off, a switch turned it on, and Restore puts the settings back.
+for (const refused of [false, true]) {
+  test(`a skill of an agent's own that ${refused ? "a refused Restore left" : "Restore"} switched off again still comes with a profile written while the agent's folder is closed`, { skip }, (t) => {
+    let onWrite = (_file: string) => {};
+    const { home, engine } = prepared(t, ["code-review"], ({ home, write }) => {
+      write("team/skills/code-review/SKILL.md", fs.readFileSync(path.join(home, ".claude/skills/code-review/SKILL.md"), "utf8"));
+      write(".claude/settings.json", JSON.stringify({ skillOverrides: { "code-review": "off" } }));
+    }, { beforeWrite: (file) => onWrite(file) });
+    const settings = path.join(home, ".claude/settings.json");
+    engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: true });
+    assert.equal(given(home, "claude", "code-review"), 0, "Claude Code loads its own");
+    if (refused) {
+      // The drive with Claude Code's folder drops out, and the next agent's settings cannot be written.
+      let written = false;
+      let reopen: (() => void) | undefined;
+      onWrite = (file) => {
+        if (written && file !== settings) {
+          reopen ??= denyRead(path.join(home, ".claude"));
+          throw new Error("ENOSPC: no space left on device");
+        }
+        written ||= file === settings;
+      };
+      try {
+        assert.throws(() => engine.restore(), /could not be fully rolled back/);
+      } finally {
+        onWrite = () => {};
+        reopen?.();
+      }
+    } else engine.restore();
+    assert.equal(JSON.parse(fs.readFileSync(settings, "utf8")).skillOverrides["code-review"], "off");
+    closed([path.join(home, ".claude")], () => engine.on("Daily"));
+    assert.equal(given(home, "claude", "code-review"), 1);
   });
-  engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled: true });
-  assert.equal(given(home, "claude", "code-review"), 0, "Claude Code loads its own");
-  engine.restore();
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, ".claude/settings.json"), "utf8")), { skillOverrides: { "code-review": "off" } });
+}
+
+// A switch that writes no profile again left Packdeck's record of the agents' own copies out of date, so a plugin written
+// with the folder closed gave the agent no copy. README.md: "If you switch off your own copy of a skill that such a profile
+// holds, Claude Code and Codex get the profile's copy instead."
+test("a skill Ask switched off in Codex while every profile is off comes with a profile switched on while Codex's folder is closed", { skip }, async (t) => {
+  const { home, homes, engine } = prepared(t, ["deploy-checks"], ({ home, write }) => {
+    write("team/skills/deploy-checks/SKILL.md", fs.readFileSync(path.join(home, ".codex/skills/deploy-checks/SKILL.md"), "utf8"));
+  });
+  assert.equal(given(home, "codex", "deploy-checks"), 0, "Codex loads its own");
+  engine.off("Daily");
+  const ask = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false, accountsHome: path.join(home, "accounts") });
+  const question = { conversation: null, text: "Which of my skills can go?", library: true };
+  const request = await ask.converseRequest(question);
+  const skill = request.targets.find((target) => target.name === "deploy-checks")!.id;
+  const answer = await ask.converseReply({ ...question, sha256: request.sha256, reply: { answer: "You can switch this one off.", suggestions: [{ action: "switch-off", skill }] } });
+  await ask.converseSuggestion({ conversation: answer.id, message: 1, suggestion: skill, decision: "switch-off" });
+  assert.match(fs.readFileSync(path.join(home, ".codex/config.toml"), "utf8"), /deploy-checks[\s\S]*enabled = false/);
+  closed([path.join(home, ".codex")], () => engine.on("Daily"));
+  assert.equal(given(home, "codex", "deploy-checks"), 1);
+});
+
+test("a subagent switched off while no profile was saved comes with a profile switched on while Claude Code's folder is closed", { skip }, (t) => {
+  const { home, engine, id, switchReviewer } = withSubagents(t);
+  engine.off("Daily");
+  engine.deleteProfile("Daily");
+  switchReviewer(false, "claude");
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", id);
   closed([path.join(home, ".claude")], () => engine.on("Daily"));
-  assert.equal(given(home, "claude", "code-review"), 1);
+  assert.equal(fs.existsSync(path.join(home, ".packdeck/generated/marketplace/plugins/pd-daily/agents/reviewer.md")), true);
+  // Without a list of its own, the plugin gives Claude Code every subagent it holds.
+  assert.equal(subagentsOf(home), undefined);
+});
+
+// Packdeck writes no profile again when a subagent is switched for Grok Build alone, so its own settings say what it loads.
+test("a subagent switched on again for Grok Build is not given to it twice by a plugin written while Claude Code's folder is closed", { skip }, (t) => {
+  const { home, engine, rewrite, switchReviewer } = withSubagents(t);
+  const givenToGrok = () => fs.existsSync(path.join(home, ".grok/plugins/pd-daily/agents/reviewer.md"));
+  assert.equal(givenToGrok(), false, "Grok Build reads Claude Code's");
+  switchReviewer(false, "grok");
+  engine.on("Daily");
+  assert.equal(givenToGrok(), true);
+  switchReviewer(true, "grok");
+  closed([path.join(home, ".claude")], () => rewrite(false));
+  assert.equal(givenToGrok(), false);
+});
+
+test("a skill still switched off in settings a refused switch could not put back comes with the profile", { skip }, (t) => {
+  let onWrite = (_file: string) => {};
+  const { home, engine } = prepared(t, ["house-style"], ({ home, write }) => {
+    write("team/skills/house-style/SKILL.md", fs.readFileSync(path.join(home, ".agents/skills/house-style/SKILL.md"), "utf8"));
+  }, { beforeWrite: (file) => onWrite(file) });
+  assert.equal(given(home, "codex", "house-style"), 0, "Codex loads its own");
+  const settings = path.join(home, ".codex/config.toml");
+  let written = false;
+  let reopen: (() => void) | undefined;
+  onWrite = (file) => {
+    if (written && file !== settings) reopen ??= denyRead(path.join(home, ".codex"));
+    written ||= file === settings;
+  };
+  try {
+    assert.throws(() => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", enabled: false, harness: "codex" }), /could not be fully rolled back/);
+  } finally {
+    onWrite = () => {};
+    reopen?.();
+  }
+  assert.match(fs.readFileSync(settings, "utf8"), /house-style[\s\S]*enabled = false/);
+  assert.equal(given(home, "codex", "house-style"), 1);
 });
 
 // docs/plugins.md: Undo refuses when "a file it would put back was changed after Packdeck last wrote it". The set wrote no

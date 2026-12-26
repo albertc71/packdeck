@@ -259,6 +259,8 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
   const state = loadState(home);
   const report = { clashes: clashes(home), effects: ["Codex: start a new session"], commands: [] };
   return settingsTransaction(home, options, (writeOptions) => {
+    // No profile is written here, which would record the agents' own copies again.
+    rememberCopies(state, (state.installedCopies ?? []).map((copy) => copy.path === path.dirname(skillMd) ? { ...copy, loadedBy: copy.loadedBy.filter((agent) => agent !== "codex") } : copy));
     editOwned(home, state, file, writeOptions, (text, place) => {
       if (skillsConfigValue(text, skillMd) === "false") throw new PackdeckError("the suggested skill is already switched off in Codex");
       return rememberSkillsConfig(state, place, text, skillMd, false);
@@ -362,6 +364,7 @@ export function apply(
     ];
     settingsTransaction(home, options, (writeOptions) => {
       state.takeovers = discoverTakeovers(options.homes, packs, readIf, settingsEdit);
+      rememberCopies(state, dedupePlan.installed);
       const edit: EditAgentSettings = (file, mutate, confirm, agent) => editOwned(home, state, file, writeOptions, mutate, confirm, agent);
       if (pending?.previousProfiles || pending?.previousSingleSkillSwitch) {
         releasePlugins(edit, writeOptions.homes, state, pending.previousProfiles ?? profiles, profiles, state.takeovers, pending.previousSingleSkillSwitch ?? singleSkillSwitch, singleSkillSwitch, mayChange);
@@ -369,7 +372,6 @@ export function apply(
       ({ codexPlace, claudePlace } = writeAgentSettings(home, edit, writeOptions, state, profiles, packs, marketplace, state.takeovers, switches, singleSkillSwitch, mayChange, grok, notices, pending?.selectedSwitches, grokDedupeMode, dedupePlan.claudePdSlugs, grokOverrides, (settings, id) => forgetInstall(home, id, settings)));
       assertCheckedAgents();
       rememberHomes(state, options.homes);
-      rememberCopies(state, dedupePlan.installed);
       saveState(home, state);
       if (pending?.keepSwitches) saveSwitches(home, pending.keepSwitches);
       for (const line of settingsReloads(options.homes, writeOptions[writes]!.map(({ file }) => file))) reloads.add(line);
@@ -925,6 +927,9 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
   // or was run by Packdeck 0.3.0 or earlier.
   const claudeHomes = new Set([placeKey(options.homes.claude), ...declaring(), ...claudePlugins.keys()]);
   settingsTransaction(home, options, (writeOptions) => {
+    // Restore may switch one of an agent's own copies on or off, and only the next switch reads them all again.
+    rememberCopies(state, copiesOutOfSight(home, options.homes, state.installedCopies));
+    saveState(home, state);
     const moved: StateFile["files"] = {};
     for (const [key, journal] of Object.entries(state.files)) {
       // The caller names the folder once for everything in it.
@@ -1076,8 +1081,6 @@ function cleanAll(home: string, homePlace: string, options: ApplyOptions, state:
     }
     changedFiles.push(...writeOptions[writes]!.map(({ file }) => file));
     state.files = moved;
-    // Restore may have switched one of an agent's own copies on or off, and only the next switch reads them all again.
-    rememberCopies(state, copiesOutOfSight(options.homes, state.installedCopies));
     saveState(home, state);
   });
   // Settings Restore could not reach still declare the marketplace, and Claude Code would list it again from them.
@@ -1609,6 +1612,7 @@ function settingsTransaction<T>(home: string, options: ApplyOptions, action: (wr
       }
       for (const book of kept) restored.files[book.path] = book;
       if (kept.length > 0) restored.agentHomes = now.agentHomes;
+      if (left.size > 0) rememberCopies(restored, loadedBothWays(restored.installedCopies, now.installedCopies));
       saveState(home, restored);
     }
     const files = [...left.keys()].join(", ");
@@ -6246,6 +6250,13 @@ function rememberHomes(state: StateFile, homes: Homes): void {
 function rememberCopies(state: StateFile, installed: InstalledCopy[]): void {
   if (installed.length > 0) state.installedCopies = installed;
   else delete state.installedCopies;
+}
+
+// Settings a rollback had to leave as the change wrote them can have a copy off that was on before, or the reverse for
+// settings the change never reached. So an agent counts as loading a copy only if it did before and would have after.
+function loadedBothWays(before: InstalledCopy[] = [], after: InstalledCopy[] = []): InstalledCopy[] {
+  const loaders = new Map(after.map((copy) => [`${copy.kind}\0${copy.path}`, copy.loadedBy]));
+  return before.map((copy) => ({ ...copy, loadedBy: copy.loadedBy.filter((agent) => loaders.get(`${copy.kind}\0${copy.path}`)?.includes(agent)) }));
 }
 
 // Two spellings of one file, such as a relative and an absolute path, by the identity the file system gives it.

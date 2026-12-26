@@ -8,18 +8,18 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { closedBy, isLeftOut, isShowing, leavesFoldersOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, skillKey, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
-import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
+import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, askedProgram, COMMANDS_RECORD, envProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { type inventorySkills, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
-import type { GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
+import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
 
 export type DedupeKind = "skill" | "hook" | "agent";
 export type CopyHarness = (typeof COPY_HARNESSES)[number];
@@ -2111,23 +2111,36 @@ const agentsLeftOut = (homes: Homes): CopyHarness[] => COPY_HARNESSES.filter((ha
   return settings !== undefined && isLeftOut(homes[settings.home] ?? "");
 });
 
-// A link outside the closed folder can lead into it, and then the copy behind it cannot be read either.
+// Any folder on the way to the copy may be closed, and so may one a link on that way leads into.
 function outOfSight(copy: InstalledCopy): boolean {
   if (isLeftOut(copy.path)) return true;
-  if (!isLeftOut(copy.realPath)) return false;
   try {
-    fs.realpathSync(copy.path);
+    fs.accessSync(copy.kind === "skill" ? path.join(copy.path, "SKILL.md") : copy.path, fs.constants.R_OK);
     return false;
   } catch (error) {
     return !isGone(error);
   }
 }
 
-// What still counts of the copies on record while folders are left out: each copy that is out of sight, and of any other
-// only that an agent whose own folder is left out loaded it. Everything else can be read again.
-export function copiesOutOfSight(homes: Homes, recorded: readonly InstalledCopy[] = []): InstalledCopy[] {
+// Where the skills and subagents were that Packdeck moved away to switch them off.
+function movedAway(home: string): string[] {
+  let subagents: EntityQuarantineEntry[] = [];
+  try {
+    subagents = loadEntityQuarantine(home);
+  } catch {
+    // A damaged record must not stop Restore, as with the record of skills.
+  }
+  return [...readableQuarantine(home), ...subagents].map((entry) => entry.originalPath);
+}
+
+// What still counts of the copies on record: each copy that is out of sight and that Packdeck has not moved away since,
+// and of any other only that an agent whose own folder is left out loaded it. Everything else can be read again.
+export function copiesOutOfSight(home: string, homes: Homes, recorded: readonly InstalledCopy[] = []): InstalledCopy[] {
+  if (recorded.length === 0) return [];
   const closed = agentsLeftOut(homes);
+  const moved = movedAway(home);
   return recorded.flatMap((copy) => {
+    if (moved.some((place) => insideSource(copy.path, place) || insideSource(copy.realPath, place))) return [];
     const loadedBy = outOfSight(copy) ? copy.loadedBy : copy.loadedBy.filter((agent) => closed.includes(agent));
     return loadedBy.length ? [{ ...copy, loadedBy }] : [];
   });
@@ -2151,7 +2164,6 @@ function recordedSkill(homes: Homes, copy: InstalledCopy): SkillRecord[] {
 }
 
 const recordedIdentity = (copy: InstalledCopy): CanonicalIdentity => ({ realPath: copy.realPath, sha256: copy.sha256, isSymlink: false });
-const notLoadedBy = (copy: InstalledCopy | undefined): HarnessId[] => copy ? COPY_HARNESSES.filter((harness) => !copy.loadedBy.includes(harness)) : [];
 
 function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, readSettings?: SettingsReader, recorded: readonly InstalledCopy[] = []): RootScan {
   const unseen = recorded.filter(outOfSight);
@@ -2203,7 +2215,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         const passedOver = HARNESSES.filter((spec) => !loadsSkillAt(spec.id, view.rootId, view.relativePath)).map((spec) => spec.id);
         const disabledIn = [...passedOver, ...view.states
           .filter((state) => state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined" || unknownSetting(state))
-          .map((state) => state.harness), ...notLoadedBy(copy)];
+          .map((state) => state.harness)];
         items.push({
           id: `root:${view.rootId}:skill:${view.relativePath}`,
           kind: "skill",
@@ -2230,7 +2242,6 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
         const copy = unseenSkills.get(keyOf(skill))?.copy;
         const identity = copy ? recordedIdentity(copy) : canonicalSkillIdentity(skill.directory, warnings, rootSpec?.harnesses?.[0], rootSpec?.path);
         if (!identity) continue;
-        const disabledIn = notLoadedBy(copy);
         items.push({
           id: `root:${rootId}:skill:${rel}`,
           kind: "skill",
@@ -2239,7 +2250,6 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
           sourceKind: "root",
           path: skill.directory,
           identity,
-          ...(disabledIn.length ? { disabledIn } : {}),
         });
       }
     }
@@ -2360,7 +2370,7 @@ function readRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, rea
   const foundAgents = new Set(items.slice(agentsStart).map((item) => item.path));
   for (const copy of unseen) {
     if (copy.kind !== "agent" || foundAgents.has(copy.path)) continue;
-    items.push({ id: `root:${copy.root}:agent:${copy.name}`, kind: "agent", name: copy.name, root: copy.root, sourceKind: "root", path: copy.path, identity: recordedIdentity(copy), disabledIn: notLoadedBy(copy) });
+    items.push({ id: `root:${copy.root}:agent:${copy.name}`, kind: "agent", name: copy.name, root: copy.root, sourceKind: "root", path: copy.path, identity: recordedIdentity(copy) });
   }
 
   // Mark agents explicitly disabled in Grok's [subagents.toggle] so they are not flagged as active duplicates in Grok.
@@ -2652,7 +2662,7 @@ export function buildApplyDedupePlan(
   skillsOf: typeof inventorySkills = pluginSkills,
 ): ApplyDedupePlan {
   const closed = agentsLeftOut(homes);
-  const recorded = leavesFoldersOut() ? copiesOutOfSight(homes, loadState(home).installedCopies) : [];
+  const recorded = copiesOutOfSight(home, homes, loadState(home).installedCopies);
   const { items: scanned, warnings, grokCompat } = scanRootItems(homes, home, grokMode, readSettings, recorded);
   const loadedThen = new Map(recorded.map((copy) => [`${copy.kind}\0${copy.path}`, copy.loadedBy]));
   // The settings of an agent whose own folder is left out cannot say what it switched off, so only what it loaded by the
