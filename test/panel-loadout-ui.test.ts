@@ -185,9 +185,9 @@ test("Loadout lists all an agent loads for its whole name, old ones included, an
   await search("curs", []);
 });
 
-// Every switch goes on beside an agent's own closed folder but may still be refused beside a closed folder of subagents, so
-// with both closed the first notice must not promise that switches still work.
-test("the notice of a closed agent folder says that switches still work, but not while a subagent folder is closed too", {
+// Intent: every switch goes on beside an agent's own closed folder and beside a closed folder of subagents, so neither
+// notice may say that one is refused, also with both on screen.
+test("the notices of a closed agent folder and a closed subagent folder both say that switches still work", {
   skip: readsEverything || (process.platform === "win32" && "Windows lets a path pass through a folder it may not list"),
 }, async (t) => {
   const { dir, doc, button, nav } = await setup(t);
@@ -208,9 +208,8 @@ test("the notice of a closed agent folder says that switches still work, but not
     reopen.push(denyRead(reviewer));
     button("Refresh").click();
     await waitForDom(doc, "the closed subagent folder", subagents);
-    assert.match(subagents(), /may refuse to switch skills and profiles/);
-    assert.match(agents(), /nothing in it changes until you can open it again/);
-    assert.doesNotMatch(agents(), /still work/);
+    assert.match(subagents(), /Skill and profile switches, All off and Restore still work for everything outside it and change nothing in it until you can open it again/);
+    assert.match(agents(), /switches, All off and Restore still work for your other agents/);
   } finally {
     for (const open of reopen) open();
   }
