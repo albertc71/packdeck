@@ -8,6 +8,7 @@ import path from "node:path";
 import { agentName } from "./harness-registry.ts";
 import { lineDiff, splitLines, type DiffRow } from "./line-diff.ts";
 import { insideRoot, resolveHarnessHomes } from "./paths.ts";
+import { isGone } from "./skills.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
 export const MAX_INSTRUCTION_BYTES = 512 * 1024;
@@ -139,6 +140,16 @@ function safeRealPath(target: string): string | null {
   }
 }
 
+function errorCode(error: unknown): string {
+  return (error as NodeJS.ErrnoException).code ?? String(error);
+}
+
+// Only a link whose target is gone is broken. Any other error, such as EACCES or ELOOP, says nothing about whether the
+// target is there.
+function readFailure(error: unknown, isSymlink: boolean): string {
+  return isSymlink && isGone(error) ? "Broken symlink" : `Could not be read (${errorCode(error)})`;
+}
+
 function safeReadlink(target: string): string | undefined {
   try {
     return fs.readlinkSync(target);
@@ -243,9 +254,11 @@ function readInstructionFile(spec: {
     base.symlinkTarget = safeReadlink(spec.fullPath);
   }
 
-  const realTarget = safeRealPath(spec.fullPath);
-  if (!realTarget) {
-    warnings.push(base.isSymlink ? "Broken symlink" : "Could not resolve path");
+  let realTarget: string;
+  try {
+    realTarget = fs.realpathSync(spec.fullPath);
+  } catch (error) {
+    warnings.push(readFailure(error, base.isSymlink));
     return { record: base, rawText: null };
   }
   base.canonicalPath = realTarget;
@@ -258,8 +271,8 @@ function readInstructionFile(spec: {
   let fileStat: fs.Stats;
   try {
     fileStat = fs.statSync(realTarget);
-  } catch {
-    warnings.push("Could not stat file");
+  } catch (error) {
+    warnings.push(readFailure(error, base.isSymlink));
     return { record: base, rawText: null };
   }
   if (!fileStat.isFile()) {
@@ -288,8 +301,8 @@ function readInstructionFile(spec: {
     } else {
       rawBuffer = fs.readFileSync(realTarget);
     }
-  } catch {
-    warnings.push("File exists but could not be read");
+  } catch (error) {
+    warnings.push(readFailure(error, base.isSymlink));
     return { record: base, rawText: null };
   }
 
@@ -320,8 +333,19 @@ function collectRuleFiles(
 ): LoadedInstruction[] {
   const dirStat = safeLstat(rulesDir);
   if (!dirStat) return [];
-  const realDir = safeRealPath(rulesDir);
-  if (!realDir || !isAllowedTarget(realDir, opts.boundaries)) {
+  let realDir: string;
+  try {
+    realDir = fs.realpathSync(rulesDir);
+  } catch (error) {
+    const shown = compactPath(rulesDir, opts.userHome);
+    globalWarnings.push(
+      dirStat.isSymbolicLink() && isGone(error)
+        ? `Broken symlink for rules folder: ${shown}`
+        : `Could not read rules folder: ${shown} (${errorCode(error)})`,
+    );
+    return [];
+  }
+  if (!isAllowedTarget(realDir, opts.boundaries)) {
     globalWarnings.push(`Skipped rules folder outside home directories: ${compactPath(rulesDir, opts.userHome)}`);
     return [];
   }
@@ -331,8 +355,8 @@ function collectRuleFiles(
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    } catch {
-      globalWarnings.push(`Could not list rules folder: ${compactPath(dir, opts.userHome)}`);
+    } catch (error) {
+      globalWarnings.push(`Could not list rules folder: ${compactPath(dir, opts.userHome)} (${errorCode(error)})`);
       return;
     }
     for (const entry of entries) {
