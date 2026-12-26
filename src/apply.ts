@@ -3915,7 +3915,7 @@ function copyPlainTree(from: string, to: string): void {
 type GrokChanges = { stages: string[]; notices: string[]; changed: boolean; undo: Array<() => string | null>; settle: Array<() => string | null> };
 
 type Custody = { identity: string; hash: string };
-const sameCustody = (a: Custody | null, b: Custody | null): boolean => a !== null && b !== null && a.identity === b.identity && a.hash === b.hash;
+export const sameCustody = (a: Custody | null, b: Custody | null): boolean => a !== null && b !== null && a.identity === b.identity && a.hash === b.hash;
 
 function pathExists(target: string): boolean {
   try {

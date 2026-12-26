@@ -9,7 +9,9 @@ import {
   editAntigravityHookGroup,
   editGrokDisabledHook,
   editPiExtensionToggle,
+  grokCustodyOf,
   piExtensionMatches,
+  sameCustody,
   settingsPlace,
   settingsReloads,
   type ApplyOptions,
@@ -1534,7 +1536,7 @@ function scanOpenCodePlugins(opencodeHome: string, records: HookRecord[]): void 
   }
 }
 
-type LoadedHook = { harness: HarnessId; slug: string };
+type LoadedHook = { harness: HarnessId; slug: string; canReplace: () => boolean };
 
 // The plugins holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
@@ -1547,6 +1549,16 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
     return isRecord(value) ? value : {};
   };
   for (const { harness, slug, folder } of loadedPlugins(home, homes, loadProfiles(home)).plugins) {
+    // Checking ownership reads the whole plugin. Do it once per folder, only for a planned omission of a loaded hook.
+    let owned: boolean | undefined;
+    const canReplace = () => {
+      if (harness !== "grok") return harness !== "antigravity";
+      if (owned === undefined) {
+        const { custody, recorded } = grokCustodyOf(home, folder);
+        owned = sameCustody(custody, recorded);
+      }
+      return owned;
+    };
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const uncounted = new Map<string, Map<string, string[]>>();
@@ -1580,7 +1592,7 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
           return at >= 0;
         });
       };
-      if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug }]);
+      if (holds()) loaded.set(hook.part.id, [...(loaded.get(hook.part.id) ?? []), { harness, slug, canReplace }]);
     }
   }
   return loaded;
@@ -1782,11 +1794,12 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
 }
 
 function annotateHookDuplicates(records: HookRecord[], { parts, loaded }: ReturnType<typeof scanLibraryHooks>, homes: Homes, omissions: readonly DedupeOmission[]): void {
-  // A profile may already omit a hook that another profile still loads. Antigravity's installed copy is never replaced.
+  // Another profile may still load an omitted hook. Regeneration also leaves installed Antigravity copies and
+  // Grok Build folders that no longer match Packdeck's record in place, so those loads still count but cannot be fixed.
   const removable = new Set<string>();
   for (const { kind, harness, slug, partId } of omissions) {
-    if (kind !== "hook" || !partId || harness === "antigravity") continue;
-    if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug)) removable.add(`${harness}:${partId}`);
+    if (kind !== "hook" || !partId) continue;
+    if (loaded.get(partId)?.some((copy) => copy.harness === harness && copy.slug === slug && copy.canReplace())) removable.add(`${harness}:${partId}`);
   }
   const isActiveStatus = (status: EntityStateStatus) =>
     status === "on" || status === "allowed" || status === "enforced" || status === "still-active";
