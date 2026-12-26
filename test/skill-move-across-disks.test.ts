@@ -364,8 +364,9 @@ for (const { system, back } of [...systems.map((system) => ({ system, back: "" }
   const { homes, engine, disabled, off, skill, skillRoot } = setup(t, "cursor");
   const from = path.join(skillRoot("cursor"), "changelog"), to = path.join(disabled, "cursor", "changelog");
   skill(from, "changelog");
-  // Whole milliseconds, so that the time somebody sets back is the same.
-  for (const file of whole) fs.utimesSync(path.join(from, file), new Date("2026-08-01T10:00:00Z"), new Date("2026-08-01T10:00:00Z"));
+  // The incomplete file never gets its original time. Give it whole milliseconds too, so an edit can restore that exact time.
+  const time = new Date("2026-08-01T10:00:00Z");
+  for (const file of whole) fs.utimesSync(path.join(from, file), time, time);
   engine.scan();
   if (back) withoutChangeTime(t, disabled);
   if (system) asOnWindows(t);
@@ -373,7 +374,11 @@ for (const { system, back } of [...systems.map((system) => ({ system, back: "" }
   let parts = 0, full = true, rewrite = "", theirs = "", failed = false;
   t.mock.method(fs, "writeSync", (handle: number, part: Buffer, done: number) => {
     if (!full || parts++ === 0) return writeSync(handle, part, done);
-    if (parts === 2) return writeSync(handle, part, done, 5);
+    if (parts === 2) {
+      const written = writeSync(handle, part, done, 5);
+      if (back) fs.futimesSync(handle, time, time);
+      return written;
+    }
     failed = true;
     throw Object.assign(new Error(refusedBy), { code: "ENOSPC" });
   });
@@ -524,7 +529,7 @@ if (process.platform === "linux") moveTest("a skill on a disk of an unknown kind
   skill(folder, "changelog");
   engine.scan();
   const { statfsSync } = fs;
-  t.mock.method(fs, "statfsSync", (at: string) => Object.assign(statfsSync(at), at.startsWith(skills) ? { type: 0x65735546 } : {}));
+  t.mock.method(fs, "statfsSync", (at: string) => Object.assign(statfsSync(at), path.resolve(at) === skills ? { type: 0x65735546 } : {}));
   engine.allPacksOff();
   assert.deepEqual([fs.existsSync(folder), under(parked)], [false, whole]);
   engine.restore();
