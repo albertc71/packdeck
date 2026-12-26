@@ -19,11 +19,12 @@ export const AGENTS: { id: AgentId; label: string; manifest: string }[] = [
   { id: "claude", label: "Claude Code", manifest: "Reads .claude-plugin/plugin.json." },
   { id: "codex", label: "Codex", manifest: "Reads .codex-plugin/plugin.json before a root plugin.json." },
   { id: "antigravity", label: "Antigravity", manifest: "Reads a root plugin.json, agents/, hooks.json and mcp_config.json." },
-  { id: "grok", label: agentName("grok"), manifest: "Reads .grok-plugin/plugin.json. Loads the Claude Code-compatible plugin Packdeck publishes to Grok Build's plugins folder." },
+  { id: "grok", label: agentName("grok"), manifest: "Uses the first manifest it finds: root plugin.json, then .grok-plugin/plugin.json, then .claude-plugin/plugin.json. Loads the Claude Code-compatible plugin Packdeck publishes to Grok Build's plugins folder." },
 ];
 
 // Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04; Antigravity's rows
 // and Codex's manifest order as agy plugin validate 1.5 and codex 0.174 read a plugin.
+// Grok Build's manifest order follows MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build).
 // "unconfirmed" marks what the documentation does not settle; it is never treated as loading.
 export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   claude: {
