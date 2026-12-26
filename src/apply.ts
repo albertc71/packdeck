@@ -3324,7 +3324,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
     }
   }
   const previousOmissions = new Map(record.leftOut?.map((item) => [item.directory, item]));
-  return { dedupe: { omitHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills, previousOmissions } };
+  return { dedupe: { omitHooks: new Map(), askHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills, previousOmissions } };
 }
 
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
