@@ -31,11 +31,12 @@ const PACKDECK_FILES = [
 
 // crew says whether the crew reader is on: it reads the person's own .claude and .agents folders wherever the
 // environment points Packdeck. checked holds the hook and agent folders of agents the person added. scripts, markers,
-// programFolders and shells come from the hooks in the agents' settings, and searchPath holds the folders of PATH.
+// programFolders and shells come from the hooks in the agents' settings, and searchPath holds the folders of PATH. slugs
+// names the plugins of the profiles that are on.
 export function rebuildReads(
   homes: Homes,
-  { crew = false, checked = [], scripts = [], markers = [], programFolders = [], shells = [], searchPath = [] }:
-    { crew?: boolean; checked?: string[]; scripts?: string[]; markers?: string[]; programFolders?: string[]; shells?: string[]; searchPath?: string[] } = {},
+  { crew = false, checked = [], scripts = [], markers = [], programFolders = [], shells = [], searchPath = [], slugs = [] }:
+    { crew?: boolean; checked?: string[]; scripts?: string[]; markers?: string[]; programFolders?: string[]; shells?: string[]; searchPath?: string[]; slugs?: string[] } = {},
 ): RebuildReads {
   const at = resolveHarnessHomes(homes);
   const homeFolders = [at.claude, at.codex, at.gemini, at.geminiCli, at.grok, at.pi, at.copilot, at.kimi, at.kimiCode, at.opencode, at.cursor, at.agents];
@@ -73,12 +74,15 @@ export function rebuildReads(
     path.join(at.opencode, "plugins"),
     // An agent's own plugin put here shows under third-party plugins with no setting naming it.
     ...[at.gemini, at.grok].map((home) => path.join(home, "plugins")),
+    // Codex keeps its copies of the profiles' plugins here, each in a folder of its own. Installing one again leaves its
+    // settings as they were and only a new version in that folder.
+    ...["", ...slugs].map((slug) => path.join(at.codex, "plugins", "cache", "packdeck", slug)),
     ...[at.claude, at.cursor].map((home) => path.join(home, "rules")),
     ...(crew ? [path.join(at.userHome, ".agents", "skills"), path.join(at.userHome, ".claude", "skills")] : []),
   ];
   const unfollowed = [
     { path: path.join(homes.packdeck, "generated"), why: "Packdeck writes these copies of its profiles together with files that are followed" },
-    ...[at.claude, at.codex].map((home) => ({ path: path.join(home, "plugins", "cache"), why: "a plugin put here or taken away is also named in the agent's followed settings" })),
+    ...[at.claude, at.codex].map((home) => ({ path: path.join(home, "plugins", "cache"), why: "a plugin put here or taken away is also named in the agent's followed settings, and Codex's copies of the profiles are followed" })),
     { path: path.join(homes.packdeck, "threads"), why: "only Packdeck writes a conversation, and its screen reads it when it opens" },
     { path: path.join(homes.packdeck, "agents"), why: "plugins.json names each agent logo by its digest" },
     { path: path.join(homes.packdeck, "disabled"), why: "entities.json and manifest.json, both followed, name everything moved here" },

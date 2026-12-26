@@ -7,13 +7,14 @@ import { agentRegistry } from "../../src/agent-plugins.ts";
 import { CREW_ID } from "../../src/crew-reader-contract.ts";
 import { whileShowing } from "../../src/closed-folders.ts";
 import { hookReads, oncePerFile } from "../../src/hooks.ts";
-import { homesFromEnv, withCustomSkillRoots } from "../../src/paths.ts";
+import { homesFromEnv, pluginSlug, withCustomSkillRoots } from "../../src/paths.ts";
 import { loadPlugins, type Plugin } from "../../src/plugins.ts";
 import { claudeServersDigest, rebuildReads, type RebuildReads } from "../../src/rebuild-reads.ts";
-import { loadSettings } from "../../src/store.ts";
+import { loadProfiles, loadSettings } from "../../src/store.ts";
 import { MAX_PENDING_PATHS, type FsChangeEvent } from "./requests.ts";
 
-// Every folder on the list for all agents at once is about 65; the rest is room for own folders and links.
+// Every folder on the list for all agents at once is about 65; the rest is room for own folders, links and one
+// for each profile that is on.
 export const MAX_WATCHERS = 96;
 export const DEFAULT_DEBOUNCE_MS = 250;
 const CLAUDE_JSON_POLL_MS = 2000;
@@ -261,7 +262,11 @@ export function readsForWatchEnv(env: NodeJS.ProcessEnv): RebuildReads {
   try {
     hooks = whileShowing(() => hookReads(homes, homes.packdeck));
   } catch { /* The engine answers with the reason, and the file that would fix it is on the list by its own name. */ }
-  return rebuildReads(homes, { crew: plugins.some(({ id, enabled }) => id === CREW_ID && enabled), checked, ...hooks, searchPath: (env.PATH ?? "").split(path.delimiter).filter((folder) => path.isAbsolute(folder)) });
+  let slugs: string[] = [];
+  try {
+    slugs = loadProfiles(homes.packdeck).filter(({ on }) => on).map(({ name }) => pluginSlug(name));
+  } catch { /* The engine answers with the reason, and profiles.json is followed. */ }
+  return rebuildReads(homes, { crew: plugins.some(({ id, enabled }) => id === CREW_ID && enabled), checked, ...hooks, slugs, searchPath: (env.PATH ?? "").split(path.delimiter).filter((folder) => path.isAbsolute(folder)) });
 }
 
 export function createLiveWatcher(options: LiveWatcherOptions) {

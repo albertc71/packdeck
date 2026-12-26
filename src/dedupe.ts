@@ -7,7 +7,7 @@ import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
-import { isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
+import { closedBy, isLeftOut, isShowing, whileShowing } from "./closed-folders.ts";
 import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
@@ -119,8 +119,8 @@ export interface HarnessDedupeSelection {
   reads: { skills: string[]; hooks: string[]; agents: string[] };
   activeItems: DedupeItem[];
   emittedProfileItems: DedupeItem[];
-  // The skills in the plugins on disk, which can hold more than the switches give until the next write: a Packdeck whose
-  // library switches did not reach profiles left the switched-off skills in them.
+  // The skills in the plugins on disk (for Codex, the copy Codex installed), which can still hold switched-off skills
+  // when an older Packdeck wrote the plugin without applying library switches or when codex plugin add failed.
   publishedSkills?: string[];
   shadowed: DedupeOverlap[];
   activeDuplicates: DedupeOverlap[];
@@ -1461,6 +1461,7 @@ function extractHooksFromObject(
   hookHome?: HookHome,
   pluginRoot?: string,
   fromPlugin = pluginRoot !== undefined,
+  anyLauncher = false,
 ): void {
   const hooksVal = obj.hooks;
   if (!hooksVal || typeof hooksVal !== "object" || Array.isArray(hooksVal)) return;
@@ -1489,7 +1490,7 @@ function extractHooksFromObject(
       ? [expandRoot(command), ...explicitArgs.map(expandRoot)]
       : null;
     const within = fromPlugin ? pluginRoot : undefined;
-    const identityWith = (home?: HomeReader | null) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, home });
+    const identityWith = (home?: HomeReader | null) => writtenHookIdentity({ event, matcher, hookType, target: expandedTarget, argv: explicitArgv }, baseDir, { within, anyLauncher, home });
     const everywhere = hookHome?.everywhere, claude = rootId === "claude" ? hookHome?.claude(record.shell) : null;
     const identity = identityWith(everywhere);
     const name = `${normalizeHookEvent(event)}:${matcher || "*"}:${rawTarget.trim()}`;
@@ -1520,6 +1521,13 @@ function extractHooksFromObject(
       }
     }
   }
+}
+
+// What the hooks in a plugin's hooks file are compared by in the Hooks list.
+export function pluginHookIdentities(declared: Record<string, unknown>, file: string, pluginRoot: string): CanonicalIdentity[] {
+  const items: DedupeItem[] = [];
+  extractHooksFromObject(declared, "", file, items, path.dirname(file), undefined, pluginRoot, true, true);
+  return items.map(({ identity }) => identity);
 }
 
 // Where a hook's words would start a local script, whether or not a file is there.
@@ -2636,7 +2644,26 @@ export function verifyGrokInspect(
   }
 }
 
-// The plugin folders each agent loads for the profiles. Claude Code and Codex are given Packdeck's own, and Grok Build
+// The copy of a profile's plugin that Codex runs, or undefined when it holds none. Codex 0.179 and 0.180 pick it this
+// way: only a plain folder with a version's name counts, one named local comes first, and otherwise the highest version.
+// Every version Packdeck writes starts 0.0.0-h, and Codex orders those as text.
+function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]): string | undefined {
+  const cache = path.join(codexHome, "plugins", "cache", "packdeck", slug);
+  try {
+    const versions = fs.readdirSync(cache, { withFileTypes: true }).filter((entry) => entry.isDirectory() && /^[\w.+-]+$/.test(entry.name)).map((entry) => entry.name).sort();
+    const version = versions.includes("local") ? "local" : versions.at(-1);
+    return version === undefined ? undefined : path.join(cache, version);
+  } catch (error) {
+    // Whoever shows a closed Codex home names that folder itself.
+    if (!isGone(error) && !closedBy(codexHome)) {
+      pushWarningOnce(warnings, { code: "unreadable-path", harness: "codex", path: cache, message: `${cache} could not be listed (${(error as NodeJS.ErrnoException).code ?? "error"})` });
+    }
+    return undefined;
+  }
+}
+
+// The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it
+// installed, which falls behind Packdeck's own when an install fails, so its copy counts wherever it holds one. Grok Build
 // loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
 // it writes for Antigravity runs nowhere: only a copy installed there earlier counts, whose setting Packdeck may have to
 // leave as it is, so Antigravity's config and not the profile's switch says whether that copy runs.
@@ -2645,7 +2672,7 @@ export function loadedPlugins(
   homes: Homes,
   profiles: readonly Profile[],
   warnings?: DedupeWarning[],
-): { plugins: { harness: CopyHarness; profile: Profile; slug: string; folder: string }[]; grokFallbacks: GrokFallbackStatus[] } {
+): { plugins: { harness: CopyHarness; profile: Profile; slug: string; folder: string; installedInCodex: boolean }[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const recordedGrokSlugs = Object.keys(loadState(home).grokPlugins ?? {})
     .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
@@ -2665,8 +2692,10 @@ export function loadedPlugins(
     .filter((harness) => !homes.inactiveAgents?.includes(harness))
     .flatMap((harness) => profiles.flatMap((profile) => {
       const slug = pluginSlug(profile.name);
-      const folder = path.join(places[harness].root, slug);
-      return places[harness].loads(slug, profile.on) && fs.existsSync(folder) ? [{ harness, profile, slug, folder }] : [];
+      if (!places[harness].loads(slug, profile.on)) return [];
+      const installed = harness === "codex" ? codexCopy(homes.codex, slug, warnings) : undefined;
+      const folder = installed ?? path.join(places[harness].root, slug);
+      return fs.existsSync(folder) ? [{ harness, profile, slug, folder, installedInCodex: installed !== undefined }] : [];
     }));
   return { plugins, grokFallbacks };
 }
@@ -2811,10 +2840,11 @@ function scanPublishedPluginForHarness(
   return items;
 }
 
-function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem): string {
+function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: DedupeItem, installedInCodex: boolean): string {
   const what = `${pub.kind} ${pub.name}`;
   if (pub.declaredBySkill) return `Skill ${pub.declaredBySkill} in published plugin ${pub.slug} declares ${what}, which ${harness} also loads from ${twin.root}, so it runs twice while the skill is in use; Packdeck leaves both in place`;
   if (twin.sourceKind === "root") {
+    if (installedInCodex) return `The copy of ${pub.slug} installed in Codex still carries ${what} while Codex also loads it from ${twin.root}; run packdeck dedupe --fix to install the plugin again`;
     return harness === "antigravity"
       ? `The copy of ${pub.slug} installed in Antigravity still carries ${what} while Antigravity also loads it from ${twin.root}; Packdeck leaves that copy in place`
       : `Published plugin ${pub.slug} still carries ${what} for ${harness} while ${harness} also loads it from ${twin.root}; run packdeck dedupe --fix to regenerate`;
@@ -2862,13 +2892,22 @@ export function runDedupeCheck(
       const loadsBoth = (items: readonly DedupeItem[]) => items.every((item) => mine.some(({ slug }) => slug === item.slug));
       selection.activeDuplicates = selection.activeDuplicates.filter(({ kind, items }) =>
         items.some((item) => item.sourceKind === "root") || (kind !== "hook" && loadsBoth(items)));
-      const publishedItems = mine.flatMap(({ folder, profile, slug }) => scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings));
-      // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
-      // skill. Where one of the two agents has the skill, the command sits among the other's skills.
-      const commandSkills = new Set(mine.flatMap(({ folder }) => {
-        const written = readJsonSafe(path.join(folder, COMMANDS_RECORD), [], copyHarness)?.commands;
-        return Array.isArray(written) ? written.flatMap((item) => typeof item?.skillFile === "string" ? [normalizePath(path.join(folder, path.dirname(item.skillFile)))] : []) : [];
-      }));
+      const commandSkills = new Set<string>();
+      const publishedItems = mine.flatMap(({ folder, profile, slug, installedInCodex }) => {
+        try {
+          const items = scanPublishedPluginForHarness(folder, profile, slug, copyHarness, warnings);
+          // A command written as a skill for Codex or Antigravity can share a switched-off skill's name, and it is not that
+          // skill. Where one of the two agents has the skill, the command sits among the other's skills.
+          const written = readJsonSafe(path.join(folder, COMMANDS_RECORD), [], copyHarness)?.commands;
+          if (Array.isArray(written)) for (const item of written) if (typeof item?.skillFile === "string") commandSkills.add(normalizePath(path.join(folder, path.dirname(item.skillFile))));
+          return items;
+        } catch (error) {
+          const { code } = error as NodeJS.ErrnoException;
+          if (!installedInCodex || code === undefined) throw error;
+          pushWarningOnce(warnings, { code: "unreadable-path", harness: copyHarness, path: folder, message: `${folder} could not be read (${code})` });
+          return [];
+        }
+      });
       selection.publishedSkills = publishedItems.flatMap((item) => item.kind === "skill" && path.basename(path.dirname(item.path)) !== "command-skills" && !commandSkills.has(normalizePath(item.path)) ? [item.name] : []);
       const loadedHooks: DedupeItem[] = [];
       // A skill's own hooks come last and never join loadedHooks: they run while their skill is in use, beside every
@@ -2894,7 +2933,7 @@ export function runDedupeCheck(
           items: [twin, pub],
           sameContent: sameContentIn(copyHarness, twin, pub),
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
-          detail: publishedTwinDetail(copyHarness, twin, pub),
+          detail: publishedTwinDetail(copyHarness, twin, pub, mine.some(({ slug, installedInCodex }) => installedInCodex && slug === pub.slug)),
         });
       }
     }
