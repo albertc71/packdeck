@@ -2,7 +2,7 @@
 import * as React from "react"
 
 import { HarnessIcon } from "@/components/harness-icons"
-import { ActivityIcon, CpuIcon, LayersIcon, LibraryIcon, MessageSquareIcon, PlusIcon, RefreshCwIcon, RotateCcwIcon, SearchIcon, ShieldCheckIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
+import { ActivityIcon, CpuIcon, HouseIcon, LibraryIcon, MessageSquareIcon, PlusIcon, RefreshCwIcon, RotateCcwIcon, SearchIcon, ShieldCheckIcon, SlidersHorizontalIcon, SparklesIcon } from "@/components/icons"
 import { PackdeckBrand } from "@/components/packdeck-brand"
 import { Button } from "@/components/ui/button"
 import {
@@ -50,7 +50,7 @@ export function PanelSidebar() {
   const agentsLabel = [here.length ? `${count(here.length, "agent")} ready` : "", closed.length ? `${here.length ? closed.length : count(closed.length, "agent")} can't open: ${nameList(closed.map((agent) => agent.display))}` : ""].filter(Boolean).join(", ")
   // A view switched off in Plugins leaves the sidebar; the palette still reaches Plugins, so it can be switched on again.
   const sections = ([
-    ["profiles", LayersIcon],
+    ["profiles", HouseIcon],
     ["skills", LibraryIcon],
     ["loadout", CpuIcon],
     ["studio", SparklesIcon],
