@@ -3254,9 +3254,17 @@ function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]):
   }
 }
 
+// An installed plugin defaults to on. Keep an unrecognized value distinct from an explicit disable.
+export function antigravityPluginSetting(setting: unknown): boolean | undefined {
+  const enabled = setting && typeof setting === "object" && !Array.isArray(setting)
+    ? (setting as { enabled?: unknown }).enabled
+    : setting;
+  return enabled === undefined ? true : typeof enabled === "boolean" ? enabled : undefined;
+}
+
 export function antigravityPluginEnabled(plugins: unknown, slug: string): boolean {
   const setting = (plugins as Record<string, unknown> | undefined)?.[slug];
-  return setting !== false && (setting as { enabled?: unknown } | undefined)?.enabled !== false;
+  return antigravityPluginSetting(setting) !== false;
 }
 
 interface LoadedPlugin {

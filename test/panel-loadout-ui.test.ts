@@ -244,8 +244,7 @@ test("the notices of a closed agent folder and a closed subagent folder both say
   }
 });
 
-// Intent: Loadout view shows an Antigravity pack hook with Antigravity's tool name and marks it Duplicate
-// against run_command in Antigravity's settings, not against Bash.
+// Antigravity calls Bash run_command, but a matching profile is not an installation (docs/plugin-parts.md).
 test("Loadout view Antigravity tab matches a pack's Bash hook with run_command in settings and not with Bash", async (t) => {
   const { dir, doc, nav, requests } = await setup(t);
   const bin = path.join(dir, "stand-in-bin");
@@ -293,16 +292,27 @@ test("Loadout view Antigravity tab matches a pack's Bash hook with run_command i
   );
 
   const hookRows = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]')];
-  assert.ok(doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("1 dup"));
+  assert.ok(!doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("dup"));
   const runCmdRows = hookRows();
-  const profileDupRow = runCmdRows.find((row) => row.textContent?.includes("profile:Work"));
+  const matched = runCmdRows.find((row) => row.textContent?.includes("profile:Work"));
   const installedRunCmdRow = runCmdRows.find((row) => row.textContent?.includes("gemini/hooks.json"));
-  assert.ok(profileDupRow);
+  assert.ok(matched);
   assert.ok(installedRunCmdRow);
-  assert.equal(profileDupRow.getAttribute("data-testid"), "loadout-entry:hook:PreToolUse (run_command) · echo");
-  assert.equal(profileDupRow.getAttribute("data-resolution"), "duplicate");
-  assert.ok(profileDupRow.textContent?.includes("gemini/hooks.json"));
+  assert.equal(matched.getAttribute("data-testid"), "loadout-entry:hook:PreToolUse (run_command) · echo");
+  assert.equal(matched.getAttribute("data-resolution"), "comparison");
+  assert.match(matched.textContent!, /Comparison/);
+  assert.match(matched.textContent!, /Matches gemini\/hooks\.json/);
+  assert.match(matched.textContent!, /Packdeck does not install/);
+  assert.doesNotMatch(matched.textContent!, /runs twice|Duplicate|Active/);
   assert.equal(installedRunCmdRow.getAttribute("data-resolution"), "active");
+
+  const filter = (label: string) => [...doc.querySelectorAll("button")].find((button) => button.textContent === label)!;
+  filter("Loaded (1)").click();
+  await waitForDom(doc, "only the installed hook is loaded", () => hookRows().length === 1);
+  assert.match(hookRows()[0].textContent!, /gemini\/hooks\.json/);
+  assert.doesNotMatch(hookRows()[0].textContent!, /profile:Work/);
+  filter("All").click();
+  await waitForDom(doc, "comparison visible again", () => hookRows().length === 2);
 
   writeAgyMatcher("Bash");
   doc.querySelector<HTMLButtonElement>('[aria-label="Reload loadout preview"]')!.click();
@@ -312,12 +322,14 @@ test("Loadout view Antigravity tab matches a pack's Bash hook with run_command i
 
   assert.ok(!doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("dup"));
   const bashRows = hookRows();
-  const profileActiveRow = bashRows.find((row) => row.textContent?.includes("profile:Work"));
+  const unmatched = bashRows.find((row) => row.textContent?.includes("profile:Work"));
   const installedBashRow = bashRows.find((row) => row.textContent?.includes("gemini/hooks.json"));
-  assert.ok(profileActiveRow);
+  assert.ok(unmatched);
   assert.ok(installedBashRow);
-  assert.equal(profileActiveRow.getAttribute("data-testid"), "loadout-entry:hook:PreToolUse (run_command) · echo");
-  assert.equal(profileActiveRow.getAttribute("data-resolution"), "active");
+  assert.equal(unmatched.getAttribute("data-testid"), "loadout-entry:hook:PreToolUse (run_command) · echo");
+  assert.equal(unmatched.getAttribute("data-resolution"), "comparison");
+  assert.match(unmatched.textContent!, /Packdeck does not install/);
+  assert.doesNotMatch(unmatched.textContent!, /Matches|gemini\/hooks\.json|Active/);
   assert.equal(installedBashRow.getAttribute("data-resolution"), "active");
 });
 

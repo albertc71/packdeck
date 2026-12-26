@@ -68,6 +68,7 @@ function resolutionBadge(resolution: LoadoutResolution): { label: string; varian
   switch (resolution) {
     case "active": return { label: "Active", variant: "success" }
     case "duplicate": return { label: "Duplicate", variant: "destructive" }
+    case "comparison": return { label: "Comparison", variant: "outline" }
     case "shadowed": return { label: "Shadowed", variant: "warning" }
     case "needs-approval": return { label: "Needs approval", variant: "warning" }
     case "refused": return { label: "Refused", variant: "destructive" }
@@ -155,7 +156,7 @@ export function Loadout() {
     if (!report) return []
     if (showAllAgents) return report.agents
     const active = report.agents.filter(
-      (a) => a.folderFound || a.folderClosed || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.totals.shadowed > 0 || a.totals.needsApproval > 0 || a.totals.refused > 0,
+      (a) => a.folderFound || a.folderClosed || a.totals.loaded > 0 || a.workspaceDirsRead.length > 0 || a.totals.shadowed > 0 || a.totals.comparison > 0 || a.totals.needsApproval > 0 || a.totals.refused > 0,
     )
     return active.length > 0 ? active : report.agents
   }, [report, showAllAgents])
@@ -431,12 +432,12 @@ export function Loadout() {
                 onClick={() => setKindFilter("all")}
               >
                 <ActivityIcon className="size-3" />
-                All ({activeAgent.totals.loaded})
+                All ({activeAgent.totals.comparison ? activeAgent.entries.length : activeAgent.totals.loaded})
               </Button>
               {ALL_KINDS.map((kind) => {
                 const bucket = activeAgent.totals.byKind[kind]
                 const { label, Icon } = KIND_META[kind]
-                const totalKnown = bucket.loaded + bucket.shadowed + bucket.disabled + bucket.needsApproval + bucket.refused
+                const totalKnown = bucket.loaded + bucket.comparison + bucket.shadowed + bucket.disabled + bucket.needsApproval + bucket.refused
                 return (
                   <Button
                     key={kind}
@@ -451,7 +452,7 @@ export function Loadout() {
                     <span>{label}</span>
                     <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
                       {kind === "mcp" || kind === "hook"
-                        ? `${bucket.loaded} · ${fmtBytes(bucket.configOnlyBytes)} cfg`
+                        ? `${bucket.loaded}${bucket.comparison ? " loaded" : ""} · ${fmtBytes(bucket.configOnlyBytes)} cfg`
                         : `${bucket.loaded} · ~${bucket.descriptionTokens} tok`}
                     </span>
                   </Button>
@@ -663,7 +664,9 @@ export function Loadout() {
                             </div>
                           </TableCell>
                           <TableCell className="text-right whitespace-nowrap tabular-nums">
-                            {entry.costKind === "config-metadata" ? (
+                            {entry.resolution === "comparison" ? (
+                              <span className="text-muted-foreground">—</span>
+                            ) : entry.costKind === "config-metadata" ? (
                               <>
                                 <div className={`text-xs font-medium ${entry.activeOnSession ? "text-muted-foreground" : "text-muted-foreground line-through"}`}>
                                   {fmtBytes(entry.descriptionBytes)}
