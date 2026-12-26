@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { verifyGrokInspect } from "../src/dedupe.ts";
+import { comparableHookIdentity, needsShellExecution, verifyGrokInspect } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { shellVariables } from "../src/hook-home.ts";
@@ -447,12 +447,99 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
   assert.deepEqual([list("installed").map((hook) => hook.duplicateStatus.status), reported()], [["unique", "unique"], []]);
 });
 
+// Intent: packdeck dedupe lists, Deduplicate clears and the Hooks list marks a pack hook that the settings hold too when its
+// command has a backslash inside double quotes that a shell keeps, such as grep "\.ts".
+test("a pack hook with a backslash a shell keeps is listed, marked and cleared beside the settings hook that gives its program the same argument, and stays beside one that gives another", (t) => {
+  const { bin, homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
+  const grep = writeExecutableStandIn(bin, "grep"), pack = String.raw`grep "\.ts"`;
+  // The settings line, then whether a shell gives grep the argument \.ts from it.
+  const lines: [command: string, same: boolean][] = [
+    [pack, true], [String.raw`grep '\.ts'`, true], [String.raw`"${grep}" "\.ts"`, true], [String.raw`grep "\."ts`, true],
+    ['grep ".ts"', false], [String.raw`grep \.ts`, false], [String.raw`grep "\.tsx"`, false], [String.raw`grep "\\\.ts"`, false], [String.raw`grep "\.ts" "\.ts"`, false],
+  ];
+  const matchers = (same: boolean) => lines.flatMap(([, is], index) => (is === same ? [`Tool${index}`] : []));
+  add("guard", lines.map((_, index) => ({ matcher: `Tool${index}`, command: pack })));
+  allowAll();
+  profileOn();
+  const settings = path.join(homes.claude, "settings.json");
+  write(settings, declared(lines.map(([command], index) => ({ matcher: `Tool${index}`, command }))));
+  const own = () => JSON.parse(fs.readFileSync(settings, "utf8")).hooks, before = own();
+  const reported = () => panel["packdeck.dedupe"]({}).activeDuplicates.filter(({ kind }) => kind === "hook").map(({ harness, items }) => `${harness} ${items[1].hookMeta!.matcher}`).sort();
+  const marked = (kind: "installed" | "library", status: string) => list(kind).filter(({ duplicateStatus }) => duplicateStatus.status === status).map(({ matcher }) => matcher).sort();
+  const heldIn = (file: string) => JSON.parse(fs.readFileSync(file, "utf8")).hooks.PreToolUse.map(({ matcher }: { matcher: string }) => matcher).sort();
+  assert.deepEqual(reported(), ["claude", "grok"].flatMap((agent) => matchers(true).map((matcher) => `${agent} ${matcher}`)));
+  for (const kind of ["library", "installed"] as const) assert.deepEqual([marked(kind, "active-duplicate"), marked(kind, "unique")], [matchers(true), matchers(false)], kind);
+  panel["packdeck.dedupe"]({ fix: true });
+  assert.deepEqual(reported(), []);
+  assert.deepEqual([marked("library", "inactive-duplicate"), marked("library", "unique")], [matchers(true), matchers(false)]);
+  assert.deepEqual([path.join(plugin, "hooks", "hooks.json"), path.join(homes.grok, "plugins", "pd-work", "hooks", "hooks.json")].map(heldIn), [matchers(false), matchers(false)]);
+  assert.equal(heldIn(path.join(plugin, "hooks", "codex-hooks.json")).length, lines.length, "Codex's settings hold none of them");
+  assert.deepEqual(own(), before);
+});
+
+// The same intent. Rule: a settings line with double quotes is the same hook as a plugin's line only when sh gives both
+// programs the same words, and always when sh keeps every backslash as written and the quotes hold no dollar sign, backtick,
+// double quote or line break. Packdeck leaves a line with one of those unread, even where sh keeps it. sh itself is asked,
+// not the reader under test.
+test("bounded check: a double-quoted argument is compared as the words sh gives, and is read whenever sh keeps each backslash and it holds no dollar sign, backtick, double quote or line break (every argument of up to 3 of 7 characters)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, () => {
+  const characters = ["\\", ".", " ", "$", "`", '"', "\n"];
+  const args = [""];
+  for (let from = 0, length = 1; length <= 3; length++) for (const to = args.length; from < to; from++) args.push(...characters.map((character) => args[from] + character));
+  const lines = args.slice(1).map((text) => `"${text}"`);
+  // Each line is read in a shell of its own, since a quote left open ends the shell that reads it, and such a line gives no words.
+  const asked = spawnSync("/bin/sh", ["-c", String.raw`for line do (eval "set -- $line" && printf '%s\0' "$@") 2>/dev/null; printf '\1'; done`, "sh", ...lines], { env: { PATH: "" }, encoding: "utf8" });
+  assert.equal(asked.status, 0, asked.stderr);
+  const given = asked.stdout.split("\u0001").slice(0, -1).map((words) => words.split("\0").slice(0, -1));
+  assert.equal(given.length, lines.length);
+  const compared = (rest: string) => comparableHookIdentity("PreToolUse", "Bash", "command", `/bin/echo ${rest}`).sha256;
+  // Every list of words a line here gives, or would give if its backslashes were all kept, as a plugin writes it.
+  const inPlugin = new Map([...given, ...args.slice(1).map((text) => [text])].filter((words) => words.length > 0).map((words) => [compared(words.map((word) => `'${word}'`).join(" ")), words]));
+  let kept = 0;
+  for (const [index, line] of lines.entries()) {
+    const text = args[index + 1], match = inPlugin.get(compared(line));
+    if (match) assert.deepEqual(match, given[index], `${JSON.stringify(line)} is compared as words sh does not give`);
+    if (!/^[\\. ]*\\[\\. ]*$/.test(text) || given[index][0] !== text) continue;
+    assert.ok(match, `${JSON.stringify(line)} is not read, though sh keeps each backslash`);
+    kept++;
+  }
+  // sh keeps a backslash before a dot or a space, so of the arguments made of these three, those with no two backslashes in
+  // a row and none at the end: 0, 2 and 8 of them with 1, 2 and 3 characters.
+  assert.deepEqual([lines.length, kept], [7 + 7 ** 2 + 7 ** 3, 2 + 8]);
+});
+
+// The same intent changes only what hooks are compared by. Test Hook starts such a line as an agent does, through a shell,
+// which makes one backslash of the two in the second line. Packdeck's own reader would hand its program both.
+test("Test Hook still leaves a line with a backslash inside double quotes to the shell on macOS and Linux", () => {
+  for (const command of [String.raw`grep "\.ts"`, String.raw`echo "a\\b"`]) assert.equal(needsShellExecution(command, "linux"), true, command);
+});
+
 // Intent: saved hook ids do not change. Saved tags and command line references hold them, so each is typed here as an
 // earlier version gave it.
 test("a settings hook keeps its id for each spelling of its program, its words and every tool", (t) => {
   const { homes, list } = open(t);
   write(path.join(homes.claude, "settings.json"), declared([{ command: "absent hi" }, { matcher: "*", command: "absent hi" }, { matcher: "Bash", command: "/absent/echo hi" }, { matcher: "Bash", command: '"/absent/echo"  hi' }]));
   assert.deepEqual(list("installed").map((hook) => hook.id), ["240c6a28", "85d16425", "b6eb86ee", "b6eb86ee:1"].map((hash) => `claude:settings.json:PreToolUse:${hash}`));
+});
+
+// Intent: as above. These were read with the version that still split the joined command, with no file at the cut path.
+test("a settings hook written with separate arguments keeps its id, also when its script or a file at the path cut at its space changes", (t) => {
+  const { homes, list } = open(t);
+  const known: [args: string[], hash: string][] = [
+    [["my checks/guard.mjs"], "e5ec5614"],
+    [["my checks/guard.mjs", "--strict"], "ed92aee0"],
+    [["checks/guard.mjs", "my rules.txt"], "a30228d8"],
+    [["checks/guard.mjs", 'say "two words"'], "64902018"],
+  ];
+  const script = path.join(homes.claude, "my checks", "guard.mjs");
+  for (const file of [script, path.join(homes.claude, "checks", "guard.mjs")]) write(file, "process.exit(0);\n");
+  write(path.join(homes.claude, "settings.json"), JSON.stringify({ hooks: { PreToolUse: known.map(([args], index) => ({ matcher: `Tool${index}`, hooks: [{ type: "command", command: "/usr/bin/node", args }] })) } }));
+  const ids = () => list("installed").map((hook) => hook.id);
+  const saved = known.map(([, hash]) => `claude:settings.json:PreToolUse:${hash}`);
+  assert.deepEqual(ids(), saved);
+  write(path.join(homes.claude, "my"), "other\n");
+  assert.deepEqual(ids(), saved, "with a file at the cut path");
+  write(script, "edited\n");
+  assert.deepEqual(ids(), saved, "with the script edited");
 });
 
 test("a hook a pack's skill declares runs twice for Claude Code alone, and only while the plugin gives Claude Code that skill", (t) => {
@@ -513,7 +600,7 @@ function settingsOf({ homes }: Pick<ReturnType<typeof open>, "homes">, owner: Ag
 // For the list the intent is that it marks a pack hook as the report does when the settings name its installed program by
 // the full path or through a linked folder, when only one of the two gives every tool as *, or when Antigravity's settings
 // name the tool as Antigravity does, and that a tool named as another agent does is not the pack's.
-test("bounded check: packdeck dedupe lists a pack's hook once for each copy an agent loads beyond the first, and the Hooks list marks it where the settings hold a copy (4 agents' settings, 5 sets of plugins, 9 ways to spell the settings hook, 7 hooks)", (t) => {
+test("bounded check: packdeck dedupe lists a pack's hook once for each copy an agent loads beyond the first, and the Hooks list marks it where the settings hold a copy (4 agents' settings, 5 sets of plugins, 9 ways to spell the settings hook, 8 hooks)", (t) => {
   const own = (s: ReturnType<typeof open>, file: string) => path.join(s.homes.userHome!, "my hooks", file);
   // The word that starts each settings hook. The other program has the same bytes, so only its name tells it apart.
   const program = (name: string, other: string) => (s: ReturnType<typeof open>, way: string) => {
@@ -526,6 +613,8 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
     { matcher: "Grep", agy: "grep_search", pack: `sh "${ROOT}/check.sh" --strict`, starts: program("sh", "node"), rest: (s) => ` "${own(s, "check.sh")}" --strict`, anyProgram: true },
     // Codex's plugin leaves out a command with a double quote, and Antigravity's one with words that need quoting.
     { matcher: "Glob", agy: "find_by_name", pack: `echo 'say "hi"'`, starts: program("echo", "true"), rest: () => ` 'say "hi"'`, leftOut: ["codex", "antigravity"] },
+    // A shell keeps this backslash, and each plugin holds the word in single quotes.
+    { matcher: "Edit", agy: "replace_file_content|edit_file", pack: String.raw`echo "\.ts"`, starts: program("echo", "true"), rest: () => String.raw` "\.ts"`, leftOut: ["antigravity"] },
     // A script started directly is told by its bytes, wherever the person keeps a copy. Windows starts none by its first line.
     ...(process.platform === "win32" ? [] : [{ matcher: "Read", agy: "view_file|read_file", pack: `"${ROOT}/check.sh" --strict`, starts: (s: ReturnType<typeof open>, way: string) => `"${own(s, way === "full path" ? "copy.sh" : way === "another program" ? "other.sh" : "check.sh")}"`, rest: () => " --strict" }]),
     // The two ways to name every tool: the settings hold the one the pack does not.
@@ -599,7 +688,7 @@ test("bounded check: packdeck dedupe lists a pack's hook once for each copy an a
       assert.equal(mine.filter(({ duplicateStatus }) => duplicateStatus.status !== "unique").length, twiceInSettings, `the settings hooks marked: ${where}`);
     }
   }
-  assert.deepEqual([checked, marked], process.platform === "win32" ? [3840, 960] : [5040, 1260]);
+  assert.deepEqual([checked, marked], process.platform === "win32" ? [4480, 1120] : [5760, 1440]);
 });
 
 // Intent: beside Antigravity's settings the list compares a pack's hook by Antigravity's own tool names, as packdeck dedupe
