@@ -1,6 +1,7 @@
 import { checkLink } from "./net-guard.ts";
 import { safeSegments } from "./archive-reader.ts";
 import { PackdeckError } from "./store.ts";
+import type { PackRecord } from "./types.ts";
 
 export type LinkSource =
   | GitSource
@@ -185,6 +186,18 @@ function marketplaceRoot(url: URL): { owner: string; repo: string; filePath: str
 export function marketplaceRepository(url: URL, entry: string): GitSource | null {
   const root = marketplaceRoot(url);
   return root ? githubRepo(root.owner, root.repo, { refpath: root.filePath, fileDepth: root.fileDepth, catalog: { link: url.href, entry } }) : null;
+}
+
+export function marketplaceSource(link: string, entry: string): string {
+  return `${link.split("#", 1)[0]}#${entry}`;
+}
+
+export function matchesRecordedSource(pack: PackRecord, source: string): boolean {
+  if (pack.source === source) return true;
+  // 0.3.0 appended the entry after any fragment already on the link. Ignore that
+  // earlier fragment only when the last one agrees with the recorded choice.
+  const entry = pack.refresh?.entry;
+  return entry !== undefined && pack.source.endsWith(`#${entry}`) && marketplaceSource(pack.source, entry) === source;
 }
 
 export function isMarketplaceEntryName(name: string): boolean {

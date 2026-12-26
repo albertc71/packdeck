@@ -421,8 +421,8 @@ function portableLinkFragment(url: URL, machinePaths: readonly string[]): string
     return "";
   }
   if (link.kind === "marketplace") {
-    const entry = url.hash.slice(1);
-    return isMarketplaceEntryName(entry) && !isUnsafePortableText(entry, machinePaths) ? url.hash : "";
+    const entry = url.hash.slice(url.hash.lastIndexOf("#") + 1);
+    return isMarketplaceEntryName(entry) && !isUnsafePortableText(entry, machinePaths) ? `#${entry}` : "";
   }
   if (link.kind !== "archive" && link.kind !== "well-known") return "";
   const { skill } = link;

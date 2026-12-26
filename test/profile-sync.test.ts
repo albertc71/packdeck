@@ -22,7 +22,7 @@ import {
   previewPortableProfileImport,
   sanitizeRemoteSource,
 } from "../src/profile-sync.ts";
-import { ensureHome, loadProfiles, loadTags, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
+import { ensureHome, loadPack, loadProfiles, loadTags, savePack, saveProfiles, saveState, saveTags } from "../src/store.ts";
 import type { PackRecord } from "../src/types.ts";
 import { stripAgentEnv } from "./agent-env.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
@@ -643,6 +643,47 @@ test("exported profile keeps owner/repo@skill, owner/repo@ref, pinned archives, 
   } finally {
     fs.rmSync(workRoot, { recursive: true, force: true });
   }
+});
+
+// Packdeck 0.3.0 appended the chosen entry even when the pasted marketplace link already had a fragment.
+// Those saved packs must keep the same source through export, update and lost-file recovery.
+test("a 0.3.0 marketplace pack updates, exports and recovers from the same entry", async (t) => {
+  const env = makeTempEnv();
+  t.after(env.cleanup);
+  const repo = plainRepository(env.root);
+  const catalog = "https://catalog.example.org/marketplace.json";
+  const archive = "https://catalog.example.org/packs/tools.zip";
+  const pages = {
+    [catalog]: { body: JSON.stringify({ plugins: ["tools-a", "tools-b"].map((name) => ({ name, source: { source: "archive", url: archive } })) }) },
+    [archive]: { body: gitArchive(repo, "zip") },
+  };
+  const { network } = stubNetwork(pages);
+  const engine = openEngine({ home: env.packdeckHome, homes: env.homes, allowRoots: [env.root], network });
+  const install = async () => {
+    const draft = await engine.stageImport(catalog, undefined, "tools-a");
+    assert.equal(draft.kind, "import");
+    engine.validateDraft(draft.id, { selection: draft.choices.map((choice) => choice.code) });
+    return engine.confirmDraft(draft.id);
+  };
+  const pack = await install();
+  savePack(env.packdeckHome, { ...pack, source: `${catalog}#L12#tools-a` });
+  const legacyExport = engine.exportProfiles().bundle.packs[0].source;
+  const change = "\nCheck the failing case first.\n";
+  fs.appendFileSync(path.join(repo, "skills/tdd/SKILL.md"), change);
+  runGit(repo, ["commit", "-qam", "Clarify the first step"]);
+  pages[archive].body = gitArchive(repo, "zip");
+  engine.setPackUpdates(true);
+  assert.equal((await engine.update(pack.id)).changed, true);
+  assert.equal(legacyExport, `${catalog}#tools-a`);
+  assert.equal(engine.exportProfiles().bundle.packs[0].source, legacyExport);
+
+  const updated = loadPack(env.packdeckHome, pack.id)!;
+  savePack(env.packdeckHome, { ...updated, source: `${catalog}#tools-a#tools-a` });
+  const files = packFilesRoot(env.packdeckHome, pack.id);
+  fs.rmSync(files, { recursive: true });
+  await assert.rejects(engine.stageImport(catalog, undefined, "tools-b"), /different source/);
+  assert.equal((await install()).source, `${catalog}#tools-a`);
+  assert.ok(fs.readFileSync(path.join(files, "skills/tdd/SKILL.md"), "utf8").endsWith(change));
 });
 
 test("import preview reports missing packs, commit/skill/part differences, and fresh approval requirements without fetching or approving", () => {

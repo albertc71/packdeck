@@ -417,7 +417,8 @@ test(`property: remote source preservation, parseLink equivalence, idempotence, 
       const base = isGh
         ? `https://github.com/${owner}/${repo}/blob/main/.claude-plugin/marketplace.json`
         : `https://${host}/marketplace.json`;
-      const dirty = base.replace("https://", `https://u:${secret}@`) + `?token=${secret}#${entry}`;
+      const oldFragment = rng.pick(["", `#L${rng.int(1000)}`, `#${entry}`]);
+      const dirty = base.replace("https://", `https://u:${secret}@`) + `?token=${secret}${oldFragment}#${entry}`;
       const sanitized = sanitizeRemoteSource(dirty);
       assert.ok(sanitized, `case ${i}: marketplace ${dirty} returned null`);
       assert.equal(sanitized.source, `${base}#${entry}`);
