@@ -1641,9 +1641,9 @@ function unreadSkillFilesWhat(skill: SkillRecord, count: number): string {
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
 // it is gone or because another has its name, of each skill, file or folder of a skill, subagent or command left out
-// because it could not be read, of each link skipped in a skill, of each pack manifest, config or linked command or
-// subagent folder that could not be read or used, and of each of the person's own subagents and commands left out
-// while it is switched off; in places, the place
+// because it could not be read, of each link skipped in a skill, of each pack manifest, config, command, subagent or
+// linked command or subagent folder that could not be read or used, and of each of the person's own subagents and
+// commands left out while it is switched off; in places, the place
 // in the plugin of each unreadable file or folder of a skill it still holds; in helpers, by its place in the plugin, each
 // readable plain helper file of a skill it still holds; and in switchedOff, by its place in the plugin, each file made
 // from a switched-off subagent or command, with its name.

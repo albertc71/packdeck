@@ -3474,7 +3474,8 @@ export function openEngine(options: EngineOptions) {
           }));
           return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
         });
-        // A manifest, config or linked folder it could not read is listed too, unless every part picked that it may hold is shown.
+        // A manifest, config or linked folder it could not read is listed too, unless every part picked that it may hold is
+        // shown, or named as one the list cannot show.
         const missing = profileFilter?.members.filter((member) => member.packId === pack.id && !met.has(member) && !listed.has(member.memberId ?? "")) ?? [];
         const unread = read.unreadConfigs
           .map((found) => ({

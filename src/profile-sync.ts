@@ -522,8 +522,8 @@ interface PackPartsRead {
   parts: ExecPart[];
   // Slash commands and subagents, each with the plugin root it was found under, relative to the pack's files.
   texts: Array<{ root: string; part: TextPart }>;
-  // The slash commands and subagents whose own file could not be read or is a link, under the same roots, each with that
-  // file as a preview names it.
+  // The slash commands and subagents whose own file could not be read or used, under the same roots, each with that file
+  // as a preview names it.
   unreadTexts: Array<{ root: string; part: UnreadPart; found: UnreadConfig }>;
   // Its linked folders of slash commands or subagents. They hold no settings, so a bundle does not carry them and they
   // stay out of unreadConfigs.
@@ -564,7 +564,8 @@ function safePackParts(home: string, pack: PackRecord, allowPackageRunners = fal
 }
 
 // Whether a slash command or subagent member picks a command or subagent a pack holds, matched as turning the profile
-// on matches it in src/apply.ts. A subagent file that could not be read has no bytes, and goes by its file's name.
+// on matches it in src/apply.ts. A subagent file that could not be read or used has no bytes, and goes by its
+// file's name.
 function commandPicked(member: PortableProfileMember, root: string, part: Pick<TextPart, "name" | "file">): boolean {
   return member.memberId
     ? member.memberId === libraryCommandId(member.packId, root, part.file)

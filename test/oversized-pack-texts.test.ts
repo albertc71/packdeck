@@ -24,7 +24,6 @@ const FILES = {
 };
 type File = keyof typeof FILES;
 const [DEPLOY, STATUS, TESTER, REVIEWER] = ["commands/deploy.md", "ops/status.md", "agents/tester.md", "agents/reviewer.md"] as const satisfies File[];
-// What each file is called in a notice, and where a generated plugin holds it.
 const CALLED: Partial<Record<File, string>> = { [DEPLOY]: "the command deploy.md", [STATUS]: "the command status.md", [TESTER]: "the subagent tester.md", [REVIEWER]: "the subagent reviewer.md" };
 const TOO_LARGE = "it is larger than 5 MB";
 
