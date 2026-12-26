@@ -831,6 +831,36 @@ test("what a set wrote in a folder closed for its Undo stays on record through U
   }
 });
 
+// Intent: the request for all of this asks that Packdeck keeps its record of what it wrote in a closed folder. Undo leaves
+// out a folder it found closed even once that opens. Looked at then, a home with no plugin installed in it and a plugin
+// folder a person changed since would both drop out of the record.
+test("what Packdeck wrote in a closed folder stays on record when the folder opens while Undo runs", { skip }, (t) => {
+  for (const folder of profileFolders) {
+    const { home, engine } = profilesOff(t);
+    applySet(engine, mixed);
+    const at = path.join(home, folder);
+    const onRecord = recordOf(home, folder);
+    assert.equal(onRecord.homes.length, 1, folder);
+    for (const plugin of Object.keys(onRecord.plugins)) fs.appendFileSync(path.join(plugin, "plugin.json"), "\n");
+    const saved = path.join(fs.realpathSync(home), ".packdeck/plugin-history");
+    const read = fs.readFileSync;
+    const open = denyRead(at);
+    let opened = false;
+    const reads = t.mock.method(fs, "readFileSync", ((file: string, options: never) => {
+      if (!opened && String(file).startsWith(`${saved}${path.sep}`)) { opened = true; open(); }
+      return read(file, options);
+    }) as never);
+    try {
+      assert.ok(engine.plugins.undo().effects.includes(`Packdeck could not open ${at} (EACCES), ${LEFT.edit}`), folder);
+    } finally {
+      reads.mock.restore();
+      if (!opened) open();
+    }
+    assert.ok(opened, `${folder} opened during Undo`);
+    assert.deepEqual(recordOf(home, folder), onRecord, folder);
+  }
+});
+
 // Nothing later moves a skill back out of the folder, as the next profile switch does with an agent's settings.
 // docs/plugins.md: "Undo is all or nothing."
 test("Undo of a set that put a skill back into a folder closed since refuses, names the folder and changes nothing until it opens", { skip }, (t) => {
