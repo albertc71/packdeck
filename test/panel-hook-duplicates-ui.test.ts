@@ -1,6 +1,7 @@
 // Intent: the Hooks list and the Inspector mark a pack's hook that an agent's own settings already run, where they used to
 // call it unique, and offer Deduplicate only where it changes something. That holds too where the settings name the
-// script through the home folder, which gives the pair two fingerprints.
+// script through the home folder, which gives the pair two fingerprints, and where Antigravity's settings give a tool
+// Antigravity's own name.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -22,13 +23,14 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   write(path.join(pack, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "guard", version: "1.0.0" }));
   write(path.join(pack, "hooks", "hooks.json"), declared({ Bash: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', Edit: "echo hi", Read: "echo hi", Write: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', Glob: 'sh "${CLAUDE_PLUGIN_ROOT}/check.sh"', Grep: '"${CLAUDE_PLUGIN_ROOT}/check.sh"', "*": '"${CLAUDE_PLUGIN_ROOT}/check.sh"' }));
   for (const file of [path.join(pack, "check.sh"), own]) write(file, script);
+  const agyRead = "view_file|read_file";
   const before = { Write: `sh "${own}"` };
   // On Windows a command that names the home folder is compared as written, so there the settings give the full path.
   const fromHome = process.platform === "win32" ? `"${own}"` : "~/own/check.sh";
   const addSettings = () => {
     write(claude, declared({ ...before, Bash: `"${own}"`, Edit: `"${echo}" hi`, Glob: `sh ${fromHome}`, Grep: fromHome, "": `"${own}"` }));
     write(codex, declared({ Write: `"${own}"` }));
-    write(antigravity, declared({ Read: "echo hi" }));
+    write(antigravity, declared({ [agyRead]: "echo hi" }));
   };
   requests["packdeck.add"]({ source: pack, folders: [] });
   const packHooks = requests["packdeck.hooks.list"]({ sourceKind: "library" });
@@ -66,6 +68,6 @@ test("pack hooks show Duplicate, not loaded until their plugin runs them beside 
   // out for Claude Code alone. It never changes Antigravity's copy.
   const offers: Record<string, boolean> = { "*": false, Bash: false, Edit: true, Glob: true, Grep: false, Read: false, Write: false };
   const twice = requests["packdeck.hooks.list"]({}).filter(({ duplicateStatus }) => duplicateStatus.status === "active-duplicate");
-  assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${matcher}`)));
-  for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher || "*"]);
+  assert.deepEqual(twice.map(({ sourceKind, matcher }) => `${sourceKind} ${matcher || "*"}`).sort(), ["installed", "library"].flatMap((kind) => Object.keys(offers).map((matcher) => `${kind} ${kind === "installed" && matcher === "Read" ? agyRead : matcher}`)).sort());
+  for (const { id, matcher } of twice) await shows(id, "Duplicate load", offers[matcher === agyRead ? "Read" : matcher || "*"]);
 });
