@@ -22,6 +22,13 @@ test("linked native plugin settings distinguish a failed read from a known outsi
   fs.mkdirSync(inside, { recursive: true });
   fs.mkdirSync(outside, { recursive: true });
   fs.symlinkSync(inside, externalAlias, "dir");
+  const missingAlias = path.join(root, "pending-dotfiles");
+  const outsideAlias = path.join(home, "team-dotfiles");
+  const trailingAlias = path.join(home, "active-dotfiles");
+  fs.symlinkSync(path.join(inside, "not-synced"), missingAlias, "dir");
+  fs.mkdirSync(path.join(outside, "team"));
+  fs.symlinkSync(path.join(outside, "team"), outsideAlias, "dir");
+  fs.symlinkSync(`${outsideAlias}/`, trailingAlias, "dir");
   const installPath = path.join(homes.claude, "plugins/cache/team/review-tools/1.0.0");
   fs.mkdirSync(path.join(installPath, ".claude-plugin"), { recursive: true });
   fs.writeFileSync(path.join(installPath, ".claude-plugin/plugin.json"), '{"name":"review-tools","version":"1.0.0"}');
@@ -52,12 +59,15 @@ test("linked native plugin settings distinguish a failed read from a known outsi
       { name: "unreadable target file", target: local, close: local, warning: read(denied) },
       { name: "closed in-home parent through an alias", target: path.join(externalAlias, path.basename(local)), close: inside, warning: read(denied) },
       { name: "dangling in-home link", target: path.join(inside, "not-synced", path.basename(local)), warning: read("target not found, ENOENT") },
+      { name: "doubled slash after alias to missing in-home folder", target: `${missingAlias}//${path.basename(local)}`, warning: read("target not found, ENOENT") },
       { name: "target parent is a file", target: path.join(local, "config"), warning: read("part of the target path is not a folder, ENOTDIR") },
       { name: "target is a folder", target: inside, warning: read("target is not a regular file") },
       { name: "link loop", target: hop, via: file, warning: read("too many symbolic links, ELOOP") },
       { name: "readable outside target", target: external, warning: refused },
       { name: "closed outside parent", target: external, close: outside, warning: refused },
       { name: "closed outside parent through a second link", target: hop, via: external, close: outside, warning: refused },
+      { name: "doubled slash after alias into closed outside folder", target: `${outsideAlias}//${path.basename(local)}`, close: outside, warning: refused },
+      { name: "trailing slash in intermediate folder link", target: path.join(trailingAlias, path.basename(local)), close: outside, warning: refused },
     ];
     for (const state of cases) {
       const context = `${agent} ${label}: ${state.name}`;

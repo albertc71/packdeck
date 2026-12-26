@@ -376,6 +376,7 @@ function settingsReadReason(error: NodeJS.ErrnoException): string {
 // A failed lookup can still reach a known outside folder. Walk back to a canonical parent and follow any
 // unresolved link there for the diagnosis only; a partial path must never authorize a content read.
 function failedSettingsLinkLeadsOutside(file: string, roots: string[]): boolean {
+  const separator = process.platform === "win32" ? /[\\/]/ : "/";
   let unresolved = file;
   for (let hops = 0; hops < MAX_SYMLINK_HOPS; hops++) {
     let first = unresolved;
@@ -392,12 +393,14 @@ function failedSettingsLinkLeadsOutside(file: string, roots: string[]): boolean 
       catch {
         // A remaining `..` may return to an allowed folder, but cannot be resolved across an unknown entry.
         const remaining = path.basename(first) + tail;
-        if (remaining.split(process.platform === "win32" ? /[\\/]/ : "/").includes("..")) return false;
+        if (remaining.split(separator).includes("..")) return false;
         return !insideRoot(realParent, roots) && !insideRoot(path.resolve(realParent, remaining), roots);
       }
       const prefix = realParent.endsWith(path.sep) ? realParent : realParent + path.sep;
-      // A link target can contain `..` after a symlinked folder, so let realpath, not path.resolve, interpret it.
-      unresolved = (path.isAbsolute(dest) ? dest : prefix + dest) + tail;
+      const next = (path.isAbsolute(dest) ? dest : prefix + dest) + tail;
+      // A trailing separator makes readlink follow the folder link. Drop empty segments but leave `..` for realpath.
+      const root = path.parse(next).root;
+      unresolved = root + next.slice(root.length).split(separator).filter(Boolean).join(path.sep);
       break;
     }
   }
