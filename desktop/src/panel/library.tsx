@@ -58,9 +58,10 @@ function useTypeCounts() {
   React.useEffect(() => {
     if (known) return
     let live = true
-    const tally = (method: string, of: (value: any) => number) => request(method).then(of, () => null)
+    const tally = (method: string, of: (value: any) => number | null) => request(method).then(of, () => null)
     void Promise.all([
-      tally("packdeck.nativePlugins.list", (value) => value.summary.thirdParty),
+      // With none found and something it could not read, how many there are is not known. Only Plugins says what that was, so its button stays.
+      tally("packdeck.nativePlugins.list", ({ summary, warnings }) => summary.thirdParty || (warnings.length ? null : 0)),
       tally("packdeck.instructions.list", (value) => value.files.filter((file: { exists: boolean }) => file.exists).length),
     ]).then(([plugins, instructions]) => { if (live) set({ typeCounts: { generation, plugins, instructions } }) })
     return () => { live = false }

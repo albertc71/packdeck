@@ -1528,7 +1528,7 @@ journey("a hook or command folder the app cannot open is named beside every type
 
 // Intent: a report that a closed agent plugins folder left the list of plugins claiming there were none.
 journey("an agent's closed plugins folder is named under Plugins instead of an empty list, and clears on Refresh", {
-  skip: readsEverything, timeout: 90_000,
+  skip: readsEverything, timeout: 90_000 + SHOT_ROOM_MS,
 }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
@@ -1552,6 +1552,7 @@ journey("an agent's closed plugins folder is named under Plugins instead of an e
     assert.ok(text.includes(plugins));
     assert.match(text, /permission denied/);
     assert.doesNotMatch(text, /No plugins/);
+    await shot(page, "closed-agent-plugins-folder");
   } finally {
     reopen();
   }

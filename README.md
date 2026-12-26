@@ -89,7 +89,7 @@ The screenshots show the desktop app with sample skills, profiles and packs in a
 
 ### The Library
 
-Skills, hooks, subagents, tool servers (MCP) and supported custom commands all live in one list, with one search box and one **View** button. A button at the top for each type you have moves between Skills, Hooks, Subagents, Tool servers, Commands, Plugins and Instructions. Skills and Hooks are always there. Tool servers also stays while Packdeck cannot read its record of the servers it switched off. A dot on a type means something in it waits for your yes.
+Skills, hooks, subagents, tool servers (MCP) and supported custom commands all live in one list, with one search box and one **View** button. A button at the top for each type you have moves between Skills, Hooks, Subagents, Tool servers, Commands, Plugins and Instructions. Skills and Hooks are always there. Tool servers also stays while Packdeck cannot read its record of the servers it switched off, and Plugins while Packdeck finds no plugin but could not read everything. A dot on a type means something in it waits for your yes.
 
 Each row shows a name, one line about it, the agents that use it and one switch. Press a row to open everything else in a panel beside the list.
 
