@@ -19,4 +19,6 @@ Never send SIGTERM to the process group first: losing GPU helpers while Electron
 
 A script or test never passes the whole environment on to `packdeck`, the engine or the app; use `stripAgentEnv` (or `fileOnlyEnv`) from `test/agent-env.ts`, or a cleared environment (`env -i` / `bwrap --clearenv`), and set a disposable `HOME` (and `USERPROFILE` on Windows). Run one test file with `node test/run-tests.mjs <file>`; plain `node --test` skips `test/run-tests.mjs`, leaving inherited variables open in test files that do not call the helper.
 
+For a non-breaking fix rated low on every risk dimension, keep type checks, focused tests, required repeats and live proof before pushing. Keep all isolation rules and checks specifically required before push. If only a duplicate full Linux run remains queued, the independent reviewer may accept the equivalent mandatory GitHub batch check instead. Confirm coverage and the merge requirement first. State which suites still await GitHub. Require the full check to pass on the final batch before merge. If coverage differs, a check failed or the reviewer disagrees, keep the local check.
+
 The approved vision of what Packdeck is for is in VISION.md; a change should align with it, or be resisted by it.
