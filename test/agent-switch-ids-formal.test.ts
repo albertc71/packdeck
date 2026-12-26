@@ -92,23 +92,86 @@ test("an agent that already has the requested state does not stop its neighbors"
   assert.match((await packdeck("agents")).stdout, /check\.md +\[grok:on\]/);
 });
 
-// VISION.md: a hand edit wins even after a switch starts. Change the settings on disk at the last write,
-// after the earlier file moves, so the settings writer itself refuses and the command has to undo them.
-test("a hand edit during a named switch survives and earlier moves are put back in either direction", async (t) => {
-  const { home, switchOk } = await setup(t);
+// VISION.md: a hand edit wins even after a switch starts, and a switch that fails part way is undone. Change the settings
+// just before each write of them in turn, after the file and link moves, so the settings writer itself refuses.
+test("a hand edit during a named switch survives and every earlier move is put back in either direction", async (t) => {
+  const { home, switchOk, write } = await setup(t);
   const homes = homesFromEnv(process.env, home);
   const config = path.join(home, ".grok/config.toml");
+  write(".grok/agents/tests.md", "Run the slow tests.\n");
+  write("shared/reviewer/agent.md", "Review the design.\n");
+  const linked = path.join(homes.gemini, "agents/reviewer");
+  fs.mkdirSync(path.dirname(linked), { recursive: true });
+  const shared = path.join(home, "shared/reviewer");
+  fs.symlinkSync(process.platform === "win32" ? shared : path.relative(path.dirname(linked), shared), linked, "junction");
+  const link = fs.readlinkSync(linked);
+  const ids = [review, "gemini:agent:agents/reviewer", native, "grok:agent:agents/tests.md"];
+  let left = 0; // Writes of the settings until the hand edit.
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [home], registerWithCli: false,
-    beforeWrite: (file) => { if (file === config) fs.appendFileSync(file, "# Hand edit\n"); },
+    beforeWrite: (file) => { if (file === config && --left === 0) fs.appendFileSync(file, "# Hand edit\n"); },
   });
-  for (const enabled of [false, true]) {
-    if (enabled) await switchOk("off", review, native);
+  const on = () => {
+    const agents = engine.agents();
+    return ids.map((id) => agents.find((agent) => agent.id === id)!.states.every((state) => state.status === "on"));
+  };
+  for (const enabled of [false, true]) for (const turn of [1, 2]) {
+    await switchOk(enabled ? "off" : "on", ...ids);
     const before = fs.existsSync(config) ? fs.readFileSync(config, "utf8") : "";
-    assert.throws(() => engine.toggleAgentsMany([review, native].map((id) => ({ id, enabled })), "named"),
-      (error: Error) => error.message.includes(native) && error.message.includes("changed while Packdeck was reading it"));
-    assert.equal(fs.readFileSync(config, "utf8"), `${before}# Hand edit\n`);
-    assert.equal(fs.existsSync(path.join(home, ".codex/agents/review.md")), !enabled);
-    assert.equal(engine.agents().find((agent) => agent.id === review)?.quarantined, enabled);
+    left = turn;
+    const change = () => engine.toggleAgentsMany(ids.map((id) => ({ id, enabled })), "named");
+    if (turn === 1) {
+      assert.throws(change, (error: Error) => error.message.includes(native) && error.message.includes("changed while Packdeck was reading it"));
+      assert.equal(fs.readFileSync(config, "utf8"), `${before}# Hand edit\n`);
+      assert.deepEqual(on(), ids.map(() => !enabled));
+      if (!enabled) assert.equal(fs.readlinkSync(linked), link);
+    } else {
+      // The settings take one write however many ids need them, so no hand edit can come between two of the ids.
+      change();
+      assert.deepEqual(on(), ids.map(() => enabled));
+    }
+  }
+});
+
+// README: an id already in the requested state does not stop the others, so it needs no write to a linked settings file.
+test("linked Grok settings stop only the ids that need a write",
+  { skip: process.platform === "win32" && "Windows lets only some accounts make a link to a file" }, async (t) => {
+  const { home, packdeck, files, switchOk, write } = await setup(t);
+  write("dotfiles/grok.toml", "[subagents.toggle]\ntests = false\n");
+  fs.symlinkSync(path.join(home, "dotfiles/grok.toml"), path.join(home, ".grok/config.toml"));
+  await switchOk("off", review);
+  await switchOk("on", native, review);
+  assert.equal(fs.existsSync(path.join(home, ".codex/agents/review.md")), true);
+  const before = files();
+  const { status, stderr } = await packdeck("agents", "off", review, native);
+  assert.deepEqual(files(), before);
+  assert.equal(status, 1);
+  assert.ok(stderr.startsWith(`${native} cannot be switched: `) && stderr.endsWith("; nothing was switched"), stderr);
+});
+
+// VISION.md: failures are named, never guessed. The list shows a subagent as on when its settings cannot be read, which
+// does not tell that it is on.
+test("a Grok subagent whose settings cannot be read is not taken as already on", async (t) => {
+  const { home, packdeck, files, switchOk } = await setup(t);
+  await switchOk("off", review);
+  fs.mkdirSync(path.join(home, ".grok/config.toml"));
+  const before = files();
+  const { status, stderr } = await packdeck("agents", "on", native, review);
+  assert.deepEqual(files(), before);
+  assert.equal(status, 1);
+  assert.ok(stderr.startsWith(`${native} cannot be switched: `) && stderr.endsWith("; nothing was switched"), stderr);
+});
+
+test("several Grok ids switch together when Packdeck's own folder is reached through a link", async (t) => {
+  const { home, packdeck, switchOk, write } = await setup(t);
+  write(".grok/agents/tests.md", "Run the slow tests.\n");
+  const ids = [native, "grok:agent:agents/tests.md"];
+  fs.mkdirSync(path.join(home, "synced"));
+  fs.symlinkSync(path.join(home, "synced"), path.join(home, "deck"), "junction");
+  process.env.PACKDECK_HOME = path.join(home, "deck");
+  for (const [action, shown] of [["off", "off-packdeck"], ["on", "on"]]) {
+    await switchOk(action, ...ids);
+    const { stdout } = await packdeck("agents");
+    for (const id of ids) assert.ok(stdout.includes(`${id}  [grok:${shown}]`), stdout);
   }
 });
 

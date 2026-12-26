@@ -852,7 +852,7 @@ export function checkEntityQuarantine(home: string, input: QuarantineEntityInput
     ...(input.metadata ? { metadata: input.metadata } : {}),
   };
 
-  return { entry, confirmTarget };
+  return { entry, confirmTarget, rawLink };
 }
 
 export function quarantineEntity(

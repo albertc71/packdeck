@@ -7088,20 +7088,20 @@ export function checkGrokSubagentToggle(agentName: string, text?: string): void 
   }
 }
 
-// Native Grok Build subagent toggle: edits [subagents.toggle] in ~/.grok/config.toml, refusing dotted
-// or inline-table conflicts and journaling every edit for packdeck restore.
-export function editGrokSubagentToggle(
+// Native Grok Build subagent toggles: edits [subagents.toggle] in ~/.grok/config.toml, refusing dotted
+// or inline-table conflicts and journaling every edit for packdeck restore. All of them go in one write, so a
+// hand edit made meanwhile refuses them together and cannot leave some switched.
+export function editGrokSubagentToggles(
   home: string,
   options: ApplyOptions,
-  agentName: string,
-  enabled: boolean,
+  toggles: Array<{ name: string; enabled: boolean }>,
 ): { changed: boolean; effects: string[] } {
-  checkGrokSubagentToggle(agentName);
+  for (const { name } of toggles) checkGrokSubagentToggle(name);
   const file = grokConfigFile(options);
   return settingsTransaction(home, options, (writeOptions) => {
     const state = loadState(home);
     let changed = false;
-    editOwned(home, state, file, writeOptions, (text, resolved) => {
+    const toggled = (text: string, resolved: string, agentName: string, enabled: boolean): string => {
       checkGrokSubagentToggle(agentName, text);
       const header = "[subagents.toggle]";
       const section = "subagents.toggle";
@@ -7110,7 +7110,6 @@ export function editGrokSubagentToggle(
       const parsed = current === "absent" ? null : tomlScalarParts(current);
       const currentEnabled = parsed?.value !== "false";
       if (currentEnabled === enabled) return text;
-      changed = true;
       const book = journal(state, resolved);
       const existing = book.entries.find((entry) => entry.pointer === pointer);
       if (!enabled) {
@@ -7137,6 +7136,11 @@ export function editGrokSubagentToggle(
       return current === "absent"
         ? upsertTable(text, header, { [agentName]: "true" })
         : replaceAssignmentValue(text, section, agentName, writtenValue);
+    };
+    editOwned(home, state, file, writeOptions, (text, resolved) => {
+      const next = toggles.reduce((so, { name, enabled }) => toggled(so, resolved, name, enabled), text);
+      changed = next !== text;
+      return next;
     });
     return { changed, effects: changed ? [GROK_EFFECT] : [] };
   });

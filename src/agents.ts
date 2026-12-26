@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggle, grokConfigFile, settingsPlace, type ApplyOptions } from "./apply.ts";
+import { applyAfterMove, checkGrokSubagentToggle, editGrokSubagentToggles, grokConfigFile, settingsPlace, type ApplyOptions } from "./apply.ts";
 import { folderEntries, reportClosedEntry } from "./closed-folders.ts";
 import {
   AGENT_ROOTS,
@@ -15,7 +15,7 @@ import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
-import { withPluginWrites, writeDigest } from "./plugin-writes.ts";
+import { writeDigest } from "./plugin-writes.ts";
 import { checkEntityQuarantine, checkEntityRestore, quarantineEntity, restoreQuarantinedEntity, type QuarantineEntityInput } from "./quarantine.ts";
 import { assertPlainWritableSettingsTarget } from "./settings-access.ts";
 import type { DiscoverOptions } from "./skills.ts";
@@ -741,7 +741,7 @@ function switchAgent(
   const notices: string[] = [];
 
   if (targetState.mode === "config" && targetState.harness === "grok") {
-    const res = editGrokSubagentToggle(home, options, agent.name, enabled);
+    const res = editGrokSubagentToggles(home, options, [{ name: agent.name, enabled }]);
     changed = res.changed;
     effects = res.effects;
   } else if (targetState.mode === "quarantine") {
@@ -773,7 +773,7 @@ function switchAgent(
 type AgentSwitch = { id: string; enabled: boolean; harness?: HarnessId };
 type AgentMove = { agent: AgentRecord } & (
   | { enabled: true; entry: EntityQuarantineEntry }
-  | { enabled: false; confirm: () => void }
+  | { enabled: false; confirm: () => void; link?: string }
 );
 
 // Keep the exact record for the inverse move. A fresh scan could pick up a different subagent at the same path.
@@ -782,7 +782,7 @@ function moveWithUndo(home: string, move: AgentMove, allowRoots: string[]) {
     move.confirm();
     const entry = quarantineEntity(home, agentMove(move.agent), allowRoots);
     // The saved record resolves a relative link for Restore. An undo must put back its original spelling.
-    const original = entry.isSymlink ? { ...entry, symlinkTarget: move.agent.symlinkTarget } : entry;
+    const original = entry.isSymlink && move.link ? { ...entry, symlinkTarget: move.link } : entry;
     return () => restoreQuarantinedEntity(home, original, allowRoots);
   }
   const { entry } = move;
@@ -790,7 +790,9 @@ function moveWithUndo(home: string, move: AgentMove, allowRoots: string[]) {
   restoreQuarantinedEntity(home, entry, allowRoots);
   return () => {
     const file = entry.originalPath;
-    if (entry.isSymlink ? fs.readlinkSync(file) !== entry.symlinkTarget : writeDigest(file) !== digest) {
+    // Windows gives a folder link back with a separator added to its target, so compare where the links lead.
+    const leads = (target = "") => path.resolve(path.dirname(file), target);
+    if (entry.isSymlink ? leads(fs.readlinkSync(file)) !== leads(entry.symlinkTarget) : writeDigest(file) !== digest) {
       throw new PackdeckError(`${file} changed after restore`);
     }
     quarantineEntity(home, { ...entry, targetPath: file }, allowRoots);
@@ -806,7 +808,8 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
   const native: Array<{ agent: AgentRecord; enabled: boolean }> = [];
   const reasons: string[] = [];
   const { allowRoots } = options;
-  let config: { file: string; text: string; stat?: fs.Stats } | undefined;
+  const grokConfig = grokConfigFile(options);
+  let grokText: string | undefined;
   for (const { id, enabled, harness } of new Map(items.map((item) => [item.id, item])).values()) {
     const agent = agents.find((item) => item.id === id);
     if (!agent) {
@@ -828,18 +831,17 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
           moves.push({ agent, entry: held, enabled });
         } else if (!agent.quarantined) {
           if (held) throw new PackdeckError("another copy is already switched off");
-          const { confirmTarget } = checkEntityQuarantine(home, agentMove(agent), allowRoots);
-          moves.push({ agent, enabled, confirm: confirmTarget });
+          const { confirmTarget, rawLink } = checkEntityQuarantine(home, agentMove(agent), allowRoots);
+          moves.push({ agent, enabled, confirm: confirmTarget, link: rawLink });
         }
       } else if (targetState.mode === "config" && targetState.harness === "grok") {
-        if (!config) {
-          const file = settingsPlace(grokConfigFile(options), allowRoots);
-          const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-          config = { file, stat, text: stat ? fs.readFileSync(file, "utf8") : "" };
-        }
+        // The scan shows a subagent as on when it could not read these settings, so read them before an id
+        // counts as already switched. Only an id that needs a write needs them to be writable.
+        grokText ??= fs.statSync(grokConfig, { throwIfNoEntry: false }) ? fs.readFileSync(grokConfig, "utf8") : "";
         if (enabled === (targetState.status === "on")) continue;
-        checkGrokSubagentToggle(agent.name, config.text);
-        assertPlainWritableSettingsTarget(config.file, config.stat);
+        const place = settingsPlace(grokConfig, allowRoots);
+        checkGrokSubagentToggle(agent.name, grokText);
+        assertPlainWritableSettingsTarget(place, fs.lstatSync(place, { throwIfNoEntry: false }));
         native.push({ agent, enabled });
       } else if (!(enabled && targetState.status === "on")) {
         throw new PackdeckError(`unsupported toggle mode ${targetState.mode}`);
@@ -851,8 +853,8 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
   }
   if (reasons.length) throw new PackdeckError(nothingSwitched(reasons));
 
-  // A write can still fail after the checks. Keep the file moves reversible until all the native edits
-  // commit together, and publish profiles only after both parts succeed.
+  // A write can still fail after the checks. Keep the file moves reversible until the native edits are
+  // written, and publish profiles only after both parts succeed.
   const undo: Array<{ id: string; run: () => void }> = [];
   const effects = new Set<string>();
   let current = "";
@@ -865,15 +867,10 @@ function switchNamedAgents(home: string, options: ApplyOptions, items: AgentSwit
         if (line) effects.add(line);
       }
     }
-    if (config && native.length) {
-      current = native[0].agent.id;
-      withPluginWrites(home, () => {
-        for (const { agent, enabled } of native) {
-          current = agent.id;
-          const result = editGrokSubagentToggle(home, options, agent.name, enabled);
-          for (const line of result.effects) effects.add(line);
-        }
-      }, [[config.file, writeDigest(config.file)]]);
+    if (native.length) {
+      current = native.map(({ agent }) => agent.id).join(", ");
+      const result = editGrokSubagentToggles(home, options, native.map(({ agent, enabled }) => ({ name: agent.name, enabled })));
+      for (const line of result.effects) effects.add(line);
     }
   } catch (error) {
     const reason = `${current} cannot be switched: ${error instanceof Error ? error.message : String(error)}`;
