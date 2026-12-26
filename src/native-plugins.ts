@@ -71,9 +71,15 @@ export interface NativePluginRecord {
   overlaps: NativePluginOverlap[];
   warnings: string[];
   unopenedFolders?: NativePluginUnopenedFolder[];
+  installationUnknown?: true;
 }
 
-export interface NativePluginReport {
+interface PluginDiscovery {
+  warnings: string[];
+  incomplete?: true;
+}
+
+export interface NativePluginReport extends PluginDiscovery {
   readOnly: true;
   plugins: NativePluginRecord[];
   summary: {
@@ -87,7 +93,6 @@ export interface NativePluginReport {
     warnings: number;
     byAgent: Record<NativePluginAgent, number>;
   };
-  warnings: string[];
 }
 
 const MAX_JSON_BYTES = 256 * 1024;
@@ -162,14 +167,6 @@ function unopenedWarningText(folder: string, error: NodeJS.ErrnoException, pathL
   return `Could not open ${target} (${errorReason(error)}); anything inside it is missing here`;
 }
 
-function safeReadDir(dir: string): fs.Dirent[] {
-  try {
-    return fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).slice(0, MAX_DIR_ENTRIES);
-  } catch {
-    return [];
-  }
-}
-
 type UnopenedRecorder = (folder: string, error: NodeJS.ErrnoException) => void;
 
 type PluginPathResolution =
@@ -181,6 +178,13 @@ type PluginPathResolution =
 const MAX_SYMLINK_HOPS = 40;
 
 type BoundaryRoot = { raw: string; real: string };
+
+function boundaryRoots(paths: string[]): BoundaryRoot[] {
+  return paths.flatMap((raw) => {
+    const real = safeRealPath(raw);
+    return real ? [{ raw: path.resolve(raw), real }] : [];
+  });
+}
 
 // Distinguishes a symlink escaping allowed roots (even into a closed outside folder) from a closed folder inside them.
 function resolveWithinRoots(target: string, roots: BoundaryRoot[]): PluginPathResolution {
@@ -256,6 +260,68 @@ function readPluginDir(dir: string, recordUnopened: UnopenedRecorder): fs.Dirent
     return null;
   }
   return entries.sort((a, b) => a.name.localeCompare(b.name)).slice(0, MAX_DIR_ENTRIES);
+}
+
+// A failure before we know a plugin's name belongs to the scan, not to a made-up plugin record.
+function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDiscovery) {
+  const label = AGENT_LABELS[agent];
+  const blocked = new Set<string>();
+  const record = (folder: string, error: NodeJS.ErrnoException, blocksLookup = true) => {
+    if (blocked.has(folder) || isGone(error) || error.code === "ELOOP") return;
+    if (blocksLookup) blocked.add(folder);
+    scan.incomplete = true;
+    scan.warnings.push(`${label}: Could not open plugins folder ${folder} (${errorReason(error)})`);
+  };
+
+  const homeProbe = probeLstat(home);
+  if (!homeProbe.ok) {
+    if (!homeProbe.gone) record(path.join(home, "plugins"), homeProbe.error);
+    return null;
+  }
+
+  function inside(folder: string, boundaries: string[], outside?: string): boolean {
+    const roots = boundaryRoots(boundaries);
+    if (!roots.length) return false;
+    const resolved = resolveWithinRoots(folder, roots);
+    if (resolved.status === "outside" && outside) scan.warnings.push(`${label}: ${outside}`);
+    if (resolved.status === "closed") record(folder, resolved.error);
+    return resolved.status === "inside";
+  }
+
+  // A folder can deny listing but still let us read a known catalog or cache by name, or allow listing yet
+  // deny the lookup. Report either refusal without discarding a reachable catalog or cache.
+  function hasChild(child: string, boundaries: string[], outside: string): boolean {
+    const folder = path.dirname(child);
+    if (!inside(folder, boundaries, outside)) return false;
+    const probe = probeLstat(child);
+    if (!probe.ok && !probe.gone) {
+      record(folder, probe.error);
+      return false;
+    }
+    try {
+      fs.opendirSync(folder).closeSync();
+    } catch (error) {
+      record(folder, error as NodeJS.ErrnoException, false);
+    }
+    return probe.ok;
+  }
+
+  function directPlugins(folder: string, home: string, outside: string): Map<string, string> {
+    const found = new Map<string, string>();
+    if (!inside(folder, [home], outside)) return found;
+    for (const entry of readPluginDir(folder, record) ?? []) {
+      if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
+      const plugin = path.join(folder, entry.name);
+      if (!insideBoundary(plugin, folder)) {
+        scan.warnings.push(`${label}: skipped plugin symlink outside plugins/: ${entry.name}`);
+        continue;
+      }
+      found.set(entry.name, plugin);
+    }
+    return found;
+  }
+
+  return { hasChild, inside, directPlugins, record, blocked };
 }
 
 function createUnopenedTracker(installPath: string, realRoot: string) {
@@ -875,10 +941,12 @@ export function computePluginProfileOverlaps(
 function scanClaudePlugins(
   claudeHome: string,
   userHome: string,
-  globalWarnings: string[],
+  scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
-  if (!safeLstat(claudeHome)) return results;
+  const folders = discoveryFolders("claude", claudeHome, scan);
+  if (!folders) return results;
+  const globalWarnings = scan.warnings;
 
   const settingsBoundary = userHome ? [claudeHome, userHome] : [claudeHome];
   const settingsFile = path.join(claudeHome, "settings.json");
@@ -889,9 +957,11 @@ function scanClaudePlugins(
   const extraMarketplaces = isRecord(settingsJson?.extraKnownMarketplaces) ? settingsJson.extraKnownMarketplaces : {};
   const hasPackdeckMarketplace = Object.hasOwn(extraMarketplaces, "packdeck");
 
-  const installedFile = path.join(claudeHome, "plugins", "installed_plugins.json");
+  const pluginsDir = path.join(claudeHome, "plugins");
+  const installedFile = path.join(pluginsDir, "installed_plugins.json");
   const installedWarnings: string[] = [];
-  const installedJson = safeLstat(installedFile) ? safeReadJson(installedFile, settingsBoundary, installedWarnings, "plugins/installed_plugins.json") : null;
+  const installedJson = folders.hasChild(installedFile, settingsBoundary, "skipped plugins symlink outside boundary")
+    ? safeReadJson(installedFile, settingsBoundary, installedWarnings, "plugins/installed_plugins.json") : null;
   globalWarnings.push(...installedWarnings.map((w) => `Claude Code: ${w}`));
 
   const catalogEntries = new Map<string, NativePluginScopeEntry[]>();
@@ -920,13 +990,7 @@ function scanClaudePlugins(
     }
   }
 
-  const pluginsDir = path.join(claudeHome, "plugins");
-  const allowedInstallRoots: BoundaryRoot[] = [pluginsDir, claudeHome, ...(userHome ? [userHome] : [])]
-    .map((raw) => {
-      const real = safeRealPath(raw);
-      return real ? { raw: path.resolve(raw), real } : null;
-    })
-    .filter((entry): entry is BoundaryRoot => entry !== null);
+  const allowedInstallRoots = boundaryRoots([pluginsDir, ...settingsBoundary]);
 
   const allIds = new Set<string>([...Object.keys(enabledMap), ...catalogEntries.keys()]);
   const sortedIds = [...allIds].sort((a, b) => a.localeCompare(b));
@@ -955,7 +1019,7 @@ function scanClaudePlugins(
         parts = inspected.parts;
         unopenedFolders = inspected.unopenedFolders;
       }
-    } else if (Object.hasOwn(enabledMap, pluginId)) {
+    } else if (Object.hasOwn(enabledMap, pluginId) && !folders.blocked.has(pluginsDir)) {
       warnings.push("Listed in settings.json enabledPlugins without an installed_plugins.json entry");
     }
 
@@ -995,6 +1059,7 @@ function scanClaudePlugins(
       stateDetail,
       source: installPath ? "installed_plugins.json" : "settings.json",
       installPath,
+      ...(!installPath && folders.blocked.has(pluginsDir) ? { installationUnknown: true as const } : {}),
       scopes,
       parts,
       warnings,
@@ -1004,8 +1069,8 @@ function scanClaudePlugins(
 
   // Also detect Claude skills-dir plugins (folders with .claude-plugin/plugin.json and no SKILL.md).
   const skillsDir = path.join(claudeHome, "skills");
-  if (safeLstat(skillsDir) && insideBoundary(skillsDir, claudeHome)) {
-    for (const entry of safeReadDir(skillsDir)) {
+  if (folders.inside(skillsDir, [claudeHome])) {
+    for (const entry of readPluginDir(skillsDir, folders.record) ?? []) {
       if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
       const folder = path.join(skillsDir, entry.name);
       if (entry.isSymbolicLink() && !insideBoundary(folder, skillsDir)) {
@@ -1080,10 +1145,12 @@ function scanCodexPlugins(
   codexHome: string,
   userHome: string,
   state: StateFile,
-  globalWarnings: string[],
+  scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
-  if (!safeLstat(codexHome)) return results;
+  const folders = discoveryFolders("codex", codexHome, scan);
+  if (!folders) return results;
+  const globalWarnings = scan.warnings;
 
   const settingsBoundary = userHome ? [codexHome, userHome] : [codexHome];
   const configFile = path.join(codexHome, "config.toml");
@@ -1098,19 +1165,15 @@ function scanCodexPlugins(
   }
 
   const cachedMap = new Map<string, { marketplace?: string; pluginName: string; version?: string; installPath: string; versionsError?: NodeJS.ErrnoException }>();
-  const cacheDir = path.join(codexHome, "plugins", "cache");
-  if (safeLstat(cacheDir)) {
-    if (!insideBoundary(cacheDir, codexHome)) {
-      globalWarnings.push("Codex: skipped plugins/cache symlink outside Codex home");
-    } else {
-      for (const marketEntry of safeReadDir(cacheDir)) {
+  const pluginsDir = path.join(codexHome, "plugins");
+  const cacheDir = path.join(pluginsDir, "cache");
+  if (folders.hasChild(cacheDir, [codexHome], "skipped plugins symlink outside Codex home")) {
+    if (folders.inside(cacheDir, [codexHome], "skipped plugins/cache symlink outside Codex home")) {
+      for (const marketEntry of readPluginDir(cacheDir, folders.record) ?? []) {
         if (marketEntry.name.startsWith(".") || (!marketEntry.isDirectory() && !marketEntry.isSymbolicLink())) continue;
         const marketDir = path.join(cacheDir, marketEntry.name);
-        if (!insideBoundary(marketDir, cacheDir)) {
-          globalWarnings.push(`Codex: skipped cache entry symlink outside cache: ${marketEntry.name}`);
-          continue;
-        }
-        for (const pluginEntry of safeReadDir(marketDir)) {
+        if (!folders.inside(marketDir, [cacheDir], `skipped cache entry symlink outside cache: ${marketEntry.name}`)) continue;
+        for (const pluginEntry of readPluginDir(marketDir, folders.record) ?? []) {
           if (pluginEntry.name.startsWith(".") || (!pluginEntry.isDirectory() && !pluginEntry.isSymbolicLink())) continue;
           const pluginDir = path.join(marketDir, pluginEntry.name);
           if (!insideBoundary(pluginDir, cacheDir)) {
@@ -1180,6 +1243,8 @@ function scanCodexPlugins(
     let manifest: Record<string, unknown> | null = null;
     let parts = EMPTY_PARTS();
     let unopenedFolders: NativePluginUnopenedFolder[] = [];
+    const installationUnknown = !cached && (folders.blocked.has(pluginsDir) || folders.blocked.has(cacheDir)
+      || (marketplace && folders.blocked.has(path.join(cacheDir, marketplace))));
     if (cached) {
       const inspected = inspectPluginDirectory(cached.installPath, warnings, {
         ...(cached.versionsError ? { initialUnopened: [{ folder: cached.installPath, error: cached.versionsError }] } : {}),
@@ -1187,7 +1252,7 @@ function scanCodexPlugins(
       manifest = inspected.manifest;
       parts = inspected.parts;
       unopenedFolders = inspected.unopenedFolders;
-    } else if (configEntry) {
+    } else if (configEntry && !installationUnknown) {
       warnings.push("Configured in config.toml without a cached plugin folder");
     }
 
@@ -1223,6 +1288,7 @@ function scanCodexPlugins(
       stateDetail,
       source: cached ? "plugins/cache" : "config.toml",
       installPath: cached?.installPath ?? null,
+      ...(installationUnknown ? { installationUnknown: true as const } : {}),
       scopes: cached ? [{ scope: "cache", installPath: cached.installPath, ...(cached.version ? { version: cached.version } : {}) }] : [],
       parts,
       warnings,
@@ -1237,10 +1303,12 @@ function scanGrokPlugins(
   grokHome: string,
   userHome: string,
   state: StateFile,
-  globalWarnings: string[],
+  scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
-  if (!safeLstat(grokHome)) return results;
+  const folders = discoveryFolders("grok", grokHome, scan);
+  if (!folders) return results;
+  const globalWarnings = scan.warnings;
 
   const settingsBoundary = userHome ? [grokHome, userHome] : [grokHome];
   const configFile = path.join(grokHome, "config.toml");
@@ -1253,22 +1321,7 @@ function scanGrokPlugins(
 
   const ownedGrok = new Set(Object.keys(state.grokPlugins ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(grokHome, "plugins");
-  const folderMap = new Map<string, string>();
-  if (safeLstat(pluginsDir)) {
-    if (!insideBoundary(pluginsDir, grokHome)) {
-      globalWarnings.push(`${AGENT_LABELS.grok}: skipped plugins symlink outside GROK_HOME`);
-    } else {
-      for (const entry of safeReadDir(pluginsDir)) {
-        if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
-        const folder = path.join(pluginsDir, entry.name);
-        if (!insideBoundary(folder, pluginsDir)) {
-          globalWarnings.push(`${AGENT_LABELS.grok}: skipped plugin symlink outside plugins/: ${entry.name}`);
-          continue;
-        }
-        folderMap.set(entry.name, folder);
-      }
-    }
-  }
+  const folderMap = folders.directPlugins(pluginsDir, grokHome, "skipped plugins symlink outside GROK_HOME");
 
   const allIds = new Set<string>([...folderMap.keys(), ...configPlugins.keys(), ...disabledList, ...enabledList]);
   for (const pluginId of [...allIds].sort((a, b) => a.localeCompare(b))) {
@@ -1283,7 +1336,7 @@ function scanGrokPlugins(
       manifest = inspected.manifest;
       parts = inspected.parts;
       unopenedFolders = inspected.unopenedFolders;
-    } else {
+    } else if (!folders.blocked.has(pluginsDir)) {
       warnings.push("Referenced in config.toml without a folder in $GROK_HOME/plugins");
     }
 
@@ -1318,6 +1371,7 @@ function scanGrokPlugins(
       stateDetail,
       source: folder ? "$GROK_HOME/plugins" : "config.toml",
       installPath: folder,
+      ...(folders.blocked.has(pluginsDir) ? { installationUnknown: true as const } : {}),
       scopes: folder ? [{ scope: "user", installPath: folder }] : [],
       parts,
       warnings,
@@ -1333,10 +1387,12 @@ function scanAntigravityPlugins(
   geminiHome: string,
   userHome: string,
   state: StateFile,
-  globalWarnings: string[],
+  scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
-  if (!safeLstat(geminiHome)) return results;
+  const folders = discoveryFolders("antigravity", geminiHome, scan);
+  if (!folders) return results;
+  const globalWarnings = scan.warnings;
 
   const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
@@ -1347,22 +1403,7 @@ function scanAntigravityPlugins(
 
   const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(geminiHome, "plugins");
-  const folderMap = new Map<string, string>();
-  if (safeLstat(pluginsDir)) {
-    if (!insideBoundary(pluginsDir, geminiHome)) {
-      globalWarnings.push("Antigravity: skipped plugins symlink outside Gemini config home");
-    } else {
-      for (const entry of safeReadDir(pluginsDir)) {
-        if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
-        const folder = path.join(pluginsDir, entry.name);
-        if (!insideBoundary(folder, pluginsDir)) {
-          globalWarnings.push(`Antigravity: skipped plugin symlink outside plugins/: ${entry.name}`);
-          continue;
-        }
-        folderMap.set(entry.name, folder);
-      }
-    }
-  }
+  const folderMap = folders.directPlugins(pluginsDir, geminiHome, "skipped plugins symlink outside Gemini config home");
 
   const allIds = new Set<string>([...Object.keys(configPlugins), ...folderMap.keys()]);
   for (const pluginId of [...allIds].sort((a, b) => a.localeCompare(b))) {
@@ -1377,7 +1418,7 @@ function scanAntigravityPlugins(
       manifest = inspected.manifest;
       parts = inspected.parts;
       unopenedFolders = inspected.unopenedFolders;
-    } else if (rawSetting !== undefined) {
+    } else if (rawSetting !== undefined && !folders.blocked.has(pluginsDir)) {
       warnings.push("Listed in config.json plugins without a folder in plugins/");
     }
 
@@ -1413,6 +1454,7 @@ function scanAntigravityPlugins(
       stateDetail,
       source: folder ? "plugins/" : "config.json",
       installPath: folder,
+      ...(folders.blocked.has(pluginsDir) ? { installationUnknown: true as const } : {}),
       scopes: folder ? [{ scope: "user", installPath: folder }] : [],
       parts,
       warnings,
@@ -1434,11 +1476,12 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
   try { packs = loadPacks(packdeckHome); } catch { warnings.push("Could not load Packdeck library packs for overlap checks"); }
   try { state = loadState(packdeckHome); } catch { warnings.push("Could not load Packdeck state journal for ownership checks"); }
 
+  const discovery: PluginDiscovery = { warnings };
   const rawPlugins = [
-    ...scanClaudePlugins(resolved.claude, resolved.userHome, warnings),
-    ...scanCodexPlugins(resolved.codex, resolved.userHome, state, warnings),
-    ...scanGrokPlugins(resolved.grok, resolved.userHome, state, warnings),
-    ...scanAntigravityPlugins(resolved.gemini, resolved.userHome, state, warnings),
+    ...scanClaudePlugins(resolved.claude, resolved.userHome, discovery),
+    ...scanCodexPlugins(resolved.codex, resolved.userHome, state, discovery),
+    ...scanGrokPlugins(resolved.grok, resolved.userHome, state, discovery),
+    ...scanAntigravityPlugins(resolved.gemini, resolved.userHome, state, discovery),
   ];
 
   const plugins: NativePluginRecord[] = rawPlugins.map((plugin) => {
@@ -1478,6 +1521,7 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
 
   return {
     readOnly: true,
+    ...discovery,
     plugins,
     summary: {
       total: plugins.length,
@@ -1490,7 +1534,6 @@ export function scanNativePlugins(homes: Homes, packdeckHome = homes.packdeck): 
       warnings: pluginWarnings,
       byAgent,
     },
-    warnings,
   };
 }
 
@@ -1509,8 +1552,8 @@ export function skillsKeptByPlugins(homes: Homes, packs: PackRecord[], switches:
   const resolved = resolveHarnessHomes(homes);
   const wanted = new Set(off.map(({ agent }) => agent));
   const plugins = [
-    ...(wanted.has("claude") ? scanClaudePlugins(resolved.claude, resolved.userHome, []) : []),
-    ...(wanted.has("codex") ? scanCodexPlugins(resolved.codex, resolved.userHome, state, []) : []),
+    ...(wanted.has("claude") ? scanClaudePlugins(resolved.claude, resolved.userHome, { warnings: [] }) : []),
+    ...(wanted.has("codex") ? scanCodexPlugins(resolved.codex, resolved.userHome, state, { warnings: [] }) : []),
   ].filter((plugin) => plugin.state === "on");
   return off.flatMap(({ agent, pluginId, skill }) => {
     const folder = skill.folderName ?? path.basename(skill.directory);

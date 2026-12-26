@@ -1444,6 +1444,40 @@ journey("a hook or command folder the app cannot open is named on every tab whil
   }
 });
 
+// An unreadable agent plugins folder used to leave the tab claiming the inventory was empty.
+journey("Third-party plugins names a closed agent plugins folder instead of showing the empty state and recovers on Refresh", {
+  skip: readsEverything, timeout: 90_000,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  for (const name of ["CLAUDE", "GEMINI"]) {
+    fs.writeFileSync(path.join(env[`PACKDECK_${name}_HOME`]!, name === "CLAUDE" ? "settings.json" : "config.json"), "{}");
+  }
+  for (const name of ["CODEX", "GROK"]) fs.writeFileSync(path.join(env[`PACKDECK_${name}_HOME`]!, "config.toml"), "");
+  const plugins = path.join(env.PACKDECK_GROK_HOME!, "plugins");
+  const folder = path.join(plugins, "repo-health");
+  fs.mkdirSync(folder, { recursive: true });
+  fs.writeFileSync(path.join(folder, "plugin.json"), JSON.stringify({ name: "repo-health", version: "1.0.0" }));
+  const reopen = denyRead(plugins);
+  let page: Page;
+  try {
+    ({ page } = await launch(root, env));
+    await tab(page, "Installed");
+    await hubTab(page, "native-plugins").click();
+    const panel = page.locator("#content");
+    await panel.getByText("0 shown", { exact: true }).waitFor();
+    const text = await panel.innerText();
+    assert.ok(text.includes(plugins));
+    assert.match(text, /permission denied/);
+    assert.doesNotMatch(text, /No (native agent|third-party) plugins found/);
+  } finally {
+    reopen();
+  }
+  await click(page, "Refresh");
+  await page.locator('[data-native-plugin="grok:repo-health"]').waitFor();
+  assert.doesNotMatch(await page.locator("#content").innerText(), /permission denied/);
+});
+
 // Intent: a report that closing a folder inside a third-party plugin, such as commands, agents, skills or hooks,
 // left the Third-party plugins tab showing fewer parts without a word. The tab must name each closed folder with the
 // reason while keeping readable parts shown, and clear the warning once the folder opens again.

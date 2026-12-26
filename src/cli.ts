@@ -1200,7 +1200,8 @@ async function run(engine: ReturnType<typeof engineFromEnv>): Promise<void> {
       return;
     }
     console.log(`Read-only third-party agent plugins (${report.summary.thirdParty} third-party, ${report.summary.packdeckGenerated} Packdeck-generated)`);
-    if (report.plugins.length === 0) {
+    if (report.incomplete) console.log("The plugin list may be incomplete.");
+    if (report.plugins.length === 0 && !report.incomplete) {
       console.log("No installed native agent plugins found.");
     } else {
       for (const p of report.plugins) {
