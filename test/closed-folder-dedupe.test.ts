@@ -12,10 +12,10 @@ import { readsEverything } from "./deny-read.ts";
 const skip = readsEverything || passesThrough;
 const reviewer = "---\nname: reviewer\ndescription: Reviews changes before release\n---\n\nCheck the release notes.\n";
 
-test("the duplicate report and Grok setting work outside every subset of two closed agent homes and a subagent folder", { skip }, (t) => {
+test("the duplicate report and Grok setting work outside every subset of three closed agent homes and a subagent folder", { skip }, (t) => {
   const { homes, engine, write, skill } = agentFolders(t);
   const nested = path.join(homes.codex, "agents", "reviewer");
-  const folders = [homes.claude, nested, homes.grok];
+  const folders = [homes.claude, nested, homes.grok, homes.cursor!];
   write(".codex/agents/reviewer/agent.md", reviewer);
   skill(".codex/skills/house-style", "Checks a change against the team's writing style");
   const config = path.join(homes.grok, "config.toml");
@@ -27,7 +27,9 @@ test("the duplicate report and Grok setting work outside every subset of two clo
     const wanted = [...shut].sort();
     closed(shut, () => {
       const report = engine.dedupe();
-      assert.deepEqual(report.activeDuplicates.map(({ harness, name }) => [harness, name]), [["cursor", "house-style"]]);
+      // Both copies stay open. The Grok Build desktop app loads every copy of a skill, while other agents load the first.
+      // With that app's own folder closed, the report leaves the app out.
+      assert.deepEqual(report.activeDuplicates.map(({ harness, name }) => [harness, name]), shut.includes(homes.cursor!) ? [] : [["cursor", "house-style"]]);
       assert.deepEqual(report.warnings.map(({ path }) => path).sort(), wanted);
       const { effects } = engine.setGrokDedupeMode("disable-compat");
       assert.equal(engine.grokDedupeMode(), "disable-compat");

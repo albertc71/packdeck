@@ -3105,12 +3105,13 @@ export function openEngine(options: EngineOptions) {
     dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
       const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
-      // A standalone report needs its own warnings, not a clean bill of health for a partial scan.
+      // A standalone report needs its own warnings, not a clean bill of health for a partial scan. It also skips an agent
+      // whose own folder is closed: that agent reads shared folders too, and its settings there cannot be read.
       if (!opts?.fix && !isShowing()) {
         const { agents, subagents } = closedFolders();
         const closed = [...agents, ...subagents];
         if (closed.length) {
-          const report = leavingOut(closed, () => check(registry().homes));
+          const report = leavingOut(closed, () => check(withPresentAgents(registry().homes)));
           for (const folder of closed) report.warnings.push({
             code: "unreadable-path", path: folder.path, message: `${couldNotOpen(folder)}, so it left that folder out of the duplicate check.`,
           });
