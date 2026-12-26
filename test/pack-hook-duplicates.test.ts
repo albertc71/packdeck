@@ -8,12 +8,12 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { activeCopies } from "../src/apply.ts";
 import { loadApprovals } from "../src/approvals.ts";
-import { comparableHookIdentity, needsShellExecution, verifyGrokInspect } from "../src/dedupe.ts";
+import { comparableHookIdentity, needsShellExecution, verifyGrokInspect, writtenHookIdentity } from "../src/dedupe.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
-import { shellVariables } from "../src/hook-home.ts";
+import { readHookHome, shellVariables } from "../src/hook-home.ts";
 import { defaultHomes, entityAllowRoots, homesFromEnv } from "../src/paths.ts";
-import { antigravityMatcher } from "../src/plugin-parts.ts";
+import { antigravityMatcher, targetEntry, type ExecPart } from "../src/plugin-parts.ts";
 import { closed } from "./agent-folders.ts";
 import { readsEverything } from "./deny-read.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
@@ -261,18 +261,57 @@ test("bounded check: a settings hook that names its script through the home fold
   assert.deepEqual([checked, same], [2 * 6 * 49, 6 * 2 * (11 + 8)]);
 });
 
+// Intent: a pack's grep "\\.ts" and the same line in the settings are one hook, while grep '\\.ts' there is another, since
+// sh gives grep two backslashes from it. Rule: a settings line that sh reads as one command is the same hook as a plugin's
+// line only when sh gives both programs the same words, whether they start a script or an installed program, and always
+// when it starts a script. sh itself is asked for the words of the settings line, not the reader under test. A line that
+// ends in a lone backslash is left out, since shells read it in different ways.
+test("bounded check: a settings hook with backslashes and quotes is a plugin's hook exactly when sh gives its program the same words (every text up to 5 characters of \\ \" ' a, up to 4 with space and line end too, and up to 3 of those after ~/)", { skip: process.platform === "win32" && "needs macOS or Linux, whose own sh this check asks" }, (t) => {
+  const root = scratchFolder(t, "packdeck-backslashes-"), home = path.join(root, "First $& O'Last"), homes = defaultHomes(home);
+  const script = path.join(root, "check.sh");
+  write(script, "#!/bin/sh\n");
+  const upTo = (length: number, characters: string): string[] => length === 0 ? [""] : ["", ...upTo(length - 1, characters).flatMap((text) => [...characters].map((char) => char + text))];
+  const all = [...new Set([...upTo(5, "\\\"'a"), ...upTo(4, "\\\"'a \n")]), ...upTo(3, "\\\"'a \n").map((text) => `~/${text}`)];
+  // 1 + 4 + ... + 4 ** 5 texts and 1 + 6 + ... + 6 ** 4, less the 1 + 4 + ... + 4 ** 4 in both, and 1 + 6 + 6 ** 2 + 6 ** 3 after ~/.
+  assert.equal(all.length, 1_365 + 1_555 - 341 + 259);
+  const texts = [...all, String.raw`"\$a"`, String.raw`"\$HOME/a"`, 'a"\\`\\\\"'].filter((text) => !/(?<!\\)(?:\\\\)*\\$/.test(text));
+  // Each text is read in a shell of its own, since a quote left open ends the shell that reads it. No words are given for
+  // a text sh refuses or reads as more than one command.
+  const asked = spawnSync("/bin/sh", ["-c", String.raw`for text do (eval "set -- $text" && printf '%s\0' "$#" "$@") 2>/dev/null; printf '\1'; done`, "sh", ...texts], { env: { HOME: home, PATH: "" }, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  assert.equal(asked.status, 0, asked.stderr);
+  const given = asked.stdout.split("\u0001").slice(0, -1).map((answer) => answer === "" ? null : answer.split("\0").slice(1, -1));
+  assert.equal(given.length, texts.length);
+  const reader = readHookHome(homes).everywhere;
+  const compared = (hook: { target: string; argv?: string[] }) => writtenHookIdentity({ event: "PreToolUse", matcher: "Bash", hookType: "command", argv: null, ...hook }, root, { home: reader }).sha256;
+  for (const program of [script, "/bin/echo"]) {
+    // The lines a plugin holds for every list of words sh gives here, as packdeck dedupe reads them and as the Hooks list does.
+    const inPlugin = new Map<string, string[]>();
+    for (const words of new Map(given.flatMap((words) => words ? [[JSON.stringify(words), words]] : [])).values()) {
+      const written = targetEntry({ kind: "hook", event: "PreToolUse", launch: [program, ...words], entry: { type: "command" } } as unknown as ExecPart, "claude");
+      for (const hook of [{ target: `${"entry" in written && written.entry.command}` }, { target: "", argv: [program, ...words] }]) inPlugin.set(compared(hook), words);
+    }
+    for (const [index, text] of texts.entries()) {
+      const words = given[index], same = inPlugin.get(compared({ target: `${program} ${text}` }));
+      if (!words) continue;
+      // Packdeck leaves a line that starts an installed program unread when it holds a line end.
+      if (same || program === script || !text.includes("\n")) assert.deepEqual(same, words, `${path.basename(program)} ${JSON.stringify(text)}`);
+    }
+  }
+});
+
 // Intent: on Windows a pack's hook is left out of Claude Code's plugin only when the settings' copy of it will start, since a
 // hook that runs twice is better than one that never runs. Rule: it is left out exactly when the hook's shell is known to
 // start the script: Git Bash when it is installed and nothing names another home folder, or PowerShell when the hook asks
 // for it. Grok Build reads the same settings in a shell of its own.
-test("bounded check: on Windows a pack's hook is left out for Claude Code alone, and only where the shell its settings hook gets starts that script (17 setups, 4 shell settings, 12 commands)", (t) => {
+test("bounded check: on Windows a pack's hook is left out for Claude Code alone, and only where the shell its settings hook gets starts that script (17 setups, 4 shell settings, 13 commands)", (t) => {
   const at = ".claude/hooks/check.mjs", back = at.replaceAll("/", "\\"), script = 'console.log(["ran", ...process.argv.slice(2)].join(" "));\n';
-  // Whether Git Bash starts the script, then whether Windows PowerShell does, in a home whose name holds a space.
-  const commands: [command: string, bash: boolean, powershell: boolean, words?: string][] = [
+  // Whether Git Bash starts the script with the words the pack's hook gives it, then whether Windows PowerShell does, in a
+  // home whose name holds a space.
+  const commands: [command: string, bash: boolean, powershell: boolean, words?: string, given?: string][] = [
     [`node ~/${at}`, true, false], [`node "$HOME/${at}"`, true, true], [`node "\${HOME}/${at}"`, true, true], [`node "$HOME"/${at}`, true, false],
     [`node $HOME/${at}`, false, true], [`"node" "$HOME/${at}"`, true, false], [`node "~/${at}"`, false, false], [`node '~/${at}'`, false, false],
     [`node '$HOME/${at}'`, false, false], [`node ~/${back}`, false, false], [`node "$HOME\\${back}"`, false, true],
-    [`node "$HOME/${at}"`, true, false, " --strict @all"],
+    [`node "$HOME/${at}"`, true, false, " --strict @all"], [`node "$HOME/${at}"`, true, false, String.raw` "a\\b"`, String.raw` a\b`],
   ];
   const root = scratchFolder(t, "packdeck-git-for-windows-");
   // Opening a scratch home replaces PATH with a folder of stand-ins.
@@ -323,10 +362,10 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
       assert.ok(real, "this check asks the Git Bash of the Git for Windows on PATH");
       const env = { ...process.env, ...own(home), HOME: home, USERPROFILE: home, PATH: [path.dirname(process.execPath), computerPath].join(path.delimiter) };
       const ran = (program: string, args: string[], words: string) => spawnSync(program, args, { cwd: homes.claude, env, encoding: "utf8" }).stdout.trim() === `ran${words}`;
-      for (const [command, inBash, inPowerShell, words = " --strict"] of commands) {
+      for (const [command, inBash, inPowerShell, words = " --strict", given = words] of commands) {
         // Git Bash may open a quoted path with backslashes too, which Packdeck does not count on.
-        if (!command.startsWith('node "$HOME\\')) assert.equal(ran(real, ["-c", `${command}${words}`], words), inBash, `Git Bash: ${command}`);
-        assert.equal(ran("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", `${command}${words}`], words), inPowerShell, `Windows PowerShell: ${command}`);
+        if (!command.startsWith('node "$HOME\\')) assert.equal(ran(real, ["-c", `${command}${words}`], given), inBash, `Git Bash: ${command}`);
+        assert.equal(ran("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", `${command}${words}`], given), inPowerShell, `Windows PowerShell: ${command}`);
       }
     }
     add("guard", entries.map(({ matcher, words }) => ({ matcher, command: `node "${ROOT}/check.mjs"${words}` })), { "check.mjs": script });
@@ -351,9 +390,9 @@ test("bounded check: on Windows a pack's hook is left out for Claude Code alone,
     assert.deepEqual(marked("library", "inactive-duplicate"), [matchers(true), matchers(false)], `the pack's hooks once left out: ${setup.name}`);
     left += matchers(true).length;
   }
-  // Git Bash starts the script from 6 of the 12 commands and is known in 4 setups, for 2 of the shell settings.
+  // Git Bash starts the script from 7 of the 13 commands and is known in 4 setups, for 2 of the shell settings.
   // PowerShell starts it from 4 and is known in 12 setups.
-  assert.deepEqual([setups.length * entries.length, left], [17 * 4 * 12, 4 * 2 * 6 + 12 * 4]);
+  assert.deepEqual([setups.length * entries.length, left], [17 * 4 * 13, 4 * 2 * 7 + 12 * 4]);
 });
 
 // Intent: saved tags and CLI references name a settings hook by its id, so reading the home folder in its command must not
@@ -459,8 +498,13 @@ test("the Hooks list and the report tell hooks apart by the arguments and the sc
     { pack: "echo '~/notes'", own: { command: 'echo "~/notes"' }, same: true },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s'" }, same: true },
     { pack: 'echo "it\'s"', own: { command: "echo 'it'\\''s not'" }, same: false },
-    // A shell refuses the settings hook, whose double quote is never closed.
+    // A shell refuses these settings hooks, whose double quote is never closed.
     { pack: `echo "''"'"'`, own: { command: `echo "''\\''''` }, same: false },
+    { pack: String.raw`echo "a\\b"`, own: { command: String.raw`echo "a\\b` }, same: false },
+    // The first gives echo \.ts, and so does the third. On Windows only Git Bash is known to read it so.
+    { pack: String.raw`echo "\\.ts"`, own: { command: String.raw`echo "\\.ts"` }, same: process.platform !== "win32" },
+    { pack: String.raw`echo "\\.ts"`, own: { command: String.raw`echo '\\.ts'` }, same: false },
+    { pack: String.raw`echo "\\.ts"`, own: { command: String.raw`echo '\.ts'` }, same: true },
     // Two installed programs with the same bytes, as the programs of a multi-call package are.
     { pack: `"${installed(bin, "echo")}" hi`, own: { command: `"${installed(bin, "true")}" hi` }, same: false },
   ];
