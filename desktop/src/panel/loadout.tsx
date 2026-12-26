@@ -432,7 +432,7 @@ export function Loadout() {
                 onClick={() => setKindFilter("all")}
               >
                 <ActivityIcon className="size-3" />
-                All ({activeAgent.totals.comparison ? activeAgent.entries.length : activeAgent.totals.loaded})
+                All ({activeAgent.totals.loaded})
               </Button>
               {ALL_KINDS.map((kind) => {
                 const bucket = activeAgent.totals.byKind[kind]
@@ -452,7 +452,7 @@ export function Loadout() {
                     <span>{label}</span>
                     <span className="font-mono text-[10.5px] tabular-nums text-muted-foreground">
                       {kind === "mcp" || kind === "hook"
-                        ? `${bucket.loaded}${bucket.comparison ? " loaded" : ""} · ${fmtBytes(bucket.configOnlyBytes)} cfg`
+                        ? `${bucket.loaded} · ${fmtBytes(bucket.configOnlyBytes)} cfg`
                         : `${bucket.loaded} · ~${bucket.descriptionTokens} tok`}
                     </span>
                   </Button>

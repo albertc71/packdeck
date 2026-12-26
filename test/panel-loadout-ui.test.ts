@@ -293,6 +293,9 @@ test("Loadout view Antigravity tab matches a pack's Bash hook with run_command i
 
   const hookRows = () => [...doc.querySelectorAll('[data-testid^="loadout-entry:hook:"]')];
   assert.ok(!doc.querySelector('[data-testid="loadout-summary-loaded"]')!.textContent?.includes("dup"));
+  const agentPanel = doc.querySelector('[data-testid="loadout-agent-panel:antigravity"]')!;
+  assert.match(agentPanel.textContent!, /All \(1\)/);
+  assert.match(agentPanel.querySelector('[data-testid="loadout-kind-filter:hook"]')!.textContent!, /1 · /);
   const runCmdRows = hookRows();
   const matched = runCmdRows.find((row) => row.textContent?.includes("profile:Work"));
   const installedRunCmdRow = runCmdRows.find((row) => row.textContent?.includes("gemini/hooks.json"));
