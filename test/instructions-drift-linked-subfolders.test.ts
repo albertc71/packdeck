@@ -273,10 +273,10 @@ const subfolderStates: SubfolderCase[] = [
   },
 ];
 
-// Formal verification bounded check: all 46 combinations of the 2 rules roots (.claude/rules, .cursor/rules),
-// direct and nested placements, all 10 failure/guard states (40 cases), depth-5 plain/linked folders (4 cases),
-// and duplicate links to a closed folder (2 cases).
-test("bounded check: every excluded linked subfolder state names the folder and exact reason across both rules roots and placements (46 cases)", { skip: posixSkip }, (t) => {
+// Formal verification bounded check: all 50 combinations of the 2 rules roots (.claude/rules, .cursor/rules),
+// direct and nested placements, all 10 failure/guard states (40 cases), depth-5 plain/linked folders (6 cases),
+// duplicate links to a closed folder (2 cases) and a linked folder past the 200 rule file limit (2 cases).
+test("bounded check: every excluded linked subfolder state names the folder and exact reason across both rules roots and placements (50 cases)", { skip: posixSkip }, (t) => {
   const roots = [
     { prefix: "claude", agentRel: ".claude", rulesRel: ".claude/rules", ext: ".md" },
     { prefix: "cursor", agentRel: ".cursor", rulesRel: ".cursor/rules", ext: ".mdc" },
@@ -354,6 +354,43 @@ test("bounded check: every excluded linked subfolder state names the folder and 
       checked += 1;
     }
 
+    // A linked folder that also holds a package tree gets one warning, not one for each folder past the limit.
+    {
+      const root = scratchFolder(t, "packdeck-linked-tree-");
+      const homes = defaultHomes(root);
+      const target = path.join(root, "team-repo");
+      writeText(path.join(target, `ok${spec.ext}`), "# Team rule\n");
+      for (const name of ["cjs", "esm", "types"]) fs.mkdirSync(path.join(target, "node_modules", "pkg", "dist", name), { recursive: true });
+      linkAny(target, path.join(root, spec.rulesRel, "team"));
+      const report = scanInstructionsAndRules(homes);
+      assert.deepEqual(report.warnings, [
+        `Skipped 3 folders deeper than 4 levels in rules folder: ~/${spec.rulesRel}/team (first ~/${spec.rulesRel}/team/node_modules/pkg/dist/cjs)`,
+      ], `${spec.prefix} package tree in a linked folder`);
+      assert.deepEqual(report.files.filter((f) => f.category === "modular-rule").map((f) => f.fileName), [`team/ok${spec.ext}`]);
+      checked += 1;
+    }
+
+    // At exactly 200 rule files nothing is left out; a linked folder after them is named.
+    {
+      const root = scratchFolder(t, "packdeck-linked-cap-");
+      const homes = defaultHomes(root);
+      const rulesDir = path.join(root, spec.rulesRel);
+      for (let i = 0; i < 200; i += 1) writeText(path.join(rulesDir, "many", `r${i}${spec.ext}`), `# Rule ${i}\n`);
+      writeText(path.join(rulesDir, "notes.txt"), "not a rule\n");
+      const full = scanInstructionsAndRules(homes);
+      assert.deepEqual(full.warnings, [], `${spec.prefix} exactly 200 rule files`);
+      assert.equal(full.summary.rulesFound, 200);
+      writeText(path.join(root, "shared", `late${spec.ext}`), "# Past the limit\n");
+      linkAny(path.join(root, "shared"), path.join(rulesDir, "shared"));
+      const report = scanInstructionsAndRules(homes);
+      assert.deepEqual(report.warnings, [
+        `Stopped scanning ~/${spec.rulesRel} at 200 rule files`,
+        `Skipped rules folder past the 200 rule file limit: ~/${spec.rulesRel}/shared`,
+      ], `${spec.prefix} linked folder past the file limit`);
+      assert.equal(report.summary.rulesFound, 200);
+      checked += 1;
+    }
+
     // Two symlinks to the same closed folder must both report EACCES, never "already scanned".
     {
       const root = scratchFolder(t, "packdeck-linked-dup-closed-");
@@ -377,7 +414,7 @@ test("bounded check: every excluded linked subfolder state names the folder and 
     }
   }
 
-  assert.equal(checked, 46);
+  assert.equal(checked, 50);
 });
 
 // Formal verification property test: across random directory/symlink graphs with readable targets, chained links,
