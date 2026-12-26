@@ -358,6 +358,8 @@ export interface AgentRecord {
   quarantined: boolean;
   sha256: string;
   duplicateStatus: DuplicateStatus;
+  // Only the panel snapshot includes the pending settings needed to offer this action.
+  canDeduplicate?: boolean;
 }
 
 export interface EntityQuarantineEntry {

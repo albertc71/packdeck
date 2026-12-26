@@ -95,6 +95,8 @@ export interface DedupeWarning {
   harness?: HarnessId;
   path?: string;
   message: string;
+  // The settings the next write turns off, such as compat.cursor.agents.
+  settings?: string[];
 }
 
 export interface DedupeOverlap {
@@ -4057,6 +4059,7 @@ export function runDedupeCheck(
         harness: "grok",
         path: grokConfig,
         message: `~/.grok/config.toml has not yet applied grokDedupeMode=disable-compat for ${missingDisable.join(", ")}; run packdeck dedupe --fix`,
+        settings: missingDisable,
       });
     }
   }

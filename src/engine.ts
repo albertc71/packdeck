@@ -43,7 +43,7 @@ import { checkQuarantineRestore, isStrictDescendant, orderQuarantineRestores, pr
 import { publicHookRecord } from "./hook-env.ts";
 import { LIBRARY_HOOK_HARNESSES, readHooks, readHookSource, restoreAllStashedHooks, scanHooks, switchNamedHooks, toggleHook, toggleHooksMany, type HookBatchItem, type HookSourceRead, type HookSwitchMode, type HookToggleResult, type HooksToggleManyResult } from "./hooks.ts";
 import { hookGuardrails, previewHookGuardrails, previewHookTest, removeHookGuardrail, runHookTest, saveHookGuardrail, verifyHookGuardrails, type HookGuardrailInput, type HookRunOptions, type HookTestOptions, type HookTestPreview, type HookTestResult } from "./hook-runner.ts";
-import { LIBRARY_AGENT_HARNESSES, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
+import { LIBRARY_AGENT_HARNESSES, markRemovableAgentLoads, readAgentSource, scanAgents, toggleAgent, toggleAgentsMany, type AgentSourceRead, type AgentToggleResult } from "./agents.ts";
 import { scanNativePlugins, skillsKeptByPlugins, type NativePluginReport } from "./native-plugins.ts";
 import { scanInstructionsAndRules, type InstructionsDriftReport } from "./instructions-drift.ts";
 import { LIBRARY_SERVER_HARNESSES, createMcpAuditContext, readMcpServerSource, restoreAllStashedMcpServers, scanMcpAndPartSummaries, scanMcpServers, toggleMcpServer, toggleMcpServersMany, type McpSourceRead, type McpToggleResult } from "./mcp.ts";
@@ -3421,6 +3421,13 @@ export function openEngine(options: EngineOptions) {
     switchNamedHooks(ids: string[], enabled: boolean, harness?: HarnessId) {
       return switchNamedHooks(options.home, options, ids, enabled, harness, (kept, withdrawn) =>
         refreshWithdrawnApprovals(options, kept, holdsParts(options.home, withdrawn), "Packdeck took the yeses back, but could not refresh the agents' copies"));
+    },
+    readPanelAgents(unopened: DiscoverOptions["unopened"]) {
+      const records = scanAgents(options.homes, options.home, { unopened });
+      return (warnings: DedupeReport["warnings"]): AgentRecord[] => {
+        markRemovableAgentLoads(records, warnings);
+        return records;
+      };
     },
     agents(filters?: { harness?: HarnessId; sourceKind?: AgentRecord["sourceKind"]; agentKind?: AgentRecord["agentKind"] }, unopened?: DiscoverOptions["unopened"]): AgentRecord[] {
       const all = scanAgents(options.homes, options.home, { unopened });
