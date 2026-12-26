@@ -400,7 +400,7 @@ const SHELL_KEYWORDS = new Set([
 function hasShellSyntax(
   rawCommand: string,
   platform: NodeJS.Platform,
-  posixHashBoundary: boolean,
+  comparing: boolean,
 ): boolean {
   let inSingle = false;
   let inDouble = false;
@@ -414,8 +414,9 @@ function hasShellSyntax(
       if (ch === '"') {
         inDouble = false;
       } else if (ch === "\\") {
-        // splitShellWords does not unescape backslashes inside double quotes.
-        if (platform !== "win32" || rawCommand[i + 1] === '"') return true;
+        // splitShellWords does not unescape backslashes inside double quotes. When comparing, posixComparisonWords refuses
+        // the ones a shell removes. Test Hook hands every POSIX line that has one to the shell.
+        if (rawCommand[i + 1] === '"' || (platform !== "win32" && !comparing)) return true;
       } else if (ch === "`" || ch === "\n" || ch === "\r") {
         return true;
       } else if (platform === "win32" && ch === "%") {
@@ -450,7 +451,7 @@ function hasShellSyntax(
     ) {
       return true;
     }
-    if (ch === "#" && (i === 0 || (posixHashBoundary && platform !== "win32" ? /[ \t]/ : /\s/).test(rawCommand[i - 1]))) {
+    if (ch === "#" && (i === 0 || (comparing && platform !== "win32" ? /[ \t]/ : /\s/).test(rawCommand[i - 1]))) {
       return true;
     }
     if (platform === "win32" && (ch === "%" || ch === "^" || ch === "!")) {
