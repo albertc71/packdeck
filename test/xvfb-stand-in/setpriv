@@ -1,0 +1,8 @@
+#!/bin/sh
+# setpriv for the `ending` cases of test/xvfb-launcher-case.mjs. When SERVER is "not armed yet", it arms the kernel's stop
+# signal only after the shell that was to be stopped with it has ended, which the kernel then no longer signals.
+if [ "$SERVER" = "not armed yet" ]; then
+  echo "server not armed yet"
+  while kill -0 "$PPID" 2>/dev/null; do sleep 0.02; done
+fi
+exec "$(PATH=${PATH#*:} command -v setpriv)" "$@"
