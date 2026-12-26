@@ -427,7 +427,7 @@ function portableLinkFragment(url: URL, machinePaths: readonly string[]): string
   if (link.kind !== "archive" && link.kind !== "well-known") return "";
   const { skill } = link;
   if (skill && (skill === "." || skill === ".." || isUnsafePortableText(skill, machinePaths))) return "";
-  const pieces = [];
+  const pieces: string[] = [];
   if (link.kind === "archive" && link.sha256) pieces.push(`sha256=${link.sha256}`);
   if (skill) pieces.push(`@${skill}`);
   return pieces.length ? `#${pieces.join("&")}` : "";
