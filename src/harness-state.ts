@@ -445,7 +445,7 @@ export function codexShowsSkillDescriptions(text: string): boolean {
   return readCodexOmitSkillDescriptions(text) === false;
 }
 
-// The audits name failures through readCodexSkillDescriptions; inventory must not stop before that check runs.
+// The loadout has already named a config.toml it could not read or parse, so each read after it goes on without stopping.
 export function auditSettingsReader(homes: Homes): SettingsReader {
   const codexConfig = path.join(homes.codex, "config.toml");
   return (file) => {

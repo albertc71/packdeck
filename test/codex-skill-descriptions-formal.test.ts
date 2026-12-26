@@ -73,7 +73,8 @@ test("rule: Codex shows skill descriptions iff config.toml sets [features] omit_
   const withDescriptionsTotal = locationOnlyTotal + 1024 + "Inspect invoice ledgers".length;
   const configFile = path.join(homes.codex, "config.toml");
 
-  // A profile that is off, for the preview of switching it on. Codex lists its own copy of the profile's plugin.
+  // A profile that is off, for the preview of switching it on. Codex lists its own copy of the profile's plugin and puts the
+  // plugin's name before the skill's.
   const kit = path.join(root, "release-kit");
   fs.mkdirSync(path.join(kit, "skills", "ship"), { recursive: true });
   fs.writeFileSync(path.join(kit, "skills", "ship", "SKILL.md"), "---\nname: ship\ndescription: Tag and publish a release\n---\nSteps.\n");
@@ -82,6 +83,8 @@ test("rule: Codex shows skill descriptions iff config.toml sets [features] omit_
   engine.addToProfile("Release", engine.add(kit, []).id);
   const shipPath = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-release", "0.0.0-h0123456789ab", "skills", "ship", "SKILL.md");
   const tokens = (...listed: string[]) => Math.ceil(Buffer.byteLength(listed.join("")) / 4);
+  const sharedReaders = homes.skillRoots.find((skills) => skills.id === "agents")!.harnesses!;
+  const sharedTokens = tokens("changelog: ", longDescription) + tokens("refund: Inspect invoice ledgers");
 
   let checked = 0;
   for (const prefix of PREFIXES) {
@@ -124,12 +127,14 @@ test("rule: Codex shows skill descriptions iff config.toml sets [features] omit_
           tokens("changelog", changelogPath, expectedShown ? longDescription.slice(0, 1024) : "") + tokens("refund", nestedPath, expectedShown ? "Inspect invoice ledgers" : ""),
           `loadout total: ${label}`,
         );
-        assert.equal(codex.profileImpacts[0].deltaDescriptionTokens, tokens("ship", shipPath, expectedShown ? "Tag and publish a release" : ""), `loadout preview: ${label}`);
-        assert.equal(
-          agents.find((agent) => agent.harness === "pi")!.totals.descriptionTokens,
-          tokens("changelog: ", longDescription) + tokens("refund: Inspect invoice ledgers"),
-          `loadout total for another agent: ${label}`,
-        );
+        assert.equal(codex.profileImpacts[0].deltaDescriptionTokens, tokens("pd-release:ship", shipPath, expectedShown ? "Tag and publish a release" : ""), `loadout preview: ${label}`);
+        for (const { harness, totals, profileImpacts } of agents.filter((agent) => agent !== codex)) {
+          assert.deepEqual(
+            [totals.descriptionTokens, ...profileImpacts.map((impact) => impact.deltaDescriptionTokens)],
+            [sharedReaders.includes(harness) ? sharedTokens : 0, ...profileImpacts.map(() => tokens("ship: Tag and publish a release"))],
+            `loadout total and preview for ${harness}: ${label}`,
+          );
+        }
         checked += 1;
       }
     }
