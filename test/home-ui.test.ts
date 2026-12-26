@@ -577,9 +577,10 @@ test("reload steps wait in Needs you until Done, and the sidebar's count follows
   assert.equal(count(), undefined);
 });
 
-// The approved plan for health problems on Home gives the two tests below: Needs you says what the doctor and the blind
-// spots find, each row with one next step, without a value on screen and without slowing the opening.
-async function withProblems(t: TestContext, answer?: Answer) {
+// The approved plan for health problems on Home gives the tests below: Needs you says what the doctor and the blind
+// spots find, each row with one next step, without a value on screen and without slowing the opening. The review of it
+// asked that skills an agent cannot see wait for the first profile, and that a list of unread files has a next step too.
+async function withProblems(t: TestContext, { answer, profile = true, damaged = {} }: { answer?: Answer; profile?: boolean; damaged?: Record<string, string> } = {}) {
   const asked: string[] = [];
   const panel = await setup(t, (name, result, input) => {
     asked.push(name);
@@ -591,11 +592,14 @@ async function withProblems(t: TestContext, answer?: Answer) {
     fs.mkdirSync(path.join(homes.claude, "skills", "test-first"));
     fs.writeFileSync(path.join(homes.claude, "skills", "test-first", "SKILL.md"), `---\nname: test-first\ndescription: ${"Write the failing test first. ".repeat(60).trim()}\n---\n\nRead the staged changes first.\n`);
     fs.writeFileSync(path.join(dir, "home", ".claude.json"), JSON.stringify({ mcpServers: { github: { command: "github-mcp-server", env: { PASSWORD: "offline-example-2386" } } } }));
+    for (const [file, text] of Object.entries(damaged)) fs.writeFileSync(path.join(dir, "home", file), text);
     return { homes };
   });
-  panel.requests["packdeck.profile.create"]({ name: "Daily" });
-  panel.refresh();
-  await waitForDom(panel.doc, "Home", () => panel.doc.querySelector('#app[aria-busy=false] [data-focus-key="profile:Daily"]'));
+  if (profile) {
+    panel.requests["packdeck.profile.create"]({ name: "Daily" });
+    panel.refresh();
+  }
+  await waitForDom(panel.doc, "Home", () => panel.doc.querySelector(`#app[aria-busy=false] ${profile ? '[data-focus-key="profile:Daily"]' : '[data-testid="first-open"] table'}`));
   const rows = () => [...panel.doc.querySelectorAll("[data-need]")].map((row) => row.getAttribute("data-need"));
   const press = async (kind: string, name: string) => {
     const found = [...panel.doc.querySelectorAll<HTMLButtonElement>(`[data-need="${kind}"] button`)].find((item) => item.textContent === name);
@@ -621,7 +625,7 @@ test("Home is drawn before it looks for problems, then lists each with one next 
   assert.match(text("clipped"), /^A description is cut short.*test-first, in Claude Code/);
 
   await press("unseen", "Show");
-  assert.match(text("unseen"), /commit-message and test-first.*Add them to a profile that is on, and Codex gets them too\./);
+  assert.match(text("unseen"), /commit-message and test-first.*Add them to a profile and turn it on, and Codex gets them too\./);
   await press("clipped", "Show");
   assert.match(text("clipped"), /1,799 characters.*reads the first 1,536\. Shorten the description/);
   assert.ok(!/commit-message and test-first/.test(text("unseen")), "one row is open at a time");
@@ -644,10 +648,10 @@ test("Home is drawn before it looks for problems, then lists each with one next 
 
 test("a failed look for problems says so, and Check again asks once more", async (t) => {
   let failing = true;
-  const { doc, asked, rows, press, count } = await withProblems(t, (name, result) => {
+  const { doc, asked, rows, press, count } = await withProblems(t, { answer: (name, result) => {
     if (name === "packdeck.doctor" && failing) throw new Error("Packdeck's files are being changed. Try again.");
     return result;
-  });
+  } });
   await waitForDom(doc, "the failed look", () => rows().length);
   assert.deepEqual(rows(), ["unchecked"]);
   assert.match(doc.querySelector('[data-need="unchecked"]')!.textContent!, /^Packdeck could not look for problemsPackdeck's files are being changed\. Try again\./);
@@ -657,6 +661,29 @@ test("a failed look for problems says so, and Check again asks once more", async
   await waitForDom(doc, "the problems", () => rows().includes("secret"));
   assert.deepEqual(rows(), ["unseen", "secret", "clipped", "smaller"]);
   assert.equal(asked.filter((name) => name === "packdeck.doctor").length, 2);
+});
+
+test("the first screen lists every problem but skills an agent cannot see, and a list of unread files says to fix them and check again", async (t) => {
+  const { dir, doc, rows, press, count } = await withProblems(t, { profile: false, damaged: {
+    ".codex/config.toml": '[mcp_servers.search]\ncommand = "search"\nargs = ["--api-key" "offline-example-7741"]\n',
+    ".copilot/mcp-config.json": '{ "mcpServers": ',
+  } });
+  await waitForDom(doc, "the problems", () => rows().length);
+  assert.deepEqual(rows(), ["secret", "clipped", "unread"]);
+  assert.equal(count(), "3");
+
+  await press("unread", "Show");
+  const text = doc.querySelector('[data-need="unread"]')!.textContent!;
+  assert.match(text, /^Packdeck could not read 2 files or folders/);
+  for (const file of ["~/.codex/config.toml", "~/.copilot/mcp-config.json"]) assert.ok(text.includes(file), file);
+  assert.match(text, /Fix that, then check again\./);
+  assert.ok(!doc.documentElement.outerHTML.includes("offline-example-"));
+
+  fs.writeFileSync(path.join(dir, "home", ".codex/config.toml"), '[mcp_servers.search]\ncommand = "search"\n');
+  fs.writeFileSync(path.join(dir, "home", ".copilot/mcp-config.json"), '{ "mcpServers": {} }');
+  await press("unread", "Check again");
+  await waitForDom(doc, "the files read", () => !rows().includes("unread"));
+  assert.deepEqual(rows(), ["secret", "clipped"]);
 });
 
 test("Restore says settings are back only when nothing was left undone", async (t) => {

@@ -23,12 +23,23 @@ export function HealthDetails({ need }: { need: HealthRow }) {
       <Next>{need.skills[0].display} reads the first {need.skills[0].capChars.toLocaleString("en")}. Shorten the description in the skill's SKILL.md, or put what matters most first.</Next>
     </>
   )
-  if (need.kind === "unread") return <List>{need.files.map((file) => <SheetRow key={file} title={file} />)}</List>
+  if (need.kind === "unread") return <Unread files={need.files} />
   return null
 }
 
+function Unread({ files }: { files: string[] }) {
+  const { state, actions } = usePanel()
+  return (
+    <>
+      <List>{files.map((file) => <SheetRow key={file} title={file} />)}</List>
+      <Next>Each one is damaged, too large or closed to Packdeck. Fix that, then check again.</Next>
+      <Button variant="outline" className={`mt-2 ${SMALL}`} data-focus-key="unread-again" disabled={state.busy} onClick={actions.refresh}>Check again</Button>
+    </>
+  )
+}
+
 function Unseen({ need }: { need: Extract<HealthRow, { kind: "unseen" }> }) {
-  const { agents } = usePanel()
+  const { agents, profiles } = usePanel()
   const { display } = need.folders[0]
   const reached = agentReach(agents).reached.some((agent) => agent.id === need.agent)
   const one = new Set(need.folders.flatMap((folder) => folder.skills).map((name) => name.toLowerCase())).size === 1
@@ -40,7 +51,7 @@ function Unseen({ need }: { need: Extract<HealthRow, { kind: "unseen" }> }) {
             detail={`In ${folder.folder}${folder.readBy.length ? `, which ${nameList(folder.readBy)} ${folder.readBy.length === 1 ? "reads" : "read"}` : ""}`} />
         ))}
       </List>
-      <Next>{reached ? `Add ${one ? "it" : "them"} to a profile that is on, and ${display} gets ${one ? "it" : "them"} too.` : `Profiles do not reach ${display}. Copy ${one ? "it" : "the ones you want"} into a folder it reads.`}</Next>
+      <Next>{reached ? `Add ${one ? "it" : "them"} to a profile ${profiles.some((profile) => profile.on) ? "that is on" : "and turn it on"}, and ${display} gets ${one ? "it" : "them"} too.` : `Profiles do not reach ${display}. Copy ${one ? "it" : "the ones you want"} into a folder it reads.`}</Next>
     </>
   )
 }

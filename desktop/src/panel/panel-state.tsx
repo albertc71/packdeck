@@ -1068,7 +1068,7 @@ function usePanelState() {
   const firstDoneShown = Boolean(state.firstDone && profileFor(state.firstDone.name)?.on)
   // The first minute's last screen lists the reload steps itself, so they are not counted a second time.
   const needs = React.useMemo(() => homeNeeds({
-    clashes: state.data?.clashes ?? [], parts, dedupe, reload: state.reload, health: state.health, mcpServers,
+    clashes: state.data?.clashes ?? [], parts, dedupe, reload: state.reload, health: state.health, mcpServers, noProfile: !profiles.length,
     // The notices above every screen name these already.
     named: (unopened ?? []).filter((folder) => folder.agentFolder || folder.subagentFolder || folder.hookFolder || folder.commandFolder).map((folder) => folder.path),
     packTitle: (id) => { const pack = packMap.get(id); return pack && packTitle(pack) }, reloadShown: firstDoneShown,

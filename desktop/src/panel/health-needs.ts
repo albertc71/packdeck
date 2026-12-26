@@ -48,12 +48,13 @@ export const covers = (folder: string, file: string) => file === folder || file.
 
 // One row for each agent that misses skills, one for every credential, one for each agent that cuts descriptions short,
 // and one for what could not be read. Only the rows of further agents fold into one, since they miss no more than the
-// agent in the open: a credential or a file that was not checked is never behind a press.
-export function healthNeeds({ health, mcpServers, named = [] }: { health: Health; mcpServers: McpServerRecord[]; named?: string[] }): HealthNeed[] {
+// agent in the open: a credential or a file that was not checked is never behind a press. Before the first profile the
+// first screen's own grid shows which agent has which skill, and its button is the way to share them.
+export function healthNeeds({ health, mcpServers, named = [], noProfile = false }: { health: Health; mcpServers: McpServerRecord[]; named?: string[]; noProfile?: boolean }): HealthNeed[] {
   const { report, error } = health
   if (error) return [{ id: "unchecked", kind: "unchecked", title: "Packdeck could not look for problems", detail: error }]
   if (!report) return []
-  const unseen = grouped(report.skippedFolders, (item) => item.harness).map((folders) => {
+  const unseen = grouped(noProfile ? [] : report.skippedFolders, (item) => item.harness).map((folders) => {
     const names = [...new Map(folders.flatMap((folder) => folder.skills).map((name) => [name.toLowerCase(), name])).values()]
     const { harness, display } = folders[0]
     return { size: names.length, row: {

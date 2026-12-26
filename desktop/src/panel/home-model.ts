@@ -90,7 +90,7 @@ export const clashEffect = ({ kind }: Clash) => kind === "mcp" ? `${agentName("c
 
 // Everything waiting for the person, each thing once: Home draws a row for each and the sidebar counts these same rows.
 // Reload steps are left out while the first minute's last screen is showing them.
-export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean; health?: Health; mcpServers?: McpServerRecord[]; named?: string[] }): Need[] {
+export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: Snapshot["dedupe"]; reload: Reload[]; packTitle: (id: string) => string | undefined; versions?: (clash: Clash) => number; reloadShown?: boolean; health?: Health; mcpServers?: McpServerRecord[]; named?: string[]; noProfile?: boolean }): Need[] {
   const needs: Need[] = []
   const clashes = new Map<string, Clash>()
   for (const clash of input.clashes) {
@@ -141,7 +141,7 @@ export function homeNeeds(input: { clashes: Clash[]; parts: PartItem[]; dedupe: 
       title: `Tell ${input.reload.length === 1 ? input.reload[0].agent : `${input.reload.length} open agents`} about the change`,
     })
   }
-  if (input.health) needs.push(...healthNeeds({ health: input.health, mcpServers: input.mcpServers ?? [], named: input.named }))
+  if (input.health) needs.push(...healthNeeds({ health: input.health, mcpServers: input.mcpServers ?? [], named: input.named, noProfile: input.noProfile }))
   return needs
 }
 
