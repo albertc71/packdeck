@@ -31,6 +31,8 @@ const STATE_BADGE: Record<NativePluginState, { label: string; variant: "success"
   unknown: { label: "Unknown", variant: "warning" },
 }
 
+const folderErrorReason = (code: string) => (code === "EACCES" || code === "EPERM" ? `permission denied, ${code}` : code)
+
 function partsSummaryText(plugin: NativePluginRecord): Array<{ label: string; detail: string; kind: "skills" | "hooks" | "agents" | "commands" | "mcp" | "other" }> {
   const out: Array<{ label: string; detail: string; kind: "skills" | "hooks" | "agents" | "commands" | "mcp" | "other" }> = []
   if (plugin.parts.skills.length > 0) {
@@ -124,22 +126,24 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
         <p className="text-xs leading-relaxed text-muted-foreground">{plugin.description}</p>
       ) : null}
 
-      <div className="flex flex-wrap items-center gap-1.5">
-        {parts.length > 0 ? (
-          parts.map((part) => (
-            <Badge
-              key={part.kind + ":" + part.label}
-              variant={part.kind === "mcp" ? "outline" : "secondary"}
-              title={part.kind === "mcp" ? `Server names only (env and secrets are never shown): ${part.detail}` : part.detail}
-              className="h-5 px-2 text-[11px] font-normal"
-            >
-              {part.kind === "mcp" ? `${part.label}: ${part.detail}` : part.label}
-            </Badge>
-          ))
-        ) : (
-          <span className="text-[11.5px] text-muted-foreground">No contributed parts detected.</span>
-        )}
-      </div>
+      {parts.length > 0 || !plugin.unopenedFolders?.length ? (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {parts.length > 0 ? (
+            parts.map((part) => (
+              <Badge
+                key={part.kind + ":" + part.label}
+                variant={part.kind === "mcp" ? "outline" : "secondary"}
+                title={part.kind === "mcp" ? `Server names only (env and secrets are never shown): ${part.detail}` : part.detail}
+                className="h-5 px-2 text-[11px] font-normal"
+              >
+                {part.kind === "mcp" ? `${part.label}: ${part.detail}` : part.label}
+              </Badge>
+            ))
+          ) : (
+            <span className="text-[11.5px] text-muted-foreground">No contributed parts detected.</span>
+          )}
+        </div>
+      ) : null}
 
       {plugin.overlaps.length > 0 ? (
         <div className="flex flex-wrap items-center gap-1.5 rounded-md border border-warning-border bg-warning-soft px-2.5 py-1.5 text-[11.5px] text-warning-foreground">
@@ -158,11 +162,15 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
       ) : null}
 
       {plugin.warnings.length > 0 ? (
-        <div className="flex flex-col gap-1 rounded-md border border-warning-border bg-warning-soft/60 px-2.5 py-1.5 text-[11.5px] text-warning-foreground">
+        <div
+          role="region"
+          aria-label={`Warnings for ${plugin.name}`}
+          className="flex flex-col gap-1 rounded-md border border-warning-border bg-warning-soft/60 px-2.5 py-1.5 text-[11.5px] text-warning-foreground"
+        >
           {plugin.warnings.map((warning, idx) => (
             <div key={idx} className="flex items-start gap-1.5">
               <ShieldAlertIcon className="mt-0.5 size-3.5 shrink-0" />
-              <span>{warning}</span>
+              <span className="min-w-0 [overflow-wrap:anywhere]">{warning}</span>
             </div>
           ))}
         </div>
@@ -176,6 +184,19 @@ function PluginCard({ plugin }: { plugin: NativePluginRecord }) {
             <span className="font-medium text-foreground">Path:</span>{" "}
             <span className="font-mono text-[11px] break-all">{plugin.installPath ?? "Not recorded on disk"}</span>
           </div>
+          {plugin.unopenedFolders?.length ? (
+            <div className="flex flex-col gap-0.5">
+              <span className="font-medium text-foreground">Unopened folders:</span>
+              <ul className="flex flex-col gap-0.5">
+                {plugin.unopenedFolders.map((folder) => (
+                  <li key={folder.path} className="[overflow-wrap:anywhere]">
+                    <span className="font-mono text-[11px] text-foreground">{folder.path}</span>{" "}
+                    <span>{`(${folderErrorReason(folder.code)})`}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
           {plugin.scopes.length > 1 ? (
             <div>
               <span className="font-medium text-foreground">Scopes:</span>{" "}
@@ -251,6 +272,8 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           ...p.parts.mcpServers,
           ...p.parts.hooks.events,
           ...p.overlaps.map((o) => `${o.profile} ${o.name}`),
+          ...p.warnings,
+          ...(p.unopenedFolders?.map((f) => `${f.folder} ${f.path}`) ?? []),
         ].join(" ").toLowerCase()
         if (!hay.includes(q)) return false
       }
