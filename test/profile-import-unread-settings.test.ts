@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { LIMITS } from "../src/checks.ts";
 import { packFilesRoot } from "../src/paths.ts";
 import {
   PORTABLE_PROFILE_FORMAT,
@@ -828,12 +829,14 @@ function linkFolder(home: HomeFixture, folder: string): () => void {
 
 // Intent: the follow-up to the preview's unreadable settings files: "says a picked slash command or subagent could not be
 // compared, naming its file, when this computer's copy of that file cannot be read, instead of listing it under missing
-// parts", and the ask to cover linked folders too. Bounded check of one rule on the real engine: a picked command or
-// subagent is called missing exactly when it is not found and nothing this computer could not read, list or follow may be
-// or hold it, and each file or linked folder that may is named. Every state of the pack's manifest, its two folders, and
-// the two command files and two subagent files in each plain folder: 2 x (4 x 4 + 2) x (4 x 5 + 2) = 792 cases. Windows
-// has no folder that cannot be listed while its files open, 2 x 17 x 21 = 714, and without file links 2 x 10 x 13 = 260.
-test("bounded check: whichever command, subagent and manifest files and folders this computer cannot read, does not have or finds linked, import preview calls a picked command or subagent missing only when none of them may be or hold it, and names the file or linked folder", { skip: readsEverything }, (t) => {
+// parts", the ask to cover linked folders too, and the ask that for a file "over Packdeck's 5 MB limit" the import preview
+// "name the file and its size limit instead of [...] calling it missing". Bounded check of one rule on the real engine: a
+// picked command or subagent is called missing exactly when it is not found and nothing this computer could not read, use,
+// list or follow may be or hold it, and each file or linked folder that may is named. Every state of the pack's manifest,
+// its two folders, and the two command files and two subagent files in each plain folder: 2 x (5 x 5 + 2) x (5 x 6 + 2) =
+// 1728 cases. Windows has no folder that cannot be listed while its files open, 2 x 26 x 31 = 1612, and without file links
+// 2 x 17 x 21 = 714.
+test("bounded check: whichever command, subagent and manifest files and folders this computer cannot read, does not have, finds linked or finds over 5 MB, import preview calls a picked command or subagent missing only when none of them may be or hold it, and names the file or linked folder", { skip: readsEverything }, (t) => {
   const [manifest, deploy, rollback, tester, reviewer] = [".claude-plugin/plugin.json", "commands/deploy.md", "commands/rollback.md", "agents/tester.md", "agents/reviewer.md"];
   const files = {
     [manifest]: JSON.stringify({ name: "team-pack" }),
@@ -854,13 +857,13 @@ test("bounded check: whichever command, subagent and manifest files and folders 
   const { json } = exportPortableProfiles(src.home);
   const fileLinks = canLinkFiles(t, path.dirname(dst.at("notes/shared.md")));
 
-  type State = "readable" | "closed" | "gone" | "linked" | "unlisted" | "named tester";
+  type State = "readable" | "closed" | "gone" | "linked" | "too large" | "unlisted" | "named tester";
   let cases = 0;
   const check = (now: Record<string, State>) => {
     const preview = previewPortableProfileImport(dst.home, json);
     const label = JSON.stringify(now);
     const is = (place: string, state: State) => now[place] === state;
-    const unread = (file: string) => is(file, "closed") || is(file, "linked");
+    const unread = (file: string) => is(file, "closed") || is(file, "linked") || is(file, "too large");
     const blamed = new Set<string>();
     // Without its only manifest the pack shows no plugin at all. Otherwise a pick is found, or its own file is to blame,
     // or whatever else may be or hold it is.
@@ -887,7 +890,7 @@ test("bounded check: whichever command, subagent and manifest files and folders 
     // A closed file that no pick needs is still named for the hooks and tool servers its front matter may declare.
     const about = (file: string) => {
       const pick = blamed.has(file) ? (file.startsWith("commands/") ? "commands" : "subagents") : null;
-      if (is(file, "linked")) return pick ? [couldNotCompare(`${pick} declared in`, file, LINK)] : [];
+      if (is(file, "linked") || is(file, "too large")) return pick ? [couldNotCompare(`${pick} declared in`, file, is(file, "linked") ? LINK : " (it is larger than 5 MB)")] : [];
       return is(file, "closed") ? [couldNotCompare(`${pick ? `${pick}, ` : ""}hooks and tool servers declared in`, file)] : [];
     };
     const notices = is(manifest, "closed")
@@ -905,11 +908,11 @@ test("bounded check: whichever command, subagent and manifest files and folders 
   const states: Array<[string, State[]]> = [
     [manifest, ["readable", "closed"]],
     ["commands", folder],
-    [deploy, ["readable", "closed", "gone", ...link]],
-    [rollback, ["readable", "closed", "gone", ...link]],
+    [deploy, ["readable", "closed", "gone", "too large", ...link]],
+    [rollback, ["readable", "closed", "gone", "too large", ...link]],
     ["agents", folder],
-    [tester, ["readable", "closed", "gone", ...link]],
-    [reviewer, ["readable", "closed", "gone", ...link, "named tester"]],
+    [tester, ["readable", "closed", "gone", "too large", ...link]],
+    [reviewer, ["readable", "closed", "gone", "too large", ...link, "named tester"]],
   ];
   // Puts the file or folder in one state and says how to undo it.
   const put = (place: string, state: State): (() => void) => {
@@ -918,6 +921,7 @@ test("bounded check: whichever command, subagent and manifest files and folders 
     fs.rmSync(at, { force: true });
     if (state === "linked") fs.symlinkSync(dst.at("notes/shared.md"), at, "file");
     else if (state !== "gone") fs.writeFileSync(at, state === "named tester" ? TESTER : files[place]);
+    if (state === "too large") fs.truncateSync(at, LIMITS.fileBytes + 1);
     return state === "closed" ? denyRead(at) : () => {};
   };
   const walk = (at: number, now: Record<string, State>) => {
@@ -934,7 +938,7 @@ test("bounded check: whichever command, subagent and manifest files and folders 
     }
   };
   walk(0, {});
-  assert.equal(cases, process.platform !== "win32" ? 792 : fileLinks ? 714 : 260);
+  assert.equal(cases, process.platform !== "win32" ? 1728 : fileLinks ? 1612 : 714);
   t.diagnostic(`${cases} cases`);
 });
 

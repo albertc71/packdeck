@@ -5,7 +5,7 @@ import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
-import { canonical, couldNotRead, lostWith, namedFilesDigests, onePerPlace, packParts, readUnderAnyManifest, unreadConfigHides, unreadFor, unreadManifestAdds, unreadMayHold, unsearchedFolders, unsearchedHides, within, type ExecPart, type PartKind, type PluginParts, type TextPart, type UnreadConfig, type UnreadPart, type UnreadSettings } from "./plugin-parts.ts";
+import { canonical, couldNotRead, lostWith, namedFilesDigests, onePerPlace, packParts, readUnderAnyManifest, unreadConfigHides, unreadFor, unreadManifestAdds, unreadMayBe, unreadMayHold, unsearchedFolders, unsearchedHides, within, type ExecPart, type PartKind, type PluginParts, type TextPart, type UnreadConfig, type UnreadPart, type UnreadSettings } from "./plugin-parts.ts";
 import { frontmatter } from "./skills.ts";
 import {
   PackdeckError,
@@ -522,8 +522,8 @@ interface PackPartsRead {
   parts: ExecPart[];
   // Slash commands and subagents, each with the plugin root it was found under, relative to the pack's files.
   texts: Array<{ root: string; part: TextPart }>;
-  // The slash commands and subagents whose own file could not be read or is a link, under the same roots, each with that
-  // file as a preview names it.
+  // The slash commands and subagents whose own file could not be read or used, under the same roots, each with that file
+  // as a preview names it.
   unreadTexts: Array<{ root: string; part: UnreadPart; found: UnreadConfig }>;
   // Its linked folders of slash commands or subagents. They hold no settings, so a bundle does not carry them and they
   // stay out of unreadConfigs.
@@ -564,7 +564,8 @@ function safePackParts(home: string, pack: PackRecord, allowPackageRunners = fal
 }
 
 // Whether a slash command or subagent member picks a command or subagent a pack holds, matched as turning the profile
-// on matches it in src/apply.ts. A subagent file that could not be read has no bytes, and goes by its file's name.
+// on matches it in src/apply.ts. A subagent file that could not be read or used has no bytes, and goes by its
+// file's name.
 function commandPicked(member: PortableProfileMember, root: string, part: Pick<TextPart, "name" | "file">): boolean {
   return member.memberId
     ? member.memberId === libraryCommandId(member.packId, root, part.file)
@@ -2016,10 +2017,7 @@ function computeImportPreview(
           found.kinds.includes(kind) &&
           (place === null || unreadConfigHides(found, kind, place.root, place.config))),
         ...read.linkedFolders.filter((found) => unreadMayHold(found, kind, member.packId, member.memberId)),
-        // A command is picked by its path, or by its file's name when the bundle left its id out, so another command's
-        // file never hides it. A subagent picked by name may have that name in its front matter, so any subagent file
-        // that could not be read may be it.
-        ...(kind === "agent" && member.memberName ? texts.map(({ found }) => found) : []),
+        ...texts.filter(({ part }) => unreadMayBe(part, member)).map(({ found }) => found),
       ];
       if (hiding.length > 0) localUnreadPicks.set(member.packId, [...(localUnreadPicks.get(member.packId) ?? []), ...hiding.map((found) => ({ ...found, kinds: [kind] }))]);
       const unlisted = own.length === 0 && read.unsearched.some((folder) => place === null || unsearchedHides(folder, place.root, place.config));
