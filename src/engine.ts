@@ -1026,7 +1026,7 @@ export function openEngine(options: EngineOptions) {
   // A system skill's folder never moves, so an agent that switches skills by moving folders always loads it, though its
   // state there is read-only.
   const isAsAsked = (item: InstalledSkillView, state: HarnessSkillState, enabled: boolean) => enabled
-    ? state.status === "on" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
+    ? state.status === "on" || state.status === "custom-external" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
     : state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined";
   const refusal = (state: HarnessSkillState | undefined, reason: string) =>
     state?.offAnyway ? new LinkedSkillKept(`${reason}. ${state.offAnyway}`) : new PackdeckError(reason);
@@ -1038,6 +1038,19 @@ export function openEngine(options: EngineOptions) {
     }
     return lines;
   };
+  // Quarantined skills mask external config locks (such as Grok's ignore list) until the folder is put back.
+  const restoredLeft = (restored: InstalledSkillView[]) => {
+    if (!restored.length) return [];
+    const keys = new Set(restored.map((item) => item.key));
+    const fresh = loadPacks(options.home).filter((pack) => pack.id.startsWith("installed:")).flatMap((pack) => pack.skills);
+    const byName = new Map<string, HarnessSkillState[]>();
+    for (const item of buildInstalledInventory(options.homes, options.home, fresh, absentAgents(options.homes))) {
+      if (!keys.has(item.key)) continue;
+      const states = item.states.filter((state) => !isAsAsked(item, state, true));
+      if (states.length) byName.set(item.name, [...(byName.get(item.name) ?? []), ...states]);
+    }
+    return [...byName].flatMap(([name, states]) => notSwitched(name, states));
+  };
   const refuseNotSwitched = (name: string, states: HarnessSkillState[]) => {
     const reason = notSwitched(name, states).map((line) => line.replace(/\.$/, "")).join("; ");
     const warnings = [...new Set(states.flatMap((state) => state.offAnyway ? [state.offAnyway] : []))];
@@ -1047,10 +1060,8 @@ export function openEngine(options: EngineOptions) {
   // LinkedSkillKept or blames an already-on link when another agent keeps the skill off.
   const readOnly = (item: InstalledSkillView, enabled: boolean) => {
     const left = item.states.filter((state) => !isAsAsked(item, state, enabled));
-    // When switching off, refuse with every agent still loading the skill and its reason, ignoring agents already off externally.
-    if (!enabled && left.length) return refuseNotSwitched(item.name, left);
-    const blocked = left.length ? left : item.states;
-    return refusal(blocked.find((state) => state.offAnyway), heldBy(item, blocked) ?? blocked[0]?.detail ?? `${item.name} is read-only`);
+    if (left.length) return refuseNotSwitched(item.name, left);
+    return refusal(item.states.find((state) => state.offAnyway), heldBy(item) ?? item.states[0]?.detail ?? `${item.name} is read-only`);
   };
   // anyway says that the person asked for this switch knowing what offAnyway says. No switch of a whole pack or of
   // every skill passes it.
@@ -1111,8 +1122,7 @@ export function openEngine(options: EngineOptions) {
       const stops: string[] = [];
       if (left.length && (agent || left.length === asked.length)) {
         if (!agent && !alsoIn.size && input.names.length === 1) {
-          if (copies.length === 1) throw readOnly(copies[0], input.enabled);
-          if (!input.enabled) throw refuseNotSwitched(name, left.map(({ state }) => state));
+          throw refuseNotSwitched(name, left.map(({ state }) => state));
         }
         if (left.every(({ state }) => state.offAnyway)) warnings.push([...new Set(left.map(({ state }) => state.offAnyway))].join(" "));
         stops.push(`${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${left[0].state.detail}`);
@@ -2491,7 +2501,13 @@ export function openEngine(options: EngineOptions) {
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
       const report = switchLibrary(packs, (item) => item.name === name && libraryPackIds.has(item.packId),
         [...libraryPackIds].map((id) => ({ name, packId: id, enabled })));
-      if (!installedReport) return report;
+      if (enabled && !absentAgents(options.homes).has("grok")) {
+        const off = grokSkillsOff(options.home, options);
+        if (off.some((entry) => !entry.packdeck && (entry.name === name || entry.name === skillLinkName(name)))) {
+          report.effects.push(...notSwitched(name, [{ harness: "grok", status: "off-external", detail: "Disabled in ~/.grok/config.toml", canToggle: false }]));
+        }
+      }
+      if (!installedReport) return { ...report, effects: [...new Set(report.effects)] };
       return {
         clashes: report.clashes,
         effects: [...new Set([...installedReport.effects, ...report.effects])],
@@ -2853,8 +2869,10 @@ export function openEngine(options: EngineOptions) {
         toggleable.map((s) => ({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled, anyway: input.anyway })),
         lookup,
       );
-      const left = item.states.filter((s) => !toggleable.includes(s) && !isAsAsked(item, s, input.enabled));
-      return { ...report, effects: [...report.effects, ...notSwitched(item.name, left)] };
+      const left = item.quarantined && input.enabled
+        ? restoredLeft([item])
+        : notSwitched(item.name, item.states.filter((s) => !toggleable.includes(s) && !isAsAsked(item, s, input.enabled)));
+      return { ...report, effects: [...new Set([...report.effects, ...left])] };
     },
     toggleInstalledMany(input:
       | { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean; anyway?: boolean }
@@ -2873,10 +2891,13 @@ export function openEngine(options: EngineOptions) {
       for (const req of items) if (req.harness && req.harness !== "all" && missing.has(req.harness)) throw notFound(req.harness);
       const ops: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }> = [];
       const asked: Array<{ item: InstalledSkillView; states: HarnessSkillState[] }> = [];
+      const restored: InstalledSkillView[] = [];
+      const reportRestored = input.enabled && (("names" in input && !oneAgent(input)) || Boolean(singleName));
       for (const req of items) {
         const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
         if (!item) continue;
         if (!input.enabled && item.system && !req.harness) continue;
+        if (reportRestored && item.quarantined && (!req.harness || req.harness === "all")) restored.push(item);
         if (!item.states.length && item.quarantined && input.enabled && (!req.harness || req.harness === "all")) {
           ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, enabled: true });
           continue;
@@ -2895,7 +2916,7 @@ export function openEngine(options: EngineOptions) {
           : leftOut(asked, input.enabled);
       if (ops.length === 0) {
         // checkNamed has stopped a name that no agent can switch, so one that comes this far is as asked for each that can.
-        if ("items" in input && requested.length === 1 && items[0]?.harness === "all") {
+        if ("items" in input && !hasLibrary && requested.length === 1 && items[0]?.harness === "all") {
           const single = inventory.find((entry) => entry.packId === items[0].packId && entry.relativePath === items[0].relativePath);
           if (single && !single.states.length) throw noReader(single.name);
           if (single && !(input.enabled && single.states.every((s) => isAsAsked(single, s, true)))) throw readOnly(single, input.enabled);
@@ -2912,7 +2933,7 @@ export function openEngine(options: EngineOptions) {
         if (!(error instanceof SkillStaysOnError) || ("names" in input && requested.length === 1)) throw error;
         report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
       }
-      return { ...report, effects: [...report.effects, ...left] };
+      return { ...report, effects: [...new Set([...report.effects, ...left, ...restoredLeft(restored)])] };
     },
     addCustomSkillRoot(folderPath: string) {
       const resolved = path.resolve(folderPath);

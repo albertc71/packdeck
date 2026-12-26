@@ -566,7 +566,7 @@ When you give several names, or one name with `--harness all`, the command also 
 - A skill Packdeck moved out of an agent folder it cannot open now stays off until that folder opens. The other names switch once you leave it out.
 - A skill that is also in your library is switched by itself and without `--harness all`, which switches both copies. To switch only the installed copy, add `--pack` with the pack the message names.
 
-When `packdeck skill on|off` has no named agent (for one skill, several skills, or with `--harness all`) and only some agents can switch a skill, the command switches it for those, names each agent that was not switched and gives the reason. Switching one such skill off by itself in the desktop app shows the same notice.
+When `packdeck skill on|off` has no named agent (for one skill, several skills, or with `--harness all`) and only some agents can switch a skill, the command switches it for those, names each agent that was not switched and gives the reason. Switching one such skill on or off by itself in the desktop app shows the same notice.
 
 If you give any command a flag it does not know, an extra word it would not use, or a flag without its value, it stops, names it and changes nothing. So `packdeck skill off tidy --agent codex`, `packdeck on work drafts` and `packdeck restore --dry-run` are refused. Only `packdeck use` and `packdeck hooks test` take `--dry-run`. A flag that takes one value can be given once, and one that does nothing without another, such as `--preview-hash` without `--launch`, is refused too.
 
