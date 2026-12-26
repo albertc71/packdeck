@@ -11,7 +11,7 @@ import { editJsonStringArray, setJsonKey } from "./json-edit.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { blockedByPlainFile, configHarnessesForRoot, insideRoot, isPluginSlug, missingPlainly, packFilesRoot, pluginSlug, reachedThroughLink, readPlain, resolveHarnessHomes, routeLeaf, type RouteWatch, folderSpelling, skillLinkName, skillNameKey } from "./paths.ts";
 import { HARNESSES, reloadLine, type HarnessSpec } from "./harness-registry.ts";
-import { foldersToLeaveOut, isLeftOut, leavingOut, whileShowing } from "./closed-folders.ts";
+import { foldersToLeaveOut, isLeftOut, leavingOut, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPresentAgents } from "./harnesses.ts";
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
@@ -308,6 +308,8 @@ export function apply(
   const switches = pending?.switches ?? loadSwitches(home);
   const packs = loadPacks(home);
   const state = loadState(home);
+  // Read before the switch is worked out, which reads Grok's folder too: one emptied meanwhile held something when it began.
+  const held = readGrokHeld(options, state);
   checkProfileOwnership(home, options, profiles, state);
   rememberHomes(state, options.homes);
   // The yeses to write with are passed here by a switch, which has already saved them: a yes given is on record before
@@ -332,7 +334,7 @@ export function apply(
   // A foreign copy protects its settings; once found foreign, it stays protected throughout this switch.
   const foreignNotices: string[] = [];
   // Grok Build plugin folders this switch changed, put back when it fails, and what it left alone.
-  const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [], only, held: readGrokHeld(options, state) };
+  const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [], only, held };
   const foreign = new Set<string>();
   // Keep the Antigravity home's original place for copy checks and settings writes.
   const gemini = placeKey(options.homes.gemini);
@@ -4662,12 +4664,35 @@ function readGrokHeld(options: ApplyOptions, state: StateFile): string[] {
   return [...names.map((name) => path.join(options.homes.grok, name)), ...copies];
 }
 
-// Asked before the switch takes file for one that was never there. Something else may have been put in the emptied folder
-// since, so file is looked for by itself as well.
+// What shows that file is not there because Grok's folder lost its files, or undefined when it does not show that. Something
+// else may have been put in the emptied folder since, so file is looked for by itself as well.
+function goneFromGrok(held: string[], file: string): string | undefined {
+  if (pathExists(file)) return undefined;
+  return held.includes(file) ? file : held.some(pathExists) ? undefined : held[0];
+}
+
+// Asked before the switch takes file for one that was never there.
 function assertGrokHeld(options: ApplyOptions, held: string[], file: string): void {
-  if (pathExists(file)) return;
-  const gone = held.includes(file) ? file : held.some(pathExists) ? undefined : held[0];
+  const gone = goneFromGrok(held, file);
   if (gone !== undefined) throw new PackdeckError(`${gone} went missing during this switch, so Packdeck stopped it. Check that ${GROK_NAME}'s folder ${options.homes.grok} has its files again, then switch again`);
+}
+
+// For a switch that is put back by another one: called before the first, and what it returns once that has failed. folders is
+// Grok's folder when it lost its files meanwhile, to be left out of the second, which would find it empty as it begins and
+// set it up afresh. copies are the plugins the failed switch published there, which are out of reach with it.
+export function watchGrokFolder(home: string, options: ApplyOptions): () => { folders: ClosedFolder[]; copies: string[] } {
+  const before = loadState(home);
+  const held = readGrokHeld(options, before);
+  const earlier = new Set(Object.values(before.grokPlugins ?? {}).map(({ hash }) => hash));
+  return () => {
+    const recorded = Object.entries(loadState(home).grokPlugins ?? {});
+    const gone = [grokConfigFile(options), ...recorded.map(([copy]) => copy)].map((file) => goneFromGrok(held, file)).find((file) => file !== undefined);
+    if (gone === undefined) return { folders: [], copies: [] };
+    return {
+      folders: [{ path: options.homes.grok, error: Object.assign(new Error(`${gone} went missing`), { code: "ENOENT" }) }],
+      copies: recorded.filter(([copy, { hash }]) => isPluginSlug(path.basename(copy)) && !earlier.has(hash) && !pathExists(copy)).map(([copy]) => copy),
+    };
+  };
 }
 
 type Custody = { identity: string; hash: string };

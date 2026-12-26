@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { loadApprovals } from "../src/approvals.ts";
 import { loadProfiles, loadState } from "../src/store.ts";
 import { agentFiles, agentFolders, filesOf, inside, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
@@ -81,7 +82,7 @@ type Change = { kind: "settings" | "copy" | "move" | "moved"; place: string };
 // Runs a switch and calls before ahead of each write of an agent's settings and each change in Grok's plugins folder, and
 // once more right after a plugin was moved there, before the switch looks at it again. Copying a plugin there is told apart
 // from moving or removing one.
-function watching(t: TestContext, world: World, run: () => string[], before: (change: Change) => void) {
+function watching(t: TestContext, world: Pick<World, "home" | "beforeWrites">, run: () => string[], before: (change: Change) => void) {
   const plugins = path.join(world.home, ".grok/plugins");
   const tell = (kind: Change["kind"], file: string) => before({ kind, place: path.relative(world.home, file).replace(/packdeck-[0-9a-f]+/, "packdeck-TAG") });
   const watch = (name: "mkdirSync" | "writeFileSync" | "copyFileSync" | "renameSync" | "rmSync", at: 0 | 1, kind: Change["kind"]) => {
@@ -245,6 +246,44 @@ test("Grok's folder emptied during a person's first switch is not set up afresh,
   }
 });
 
+// Before it writes anything, a switch reads Grok's settings to work out what each plugin needs. A folder emptied by then must
+// not be taken for one that held nothing when the switch began. Each round empties it just before one more of those reads. The
+// plugin of the profile that holds a skill from the folder is by then worked out without it, which has to be said.
+test("Grok's folder emptied while a switch is still being worked out stops the switch, and Restore leaves nothing behind", { skip }, (t) => {
+  for (let number = 0, writing = false; !writing; number += 1) {
+    const world = prepared(t);
+    const settings = path.join(world.home, ".grok/config.toml");
+    const seen = () => ({ files: new Map([...filesOf(world.home)].filter(([file]) => !inside(file, [".packdeck/generated/marketplace/plugins/pd-reviews"]))), profiles: world.profiles() });
+    const before = seen();
+    const { readFileSync } = fs;
+    let reads = 0;
+    let back: (() => void) | undefined;
+    const reading = t.mock.method(fs, "readFileSync", (...args: Parameters<typeof readFileSync>) => {
+      if (args[0] === settings && !writing && !back && reads++ === number) back = emptied(path.dirname(settings));
+      return readFileSync(...args);
+    });
+    world.beforeWrites(() => { writing ||= !back; });
+    let said = "";
+    try {
+      world.engine.on("Release");
+    } catch (error) {
+      said = (error as Error).message;
+    } finally {
+      reading.mock.restore();
+    }
+    if (writing) {
+      assert.ok(number > 0, "the switch read Grok's settings before it wrote any");
+      break;
+    }
+    const label = `~/.grok emptied before read ${number} of its settings`;
+    assert.ok(said.includes(path.dirname(settings)) && said.includes("Reviews: left out the skill release-notes from installed:grok"), `${label}: ${said || "the switch went through"}`);
+    back!();
+    assert.deepEqual(seen(), before, label);
+    world.engine.restore();
+    assert.deepEqual(agentFiles(world.home), world.original, `${label}, Restore`);
+  }
+});
+
 // Claude Code has the pack as a plugin of its own, which Packdeck switches in place of the profile's. Taking the pack out
 // puts that plugin back as it was set and then switches the profile's, in two writes of one file.
 test("a file a refused switch wrote twice in the folder that closed keeps the record of the second write, so Restore leaves nothing behind", { skip }, (t) => {
@@ -329,13 +368,14 @@ test("a refused switch of an installed skill takes the skill out of the profile'
 // without them.
 function withHook(t: TestContext, options: Parameters<typeof agentFolders>[1]) {
   const world = agentFolders(t, options);
-  const { home, engine, write, skill, snapshot } = world;
+  const { home, homes, engine, write, skill, snapshot } = world;
   skill("team/skills/sprint-notes", "Writes the notes of a sprint");
   write("team/.claude-plugin/plugin.json", `${JSON.stringify({ name: "team", version: "1.0.0", description: "The team's skills" }, null, 2)}\n`);
   write("team/hooks/hooks.json", `${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "${CLAUDE_PLUGIN_ROOT}/hooks/changed-files.sh" }] }] } }, null, 2)}\n`);
   write("team/hooks/changed-files.sh", "#!/bin/sh\ngit diff --name-only main\n");
   fs.chmodSync(path.join(home, "team/hooks/changed-files.sh"), 0o755);
   for (const folder of ["bugs/skills/triage", ".claude/skills/triage"]) skill(folder, "Sorts new bugs by area");
+  const original = agentFiles(home);
   const [team, bugs] = ["team", "bugs"].map((folder) => engine.add(path.join(home, folder)).id);
   const reviewer = snapshot().subagents.find(({ name }) => name === "reviewer")!;
   engine.createProfile("Daily");
@@ -349,30 +389,45 @@ function withHook(t: TestContext, options: Parameters<typeof agentFolders>[1]) {
   engine.on("Weekly");
   assert.deepEqual([...filesOf(home).keys()].filter((file) => /^\.grok\/plugins\/pd-weekly\/.*(triage|reviewer)/.test(file)), []);
   const [part] = engine.parts() as Array<{ id: string; hash: string }>;
-  return { ...world, allow: () => engine.allowPart(part.id, part.hash) };
+  return { ...world, original, allow: () => engine.allowPart(part.id, part.hash), agreed: () => loadApprovals(homes.packdeck).length > 0 };
 }
 
-// Claude Code and Codex load the plugins Packdeck generates, so a hook in one runs though its yes was refused.
-test("a yes for a hook that is refused because an agent's folder closed leaves the hook out of every plugin, and each other plugin as it was", { skip }, (t) => {
-  for (const folder of [".claude", ".codex", ".gemini", ".grok", ".cursor"]) {
+// Claude Code and Codex load the plugins Packdeck generates, so a hook in one runs though its yes was refused. A yes writes the
+// settings of four agents, Grok's last, once Grok's copy of the plugin holds the hook. Emptied at that write, the folder keeps
+// that copy out of reach, so the yes stays on record with the copy named, as for any copy that still holds a hook.
+test("a yes for a hook that is refused because an agent's folder closed or emptied leaves the hook out of every plugin within reach, each other plugin as it was, and nothing once Restore ran", { skip }, (t) => {
+  const closings = [
+    ...[".claude", ".codex", ".gemini", ".grok", ".cursor"].map((folder) => ({ folder, how: "cannot be opened", moment: ".claude/settings.json" })),
+    ...[".claude/settings.json", ".codex/config.toml", ".gemini/config/config.json", ".grok/plugins/pd-daily", ".grok/config.toml"].map((moment) => ({ folder: ".grok", how: "loses its contents", moment })),
+  ];
+  for (const { folder, how, moment } of closings) {
     let onWrite = (_file: string) => {};
-    const { home, allow } = withHook(t, { beforeWrite: (file) => onWrite(file) });
+    const { home, engine, original, allow, agreed } = withHook(t, { beforeWrite: (file) => onWrite(file) });
     const before = filesOf(home);
     const at = path.join(home, folder);
+    const label = `~/${folder} ${how} before ${moment} is written`;
     // No settings of Cursor's are written, so its folder is closed before the yes instead.
     let reopen = folder === ".cursor" ? denyRead(at) : undefined;
-    onWrite = () => { reopen ??= denyRead(at); };
-    try {
-      assert.throws(allow, (error: Error) => error.message.includes(at), folder);
-    } finally {
-      onWrite = () => {};
-      reopen?.();
+    const { refused, said } = watching(t, { home, beforeWrites: (hook) => { onWrite = hook; } }, () => allow().effects, ({ place }) => {
+      if (place === moment) reopen ??= ways[how](at);
+    });
+    reopen?.();
+    assert.ok(refused && said.includes(at), `${label}: ${said}`);
+    const files = filesOf(home);
+    // Each copy of a plugin the refused yes left in Grok's folder. Under the name it was staged by, Grok Build does not load it.
+    const left = new Set([...files].flatMap(([file, text]) => before.get(file) === text ? [] : /^\.grok\/plugins\/[^/]+/.exec(file)?.[0] ?? []));
+    for (const copy of left) assert.ok(said.includes(path.join(home, copy)), `${label}, ${copy} is named: ${said}`);
+    if (how === "loses its contents") {
+      assert.equal(left.has(".grok/plugins/pd-daily"), moment === ".grok/config.toml", label);
+      assert.equal(agreed(), left.has(".grok/plugins/pd-daily"), `${label}, the yes is on record: ${said}`);
     }
     // Grok Build reads Cursor's folder itself, so Daily gives that skill to the other agents only, in a folder for each.
     // Written again while Grok's folder is closed, Daily holds the same files with that skill in the one folder all share.
-    const compared = (files: typeof before) => folder !== ".grok" ? files : new Map([...files].map(([file, text]) =>
+    const compared = (all: typeof before) => folder !== ".grok" ? all : new Map([...all].filter(([file]) => left.size === 0 || !inside(file, [".grok/plugins/pd-daily", ...left])).map(([file, text]) =>
       inside(file, [".packdeck/generated/marketplace/plugins/pd-daily"]) ? [file.replace(/\/\w+-skills\//, "/skills/"), file.endsWith("plugin.json") ? "" : text] : [file, text]));
-    assert.deepEqual(compared(filesOf(home)), compared(before), folder);
+    assert.deepEqual(compared(files), compared(before), label);
+    engine.restore();
+    assert.deepEqual(agentFiles(home), original, `${label}, Restore`);
   }
 });
 
