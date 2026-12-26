@@ -402,6 +402,104 @@ test("bounded check: shim install and remove preserve unowned files and restore 
   assert.equal(checked, 108);
 });
 
+// Intent: after the app is force-ended while it installs the packdeck command, the next start lets the person install or
+// remove that command from the app, without deleting a file by hand; VISION.md: a file someone edited by hand is left as it is.
+// Formal verification (method bounded): every state of the command file, its record and the user PATH that can be reached by
+// installing, updating or removing the command with two versions of the app, any number of times, each ended before any of
+// its steps or not at all, with a PATH change that works or fails; over platform x initial PATH.
+// Rule: in each such state the app offers to install the command or shows it installed, and offers to remove it while its
+// file or PATH entry is there; both then work, Remove gives back the exact user PATH, and a file the person put there
+// meanwhile is refused and kept.
+test("bounded check: an install ended at any step leaves a command the next start can install and remove", async (t) => {
+  const root = scratchFolder(t, "packdeck-shim-ended-");
+  // Stands for the forced end: from the step it falls on, nothing more is written, an undo included.
+  let left = Infinity, ended = false;
+  const step = () => {
+    ended ||= left === 0;
+    if (ended) throw new Error("the app was ended");
+    left -= 1;
+  };
+  // Not t.mock: it keeps a stack trace of every call.
+  for (const name of ["mkdirSync", "writeFileSync", "chmodSync", "renameSync", "rmSync", "unlinkSync"] as const) {
+    const real = fs[name] as (...args: unknown[]) => unknown;
+    t.after(() => { Object.assign(fs, { [name]: real }); });
+    // Without the flush: it guards against a power cut, which this test does not try, and slows thousands of runs.
+    Object.assign(fs, { [name]: (...args: unknown[]) => { step(); return real(...args.map((arg) => (arg && typeof arg === "object" && "flush" in arg ? { ...arg, flush: false } : arg))); } });
+  }
+  type State = { shim: string | null; record: string | null; path: string };
+  let states = 0, runs = 0;
+  for (const [platform, initial] of [
+    ["linux", ""], ["darwin", ""], ["win32", ""], ["win32", "C:\\Windows\\System32;C:\\Tools"], ["win32", "C:\\a;;C:\\b;"], ["win32", "has-dir"], ["win32", "entry gone"],
+  ] as const) {
+    const at = path.join(root, `${platform}-${states}`);
+    const env: NodeJS.ProcessEnv = platform === "win32" ? { LOCALAPPDATA: path.join(at, "local") } : { HOME: at };
+    const { shimDir, shimPath } = defaultShimLocation(platform, env, at), recordPath = path.join(at, "user-data", "cli-shim.json");
+    // What Remove must give back: the PATH without the entry Packdeck added.
+    const clean = initial === "has-dir" ? `C:\\Windows;${shimDir}` : initial === "entry gone" ? "C:\\Windows" : initial;
+    let userPath = clean, fails = false;
+    const app = (version: number) => ({
+      platform, home: at, env, pathEnv: "", recordPath, now: () => "2026-12-20T01:00:00.000Z",
+      target: { executable: platform === "win32" ? `C:\\Packdeck-${version}\\Packdeck.exe` : `/opt/Packdeck-${version}/packdeck`, args: [] },
+      winPathAdapter: { read: async () => userPath, write: async (value: string) => { step(); if (fails) throw new Error("registry access denied"); userPath = value; } },
+    });
+    const read = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null);
+    const look = (): State => ({ shim: read(shimPath), record: read(recordPath), path: userPath });
+    const put = (state: State) => {
+      for (const [file, text] of [[shimPath, state.shim], [recordPath, state.record]] as const) {
+        if (text === null) fs.rmSync(file, { force: true });
+        else fs.writeFileSync(file, text);
+      }
+      userPath = state.path;
+    };
+    for (const folder of [shimDir, path.dirname(recordPath)]) fs.mkdirSync(folder, { recursive: true });
+    if (initial === "entry gone") {
+      await installCliShim(app(1));
+      userPath = clean;
+    }
+    const reached = [look()], known = new Set([JSON.stringify(reached[0])]);
+    for (const state of reached) {
+      states += 1;
+      const name = `${platform}, ${initial}: ${JSON.stringify(state)}`;
+      const found = (put(state), await cliShimStatus(app(2)));
+      assert.ok(found.canInstall || found.state === "installed", name);
+      assert.ok(found.canRemove || (state.shim === null && state.path === clean), name);
+
+      assert.equal((await installCliShim(app(2))).state, "installed", name);
+      assert.match(read(shimPath)!, /Packdeck-2/, name);
+      assert.equal(isDirInPath(shimDir, userPath, "win32"), platform === "win32", name);
+      for (const from of [look(), state]) {
+        put(from);
+        assert.equal((await removeCliShim(app(2))).state, "not-installed", name);
+        assert.deepEqual(look(), { shim: null, record: null, path: clean }, name);
+      }
+
+      const own = { ...state, shim: `${state.shim ?? ""}# mine\n` };
+      put(own);
+      const refused = await cliShimStatus(app(2));
+      assert.deepEqual([refused.canInstall, refused.canRemove], [false, false], name);
+      await assert.rejects(installCliShim(app(2)), /Packdeck did not replace/, name);
+      await assert.rejects(removeCliShim(app(2)), /Packdeck did not remove/, name);
+      assert.deepEqual(look(), own, name);
+
+      for (const action of [() => installCliShim(app(1)), () => installCliShim(app(2)), () => removeCliShim(app(2))]) for (fails of platform === "win32" ? [false, true] : [false]) {
+        for (let steps = 0, whole = false; !whole; steps += 1) {
+          runs += 1;
+          put(state);
+          left = steps;
+          await action().catch((error: Error) => { if (!ended && !fails) throw error; });
+          whole = !ended;
+          left = Infinity;
+          ended = false;
+          const next = look(), key = JSON.stringify(next);
+          if (!known.has(key)) known.add(key), reached.push(next);
+        }
+      }
+      fails = false;
+    }
+  }
+  t.diagnostic(`${states} states, ${runs} runs`);
+});
+
 test("Windows install rolls back the written shim if updating user PATH fails", async (t) => {
   const root = scratchFolder(t, "packdeck-shim-rollback-");
   const localAppData = path.join(root, "localappdata");
@@ -476,7 +574,7 @@ test("Windows status detects a removed PATH entry and install re-adds it", async
   assert.equal(drifted.state, "installed-stale");
   assert.equal(drifted.inPath, false);
   assert.equal(drifted.canInstall, true);
-  assert.match(drifted.message ?? "", /no longer on your Windows user PATH/);
+  assert.match(drifted.message ?? "", /not on your Windows user PATH/);
 
   const repaired = await installCliShim({ platform: "win32", home: root, env, recordPath, target, winPathAdapter: winAdapter });
   assert.equal(repaired.state, "installed");

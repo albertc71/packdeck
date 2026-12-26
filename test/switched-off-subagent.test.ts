@@ -300,7 +300,7 @@ for (const which of ["old", "moved"]) test(`a switched-off subagent whose ${whic
   assert.deepEqual([published("pd-daily"), published("pd-review")], [[PLANNER, REVIEWER], [REVIEWER]]);
 });
 
-// An earlier version published the profiles without a switched-off subagent. Restore adds no file to a published plugin
+// An earlier version published the profiles without a switched-off subagent. Restore adds no subagent to a published plugin
 // (docs/plugin-parts.md), so it says what is missing and why, never that the profile gained a subagent it always held.
 test("Restore names a switched-off subagent the published profile was already without, and the next switch adds it back", (t) => {
   const { engine, ids, moved, published, switchSkill } = setup(t);
