@@ -1604,7 +1604,12 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
   } catch (error) {
     warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
   }
-  const subagents = scanAgents(homes, home, { unopened: unopened("a subagent folder") });
+  let subagents: ReturnType<typeof scanAgents> = [];
+  try {
+    subagents = scanAgents(homes, home, { unopened: unopened("a subagent folder") });
+  } catch (error) {
+    warnings.push({ scope: "user", message: `Could not scan subagents: ${error instanceof Error ? error.message : String(error)}` });
+  }
   // The loadout counts no installed command, so this only names the folders of commands that could not be opened.
   installedCommandFiles(homes, unopened("a command folder"));
 

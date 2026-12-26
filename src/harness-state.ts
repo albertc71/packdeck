@@ -6,7 +6,7 @@ import { blockedSettingsAgents } from "./harnesses.ts";
 import { readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, readSwitches } from "./store.ts";
-import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
+import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
 import type {
   HarnessId,
   HarnessSkillState,
@@ -88,7 +88,7 @@ export function nestedSkillParents(skills: SkillRecord[]): Set<string> {
 }
 
 // absent names agents whose folder Packdeck did not find: a skill lists, and can be switched for, only the agents found.
-// read is given by a switch that has yet to write the agents' settings, to list each skill as those settings will leave it.
+// A switch supplies pending settings so inventory reflects the switch; the audits bound reads of the current Codex config.
 export function buildInstalledInventory(homes: Homes, home: string, skills: SkillRecord[], absent: ReadonlySet<HarnessId> = new Set(), read: SettingsReader = readIf): InstalledSkillView[] {
   const blocked = blockedSettingsAgents(homes);
   const paused = new Set([...(homes.inactiveAgents ?? []), ...blocked]);
@@ -429,7 +429,8 @@ export function auditSettingsReader(homes: Homes): SettingsReader {
     if (file !== codexConfig) return readIf(file);
     try {
       const text = decodeCodexConfig(readBoundedFile(file, CODEX_CONFIG_MAX_BYTES));
-      codexShowsSkillDescriptions(text);
+      // Takeover discovery needs decodable headers, but a malformed value elsewhere need not hide a skill switch.
+      for (const _ of tomlTableHeaders(text)) {}
       return text;
     } catch {
       return "";
