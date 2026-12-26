@@ -1020,7 +1020,7 @@ function usePanelState() {
           ? counts.shadowed > 0
             ? `Deduplication applied. Zero active duplicates remain; ${count(counts.shadowed, "manual on-disk shadow")} left untouched for your review.`
             : "Deduplication complete: no active duplicate loads remain."
-          : `Deduplication applied. ${count(counts.activeDuplicates, "manual duplicate")} and ${count(counts.shadowed, "shadowed item")} still exist on disk; Packdeck never deletes unmanaged files silently.`
+          : `Deduplication applied. ${count(counts.activeDuplicates, "duplicate load")} and ${count(counts.shadowed, "shadowed item")} remain. Open Home to see why.`
         effects.push(summary)
         return { effects, commands: res?.applied?.commands ?? [] }
       }, "Running deduplication"),
@@ -1319,6 +1319,17 @@ function usePanelState() {
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
+    // For a dialog whose request was refused: run reads the library again only after one that succeeds. Answers whether what
+    // is shown is current, so a failed read does not replace the refusal.
+    readAfterRefusal: async (): Promise<boolean> => {
+      try {
+        const data = await requestSnapshot()
+        setState((s) => applySnapshotPatch(s, { data, ...(data.partSummaries ? { parts: data.partSummaries, partsError: "" } : {}) }))
+        return true
+      } catch {
+        return false
+      }
+    },
     loadRoutes,
     updateAsk,
     refreshAsk,

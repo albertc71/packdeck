@@ -34,7 +34,7 @@ import { stripAgentEnv } from "../../test/agent-env.ts";
 import { denyRead, readsEverything } from "../../test/deny-read.ts";
 import { localGitTransport } from "../../test/local-git-transport.ts";
 import { plainFolder } from "../../test/scratch-folder.ts";
-import { standInTerminal } from "../../test/terminal-stand-ins.ts";
+import { assertTerminalWrapper, standInTerminal, standInTerminalWithShell } from "../../test/terminal-stand-ins.ts";
 
 const desktop = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const fixtures = path.resolve(desktop, "..", "test", "fixtures");
@@ -4365,6 +4365,10 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
 
   // 4. Same-name sources across ~/.claude.json, settings.json, and ~/.codex/config.toml.
+  assert.match(await page.locator('[data-mcp-id="claude-json:mcp:shared-tool"]').innerText(), /Duplicate load/);
+  assert.match(await page.locator('[data-mcp-id="claude-settings:mcp:shared-tool"]').innerText(), /Duplicate load/);
+  assert.doesNotMatch(await page.locator('[data-mcp-id="codex:mcp:shared-tool"]').innerText(), /Shadowed|Duplicate load/);
+
   await openMcp("claude-json:mcp:shared-tool");
   assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
   assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
@@ -4378,6 +4382,7 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
   assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /User scope \(~\/\.claude\.json\)/);
   assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
+  assert.doesNotMatch(await page.getByTestId("mcp-overview").innerText(), /Same server name also appears in/);
   await settled(page);
   await assertNoHorizontalOverflow("light 760x560 codex same-name");
   await shot(page, "after-mcp-same-name-codex-light-760x560");
@@ -4877,10 +4882,11 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
       fs.writeFileSync(path.join(bin, extra), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     }
     Object.assign(env, standInTerminal(bin, launchLog));
-    // Isolate login-shell PATH to stand-in bin so absent CLIs (copilot, kimi, opencode) stay deterministically absent.
+    // Isolate login-shell PATH to stand-in bin and clear host system bin dirs so absent CLIs stay deterministically absent.
     const isolatedShell = path.join(root, "isolated-terminal-shell");
     fs.writeFileSync(isolatedShell, `#!/bin/sh\nPATH='${bin}' exec /bin/sh -c "$2"\n`, { mode: 0o755 });
     env.SHELL = isolatedShell;
+    env.PACKDECK_CLI_SYSTEM_DIRS = "";
   }
 
   fs.mkdirSync(path.join(env.PACKDECK_CLAUDE_HOME!, "agents"), { recursive: true });
@@ -4988,6 +4994,74 @@ test("Test in terminal quick-launch on Skill and Agent cards and Inspector drawe
   await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
   await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
   await page.locator('[data-focus-key="close-inspector"]').click();
+});
+
+// Intent: Test in terminal finds fallback agents under a short login PATH on macOS and Linux.
+// Only Linux launches here: the macOS fallback launch test covers the shell line without opening a terminal window.
+test("Test in terminal detects ~/.local/bin and Homebrew fallback agents under a short login-shell PATH", { skip: windows && "POSIX fallback folders", timeout: 180_000 + QUIT_ROOM_MS }, async (t) => {
+  const root = scratchRoot(t, "packdeck-short-path-term-");
+  const env = scratch(root);
+  const bin = programFolder(root); // <root>/.local/bin
+  const brewBin = path.join(root, "homebrew-bin");
+  const shortBin = path.join(root, "short-path");
+  const termBin = path.join(root, "term-bin");
+  const workspace = path.join(root, "test-workspace");
+  const launchLog = path.join(root, "short-path-launch.json");
+  const agentRanLog = path.join(root, "agy-ran.txt");
+  for (const dir of [brewBin, shortBin, termBin, workspace]) fs.mkdirSync(dir, { recursive: true });
+
+  // Place a recording agy in ~/.local/bin (overwriting the default stand-in) and grok only in brewBin.
+  fs.writeFileSync(
+    path.join(bin, "agy"),
+    `#!/bin/sh\nprintf '%s|%s\\n' "$PWD" "$*" > ${JSON.stringify(agentRanLog)}\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  fs.writeFileSync(path.join(brewBin, "grok"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  env.PACKDECK_TERMINAL = standInTerminalWithShell(termBin, launchLog);
+  env.PACKDECK_CLI_SYSTEM_DIRS = brewBin;
+  // Login shell returns a minimal PATH that omits ~/.local/bin, brewBin, and host /usr/bin CLIs.
+  const shortShell = path.join(root, "short-login-shell");
+  fs.writeFileSync(shortShell, `#!/bin/sh\nPATH='${shortBin}' exec /bin/sh -c "$2"\n`, { mode: 0o755 });
+  env.SHELL = shortShell;
+
+  const { page } = await launch(root, env);
+  await rescan(page);
+  await page.locator('#nav [data-focus-key="nav:skills"]').click();
+  await idle(page);
+
+  const skillBtn = page.locator('[data-focus-key^="skill-terminal:"][aria-label="Test ub-mode in terminal"]').first();
+  await skillBtn.waitFor();
+  await skillBtn.click();
+  await page.locator('[data-testid="terminal-launch-dialog"]').waitFor();
+  await page.locator('[data-testid="terminal-command-input"]').waitFor();
+
+  assert.equal(await page.locator('[data-testid="terminal-harness:antigravity"]').getAttribute("data-detected"), "true");
+  assert.equal(await page.locator('[data-testid="terminal-harness:grok"]').getAttribute("data-detected"), "true");
+  assert.equal(await page.locator('[data-testid="terminal-harness:copilot"]').getAttribute("data-detected"), "false");
+
+  await page.locator('[data-testid="terminal-harness:grok"]').click();
+  await page.locator('[data-testid="terminal-cli-status"]', { hasText: path.join(brewBin, "grok") }).waitFor();
+
+  await page.locator('[data-testid="terminal-harness:antigravity"]').click();
+  await page.locator('[data-testid="terminal-cli-status"]', { hasText: path.join(bin, "agy") }).waitFor();
+  await page.locator('[data-testid="terminal-cwd-input"]').fill(workspace);
+  await page.locator('[data-testid="terminal-prompt-input"]').fill("Short path desktop launch");
+  await page.waitForFunction(() => {
+    const el = document.querySelector<HTMLTextAreaElement>('[data-testid="terminal-command-input"]');
+    const btn = document.querySelector<HTMLButtonElement>('[data-testid="terminal-launch-submit"]');
+    return Boolean(el?.value.includes("Short path desktop launch") && btn && !btn.disabled);
+  });
+
+  if (process.platform === "darwin") {
+    await page.locator('[data-testid="terminal-launch-dialog"] button', { hasText: /^Cancel$/ }).click();
+    await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+  } else {
+    await page.locator('[data-testid="terminal-launch-submit"]').click();
+    await page.locator('[data-testid="terminal-launch-dialog"]').waitFor({ state: "detached" });
+    await assertTerminalWrapper(launchLog);
+    assert.equal(fs.readFileSync(agentRanLog, "utf8").trim(), `${workspace}|-i Short path desktop launch`);
+  }
 });
 
 // Intent: PACK-391 part 9 (bundled-desktop-cli) — Settings installs/removes a reversible per-user packdeck shim,

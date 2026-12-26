@@ -21,6 +21,43 @@ export function standInPath(bin: string, ...utilities: string[]): string {
   return bin;
 }
 
+// Uses /bin/sh + a separate .cjs script so spaces in process.execPath and OS shebang length limits never break
+// execution, while keeping PATH empty of system utilities.
+export function writePosixStandIns(root: string, names: readonly string[]): {
+  bin: string;
+  outDir: string;
+  readCalls: (name: string) => { args: string[]; env: Record<string, string> }[];
+} {
+  const bin = path.join(root, "bin");
+  const outDir = path.join(root, "calls");
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(outDir, { recursive: true });
+  const recorder = path.join(root, "record-env.cjs");
+  fs.writeFileSync(
+    recorder,
+    [
+      'const fs = require("node:fs");',
+      'const path = require("node:path");',
+      "const [name, outDir, ...args] = process.argv.slice(2);",
+      "const file = path.join(outDir, `${name}.jsonl`);",
+      'fs.appendFileSync(file, JSON.stringify({ args, env: process.env }) + "\\n");',
+    ].join("\n") + "\n",
+  );
+  for (const name of names) {
+    fs.writeFileSync(
+      path.join(bin, name),
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(recorder)} ${JSON.stringify(name)} ${JSON.stringify(outDir)} "$@"\n`,
+      { mode: 0o755 },
+    );
+  }
+  const readCalls = (name: string) => {
+    const file = path.join(outDir, `${name}.jsonl`);
+    if (!fs.existsSync(file)) return [];
+    return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { args: string[]; env: Record<string, string> });
+  };
+  return { bin, outDir, readCalls };
+}
+
 // Guard the process path too where the test must catch a command using process.env instead of its supplied env.
 export function useStandInPath(t: TestContext, bin: string, ...utilities: string[]): void {
   const previous = process.env.PATH;
@@ -48,7 +85,7 @@ export function installStandIns(...names: string[]): string | undefined {
 
 // Agent, Packdeck folder/skill, and OS config/data/home overrides that redirect Packdeck, an agent CLI, or Electron
 // outside the caller's scratch HOME. Matched case-insensitively because Windows variable names ignore case.
-const AGENT_OVERRIDE_ENV = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|GEMINI_CLI_HOME|XDG_(?:CONFIG|STATE|DATA|CACHE)_HOME|LOCALAPPDATA|APPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|PACKDECK_(?:HOME|.*_(?:HOME|SKILLS)|GROK_SYSTEM_DIR|WIN_PATH_FILE))$/i;
+const AGENT_OVERRIDE_ENV = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|GEMINI_CLI_HOME|XDG_(?:CONFIG|STATE|DATA|CACHE)_HOME|LOCALAPPDATA|APPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|PACKDECK_(?:HOME|.*_(?:HOME|SKILLS)|GROK_SYSTEM_DIR|CLI_SYSTEM_DIRS|WIN_PATH_FILE))$/i;
 
 // Drop variables that point Packdeck, an agent CLI, or Electron outside HOME while preserving unrelated and
 // test-control variables.

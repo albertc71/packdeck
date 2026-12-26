@@ -19,11 +19,12 @@ import {
   formatShellCommand,
   normalizeTerminalHarnessId,
   pickDefaultTerminalHarness,
+  quotePosixArg,
   TERMINAL_HARNESS_IDS,
   type NativeTerminalInfo,
   type TerminalSpawnFn,
 } from "../src/terminal-launch.ts";
-import { assertLaunch, launchFolder, macos, makeCli, makeExecutable, standInTerminal, windows, windowsLaunchScript } from "./terminal-stand-ins.ts";
+import { assertLaunch, assertTerminalWrapper, launchFolder, macos, makeCli, makeExecutable, standInTerminal, standInTerminalWithShell, windows, windowsLaunchScript } from "./terminal-stand-ins.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 function makeTempDir(t: test.TestContext, prefix = "packdeck-term-"): string {
@@ -85,6 +86,7 @@ function setupFixtureEnv(t: test.TestContext, detectedClis: string[] = ["grok", 
   const env: NodeJS.ProcessEnv = {
     HOME: root,
     PATH: binDir,
+    PACKDECK_CLI_SYSTEM_DIRS: "",
     ...terminalEnv,
     PACKDECK_HOME: packdeckHome,
     PACKDECK_CLAUDE_HOME: claudeHome,
@@ -141,7 +143,7 @@ test("detectHarnessClis finds binaries on PATH, ignores relative entries, and ha
 
   const hostFound = detectHarnessClis({
     platform: process.platform,
-    env: { PATH: [".", "relative/path", binDir].join(path.delimiter) },
+    env: { HOME: root, PATH: [".", "relative/path", binDir].join(path.delimiter), PACKDECK_CLI_SYSTEM_DIRS: "" },
   });
   assert.equal(hostFound.length, TERMINAL_HARNESS_IDS.length);
   const byId = Object.fromEntries(hostFound.map((h) => [h.id, h]));
@@ -175,6 +177,21 @@ test("detectHarnessClis finds binaries on PATH, ignores relative entries, and ha
   assert.equal(winById.codex.detected, true);
   assert.equal(winById.opencode.detected, true);
   assert.equal(winById.claude.detected, false);
+});
+
+// Intent: a fallback install counts as detected only when it is an executable file.
+test("detectHarnessClis checks that fallback agents are executable files", { skip: windows && "POSIX fallback folders" }, (t) => {
+  const home = makeTempDir(t, "packdeck-local-bin-");
+  const localBin = path.join(home, ".local", "bin");
+  const agy = makeCli(localBin, "agy");
+  fs.writeFileSync(path.join(localBin, "grok"), "#!/bin/sh\nexit 0\n", { mode: 0o644 });
+  fs.mkdirSync(path.join(localBin, "pi"));
+
+  const found = detectHarnessClis({ env: { HOME: home, PATH: "", PACKDECK_CLI_SYSTEM_DIRS: "" } });
+  const byId = Object.fromEntries(found.map((h) => [h.id, h]));
+  assert.equal(byId.antigravity.binaryPath, agy);
+  assert.equal(byId.grok.detected, false);
+  assert.equal(byId.pi.detected, false);
 });
 
 test("PowerShell quoting escapes Unicode curly quote delimiters and quotes bare --", () => {
@@ -216,7 +233,7 @@ test("pickDefaultTerminalHarness prefers detected entity harness, then any detec
   assert.equal(pickDefaultTerminalHarness(["codex", "grok"], all), "grok");
   assert.equal(pickDefaultTerminalHarness(["copilot"], all), "grok");
 
-  const none = detectHarnessClis({ platform: "linux", env: { PATH: "" } });
+  const none = detectHarnessClis({ platform: "linux", env: { HOME: "", PATH: "" }, isExecutable: () => false });
   assert.equal(pickDefaultTerminalHarness(["kimi", "opencode"], none), "kimi");
   assert.equal(pickDefaultTerminalHarness(["cursor"], none), "claude");
 });
@@ -366,7 +383,7 @@ test("executeTerminalLaunch handles spawn success with unref and surfaces spawn 
 
   const baseOpts = {
     platform: "linux" as const,
-    env: { PATH: "/usr/bin", SHELL: "/bin/bash" },
+    env: { HOME: "/home/dev", PATH: "/usr/bin", SHELL: "/bin/bash" },
     isExecutable: (p: string) => p === "/usr/bin/claude" || p === term.executable || p === "/bin/bash",
     realpathSync: (p: string) => p,
     targetInfo: { kind: "skill" as const, id: "installed:claude:ub-mode", name: "ub-mode", harnesses: ["claude"] },
@@ -606,6 +623,114 @@ test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces 
   const cleanPrompt = defaultTestPrompt({ kind: "skill", name: "evil\nname\twith\r\0chars" });
   assert.ok(!/[\r\n\t\0]/.test(cleanPrompt));
   assert.ok(cleanPrompt.includes("evil name with chars"));
+});
+
+// Intent: launch-cmd finds fallback agents under a short PATH on macOS and Linux. Only Linux
+// launches here: the macOS fallback launch test runs the shell line without opening a terminal window.
+test("packdeck launch-cmd finds and launches ~/.local/bin and fallback-dir agents under a short PATH", { skip: windows && "POSIX fallback folders" }, async (t) => {
+  const { root, workspace, env } = setupFixtureEnv(t, []);
+  const home = path.join(root, "short-home");
+  const localBin = path.join(home, ".local", "bin");
+  const brewBin = path.join(root, "fake-homebrew", "bin");
+  const shortBin = path.join(root, "short-path");
+  const termBin = path.join(root, "term-bin");
+  const agentRanLog = path.join(root, "agent-ran.txt");
+  const termLog = path.join(root, "short-launch.json");
+  for (const d of [localBin, brewBin, shortBin, termBin]) fs.mkdirSync(d, { recursive: true });
+
+  const agyPath = makeExecutable(
+    localBin,
+    "agy",
+    `#!/bin/sh\nprintf '%s|%s\\n' "$PWD" "$*" > ${JSON.stringify(agentRanLog)}\nexit 0\n`,
+  );
+  const grokPath = makeExecutable(brewBin, "grok");
+  const fakeTerminal = standInTerminalWithShell(termBin, termLog);
+
+  const shortEnv: NodeJS.ProcessEnv = {
+    ...env,
+    HOME: home,
+    PATH: shortBin,
+    PACKDECK_CLI_SYSTEM_DIRS: brewBin,
+    PACKDECK_TERMINAL: fakeTerminal,
+  };
+  const bin = path.resolve("src/bin.js");
+  const runCli = (cliArgs: string[]) =>
+    execFileSync(process.execPath, [bin, ...cliArgs], { env: shortEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+  const listed = JSON.parse(runCli(["launch-cmd", "--list-harnesses", "--json"]));
+  const byId = Object.fromEntries(listed.harnesses.map((h: { id: string }) => [h.id, h]));
+  assert.equal(byId.antigravity.detected, true);
+  assert.equal(byId.antigravity.binaryPath, agyPath);
+  assert.equal(byId.grok.detected, true);
+  assert.equal(byId.grok.binaryPath, grokPath);
+  assert.equal(byId.copilot.detected, false);
+
+  const preview = JSON.parse(
+    runCli(["launch-cmd", "--skill", "ub-mode", "--harness", "agy", "--cwd", workspace, "--prompt", "short path check", "--json"]),
+  );
+  assert.equal(preview.canLaunch, true);
+  assert.equal(preview.harness.binaryPath, agyPath);
+  assert.equal(preview.command, "agy -i 'short path check'");
+
+  if (!macos) {
+    const launched = JSON.parse(
+      runCli([
+        "launch-cmd",
+        "--skill", "ub-mode",
+        "--harness", "agy",
+        "--cwd", workspace,
+        "--prompt", "short path check",
+        "--launch",
+        "--preview-hash", preview.previewHash,
+        "--json",
+      ]),
+    );
+    assert.equal(launched.launched, true);
+    await assertTerminalWrapper(termLog);
+    assert.equal(fs.readFileSync(agentRanLog, "utf8").trim(), `${workspace}|-i short path check`);
+  }
+});
+
+// Intent: opening a terminal on macOS must carry the fallback folder past the AppleScript process.
+test("macOS fallback launch runs in the terminal shell with a short login PATH", { skip: windows && "POSIX shell payload" }, async (t) => {
+  const root = makeTempDir(t);
+  const home = path.join(root, "agent's home");
+  const workspace = path.join(root, "workspace");
+  const shortPath = path.join(root, "login-bin");
+  fs.mkdirSync(workspace);
+  const binary = makeExecutable(path.join(home, ".local", "bin"), "agy", '#!/bin/sh\nprintf "%s\\n" "$PWD" "$@"\n');
+  fs.writeFileSync(path.join(home, ".zprofile"), `export PATH=${quotePosixArg(shortPath)}\n`);
+  const shellEnv = { HOME: home, ZDOTDIR: home, PATH: shortPath };
+  const opts = {
+    platform: "darwin" as const,
+    // We intercept osascript; the terminal apps are not opened by this check.
+    existsSync: (file: string) => file.endsWith(".app"),
+    isExecutable: (file: string) => file === "/usr/bin/osascript" || file === binary,
+    env: { ...shellEnv, PACKDECK_CLI_SYSTEM_DIRS: "" },
+    targetInfo: { kind: "skill" as const, id: "installed:claude:ub-mode", name: "ub-mode", harnesses: ["antigravity" as const] },
+    harness: "agy",
+    cwd: workspace,
+    prompt: "Check the skill",
+  };
+  for (const terminalId of ["apple-terminal", "iterm2"]) {
+    const preview = buildTerminalLaunchPreview({ ...opts, terminalId });
+    assert.equal(preview.harness.binaryPath, binary);
+    assert.equal(preview.command, "agy -i 'Check the skill'");
+    let output: string | undefined;
+    const spawnFn: TerminalSpawnFn = (executable, args) => {
+      assert.equal(executable, "/usr/bin/osascript");
+      assert.equal(args.at(-2), "--");
+      output = execFileSync(macos ? "/bin/zsh" : "/bin/sh", [macos ? "-lc" : "-c", args.at(-1)!], {
+        cwd: root, env: shellEnv, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+      });
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit("spawn"));
+      return child;
+    };
+    await executeTerminalLaunch({ ...opts, terminalId, previewHash: preview.previewHash, confirmed: true, spawnFn });
+    assert.equal(output, `${workspace}\n-i\nCheck the skill\n`, terminalId);
+    t.diagnostic(`${terminalId}: ${macos ? "zsh login shell" : "sh payload check"}; agent output ${JSON.stringify(output)}`);
+  }
 });
 
 test("computeLaunchPreviewHash changes whenever any bound launch field changes", () => {

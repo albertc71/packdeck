@@ -27,7 +27,7 @@ The Commands tab and `packdeck commands` list native command targets. A library 
 
 A plugin manifest is not named for listing Packdeck's own skills folders or subagents in another way Packdeck writes them, and Codex's is not named for whether it lists Packdeck's hooks file. What a manifest lists follows what each agent already loads, which can change after Packdeck writes the plugin, for example when you run Restore or edit an agent's settings yourself. A Codex manifest that lists no hooks file is still named when the copy holds one, since Codex would then read Claude Code's.
 
-Packdeck leaves a hook you allowed out of a plugin for an agent that already runs your own copy of it. A copy of the plugin that still holds the hook is named as holding it beyond what Packdeck writes there while its profile is on, since that agent runs the hook twice, for example when Codex could not install the profile again. A copy no agent runs, such as the one Codex keeps of a profile that is off, is not named for it.
+Packdeck leaves a hook you allowed out of a plugin for an agent that already runs your own copy of it. A copy of the plugin that still holds the hook is named as holding it beyond what Packdeck writes there while its profile is on, since that agent runs the hook twice, for example when Codex could not install the profile again. `packdeck hooks`, the app's Hooks page and `packdeck dedupe --check` then say that Codex runs it twice, because they read the copy Codex installed. `packdeck dedupe --fix` tries the install again. A copy no agent runs, such as the one Codex keeps of a profile that is off, is not named for it.
 
 ## Allowing and denying
 
