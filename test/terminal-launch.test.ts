@@ -625,8 +625,8 @@ test("packdeck launch-cmd CLI previews skills/agents, lists harnesses, enforces 
   assert.ok(cleanPrompt.includes("evil name with chars"));
 });
 
-// Intent: packdeck launch-cmd finds agents in ~/.local/bin and Homebrew fallback folders
-// under a short PATH and launches them cleanly on Linux/macOS.
+// Intent: launch-cmd finds fallback agents under a short PATH on macOS and Linux. Only Linux
+// launches here: the macOS fallback launch test runs the shell line without opening a terminal window.
 test("packdeck launch-cmd finds and launches ~/.local/bin and fallback-dir agents under a short PATH", { skip: windows && "POSIX fallback folders" }, async (t) => {
   const { root, workspace, env } = setupFixtureEnv(t, []);
   const home = path.join(root, "short-home");
