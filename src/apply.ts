@@ -259,8 +259,8 @@ export function switchOffCodexSkill(home: string, options: ApplyOptions, skillMd
   const state = loadState(home);
   const report = { clashes: clashes(home), effects: ["Codex: start a new session"], commands: [] };
   return settingsTransaction(home, options, (writeOptions) => {
-    // No profile is written here, which would record the agents' own copies again.
-    rememberCopies(state, (state.installedCopies ?? []).map((copy) => copy.path === path.dirname(skillMd) ? { ...copy, loadedBy: copy.loadedBy.filter((agent) => agent !== "codex") } : copy));
+    // No profile is written here, which would record the agents' own copies again. The setting reaches a link to the skill too.
+    rememberCopies(state, (state.installedCopies ?? []).map((copy) => [copy.path, copy.realPath].includes(path.dirname(skillMd)) ? { ...copy, loadedBy: copy.loadedBy.filter((agent) => agent !== "codex") } : copy));
     editOwned(home, state, file, writeOptions, (text, place) => {
       if (skillsConfigValue(text, skillMd) === "false") throw new PackdeckError("the suggested skill is already switched off in Codex");
       return rememberSkillsConfig(state, place, text, skillMd, false);

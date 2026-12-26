@@ -2111,11 +2111,12 @@ const agentsLeftOut = (homes: Homes): CopyHarness[] => COPY_HARNESSES.filter((ha
   return settings !== undefined && isLeftOut(homes[settings.home] ?? "");
 });
 
-// Any folder on the way to the copy may be closed, and so may one a link on that way leads into.
+// Any folder on the way to the copy may be closed, and so may one a link on that way leads into. A copy that can be reached
+// but not read is not out of sight: the scan names its file, and the agent gets the profile's copy.
 function outOfSight(copy: InstalledCopy): boolean {
   if (isLeftOut(copy.path)) return true;
   try {
-    fs.accessSync(copy.kind === "skill" ? path.join(copy.path, "SKILL.md") : copy.path, fs.constants.R_OK);
+    fs.accessSync(copy.path);
     return false;
   } catch (error) {
     return !isGone(error);
@@ -2160,7 +2161,7 @@ function recordedSkill(homes: Homes, copy: InstalledCopy): SkillRecord[] {
   const root = copy.kind === "skill" && homes.skillRoots.find((item) => item.id === copy.root);
   if (!root) return [];
   const relativePath = path.relative(root.path, copy.path).split(path.sep).join("/") || ".";
-  return [{ packId: `installed:${root.id}`, name: copy.name, author: "", directory: copy.path, rootId: root.id, relativePath, folderName: path.basename(copy.path), harnesses: root.harnesses }];
+  return [{ packId: `installed:${root.id}`, name: copy.name, author: "", directory: copy.path, symlinkTarget: copy.realPath, rootId: root.id, relativePath, folderName: path.basename(copy.path), harnesses: root.harnesses }];
 }
 
 const recordedIdentity = (copy: InstalledCopy): CanonicalIdentity => ({ realPath: copy.realPath, sha256: copy.sha256, isSymlink: false });

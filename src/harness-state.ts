@@ -279,7 +279,10 @@ function evaluateHarnessState(ctx: {
         try {
           const real = fs.realpathSync(skillMd);
           if (real !== skillMd) candidates.push(real);
-        } catch {}
+        } catch {
+          // A link into a folder that is closed now is followed as it was last recorded.
+          if (skill.symlinkTarget) candidates.push(path.join(skill.symlinkTarget, "SKILL.md"));
+        }
       }
       for (const candidate of candidates) {
         const v = skillsConfigValue(ctx.codexText, candidate);
