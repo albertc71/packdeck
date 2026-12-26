@@ -166,6 +166,10 @@ test("an ambiguous skill in an off profile leaves the snapshot and other clash p
   const refused = await api["packdeck.plugins.check"]({ set: { operations: [{ op: "switch", id: "profile:Unresolved", enabled: true }] } });
   assert.equal(refused.ok, false);
   assert.match(refused.refusals[0].text, /name the folder/);
+  // A direct switch rebuilds even inactive plugins. Failure to resolve one is not a failed rollback.
+  assert.throws(() => api["packdeck.profile.switch"]({ name: "Review", enabled: true }), {
+    message: /^tdd is in .+ and .+; name the folder with --skills$/,
+  });
 });
 
 // A profile can also be switched on by a change set. Each preview must name the clash before the person presses Apply.
@@ -198,6 +202,36 @@ test("Plugins, Ask and staged previews name a clash from a profile switch before
   }
   assert.deepEqual(files(homes.packdeck, homes.claude), before);
 });
+
+// A change preview names each clash once, for the profiles and skills left on by the whole set.
+const reviewOn = { op: "switch", id: "profile:Review", enabled: true };
+for (const { scenario, dailyOn, reviewHasSkill, operations, expected } of [
+  {
+    scenario: "switch away from Daily", dailyOn: true, reviewHasSkill: true,
+    operations: [reviewOn, { op: "switch", id: "profile:Daily", enabled: false }],
+    expected: [],
+  }, {
+    scenario: "add tdd after switching on", dailyOn: true, reviewHasSkill: false,
+    operations: [reviewOn, { op: "add-member", profile: "profile:Review", pack: "pack:mattb", skill: "tdd" }],
+    expected: [{ name: "tdd", profiles: ["Daily", "Review"] }],
+  }, {
+    scenario: "turn on three holders", dailyOn: false, reviewHasSkill: true,
+    operations: [{ op: "switch", id: "profile:Daily", enabled: true }, reviewOn, { op: "switch", id: "profile:Work", enabled: true }],
+    expected: [{ name: "tdd", profiles: ["Daily", "Review", "Work"] }],
+  },
+]) {
+  test(`final profile clashes: ${scenario}`, async (t) => {
+    const { api } = library(t);
+    make({ api, name: "Daily", pack: "matt" });
+    if (reviewHasSkill) make({ api, name: "Review", pack: "mattb" });
+    else api["packdeck.profile.create"]({ name: "Review" });
+    make({ api, name: "Work", pack: "matt" });
+    if (dailyOn) api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+    const check = await api["packdeck.plugins.check"]({ set: { operations } });
+    assert.equal(check.ok, true);
+    assert.deepEqual(check.clashes, expected);
+  });
+}
 
 test("a confirmed profile whose skill clashes with another profile's previews, unless the press turns that other one off", async (t) => {
   const { api, home, agents } = library(t);

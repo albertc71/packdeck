@@ -489,7 +489,7 @@ function inspectChangeSet(
   const affectedProfiles = new Set<string>();
   const affectedPacks = new Set<string>();
   const withdrawals: Array<{ pack: string; parts: string[] }> = [];
-  let previewClashes: Map<string, Clash> | undefined;
+  const turnedOn = new Set<string>();
   let touchesSettings = false;
   // What the last settings write makes every plugin from. A later step that changes a profile that is off, or removes a pack
   // or an agent, writes none, so its change is not in them.
@@ -734,15 +734,7 @@ function inspectChangeSet(
           if (trouble) return refuse(n, `${id} cannot be switched on: ${trouble}`);
           profile.on = op.enabled;
           settings(n, op);
-          if (op.enabled && refusals.length === 0) {
-            // Apply writes the steps in order; a later step can end a clash introduced by this one.
-            const profiles = [...world.profiles.values()];
-            const active = library.profileClashes(profiles, packs);
-            previewClashes ??= new Map();
-            for (const clash of switchClashes(profiles, [{ name, enabled: true }], active, [])) {
-              previewClashes.set(JSON.stringify(clash), clash);
-            }
-          }
+          if (op.enabled) turnedOn.add(name);
         }
         return step(`Switch ${id} ${op.enabled ? "on" : "off"}`);
       }
@@ -795,7 +787,14 @@ function inspectChangeSet(
   // Only kept names this set itself frees, among the profiles bound above: a switch writes no kept names.
   const kept = library.heldNames.filter((entry) => !heldNames.includes(entry) && profiles.some((profile) => profile.name === entry.profile));
   const outcome = refusals.length || !written ? undefined : library.profileOutcome(written.homes, written.profiles, written.packs);
-  const clashes = previewClashes ? [...previewClashes.values()] : undefined;
+  // Later steps can add a skill or turn another holder off. Only the final membership and switches count.
+  const enabled = [...turnedOn].filter((name) => world.profiles.get(name)?.on).map((name) => ({ name, enabled: true }));
+  let clashes: Clash[] | undefined;
+  if (enabled.length && !refusals.length) {
+    const finalProfiles = [...world.profiles.values()];
+    const active = library.profileClashes(finalProfiles, [...world.packs.values()]);
+    clashes = switchClashes(finalProfiles, enabled, active, []);
+  }
   const bound: Bound = {
     operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []),
     withdrawals, drafts: [...drafts].map(([id, stamp]) => ({ id, stamp })), restores: [...restores.values()], profiles, packs, kept, outcome, clashes: clashes ?? [],

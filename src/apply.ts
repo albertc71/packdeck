@@ -3815,7 +3815,8 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const packs = loadPacks(home);
   const { switches, error: switchesError } = readSwitches(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
-  const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode, readSettings);
+  // Auditing copies can skip an unresolved off profile. A write must instead refuse before rollback is armed.
+  const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode, readSettings, inventorySkills);
   const eligible = new Set<string>();
   const agreed = new Set<string>();
   for (const pack of packs) {

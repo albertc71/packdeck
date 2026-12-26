@@ -16,7 +16,7 @@ import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, 
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { inventorySkills, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { type inventorySkills, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
@@ -2161,6 +2161,7 @@ export function buildProfileItems(
   warnings: DedupeWarning[],
   includeInactive = false,
   homes?: Homes,
+  skillsOf: typeof inventorySkills = profileSkills,
 ): DedupeItem[] {
   const items: DedupeItem[] = [];
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
@@ -2181,7 +2182,7 @@ export function buildProfileItems(
           skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath));
       }),
     };
-    const skills = inventorySkills(profile, [...packs]);
+    const skills = skillsOf(profile, [...packs]);
     if (!skills) continue;
     const slug = pluginSlug(profile.name);
     const seenSkills = new Set<string>();
@@ -2402,10 +2403,11 @@ export function buildApplyDedupePlan(
   switches: readonly SkillSwitch[],
   grokMode: GrokDedupeMode,
   readSettings?: SettingsReader,
+  skillsOf: typeof inventorySkills = profileSkills,
 ): ApplyDedupePlan {
   const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode, readSettings);
   // Deduplicate inactive profiles too so generated plugin layouts stay consistent across off(), restore(), and activeCopies().
-  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes);
+  const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, true, homes, skillsOf);
   const activeSlugs = new Set(profiles.filter((profile) => profile.on).map((profile) => pluginSlug(profile.name)));
   const bySlug = new Map<string, ProfilePluginDedupe>();
   const omissions: DedupeOmission[] = [];
