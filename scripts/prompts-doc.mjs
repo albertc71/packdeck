@@ -5,11 +5,13 @@ import { getPrompt, listPrompts } from "../src/prompts.ts";
 
 export const DEFAULT_PROMPTS_DOC_PATH = path.resolve(import.meta.dirname, "../docs/prompts.md");
 
+// Follow GitHub's heading-anchor rule: keep letters, digits, underscores, spaces and hyphens, then turn spaces into hyphens.
 export function promptSlug(title) {
   return title
+    .trim()
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-|-$/g, "");
+    .replace(/[^\p{L}\p{N}_ -]/gu, "")
+    .replace(/ /g, "-");
 }
 
 // A fence must exceed the longest backtick run inside text so template blocks cannot close early.
@@ -81,50 +83,7 @@ export function renderPromptsDoc() {
   return lines.join("\n");
 }
 
-function parseArgs(argv) {
-  let check = false;
-  let outPath = DEFAULT_PROMPTS_DOC_PATH;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--check") {
-      check = true;
-    } else if (arg === "--out") {
-      const next = argv[i + 1];
-      if (!next) throw new Error("--out needs a file path");
-      outPath = path.resolve(next);
-      i += 1;
-    } else {
-      throw new Error(`unknown argument: ${arg}`);
-    }
-  }
-  return { check, outPath };
-}
-
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
-  try {
-    const { check, outPath } = parseArgs(process.argv.slice(2));
-    const expected = renderPromptsDoc();
-    if (check) {
-      let current;
-      try {
-        current = fs.readFileSync(outPath, "utf8");
-      } catch (error) {
-        if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
-          console.error(`${outPath} is missing; run: node scripts/prompts-doc.mjs`);
-          process.exit(1);
-        }
-        throw error;
-      }
-      if (current !== expected) {
-        console.error(`${outPath} differs from src/prompts.ts; run: node scripts/prompts-doc.mjs`);
-        process.exit(1);
-      }
-    } else {
-      fs.mkdirSync(path.dirname(outPath), { recursive: true });
-      fs.writeFileSync(outPath, expected, "utf8");
-    }
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exit(1);
-  }
+  fs.mkdirSync(path.dirname(DEFAULT_PROMPTS_DOC_PATH), { recursive: true });
+  fs.writeFileSync(DEFAULT_PROMPTS_DOC_PATH, renderPromptsDoc(), "utf8");
 }

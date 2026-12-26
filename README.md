@@ -1112,6 +1112,7 @@ The child lowers its own process integrity before reading either fixture. Window
 - `desktop` holds the Electron app. Its panel code is in `desktop/src/panel`. `desktop/scripts/media` records the release media from a scratch home, and `desktop/scripts/measure` holds the speed check.
 - `runner` holds the sandboxed worker that runs local WebAssembly views, in Rust, with its Linux, macOS and Windows launchers.
 - `docs` holds the pages linked above and the media in `docs/media`.
+- `scripts` holds the generator for `docs/prompts.md`.
 - `test` holds the tests that `npm test` runs.
 
 ## License
