@@ -27,7 +27,7 @@ import {
 import { Badge } from "@/components/ui/badge"
 
 import { agentName, HARNESSES, oldAgentNames } from "../../../src/harness-registry"
-import { agentStatusLabel, agentTagKey, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStateBadgeText, mcpStatusLabel, mcpTagKey } from "./hub-shared"
+import { agentStatusLabel, agentTagKey, omissionLabel, commandStateBadgeTexts, commandStatusLabel, commandTagKey, hookStatusLabel, hookTagKey, mcpStateBadgeText, mcpStatusLabel, mcpTagKey } from "./hub-shared"
 import { agentList, count, fuzzyScoreLowercase, installedPackInfo, packTitle, skillSwitchText, type Snapshot } from "./model"
 import { usePanel, viewOn, type Panel } from "./panel-state"
 
@@ -39,6 +39,7 @@ type PaletteItem = {
   // Found by a search but not shown: the names an agent had before.
   words?: string
   badge?: string
+  badgeTitle?: string
   icon?: React.ReactNode
   writes?: boolean
   run: () => void
@@ -348,6 +349,7 @@ function buildItems({ data, set, profiles, bindings, packs, hooks, subagents, mc
       words: skill.sourceHarness ? oldAgentNames([skill.sourceHarness]).join(" ") : undefined,
       // The main switch shows Packdeck's own switch; an agent the engine kept on still runs the skill.
       badge: skill.isOn ? skillSwitchText(skill) : skill.kept.length ? `${agentList(skill.kept)} kept on` : skillSwitchText(skill),
+      badgeTitle: skill.omissions?.map(omissionLabel).join("; "),
       icon: skill.sourceHarness
         ? <HarnessIcon harness={skill.sourceHarness} className="size-4 text-muted-foreground" />
         : <LibraryIcon className="size-4 text-muted-foreground" />,
@@ -521,7 +523,7 @@ export function PaletteResults({ id: resultsId, query, activeIndex, highlighted,
             <div className="truncate font-semibold">{item.title}</div>
             <div className="truncate text-[11px] text-muted-foreground">{item.subtitle}</div>
           </div>
-          {item.badge ? <Badge variant="secondary" className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
+          {item.badge ? <Badge variant="secondary" title={item.badgeTitle} className="shrink-0 text-[10px]">{item.badge}</Badge> : null}
         </button>
       </li>
     )

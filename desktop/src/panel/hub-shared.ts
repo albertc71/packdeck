@@ -7,7 +7,7 @@ import { agentName } from "../../../src/harness-registry.ts"
 import type { DedupeOverlap, DedupeReport } from "../../../src/dedupe"
 import type { HookDialect, HookTestPreview } from "../../../src/hook-runner"
 import type { AgentRecord, DuplicateStatus, HarnessId, HookRecord, McpServerRecord, SlashCommandRecord } from "../../../src/types"
-import type { CatalogSkill, HarnessSkillState, InstalledSkill, Member, Pack, PartItem, Profile } from "./model"
+import type { CatalogSkill, HarnessSkillState, InstalledSkill, Member, Pack, PartItem, Profile, Skill, SkillOmission } from "./model"
 import type { HubTab } from "./panel-state"
 
 export const count = (n: number, noun: string, plural = `${noun}s`) => `${n} ${n === 1 ? noun : plural}`
@@ -578,12 +578,44 @@ export function lockReasons(item: Pick<InstalledSkill, "states">, labels: Record
   return [...agents].map(([reason, names]) => agents.size > 1 ? `${names.join(", ")}: ${reason}` : reason)
 }
 
+export function omissionFor(profile: Profile, skill: Skill) {
+  return profile.on ? profile.leftOut?.find((row) => row.packId === skill.packId && row.name === skill.name && row.directory === skill.directory) : undefined
+}
+
+export function omissionLabel(row: SkillOmission & { profile: string }) {
+  const agents = row.missing.map(agentName).join(", ").replace(/, ([^,]+)$/, " and $1")
+  return `Left out of ${row.profile}’s copy${row.all ? "" : ` for ${agents}`}`
+}
+
+export function omissionReason(omission: SkillOmission) {
+  if (omission.reason === "same-name") return "Another skill has this name. Rename one to load both."
+  const what = omission.reason === "front-matter" ? "the front matter in SKILL.md" : "SKILL.md"
+  return `Packdeck couldn’t read ${what}. The next skill or profile switch tries again.`
+}
+
+// The library switch is permission to include a skill, not evidence that any profile supplied it.
+export function profileActivity(profiles: Profile[], skill: Skill) {
+  let activeInProfile = false
+  const omissions: (SkillOmission & { profile: string })[] = []
+  let missingFor: string[] | undefined
+  for (const profile of profiles) {
+    if (!profile.on || !profile.members.some((m) => isSkillMember(m) && m.packId === skill.packId &&
+      (!m.skillName || m.skillName === skill.name) && (!m.relativePath || m.relativePath === skill.relativePath))) continue
+    const omission = omissionFor(profile, skill)
+    if (omission) omissions.push({ ...omission, profile: profile.name })
+    if (!omission?.all) activeInProfile = true
+    const missing = omission?.missing ?? []
+    missingFor = missingFor ? missingFor.filter((agent) => missing.includes(agent)) : missing
+  }
+  return { activeInProfile, ...(omissions.length ? { omissions, missingFor } : {}) }
+}
+
 export function packSwitchState(
   p: Pack,
   installed: InstalledSkill[],
   enabled: (pack: string, name: string, harness?: HarnessId, relativePath?: string) => boolean,
   profiles: Profile[] = [],
-): { total: number; onCount: number; activeCount: number; systemCount: number; checked: boolean; statusText: string } {
+): { total: number; onCount: number; activeCount: number; leftOut?: number; systemCount: number; checked: boolean; statusText: string } {
   if (p.id.startsWith("installed:")) {
     const items = installed.filter((item) => item.packId === p.id)
     if (items.length > 0) {
@@ -605,7 +637,12 @@ export function packSwitchState(
   const toggleable = p.skills.filter((s) => !s.system)
   const onSkills = toggleable.filter((s) => enabled(p.id, s.name, undefined, s.relativePath))
   const onCount = onSkills.length
-  const activeCount = onSkills.filter((s) => profiles.some((profile) => profile.on && inProfile(profile, p.id, s.name))).length
+  let activeCount = 0, leftOut = 0
+  for (const skill of onSkills) {
+    const activity = profileActivity(profiles, skill)
+    if (activity.activeInProfile) activeCount++
+    else if (activity.omissions) leftOut++
+  }
   const total = toggleable.length
   const statusText = total === 0
     ? ""
@@ -622,18 +659,26 @@ export function packSwitchState(
     activeCount,
     systemCount: p.skills.length - total,
     checked: onCount > 0,
-    statusText,
+    ...(leftOut ? { leftOut } : {}),
+    statusText: leftOut ? `${statusText} · ${leftOut} left out` : statusText,
   }
 }
 
+export function librarySkillText({ isOn, activeInProfile, missingFor }: Pick<CatalogSkill, "isOn" | "activeInProfile" | "missingFor">) {
+  if (!isOn) return "Excluded"
+  if (missingFor?.length) return activeInProfile ? "Partly active" : "Left out"
+  return activeInProfile ? "Active in profile" : "In library"
+}
+
 // Row sizing and rendering must agree on the exact labels that take up space.
-export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" | "canToggle" | "isOn" | "activeInProfile">) {
+export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" | "canToggle" | "isOn" | "activeInProfile" | "missingFor">) {
   if (item.installed && readerless(item)) return item.isOn ? "No agent" : "Off"
   if (!item.canToggle) return "Locked"
+  if (!item.installed && item.isOn && item.missingFor?.length) return librarySkillText(item)
   const toggleable = item.states.filter((s) => s.canToggle)
   const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
   if (on > 0 && on < toggleable.length) return `${on}/${toggleable.length} on`
-  if (!item.installed) return item.isOn ? (item.activeInProfile ? "Active in profile" : "In library") : "Excluded"
+  if (!item.installed) return librarySkillText(item)
   return item.isOn ? "On" : "Off"
 }
 

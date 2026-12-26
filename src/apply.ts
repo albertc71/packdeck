@@ -1623,6 +1623,10 @@ type GrokPluginOverrides = {
 // Antigravity no profile's plugin, so neither is ever listed.
 type SubagentReaders = Map<string, string[]>;
 
+// When switches are unreadable, withoutSwitches also withholds skills missing from the published copy. Those
+// omissions retain their original reason rather than becoming indistinguishable from identical copies.
+type WriteDedupe = ProfilePluginDedupe & { previousOmissions?: Map<string, SkillOmission> };
+
 type RestoreHelper = { folder: string; from: string; skill: SkillRecord };
 function unreadReason(failed: Map<string, unknown>, off = ""): string {
   const files = [...failed].map(([file, error]) => `${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`);
@@ -1650,7 +1654,7 @@ function unreadSkillFilesWhat(skill: SkillRecord, count: number): string {
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff: Map<string, string>; helpers: Map<string, RestoreHelper> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: WriteDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff: Map<string, string>; helpers: Map<string, RestoreHelper> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
   const notices: string[] = [];
   const leaveOut = (what: string, from: string | null, why: string, inRestore = true) => {
     const line = `${profile.name}: left out ${what}${from === null ? "" : ` from ${from}`}; ${why}`;
@@ -1917,6 +1921,15 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // Each skill file is matched to its pack's reading of it, by full path.
     const skillTexts = new Map<string, { text: TextFile; root: string }>();
     for (const { roots } of whole) for (const parts of roots) for (const text of parts.skills) skillTexts.set(path.resolve(parts.root, text.file), { text, root: parts.root });
+    // A later scan cannot recover which source lost a name, or whether an unreadable file has since been repaired.
+    // An identical copy covered by dedupe still counts toward coverage, but an agent excluded by a switch does not.
+    const omissions = new Map<string, SkillOmission>();
+    const omit = (skill: SkillRecord, missing: readonly HarnessId[], reason: SkillOmission["reason"]) => {
+      const { packId, name, directory } = skill;
+      const prior = omissions.get(directory);
+      omissions.set(directory, { packId, name, directory, eligible: prior?.eligible ?? given(skill),
+        missing: prior ? [...new Set([...prior.missing, ...missing])] : missing, reason });
+    };
     // A profile can list one pack twice; each skill folder is written once, since every file in the plugin is created afresh.
     const listed = new Set<string>();
     const skills = profileSkills(profile, packs).flatMap<{ skill: SkillRecord; harnesses: readonly (typeof COPY_HARNESSES)[number][]; text: Buffer }>((skill) => {
@@ -1925,6 +1938,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       listed.add(key);
       const baseHarnesses = given(skill);
       const omitted = dedupe?.omitSkills.get(key);
+      const prior = dedupe?.previousOmissions?.get(skill.directory);
+      if (prior && prior.packId === skill.packId && prior.name === skill.name) omissions.set(skill.directory, prior);
       const harnesses = omitted?.size ? baseHarnesses.filter((harness) => !omitted.has(harness)) : baseHarnesses;
       if (harnesses.length === 0) return [];
       const file = skillTextFile(skill);
@@ -1933,11 +1948,13 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         bytes = readSkillText(skill);
       } catch (error) {
         // The last published copy is not kept either: it could hold a hook or tool server whose yes was taken back since.
+        omit(skill, harnesses, "unreadable");
         leaveOutUnread(`the skill ${skill.name}`, skill.packId, new Map([[file, error]]));
         return [];
       }
       const known = skillTexts.get(path.resolve(file));
       const text = textFor(known?.text ?? null, known?.root ?? null, bytes, `the skill ${skill.name}`, skill.packId);
+      if (!text) omit(skill, harnesses, "front-matter");
       return text ? [{ skill, harnesses, text }] : [];
     });
     // Agent installers and skill discovery can skip junctions, even when the source directory is readable.
@@ -1959,6 +1976,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         else skillNames.get(harness)!.set(name, skill);
         return !holder;
       });
+      if (holders.size) omit(skill, [...holders.values()].flat(), "same-name");
       for (const [holder, without] of holders) {
         let from = skillPlace(skill, holder);
         if (without.length < COPY_HARNESSES.length) {
@@ -2291,7 +2309,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       leaveOutUnreadFiles();
       return notices;
     }
-    if (keepUnchanged && alreadyPublished(output, name, directory, entries, (hash) => Buffer.from(codexManifest(hash)))) {
+    const leftOut = [...omissions.values()];
+    if (keepUnchanged && alreadyPublished(output, name, directory, entries, leftOut, (hash) => Buffer.from(codexManifest(hash)))) {
       leaveOutUnreadFiles();
       return notices;
     }
@@ -2333,7 +2352,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const root = folders.get(directory);
       if (there === undefined || root === undefined || !there.isDirectory() || there.ino === 0n || !isMade(madeOf(holds), there) || !isMade(root, holds)) throw new PackdeckError(`${directory} is not the folder Packdeck made`);
       const dirs = new Map([...staged.dirs].map((dir): [string, DirAlternative[]] => [dir, [folders.get(path.join(directory, ...dir.split("/")))!]]));
-      savePublished(output, name, { files, dirs }, { held }, check);
+      savePublished(output, name, { files, dirs, leftOut }, { held }, check);
     } catch (error) {
       if (pluginWriteActive()) throw error;
       notices.push(`Packdeck's generated plugin ${name}: Packdeck could not keep its record of what it published there (${errorMessage(error)}), so a later Restore will leave this plugin as it is`);
@@ -2383,12 +2402,13 @@ type PluginEntry = { name: string } & ({ bytes: Buffer; mode: number | null } | 
 // cannot be read is added to its entry's unread and compared as left out, so it does not make every switch write the plugin
 // again. Whatever else is missing, extra, linked or cannot be read answers no, and the write that follows then replaces it
 // or names what is wrong.
-function alreadyPublished(output: string, name: string, directory: string, entries: readonly PluginEntry[], codexManifest: (hash: string) => Buffer): boolean {
+function alreadyPublished(output: string, name: string, directory: string, entries: readonly PluginEntry[], leftOut: SkillOmission[], codexManifest: (hash: string) => Buffer): boolean {
   try {
     const check = plainUnder(output);
     const record = loadPublished(output, name, check);
     const folder = fs.lstatSync(directory, { bigint: true, throwIfNoEntry: false });
     if (record === null || folder === undefined || !sameInstance(record.instance, folder)) return false;
+    if (!isDeepStrictEqual(record.leftOut ?? [], leftOut)) return false;
     const mask = ~process.umask();
     const wanted: Staged = { files: new Map(), dirs: new Set(["skills"]) };
     const modes = new Map<string, number>();
@@ -2669,7 +2689,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     }
     const removeDirs = [...dirs.keys()].filter((dir) => underLiveSkill(dir) && !needed.has(dir)).sort().reverse();
     const addDirs = [...needed].filter((dir) => !dirs.has(dir)).sort();
-    const now: Published = { instance: record.instance, files: new Map<string, (Wrote | null | "maybe")[]>([...[...actual].map(([file, wrote]): [string, Wrote[]] => [file, [wrote]]), ...leftovers.map((file): [string, "maybe"[]] => [file, ["maybe"]])]), dirs };
+    const now: Published = { ...record, files: new Map<string, (Wrote | null | "maybe")[]>([...[...actual].map(([file, wrote]): [string, Wrote[]] => [file, [wrote]]), ...leftovers.map((file): [string, "maybe"[]] => [file, ["maybe"]])]), dirs };
     if (leftovers.length > 0) {
       leftNotice = `Packdeck's generated plugin ${name}: Restore left ${leftovers.join(", ")} as ${leftovers.length === 1 ? "it is, a file" : "they are, files"} an earlier Restore was stopped from recording, so Packdeck cannot show ${leftovers.length === 1 ? "it is" : "they are"} its own`;
       notices.push(leftNotice);
@@ -2710,7 +2730,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       if (fresh !== null) earlierFor.set(fresh[1], (earlierFor.get(fresh[1]) ?? 0) + 1);
     }
     const fitsRecord = (removals: string[], lengths: Map<string, number>, changingDirs: string[] = []): boolean => {
-      const largest: Published = { instance: record.instance, files: new Map(now.files), dirs: new Map(dirs) };
+      const largest: Published = { ...now, files: new Map(now.files), dirs: new Map(dirs) };
       for (const dir of changingDirs) largest.dirs.set(dir, [placeholderMade, "absent"]);
       for (const file of removals) largest.files.set(file, [actual.get(file)!, null]);
       for (const [file, len] of lengths) {
@@ -3094,7 +3114,7 @@ class RouteChanged extends PackdeckError {
 // back does not bring a switched-off skill back. unknown is the error when Packdeck cannot work that out: the profile holds a
 // saved copy, whose agents only the switches choose, there is no record (which unrecorded says), or a recorded skill file
 // cannot be matched back to one skill in the profile.
-function withoutSwitches(home: string, profile: Profile | undefined, packs: PackRecord[], error: string | undefined, plan: ProfilePluginDedupe | undefined, inventory?: Inventory): { dedupe?: ProfilePluginDedupe; unknown?: string; unrecorded?: true } {
+function withoutSwitches(home: string, profile: Profile | undefined, packs: PackRecord[], error: string | undefined, plan: ProfilePluginDedupe | undefined, inventory?: Inventory): { dedupe?: WriteDedupe; unknown?: string; unrecorded?: true } {
   if (profile === undefined || error === undefined) return { dedupe: plan };
   const active = profile.on ? profile : availableMembers(profile, packs, true);
   const skills: SkillRecord[] = [];
@@ -3266,7 +3286,8 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
       }
     }
   }
-  return { dedupe: { omitHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills } };
+  const previousOmissions = new Map(record.leftOut?.map((item) => [item.directory, item]));
+  return { dedupe: { omitHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills, previousOmissions } };
 }
 
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
@@ -3973,13 +3994,41 @@ class OverBudget extends PackdeckError {}
 // keeps a creation time only once the volume's clock was seen to pass it while this folder was still held open, before it
 // could have been replaced; see savePublished.
 type Instance = { dev: string; ino: string; birth: string };
+type SkillOmission = Pick<SkillRecord, "packId" | "name" | "directory"> & {
+  eligible: readonly HarnessId[];
+  missing: readonly HarnessId[];
+  reason: "unreadable" | "front-matter" | "same-name";
+};
+
+function isSkillOmission(item: Partial<SkillOmission> | null): item is SkillOmission {
+  const agents = (ids: unknown) => Array.isArray(ids) && ids.length <= COPY_HARNESSES.length && ids.every((id) => COPY_HARNESSES.includes(id));
+  return typeof item?.packId === "string" && typeof item.name === "string" && typeof item.directory === "string" &&
+    agents(item.eligible) && agents(item.missing) && ["unreadable", "front-matter", "same-name"].includes(item.reason ?? "");
+}
+
+export function profileOmissions(home: string, profile: Profile, present: Set<HarnessId>) {
+  if (!profile.on) return [];
+  let record: Published | null;
+  try {
+    record = loadPublished(home, pluginSlug(profile.name), plainUnder(home));
+  } catch {
+    // An inaccessible record cannot identify the source of a published skill.
+    return [];
+  }
+  return (record?.leftOut ?? []).flatMap(({ packId, name, directory, eligible, missing, reason }) => {
+    const agents = eligible.filter((id) => !present.size || present.has(id));
+    const without = agents.filter((id) => missing.includes(id));
+    return without.length ? [{ packId, name, directory, reason, missing: without, all: without.length === agents.length }] : [];
+  });
+}
+
 type Wrote = { sum: string; len: number; made: Made };
 // "maybe" is a name Restore kept before it created a file there: the name may hold nothing, or a file Packdeck made but
 // was stopped before it could record which file that is, so it can show neither that the file is its own nor that it is not.
 // Each folder is listed as the alternatives its name may hold: the verified folder found there, null for an older
 // record or a skill subfolder Restore is creating, or "absent" while Restore adds or removes a skill subfolder.
 type DirAlternative = Made | null | "absent";
-type Published = { instance: Instance | null; files: Map<string, (Wrote | null | "maybe")[]>; dirs: Map<string, DirAlternative[]> };
+type Published = { instance: Instance | null; leftOut?: SkillOmission[]; files: Map<string, (Wrote | null | "maybe")[]>; dirs: Map<string, DirAlternative[]> };
 const isSteadyDir = (alternatives: readonly DirAlternative[] | undefined): boolean =>
   alternatives !== undefined && alternatives.length === 1 && alternatives[0] !== null && alternatives[0] !== "absent";
 // The record's folder and the record file as Packdeck last saw them, so a record is put in place only over the very record
@@ -4042,6 +4091,7 @@ function recordText(record: Omit<Published, "instance">, instance: Instance | nu
   return (
     JSON.stringify({
       folder: instance,
+      ...(record.leftOut?.length ? { leftOut: record.leftOut } : {}),
       files: byName(record.files).map(([file, alternatives]) => [file, alternatives.map((one) => (isWrote(one) ? { sum: one.sum, len: one.len, made: made(one.made) } : one))]),
       dirs: byName(record.dirs).map(([dir, alternatives]) => [dir, alternatives.length === 1 && alternatives[0] !== "absent" ? dirOne(alternatives[0]) : alternatives.map(dirOne)]),
     }) + "\n"
@@ -4260,7 +4310,7 @@ function loadPublished(home: string, slug: string, check: (place: string) => unk
     fs.closeSync(fd);
   }
   try {
-    const record = JSON.parse(text) as { folder?: unknown; files?: unknown; dirs?: unknown };
+    const record = JSON.parse(text) as { folder?: unknown; files?: unknown; dirs?: unknown; leftOut?: unknown };
     if (!Array.isArray(record.files) || !Array.isArray(record.dirs)) return null;
     const number = (value: unknown) => (typeof value === "string" && /^\d+$/.test(value) ? BigInt(value) : null);
     const madeIn = (value: unknown): Made | null => {
@@ -4309,7 +4359,8 @@ function loadPublished(home: string, slug: string, check: (place: string) => unk
         }
       } else return null;
     }
-    return { instance, files, dirs };
+    const leftOut = Array.isArray(record.leftOut) ? record.leftOut.filter(isSkillOmission) : [];
+    return { instance, files, dirs, leftOut };
   } catch {
     return null;
   }
