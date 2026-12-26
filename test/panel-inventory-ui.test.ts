@@ -236,3 +236,149 @@ test("Third-party plugins tab names closed plugin folders and clears warnings af
     reopenAll();
   }
 });
+
+// Intent: when installed_plugins.json or an agent settings file cannot be read, the Third-party plugins tab warns that
+// the list may be incomplete, omits false "without an installed_plugins.json entry", "No contributed parts detected.",
+// and "No native agent plugins found" / "No third-party plugins found" claims, and recovers after Refresh.
+test("Third-party plugins tab holds back false absence claims when installed_plugins.json or agent settings cannot be read", { skip: readsEverything }, async (t) => {
+  const reopens: Array<() => void> = [];
+  const reopenAll = () => {
+    while (reopens.length) reopens.pop()!();
+  };
+  t.after(reopenAll);
+
+  {
+    const { doc, nav, button } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        const reviewRoot = path.join(homes.claude, "plugins", "cache", "team", "review-tools", "1.0.0");
+        fs.mkdirSync(path.join(reviewRoot, ".claude-plugin"), { recursive: true });
+        fs.writeFileSync(path.join(reviewRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "review-tools", version: "1.0.0" }));
+        fs.mkdirSync(path.join(reviewRoot, "skills", "tidy"), { recursive: true });
+        fs.writeFileSync(path.join(reviewRoot, "skills", "tidy", "SKILL.md"), "---\nname: tidy\n---\n");
+        const installedFile = path.join(homes.claude, "plugins", "installed_plugins.json");
+        fs.writeFileSync(installedFile, JSON.stringify({
+          version: 2,
+          plugins: { "review-tools@team": [{ scope: "user", installPath: reviewRoot, version: "1.0.0" }] },
+        }));
+        fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { "review-tools@team": true } }));
+        fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+        reopens.push(denyRead(installedFile));
+        return { homes };
+      },
+    );
+    try {
+      nav("skills");
+      await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+      doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+      await waitForDom(doc, "review-tools card", () => doc.querySelector('[data-native-plugin="claude:review-tools@team"]'));
+      const bodyText = doc.body.textContent ?? "";
+      assert.match(bodyText, /Plugin list may be incomplete/);
+      assert.match(bodyText, /Could not read plugins\/installed_plugins\.json/);
+      const cardText = doc.querySelector('[data-native-plugin="claude:review-tools@team"]')!.textContent ?? "";
+      assert.equal(cardText.includes("without an installed_plugins.json entry"), false);
+      assert.equal(cardText.includes("No contributed parts detected."), false);
+      assert.match(cardText, /Could not check/);
+
+      reopenAll();
+      button("Refresh").click();
+      await waitForDom(doc, "review-tools recovers after Refresh", () =>
+        (doc.querySelector('[data-native-plugin="claude:review-tools@team"]')?.textContent ?? "").includes("1 skill"),
+      );
+      assert.equal((doc.body.textContent ?? "").includes("Could not read plugins/installed_plugins.json"), false);
+    } finally {
+      reopenAll();
+    }
+  }
+
+  {
+    const { doc, nav, button } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        const codexFile = path.join(homes.codex, "config.toml");
+        fs.writeFileSync(codexFile, "");
+        fs.writeFileSync(path.join(homes.claude, "settings.json"), "{}");
+        fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+        reopens.push(denyRead(codexFile));
+        return { homes };
+      },
+    );
+    try {
+      nav("skills");
+      await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+      doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+      await waitForDom(doc, "incomplete warning rendered", () => (doc.body.textContent ?? "").includes("Could not read config.toml"));
+      const bodyText = doc.body.textContent ?? "";
+      assert.match(bodyText, /Plugin list may be incomplete/);
+      assert.equal(bodyText.includes("No native agent plugins found"), false);
+
+      reopenAll();
+      button("Refresh").click();
+      await waitForDom(doc, "empty state appears after restore and Refresh", () =>
+        (doc.body.textContent ?? "").includes("No native agent plugins found"),
+      );
+      assert.equal((doc.body.textContent ?? "").includes("Could not read config.toml"), false);
+    } finally {
+      reopenAll();
+    }
+  }
+
+  {
+    const { doc, nav } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        const codexFile = path.join(homes.codex, "config.toml");
+        fs.writeFileSync(codexFile, "");
+        fs.writeFileSync(path.join(homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { "pd-only@packdeck": true } }));
+        fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+        reopens.push(denyRead(codexFile));
+        return { homes };
+      },
+    );
+    try {
+      nav("skills");
+      await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+      doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+      await waitForDom(doc, "incomplete warning rendered", () => (doc.body.textContent ?? "").includes("Could not read config.toml"));
+      const bodyText = doc.body.textContent ?? "";
+      assert.match(bodyText, /Plugin list may be incomplete/);
+      assert.equal(bodyText.includes("No third-party plugins found"), false);
+    } finally {
+      reopenAll();
+    }
+  }
+});
