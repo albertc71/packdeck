@@ -5635,6 +5635,30 @@ function desiredPlugins(
   return desired;
 }
 
+function takeoverPack(packs: PackRecord[], pluginId: string): PackRecord | undefined {
+  const name = pluginId.split("@")[0];
+  const matches = packs.filter((item) => !item.id.startsWith("installed:") && pluginMatches(item, pluginId));
+  // A pack whose id is the plugin name wins over a repository that merely contains that plugin.
+  return matches.find((item) => item.id === name || item.id.endsWith(`/${name}`)) ?? matches[0];
+}
+
+// Only a verified copy follows a profile switch. Check its identity and contents once, not once per preview.
+export function antigravitySwitchPreview(home: string, gemini: string, packs: PackRecord[], plugins: Record<string, unknown>, installed: Set<string>) {
+  const state = loadState(home);
+  const place = placeKey(gemini);
+  const managed = [...installed].filter((slug) => foreignAntigravityCopy(gemini, place, state, slug) === null);
+  const takeovers: StateFile["takeovers"] = [];
+  for (const pluginId of Object.keys(plugins)) {
+    const pack = takeoverPack(packs, pluginId);
+    if (pack) takeovers.push({ agent: "antigravity", pluginId, packId: pack.id });
+  }
+  const single = loadSettings(home).singleSkillSwitch === "on";
+  return (profiles: Profile[]) => {
+    const desired = desiredPlugins("antigravity", profiles, takeovers, single);
+    return new Map(managed.map((slug) => [slug, desired.get(slug)]));
+  };
+}
+
 export function discoverTakeovers(
   homes: Homes,
   packs: PackRecord[],
@@ -5643,10 +5667,7 @@ export function discoverTakeovers(
 ): StateFile["takeovers"] {
   const found: StateFile["takeovers"] = [];
   const add = (agent: AgentId, pluginId: string) => {
-    const name = pluginId.split("@")[0];
-    const matches = packs.filter((item) => !item.id.startsWith("installed:") && pluginMatches(item, pluginId));
-    // A pack whose id is the plugin name wins over a repository that merely contains that plugin.
-    const pack = matches.find((item) => item.id === name || item.id.endsWith(`/${name}`)) ?? matches[0];
+    const pack = takeoverPack(packs, pluginId);
     if (!pack || found.some((item) => item.agent === agent && item.pluginId === pluginId)) return;
     found.push({ agent, pluginId, packId: pack.id });
   };

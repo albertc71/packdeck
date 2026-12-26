@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scanAgents } from "./agents.ts";
+import { antigravitySwitchPreview } from "./apply.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
 import { AGENT_ROOTS, antigravityPluginSetting, comparableHookIdentity, homeWrittenOut, HOOK_ROOTS, isInterpreterName } from "./dedupe.ts";
@@ -13,7 +14,7 @@ import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
 import { antigravityGroupHooks, parseJsonOrJsonc, scanHooks } from "./hooks.ts";
-import { packFilesRoot, pluginSlug, reachedThroughLink, readPlain, routeLeaf } from "./paths.ts";
+import { packFilesRoot, pluginSlug, reachedThroughLink } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, commandSkill, packParts, targetEntry, type ExecPart, type Inventory, type PluginParts, type Target, type TextPart } from "./plugin-parts.ts";
 import { isSkillMember, loadPacks, loadProfiles, loadQuarantine, profileSkills, readSwitches, recordedName, rootSkills, SWITCHES_FILE } from "./store.ts";
 import { skillTextFile } from "./skills.ts";
@@ -619,6 +620,7 @@ function safeReadUtf8(
   maxBytes = MAX_READ_BYTES,
   warnings?: LoadoutWarning[],
   scope: LoadoutWarning["scope"] = "user",
+  missing?: () => void,
 ): { text: string; size: number } | null {
   try {
     const stat = fs.statSync(filePath);
@@ -637,6 +639,7 @@ function safeReadUtf8(
     return { text: buf.toString("utf8"), size: buf.byteLength };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") missing?.();
     if (code !== "ENOENT" && code !== "ENOTDIR") {
       warnings?.push({ path: filePath, scope, message: `Could not read ${path.basename(filePath)}: ${code ?? String(error)}` });
     }
@@ -851,38 +854,33 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 // An absent config means no explicit disable. An unreadable one cannot establish that the plugin is enabled.
-function antigravityJson(home: string, file: string, warnings: LoadoutWarning[]): Record<string, unknown> | null {
+function antigravityJson(file: string, warnings: LoadoutWarning[]): Record<string, unknown> | null {
   let missing = false;
-  const stat = routeLeaf(file, home, undefined, (error) => { missing = (error as NodeJS.ErrnoException).code === "ENOENT"; });
+  const read = safeReadUtf8(file, MAX_READ_BYTES, undefined, "user", () => { missing = true; });
   if (missing) return {};
-  if (stat?.isFile() && stat.size <= MAX_READ_BYTES) {
-    try {
-      const value: unknown = readPlain(file, home, stat, (fd) => JSON.parse(fs.readFileSync(fd, "utf8")));
-      if (isRecord(value)) return value;
-    } catch {
-      // Parser errors can include command arguments. Only name the file below.
-    }
-  }
+  const value = read && read.size <= MAX_READ_BYTES ? parseJsonOrJsonc(read.text)?.value : null;
+  if (isRecord(value)) return value;
   warnings.push({ scope: "user", path: file, message: "Could not check Antigravity plugin hooks" });
   return null;
 }
 
 // The installed copy can outlive a switch or contain different hooks. Read it once outside profile projections,
 // even for a profile that is off, and never substitute the generated file or its list of part ids.
-function addAntigravityCopies(home: string, profiles: Profile[], reloadStatus: string, warnings: LoadoutWarning[], out: RawLoadoutEntry[], homeReader: HomeReader | null): void {
-  const configFile = path.join(home, "config.json");
+function antigravityCopies(home: string, gemini: string, packs: PackRecord[], profiles: Profile[], reloadStatus: string, warnings: LoadoutWarning[], homeReader: HomeReader | null) {
+  const hooks: { slug: string; enabled: boolean; entry: RawLoadoutEntry }[] = [];
+  const configFile = path.join(gemini, "config.json");
   let plugins: Record<string, unknown> | undefined;
   for (const slug of new Set(profiles.map((profile) => pluginSlug(profile.name)))) {
     const relative = `plugins/${slug}/hooks.json`;
-    const file = path.join(home, relative);
-    const groups = antigravityJson(home, file, warnings);
+    const file = path.join(gemini, relative);
+    const groups = antigravityJson(file, warnings);
     if (!groups || !Object.keys(groups).length) continue;
     if (!plugins) {
-      const config = antigravityJson(home, configFile, warnings);
-      if (!config) return;
+      const config = antigravityJson(configFile, warnings);
+      if (!config) break;
       if (config.plugins !== undefined && !isRecord(config.plugins)) {
         warnings.push({ scope: "user", path: configFile, message: "Could not read Antigravity plugin settings" });
-        return;
+        break;
       }
       plugins = config.plugins ?? {};
     }
@@ -894,10 +892,10 @@ function addAntigravityCopies(home: string, profiles: Profile[], reloadStatus: s
     let index = 0;
     for (const group of Object.values(groups)) {
       if (!isRecord(group)) continue;
-      const reason = !enabled ? "Plugin disabled in config.json" : group.enabled === false ? "Hook group disabled in hooks.json" : undefined;
+      const reason = group.enabled === false ? "Hook group disabled in hooks.json" : undefined;
       for (const { rawEvent, matcher, details } of antigravityGroupHooks(group)) {
         if (!ANTIGRAVITY_EVENTS.has(rawEvent)) continue;
-        out.push({
+        const entry: RawLoadoutEntry = {
           ...installedHookFields({ ...details, event: rawEvent, matcher }, file, details.command !== undefined ? homeReader : null),
           id: `hook:antigravity:plugin:${slug}:${index++}`,
           scope: "installed",
@@ -908,10 +906,19 @@ function addAntigravityCopies(home: string, profiles: Profile[], reloadStatus: s
           eligible: !reason,
           ...(reason ? { ineligibleResolution: "disabled" as const, statusDetail: reason } : {}),
           reloadStatus,
-        });
+        };
+        hooks.push({ slug, enabled, entry });
       }
     }
   }
+  if (!plugins || !hooks.length) return () => [];
+  const preview = antigravitySwitchPreview(home, gemini, packs, plugins, new Set(hooks.map((hook) => hook.slug)));
+  return (flipped?: Profile[]): RawLoadoutEntry[] => {
+    const desired = flipped && preview(flipped);
+    return hooks.map(({ slug, enabled, entry }) => (desired?.get(slug) ?? enabled) ? entry : {
+      ...entry, eligible: false, ineligibleResolution: "disabled", statusDetail: "Plugin disabled in config.json",
+    });
+  };
 }
 
 // Command hooks without explicit argv expand home paths through dedupe's shell-word helper so ~/ and its full path
@@ -1644,7 +1651,7 @@ function execPartToHookEntry(
     ...(isRefused
       ? { ineligibleResolution: "refused" as const, statusDetail: `Refused: ${hookPart.refused}` }
       : !isApproved
-        ? { ineligibleResolution: "needs-approval" as const, statusDetail: "Needs exact-byte approval before loading" }
+        ? { ineligibleResolution: "needs-approval" as const, statusDetail: harness === "antigravity" ? "Needs exact-byte approval" : "Needs exact-byte approval before loading" }
         : harness === "antigravity"
           ? { ineligibleResolution: "comparison" as const }
           : {}),
@@ -1870,9 +1877,9 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
         reloadStatus: reloadDetail,
       });
     }
-    if (harness === "antigravity" && !report.folderClosed && !isPaused) {
-      addAntigravityCopies(homes.gemini, profiles, reloadDetail, warnings, baseRaw, hookHome.everywhere);
-    }
+    const copyHooks = harness === "antigravity" && !report.folderClosed && !isPaused
+      ? antigravityCopies(home, homes.gemini, packs, profiles, reloadDetail, warnings, hookHome.everywhere)
+      : () => [];
 
     // Installed subagents / personas
     const agentOrder = new Map((AGENT_ROOTS[harness] ?? []).map((r, idx) => [r, idx]));
@@ -1934,7 +1941,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
     const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, warnings);
     // A closed folder holds the settings that decide what its agent loads, also from ~/.agents, a project or a profile that
     // is on, so nothing is listed for that agent.
-    const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
+    const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...copyHooks(), ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
     const totals = summarizeLoadoutEntries(entries);
 
     // What-if preview: flip one profile at a time and re-run resolution including library hooks.
@@ -1942,7 +1949,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       ? profiles.map((profile) => {
           const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
           const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, []);
-          const projected = resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
+          const projected = resolveLoadoutEntries([...baseRaw, ...copyHooks(flippedProfiles), ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
           const projectedTotals = summarizeLoadoutEntries(projected);
           return computeProfileImpact(profile.name, profile.on, entries, totals, projected, projectedTotals);
         })

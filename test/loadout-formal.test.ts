@@ -4,8 +4,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
+import { grokCustodyOf } from "../src/apply.ts";
 import { openEngine } from "../src/engine.ts";
 import { shellVariables } from "../src/hook-home.ts";
+import { loadState, saveState } from "../src/store.ts";
 import {
   computeLoadout,
   computeProfileImpact,
@@ -689,6 +691,7 @@ test("bounded check: Antigravity Loadout handles grouped tool events, bare Sessi
         const shouldMatch = !c.unapproved && state.expectedMatch(c);
         if (shouldMatch) expectedMatches++;
         assert.equal(entry.resolution, c.unapproved ? "needs-approval" : "comparison", `resolution for ${c.tag} (${state.label})`);
+        if (c.unapproved) assert.equal(entry.statusDetail, "Needs exact-byte approval");
         assert.equal(entry.activeOnSession, false);
         assert.equal(Boolean(entry.match), shouldMatch, `match for ${c.tag} (${state.label})`);
         if (c.sameProfileTwin && (state.label === "empty Antigravity settings" || state.label === "disabled Antigravity settings group")) {
@@ -1044,9 +1047,9 @@ test("bounded check: Loadout reports a hook repeat across ~/ and full-path spell
     const agy = report.agents.find((a) => a.harness === "antigravity")!;
     const comparisons = agy.entries.filter((e) => e.scope === "profile");
     assert.ok(comparisons.every((e) => e.resolution === "comparison" && !e.activeOnSession));
-    assert.equal(agy.totals.duplicate, 0, `: a profile match is not a second installation`);
+    assert.equal(agy.totals.duplicate, 0, `${homeName}: a profile match is not a second installation`);
     const matches = (matcher: string) => comparisons.filter((e) => e.matcher === matcher).map((e) => Boolean(e.match)).sort();
-    assert.deepEqual(matches("find_by_name"), [false, true], `: same pack script across two packs`);
+    assert.deepEqual(matches("find_by_name"), [false, true], `${homeName}: same pack script across two packs`);
     if (homeName === "plain") {
       assert.equal(comparisons.filter((e) => e.match).length, 4, "Bash, Write, Glob and WebFetch match via Antigravity tool names");
       assert.deepEqual(matches("run_command"), [true]);
@@ -1065,7 +1068,7 @@ test("bounded check: Loadout reports a hook repeat across ~/ and full-path spell
     }));
     const installed = computeLoadout(homes, homes.packdeck).agents.find((a) => a.harness === "antigravity")!;
     const copy = installed.entries.find((e) => e.sourceLabel === "gemini/plugins/pd-work/hooks.json");
-    assert.equal(copy?.resolution, "duplicate", `: installed copy ~/ vs settings full`);
+    assert.equal(copy?.resolution, "duplicate", `${homeName}: installed copy ~/ vs settings full`);
     assert.equal(copy.shadowedBy, "gemini/hooks.json");
     assert.equal(installed.totals.duplicate, 1);
   }
@@ -1134,45 +1137,57 @@ test("Loadout respects Windows shell home rules through homes.windowsEnv", (t) =
   }
 });
 
-// docs/plugin-parts.md: an earlier Antigravity installation has its own contents and switch, independent of the profile.
+// docs/plugin-parts.md: the switch changes an earlier installation only while Packdeck can verify its ownership.
 test("bounded check: Antigravity counts installed hooks, not profile comparisons, across profile, settings and copy states", (t) => {
   const { homes, plugin, panel, write, declared, add, allowAll, profileOn } = openLoadoutFixture(t);
   add("guard", [{ matcher: "Bash", command: "echo guard" }]);
   allowAll();
   profileOn();
+  const linked = path.join(homes.packdeck, "linked-agent");
+  fs.symlinkSync(homes.gemini, linked, "junction");
+  const linkedHomes = { ...homes, gemini: linked };
+  assert.ok(!computeLoadout(linkedHomes, homes.packdeck).warnings.some((w) => w.path?.startsWith(linked)));
   const copy = path.join(homes.gemini, "plugins", "pd-work");
   fs.cpSync(plugin, copy, { recursive: true });
   const file = path.join(copy, "hooks.json");
-  const original = JSON.parse(fs.readFileSync(file, "utf8"));
+  const originalBytes = fs.readFileSync(file, "utf8");
+  const original = JSON.parse(originalBytes);
   const [id] = Object.keys(original);
+  const { key, custody } = grokCustodyOf(homes.packdeck, copy);
+  assert.ok(custody);
   const command: string = original[id].PreToolUse[0].hooks[0].command;
   const program = path.basename(command.split(" ")[0]);
   const installed = "gemini/plugins/pd-work/hooks.json";
   const settings = "gemini/hooks.json";
+  const changed = { [id]: { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "true old-argument" }] }] } };
   const cases = [
     { label: "missing hooks file", hooks: null, loaded: false },
     { label: "empty copy", hooks: {}, loaded: false },
     { label: "default on", hooks: original, loaded: true },
+    { label: "recorded on", hooks: original, setting: { enabled: true }, loaded: true, recorded: true },
+    { label: "recorded off", hooks: original, setting: { enabled: false }, loaded: false, recorded: true },
     { label: "explicitly on", hooks: original, setting: true, loaded: true },
     { label: "off", hooks: original, setting: false, loaded: false },
     { label: "nested off", hooks: original, setting: { enabled: false }, loaded: false },
     { label: "unknown switch", hooks: original, setting: { enabled: "false" }, loaded: false, unknown: true },
     { label: "group off", hooks: { [id]: { ...original[id], enabled: false } }, loaded: false },
-    { label: "same id, different command", hooks: { [id]: { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "true old-argument" }] }] } }, loaded: true, different: true },
+    { label: "same id, different command", hooks: changed, loaded: true, different: true },
+    { label: "recorded then changed", hooks: changed, loaded: true, different: true, recorded: true },
   ];
   for (const on of [true, false]) {
     if (!on) panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
     for (const settingsCommand of [null, "echo guard", command]) {
       const withSettings = settingsCommand !== null;
       write(path.join(homes.gemini, "hooks.json"), declared(withSettings ? [{ matcher: "run_command", command: settingsCommand }] : []));
-      for (const { label, hooks, setting, loaded, different, unknown } of cases) {
+      for (const { label, hooks, setting, loaded, different, unknown, recorded } of cases) {
         const where = `${label}, profile on: ${on}, settings hook: ${settingsCommand}`;
+        saveState(homes.packdeck, { ...loadState(homes.packdeck), antigravityCopies: recorded ? { [key]: custody } : {} });
         if (hooks === null) fs.rmSync(file, { force: true });
-        else write(file, JSON.stringify(hooks));
+        else write(file, hooks === original ? originalBytes : JSON.stringify(hooks));
         const config = path.join(homes.gemini, "config.json");
         if (setting === undefined) fs.rmSync(config, { force: true });
         else write(config, JSON.stringify({ plugins: { "pd-work": setting } }));
-        const report = computeLoadout(homes, homes.packdeck);
+        const report = computeLoadout(recorded ? linkedHomes : homes, homes.packdeck);
         if (unknown) assert.ok(report.warnings.some((warning) => warning.path === config && warning.message.includes("pd-work")), where);
         const agy = report.agents.find((a) => a.harness === "antigravity")!;
         const active = agy.entries.filter((entry) => entry.kind === "hook" && entry.activeOnSession);
@@ -1196,7 +1211,10 @@ test("bounded check: Antigravity counts installed hooks, not profile comparisons
         assert.equal(agy.totals.configOnlyBytes, bytes, where);
         assert.equal(agy.totals.totalFileBytes, bytes, where);
         const [impact] = agy.profileImpacts;
-        assert.deepEqual([impact.deltaLoadedCount, impact.deltaTotalFileBytes, impact.addedItems, impact.removedItems], [0, 0, 0, 0], where);
+        const delta = recorded && !different ? Number(!on) - Number(loaded) : 0;
+        assert.deepEqual([impact.deltaLoadedCount, impact.deltaTotalFileBytes, impact.addedItems, impact.removedItems], [
+          delta, delta * Buffer.byteLength(`PreToolUse [run_command] ${program}`), Number(delta > 0), Number(delta < 0),
+        ], where);
       }
     }
   }
