@@ -3,9 +3,10 @@
 // Packdeck leaves it alone and says so."
 // Rule 1 (bounded check): whatever the two files hold, the window gets profiles it can draw - the file's own when it is a
 //   list of profiles, otherwise none - with an error naming each file that is not what Packdeck saves there, and the rest
-//   of the library as the whole file shows it. A file holding null has nothing saved in it and is no damage. An approved tool server of a pack is called active while the profiles say
-//   so, and never inactive while they cannot be read; nor is a pack's hook that an agent's settings run too then called
-//   not loaded, or its second run left out. Drawing it writes nothing.
+//   of the library as the whole file shows it. A file holding null has nothing saved in it and is no damage. An approved
+//   pack server is never called inactive while profiles cannot be read. Both it and an agent's own server of the same
+//   name in that agent show the uncertainty. Nor is a pack's hook that an agent's settings run too then called not
+//   loaded, or its second run left out. Drawing it writes nothing.
 // Rule 2 (bounded check): while either file is damaged, a change that needs it stops naming it with every file as it was,
 //   and a change that does not need it goes through and leaves the damaged file as it is.
 // Rule 3 (bounded check): whatever the two files hold, a yes taken back leaves approvals.json, and every generated plugin
@@ -134,11 +135,12 @@ for (const { name, field, damaged, readable } of both) {
       const { profiles: list, profilesError, stateError, bindings, bindingsError, dedupe, grokSkillsOff, mcpServers, skillsLoaded, ...rest } = requests["packdeck.snapshot"]();
       const { warnings, clean, grokFallbacks, ...duplicates } = dedupe;
       const parts = rest.partSummaries.filter((item) => item.kind !== "unknown"), unchecked = rest.partSummaries.filter((item) => item.kind === "unknown").map((item) => item.id);
-      const servers = mcpServers.map(({ duplicateStatus, ...server }) => server.id === ticketsId ? ticketsId : server);
+      const installed = mcpServers.find((server) => server.sourceKind === "installed" && server.name === "tickets")!;
+      const servers = mcpServers.map((server) => server.id === ticketsId ? ticketsId : server === installed ? { ...server, duplicateStatus: undefined } : server);
       const tickets = mcpServers.find((item) => item.id === ticketsId)!, opened = engine.readMcpServer(ticketsId).mcp;
       const activity = [tickets, { ...opened, duplicateStatus: tickets.duplicateStatus }].map((server) =>
         [mcpStateBadgeText(server)!, resolveMcpConfigState(server).detail, resolveMcpConfigScope(server).detail, server.duplicateStatus.detail!].map(says));
-      return { list, profilesError, stateError, bindings, bindingsError, warnings, clean, grokFallbacks, unchecked, activity, skillsLoaded, rest: { ...rest, mcpServers: servers, partSummaries: parts, duplicates, grokSkillsOff: grokSkillsOff.map((item) => item.name) } };
+      return { list, profilesError, stateError, bindings, bindingsError, warnings, clean, grokFallbacks, unchecked, activity, installedTickets: installed.duplicateStatus, skillsLoaded, rest: { ...rest, mcpServers: servers, partSummaries: parts, duplicates, grokSkillsOff: grokSkillsOff.map((item) => item.name) } };
     };
     const saved = read();
     assert.deepEqual([saved.list.map((profile) => profile.name), saved.profilesError, saved.stateError, saved.warnings], [["Daily", "Review"], undefined, undefined, []]);
@@ -170,6 +172,11 @@ for (const { name, field, damaged, readable } of both) {
       assert.deepEqual(shown.rest, saved.rest, what);
       assert.deepEqual(shown.skillsLoaded, name === "profiles.json" ? undefined : saved.skillsLoaded, what);
       assert.deepEqual(shown.activity, every(name === "profiles.json" ? "unknown" : "active"), what);
+      if (name === "profiles.json") {
+        assert.equal(shown.installedTickets.status, "shadowed", what);
+        assert.deepEqual(shown.installedTickets.harnesses, ["codex"], what);
+        assert.match(shown.installedTickets.detail ?? "", /could not read your profiles/, what);
+      } else assert.deepEqual(shown.installedTickets, saved.installedTickets, what);
       assert.deepEqual(shown.grokFallbacks, [], what);
       const expectedUnchecked = (id: string) => id.includes(`cannot ${name === "profiles.json" ? "work out" : "look for"} (${error})`);
       assert.ok(shown.unchecked.some(expectedUnchecked), what);

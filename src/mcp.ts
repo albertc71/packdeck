@@ -931,12 +931,12 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
         ? others.filter((other) => realPaths.get(other) === currentReal && other.rootId !== current.rootId)
         : [];
       const loading = loadingAgents(current);
-      // Only an unused pack previews potential clashes with other packs. Even a disabled installed
-      // server must not warn about a pack that its agent does not load.
+      // Installed servers ignore a pack known to be off. When the profiles cannot be read, its target
+      // agents can still share the name, but that alone never counts as a duplicate load.
       const unusedPack = current.sourceKind === "library" && !current.effectiveActive;
       const targets = current.effectiveActive ? loading : current.harnesses;
       const sharedAgents = (other: McpServerRecord) => {
-        const agents = unusedPack || other.sourceKind === "installed" ? other.harnesses : loadingAgents(other);
+        const agents = unusedPack || other.sourceKind === "installed" || other.profilesUnread ? other.harnesses : loadingAgents(other);
         return agents.filter((h) => targets.includes(h));
       };
       const overlappingOthers = others.filter((other) => sharedAgents(other).length > 0);
@@ -957,12 +957,14 @@ function assignDuplicateStatuses(records: McpServerRecord[]): void {
         };
       } else if (overlappingOthers.length > 0) {
         const approvedInactive = unusedPack && current.approvalStatus === "allowed";
+        const sources = overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ");
+        const unread = overlappingOthers.some((other) => other.profilesUnread);
         current.duplicateStatus = {
           status: "shadowed",
           harnesses: [...new Set(overlappingOthers.flatMap(sharedAgents))],
           detail: approvedInactive
-            ? `Approved in library (${current.profilesUnread ? "Packdeck could not read your profiles to tell whether it is active" : "not active in any running profile"}); same name also appears in ${overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`
-            : `Same server name also appears in ${overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`,
+            ? `Approved in library (${current.profilesUnread ? "Packdeck could not read your profiles to tell whether it is active" : "not active in any running profile"}); same name also appears in ${sources}`
+            : `Same server name also appears in ${sources}${unread ? "; Packdeck could not read your profiles to tell whether the pack's server is active" : ""}`,
         };
       }
     }
