@@ -26,7 +26,7 @@ A `marketplace.json` link lists the marketplace's entries. Stage one entry with 
 Links:
 
 - A GitHub page link or a raw link to the file both work, including a raw link that names the full ref, such as `refs/heads/main`.
-- Relative entries need a GitHub link to the marketplace file.
+- Relative entries need a GitHub link to the marketplace file. For a Grok Build catalog at `.grok-plugin/marketplace.json`, they start in the folder containing `.grok-plugin`, not inside it.
 - A relative entry takes no `ref` or `sha`.
 
 Which commit is used:
