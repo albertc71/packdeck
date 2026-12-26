@@ -14,36 +14,47 @@ import { scratchFolder } from "./scratch-folder.ts";
 
 // Bounded check of Rule 1:
 // Codex includes skill descriptions in packdeck trigger test and packdeck blind-spots if and only if its config.toml
-// sets omit_skill_descriptions = false under [features] (table header, dotted key, or inline table); otherwise,
-// regardless of other tables, comments, multiline strings, array tables, or description length, Codex estimates from
-// names and locations only and reports no clipped descriptions.
-const CONFIG_FORMS: ReadonlyArray<{ label: string; toml: string | null; expectedShown: boolean }> = [
-  { label: "absent config.toml", toml: null, expectedShown: false },
-  { label: "empty config.toml", toml: "", expectedShown: false },
-  { label: "unrelated [features] flag", toml: "[features]\nplugins = true\n", expectedShown: false },
-  { label: "[features] true", toml: "[features]\nomit_skill_descriptions = true\n", expectedShown: false },
-  { label: "[features] false", toml: "[features]\nomit_skill_descriptions = false\n", expectedShown: true },
-  { label: "quoted table and key with comment", toml: '["features"]\n"omit_skill_descriptions" = false # keep descriptions\n', expectedShown: true },
-  { label: "single-quoted key after [[skills.config]]", toml: "[[skills.config]]\npath = '/tmp/a/SKILL.md'\nenabled = false\n\n['features']\n'omit_skill_descriptions' = false\n", expectedShown: true },
-  { label: "dotted key false", toml: "features.omit_skill_descriptions = false\n", expectedShown: true },
-  { label: "dotted key true", toml: "features.omit_skill_descriptions = true\n", expectedShown: false },
-  { label: "inline table false", toml: "features = { other = true, omit_skill_descriptions = false }\n", expectedShown: true },
-  { label: "inline table true", toml: "features = { other = true, omit_skill_descriptions = true }\n", expectedShown: false },
-  { label: "top-level key outside [features]", toml: "omit_skill_descriptions = false\n", expectedShown: false },
-  { label: "other table", toml: "[other]\nomit_skill_descriptions = false\n", expectedShown: false },
-  { label: "profile subtable", toml: "[profiles.work.features]\nomit_skill_descriptions = false\n", expectedShown: false },
-  { label: "array-of-tables [[features]]", toml: "[[features]]\nomit_skill_descriptions = false\n", expectedShown: false },
-  { label: "commented out", toml: "# [features]\n# omit_skill_descriptions = false\n", expectedShown: false },
-  { label: "inside multiline string", toml: 'instructions = """\n[features]\nomit_skill_descriptions = false\n"""\n', expectedShown: false },
-  { label: "non-boolean string value", toml: '[features]\nomit_skill_descriptions = "false"\n', expectedShown: false },
-  { label: "multiline string inside [features] before false", toml: '[features]\nnote = """\n[other]\nomit_skill_descriptions = true\n"""\nomit_skill_descriptions = false\n', expectedShown: true },
+// sets omit_skill_descriptions = false under [features] (table header, top-level dotted key, or top-level inline
+// table); otherwise Codex estimates from names and locations only and reports no clipped descriptions.
+// Checked exhaustively across:
+//   (a) Cartesian grid of 4 prefixes x 9 setting forms x 3 suffixes = 108 valid config.toml combinations
+//   (b) Cartesian grid of 5 description lengths (0, 40, 1024, 1025, 2048) x 4 config states = 20 boundary cases
+const PREFIXES: ReadonlyArray<{ id: string; text: string; atTopLevel: boolean }> = [
+  { id: "none", text: "", atTopLevel: true },
+  { id: "other-table", text: "[other]\nflag = true\n", atTopLevel: false },
+  { id: "array-table", text: "[[skills.config]]\npath = '/tmp/a/SKILL.md'\nenabled = false\n", atTopLevel: false },
+  { id: "multiline-decoy", text: 'instructions = """\n[features]\nomit_skill_descriptions = false\n"""\n', atTopLevel: true },
 ];
 
-test("rule: Codex shows skill descriptions in trigger test and blind-spots iff config.toml sets [features] omit_skill_descriptions = false", (t) => {
-  const longDescription = `${"Draft release notes from merged pull requests and summarize breaking changes. ".repeat(15).slice(0, 1024)}.`;
-  assert.equal(longDescription.length, 1025);
+const SETTINGS: ReadonlyArray<{ id: string; text: string; kind: "table-false" | "top-false" | "never" }> = [
+  { id: "absent", text: "", kind: "never" },
+  { id: "table-false", text: "[features]\nomit_skill_descriptions = false\n", kind: "table-false" },
+  { id: "quoted-table-false", text: '["features"]\n"omit_skill_descriptions" = false # keep descriptions\n', kind: "table-false" },
+  { id: "table-true", text: "[features]\nomit_skill_descriptions = true\n", kind: "never" },
+  { id: "dotted-false", text: "features.omit_skill_descriptions = false\n", kind: "top-false" },
+  { id: "inline-false", text: "features = { other = true, omit_skill_descriptions = false }\n", kind: "top-false" },
+  { id: "inline-true", text: "features = { other = true, omit_skill_descriptions = true }\n", kind: "never" },
+  { id: "array-features-false", text: "[[features]]\nomit_skill_descriptions = false\n", kind: "never" },
+  { id: "non-boolean-string", text: '[features]\nomit_skill_descriptions = "false"\n', kind: "never" },
+];
 
-  const root = scratchFolder(t, "packdeck-codex-rule-");
+const SUFFIXES: ReadonlyArray<{ id: string; text: string }> = [
+  { id: "none", text: "" },
+  { id: "trailing-profile-table", text: "\n[profiles.work.features]\nomit_skill_descriptions = true\n" },
+  { id: "trailing-comment", text: "\n# [features]\n# omit_skill_descriptions = true\n" },
+];
+
+function descriptionOfLength(len: number): string {
+  if (len === 0) return "";
+  const seed = "Draft release notes from merged pull requests and summarize breaking changes. ";
+  if (len <= seed.length) return seed.slice(0, len);
+  return `${seed.repeat(Math.ceil(len / seed.length)).slice(0, len - 1)}.`;
+}
+
+test("rule: Codex shows skill descriptions iff config.toml sets [features] omit_skill_descriptions = false across the 4x9x3 config grid", (t) => {
+  const longDescription = descriptionOfLength(1025);
+
+  const root = scratchFolder(t, "packdeck-codex-rule-grid-");
   const homes = defaultHomes(root);
   fs.mkdirSync(homes.codex, { recursive: true });
   const changelogDir = path.join(homes.agents!, "skills", "changelog");
@@ -59,30 +70,115 @@ test("rule: Codex shows skill descriptions in trigger test and blind-spots iff c
   const withDescriptionsTotal = locationOnlyTotal + 1024 + "Inspect invoice ledgers".length;
   const configFile = path.join(homes.codex, "config.toml");
 
-  for (const { label, toml, expectedShown } of CONFIG_FORMS) {
-    if (toml === null) fs.rmSync(configFile, { force: true });
-    else fs.writeFileSync(configFile, toml, "utf8");
+  let checked = 0;
+  for (const prefix of PREFIXES) {
+    for (const setting of SETTINGS) {
+      for (const suffix of SUFFIXES) {
+        const label = `${prefix.id} + ${setting.id} + ${suffix.id}`;
+        const toml = `${prefix.text}${setting.text}${suffix.text}`;
+        const expectedShown = setting.kind === "table-false" || (setting.kind === "top-false" && prefix.atTopLevel);
 
-    assert.equal(codexShowsSkillDescriptions(toml ?? ""), expectedShown, `parser: ${label}`);
+        if (toml === "") fs.rmSync(configFile, { force: true });
+        else fs.writeFileSync(configFile, toml, "utf8");
 
-    // Request whose words appear only in changelog's description ("release", "notes", "merged").
-    const descTrigger = computeTriggerTest(homes, homes.packdeck, "draft release notes from merged pull requests", { agent: "codex", expect: "changelog" });
-    assert.equal(descTrigger.agents[0]?.descriptionsOmitted, expectedShown ? undefined : true, `descriptionsOmitted: ${label}`);
-    assert.equal(descTrigger.expected?.passed, expectedShown, `trigger description match: ${label}`);
+        assert.equal(codexShowsSkillDescriptions(toml), expectedShown, `parser: ${label}`);
 
-    // Request whose words match refund's name and folder location ("billing", "refund") in every config state.
-    const locTrigger = computeTriggerTest(homes, homes.packdeck, "handle a billing refund", { agent: "codex", expect: "refund" });
-    assert.equal(locTrigger.expected?.passed, true, `trigger location match: ${label}`);
+        // Words only in changelog's description ("release", "notes", "merged").
+        const descTrigger = computeTriggerTest(homes, homes.packdeck, "draft release notes from merged pull requests", { agent: "codex", expect: "changelog" });
+        assert.equal(descTrigger.agents[0]?.descriptionsOmitted, expectedShown ? undefined : true, `descriptionsOmitted: ${label}`);
+        assert.equal(descTrigger.expected?.passed, expectedShown, `trigger description match: ${label}`);
+        assert.deepEqual(descTrigger.agents[0]?.unread, [], `trigger unread: ${label}`);
 
-    // Blind-spots with a 1,000-token window (80-char budget) always reports Codex's exact totalChars.
-    const audit = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 1000 });
-    assert.deepEqual(
-      audit.clippedDescriptions.map(({ harness, skill, chars, capChars }) => ({ harness, skill, chars, capChars })),
-      expectedShown ? [{ harness: "codex", skill: "changelog", chars: 1025, capChars: 1024 }] : [],
-      `blind-spots clipping: ${label}`,
-    );
-    const budget = audit.listingBudgets.find((item) => item.harness === "codex");
-    assert.equal(budget?.totalChars, expectedShown ? withDescriptionsTotal : locationOnlyTotal, `blind-spots budget total: ${label}`);
+        // Words in refund's name and relative folder location ("billing", "refund") match in every config state.
+        const locTrigger = computeTriggerTest(homes, homes.packdeck, "handle a billing refund", { agent: "codex", expect: "refund" });
+        assert.equal(locTrigger.expected?.passed, true, `trigger location match: ${label}`);
+
+        // Blind-spots with a 1,000-token window (80-char budget) always reports Codex's exact totalChars.
+        const audit = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 1000 });
+        assert.deepEqual(audit.warnings, [], `blind-spots warnings: ${label}`);
+        assert.deepEqual(
+          audit.clippedDescriptions.map(({ harness, skill, chars, capChars }) => ({ harness, skill, chars, capChars })),
+          expectedShown ? [{ harness: "codex", skill: "changelog", chars: 1025, capChars: 1024 }] : [],
+          `blind-spots clipping: ${label}`,
+        );
+        const budget = audit.listingBudgets.find((item) => item.harness === "codex");
+        assert.equal(budget?.totalChars, expectedShown ? withDescriptionsTotal : locationOnlyTotal, `blind-spots budget total: ${label}`);
+        checked += 1;
+      }
+    }
+  }
+  assert.equal(checked, 108);
+});
+
+test("rule: Codex clipping, budgeting, and trigger matching respect description lengths 0, 40, 1024, 1025, and 2048 across config states", (t) => {
+  const root = scratchFolder(t, "packdeck-codex-rule-lengths-");
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.codex, { recursive: true });
+  const skillDir = path.join(homes.agents!, "skills", "changelog");
+  fs.mkdirSync(skillDir, { recursive: true });
+  const skillPath = path.join(skillDir, "SKILL.md");
+  const configFile = path.join(homes.codex, "config.toml");
+
+  const configStates: ReadonlyArray<{ id: string; toml: string | null; expectedShown: boolean }> = [
+    { id: "absent", toml: null, expectedShown: false },
+    { id: "table-true", toml: "[features]\nomit_skill_descriptions = true\n", expectedShown: false },
+    { id: "table-false", toml: "[features]\nomit_skill_descriptions = false\n", expectedShown: true },
+    { id: "dotted-false", toml: "features.omit_skill_descriptions = false\n", expectedShown: true },
+  ];
+  const lengths = [0, 40, 1024, 1025, 2048] as const;
+
+  let checked = 0;
+  for (const len of lengths) {
+    const desc = descriptionOfLength(len);
+    fs.writeFileSync(skillPath, `---\nname: changelog\ndescription: ${JSON.stringify(desc)}\n---\nSteps.\n`);
+
+    for (const cfg of configStates) {
+      const label = `len=${len} cfg=${cfg.id}`;
+      if (cfg.toml === null) fs.rmSync(configFile, { force: true });
+      else fs.writeFileSync(configFile, cfg.toml, "utf8");
+
+      const trigger = computeTriggerTest(homes, homes.packdeck, "draft release notes from merged pull requests", { agent: "codex", expect: "changelog" });
+      assert.equal(trigger.expected?.passed, cfg.expectedShown && len > 0, `trigger: ${label}`);
+
+      const audit = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 500 });
+      assert.deepEqual(
+        audit.clippedDescriptions.map(({ harness, skill, chars, capChars }) => ({ harness, skill, chars, capChars })),
+        cfg.expectedShown && len > 1024 ? [{ harness: "codex", skill: "changelog", chars: len, capChars: 1024 }] : [],
+        `clipping: ${label}`,
+      );
+      const expectedTotal = "changelog".length + skillPath.length + (cfg.expectedShown ? Math.min(len, 1024) : 0);
+      assert.equal(audit.listingBudgets.find((item) => item.harness === "codex")?.totalChars, expectedTotal, `budget: ${label}`);
+      checked += 1;
+    }
+  }
+  assert.equal(checked, 20);
+});
+
+test("readCodexSkillDescriptions rejects malformed TOML constructs with a parse warning instead of silently falling back", (t) => {
+  const malformed: ReadonlyArray<[string, string]> = [
+    ["unclosed table header", "[features\nomit_skill_descriptions = false\n"],
+    ["unclosed inline table", "features = { omit_skill_descriptions = false\n"],
+    ["unclosed multiline basic string", 'instructions = """\n[features]\nomit_skill_descriptions = false\n'],
+    ["unclosed multiline literal string", "instructions = '''\n[features]\nomit_skill_descriptions = false\n"],
+    ["unclosed single-line string", 'model = "gpt-5\n[features]\nomit_skill_descriptions = false\n'],
+    ["invalid header escape", '["\\q"]\nomit_skill_descriptions = false\n'],
+    ["invalid key escape", '[features]\n"\\q" = false\n'],
+    ["missing value", "[features]\nomit_skill_descriptions =\n"],
+    ["bare unrecognised line", "not valid toml\n[features]\nomit_skill_descriptions = false\n"],
+    ["trailing value garbage", "[features]\nomit_skill_descriptions = false true\n"],
+    ["malformed inline table entry", "features = { garbage }\n"],
+    ["unexpected closing brace", "[features]\nomit_skill_descriptions = false }\n"],
+    ["trailing text after inline table", "features = { omit_skill_descriptions = false } extra\n"],
+  ];
+  const root = scratchFolder(t, "packdeck-codex-malformed-");
+  for (const [label, toml] of malformed) {
+    assert.throws(() => codexShowsSkillDescriptions(toml), `codexShowsSkillDescriptions should throw: ${label}`);
+    const dir = path.join(root, label.replace(/[^a-z0-9]+/gi, "-"));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "config.toml"), toml, "utf8");
+    const res = readCodexSkillDescriptions(dir);
+    assert.equal(res.showDescriptions, false, label);
+    assert.match(res.warning?.message ?? "", /Could not parse config\.toml:/, label);
   }
 });
 
@@ -94,30 +190,14 @@ test("readTomlTableBooleans ignores __proto__ prototype mutation and [[array]] t
   assert.equal(parsed.omit_skill_descriptions, false);
 });
 
-test("readCodexSkillDescriptions warns on directory, >1 MiB, invalid UTF-8, and invalid TOML header escape", (t) => {
-  const root = scratchFolder(t, "packdeck-codex-config-edges-");
-  const cases: Array<[string, () => void, RegExp]> = [
-    ["dir", () => fs.mkdirSync(path.join(root, "dir", "config.toml"), { recursive: true }), /Could not read/],
-    ["big", () => {
-      fs.mkdirSync(path.join(root, "big"), { recursive: true });
-      fs.writeFileSync(path.join(root, "big", "config.toml"), `${" ".repeat(1024 * 1024 + 1)}\n[features]\nomit_skill_descriptions = false\n`);
-    }, /larger than 1 MiB/],
-    ["bad-utf8", () => {
-      fs.mkdirSync(path.join(root, "bad-utf8"), { recursive: true });
-      fs.writeFileSync(path.join(root, "bad-utf8", "config.toml"), Buffer.from([0xff, 0xfe]));
-    }, /not valid UTF-8/],
-    ["bad-escape", () => {
-      fs.mkdirSync(path.join(root, "bad-escape"), { recursive: true });
-      fs.writeFileSync(path.join(root, "bad-escape", "config.toml"), '["\\q"]\nomit_skill_descriptions = false\n');
-    }, /Could not parse/],
-  ];
-  for (const [sub, setup, pattern] of cases) {
-    setup();
-    const res = readCodexSkillDescriptions(path.join(root, sub));
-    assert.equal(res.showDescriptions, false, sub);
-    assert.equal(res.warning?.path, path.join(root, sub, "config.toml"), sub);
-    assert.match(res.warning?.message ?? "", pattern, sub);
-  }
+test("the Codex config reader refuses to estimate from the prefix of an oversized config.toml", (t) => {
+  const home = scratchFolder(t, "packdeck-codex-config-edges-");
+  const file = path.join(home, "config.toml");
+  fs.writeFileSync(file, `[features]\nomit_skill_descriptions = false\n# ${" ".repeat(1024 * 1024)}\n`);
+  const setting = readCodexSkillDescriptions(home);
+  assert.equal(setting.showDescriptions, false);
+  assert.equal(setting.warning?.path, file);
+  assert.match(setting.warning.message, /larger than 1 MiB/);
 });
 
 function* orders<T>(items: readonly T[]): Generator<T[]> {

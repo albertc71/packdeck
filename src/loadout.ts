@@ -7,7 +7,7 @@ import { givenHarnesses } from "./copy-switches.ts";
 import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
-import { buildInstalledInventory, profileCopiesHeldOff } from "./harness-state.ts";
+import { buildInstalledInventory, profileCopiesHeldOff, type SettingsReader } from "./harness-state.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
@@ -264,6 +264,7 @@ export interface LoadoutReport {
 export interface ComputeLoadoutOptions {
   workspaceDir?: string;
   pendingReloads?: string[];
+  readSettings?: SettingsReader;
 }
 
 export function estimateTokens(utf8Bytes: number): number {
@@ -1596,10 +1597,10 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
     }
   }
-  const installedInventory = buildInstalledInventory(homes, home, installedSkills);
+  const installedInventory = buildInstalledInventory(homes, home, installedSkills, undefined, options.readSettings);
   let hooks: ReturnType<typeof scanHooks> = [];
   try {
-    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder") });
+    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder"), readSettings: options.readSettings });
   } catch (error) {
     warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
   }

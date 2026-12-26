@@ -337,14 +337,16 @@ test("the trigger test and the blind-spot report read a switched-off skill's tex
   assert.deepEqual(agents.map(({ considered, unread, skills }) => ({ considered, unread, skills: [...skills].sort() })), [{ considered: skills.length, unread: [], skills: best }]);
   assert.deepEqual(warnings.filter((line) => line.includes("was not compared")), []);
   const description = /^description: (.*)$/m.exec(text("any", 0))![1];
+  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily");
+  const version = (JSON.parse(fs.readFileSync(path.join(generated, ".codex-plugin", "plugin.json"), "utf8")) as { version: string }).version;
   // A window this small makes every listing longer than its budget, so the report gives the listing's length.
   const listing = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 1000 }).listingBudgets.find((budget) => budget.harness === "codex");
   assert.equal(
     listing?.totalChars,
-    skills.reduce(
-      (sum, { name }) => sum + name.length + path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily", "codex-skills", name, "SKILL.md").length + description.length,
-      0,
-    ),
+    skills.reduce((sum, { name }) => {
+      const subfolder = fs.existsSync(path.join(generated, "codex-skills", name, "SKILL.md")) ? "codex-skills" : "skills";
+      return sum + name.length + path.join(homes.codex, "plugins", "cache", "packdeck", "pd-daily", version, subfolder, name, "SKILL.md").length + description.length;
+    }, 0),
   );
 });
 

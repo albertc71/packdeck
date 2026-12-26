@@ -3,7 +3,7 @@ import { readHead } from "./blind-spots.ts";
 import { tokens } from "./doctor.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES } from "./harness-registry.ts";
-import { readClaudeOverrides, readCodexSkillDescriptions } from "./harness-state.ts";
+import { auditSettingsReader, readClaudeOverrides, readCodexSkillDescriptions } from "./harness-state.ts";
 import { computeLoadout, entryTextFile, type LoadoutEntry } from "./loadout.ts";
 import { insideSource } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
@@ -237,7 +237,7 @@ function readSkill(
 }
 
 export function computeTriggerTest(homes: Homes, home: string, request: string, options: { agent?: string; expect?: string } = {}): TriggerReport {
-  const loadout = computeLoadout(homes, home);
+  const loadout = computeLoadout(homes, home, { readSettings: auditSettingsReader(homes) });
   // An agent whose folder is closed stays in, so its skills count as unread and fail an expectation instead of letting
   // it pass on another agent.
   const usable = loadout.agents.filter((agent) => (agent.folderFound || agent.folderClosed) && !agent.paused);

@@ -362,6 +362,7 @@ function normalizedHeader(line: string): string | null {
 
 const multilineEnd = { '"""': /\\.|"{3,5}/, "'''": /'{3,5}/ };
 const valueToken = /#|"""|'''|"(?:\\.|[^"\\])*"|'[^']*'|[[\]{}]/;
+const strictValueToken = new RegExp(valueToken.source + `|["']`);
 type MultilineQuote = keyof typeof multilineEnd | null;
 
 // A line is part of a value, not a table header or a key, while a multiline string or an array is still open.
@@ -371,20 +372,30 @@ function inValue({ quote, depth }: Lex): boolean {
   return quote !== null || depth > 0;
 }
 
-function lexAfter(line: string, lex: Lex): Lex {
+function lexAfter(line: string, lex: Lex, strictStack?: string[]): Lex {
   let { quote, depth } = lex;
   while (line.length > 0) {
-    const token = (quote ? multilineEnd[quote] : valueToken).exec(line);
+    const token = (quote ? multilineEnd[quote] : strictStack ? strictValueToken : valueToken).exec(line);
     if (!token || token[0] === "#") break;
     line = line.slice(token.index + token[0].length);
     if (quote) {
       if (!token[0].startsWith("\\")) quote = null;
+      else if (strictStack && !/^\\[ \t]*\r?$/.test(token[0] + line)) {
+        decodeBasicString(token[0] + line.slice(0, token[0] === "\\u" ? 4 : token[0] === "\\U" ? 8 : 0));
+      }
     } else if (token[0] === '"""' || token[0] === "'''") {
       quote = token[0];
     } else if (token[0] === "[" || token[0] === "{") {
+      strictStack?.push(token[0]);
       depth += 1;
     } else if (token[0] === "]" || token[0] === "}") {
+      if (strictStack && strictStack.pop() !== (token[0] === "]" ? "[" : "{")) {
+        throw new Error("mismatched TOML value delimiters");
+      }
       depth = Math.max(0, depth - 1);
+    } else if (strictStack && (token[0].startsWith('"') || token[0].startsWith("'"))) {
+      if (token[0].length === 1) throw new Error("unclosed TOML string");
+      unquote(token[0]);
     }
   }
   return { quote, depth };
@@ -476,9 +487,10 @@ export function findAssignments(body: string, key: string): Array<{ start: numbe
 
 // Every table header and key assignment outside multiline values, for a reader that must refuse whatever it does not
 // recognise. keys is null for a line that is neither, and valueStart indexes the text.
-export function* tomlStatements(text: string): IterableIterator<{ header: string } | { keys: string[] | null; valueStart: number }> {
+export function* tomlStatements(text: string, strict = false): IterableIterator<{ header: string } | { keys: string[] | null; valueStart: number }> {
   let lex: Lex = { quote: null, depth: 0 };
   let start = 0;
+  const strictStack = strict ? [] : undefined;
   for (const line of text.split("\n")) {
     if (!inValue(lex)) {
       const header = normalizedHeader(line);
@@ -486,13 +498,19 @@ export function* tomlStatements(text: string): IterableIterator<{ header: string
       else if (!/^\uFEFF?[ \t]*(?:#[^\r]*)?\r?$/.test(line)) {
         const found = keyLine.exec(line);
         const keys = found ? Array.from(found[1].matchAll(headerKey), ([key]) => keyName(key)) : null;
-        yield { keys: keys?.every((key) => key !== null) ? keys : null, valueStart: start + (found?.[0].length ?? 0) };
-        lex = lexAfter(line, lex);
+        const decoded = keys?.every((key) => key !== null) ? keys : null;
+        if (strict) {
+          if (!decoded || !found) throw new Error("malformed TOML statement or key");
+          checkTomlValueStart(line.slice(found[0].length));
+        }
+        yield { keys: decoded, valueStart: start + (found?.[0].length ?? 0) };
+        lex = lexAfter(line, lex, strictStack);
       }
     }
-    else lex = lexAfter(line, lex);
+    else lex = lexAfter(line, lex, strictStack);
     start += line.length + 1;
   }
+  if (strict && inValue(lex)) throw new Error("unclosed TOML value");
 }
 
 const keyLine = new RegExp(String.raw`^\uFEFF?[ \t]*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*`);
@@ -704,13 +722,25 @@ export function hasDottedTableConflict(text: string, tablePath: readonly string[
   return false;
 }
 
+const tomlBareValue = /^(?:true|false|[+-]?(?:\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?|inf|nan)|0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?|\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/;
+
+function checkTomlValueStart(line: string): void {
+  const value = stripTomlComment(line).trim();
+  if (!/^["'[{]/.test(value) && !tomlBareValue.test(value)) throw new Error("malformed TOML value");
+}
+
+export function readCodexOmitSkillDescriptions(text: string): boolean | undefined {
+  const features = readTomlTableBooleans(text, ["features"], true);
+  return Object.hasOwn(features, "omit_skill_descriptions") ? features.omit_skill_descriptions : undefined;
+}
+
 // Reads boolean assignments inside a table header such as "[subagents.toggle]" (also honoring dotted or inline definitions).
-export function readTomlTableBooleans(text: string, tablePath: readonly string[]): Record<string, boolean> {
+export function readTomlTableBooleans(text: string, tablePath: readonly string[], strict = false): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   if (!text.trim() || tablePath.length === 0) return out;
   let current: string[] = [];
   let inArrayTable = false;
-  for (const statement of tomlStatements(text)) {
+  for (const statement of tomlStatements(text, strict)) {
     if ("header" in statement) {
       inArrayTable = statement.header.startsWith("[[");
       if (inArrayTable) {
@@ -730,6 +760,19 @@ export function readTomlTableBooleans(text: string, tablePath: readonly string[]
       if (val === "true" || val === "false") setOwnProperty(out, full[tablePath.length], val === "true");
     } else if (full.length === tablePath.length && tablePath.every((part, i) => full[i] === part)) {
       const inline = sliceTomlBalanced(text, statement.valueStart, "{", "}");
+      if (strict && text[statement.valueStart] === "{") {
+        if (!inline) throw new Error("unclosed TOML inline table");
+        const end = statement.valueStart + inline.length;
+        const lineEnd = text.indexOf("\n", end);
+        if (stripTomlComment(text.slice(end, lineEnd < 0 ? text.length : lineEnd)).trim()) {
+          throw new Error("unexpected text after TOML inline table");
+        }
+        for (const part of splitTomlTopLevel(inline.slice(1, -1))) {
+          const entry = inlineEntryLine.exec(part);
+          if (!entry) throw new Error("malformed TOML inline table entry");
+          checkTomlValueStart(entry[2]);
+        }
+      }
       if (inline) {
         for (const [k, v] of parseTomlInlineTable(inline)) {
           if (typeof v === "boolean") setOwnProperty(out, k, v);
