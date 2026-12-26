@@ -1009,9 +1009,9 @@ export function openEngine(options: EngineOptions) {
       input.signal?.removeEventListener("abort", cancel);
     }
   };
-  // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
-  // folder or one of its subagents' is closed, and say so for each folder they left out. The result a receipt keeps is
-  // this one, so it names the folders too.
+  // Skill and profile switches, All off, the duplicate fix, the Grok setting and Restore go on for everything else while
+  // an agent's own folder or one of its subagents' is closed, and say so for each folder they left out. The result a
+  // receipt keeps is this one, so it names the folders too.
   const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
     const closed = [...agents, ...subagents];
     if (!closed.length) return run(closed);
