@@ -1,4 +1,4 @@
-// The hook's and the tool server's page after a yes is taken back while Claude Code keeps an old copy. Source: the choice
+// The hook's and the tool server's panel after a yes is taken back while Claude Code keeps an old copy. Source: the choice
 // made when that change was reviewed: "Show Needs approval, and name the old copy on the hook's page". The approved plan
 // for the new Library words that state "Off until you say yes" and offers "Take back my yes" only while there is one.
 import assert from "node:assert/strict";
