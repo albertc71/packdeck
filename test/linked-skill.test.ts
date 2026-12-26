@@ -16,7 +16,7 @@ import { denyRead, readsEverything } from "./deny-read.ts";
 import { canLinkFiles } from "./link-swap.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-// README.md, Profiles: each skill or profile switch and All off names the links it leaves out of a skill's folder.
+// README.md, Profiles: each skill or profile switch, All off and Restore name the links it leaves out of a skill's folder.
 const linksLeftOut = (name: string, links: string[]) =>
   `Daily: left out ${links.join(", ")} of the skill ${name} from installed:claude; ${links.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`;
 
@@ -142,11 +142,10 @@ test("whether a skill's SKILL.md is a file or a link to one that exists, every s
       if (!readable) {
         assert.equal(lines.length, 1, label);
         assert.ok(lines[0].startsWith(`Daily: left out the skill ${name} `) && lines[0].includes(`could not read ${file} (`), `${label}: ${lines[0]}`);
-      } else if (what !== "restore") {
-        // Restore takes every hook out, so it does not name the ones a front matter declares. README.md has only switches
-        // and All off name the links left out.
+      } else {
+        // Restore takes every hook out, so it does not name the ones a front matter declares, while still naming links left out.
         assert.deepEqual(lines, [
-          ...(hook ? [`Daily: left out the hooks that the skill ${name} from installed:claude declares in its front matter; they come only with the whole pack`] : []),
+          ...(what !== "restore" && hook ? [`Daily: left out the hooks that the skill ${name} from installed:claude declares in its front matter; they come only with the whole pack`] : []),
           ...(otherLink ? [linksLeftOut(name, [otherLink])] : []),
         ], label);
       }
@@ -571,7 +570,7 @@ test("a link in an added Agent's skill is not read, whether it is its SKILL.md o
 
 // Intent: a report that a profile published a skill for Codex and Antigravity without its template.md, which was a link,
 // and that no message said so. README.md, Profiles: a link other than SKILL.md is not followed, and each skill or profile
-// switch and All off names it.
+// switch, All off and Restore name it.
 //
 // Bounded check of one rule on the real engine: whatever is linked in a skill's folder, each skill or profile switch and
 // All off publishes the skill's plain files, nothing from the place another link than SKILL.md leads to, and names each

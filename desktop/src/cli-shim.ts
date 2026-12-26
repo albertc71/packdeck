@@ -20,6 +20,8 @@ export interface CliShimRecord {
   shimPath: string;
   shimDir: string;
   shimSha256: string;
+  // Set only while an update runs: the file still holds these bytes if the app is ended before the new ones are written.
+  replacesSha256?: string;
   targetExecutable: string;
   targetArgs: string[];
   addedToUserPath: boolean;
@@ -215,7 +217,7 @@ function loadRecord(recordPath: string): CliShimRecord | null {
 function saveRecord(recordPath: string, record: CliShimRecord): void {
   fs.mkdirSync(path.dirname(recordPath), { recursive: true });
   const tmp = `${recordPath}.${randomUUID()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n", "utf8");
+  fs.writeFileSync(tmp, JSON.stringify(record, null, 2) + "\n", { encoding: "utf8", flush: true });
   fs.renameSync(tmp, recordPath);
 }
 
@@ -241,7 +243,7 @@ function inspectShimFile(shimPath: string, record: CliShimRecord | null): Inspec
   const bytes = fs.readFileSync(shimPath);
   const sha256 = sha256Hex(bytes);
   if (record && record.shimPath === shimPath) {
-    return sha256 === record.shimSha256
+    return sha256 === record.shimSha256 || sha256 === record.replacesSha256
       ? { kind: "owned-intact", sha256, bytes, mode: stat.mode & 0o777 }
       : { kind: "owned-modified", sha256 };
   }
@@ -410,7 +412,7 @@ export async function cliShimStatus(options: CliShimOptions): Promise<CliShimSta
         : {
           message: !targetCurrent
             ? "The Packdeck executable moved or changed. Update the shim to point at this app."
-            : "Packdeck's folder is no longer on your Windows user PATH. Update the command to add it again.",
+            : "Packdeck's folder is not on your Windows user PATH. Update the command to add it.",
         }),
     };
   }
@@ -434,7 +436,7 @@ export async function cliShimStatus(options: CliShimOptions): Promise<CliShimSta
 
 function writeShimAtomic(shimPath: string, content: string, platform: NodeJS.Platform): void {
   const tmp = `${shimPath}.${randomUUID()}.tmp`;
-  fs.writeFileSync(tmp, content, { encoding: "utf8", flag: "wx", mode: platform === "win32" ? 0o644 : 0o755 });
+  fs.writeFileSync(tmp, content, { encoding: "utf8", flag: "wx", mode: platform === "win32" ? 0o644 : 0o755, flush: true });
   if (platform !== "win32") fs.chmodSync(tmp, 0o755);
   fs.renameSync(tmp, shimPath);
 }
@@ -442,52 +444,52 @@ function writeShimAtomic(shimPath: string, content: string, platform: NodeJS.Pla
 export async function installCliShim(options: CliShimOptions): Promise<CliShimStatus> {
   const platform = options.platform ?? process.platform;
   const { shimDir, shimPath } = defaultShimLocation(platform, options.env, options.home);
+  const winPath = getWinPathAdapter(options, platform);
+  const pathFailed = (error: unknown) => new CliShimError(`Could not add ${shimDir} to your user PATH: ${error instanceof Error ? error.message : String(error)}`);
+  // Read before the file is looked at: this can take seconds, and a file put there after that look would be overwritten.
+  const userPath = winPath && addDirToPathValue(await winPath.read().catch((error) => { throw pathFailed(error); }), shimDir, "win32");
   const record = loadRecord(options.recordPath);
   const inspection = inspectShimFile(shimPath, record);
   if (inspection.kind !== "missing" && inspection.kind !== "owned-intact") {
     throw new CliShimError(refusalMessage("install", shimPath, inspection));
   }
   const content = buildShimContent(options.target, platform);
-  const shimSha256 = sha256Hex(content);
-  fs.mkdirSync(shimDir, { recursive: true });
-  writeShimAtomic(shimPath, content, platform);
-
-  let addedToUserPath = Boolean(record?.addedToUserPath && record.shimPath === shimPath);
-  let addedPathEntry = addedToUserPath ? record?.addedPathEntry : undefined;
-  const winPath = getWinPathAdapter(options, platform);
-  if (winPath) {
-    try {
-      const currentPath = await winPath.read();
-      const updated = addDirToPathValue(currentPath, shimDir, "win32");
-      if (updated.added) {
-        await winPath.write(updated.next);
-        addedToUserPath = true;
-        addedPathEntry = shimDir;
-      }
-    } catch (error) {
-      // Undo the shim write we just made so a failed PATH update leaves no partial install.
-      try {
-        if (inspection.kind === "missing") fs.rmSync(shimPath, { force: true });
-        else writeShimAtomic(shimPath, inspection.bytes.toString("utf8"), platform);
-      } catch {
-        // Report the original PATH failure below.
-      }
-      throw new CliShimError(`Could not add ${shimDir} to your user PATH: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
-
-  saveRecord(options.recordPath, {
+  const addedBefore = record?.addedToUserPath && record.shimPath === shimPath;
+  const addedPathEntry = userPath?.added ? shimDir : addedBefore ? record.addedPathEntry : undefined;
+  const installed: CliShimRecord = {
     version: 1,
     platform,
     shimPath,
     shimDir,
-    shimSha256,
+    shimSha256: sha256Hex(content),
     targetExecutable: options.target.executable,
     targetArgs: [...options.target.args],
-    addedToUserPath,
+    addedToUserPath: Boolean(userPath?.added || addedBefore),
     ...(addedPathEntry ? { addedPathEntry } : {}),
     installedAt: (options.now ?? (() => new Date().toISOString()))(),
-  });
+  };
+
+  // The record goes first and names all that follows, so wherever the app is ended, the next start still knows the file and
+  // the PATH entry as Packdeck's. Written last, it would leave a file that Packdeck refuses to touch.
+  saveRecord(options.recordPath, inspection.kind === "owned-intact" ? { ...installed, replacesSha256: inspection.sha256 } : installed);
+  try {
+    fs.mkdirSync(shimDir, { recursive: true });
+    writeShimAtomic(shimPath, content, platform);
+    if (winPath && userPath?.added) await winPath.write(userPath.next).catch((error) => { throw pathFailed(error); });
+  } catch (error) {
+    // Undo what was written, so a failed step leaves no partial install. The record goes back last, and stays when the
+    // file cannot be put back, for the same reason it is written first.
+    try {
+      if (inspection.kind === "missing") fs.rmSync(shimPath, { force: true });
+      else writeShimAtomic(shimPath, inspection.bytes.toString("utf8"), platform);
+      if (record) saveRecord(options.recordPath, record);
+      else removeRecord(options.recordPath);
+    } catch {
+      // Report the original failure below.
+    }
+    throw error;
+  }
+  if (inspection.kind === "owned-intact") saveRecord(options.recordPath, installed);
   return cliShimStatus(options);
 }
 
