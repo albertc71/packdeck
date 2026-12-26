@@ -12,7 +12,7 @@ import { isOpenFolder } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName } from "./paths.ts";
-import { antigravityHookGrouped, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
+import { antigravityHookGrouped, CODEX_EVENTS, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, type Inventory } from "./plugin-parts.ts";
 import { profileAgentFile } from "./quarantine.ts";
 import { discoverSkills, linksBefore } from "./skills.ts";
 import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, loadSwitches, packageRunnersAllowed, profileSkills, readableQuarantine } from "./store.ts";
@@ -2165,7 +2165,8 @@ export function buildProfileItems(
             `profile:${slug}:hook:${hook.id}`,
             claudeEntry,
             claudeEntry?.matcher ?? "",
-            COPY_HARNESSES.filter((harness) => harness !== "antigravity"),
+            // Check the pack's spelling before comparing normalized events: Pretooluse cannot cover PreToolUse in Codex.
+            COPY_HARNESSES.filter((harness) => harness !== "antigravity" && (harness !== "codex" || CODEX_EVENTS.has(hook.event ?? ""))),
           );
           // Antigravity's hooks.json holds only what targetEntry writes there, with Antigravity's tool names and no
           // matcher outside grouped tool events, so hooks Packdeck leaves out for Antigravity never produce omissions.

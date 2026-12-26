@@ -1100,6 +1100,40 @@ test("bounded check: a pack's hook is marked as active in Codex exactly on the e
   assert.equal(checked, 19 * 3 * 2);
 });
 
+// Intent: packdeck dedupe and a profile switch must not say Codex already loads a hook on an event it lacks.
+// Even with a matching settings entry, the switch must give the same missing-event reason.
+test("bounded check: Codex profile omissions and switch reasons follow the pack's exact event with and without matching settings", (t) => {
+  const { homes, plugin, panel, add, allowAll, list } = open(t);
+  // The same command on two spellings compares equal after normalization. Put the unsupported one first for
+  // PreToolUse and last for PostToolUse: neither may cover the other or hide the missing-event notice.
+  const events = ["Pretooluse", ...codexSupported, "Posttooluse", "Notification", "PostToolUseFailure"];
+  const hooks = events.map((event) => ({ event, command: "echo audit" }));
+  add("guard", hooks);
+  allowAll();
+  const eventById = new Map(list("library").map((hook) => [hook.id, hook.rawEvent]));
+  panel["packdeck.profile.create"]({ name: "Work" });
+  panel["packdeck.profile.add"]({ name: "Work", pack: "guard" });
+  const settings = hooks.filter(({ event }) => event !== "Pretooluse" && event !== "Posttooluse");
+  for (const codex of [true, false]) for (const claude of [false, true]) {
+    const where = `Codex settings: ${codex}, Claude Code settings: ${claude}`;
+    write(path.join(homes.codex, "hooks.json"), declared(codex ? settings : []));
+    write(path.join(homes.claude, "settings.local.json"), declared(claude ? [{ event: "Notification", command: "echo audit" }] : []));
+    const { effects } = panel["packdeck.profile.switch"]({ name: "Work", enabled: true });
+    const { omissions } = panel["packdeck.dedupe"]({});
+    const omitted = omissions.filter((item) => item.harness === "codex").map((item) => eventById.get(item.partId!));
+    assert.deepEqual(omitted.sort(), codex ? [...codexSupported].sort() : [], where);
+    const notification = omissions.filter((item) => eventById.get(item.partId!) === "Notification");
+    assert.deepEqual(notification.map((item) => item.harness).sort(), claude ? ["claude", "grok"] : [], where);
+    for (const event of events.filter((name) => !codexSupported.has(name))) {
+      assert.ok(effects.some((line) => line.endsWith(`Codex has no ${event} event`)), `${event}: ${where}`);
+    }
+    assert.equal(effects.filter((line) => line.includes("for codex (codex already")).length, codex ? codexSupported.size : 0, where);
+    const written = JSON.parse(fs.readFileSync(path.join(plugin, "hooks", "codex-hooks.json"), "utf8"));
+    assert.deepEqual(Object.keys(written.hooks).sort(), codex ? [] : [...codexSupported].sort(), where);
+    panel["packdeck.profile.switch"]({ name: "Work", enabled: false });
+  }
+});
+
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
   for (const word of ["bare name", "full path", ...(process.platform === "win32" ? [] : ["linked folder", "~", "$HOME"])]) {
     const { root, home, bin, homes, panel, add, allowAll, profileOn, held, list, reported } = open(t);
