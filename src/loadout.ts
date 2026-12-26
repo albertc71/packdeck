@@ -7,7 +7,7 @@ import { givenHarnesses } from "./copy-switches.ts";
 import { AGENT_ROOTS, HOOK_ROOTS, isInterpreterName, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
-import { buildInstalledInventory, profileCopiesHeldOff, type SettingsReader } from "./harness-state.ts";
+import { auditSettingsReader, buildInstalledInventory, CODEX_DESCRIPTION_CHARS, CODEX_OMITS_DESCRIPTIONS, codexPluginSkillFile, profileCopiesHeldOff, readCodexSkillDescriptions } from "./harness-state.ts";
 import { installedCommandFiles } from "./commands.ts";
 import { closedAgentFolders, insideClosed, whileShowing } from "./closed-folders.ts";
 import { harnessReports } from "./harnesses.ts";
@@ -34,7 +34,7 @@ export const WORKSPACE_OVERRIDE_DIRS = [
 ] as const;
 
 export const TOKEN_METHOD =
-  "Prompt estimates use ceil(UTF-8 bytes / 4) for session-loaded descriptions (skills, subagents, commands); hooks and MCP servers are counted as config-only metadata.";
+  "Prompt estimates use ceil(UTF-8 bytes / 4) of the name and description each agent lists for a skill, subagent or command; Codex lists a skill's name and SKILL.md location, and its description only when its settings turn that on. Hooks and MCP servers are counted as config-only metadata.";
 
 const MAX_READ_BYTES = 1024 * 1024;
 const SKIP_DIRS = new Set([".git", "node_modules", ".trash", ".staging"]);
@@ -223,6 +223,8 @@ export interface AgentLoadout {
   reload: string;
   reloadStatus: "active" | "pending" | "paused" | "closed" | "not-detected";
   reloadDetail: string;
+  // Codex lists its skills without their descriptions unless its settings turn them on.
+  descriptionsOmitted?: true;
   reads: string[];
   workspaceDirsRead: string[];
   entries: LoadoutEntry[];
@@ -264,7 +266,6 @@ export interface LoadoutReport {
 export interface ComputeLoadoutOptions {
   workspaceDir?: string;
   pendingReloads?: string[];
-  readSettings?: SettingsReader;
 }
 
 export function estimateTokens(utf8Bytes: number): number {
@@ -628,6 +629,7 @@ function safeReadUtf8(
 
 interface SkillCostInfo {
   name: string;
+  description: string | null;
   contentHash: string;
   descriptionBytes: number;
   descriptionTokens: number;
@@ -649,6 +651,7 @@ function makeSkillCostReader(warnings: LoadoutWarning[]) {
       const desc = textCost(fallbackName);
       info = {
         name: fallbackName,
+        description: null,
         contentHash: sha256Text(fallbackName),
         descriptionBytes: desc.bytes,
         descriptionTokens: desc.tokens,
@@ -665,6 +668,7 @@ function makeSkillCostReader(warnings: LoadoutWarning[]) {
       const desc = textCost(descText);
       info = {
         name,
+        description,
         contentHash: sha256Text(read.text),
         descriptionBytes: desc.bytes,
         descriptionTokens: desc.tokens,
@@ -675,6 +679,31 @@ function makeSkillCostReader(warnings: LoadoutWarning[]) {
     }
     cache.set(key, info);
     return info;
+  };
+}
+
+type PromptCost = Pick<SkillCostInfo, "descriptionBytes" | "descriptionTokens" | "costSource">;
+
+// What Codex lists for a skill, and where, in place of the name and description other agents list.
+interface CodexListing {
+  inFolder(skill: ListedSkill, folder: string): PromptCost;
+  inProfile(skill: ListedSkill, profileName: string, sharedFolder: "skills" | "command-skills"): PromptCost;
+}
+type ListedSkill = Pick<SkillCostInfo, "name" | "description" | "unreadable">;
+
+function codexListing(homes: Homes, home: string, showDescriptions: boolean): CodexListing {
+  const cost = ({ name, description, unreadable }: ListedSkill, file: string): PromptCost => {
+    const shown = showDescriptions && description ? Array.from(description).slice(0, CODEX_DESCRIPTION_CHARS).join("") : "";
+    const { bytes, tokens } = textCost(name + file + shown);
+    return {
+      descriptionBytes: bytes,
+      descriptionTokens: tokens,
+      costSource: `name + location${shown ? " + description" : ""}${unreadable ? " (SKILL.md unreadable)" : ""}`,
+    };
+  };
+  return {
+    inFolder: (skill, folder) => cost(skill, path.join(folder, "SKILL.md")),
+    inProfile: (skill, profileName, sharedFolder) => cost(skill, codexPluginSkillFile(homes, home, profileName, skill.name, sharedFolder)),
   };
 }
 
@@ -693,6 +722,7 @@ function markdownPartCosts(text: string, size: number, fallbackName: string): Sk
   const desc = textCost(parts.join(" "));
   return {
     name,
+    description,
     contentHash: sha256Text(text),
     descriptionBytes: desc.bytes,
     descriptionTokens: desc.tokens,
@@ -881,6 +911,7 @@ interface WorkspaceScan {
 function scanWorkspaceOverrides(
   workspaceDir: string,
   readSkillCost: ReturnType<typeof makeSkillCostReader>,
+  codex: CodexListing,
 ): WorkspaceScan {
   const warnings: LoadoutWarning[] = [];
   const entriesByHarness = new Map<HarnessId, RawLoadoutEntry[]>();
@@ -936,6 +967,7 @@ function scanWorkspaceOverrides(
             totalFileBytes: costs.totalFileBytes,
             totalFileTokens: costs.totalFileTokens,
             costSource: costs.costSource,
+            ...(harness === "codex" ? codex.inFolder(costs, dir) : {}),
             reloadStatus: "Workspace override (next session)",
           });
         }
@@ -1265,6 +1297,7 @@ function buildProfileEntriesForHarness(
   approvals: Approval[],
   reloadText: string,
   readSkillCost: ReturnType<typeof makeSkillCostReader>,
+  codex: CodexListing,
   warnings: LoadoutWarning[],
 ): { entries: RawLoadoutEntry[]; claimedPartIds: Set<string> } {
   const claimedPartIds = new Set<string>();
@@ -1331,6 +1364,7 @@ function buildProfileEntriesForHarness(
         totalFileBytes: costs.totalFileBytes,
         totalFileTokens: costs.totalFileTokens,
         costSource: costs.costSource,
+        ...(harness === "codex" ? codex.inProfile(costs, profile.name, "skills") : {}),
         reloadStatus: reloadText,
       });
     }
@@ -1369,6 +1403,7 @@ function buildProfileEntriesForHarness(
             const cmdKey = cmd.name.toLowerCase();
             const published = !takenCommand.has(cmdKey);
             if (published) takenCommand.add(cmdKey);
+            let codexCost: PromptCost | null = null;
             if (harness === "claude") {
               if (!published) continue;
             } else {
@@ -1377,8 +1412,12 @@ function buildProfileEntriesForHarness(
               const skillKey = offered.name.toLowerCase();
               if (takenCommandSkill.has(skillKey)) continue;
               takenCommandSkill.add(skillKey);
+              if (harness === "codex") {
+                const description = frontMatterText(readFrontMatter(offered.text), "description");
+                codexCost = codex.inProfile({ name: offered.name, description }, profile.name, "command-skills");
+              }
             }
-            out.push(textPartToCommandEntry(cmd, harness, profile.name, packId, reloadText));
+            out.push({ ...textPartToCommandEntry(cmd, harness, profile.name, packId, reloadText), ...codexCost });
           }
         }
         if (harness === "claude" || harness === "antigravity" || harness === "grok") {
@@ -1574,6 +1613,10 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
     warnings.push({ path: folder, scope: "user", message: `Could not open ${what}: ${withoutPath(error)}` });
   };
   const readSkillCost = makeSkillCostReader(warnings);
+  const codexSetting = readCodexSkillDescriptions(homes.codex);
+  if (codexSetting.warning && !insideClosed(closed, codexSetting.warning.path)) warnings.push({ ...codexSetting.warning, scope: "user" });
+  const codex = codexListing(homes, home, codexSetting.showDescriptions);
+  const readSettings = auditSettingsReader(homes);
   const paused = new Set(homes.inactiveAgents ?? []);
   const pendingSet = new Set(options.pendingReloads ?? []);
   const reports = harnessReports(homes);
@@ -1617,10 +1660,10 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       warnings.push({ path: root.path, scope: "user", message: `Could not scan ${root.id} skills: ${error instanceof Error ? error.message : String(error)}` });
     }
   }
-  const installedInventory = buildInstalledInventory(homes, home, installedSkills, undefined, options.readSettings);
+  const installedInventory = buildInstalledInventory(homes, home, installedSkills, undefined, readSettings);
   let hooks: ReturnType<typeof scanHooks> = [];
   try {
-    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder"), readSettings: options.readSettings });
+    hooks = scanHooks(homes, home, { unopened: unopened("a hook folder"), readSettings });
   } catch (error) {
     warnings.push({ scope: "user", message: `Could not scan hooks: ${error instanceof Error ? error.message : String(error)}` });
   }
@@ -1633,7 +1676,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
   // The loadout counts no installed command, so this only names the folders of commands that could not be opened.
   installedCommandFiles(homes, unopened("a command folder"));
 
-  const workspace = options.workspaceDir ? scanWorkspaceOverrides(options.workspaceDir, readSkillCost) : null;
+  const workspace = options.workspaceDir ? scanWorkspaceOverrides(options.workspaceDir, readSkillCost, codex) : null;
   if (workspace) warnings.push(...workspace.warnings);
 
   const agents: AgentLoadout[] = [];
@@ -1697,6 +1740,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
         totalFileBytes: costs.totalFileBytes,
         totalFileTokens: costs.totalFileTokens,
         costSource: costs.costSource,
+        ...(harness === "codex" ? codex.inFolder(costs, skill.directory) : {}),
         reloadStatus: reloadDetail,
       });
     }
@@ -1799,7 +1843,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       return list;
     };
 
-    const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, warnings);
+    const current = buildProfileEntriesForHarness(harness, profiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, warnings);
     // A closed folder holds the settings that decide what its agent loads, also from ~/.agents, a project or a profile that
     // is on, so nothing is listed for that agent.
     const entries = report.folderClosed ? [] : resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(current.claimedPartIds), ...current.entries]);
@@ -1809,7 +1853,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
     const profileImpacts: LoadoutProfileImpact[] = !report.folderClosed && harnessSupportsProfiles(harness)
       ? profiles.map((profile) => {
           const flippedProfiles = profiles.map((p) => (p.name === profile.name ? { ...p, on: !p.on } : p));
-          const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, []);
+          const flipped = buildProfileEntriesForHarness(harness, flippedProfiles, packsById, partsByPack, given, heldOff, approvals, reloadDetail, readSkillCost, codex, []);
           const projected = resolveLoadoutEntries([...baseRaw, ...unclaimedLibParts(flipped.claimedPartIds), ...flipped.entries]);
           const projectedTotals = summarizeLoadoutEntries(projected);
           return computeProfileImpact(profile.name, profile.on, entries, totals, projected, projectedTotals);
@@ -1827,6 +1871,7 @@ function readLoadout(homes: Homes, home: string, options: ComputeLoadoutOptions)
       reload: report.reload,
       reloadStatus,
       reloadDetail,
+      ...(harness === "codex" && !report.folderClosed && !codexSetting.showDescriptions ? { descriptionsOmitted: true as const } : {}),
       reads: readIds,
       workspaceDirsRead: [...(workspace?.dirsByHarness.get(harness) ?? [])].sort(),
       entries,
@@ -1885,7 +1930,7 @@ export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): 
       continue;
     }
     const cfg = agent.totals.configOnlyBytes > 0 ? ` · config-only ${agent.totals.configOnlyBytes} B` : "";
-    lines.push(`${agent.display} [${agent.reloadStatus}] — ${agent.totals.loaded} loaded, ~${agent.totals.descriptionTokens} tok (${agent.totals.descriptionBytes} B prompt desc)${cfg}`);
+    lines.push(`${agent.display} [${agent.reloadStatus}] — ${agent.totals.loaded} loaded, ~${agent.totals.descriptionTokens} tok (${agent.totals.descriptionBytes} B prompt)${cfg}`);
     if (agent.totals.shadowed || agent.totals.duplicate || agent.totals.needsApproval || agent.totals.refused) {
       lines.push(`  shadowed: ${agent.totals.shadowed}, duplicates: ${agent.totals.duplicate}, needs-approval: ${agent.totals.needsApproval}, refused: ${agent.totals.refused}`);
     }
@@ -1897,6 +1942,7 @@ export function formatLoadoutText(report: LoadoutReport, agentFilter?: string): 
         : `${k}: ${b.loaded} (~${b.descriptionTokens} tok)`;
     }).filter(Boolean);
     if (kindSummary.length) lines.push(`  by kind: ${kindSummary.join(" · ")}`);
+    if (agent.descriptionsOmitted && agent.totals.byKind.skill.loaded > 0) lines.push(`  skills: ${CODEX_OMITS_DESCRIPTIONS}`);
     for (const entry of agent.entries) {
       const tag = entry.resolution === "active" ? "ON" : entry.resolution.toUpperCase();
       const extra = entry.shadowedBy ? ` (winner: ${entry.shadowedBy})` : entry.statusDetail ? ` (${entry.statusDetail})` : "";

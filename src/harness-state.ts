@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
-import { readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
+import { pluginSlug, readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, readSwitches } from "./store.ts";
 import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems, tomlTableHeaders } from "./toml-edit.ts";
@@ -408,6 +408,29 @@ function quarantineState(
 }
 
 const CODEX_CONFIG_MAX_BYTES = 1024 * 1024;
+
+// Codex cuts a longer description in its skill list.
+export const CODEX_DESCRIPTION_CHARS = 1024;
+
+export const CODEX_OMITS_DESCRIPTIONS = "names and locations only (Codex omits descriptions unless [features] omit_skill_descriptions = false in config.toml)";
+
+// Only the path length counts. Packdeck publishes every Codex plugin version as 0.0.0-h and twelve hex digits.
+const CODEX_PLUGIN_VERSION = "0.0.0-h000000000000";
+
+// Where Codex lists a profile's skill: in its own copy of the profile's plugin, not in the library. Every switch publishes
+// each profile, on or off; one not published yet is taken to share its copies with the other agents.
+export function codexPluginSkillFile(
+  homes: Pick<Homes, "codex">,
+  home: string,
+  profileName: string,
+  skillName: string,
+  sharedFolder: "skills" | "command-skills" = "skills",
+): string {
+  const slug = pluginSlug(profileName);
+  const skill = path.join(skillLinkName(skillName), "SKILL.md");
+  const scoped = fs.existsSync(path.join(home, "generated", "marketplace", "plugins", slug, "codex-skills", skill));
+  return path.join(homes.codex, "plugins", "cache", "packdeck", slug, CODEX_PLUGIN_VERSION, scoped ? "codex-skills" : sharedFolder, skill);
+}
 
 export interface CodexSkillDescriptionSetting {
   // Codex 0.176.0+ omits skill descriptions from the model's initial list by default, showing only names and
