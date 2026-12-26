@@ -175,9 +175,9 @@ test("bounded check: unreadable or invalid agent settings and installed_plugins.
   }
 });
 
-// Intent: linked agent settings files and linked plugins folders that cannot be read or lead outside allowed folders
-// also mark the scan incomplete and hold back false no-entry claims without changing any file on disk.
-test("bounded check: unreadable or outside linked settings and installed_plugins.json mark the scan incomplete and hold back false no-entry claims", {
+// Intent: linked Claude Code plugins/installed_plugins.json files and plugins/ folders that cannot be read or lead
+// outside allowed folders also mark the scan incomplete and hold back false no-entry claims without changing any file on disk.
+test("bounded check: unreadable or outside linked installed_plugins.json and plugins folders mark the scan incomplete and hold back false no-entry claims", {
   skip: readsEverything || passesThrough,
 }, (t) => {
   const root = scratchFolder(t, "packdeck-unread-linked-");
@@ -207,6 +207,7 @@ test("bounded check: unreadable or outside linked settings and installed_plugins
       write(path.join(homes.claude, "settings.json"), JSON.stringify(enabled ? { enabledPlugins: { "review-tools@team": true } } : {}));
 
       let reopen: (() => void) | undefined;
+      let toClose: string | undefined;
       if (layout.name === "plugins-dir-linked-outside") {
         const externalPlugins = path.join(outsideDir, `plugins-${enabled ? "enabled" : "empty"}`);
         write(path.join(externalPlugins, "installed_plugins.json"), validCatalog);
@@ -229,10 +230,12 @@ test("bounded check: unreadable or outside linked settings and installed_plugins
           write(externalTarget, validCatalog);
           fs.symlinkSync(externalTarget, installedLink);
         }
-        if (layout.name === "linked-closed-parent") reopen = denyRead(dotfiles);
-        if (layout.name === "linked-unreadable-target") reopen = denyRead(localTarget);
+        if (layout.name === "linked-closed-parent") toClose = dotfiles;
+        if (layout.name === "linked-unreadable-target") toClose = localTarget;
       }
 
+      const before = contents(home);
+      if (toClose) reopen = denyRead(toClose);
       const context = `Claude ${layout.name} (${enabled ? "enabled" : "empty"})`;
       try {
         const report = scanNativePlugins(homes, homes.packdeck);
@@ -250,6 +253,7 @@ test("bounded check: unreadable or outside linked settings and installed_plugins
       } finally {
         reopen?.();
       }
+      assert.deepEqual(contents(home), before, `${context}: files unchanged`);
     }
   }
 
@@ -261,11 +265,9 @@ test("bounded check: unreadable or outside linked settings and installed_plugins
     fs.mkdirSync(pluginsDir, { recursive: true });
     write(path.join(homes.claude, "settings.json"), JSON.stringify({ enabledPlugins: { "review-tools@team": true } }));
     const catalogFile = path.join(pluginsDir, "installed_plugins.json");
-    let reopenFile: (() => void) | undefined;
-    if (present) {
-      write(catalogFile, JSON.stringify({ version: 2, plugins: {} }));
-      reopenFile = denyRead(catalogFile);
-    }
+    if (present) write(catalogFile, JSON.stringify({ version: 2, plugins: {} }));
+    const before = contents(home);
+    const reopenFile = present ? denyRead(catalogFile) : undefined;
     fs.chmodSync(pluginsDir, 0o111);
     try {
       const report = scanNativePlugins(homes, homes.packdeck);
@@ -278,5 +280,6 @@ test("bounded check: unreadable or outside linked settings and installed_plugins
       fs.chmodSync(pluginsDir, 0o755);
       reopenFile?.();
     }
+    assert.deepEqual(contents(home), before, `Claude exec-only ${present ? "unreadable" : "absent"}: files unchanged`);
   }
 });
