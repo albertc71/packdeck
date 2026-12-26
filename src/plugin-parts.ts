@@ -1591,7 +1591,7 @@ const ANTIGRAVITY_EVENTS = new Set(["PreToolUse", "PostToolUse", "SessionStart",
 // Events Codex runs hooks on, as its hooks documentation lists them for command hooks.
 const CODEX_EVENTS = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
 
-function antigravityMatcher(matcher: string | undefined): string | null | undefined {
+export function antigravityMatcher(matcher: string | undefined): string | null | undefined {
   if (matcher === undefined || matcher === "" || matcher === "*") return matcher;
   const names = matcher.split("|");
   if (!names.every((item) => Object.hasOwn(ANTIGRAVITY_TOOLS, item))) return null;
