@@ -978,8 +978,7 @@ export function openEngine(options: EngineOptions) {
   // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
   // folder or one of its subagents' is closed, and say so for each folder they left out. The result a receipt keeps is
   // this one, so it names the folders too.
-  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome) => {
-    const { agents, subagents } = closedFolders();
+  const leavingClosed = <T,>(run: (closed: ClosedFolder[]) => T, name: (result: T, lines: string[]) => T, outcome = "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again.", subagentOutcome = outcome, { agents, subagents } = closedFolders()) => {
     const closed = [...agents, ...subagents];
     if (!closed.length) return run(closed);
     const lines = (folders: ClosedFolder[], said: string) => folders.map((folder) => `${couldNotOpen(folder)}, so ${said}${folder.record ? ` If it will not come back, move ${folder.record} elsewhere, and Packdeck goes on without it.` : ""}`);
@@ -987,8 +986,8 @@ export function openEngine(options: EngineOptions) {
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
-  // Switching a hook, subagent, command or tool server beside a folder that is gone or replaced. A closed one refuses by itself.
-  const besideLost = <T,>(run: () => T): T => leavingOut(foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record), run);
+  // A hook, subagent, command or tool server switch leaves out only a folder that is gone or replaced. A closed one refuses by itself.
+  const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named, undefined, undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record), subagents: [] });
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));

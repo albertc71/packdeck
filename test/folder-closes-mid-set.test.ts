@@ -170,22 +170,30 @@ for (const { name, how, refuse, folders = agents } of closes) {
 // Grok Build's two lists of plugins stand in the order they were first written.
 const sorted = (files: Map<string, string>) => new Map([...files].map(([file, text]) => [file, text.split("\n").sort().join("\n")]));
 
-// Until they are switched on again or restored, only Packdeck's own folder holds these.
-function switchOff({ engine, snapshot }: World) {
+type Switched = { effects: string[] };
+// One item of each kind, with the switch for it alone and the one for several at once.
+function itemsOf({ engine, snapshot }: World) {
   const { commands, hooks, mcpServers, subagents } = snapshot();
   const agent = subagents.find((item) => item.name === "reviewer")!;
   const command = commands.find((item) => item.name === "ship")!;
   const hook = hooks.find((item) => item.command === "npm run types")!;
   const server = mcpServers.find((item) => item.name === "tickets")!;
-  const switches: { folder: string; name: string; to: (enabled: boolean) => unknown }[] = [
-    { folder: ".claude", name: "code-review", to: (enabled) => engine.toggleInstalledSkill({ packId: "installed:claude", relativePath: "code-review", enabled }) },
-    { folder: ".claude", name: "reviewer", to: (enabled) => engine.toggleAgent(agent.id, enabled, "claude") },
-    { folder: ".claude", name: "ship", to: (enabled) => engine.toggleCommand(command.id, enabled) },
-    { folder: ".codex", name: "npm run types", to: (enabled) => engine.toggleHook(hook.id, enabled) },
-    { folder: ".gemini", name: "tickets", to: (enabled) => engine.toggleMcpServer(server.id, enabled) },
+  const skill = { packId: "installed:claude", relativePath: "code-review" };
+  const items: { folder: string; name: string; to(enabled: boolean): Switched; many(enabled: boolean): Switched }[] = [
+    { folder: ".claude", name: "code-review", to: (enabled) => engine.toggleInstalledSkill({ ...skill, enabled }), many: (enabled) => engine.toggleInstalledMany({ items: [skill], enabled }) },
+    { folder: ".claude", name: "reviewer", to: (enabled) => engine.toggleAgent(agent.id, enabled, "claude"), many: (enabled) => engine.toggleAgentsMany([{ id: agent.id, enabled, harness: "claude" }]) },
+    { folder: ".claude", name: "ship", to: (enabled) => engine.toggleCommand(command.id, enabled), many: (enabled) => engine.toggleCommandsMany([{ id: command.id, enabled }]) },
+    { folder: ".codex", name: "npm run types", to: (enabled) => engine.toggleHook(hook.id, enabled), many: (enabled) => engine.toggleHooksMany([{ id: hook.id, enabled }]) },
+    { folder: ".gemini", name: "tickets", to: (enabled) => engine.toggleMcpServer(server.id, enabled), many: (enabled) => engine.toggleMcpServersMany([{ id: server.id, enabled }]) },
   ];
-  for (const { to } of switches) to(false);
-  return switches;
+  return items;
+}
+
+// Until they are switched on again or restored, only Packdeck's own folder holds these.
+function switchOff(world: World) {
+  const items = itemsOf(world);
+  for (const { to } of items) to(false);
+  return items;
 }
 
 for (const [how, close] of Object.entries(ways)) test(`change sets, single switches and Restore go on for the other agents while the folder that stopped a set ${how}`, { skip }, (t) => {
@@ -233,6 +241,36 @@ for (const [how, close] of Object.entries(ways)) test(`change sets, single switc
       assert.deepEqual([agentFiles(world.home), owed(world)], [restored, []], folder);
     }
   }
+});
+
+// A finding of the review of this change: the result of taking a pack's hook back read as complete, although Grok Build's own
+// copy of the plugin still had the hook.
+for (const how of ["is gone", "is empty"]) test(`switching another agent's item or a pack's hook goes through beside a folder that ${how}, and says that folder was left out`, { skip }, (t) => {
+  const world = prepared(t, true);
+  const { home, engine } = world;
+  const items = itemsOf(world);
+  const hook = world.snapshot().hooks.find((item) => item.sourceKind === "library")!;
+  // Every copy of the hook but the pack's own, which agents do not load.
+  const copies = (...shut: string[]) => [...filesOf(home, ["team", ...shut])].filter(([, text]) => text.includes("git diff --stat")).map(([file]) => file);
+  assert.ok(copies().some((file) => inside(file, [".grok"])));
+  const { open } = closing(t, world, ".grok", ways[how], written(world, ".grok/plugins/pd-release"));
+  const saysSo = ({ effects }: Switched, what: string) => assert.equal(effects.filter((line) => line.includes(path.join(home, ".grok")) && line.includes(WAITING)).length, 1, `${what}: ${effects.join("\n")}`);
+  for (const { name, to, many } of items) {
+    for (const [at, change] of [to, many].entries()) {
+      for (const enabled of [false, true]) {
+        const before = filesOf(home);
+        saysSo(change(enabled), `${name} ${enabled ? "on" : "off"}${at ? " with others" : ""}`);
+        assert.notDeepEqual(filesOf(home), before, name);
+      }
+    }
+  }
+  saysSo(engine.toggleHook(hook.id, false), "the pack's hook");
+  assert.deepEqual(copies(".grok.away"), []);
+  open();
+  // What the line asks for.
+  engine.off("Daily");
+  engine.on("Daily");
+  assert.deepEqual([copies(), owed(world)], [[], []]);
 });
 
 test("two folders that close during one change set each get their files back once they open, in whichever order", { skip }, (t) => {
