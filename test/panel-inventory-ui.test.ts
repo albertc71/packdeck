@@ -783,3 +783,98 @@ test("Library keeps a readable system skill switch in By agent / pack", async (t
   assert.equal(control.disabled, false);
   assert.equal(control.getAttribute("aria-checked"), "true");
 });
+
+// Intent: when a folder inside ~/.claude/rules or ~/.cursor/rules is a link, the Instructions tab lists the rules it
+// leads to or names the folder and says why they were left out, and clears a closed-folder warning after reopen and Refresh.
+test("Instructions tab lists rules in linked subfolders, names excluded linked subfolders, and updates after reopen and Refresh", { skip: readsEverything }, async (t) => {
+  let reopenLocked: (() => void) | undefined;
+  let outsideDir = "";
+  const reopenAll = () => {
+    reopenLocked?.();
+    reopenLocked = undefined;
+  };
+  t.after(() => {
+    reopenAll();
+    if (outsideDir) fs.rmSync(outsideDir, { recursive: true, force: true });
+  });
+
+  try {
+    const { doc, nav, button } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          cursor: path.join(dir, "cursor"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        outsideDir = fs.mkdtempSync(path.join(path.dirname(dir), "packdeck-ui-rules-outside-"));
+        fs.writeFileSync(path.join(outsideDir, "secret.md"), "# Outside\n");
+
+        const sharedClaude = path.join(dir, "shared-claude-rules");
+        fs.mkdirSync(sharedClaude, { recursive: true });
+        fs.writeFileSync(path.join(sharedClaude, "security.md"), "---\ndescription: Shared Claude security\n---\nNever log secrets.\n");
+
+        const sharedCursor = path.join(dir, "shared-cursor-rules");
+        fs.mkdirSync(sharedCursor, { recursive: true });
+        fs.writeFileSync(path.join(sharedCursor, "style.mdc"), "---\ndescription: Shared Cursor style\nalwaysApply: true\n---\nUse tokens.\n");
+
+        const locked = path.join(dir, "locked-rules");
+        fs.mkdirSync(locked, { recursive: true });
+        fs.writeFileSync(path.join(locked, "private.md"), "# Private rule\n");
+
+        const claudeRules = path.join(homes.claude, "rules");
+        const cursorRules = path.join(homes.cursor, "rules");
+        fs.mkdirSync(claudeRules, { recursive: true });
+        fs.mkdirSync(cursorRules, { recursive: true });
+
+        const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+        fs.symlinkSync(sharedClaude, path.join(claudeRules, "shared"), dirLinkType);
+        fs.symlinkSync(path.join(dir, "missing-rules"), path.join(claudeRules, "retired"), dirLinkType);
+        fs.symlinkSync(locked, path.join(claudeRules, "locked"), dirLinkType);
+        fs.symlinkSync(claudeRules, path.join(claudeRules, "loop"), dirLinkType);
+        fs.symlinkSync(outsideDir, path.join(claudeRules, "outside"), dirLinkType);
+        fs.symlinkSync(sharedCursor, path.join(cursorRules, "shared"), dirLinkType);
+
+        reopenLocked = denyRead(locked);
+        return { homes };
+      },
+    );
+
+    nav("skills");
+    await waitForDom(doc, "Instructions tab", () => doc.querySelector('[data-focus-key="hub-tab:instructions"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:instructions"]')!.click();
+
+    await waitForDom(doc, "Linked subfolder rules rendered", () =>
+      Boolean(doc.querySelector('[data-instruction-file="rule:claude:shared/security.md"]'))
+      && Boolean(doc.querySelector('[data-instruction-file="rule:cursor:shared/style.mdc"]')),
+    );
+
+    const claudeRuleRow = doc.querySelector('[data-instruction-file="rule:claude:shared/security.md"]')!;
+    assert.match(claudeRuleRow.textContent ?? "", /Shared Claude security/);
+    const cursorRuleRow = doc.querySelector('[data-instruction-file="rule:cursor:shared/style.mdc"]')!;
+    assert.match(cursorRuleRow.textContent ?? "", /Shared Cursor style/);
+
+    const bannerText = doc.querySelector('[role="alert"]')?.textContent ?? "";
+    assert.match(bannerText, /Broken symlink for rules folder: ~\/claude\/rules\/retired/);
+    assert.match(bannerText, /Could not list rules folder: ~\/claude\/rules\/locked \((EACCES|EPERM)\)/);
+    assert.match(bannerText, /Skipped rules folder symlink loop: ~\/claude\/rules\/loop/);
+    assert.match(bannerText, /Skipped rules folder outside home directories: ~\/claude\/rules\/outside/);
+
+    reopenAll();
+    button("Refresh").click();
+
+    await waitForDom(doc, "Unlocked rule appears after Refresh", () =>
+      Boolean(doc.querySelector('[data-instruction-file="rule:claude:locked/private.md"]')),
+    );
+    const updatedBanner = doc.querySelector('[role="alert"]')?.textContent ?? "";
+    assert.equal(updatedBanner.includes("locked ("), false);
+  } finally {
+    reopenAll();
+  }
+});
