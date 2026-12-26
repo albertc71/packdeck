@@ -29,7 +29,6 @@ import {
   readGrokDisabledHookNames,
   homeWrittenOut,
   localScriptPlace,
-  resolveLocalScriptBytes,
   resolveLocalScriptBytesFromTokens,
   sameContent,
   splitShellWords,
@@ -337,6 +336,10 @@ function makeStableInlineId(
   return candidate;
 }
 
+// listed is the hook's own list of words, for one written with separate arguments. Its command has them joined, so where a
+// path holds a space the joined text names another file, which is never read. sha256 then follows the script the list
+// names, while idHash, which the hook's id is built from, leaves the script out: that is the id such a hook has always had
+// with no file at the shorter path, and saved tags and CLI references hold it.
 function buildHookIdentity(
   event: string,
   matcher: string,
@@ -344,20 +347,16 @@ function buildHookIdentity(
   command: string | undefined,
   url: string | undefined,
   baseDir: string,
-): { sha256: string; argv?: string[] } {
+  listed: readonly string[] | undefined,
+): { sha256: string; idHash: string; argv?: string[] } {
   const target = command ?? url ?? "";
-  const script = kind === "command" && target ? resolveLocalScriptBytes(target, baseDir) : null;
-  const identity = canonicalHookIdentity(
-    event,
-    matcher,
-    kind,
-    target,
-    null,
-    script?.bytes ?? null,
-    script?.args ?? "",
-  );
+  const joined = kind === "command" ? splitShellWords(target.trim()) : [];
+  const cut = kind === "command" && listed !== undefined && localScriptPlace(joined, baseDir)?.file !== localScriptPlace(listed, baseDir)?.file;
+  const script = resolveLocalScriptBytesFromTokens(cut ? listed : joined, baseDir);
+  const hashOf = (read: typeof script) => canonicalHookIdentity(event, matcher, kind, target, null, read?.bytes ?? null, read?.args ?? "").sha256;
+  const sha256 = hashOf(script);
   const argv = command ? splitShellWords(command) : undefined;
-  return { sha256: identity.sha256, ...(argv && argv.length > 0 ? { argv } : {}) };
+  return { sha256, idHash: cut ? hashOf(null) : sha256, ...(argv && argv.length > 0 ? { argv } : {}) };
 }
 
 // Read from the pack's own words, since the installed command names a folder only a written plugin has. The root goes
@@ -968,13 +967,13 @@ function scanStandardJsonHookFile(
         const unsupportedConditions = opts.rootId === "claude"
           ? [...collectGroupHookConditions(group, flatEntry), ...collectHandlerHookConditions(rec, flatEntry, false)]
           : [];
-        const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir);
+        const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir, details.explicitArgv ? details.argv : undefined);
         const grokHookName = opts.grokSource
           ? `${opts.grokSource}:${rawEvent}[${groupIndex}].hooks[${hookIndex}]`
           : undefined;
         const id = grokHookName
           ? `grok:${grokHookName}`
-          : makeStableInlineId(opts.rootId, relPath, rawEvent, identity.sha256.slice(0, 8), opts.seenIds, opts.reservedIds);
+          : makeStableInlineId(opts.rootId, relPath, rawEvent, identity.idHash.slice(0, 8), opts.seenIds, opts.reservedIds);
         const name = `${normEvent}:${matcher || "*"}:${(details.command ?? details.url ?? "").trim()}`;
         const states: HarnessEntityState[] = opts.harnesses.map((harness) => {
           if (harness === "grok" && grokHookName) {
@@ -1126,12 +1125,12 @@ function scanAntigravityHooksJson(
             records.inSettings.push({ ...details, sourceFile: filePath });
             continue;
           }
-          const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir);
+          const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir, details.explicitArgv ? details.argv : undefined);
           const id = makeStableInlineId(
             "antigravity",
             groupName,
             rawEvent,
-            identity.sha256.slice(0, 8),
+            identity.idHash.slice(0, 8),
             seenIds,
           );
           const name = `${groupName} (${normEvent}:${matcher || "*"})`;
@@ -1214,11 +1213,12 @@ function scanTomlHookFile(
     const fullCommand = item.command && item.args && item.args.length > 0
       ? [item.command, ...item.args].join(" ")
       : item.command;
+    const listed = item.command && item.args ? [item.command, ...item.args] : undefined;
     if (!Array.isArray(opts.records)) {
-      opts.records.inSettings.push({ kind, command: fullCommand, ...(item.command && item.args ? { argv: [item.command, ...item.args], explicitArgv: true } : {}), sourceFile: filePath });
+      opts.records.inSettings.push({ kind, command: fullCommand, ...(listed ? { argv: listed, explicitArgv: true } : {}), sourceFile: filePath });
       continue;
     }
-    const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir);
+    const identity = buildHookIdentity(item.event, item.matcher, kind, fullCommand, item.url, baseDir, listed);
     const normEvent = displayHookEvent(item.event);
     const grokHookName = opts.grokSource
       ? `${opts.grokSource}:${item.event}[${item.groupIndex}].hooks[${item.hookIndex}]`
@@ -1227,7 +1227,7 @@ function scanTomlHookFile(
     const reason = opts.policyReason ?? (item.enforced ? "Enforced by policy configuration; cannot be disabled" : undefined);
     const id = grokHookName
       ? `grok:${grokHookName}`
-      : makeStableInlineId(opts.rootId, relPath, item.event, identity.sha256.slice(0, 8), opts.seenIds, opts.reservedIds);
+      : makeStableInlineId(opts.rootId, relPath, item.event, identity.idHash.slice(0, 8), opts.seenIds, opts.reservedIds);
     const name = `${normEvent}:${item.matcher || "*"}:${(fullCommand ?? item.url ?? "").trim()}`;
 
     let state: HarnessEntityState;
@@ -1280,7 +1280,7 @@ function scanTomlHookFile(
       rawEvent: item.event,
       matcher: item.matcher,
       ...(fullCommand !== undefined ? { command: fullCommand } : {}),
-      ...(item.command && item.args ? { argv: [item.command, ...item.args], explicitArgv: true } : identity.argv ? { argv: identity.argv } : {}),
+      ...(listed ? { argv: listed, explicitArgv: true } : identity.argv ? { argv: identity.argv } : {}),
       ...(item.url !== undefined ? { url: item.url, host: parseHost(item.url) } : {}),
       ...(item.timeout !== undefined ? { timeout: item.timeout } : {}),
       ...(item.failClosed !== undefined ? { failClosed: item.failClosed } : {}),
@@ -1756,6 +1756,7 @@ function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): 
       entry.hookSnapshot.command,
       entry.hookSnapshot.url,
       path.dirname(entry.sourceFile),
+      entry.hookSnapshot.explicitArgv ? entry.hookSnapshot.argv : undefined,
     );
     const harnesses: HarnessId[] = entry.harnesses?.length ? [...entry.harnesses] : [entry.harness];
     const unsupportedConditions = entry.rootId === "claude" && entry.format === "json"
@@ -1938,11 +1939,10 @@ export function hookReads(homes: Homes, home: string): { scripts: string[]; mark
   const roots = shownSourceRoots(homes, home);
   for (const hook of [...found.inSettings, ...takenOut]) {
     if (hook.kind !== "command" || hook.command === undefined) continue;
-    // The hook list and the lookup of overlaps each split the same command in their own way.
-    const ways = [
+    // The hook list and the lookup of overlaps each split a one-line command in their own way.
+    const ways = hook.explicitArgv && hook.argv ? [hook.argv] : [
       splitShellWords(hook.command.trim()),
       ...[null, hookHome.everywhere, hookHome.claude(hook.shell)].map((reader) => splitShellWords(homeWrittenOut(hook.command!, reader, blanks), blanks)),
-      ...(hook.explicitArgv && hook.argv ? [hook.argv] : []),
     ];
     for (const words of ways) {
       const script = localScriptPlace(words, path.dirname(hook.sourceFile));
