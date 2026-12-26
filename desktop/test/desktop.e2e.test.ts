@@ -4552,16 +4552,17 @@ test("the window shows a build Send's reply as it is written, holds the reader's
   await shot(page, "live-build-history");
 });
 
-// A long hook command left only a few pixels for its explanation on Home. Shadowed names use the same layout.
-journey("Home gives duplicate and shadowed explanations room below long names", { timeout: 90_000 + QUIT_ROOM_MS }, async (t) => {
+// A long hook command left only a few pixels for its explanation on Home. Shadowed items and Grok plugin names use the same layout.
+journey("Home gives duplicate, shadowed and plugin explanations room below long names", { timeout: 90_000 + QUIT_ROOM_MS }, async (t) => {
   const root = scratchRoot(t);
   const env = scratch(root);
   const command = "node ~/.local/share/engineering/automation/release/hooks/checkProductionDeploymentPermissions.mjs";
-  const settings = JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] } });
-  const hooks = path.join(env.PACKDECK_GROK_HOME!, "hooks");
-  fs.mkdirSync(hooks);
-  fs.writeFileSync(path.join(hooks, "guard.json"), settings);
-  fs.writeFileSync(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), settings);
+  const hooks = { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command }] }] };
+  const enabledPlugins = { "pd-production-release-review@packdeck": true };
+  const folder = path.join(env.PACKDECK_GROK_HOME!, "hooks");
+  fs.mkdirSync(folder);
+  fs.writeFileSync(path.join(folder, "guard.json"), JSON.stringify({ hooks }));
+  fs.writeFileSync(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), JSON.stringify({ hooks, enabledPlugins }));
   const skill = "production-release-readiness-checklist-for-database-migrations";
   writeSkill(env.PACKDECK_PI_SKILLS!, skill, "Review database changes before release.");
   writeSkill(env.PACKDECK_AGENTS_SKILLS!, skill, "Check that migrations can be rolled back.");
@@ -4575,7 +4576,7 @@ journey("Home gives duplicate and shadowed explanations room below long names", 
     await page.setViewportSize({ width, height: 760 });
     await settled(page);
     const available = await details.evaluate(el => el.clientWidth);
-    for (const reason of [/is active in both/, /shadows .* for skill/]) {
+    for (const reason of [/is active in both/, /shadows .* for skill/, /Claude plugin slug/]) {
       const explanation = await details.getByText(reason).boundingBox();
       assert.ok(explanation && explanation.width > available / 2, `${reason} gets most of the row at ${width}px, not a narrow column`);
     }
