@@ -478,7 +478,8 @@ function skillRow(
       duplicateStatus: duplicate,
       drifted: isDrifted,
       driftDetail: isDrifted ? driftEntry!.detail : undefined,
-      inLibrary: !item.installed,
+      // An agent that kept a skill loads it whether or not a profile that is on uses it.
+      inLibrary: !item.installed && !item.kept.includes(s.harness),
       activeInProfile,
       quarantined: item.quarantined && s.status === "quarantined",
     })

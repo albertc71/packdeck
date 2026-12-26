@@ -8,14 +8,13 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { createSnapshotHolder } from "../src/snapshot-parts.ts";
 import { installStandIns } from "./agent-env.ts";
-import { chooseMenu, confirmButton, confirmProfileImpact, fixtures, itemPanel, openItem, openPart, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
+import { chooseFilter, chooseMenu, confirmButton, confirmProfileImpact, fixtures, itemPanel, openItem, openPart, openProfile, panelWindow, profileSwitch, reloadSteps, setup, tick, waitForDom, type Answer } from "./panel-setup.ts";
 
 const DESKTOP = agentName("cursor");
 
 // The approved plan for a calmer app gives the intent of every test here: its new Home, its two-press first minute, and
 // its list of where each feature goes.
 
-installStandIns("echo");
 installStandIns("echo");
 
 function tree(dir: string): Record<string, string> {
@@ -427,6 +426,31 @@ test("a library skill switched off names the agent whose own installed plugin st
   // Claude Code goes by skill name, so the switch also names the other pack's copy, which Claude Code has as much.
   assert.match(doc.querySelector(`[data-skill-key="${other.id}:plan-first"]`)!.textContent!, /Claude kept on/);
   const why = "Kept on: Claude's own plugin handbook@acme gives plan-first, and Packdeck switches an installed plugin only as a whole";
+  // The bug: the Library's filters and Who has what went by the row's switch, so for Claude Code neither listed the skill as on.
+  for (const [agent, on] of [["claude", true], ["codex", false]] as const) {
+    await chooseFilter(doc, "Filter by agent", agent);
+    await chooseMenu(doc, "View", "Only what is on");
+    assert.equal(Boolean(card()), on, `Only what is on, for ${agent}`);
+    await chooseMenu(doc, "View", "Only what is on");
+    await chooseFilter(doc, "Filter by status", "on");
+    assert.equal(Boolean(card()), on, `Status On, for ${agent}`);
+    await chooseFilter(doc, "Filter by status", "off");
+    assert.equal(Boolean(card()), !on, `Status Off, for ${agent}`);
+    await chooseFilter(doc, "Filter by status", "all");
+  }
+  await chooseFilter(doc, "Filter by agent", "all");
+  await chooseMenu(doc, "View", "Only what is on");
+  assert.ok(card(), "Only what is on, for every agent together");
+  await chooseMenu(doc, "View", "Only what is on");
+  await chooseMenu(doc, "View", "Who has what");
+  const cell = (agent: string) => doc.querySelector(`[data-matrix-cell="${added.id}:skills/plan-first::${agent}"]`);
+  await waitForDom(doc, "the skill in Who has what", () => cell("claude"));
+  await chooseFilter(doc, "Filter by state", "on");
+  assert.equal(cell("claude")?.textContent, "On");
+  assert.ok(cell("claude")!.querySelector("[aria-label]")!.getAttribute("aria-label")!.includes(why), "Claude Code's cell says why it keeps it");
+  assert.equal(cell("codex")!.textContent, "Off");
+  await chooseMenu(doc, "View", "List");
+  await waitForDom(doc, "the list again", card);
   const panel = await openItem(doc, card());
   assert.ok(panel.textContent!.includes(`Still on in Claude${why}.`), "the panel opens with who still has it, and why");
   await openPart(doc, "agents");
