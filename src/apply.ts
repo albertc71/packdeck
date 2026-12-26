@@ -7079,6 +7079,15 @@ export function editGrokDisabledHook(
   });
 }
 
+export function checkGrokSubagentToggle(agentName: string, text?: string): void {
+  if (!agentName || /[\r\n]/.test(agentName)) {
+    throw new PackdeckError(`invalid Grok subagent name: ${agentName}`);
+  }
+  if (text && hasDottedTableConflict(text, ["subagents", "toggle"])) {
+    throw new PackdeckError(`${GROK_NAME} config.toml defines [subagents.toggle] in a form Packdeck cannot safely edit; edit config.toml manually`);
+  }
+}
+
 // Native Grok Build subagent toggle: edits [subagents.toggle] in ~/.grok/config.toml, refusing dotted
 // or inline-table conflicts and journaling every edit for packdeck restore.
 export function editGrokSubagentToggle(
@@ -7087,17 +7096,13 @@ export function editGrokSubagentToggle(
   agentName: string,
   enabled: boolean,
 ): { changed: boolean; effects: string[] } {
-  if (!agentName || /[\r\n]/.test(agentName)) {
-    throw new PackdeckError(`invalid Grok subagent name: ${agentName}`);
-  }
+  checkGrokSubagentToggle(agentName);
   const file = grokConfigFile(options);
   return settingsTransaction(home, options, (writeOptions) => {
     const state = loadState(home);
     let changed = false;
     editOwned(home, state, file, writeOptions, (text, resolved) => {
-      if (hasDottedTableConflict(text, ["subagents", "toggle"])) {
-        throw new PackdeckError(`${GROK_NAME} config.toml defines [subagents.toggle] in a form Packdeck cannot safely edit; edit config.toml manually`);
-      }
+      checkGrokSubagentToggle(agentName, text);
       const header = "[subagents.toggle]";
       const section = "subagents.toggle";
       const pointer = `toml-keyu:${header}/${encodeURIComponent(agentName)}`;
