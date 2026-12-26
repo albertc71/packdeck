@@ -1444,6 +1444,125 @@ journey("a hook or command folder the app cannot open is named on every tab whil
   }
 });
 
+// Intent: a report that closing a folder inside a third-party plugin, such as commands, agents, skills or hooks,
+// left the Third-party plugins tab showing fewer parts without a word. The tab must name each closed folder with the
+// reason while keeping readable parts shown, and clear the warning once the folder opens again.
+journey("a closed folder inside a third-party plugin is named on the Third-party plugins tab while readable parts stay shown, and clears on Refresh", {
+  skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
+}, async (t) => {
+  const root = scratchRoot(t);
+  const env = scratch(root);
+  const reviewRoot = path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "cache", "tools", "review-tools", "1.0.0");
+  const onlyRoot = path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "cache", "tools", "only-skills", "0.5.0");
+  const write = (file: string, text: string) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text, "utf8");
+  };
+  write(path.join(reviewRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "review-tools", version: "1.0.0", description: "Checks changes" }));
+  write(path.join(reviewRoot, "skills", "tidy", "SKILL.md"), "---\nname: tidy\n---\n");
+  write(path.join(reviewRoot, "agents", "reader.md"), "# Reader\n");
+  write(path.join(reviewRoot, "commands", "check.md"), "# Check\n");
+  write(path.join(reviewRoot, "hooks", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command: "npm run lint" }] }] } }));
+  write(path.join(onlyRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "only-skills", version: "0.5.0" }));
+  write(path.join(onlyRoot, "skills", "notes", "SKILL.md"), "---\nname: notes\n---\n");
+  write(path.join(env.PACKDECK_CLAUDE_HOME!, "plugins", "installed_plugins.json"), JSON.stringify({
+    version: 2,
+    plugins: {
+      "review-tools@tools": [{ scope: "user", installPath: reviewRoot, version: "1.0.0" }],
+      "only-skills@tools": [{ scope: "user", installPath: onlyRoot, version: "0.5.0" }],
+    },
+  }));
+  write(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), JSON.stringify({
+    enabledPlugins: { "review-tools@tools": true, "only-skills@tools": true },
+  }));
+  // The scratch settings name plugins that have no folder. Each carries a warning, which would join the tab's count.
+  write(path.join(env.PACKDECK_CODEX_HOME!, "config.toml"), "");
+  write(path.join(env.PACKDECK_GEMINI_HOME!, "config.json"), "{}");
+
+  const commandsDir = path.join(reviewRoot, "commands");
+  const agentsDir = path.join(reviewRoot, "agents");
+  const onlySkillsDir = path.join(onlyRoot, "skills");
+  // Restored before the scratch folder's cleanup runs, because cleanup cannot remove a closed folder.
+  const reopens: Array<() => void> = [];
+  const close = (dir: string, perm?: number) => {
+    if (perm === undefined) {
+      reopens.unshift(denyRead(dir));
+    } else {
+      const { mode } = fs.statSync(dir);
+      fs.chmodSync(dir, perm);
+      reopens.unshift(() => fs.chmodSync(dir, mode));
+    }
+  };
+  const reopenAll = () => {
+    while (reopens.length) reopens.shift()!();
+  };
+
+  close(commandsDir);
+  try {
+    const { page } = await launch(root, env);
+    assert.equal((await page.locator("#messages").innerText()).trim(), "", "opening shows no error");
+    await tab(page, "Installed");
+    await hubTab(page, "native-plugins").click();
+    const reviewCard = page.locator('[data-native-plugin="claude:review-tools@tools"]');
+    const onlyCard = page.locator('[data-native-plugin="claude:only-skills@tools"]');
+    await reviewCard.waitFor();
+    const refreshPlugins = async () => {
+      await click(page, "Refresh");
+      await settled(page);
+      await page.evaluate(() => (window as unknown as { packdeckRequest: (name: string) => Promise<unknown> }).packdeckRequest("packdeck.nativePlugins.list"));
+      await settled(page);
+    };
+
+    const reviewText1 = await reviewCard.innerText();
+    assert.match(reviewText1, /Could not open commands\/ \(permission denied, EACCES\)/);
+    assert.match(reviewText1, /1 skill/);
+    assert.match(reviewText1, /1 hook/);
+    assert.match(reviewText1, /1 agent/);
+    assert.match(await page.locator("#content").innerText(), /\b1 warning\b/);
+    await reviewCard.locator("details summary").first().click();
+    assert.ok((await reviewCard.locator("details").innerText()).includes(commandsDir), "Details names the full commands path");
+    await reviewCard.locator("details summary").first().click();
+    await shot(page, "closed-plugin-commands-folder");
+
+    // 0o444 on agents/ must name agents/ (not a bogus symlink outside plugin root), and closing only-skills/skills/ must omit "No contributed parts detected."
+    reopenAll();
+    close(agentsDir, 0o444);
+    close(onlySkillsDir);
+    await refreshPlugins();
+    const reviewText2 = await reviewCard.innerText();
+    assert.match(reviewText2, /Could not open agents\/ \(permission denied, EACCES\)/);
+    assert.doesNotMatch(reviewText2, /symlink outside/i);
+    assert.match(reviewText2, /1 command/);
+    const onlyText2 = await onlyCard.innerText();
+    assert.match(onlyText2, /Could not open skills\/ \(permission denied, EACCES\)/);
+    assert.doesNotMatch(onlyText2, /No contributed parts detected\./);
+    assert.match(await page.locator("#content").innerText(), /\b2 warnings\b/);
+    await shot(page, "closed-plugin-agents-0444-and-skills");
+
+    // Closing the plugin root together with commands/ inside it names only the plugin folder.
+    reopenAll();
+    close(commandsDir);
+    close(reviewRoot);
+    await refreshPlugins();
+    const reviewText3 = await reviewCard.innerText();
+    assert.match(reviewText3, /Could not open plugin folder \(permission denied, EACCES\)/);
+    assert.doesNotMatch(reviewText3, /commands\//);
+    assert.doesNotMatch(reviewText3, /No contributed parts detected\./);
+
+    reopenAll();
+    await refreshPlugins();
+    const reviewText4 = await reviewCard.innerText();
+    assert.doesNotMatch(reviewText4, /Could not open/);
+    assert.match(reviewText4, /1 skill/);
+    assert.match(reviewText4, /1 hook/);
+    assert.match(reviewText4, /1 agent/);
+    assert.match(reviewText4, /1 command/);
+    assert.match(await onlyCard.innerText(), /1 skill/);
+  } finally {
+    reopenAll();
+  }
+});
+
 // The approved plan's limits for a calm window, read from what the person can see in it.
 const calm = (page: Page) => page.evaluate(() => {
   const seen = (box: DOMRect) => box.width > 1 && box.height > 1 && box.bottom > 0 && box.top < innerHeight;

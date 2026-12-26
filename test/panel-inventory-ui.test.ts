@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { setup, waitForDom } from "./panel-setup.ts";
+import { denyRead, readsEverything } from "./deny-read.ts";
 import { agentName } from "../src/harness-registry.ts";
 
 test("Third-party plugins and Instructions tabs render read-only data, drift diffs, and palette links", async (t) => {
@@ -131,4 +132,107 @@ test("Third-party plugins tab shows clear empty state when only Packdeck-generat
   assert.ok(revealBtn, "Expected button to show Packdeck-generated plugins");
   revealBtn.click();
   await waitForDom(doc, "Revealed Packdeck-generated card", () => doc.querySelector('[data-native-plugin="claude:pd-only@packdeck"]'));
+});
+
+// Intent: when a folder inside a third-party plugin cannot be opened, the Third-party plugins tab names that folder
+// with the reason, keeps other parts visible, omits the misleading "No contributed parts detected." when all parts
+// are behind closed folders, lists full paths in Details, and clears the warning after Refresh.
+test("Third-party plugins tab names closed plugin folders and clears warnings after reopen and Refresh", { skip: readsEverything }, async (t) => {
+  let commandsDir = "";
+  let onlySkillsDir = "";
+  let reopenCommands: (() => void) | undefined;
+  let reopenOnlySkills: (() => void) | undefined;
+  const reopenAll = () => {
+    reopenCommands?.();
+    reopenCommands = undefined;
+    reopenOnlySkills?.();
+    reopenOnlySkills = undefined;
+  };
+  t.after(reopenAll);
+
+  try {
+    const { doc, nav, button } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        const reviewRoot = path.join(homes.claude, "plugins", "cache", "tools", "review-tools", "1.0.0");
+        fs.mkdirSync(path.join(reviewRoot, ".claude-plugin"), { recursive: true });
+        fs.writeFileSync(path.join(reviewRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "review-tools", version: "1.0.0" }));
+        fs.mkdirSync(path.join(reviewRoot, "skills", "tidy"), { recursive: true });
+        fs.writeFileSync(path.join(reviewRoot, "skills", "tidy", "SKILL.md"), "---\nname: tidy\n---\n");
+        commandsDir = path.join(reviewRoot, "commands");
+        fs.mkdirSync(commandsDir, { recursive: true });
+        fs.writeFileSync(path.join(commandsDir, "check.md"), "# Check\n");
+
+        const onlyRoot = path.join(homes.claude, "plugins", "cache", "tools", "only-skills", "0.5.0");
+        fs.mkdirSync(path.join(onlyRoot, ".claude-plugin"), { recursive: true });
+        fs.writeFileSync(path.join(onlyRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "only-skills", version: "0.5.0" }));
+        onlySkillsDir = path.join(onlyRoot, "skills");
+        fs.mkdirSync(path.join(onlySkillsDir, "notes"), { recursive: true });
+        fs.writeFileSync(path.join(onlySkillsDir, "notes", "SKILL.md"), "---\nname: notes\n---\n");
+
+        fs.mkdirSync(path.join(homes.claude, "plugins"), { recursive: true });
+        fs.writeFileSync(
+          path.join(homes.claude, "plugins", "installed_plugins.json"),
+          JSON.stringify({
+            version: 2,
+            plugins: {
+              "review-tools@tools": [{ scope: "user", installPath: reviewRoot, version: "1.0.0" }],
+              "only-skills@tools": [{ scope: "user", installPath: onlyRoot, version: "0.5.0" }],
+            },
+          }),
+        );
+        fs.writeFileSync(
+          path.join(homes.claude, "settings.json"),
+          JSON.stringify({ enabledPlugins: { "review-tools@tools": true, "only-skills@tools": true } }),
+        );
+        fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+        fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+
+        reopenCommands = denyRead(commandsDir);
+        reopenOnlySkills = denyRead(onlySkillsDir);
+        return { homes };
+      },
+    );
+
+    nav("skills");
+    await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+
+    await waitForDom(doc, "review-tools warning rendered", () =>
+      doc.querySelector('[data-native-plugin="claude:review-tools@tools"]')?.textContent?.includes("commands/"),
+    );
+    const reviewCard = doc.querySelector('[data-native-plugin="claude:review-tools@tools"]')!;
+    const reviewText = reviewCard.textContent ?? "";
+    assert.match(reviewText, /1 skill/);
+    assert.match(reviewText, /Could not open commands\/ \(permission denied, (EACCES|EPERM)\)/);
+    assert.ok(reviewText.includes(commandsDir), "Details includes full path to unopened commands folder");
+
+    const onlyCard = doc.querySelector('[data-native-plugin="claude:only-skills@tools"]')!;
+    const onlyText = onlyCard.textContent ?? "";
+    assert.match(onlyText, /Could not open skills\/ \(permission denied, (EACCES|EPERM)\)/);
+    assert.equal(onlyText.includes("No contributed parts detected."), false, "must not say No contributed parts detected when folders are unopened");
+    assert.match(doc.body.textContent ?? "", /2 warnings/);
+
+    reopenAll();
+    button("Refresh").click();
+
+    await waitForDom(doc, "warnings clear after reopen and Refresh", () => {
+      const rev = doc.querySelector('[data-native-plugin="claude:review-tools@tools"]')?.textContent ?? "";
+      const only = doc.querySelector('[data-native-plugin="claude:only-skills@tools"]')?.textContent ?? "";
+      return rev.includes("1 command") && !rev.includes("Could not open") && only.includes("1 skill") && !only.includes("Could not open");
+    });
+  } finally {
+    reopenAll();
+  }
 });
