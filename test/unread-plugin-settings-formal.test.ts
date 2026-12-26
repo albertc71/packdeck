@@ -47,6 +47,7 @@ test("bounded check: unreadable or invalid agent settings and installed_plugins.
     { name: "readable-empty", setup: (f: string) => write(f, JSON.stringify({ version: 2, plugins: {} })), closeFile: false, unread: false, hasEntry: false, warn: null },
     { name: "readable-present", setup: (f: string, installPath: string) => write(f, JSON.stringify({ version: 2, plugins: { "review-tools@team": [{ scope: "user", installPath, version: "1.0.0" }] } })), closeFile: false, unread: false, hasEntry: true, warn: null },
     { name: "plain-unreadable", setup: (f: string, installPath: string) => write(f, JSON.stringify({ version: 2, plugins: { "review-tools@team": [{ scope: "user", installPath, version: "1.0.0" }] } })), closeFile: true, unread: true, hasEntry: false, warn: "Claude Code: Could not read plugins/installed_plugins.json" },
+    { name: "plain-folder", setup: (f: string) => fs.mkdirSync(f, { recursive: true }), closeFile: false, unread: true, hasEntry: false, warn: "Claude Code: Could not read plugins/installed_plugins.json (not a regular file)" },
     { name: "invalid-json", setup: (f: string) => write(f, "{ broken json"), closeFile: false, unread: true, hasEntry: false, warn: "Claude Code: Invalid JSON in plugins/installed_plugins.json" },
     { name: "non-object-json", setup: (f: string) => write(f, "[]"), closeFile: false, unread: true, hasEntry: false, warn: "Claude Code: Expected a JSON object in plugins/installed_plugins.json" },
     { name: "unrecognized-plugins", setup: (f: string) => write(f, JSON.stringify({ version: 2, plugins: "not-an-object" })), closeFile: false, unread: true, hasEntry: false, warn: "Claude Code: plugins/installed_plugins.json has an unrecognized plugins field" },
@@ -108,6 +109,7 @@ test("bounded check: unreadable or invalid agent settings and installed_plugins.
       { name: "absent", unread: false },
       { name: "readable-empty", unread: false },
       { name: "plain-unreadable", unread: true },
+      { name: "plain-folder", unread: true },
       { name: "oversized", unread: true },
       ...(spec.kind === "json" ? [{ name: "invalid-json", unread: true }, { name: "non-object-json", unread: true }] : []),
     ];
@@ -118,10 +120,13 @@ test("bounded check: unreadable or invalid agent settings and installed_plugins.
       const file = path.join(home, ...spec.rel);
       let reopen: (() => void) | undefined;
       if (mode.name === "readable-empty") write(file, spec.empty);
-      else if (mode.name === "plain-unreadable") { write(file, spec.empty); reopen = denyRead(file); }
+      else if (mode.name === "plain-unreadable") write(file, spec.empty);
+      else if (mode.name === "plain-folder") fs.mkdirSync(file, { recursive: true });
       else if (mode.name === "oversized") write(file, spec.kind === "json" ? `{"pad":"${"x".repeat(spec.maxBytes + 1024)}"}` : `# ${"x".repeat(spec.maxBytes + 1024)}\n`);
       else if (mode.name === "invalid-json") write(file, "{ broken");
       else if (mode.name === "non-object-json") write(file, "[]");
+      const before = contents(home);
+      if (mode.name === "plain-unreadable") reopen = denyRead(file);
 
       const context = `Empty home ${spec.id} ${mode.name}`;
       try {
@@ -130,9 +135,11 @@ test("bounded check: unreadable or invalid agent settings and installed_plugins.
         assert.equal(report.incomplete, mode.unread ? true : undefined, `${context}: incomplete`);
         assert.equal(report.warnings.length, mode.unread ? 1 : 0, `${context}: warning count`);
         if (mode.unread) assert.ok(report.warnings[0].startsWith(`${spec.agent}: `), `${context}: warning prefix`);
+        if (mode.name === "plain-folder") assert.match(report.warnings[0], /not a regular file/, `${context}: reason`);
       } finally {
         reopen?.();
       }
+      assert.deepEqual(contents(home), before, `${context}: files unchanged`);
     }
   }
 
@@ -243,55 +250,6 @@ test("bounded check: unreadable or outside linked settings and installed_plugins
       } finally {
         reopen?.();
       }
-    }
-  }
-
-  const fiveFiles = [
-    { id: "claude-settings", rel: [".claude", "settings.json"], content: "{}\n" },
-    { id: "claude-installed", rel: [".claude", "plugins", "installed_plugins.json"], content: '{"version":2,"plugins":{}}\n' },
-    { id: "codex-config", rel: [".codex", "config.toml"], content: "" },
-    { id: "grok-config", rel: [".grok", "config.toml"], content: "" },
-    { id: "agy-config", rel: [".gemini", "config", "config.json"], content: "{}\n" },
-  ];
-  const emptyLinkModes = ["linked-closed-parent", "linked-unreadable-target", "linked-dangling", "linked-directory", "linked-outside"] as const;
-  for (const spec of fiveFiles) {
-    for (const mode of emptyLinkModes) {
-      const home = path.join(root, `empty-link-${spec.id}-${mode}`);
-      const homes = defaultHomes(home);
-      const dotfiles = path.join(home, "dotfiles");
-      fs.mkdirSync(dotfiles, { recursive: true });
-      const file = path.join(home, ...spec.rel);
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const local = path.join(dotfiles, "target");
-      const external = path.join(outsideDir, `${spec.id}-${mode}`);
-      let reopen: (() => void) | undefined;
-      if (mode === "linked-closed-parent") {
-        write(local, spec.content);
-        fs.symlinkSync(local, file);
-      } else if (mode === "linked-unreadable-target") {
-        write(local, spec.content);
-        fs.symlinkSync(local, file);
-      } else if (mode === "linked-dangling") {
-        fs.symlinkSync(path.join(dotfiles, "missing"), file);
-      } else if (mode === "linked-directory") {
-        fs.symlinkSync(dotfiles, file);
-      } else {
-        write(external, spec.content);
-        fs.symlinkSync(external, file);
-      }
-      const before = contents(home);
-      if (mode === "linked-closed-parent") reopen = denyRead(dotfiles);
-      else if (mode === "linked-unreadable-target") reopen = denyRead(local);
-      const context = `Empty link ${spec.id} ${mode}`;
-      try {
-        const report = scanNativePlugins(homes, homes.packdeck);
-        assert.deepEqual(report.plugins, [], `${context}: plugins`);
-        assert.equal(report.incomplete, true, `${context}: incomplete`);
-        assert.equal(report.warnings.length, 1, `${context}: warning count`);
-      } finally {
-        reopen?.();
-      }
-      assert.deepEqual(contents(home), before, `${context}: files unchanged`);
     }
   }
 

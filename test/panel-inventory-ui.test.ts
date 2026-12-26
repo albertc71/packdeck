@@ -285,7 +285,7 @@ test("Third-party plugins tab holds back false absence claims when installed_plu
       doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
       await waitForDom(doc, "review-tools card", () => doc.querySelector('[data-native-plugin="claude:review-tools@team"]'));
       const bodyText = doc.body.textContent ?? "";
-      assert.match(bodyText, /Plugin list may be incomplete/);
+      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
       assert.match(bodyText, /Could not read plugins\/installed_plugins\.json/);
       const cardText = doc.querySelector('[data-native-plugin="claude:review-tools@team"]')!.textContent ?? "";
       assert.equal(cardText.includes("without an installed_plugins.json entry"), false);
@@ -332,7 +332,7 @@ test("Third-party plugins tab holds back false absence claims when installed_plu
       doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
       await waitForDom(doc, "incomplete warning rendered", () => (doc.body.textContent ?? "").includes("Could not read config.toml"));
       const bodyText = doc.body.textContent ?? "";
-      assert.match(bodyText, /Plugin list may be incomplete/);
+      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
       assert.equal(bodyText.includes("No native agent plugins found"), false);
 
       reopenAll();
@@ -375,10 +375,41 @@ test("Third-party plugins tab holds back false absence claims when installed_plu
       doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
       await waitForDom(doc, "incomplete warning rendered", () => (doc.body.textContent ?? "").includes("Could not read config.toml"));
       const bodyText = doc.body.textContent ?? "";
-      assert.match(bodyText, /Plugin list may be incomplete/);
+      assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
       assert.equal(bodyText.includes("No third-party plugins found"), false);
     } finally {
       reopenAll();
     }
+  }
+
+  {
+    const { doc, nav } = await setup(
+      t,
+      (_name, result) => result,
+      (dir) => {
+        const homes = {
+          packdeck: path.join(dir, "packdeck"),
+          claude: path.join(dir, "claude"),
+          codex: path.join(dir, "codex"),
+          gemini: path.join(dir, "gemini"),
+          grok: path.join(dir, "grok"),
+          userHome: dir,
+          skillRoots: [],
+        };
+        fs.writeFileSync(path.join(homes.claude, "settings.json"), "{ invalid json");
+        fs.writeFileSync(path.join(homes.codex, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.grok, "config.toml"), "");
+        fs.writeFileSync(path.join(homes.gemini, "config.json"), "{}");
+        return { homes };
+      },
+    );
+    nav("skills");
+    await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+    doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
+    await waitForDom(doc, "invalid JSON warning rendered", () => (doc.body.textContent ?? "").includes("Invalid JSON in settings.json"));
+    const bodyText = doc.body.textContent ?? "";
+    assert.match(bodyText, /Plugin list may be incomplete\. Fix what is named below, then choose Refresh\./);
+    assert.equal(bodyText.includes("Restore access"), false);
+    assert.equal(bodyText.includes("No native agent plugins found"), false);
   }
 });

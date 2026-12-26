@@ -444,7 +444,9 @@ function safeReadText(file: string, boundary: string | string[], maxBytes: numbe
   try {
     const fileStat = fs.statSync(target);
     if (!fileStat.isFile()) {
-      if (linkedSetting) warnings.push(`Could not read ${label} (target is not a regular file)`);
+      if (source === "agent-settings") {
+        warnings.push(`Could not read ${label} (${linkedSetting ? "target is not a regular file" : "not a regular file"})`);
+      }
       return null;
     }
     if (fileStat.size > maxBytes) {
@@ -475,36 +477,18 @@ function safeReadJson(file: string, boundary: string | string[], warnings: strin
   }
 }
 
-function readAgentJson(
+function readAgentSettings<T>(
   agent: NativePluginAgent,
-  file: string,
-  boundary: string | string[],
-  label: string,
   scan: PluginDiscovery,
-): { value: Record<string, unknown> | null; unread: boolean } {
+  read: (warnings: string[]) => T | null,
+): T | null {
   const warnings: string[] = [];
-  const value = safeReadJson(file, boundary, warnings, label, "agent-settings");
+  const value = read(warnings);
   if (warnings.length > 0) {
     scan.incomplete = true;
     scan.warnings.push(...warnings.map((w) => `${AGENT_LABELS[agent]}: ${w}`));
   }
-  return { value, unread: warnings.length > 0 };
-}
-
-function readAgentToml(
-  agent: NativePluginAgent,
-  file: string,
-  boundary: string | string[],
-  label: string,
-  scan: PluginDiscovery,
-): { value: string | null; unread: boolean } {
-  const warnings: string[] = [];
-  const value = safeReadText(file, boundary, MAX_TOML_BYTES, warnings, label, "agent-settings");
-  if (warnings.length > 0) {
-    scan.incomplete = true;
-    scan.warnings.push(...warnings.map((w) => `${AGENT_LABELS[agent]}: ${w}`));
-  }
-  return { value, unread: warnings.length > 0 };
+  return value;
 }
 
 function safeString(value: unknown, maxLen = 200): string | undefined {
@@ -1048,18 +1032,20 @@ function scanClaudePlugins(
 
   const settingsBoundary = userHome ? [claudeHome, userHome] : [claudeHome];
   const settingsFile = path.join(claudeHome, "settings.json");
-  const { value: settingsJson } = readAgentJson("claude", settingsFile, settingsBoundary, "settings.json", scan);
+  const settingsJson = readAgentSettings("claude", scan, (warnings) =>
+    safeReadJson(settingsFile, settingsBoundary, warnings, "settings.json", "agent-settings"));
   const enabledMap = isRecord(settingsJson?.enabledPlugins) ? settingsJson.enabledPlugins : {};
   const extraMarketplaces = isRecord(settingsJson?.extraKnownMarketplaces) ? settingsJson.extraKnownMarketplaces : {};
   const hasPackdeckMarketplace = Object.hasOwn(extraMarketplaces, "packdeck");
 
   const pluginsDir = path.join(claudeHome, "plugins");
   const installedFile = path.join(pluginsDir, "installed_plugins.json");
-  const installed = folders.hasChild(installedFile, settingsBoundary, "skipped plugins symlink outside boundary")
-    ? readAgentJson("claude", installedFile, settingsBoundary, "plugins/installed_plugins.json", scan)
-    : { value: null, unread: false };
-  const installedJson = installed.value;
-  let installedUnread = folders.blocked.has(pluginsDir) || installed.unread;
+  const installedPresent = folders.hasChild(installedFile, settingsBoundary, "skipped plugins symlink outside boundary");
+  const installedJson = installedPresent
+    ? readAgentSettings("claude", scan, (warnings) =>
+      safeReadJson(installedFile, settingsBoundary, warnings, "plugins/installed_plugins.json", "agent-settings"))
+    : null;
+  let installedUnread = folders.blocked.has(pluginsDir) || (installedPresent && installedJson === null);
 
   const catalogEntries = new Map<string, NativePluginScopeEntry[]>();
   if (installedJson) {
@@ -1253,7 +1239,8 @@ function scanCodexPlugins(
 
   const settingsBoundary = userHome ? [codexHome, userHome] : [codexHome];
   const configFile = path.join(codexHome, "config.toml");
-  const { value: toml } = readAgentToml("codex", configFile, settingsBoundary, "config.toml", scan);
+  const toml = readAgentSettings("codex", scan, (warnings) =>
+    safeReadText(configFile, settingsBoundary, MAX_TOML_BYTES, warnings, "config.toml", "agent-settings"));
   const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
 
   const ownedInstalls = new Set<string>();
@@ -1408,7 +1395,8 @@ function scanGrokPlugins(
 
   const settingsBoundary = userHome ? [grokHome, userHome] : [grokHome];
   const configFile = path.join(grokHome, "config.toml");
-  const { value: toml } = readAgentToml("grok", configFile, settingsBoundary, "config.toml", scan);
+  const toml = readAgentSettings("grok", scan, (warnings) =>
+    safeReadText(configFile, settingsBoundary, MAX_TOML_BYTES, warnings, "config.toml", "agent-settings"));
   const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
   const disabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "disabled").map((item) => item.value) : []);
   const enabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "enabled").map((item) => item.value) : []);
@@ -1489,7 +1477,8 @@ function scanAntigravityPlugins(
 
   const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
-  const { value: configJson } = readAgentJson("antigravity", configFile, settingsBoundary, "config.json", scan);
+  const configJson = readAgentSettings("antigravity", scan, (warnings) =>
+    safeReadJson(configFile, settingsBoundary, warnings, "config.json", "agent-settings"));
   const configPlugins = isRecord(configJson?.plugins) ? configJson.plugins : {};
 
   const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
