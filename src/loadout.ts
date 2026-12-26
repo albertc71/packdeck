@@ -768,10 +768,23 @@ function extractHookCommandTarget(command: string): string {
   return path.basename(token);
 }
 
-function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; command?: string; url?: string; host?: string | null; argv?: string[] }): { name: string; summary: string } {
+// A program given with its own list of arguments is one path that no shell splits, so its spaces belong to it. An agent
+// that does not know the list runs the same text as a line, so text that reads as one keeps to its first word: what
+// follows may be an argument with a secret in it. It reads as a line when it names no folder, when any word opens with a
+// quote or sets a variable, or when a later word starts an option, a path or an address.
+const READS_AS_LINE = /^[^\\/]*$|(?:^|\s)(?:["']|[a-z_]\w*=)|\s(?:--?\w|[~$]|\.{0,2}[\\/]|[a-z]+:[\\/])/i;
+
+function listedProgramTarget(program: string): string {
+  // The Windows form also splits at /, so a project's settings written on Windows show no folder on another system.
+  return READS_AS_LINE.test(program) ? extractHookCommandTarget(program) : path.win32.basename(program);
+}
+
+function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; command?: string; url?: string; host?: string | null; argv?: string[]; explicitArgv?: boolean }): { name: string; summary: string } {
   let target: string;
   if (hook.kind === "http") {
     target = hook.host || (hook.url ? redactUrlOrigin(hook.url) : "http");
+  } else if (hook.kind === "command" && hook.explicitArgv && hook.argv?.[0]) {
+    target = listedProgramTarget(hook.argv[0].trim());
   } else if (hook.command) {
     target = extractHookCommandTarget(hook.command);
   } else if (hook.argv?.length) {
@@ -1150,7 +1163,8 @@ function addWorkspaceHooksFromObject(
         const command = typeof h.command === "string" ? h.command : undefined;
         const url = typeof h.url === "string" ? h.url : undefined;
         if (!command && !url) return;
-        const display = safeHookDisplay({ kind, event, matcher, command, url });
+        const listed = command && Array.isArray(h.args) ? { argv: [command], explicitArgv: true } : {};
+        const display = safeHookDisplay({ kind, event, matcher, command, url, ...listed });
         const target = command ?? (url ? redactUrlOrigin(url) : "");
         const safeJson = JSON.stringify({ event, ...(matcher ? { matcher } : {}), kind, target: url ? redactUrlOrigin(url) : path.basename((command ?? "").split(/\s+/)[0] ?? "") });
         const safeBytes = Buffer.byteLength(safeJson, "utf8");
