@@ -9,6 +9,8 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import type { Homes } from "../src/types.ts";
 import { fileOnlyEnv } from "./agent-env.ts";
+import { closed, passesThrough } from "./agent-folders.ts";
+import { readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 // Regression: a skill kept in a profile and in ~/.agents/skills made dedupe --check fail on a computer without Codex, and
@@ -63,4 +65,32 @@ test("packdeck dedupe and dedupe --check exit 0 while no agent on the computer l
   fs.mkdirSync(homes.cursor!);
   check(["dedupe"], [TWICE.codex, TWICE.cursor]);
   check(["dedupe", "--check"], [TWICE.codex, TWICE.cursor]);
+});
+
+// README: "Packdeck also warns about broken links, unreadable paths and executable extension folders."
+test("a skill folder the duplicate check cannot open is named, and stops nothing else in its report", { skip: readsEverything || passesThrough }, (t) => {
+  const { root, homes, engine } = sharedSkills(t);
+  const [claude, agents] = ["claude", "agents"].map((id) => homes.skillRoots.find((item) => item.id === id)!.path) as [string, string];
+  // A third copy, so the Grok Build desktop app still loads blast-radius twice with one of the three folders out of reach.
+  fs.cpSync(path.join(claude, "blast-radius"), path.join(homes.cursor!, "skills", "blast-radius"), { recursive: true });
+  const config = path.join(root, ".config", "agents");
+  const vault = path.join(root, "vault");
+  for (const folder of [config, vault]) fs.mkdirSync(path.join(folder, "skills"), { recursive: true });
+  const names = (folder: string, expected: string[], how: string) => {
+    const report = engine.dedupe();
+    assert.deepEqual(duplicates(report), expected, how);
+    assert.deepEqual(report.warnings.map((warning) => warning.path), [folder], how);
+  };
+  const linked = (target: string, look: () => void) => {
+    fs.renameSync(claude, `${claude}-kept`);
+    fs.symlinkSync(target, claude);
+    look();
+    fs.unlinkSync(claude);
+    fs.renameSync(`${claude}-kept`, claude);
+  };
+  closed([path.dirname(agents)], () => names(agents, [TWICE.cursor], "~/.agents closed"));
+  // No copy is in here, so all three are found, and each one past the first is a duplicate.
+  closed([config], () => names(path.join(config, "skills"), [TWICE.cursor, TWICE.cursor], "~/.config/agents closed"));
+  linked(claude, () => names(claude, [TWICE.cursor], "~/.claude/skills a link to itself"));
+  linked(path.join(vault, "skills"), () => closed([vault], () => names(claude, [TWICE.cursor], "~/.claude/skills a link into a closed folder")));
 });

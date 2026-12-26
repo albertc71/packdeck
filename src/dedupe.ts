@@ -2904,7 +2904,9 @@ export function runDedupeCheck(
   registered: Homes,
   options?: { verifyGrok?: boolean; grokBin?: string },
 ): DedupeReport {
-  const homes = withPresentAgents(registered);
+  // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
+  // scan below names it, and still stops at an agent's own closed folder unless the caller is showing.
+  const homes = whileShowing(() => withPresentAgents(registered));
   const settings = loadSettings(home);
   const grokMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
   const profiles = loadProfiles(home);
