@@ -330,7 +330,7 @@ export function ThirdPartyPluginsView({ search, setSearch }: { search: string; s
           {data.warnings.length > 0 ? (
             <Alert variant="warning" className="shrink-0">
               <InfoIcon className="size-4" />
-              {data.incomplete ? <AlertTitle>Plugin list may be incomplete. Fix what is named below, then choose Refresh.</AlertTitle> : null}
+              {data.incomplete ? <AlertTitle>Plugin list may be incomplete. Fix what is named below, then choose Refresh under View.</AlertTitle> : null}
               <AlertDescription className="flex min-w-0 flex-col gap-1 text-xs [overflow-wrap:anywhere]">
                 {data.warnings.map((w, i) => <span key={i}>{w}</span>)}
               </AlertDescription>
