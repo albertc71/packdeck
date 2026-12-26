@@ -332,7 +332,7 @@ export function apply(
   // A foreign copy protects its settings; once found foreign, it stays protected throughout this switch.
   const foreignNotices: string[] = [];
   // Grok Build plugin folders this switch changed, put back when it fails, and what it left alone.
-  const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [], only };
+  const grok: GrokChanges = { notices: [], changed: false, undo: [], settle: [], stages: [], only, held: readGrokHeld(options, state) };
   const foreign = new Set<string>();
   // Keep the Antigravity home's original place for copy checks and settings writes.
   const gemini = placeKey(options.homes.gemini);
@@ -4645,7 +4645,30 @@ function copyPlainTree(from: string, to: string): void {
 // later failure can reverse exactly that move: undo puts a folder back when the switch fails, settle drops what was
 // kept aside once it has not. Both give back a line for anything they had to leave. only is the one in PluginWrites: a copy
 // already there of any other plugin stays.
-type GrokChanges = { stages: string[]; notices: string[]; changed: boolean; undo: Array<() => string | null>; settle: Array<() => string | null>; only?: ReadonlySet<string> };
+type GrokChanges = { stages: string[]; notices: string[]; changed: boolean; undo: Array<() => string | null>; settle: Array<() => string | null>; only?: ReadonlySet<string>; held?: string[] };
+
+// What was in Grok's folder when a switch began: each name in it, and each copy on record. A drive that drops out can leave
+// the folder open but empty, just as it looks before Packdeck's first switch. Writing afresh there would replace the record
+// Restore needs once the files are back.
+function readGrokHeld(options: ApplyOptions, state: StateFile): string[] {
+  let names: string[];
+  try {
+    names = fs.readdirSync(options.homes.grok);
+  } catch {
+    // A folder that is not there yet holds nothing, and one that cannot be opened is refused where the switch reaches it.
+    return [];
+  }
+  const copies = Object.keys(state.grokPlugins ?? {}).filter((copy) => insideRoot(copy, [placeKey(options.homes.grok)]) && pathExists(copy));
+  return [...names.map((name) => path.join(options.homes.grok, name)), ...copies];
+}
+
+// Asked before the switch takes file for one that was never there. Something else may have been put in the emptied folder
+// since, so file is looked for by itself as well.
+function assertGrokHeld(options: ApplyOptions, held: string[], file: string): void {
+  if (pathExists(file)) return;
+  const gone = held.includes(file) ? file : held.some(pathExists) ? undefined : held[0];
+  if (gone !== undefined) throw new PackdeckError(`${gone} went missing during this switch, so Packdeck stopped it. Check that ${GROK_NAME}'s folder ${options.homes.grok} has its files again, then switch again`);
+}
 
 type Custody = { identity: string; hash: string };
 // Called at each move of a folder Packdeck published, with the place it has then, so whatever a switch cannot finish or
@@ -4867,7 +4890,7 @@ function publishGrokPlugin(home: string, options: ApplyOptions, state: StateFile
     // Read only once custody is established, so an outside folder is never read through; the write inside a set replaces only this.
     observed = { digest: writeDigest(dest), node: writeNode(dest) };
     if (before!.hash === publishedHash || changes.only?.has(slug) === false) return null;
-  }
+  } else assertGrokHeld(options, changes.held ?? [], key);
   if (!isPluginTracked(dest)) throw new PackdeckError(`${dest} was not captured for this change set; review this set again`);
   if (!isFolder(options.homes.grok)) return `Packdeck did not publish ${slug} for ${GROK_NAME}: ${options.homes.grok} is no longer a folder`;
   try {
@@ -4984,6 +5007,7 @@ function removeGrokPlugin(options: ApplyOptions, state: StateFile, dest: string,
   const checked = grokPluginsFolder(options);
   if ("refusal" in checked || path.dirname(dest) !== checked.folder) return { gone: false, notice: `Packdeck left ${dest}: the folder holding it now leads outside ${GROK_NAME}'s own folder or the folders Packdeck writes to, or cannot be checked` };
   if (!pathExists(dest)) {
+    assertGrokHeld(options, changes?.held ?? [], key);
     recordGrok(state, key, null);
     return { gone: true };
   }
@@ -5285,7 +5309,10 @@ function grokSettings(
     }
     if (changes && next !== text) changes.changed = true;
     return next;
-  }, changes ? () => confirmGrokFolders(options, state, enabled) : undefined, "grok");
+  }, changes ? () => {
+    assertGrokHeld(options, changes.held ?? [], grokConfigFile(options));
+    confirmGrokFolders(options, state, enabled);
+  } : undefined, "grok");
 }
 
 // Run just before Grok's settings are written, and again before they are undone: each plugin the settings name is still

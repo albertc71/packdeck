@@ -48,7 +48,17 @@ const switches: Record<string, (world: World) => string[]> = {
   "an installed skill off": ({ engine }) => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", enabled: false }).effects,
 };
 
-// A drive that drops out can leave a folder that refuses to open, or none at all.
+const emptied = (folder: string) => {
+  fs.mkdirSync(`${folder}.away`);
+  for (const name of fs.readdirSync(folder)) fs.renameSync(path.join(folder, name), path.join(`${folder}.away`, name));
+  return () => {
+    fs.rmSync(folder, { recursive: true });
+    fs.renameSync(`${folder}.away`, folder);
+  };
+};
+
+// A drive that drops out can leave a folder that refuses to open, none at all, or the empty one it was mounted on, which an
+// agent may start to fill again.
 const ways: Record<string, (folder: string) => () => void> = {
   "cannot be opened": denyRead,
   "is gone": (folder) => {
@@ -57,6 +67,12 @@ const ways: Record<string, (folder: string) => () => void> = {
       fs.rmSync(folder, { recursive: true, force: true });
       fs.renameSync(`${folder}.away`, folder);
     };
+  },
+  "loses its contents": emptied,
+  "loses its contents and gets a new skills folder": (folder) => {
+    const back = emptied(folder);
+    fs.mkdirSync(path.join(folder, "skills"));
+    return back;
   },
 };
 
@@ -111,25 +127,28 @@ function closingAt(t: TestContext, world: World, folder: string, close: (folder:
   }
 }
 
-// Bounded check of one rule on the real engine: when an agent's own folder stops opening during a switch, every other
-// agent's files and the plugins Packdeck generates are as they were before a switch that refuses, or as the switch leaves
-// them if it still finishes; a refused switch names the folder and each file or plugin copy there that still holds the
-// change, and no other copy; and once the folder opens, Restore leaves every file as it was before Packdeck, whether or
-// not the same switch is asked for again first. The bound is one folder closing once, just before each settings write of
+// Bounded check of one rule on the real engine: when an agent's own folder stops opening or empties during a switch, every
+// other agent's files and the plugins Packdeck generates are as they were before a switch that refuses, or as the switch
+// leaves them if it still finishes; a refused switch names the folder and each file or plugin copy there that still holds
+// the change, and no other copy; and once the folder is back, Restore leaves every file as it was before Packdeck, whether
+// or not the same switch is asked for again first. The bound is one folder closing once, just before each settings write of
 // four switches: a profile switched on, one switched off, a pack put into one that is on, and an installed skill off.
 // - Refusing to open: each of the four folders a profile is written in, and for the profile switched on also Cursor's,
 //   which a switch only reads. Only for that profile is the switch asked for again. For the skill, Codex's and Grok's.
 // - Missing: the same four for the profile switched on, Grok's for the pack, and Codex's and Grok's for the skill.
+// - Emptied: Grok's for all four, for the profiles also with a new skills folder made there at once, and for the profile
+//   switched on also when a person had deleted Grok's settings file before, so that only a plugin copy is there to miss.
 // Grok's folder also closes before each plugin in it is moved or removed and right after each move, and for the pack before
 // each step of copying one.
 const written = [".claude", ".codex", ".gemini", ".grok"];
-type Case = { folder: string; how: keyof typeof ways; again?: true; copies?: true };
+type Case = { folder: string; how: keyof typeof ways; again?: true; copies?: true; withoutSettings?: true };
 const refusing = (folders: string[]) => folders.map((folder): Case => ({ folder, how: "cannot be opened" }));
+const emptying = ["loses its contents", "loses its contents and gets a new skills folder"].map((how): Case => ({ folder: ".grok", how }));
 const cases: Record<keyof typeof switches, Case[]> = {
-  "a profile on": [...refusing([...written, ".cursor"]), ...refusing(written).map((item): Case => ({ ...item, again: true })), ...written.map((folder): Case => ({ folder, how: "is gone" }))],
-  "a profile off": refusing(written),
-  "a pack into a profile that is on": [...refusing([".claude", ".codex", ".gemini"]), { folder: ".grok", how: "cannot be opened", copies: true }, { folder: ".grok", how: "is gone" }],
-  "an installed skill off": [...refusing([".codex", ".grok"]), { folder: ".codex", how: "is gone" }, { folder: ".grok", how: "is gone" }],
+  "a profile on": [...refusing([...written, ".cursor"]), ...refusing(written).map((item): Case => ({ ...item, again: true })), ...written.map((folder): Case => ({ folder, how: "is gone" })), ...emptying, { ...emptying[0], withoutSettings: true }],
+  "a profile off": [...refusing(written), ...emptying],
+  "a pack into a profile that is on": [...refusing([".claude", ".codex", ".gemini"]), { folder: ".grok", how: "cannot be opened", copies: true }, { folder: ".grok", how: "is gone" }, { folder: ".grok", how: "loses its contents", copies: true }],
+  "an installed skill off": [...refusing([".codex", ".grok"]), { folder: ".codex", how: "is gone" }, { folder: ".grok", how: "is gone" }, { folder: ".grok", how: "loses its contents" }],
 };
 for (const [name, run] of Object.entries(switches)) {
   test(`whenever an agent's folder closes while Packdeck switches ${name}, the other agents' files are put back and Restore leaves nothing behind`, { skip }, (t) => {
@@ -138,14 +157,15 @@ for (const [name, run] of Object.entries(switches)) {
     assert.equal(watching(t, clean, () => run(clean), (change) => changes.push(change)).refused, false);
     assert.deepEqual(clean.onRecord().filter((copy) => !fs.existsSync(copy)), [], "a copy set aside goes off the record with its folder");
     const switched = { files: filesOf(clean.home), profiles: clean.profiles() };
-    for (const { folder, how, again, copies } of cases[name]) {
+    for (const { folder, how, again, copies, withoutSettings } of cases[name]) {
       let refusals = 0;
       for (const [number, { kind, place }] of changes.entries()) {
         if (kind !== "settings" && (folder !== ".grok" || (kind === "copy" && !copies))) continue;
         const world = prepared(t);
+        if (withoutSettings) fs.rmSync(path.join(world.home, folder, "config.toml"));
         const before = { files: filesOf(world.home), profiles: world.profiles() };
         const { refused, said } = closingAt(t, world, folder, ways[how], number, () => run(world));
-        const label = `~/${folder} ${how} ${{ settings: `before ${place} is written`, copy: `before ${place} is copied`, move: `before ${place} is moved or removed`, moved: `right after ${place} was moved there` }[kind]}`;
+        const label = `~/${folder}${withoutSettings ? ", without its settings file," : ""} ${how} ${{ settings: `before ${place} is written`, copy: `before ${place} is copied`, move: `before ${place} is moved or removed`, moved: `right after ${place} was moved there` }[kind]}`;
         const expected = refused ? before : switched;
         const files = filesOf(world.home);
         const others = (all: Map<string, string>) => new Map([...all].filter(([file]) => !inside(file, [folder])));
@@ -175,6 +195,55 @@ for (const [name, run] of Object.entries(switches)) {
     }
   });
 }
+
+// Intent: the report that Grok's folder, emptied during a direct switch, was taken for one Packdeck had not set up yet. That
+// is how it looks before a person's first switch too, when Packdeck has no record there to miss. Without settings of Grok's
+// own, only its skills folder is there, so a new one could not be told from it.
+test("Grok's folder emptied during a person's first switch is not set up afresh, and Restore leaves nothing behind", { skip }, (t) => {
+  const first: Record<string, (engine: World["engine"]) => unknown> = {
+    "a profile on": (engine) => engine.on("Daily"),
+    "an installed skill off": (engine) => engine.toggleInstalledSkill({ packId: "installed:agents", relativePath: "house-style", enabled: false }),
+  };
+  const starts = [
+    { settings: false, how: "loses its contents" },
+    { settings: true, how: "loses its contents" },
+    { settings: true, how: "loses its contents and gets a new skills folder" },
+  ];
+  for (const [name, run] of Object.entries(first)) for (const { settings, how } of starts) for (let last = false, number = 0; !last; number += 1) {
+    let onWrite = (_file: string) => {};
+    const { home, homes, engine, write, skill, snapshot } = agentFolders(t, { beforeWrite: (file) => onWrite(file) });
+    if (settings) write(".grok/config.toml", '[ui]\ntheme = "dark"\n');
+    skill("team/skills/sprint-notes", "Writes the notes of a sprint");
+    const team = engine.add(path.join(home, "team")).id;
+    snapshot();
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", team);
+    const before = { files: agentFiles(home), profiles: loadProfiles(homes.packdeck) };
+    let writes = 0;
+    let back: (() => void) | undefined;
+    let label = "";
+    let said = "";
+    onWrite = (file) => {
+      if (writes++ !== number) return;
+      last = file === path.join(homes.grok, "config.toml");
+      label = `${name} ${settings ? "with" : "without"} settings, ~/.grok ${how} before ${path.relative(home, file)} is written`;
+      back = ways[how](homes.grok);
+    };
+    assert.throws(() => run(engine), (error: Error) => {
+      said = error.message;
+      return said.includes(homes.grok);
+    }, `${name}, write ${number}`);
+    onWrite = () => {};
+    assert.deepEqual([...agentFiles(home, [".grok.away"]).keys()].filter((file) => inside(file, [".grok"])), [], label);
+    back!();
+    // A plugin copied there before the folder was emptied is out of reach until its files are back, so it is named.
+    const copies = [...agentFiles(home).keys()].flatMap((file) => /^\.grok\/plugins\/[^/]+/.exec(file)?.[0] ?? []);
+    for (const copy of copies) assert.ok(said.includes(path.join(home, copy)), `${label}, ${copy} is named: ${said}`);
+    assert.deepEqual({ files: agentFiles(home, copies), profiles: loadProfiles(homes.packdeck) }, before, label);
+    engine.restore();
+    assert.deepEqual(agentFiles(home), before.files, `${label}, Restore`);
+  }
+});
 
 // Claude Code has the pack as a plugin of its own, which Packdeck switches in place of the profile's. Taking the pack out
 // puts that plugin back as it was set and then switches the profile's, in two writes of one file.
