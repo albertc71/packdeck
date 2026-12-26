@@ -1650,7 +1650,7 @@ function leadsToFolder(link: string): boolean {
 // The folders of subagents Packdeck cannot look inside, and the closed folders inside the others. A subagent can be a
 // folder that holds agent.md, so either kind stops the comparison every switch makes unless it is left out.
 export function closedSubagentFolders(homes: Homes): ClosedFolder[] {
-  // A link that leads back to itself leads to no folder, and the comparison names it as broken.
+  // Let the comparison report ELOOP on the link itself: there is no folder to reopen.
   const closedAt = (folder: string): ClosedFolder[] => {
     const error = closedBy(folder);
     return error && error.code !== "ELOOP" ? [{ path: folder, error }] : [];

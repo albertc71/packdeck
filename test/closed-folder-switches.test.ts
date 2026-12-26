@@ -664,8 +664,7 @@ test("the duplicate fix refuses to report on what is left when a folder of subag
   }
 });
 
-// Packdeck compares none of these with a profile's subagents, so no switch leaves one out. A link that leads back to itself
-// is a broken one to repair, not a folder to open.
+// A switch must not mistake an ignored folder, a file link or a link loop for a closed folder of subagents.
 test("a switch names no closed folder of subagents for what it never looks in", { skip }, (t) => {
   const { home, engine, write, snapshot } = agentFolders(t);
   write(".claude/agents/.git/HEAD", "ref: refs/heads/main\n");
@@ -679,7 +678,9 @@ test("a switch names no closed folder of subagents for what it never looks in", 
   fs.symlinkSync("agents", loop);
   closed([path.join(home, ".claude/agents/.git"), path.join(home, "notes")], () => {
     assert.deepEqual(engine.on("Daily").effects.filter((line) => line.startsWith("Packdeck could not open")), []);
-    assert.ok(engine.dedupe({ fix: true }).warnings.some(({ code, path: at }) => code === "broken-symlink" && at === loop));
+    const warnings = engine.dedupe({ fix: true }).warnings.filter((warning) => warning.path === loop);
+    assert.deepEqual(warnings.map((warning) => warning.code), ["unreadable-path"]);
+    assert.match(warnings[0].message, /ELOOP/);
   });
 });
 
