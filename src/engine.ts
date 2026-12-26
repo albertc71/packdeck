@@ -684,7 +684,7 @@ export function openEngine(options: EngineOptions) {
       add(path.join(options.home, "backups"), { backups: true });
       // Bind target capture directly to the exact resolved paths checked under the lock so a transient home disappearance
       // or redirect between Check and Apply cannot drop Undo targets or let an uncaptured destination be written.
-      for (const [file, agentSettings] of checkedTargets.files) add(file, agentSettings ? { agentSettings } : {});
+      for (const [file, agentSettings] of checkedTargets.files) add(file, agentSettings ? { agentSettings, settingsFile: true } : { settingsFile: true });
       for (const dest of checkedTargets.grokCopies) add(dest, { grokCopy: true });
     }
     return [...targets.values()];

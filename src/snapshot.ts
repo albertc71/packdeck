@@ -1,8 +1,10 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
+import { createPrivateOwnedFile } from "./settings-access.ts";
+import { atomicRemoveSettings, atomicWriteSettings } from "./transaction.ts";
 
 export interface Target {
   path: string;
@@ -11,6 +13,7 @@ export interface Target {
   journal?: boolean;
   backups?: boolean;
   agentSettings?: "codex" | "antigravity";
+  settingsFile?: true;
   allowsLink?: boolean;
   pack?: string;
   addedRoot?: boolean;
@@ -33,6 +36,38 @@ export interface Saved extends Target {
 const ABSENT = "-";
 export const digest = writeDigest;
 export const savedCopy = (folder: string, item: Target, index: number) => path.join(folder, item.consent ? "generated" : String(index));
+const bytesDigest = (bytes: Buffer) => `f:${createHash("sha256").update(bytes).digest("hex")}`;
+
+function isUnder(base: string, target: string): boolean {
+  const rel = process.platform === "win32"
+    ? path.relative(base.toLowerCase(), target.toLowerCase())
+    : path.relative(base, target);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+function insideFolder(root: string, file: string): boolean {
+  const rawRoot = path.resolve(root);
+  const rawFile = path.resolve(file);
+  if (isUnder(rawRoot, rawFile)) return true;
+  try {
+    const realRoot = fs.realpathSync.native(rawRoot);
+    if (isUnder(realRoot, rawFile)) return true;
+    const parent = path.dirname(rawFile);
+    if (fs.existsSync(parent)) return isUnder(realRoot, path.join(fs.realpathSync.native(parent), path.basename(rawFile)));
+  } catch { /* fall through */ }
+  return false;
+}
+
+// Identifies agent settings targets explicitly (settingsFile/agentSettings) and also recognizes legacy
+// plugin-history entries recorded before settingsFile existed (plain files outside Packdeck's home folder).
+export function isSettingsTarget(target: Target | Saved, home?: string): boolean {
+  if (target.settingsFile || target.agentSettings !== undefined) return true;
+  if (home === undefined) return false;
+  if (target.journal || target.backups || target.consent || target.grokCopy || target.pack !== undefined || target.allowsLink) return false;
+  const saved = target as Partial<Saved>;
+  const isFileHistory = Boolean(saved.before?.startsWith("f:") || saved.after?.startsWith("f:"));
+  return isFileHistory && !insideFolder(home, target.path);
+}
 
 export function capture(targets: Target[], folder: string): Saved[] {
   checkWriteRoute(path.join(folder, "0"));
@@ -44,7 +79,15 @@ export function capture(targets: Target[], folder: string): Saved[] {
     if (link !== undefined && !target.allowsLink) throw new Error(`${target.path} is a link; Packdeck cannot keep a checked Undo copy`);
     if (before !== ABSENT && link === undefined) {
       const copy = savedCopy(folder, target, index);
-      fs.cpSync(target.path, copy, { recursive: true, verbatimSymlinks: true });
+      if (isSettingsTarget(target)) {
+        const info = fs.lstatSync(target.path, { throwIfNoEntry: false });
+        if (!info?.isFile()) throw new Error(`${target.path} is not a plain settings file`);
+        const bytes = fs.readFileSync(target.path);
+        if (bytesDigest(bytes) !== before) throw new Error(`${target.path} changed while Packdeck saved its Undo copy`);
+        createPrivateOwnedFile(target.path, copy, bytes, "fd");
+      } else {
+        fs.cpSync(target.path, copy, { recursive: true, verbatimSymlinks: true });
+      }
       if (digest(copy) !== before) throw new Error(`${target.path} changed while Packdeck saved its Undo copy`);
     }
     return { ...target, before, ...(link === undefined ? {} : { link }) };
@@ -54,6 +97,7 @@ export function capture(targets: Target[], folder: string): Saved[] {
 export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => boolean, prepare?: (item: Saved, copy: string, staged: string) => string | undefined, confirm?: (item: Saved, replacement?: string) => void): void {
   saved.forEach((item, index) => {
     if (skip(item)) return;
+    if (isSettingsTarget(item)) throw new Error(`${item.path} must be restored through settings-aware Undo`);
     const copy = savedCopy(folder, item, index);
     const check = () => {
       checkWriteRoute(item.path);
@@ -78,5 +122,51 @@ export function putBack(saved: Saved[], folder: string, skip: (item: Saved) => b
     } finally {
       removeTree(staged, true);
     }
+  });
+}
+
+export function putBackSettings(
+  saved: Saved[],
+  folder: string,
+  skip: (item: Saved) => boolean,
+  prepare?: (item: Saved, copyBytes: Buffer | undefined) => Buffer | string | undefined,
+  confirm?: (item: Saved, replacementText: string) => void,
+): void {
+  saved.forEach((item, index) => {
+    if (skip(item)) return;
+    const copy = savedCopy(folder, item, index);
+    const check = () => {
+      checkWriteRoute(item.path);
+      if (digest(item.path) !== item.after) throw new Error(`${item.path} changed after this set`);
+    };
+    check();
+    // A history copy holds only bytes. Without a live file, Undo cannot infer who should have access.
+    if (item.after === ABSENT) throw new Error(`Packdeck cannot preserve access rules for missing settings file ${item.path}`);
+    checkWriteRoute(copy);
+    let copyBytes: Buffer | undefined;
+    if (item.before !== ABSENT) {
+      if (item.link !== undefined) throw new Error(`${item.path} is not a plain settings file`);
+      const info = fs.lstatSync(copy, { throwIfNoEntry: false });
+      if (!info?.isFile()) throw new Error(`the saved copy of ${item.path} is gone or changed`);
+      copyBytes = fs.readFileSync(copy);
+      if (bytesDigest(copyBytes) !== item.before) throw new Error(`the saved copy of ${item.path} is gone or changed`);
+    }
+    const proposed = prepare?.(item, copyBytes);
+    const replacement = proposed !== undefined
+      ? (typeof proposed === "string" ? Buffer.from(proposed, "utf8") : proposed)
+      : copyBytes;
+    const confirmTarget = () => {
+      check();
+      confirm?.(item, replacement === undefined ? "" : replacement.toString("utf8"));
+    };
+    if (replacement === undefined) {
+      atomicRemoveSettings(item.path, { expected: item.after, confirm: confirmTarget });
+      return;
+    }
+    if (bytesDigest(replacement) === item.after) {
+      confirmTarget();
+      return;
+    }
+    atomicWriteSettings(item.path, replacement, { expected: item.after, confirm: confirmTarget });
   });
 }
