@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -146,7 +146,7 @@ import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
 import { createShownChecks } from "./shown-checks.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
-import { onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
+import { onChangedWhileWaiting, onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
 import { parseLink } from "./link-source.ts";
 import { ANTIGRAVITY_SENDS, findAgy, type AgyProgram, type BuildFolder, type SendPurpose } from "./antigravity.ts";
@@ -274,7 +274,8 @@ export function openEngine(options: EngineOptions) {
     options.allowRoots = current.allowRoots;
   };
   refreshAgents();
-  onWithdrawnRecovery(options.home, (withheld) => refreshAfterWithdrawal(options.home, options, withheld), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
+  onWithdrawnRecovery(options.home, (withheld) => leavingOut(closedAgentFolders(options.homes), () => refreshAfterWithdrawal(options.home, options, withheld)), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
+  onChangedWhileWaiting(options.home, (book) => keepStoppedWrite(options.home, options, book));
   const promptCopies = () => pluginEffects(options.home).prompts;
   // The person's own copies of the texts a Send adds to a request are shown with it, and its sha256 covers them, so a
   // Send carries no text the person was not shown. Only some requests may go to Antigravity, which takes its own text.
@@ -832,11 +833,12 @@ export function openEngine(options: EngineOptions) {
       }
       return null;
     },
-    notices: (files) => [
+    // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
+    notices: (files) => leavingOut(closedAgentFolders(options.homes), () => [
       ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
       ...stillActive(options.home, undoneHomes(), loadApprovals(options.home)),
-    ],
+    ]),
   });
   const crewEnv = options.crewEnv ?? process.env;
   const crewHome = baseHomes.userHome ?? os.homedir();

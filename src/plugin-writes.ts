@@ -12,6 +12,7 @@ import {
   type SettingsAccess,
 } from "./settings-access.ts";
 import { isGone } from "./skills.ts";
+import type { FileJournal } from "./types.ts";
 
 const ABSENT = "-";
 
@@ -89,7 +90,7 @@ export function checkWriteRoute(file: string): void {
   }
 }
 
-type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; settingsAccess?: SettingsAccess; publishedNode?: string | null; backupNode?: string | null; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null; keep?: string[]; keepAt?: string; keepNode?: string | null }; disposing?: Partial<Record<"backup" | "discard", string>> };
+type Step = { file: string; old: string; next: string; backup: string; parked: boolean; oldNode: string | null; nextNode: string | null; phase: "prepared" | "applied" | "restoring" | "unwritten"; retain?: true; withdrawn?: string[] | "all"; merged?: string; returnTo?: string; kept?: string; settingsAccess?: SettingsAccess; publishedNode?: string | null; backupNode?: string | null; strip?: { names: string[]; from: string; to: string; slots: Record<string, { digest: string; node: string | null }>; aside?: string | null; keep?: string[]; keepAt?: string; keepNode?: string | null }; disposing?: Partial<Record<"backup" | "discard", string>>; folderNode?: string | null; book?: FileJournal };
 
 function node(file: string): string | null {
   const info = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -105,9 +106,13 @@ function fileNode(file: string): string | null {
 // copy can still be shown to be Packdeck's. made is the folder it was when it was about to move into use, and left says that
 // the code that made it already refused to remove what stood there.
 type Prepared = { path: string; parent: string | null; holds: string[]; made?: string | null; left?: true };
-type Pending = { version: 1; phase: "writing" | "committed"; steps: Step[]; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string; node: string | null }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]>; prepared?: Prepared[] };
+type Pending = { version: 1; id?: string; phase: "writing" | "committed"; steps: Step[]; waited?: true; refresh?: true; withheld?: string[]; revoked?: { file: string; ids: string[] | "all" }; rebound?: { file: string; from: string; base?: string; to?: string }[]; keptAside?: string[]; returned?: { returnTo: string; file: string; to: string; node: string | null }[]; tracked?: Record<string, string>; trackedBefore?: Record<string, string>; trackedMid?: Record<string, string[]>; seen?: Record<string, string[]>; prepared?: Prepared[] };
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
+// What a set still owes in an agent's folder that stopped opening while Packdeck undid the set or cleaned up after it. The
+// pending record stops every later write; this one stops none: each write first looks whether a folder opens again, and moves
+// what is owed there back to the pending record to finish it.
+const waitingPath = (home: string) => path.join(home, ".plugin-waiting.json");
 
 let current: { home: string; pending: Pending; expected: Map<string, Tree>; afterCommit: Map<string, () => void>; recovering?: true; wrote?: Map<string, string> } | undefined;
 export const pluginWriteActive = () => current !== undefined;
@@ -183,11 +188,14 @@ export function pluginExpectedDigest(file: string): string {
 }
 
 function save(home: string, pending: Pending): void {
-  const file = pendingPath(home);
+  saveRecord(home, pendingPath(home), pending);
+}
+
+function saveRecord(home: string, file: string, record: unknown): void {
   checkWriteRoute(file);
   const temporary = path.join(home, `.plugin-write-${randomUUID()}.tmp`);
   try {
-    fs.writeFileSync(temporary, JSON.stringify(pending), { flag: "wx", mode: 0o600, flush: true });
+    fs.writeFileSync(temporary, JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true });
     fs.renameSync(temporary, file);
   } finally {
     fs.rmSync(temporary, { force: true });
@@ -211,6 +219,7 @@ function backupOf(home: string, file: string): string {
 export const writeNode = node;
 
 export function replacePluginPath(file: string, source?: string, options: { expected?: string; expectedNode?: string | null; retain?: string; returnSource?: boolean; confirm?: () => void; afterPark?: () => void; settingsAccess?: SettingsAccess } = {}): void {
+  refuseWaiting(file);
   if (!current) {
     options.confirm?.();
     if (source === undefined) removeTree(file, true);
@@ -250,6 +259,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
   checkWriteRoute(backup);
   if (stat(backup)) throw new Error(`the recovery location for ${file} is occupied`);
   const oldNode = node(file);
+  const folderNode = node(path.dirname(file));
   // A folder checked as Packdeck's is replaced only while it is still that folder, not one with the same bytes.
   if (options.expectedNode !== undefined && oldNode !== options.expectedNode) throw new Error(`${file} is no longer the folder that was checked`);
   const nextNode = source === undefined ? null : node(source);
@@ -266,7 +276,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
         if (writeDigest(backup) !== old) throw new Error(`${file} changed while Packdeck prepared its recovery copy`);
         backupNode = fileNode(backup);
       } catch (error) {
-        try { stagedBackup.cleanup(); } catch { /* report original error */ }
+        try { dropUnused({ file, old, backup, folderNode }, stagedBackup.cleanup); } catch { /* report original error */ }
         throw error;
       }
     } else {
@@ -292,6 +302,7 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     ...(options.retain ? { retain: true as const } : {}),
     ...(options.returnSource ? { returnTo: source } : {}),
     ...(settingsAccess ? { settingsAccess, publishedNode, backupNode } : {}),
+    folderNode,
   };
   current.pending.steps.push(step);
   if (prepared) prepared.made = nextNode;
@@ -308,9 +319,9 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     save(current.home, current.pending);
     if (old !== ABSENT && !parked) {
       if (stagedBackup) {
-        try { stagedBackup.cleanup(); } catch { /* report original error */ }
+        try { dropUnused(step, stagedBackup.cleanup); } catch { /* report original error */ }
       } else {
-        removeTree(backup);
+        dropUnused(step, () => removeTree(backup));
       }
     }
     throw error;
@@ -335,6 +346,25 @@ export function replacePluginPath(file: string, source?: string, options: { expe
     if (owed) owed.to = next;
     else (current.pending.rebound ??= []).push({ file, from: old, to: next });
   }
+}
+
+// Removes the recovery copy of a write that did not happen. A folder that closed first still holds the copy, so it goes on record
+// to be removed with whatever else the set owes there.
+function dropUnused({ file, old, backup, folderNode }: Pick<Step, "file" | "old" | "backup" | "folderNode">, remove: () => void): void {
+  const { home, pending } = current!;
+  let failure: { error: unknown } | undefined;
+  try { remove(); } catch (error) { failure = { error }; }
+  if (isAway(home, file, folderNode, backup) || (failure && isShut(home, file, failure.error))) {
+    pending.steps.push({ file, old, next: old, backup, parked: false, oldNode: null, nextNode: null, phase: "unwritten", folderNode });
+    save(home, pending);
+  } else if (failure) throw failure.error;
+}
+
+// Keeps, with the set's last write of a settings file, the record of what that file then holds. Undoing the set takes the record
+// out of state.json, and a file that cannot be put back needs it again.
+export function keepWithWrite(file: string, book: FileJournal): void {
+  const step = current?.pending.steps.findLast((item) => item.file === path.resolve(file));
+  if (step) step.book = book;
 }
 
 const PREPARED = /[\\/](?:\.packdeck-(?:directory|restore|undo)-[0-9a-f-]{36}|\.[^\\/]+\.packdeck-[0-9a-f]{12}|\.[^\\/]+\.[0-9a-f-]{36}\.tmp|generated[\\/]published[\\/][^\\/]+\.json\.[0-9a-f]{16}\.next)$/;
@@ -373,21 +403,129 @@ function isPrepared(copy: Prepared): boolean {
 
 // Removes the copies a stopped set prepared, whole or half made. One it cannot show to be such a copy may be someone's own work:
 // it stays, and recovery stays pending, as for any other place that changed outside Packdeck, until a person moves it away.
-// Returns what kept a copy, so that the steps are still put back before recovery refuses.
-function removePrepared(pending: Pending): { error: unknown } | undefined {
+// Returns what kept a copy, so that the steps are still put back before recovery refuses. A copy that was dealt with leaves the
+// record before the steps are undone, since undoing them can take the folder it was in.
+function removePrepared(home: string, pending: Pending): { error: unknown } | undefined {
   let stuck: { error: unknown } | undefined;
+  const kept: Prepared[] = [];
   for (const copy of pending.prepared ?? []) {
     if (!path.isAbsolute(copy.path) || !PREPARED.test(copy.path)) throw new Error("Packdeck cannot locate a copy that a pending plugin write prepared");
     try {
+      if (copy.parent !== null && isAway(home, copy.path, copy.parent)) {
+        wait(home, pending, { copy });
+        continue;
+      }
       const found = stat(copy.path);
       if (!found) continue;
       if (!isPrepared(copy)) throw new Error(`Packdeck left ${copy.path}, which it could not show is the copy it made there; move it elsewhere, and the next change lets Packdeck finish`);
       if (found.isDirectory()) removeTree(copy.path, true);
       else if (found.isSymbolicLink()) removeLink(copy.path);
       else fs.unlinkSync(copy.path);
-    } catch (error) { stuck ??= { error }; }
+    } catch (error) {
+      if (isShut(home, copy.path, error)) wait(home, pending, { copy });
+      else if (pending.waited) note(home, `Packdeck kept ${copy.path}, which it could not show is the copy it made there.`);
+      else {
+        stuck ??= { error };
+        kept.push(copy);
+      }
+    }
+  }
+  if (kept.length < (pending.prepared?.length ?? 0)) {
+    pending.prepared = kept;
+    save(home, pending);
   }
   return stuck;
+}
+
+// Whether the folder that held file is gone, or is another one now, such as the empty folder a disk was mounted on, with neither
+// file nor its recovery copy in it. What Packdeck left there may come back with it. Never so for Packdeck's own folder.
+function isAway(home: string, file: string, folderNode: string | null | undefined, backup?: string): boolean {
+  if (inside(home, file)) return false;
+  const folder = path.dirname(file);
+  try {
+    return !stat(folder) || (folderNode && node(folder) !== folderNode && !stat(file) && !(backup && stat(backup)));
+  } catch {
+    return true;
+  }
+}
+
+function opens(folder: string): boolean {
+  try {
+    fs.accessSync(folder, fs.constants.R_OK | fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Whether error came from the system refusing the folder that holds file or something in it, rather than from Packdeck finding
+// there what it did not write.
+function isShut(home: string, file: string, error: unknown): boolean {
+  if (inside(home, file)) return false;
+  const folder = path.dirname(file);
+  const { code, path: from, dest } = error as NodeJS.ErrnoException & { dest?: string };
+  return !opens(folder) || (typeof code === "string" && [from, dest].some((at) => typeof at === "string" && (samePath(at, folder) || inside(folder, at))));
+}
+
+const overlaps = (a: string, b: string) => samePath(a, b) || inside(a, b) || inside(b, a);
+
+function readWaiting(home: string): Pending[] {
+  const file = waitingPath(home);
+  if (!stat(file)) return [];
+  let sets: unknown;
+  try { sets = (JSON.parse(fs.readFileSync(file, "utf8")) as { sets?: unknown }).sets; } catch { /* reported below */ }
+  if (!Array.isArray(sets) || !sets.every((set) => Array.isArray(set?.steps) && Array.isArray(set?.prepared))) throw new Error(`Packdeck cannot read ${file}, where it keeps what it could not put back in an agent's folder; move that file elsewhere to go on without it`);
+  return sets as Pending[];
+}
+
+function saveWaiting(home: string, sets: Pending[]): void {
+  const left = sets.filter((set) => set.steps.length + set.prepared!.length > 0);
+  if (left.length > 0) saveRecord(home, waitingPath(home), { version: 1, sets: left });
+  else fs.rmSync(waitingPath(home), { force: true });
+}
+
+const sameSet = (set: Pending, pending: Pending) => set.id === pending.id && set.phase === pending.phase;
+
+// Moves a step or a prepared copy to the waiting record, in the order its set wrote them. The caller then takes it off the
+// pending record, which wins for as long as both name it.
+function wait(home: string, pending: Pending, { step, copy }: { step?: Step; copy?: Prepared }): void {
+  if (!pending.id) {
+    pending.id = randomUUID();
+    save(home, pending);
+  }
+  const sets = readWaiting(home);
+  let set = sets.find((item) => sameSet(item, pending));
+  if (!set) sets.push(set = { version: 1, id: pending.id, phase: pending.phase, steps: [], prepared: [] });
+  if (pending.refresh) set.refresh = true;
+  if (step) {
+    set.steps.unshift(step);
+    // A rebuild of the plugins that did not wait leaves this one alone.
+    pending.withheld = pending.withheld?.filter((file) => file !== step.file);
+  }
+  if (copy) set.prepared!.push(copy);
+  saveWaiting(home, sets);
+}
+
+// The files a stopped set wrote that still wait to be put back, by home, as the last recovery left them.
+const unrestored = new Map<string, string[]>();
+
+// A folder can open again just after recovery looked. A write there would then build on what the stopped set left, and one that
+// found nothing to change would be undone with it.
+export function refuseWaiting(file: string): void {
+  if (unrestored.size === 0) return;
+  const place = path.resolve(file);
+  if ([...unrestored.values()].flat().some((item) => overlaps(item, place))) throw new Error(`${file} still waits for Packdeck to put back what a stopped change wrote there. Try again now that Packdeck can open it`);
+}
+
+// The folders where Packdeck still has to remove the recovery copies of a set that finished.
+export function foldersAwaitingCleanup(home: string): string[] {
+  home = fs.realpathSync.native(home);
+  return [...new Set(readWaiting(home).filter((set) => set.phase === "committed").flatMap((set) => [...set.steps.map((step) => step.file), ...set.prepared!.map((copy) => copy.path)]).map((file) => path.dirname(file)))];
+}
+
+export function waitingRecord(home: string): string | null {
+  const file = waitingPath(home);
+  return stat(file) ? fs.readFileSync(file, "utf8") : null;
 }
 
 type Ledger = { version?: number; approvals?: { id: string }[] };
@@ -406,8 +544,15 @@ function readLedger(file: string): Ledger | null {
 // back never returns without a new one; the write's other yeses are still put back. Returns whether a pending yes was
 // withdrawn: "all" withdraws every yes, a list only those ids.
 export function releasePluginRecovery(home: string, file: string, ids: string[] | "all"): boolean {
-  if (current) return false;
   home = fs.realpathSync.native(home);
+  // A plugin waiting in a closed folder is then rebuilt from the yeses that stand too, not put back as saved.
+  let waiting: Pending[] = [];
+  try { waiting = readWaiting(home); } catch { /* A record that cannot be read puts nothing back, and stops no withdrawal. */ }
+  if (waiting.some((set) => set.phase === "writing" && !set.refresh)) {
+    for (const set of waiting) if (set.phase === "writing") set.refresh = true;
+    saveWaiting(home, waiting);
+  }
+  if (current) return false;
   const place = pendingPath(home);
   const info = stat(place);
   if (!info?.isFile()) return false;
@@ -819,9 +964,7 @@ function announceKept(step: Step): void {
 // finds it still recorded, since that notice may have been lost with the process that said it.
 function announce(place: string, near = place): void {
   const home = fs.realpathSync.native(path.dirname(path.resolve(near) === path.resolve(place) ? place : near));
-  const line = `Packdeck kept ${place}, which holds files it did not write, and left it alone.`;
-  const waiting = recoveryNotes.get(home) ?? [];
-  if (!waiting.includes(line)) recoveryNotes.set(home, [...waiting, line]);
+  note(home, `Packdeck kept ${place}, which holds files it did not write, and left it alone.`);
 }
 
 // The yeses taken back that the record names, whether by the step that withdrew them or by a standalone withdrawal.
@@ -862,6 +1005,37 @@ function retireStrip(step: Step, pending: Pending, record: () => void): void {
   announce(place, step.file);
 }
 
+function note(home: string, line: string): void {
+  const waiting = recoveryNotes.get(home) ?? [];
+  if (!waiting.includes(line)) recoveryNotes.set(home, [...waiting, line]);
+}
+
+// Given the record of what a settings file holds, for a file that keeps what a stopped set wrote in it.
+const bookKeepers = new Map<string, (book: FileJournal) => void>();
+export function onChangedWhileWaiting(home: string, keep: (book: FileJournal) => void): void {
+  bookKeepers.set(fs.realpathSync.native(home), keep);
+}
+
+// A file that waited in a closed folder and is no longer what the set wrote may hold someone's own work, so it stays, and so do
+// the steps an earlier write of it would undo. Settings get back the record of what the set wrote in them, which is all that a
+// switch or Restore needs to take that out, and their recovery copies go. Anything else is named with its recovery copies.
+function leaveChanged(home: string, pending: Pending, step: Step, record: () => void): void {
+  const unwritten = step.phase === "unwritten";
+  const steps = pending.steps.filter((item) => item === step || (!unwritten && overlaps(item.file, step.file)));
+  const written = pending.phase === "writing" && !unwritten ? stat(step.file) : undefined;
+  const keep = step.book && written?.isFile() ? bookKeepers.get(home) : undefined;
+  if (keep) {
+    keep(step.book!);
+    for (const item of steps) try { dispose(item, "backup", record); } catch { /* named below */ }
+    note(home, `Packdeck kept ${step.file}, which changed before Packdeck could put back what a stopped change wrote there. A switch or Restore takes out only what Packdeck wrote in it.`);
+  }
+  const copies = steps.map((item) => item.backup).filter((copy) => stat(copy)).join(" and ");
+  if (written && !keep) note(home, `Packdeck kept ${step.file}, which changed before Packdeck could put back what a stopped change wrote there${copies && `. What it held before that change is in ${copies}`}.`);
+  else if (copies) note(home, `Packdeck kept ${copies}, which is no longer the recovery copy Packdeck made.`);
+  pending.steps = pending.steps.filter((item) => !steps.includes(item));
+  record();
+}
+
 // The places the record says were kept aside, said again by a run that did not move them: the first run's notice was lost with
 // its process, or a stop fell after the move and before it was said, or no step is left to retry. A place that is not there
 // yet, holds nothing, or cannot be looked at is not named, and never stops the recovery: only a place seen holding something is
@@ -879,7 +1053,7 @@ function announceIfFilled(place: string, near = place): void {
 
 function finishSteps(home: string, pending: Pending, hold = false): boolean {
   // Before the steps: a copy left inside a folder the set made would make that folder read as changed by someone else.
-  const stuck = removePrepared(pending);
+  const stuck = removePrepared(home, pending);
   let withdrew: boolean;
   try {
     withdrew = finishEachStep(home, pending, hold);
@@ -892,9 +1066,9 @@ function finishSteps(home: string, pending: Pending, hold = false): boolean {
   return withdrew;
 }
 
+// Undoes or cleans up after each step, the last one first. One in a folder that stopped opening waits for it, with every earlier
+// step on the same place, and the others go on.
 function finishEachStep(home: string, pending: Pending, hold: boolean): boolean {
-  const kept = hold ? refreshers.get(home) : undefined;
-  const managed = kept?.managed;
   let withdrew = false;
   while (pending.steps.length > 0) {
     const step = pending.steps.at(-1)!;
@@ -903,53 +1077,89 @@ function finishEachStep(home: string, pending: Pending, hold: boolean): boolean 
     if (!path.isAbsolute(step.file) || !(step.retain ? historyCopy(step.backup) : ordinary) || (step.returnTo !== undefined && !historyCopy(step.returnTo))) throw new Error("Packdeck cannot locate a pending plugin recovery copy");
     const record = () => save(home, pending);
     announceRecorded(pending);
-    const holding = pending.phase === "writing" && kept !== undefined;
-    // Whole-tree: a step on a folder that holds the generated plugins, which an earlier step of the set replaced as one tree.
-    const wholeTree = holding && inside(step.file, kept!.plugins);
-    // Nested: a step inside a folder an earlier step of this set replaced whole; that step takes the folder away as one tree.
-    const nested = holding && pending.steps.slice(0, -1).some((earlier) => inside(earlier.file, step.file) && inside(earlier.file, kept!.plugins));
-    if (pending.phase === "writing" && step.withdrawn) {
-      restoreLedger(step, record);
-      // Durable with the step still listed, so the plugins it put back are rebuilt even if this run stops here.
-      pending.refresh = true;
-      record();
-      withdrew = true;
-    } else if (nested) {
-      pending.refresh = true;
-      record();
-      withdrew = true;
-    } else if (wholeTree) {
-      pending.refresh = true;
-      record();
-      withholdWhole(step, pending, record, kept!.plugins, kept!.owns);
-      announceKept(step);
-      // Once an earlier run put the copy back, there is nothing left to strip and the step only needs its cleanup.
-      if (step.old !== ABSENT && stat(step.backup)) stripSavedPlugins(step, kept!.plugins, pending, kept!.owns, kept!.unsafe, record);
-      restore(step, record);
-      if (step.strip && !pending.rebound?.some((item) => item.file === step.file)) (pending.rebound ??= []).push({ file: step.file, from: step.strip.from, base: step.strip.to });
-      withdrew = true;
-    } else if (holding && managed && !step.retain && managed(step.file)) {
-      // A plugin output is not put back while a yes has been withdrawn since it was written: it stays off the live path
-      // until the rebuild, which the record keeps owed, makes the plugin from the yeses that stand.
-      if (!pending.withheld?.includes(step.file) || !pending.refresh) {
-        pending.withheld = [...new Set([...(pending.withheld ?? []), step.file])];
-        pending.refresh = true;
-        record();
+    let waits: boolean;
+    try {
+      waits = mustWait(home, pending, step);
+      if (!waits && finishStep(home, pending, step, hold, record)) withdrew = true;
+    } catch (error) {
+      waits = isShut(home, step.file, error);
+      // Only what Packdeck found changed is left; a disk that fails in Packdeck's own folder keeps the step for the next write.
+      if (!waits && pending.waited && (error as NodeJS.ErrnoException).code === undefined) {
+        leaveChanged(home, pending, step, record);
+        continue;
       }
-      withholdStep(step, record);
-      // History expects this folder as it stood before the set; the rebuild that fills the slot again moves that to what it wrote.
-      if (!pending.rebound?.some((item) => item.file === step.file)) (pending.rebound ??= []).push({ file: step.file, from: step.old });
-      // Taking a plugin off its path is recovery's own change to the folder that holds it, a state the whole-tree step may then find.
-      for (const root of Object.keys(pending.tracked ?? {})) if (inside(root, step.file)) pending.seen = { ...pending.seen, [root]: [...new Set([...(pending.seen?.[root] ?? []), writeDigest(root)])] };
-      record();
-      withdrew = true;
-    } else if (pending.phase === "writing") restore(step, record);
-    if (!(pending.phase === "committed" && step.retain)) dispose(step, "backup", record);
-    if (step.phase === "restoring" && !step.kept) dispose(step, "discard", record);
-    retireStrip(step, pending, record);
+      if (!waits) throw error;
+    }
+    if (waits) wait(home, pending, { step });
     pending.steps.pop();
-    save(home, pending);
+    record();
   }
+  return withdrew;
+}
+
+function mustWait(home: string, pending: Pending, step: Step): boolean {
+  if (isAway(home, step.file, step.folderNode, step.backup)) return true;
+  if (pending.phase !== "writing" || inside(home, step.file)) return false;
+  const set = readWaiting(home).find((item) => sameSet(item, pending));
+  return set !== undefined && [...set.steps.map((item) => item.file), ...set.prepared!.map((copy) => copy.path)].some((file) => overlaps(file, step.file));
+}
+
+// Returns whether yeses withdrawn since kept something from going back as it was saved.
+function finishStep(home: string, pending: Pending, step: Step, hold: boolean, record: () => void): boolean {
+  if (step.phase === "unwritten") {
+    dispose(step, "backup", record);
+    return false;
+  }
+  const kept = hold ? refreshers.get(home) : undefined;
+  const managed = kept?.managed;
+  let withdrew = false;
+  const holding = pending.phase === "writing" && kept !== undefined;
+  // Whole-tree: a step on a folder that holds the generated plugins, which an earlier step of the set replaced as one tree.
+  const wholeTree = holding && inside(step.file, kept!.plugins);
+  // Nested: a step inside a folder an earlier step of this set replaced whole; that step takes the folder away as one tree.
+  const nested = holding && pending.steps.slice(0, -1).some((earlier) => inside(earlier.file, step.file) && inside(earlier.file, kept!.plugins));
+  if (pending.phase === "writing" && step.withdrawn) {
+    restoreLedger(step, record);
+    // Durable with the step still listed, so the plugins it put back are rebuilt even if this run stops here.
+    pending.refresh = true;
+    record();
+    withdrew = true;
+  } else if (nested) {
+    pending.refresh = true;
+    record();
+    withdrew = true;
+  } else if (wholeTree) {
+    pending.refresh = true;
+    record();
+    withholdWhole(step, pending, record, kept!.plugins, kept!.owns);
+    announceKept(step);
+    // Once an earlier run put the copy back, there is nothing left to strip and the step only needs its cleanup.
+    if (step.old !== ABSENT && stat(step.backup)) stripSavedPlugins(step, kept!.plugins, pending, kept!.owns, kept!.unsafe, record);
+    restore(step, record);
+    if (step.strip && !pending.rebound?.some((item) => item.file === step.file)) (pending.rebound ??= []).push({ file: step.file, from: step.strip.from, base: step.strip.to });
+    withdrew = true;
+  } else if (holding && managed && !step.retain && managed(step.file)) {
+    // A plugin output is not put back while a yes has been withdrawn since it was written: it stays off the live path
+    // until the rebuild, which the record keeps owed, makes the plugin from the yeses that stand.
+    if (!pending.withheld?.includes(step.file) || !pending.refresh) {
+      pending.withheld = [...new Set([...(pending.withheld ?? []), step.file])];
+      pending.refresh = true;
+      record();
+    }
+    withholdStep(step, record);
+    // History expects this folder as it stood before the set; the rebuild that fills the slot again moves that to what it wrote.
+    if (!pending.rebound?.some((item) => item.file === step.file)) (pending.rebound ??= []).push({ file: step.file, from: step.old });
+    // Taking a plugin off its path is recovery's own change to the folder that holds it, a state the whole-tree step may then find.
+    for (const root of Object.keys(pending.tracked ?? {})) if (inside(root, step.file)) pending.seen = { ...pending.seen, [root]: [...new Set([...(pending.seen?.[root] ?? []), writeDigest(root)])] };
+    record();
+    withdrew = true;
+  } else if (pending.phase === "writing") restore(step, record);
+  if (!(pending.phase === "committed" && step.retain)) dispose(step, "backup", record);
+  if (step.phase === "restoring" && !step.kept) dispose(step, "discard", record);
+  retireStrip(step, pending, record);
+  // A settings file goes back by moving its recovery copy there, so that copy is then what an earlier write of the file left.
+  const earlier = pending.phase === "writing" && step.backupNode ? pending.steps.slice(0, -1).findLast((item) => samePath(item.file, step.file)) : undefined;
+  if (earlier?.publishedNode && fileNode(step.file) === step.backupNode) earlier.publishedNode = step.backupNode;
   return withdrew;
 }
 
@@ -979,7 +1189,17 @@ function rebindHistory(home: string, pending: Pending): void {
     const set = path.basename(path.dirname(path.dirname(item.returnTo)));
     if (writeDigest(item.returnTo) === item.to && node(item.returnTo) === item.node) returned?.(home, set, item.file, item.to);
   }
-  for (const item of pending.rebound ?? []) if (item.to !== undefined && item.to !== item.from && writeDigest(item.file) === item.to) rebound?.(home, item.file, item.from, item.to);
+  for (const item of pending.rebound ?? []) {
+    if (item.to === undefined || item.to === item.from) continue;
+    try {
+      if (writeDigest(item.file) !== item.to) continue;
+    } catch (error) {
+      // Undo of that set then refuses, as after any change Packdeck could not follow.
+      if (isShut(home, item.file, error)) continue;
+      throw error;
+    }
+    rebound?.(home, item.file, item.from, item.to);
+  }
 }
 
 // A rollback that finished a write whose yeses were withdrawn leaves the record in place until the plugins it put back
@@ -987,6 +1207,44 @@ function rebindHistory(home: string, pending: Pending): void {
 // is retried by the next write instead of being lost. Returns whether that rebuild ran.
 export function recoverPluginWrites(home: string): boolean {
   home = fs.realpathSync.native(home);
+  unrestored.delete(home);
+  const rebuilt = finishPending(home);
+  const more = finishWaiting(home);
+  const files = filesLeftWritten(home);
+  if (files.length > 0) unrestored.set(home, files);
+  return rebuilt || more;
+}
+
+const filesLeftWritten = (home: string, id?: string): string[] =>
+  [...new Set(readWaiting(home).filter((set) => set.phase === "writing" && (id === undefined || set.id === id)).flatMap((set) => set.steps.filter((step) => step.phase !== "unwritten").map((step) => step.file)))];
+
+// Goes on with each set that waits for a folder, as far as its folders open again. Each goes through the pending record, so a stop
+// on the way is recovered like any other. A folder that still does not open changes nothing.
+function finishWaiting(home: string): boolean {
+  let rebuilt = false;
+  for (const { id, phase } of readWaiting(home).toReversed()) {
+    const sets = readWaiting(home);
+    const set = sets.find((item) => sameSet(item, { version: 1, id, phase, steps: [] }))!;
+    const away = (file: string, folderNode?: string | null, backup?: string) => isAway(home, file, folderNode, backup) || !opens(path.dirname(file));
+    const copies = set.prepared!.filter((copy) => !away(copy.path, copy.parent));
+    const still = set.prepared!.filter((copy) => !copies.includes(copy)).map((copy) => copy.path);
+    const steps = set.steps.toReversed().filter((step) => {
+      if (!away(step.file, step.folderNode, step.backup) && !still.some((file) => overlaps(file, step.file))) return true;
+      still.push(step.file);
+      return false;
+    }).reverse();
+    if (steps.length + copies.length === 0) continue;
+    const managed = refreshers.get(home)?.managed;
+    save(home, { version: 1, id, phase, waited: true, steps, prepared: copies, ...(set.refresh && managed && steps.some((step) => managed(step.file)) ? { refresh: true as const } : {}) });
+    set.steps = set.steps.filter((step) => !steps.includes(step));
+    set.prepared = set.prepared!.filter((copy) => !copies.includes(copy));
+    saveWaiting(home, sets);
+    rebuilt = finishPending(home) || rebuilt;
+  }
+  return rebuilt;
+}
+
+function finishPending(home: string): boolean {
   const file = pendingPath(home);
   const info = stat(file);
   if (!info) return false;
@@ -995,6 +1253,14 @@ export function recoverPluginWrites(home: string): boolean {
   if (!info.isFile()) throw new Error("the pending plugin write record is not a plain file");
   const pending = JSON.parse(fs.readFileSync(file, "utf8")) as Pending;
   if (pending.version !== 1 || !["writing", "committed"].includes(pending.phase) || !Array.isArray(pending.steps)) throw new Error("Packdeck cannot read its pending plugin writes");
+  // A stop between the two records leaves what moved from one to the other in both.
+  const waiting = readWaiting(home);
+  const twin = waiting.find((set) => sameSet(set, pending));
+  if (twin) {
+    twin.steps = twin.steps.filter((step) => !pending.steps.some((item) => item.backup === step.backup));
+    twin.prepared = twin.prepared!.filter((copy) => !pending.prepared?.some((item) => item.path === copy.path));
+    saveWaiting(home, waiting);
+  }
   announceRecorded(pending);
   finishSteps(home, pending, refreshers.has(home) && (pending.refresh === true || pending.steps.some((step) => step.withdrawn !== undefined)));
   const refresh = pending.refresh ? refreshers.get(home)?.refresh : undefined;
@@ -1003,6 +1269,8 @@ export function recoverPluginWrites(home: string): boolean {
     fs.unlinkSync(file);
     return false;
   }
+  // What the rebuild writes from here on is new, so none of it waited.
+  delete pending.waited;
   pending.phase = "writing";
   save(home, pending);
   applyRevoked(home, pending);
@@ -1064,7 +1332,8 @@ export function withPluginWrites<T>(home: string, action: () => T, expected: Ite
   if (current) throw new Error("a plugin write is already active");
   home = fs.realpathSync.native(home);
   recoverPluginWrites(home);
-  const pending: Pending = { version: 1, phase: "writing", steps: [] };
+  const id = randomUUID();
+  const pending: Pending = { version: 1, id, phase: "writing", steps: [] };
   const trees = new Map<string, Tree>();
   for (const [file, hash] of expected) trees.set(path.resolve(file), checkedTree(file, hash));
   const afterCommit = new Map<string, () => void>();
@@ -1081,6 +1350,8 @@ export function withPluginWrites<T>(home: string, action: () => T, expected: Ite
     } catch (recovery) {
       throw new AggregateError([error, recovery], `${String(error)}; plugin recovery is pending: ${String(recovery)}`);
     }
+    const left = filesLeftWritten(home, id);
+    if (left.length > 0 && error instanceof Error) error.message += `. Still as this change wrote it: ${left.join(", ")}. Packdeck puts it back at your next change or Restore once it can open and change it`;
     throw error;
   } finally {
     current = undefined;
