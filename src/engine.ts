@@ -29,7 +29,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, foldersToLeaveOut, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, whyLeftOut, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -274,8 +274,8 @@ export function openEngine(options: EngineOptions) {
     options.allowRoots = current.allowRoots;
   };
   refreshAgents();
-  onWithdrawnRecovery(options.home, (withheld) => leavingOut(closedAgentFolders(options.homes), () => refreshAfterWithdrawal(options.home, options, withheld)), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
-  onChangedWhileWaiting(options.home, (book) => keepStoppedWrite(options.home, options, book));
+  onWithdrawnRecovery(options.home, (withheld) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => refreshAfterWithdrawal(options.home, options, withheld)), (file) => pluginOutput(options.home, options, file), path.join(options.home, "generated", "marketplace", "plugins"), (folder, name, saved) => savedPluginPublished(options.home, saved, name, folder), (folder, name, saved, withdrawn) => savedPluginUnsafe(options.home, saved, name, folder, withdrawn));
+  onChangedWhileWaiting(options.home, (book) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => keepStoppedWrite(options.home, options, book)));
   const promptCopies = () => pluginEffects(options.home).prompts;
   // The person's own copies of the texts a Send adds to a request are shown with it, and its sha256 covers them, so a
   // Send carries no text the person was not shown. Only some requests may go to Antigravity, which takes its own text.
@@ -834,7 +834,7 @@ export function openEngine(options: EngineOptions) {
       return null;
     },
     // Undo has taken effect by now, so a folder that closed meanwhile is left out of these lines instead of failing it.
-    notices: (files) => leavingOut(closedAgentFolders(options.homes), () => [
+    notices: (files) => leavingOut(foldersToLeaveOut(options.home, options.homes), () => [
       ...settingsReloads(options.homes, files),
       "Agent commands the set ran are not run backwards; reload or reinstall in an agent that still shows the change",
       ...stillActive(options.home, undoneHomes(), loadApprovals(options.home)),
@@ -969,11 +969,11 @@ export function openEngine(options: EngineOptions) {
       input.signal?.removeEventListener("abort", cancel);
     }
   };
-  const couldNotOpen = (folder: ClosedFolder) => `Packdeck could not open ${folder.path} (${folder.error.code})`;
+  const couldNotOpen = (folder: ClosedFolder) => `Packdeck ${whyLeftOut(folder)}`;
   // An agent's own closed folder already covers the subagents in it, so it alone is named for them.
   const closedFolders = () => {
     const { homes } = registry();
-    const agents = closedAgentFolders(homes);
+    const agents = foldersToLeaveOut(options.home, homes);
     return { agents, subagents: closedSubagentFolders(homes).filter((folder) => !insideClosed(agents, folder.path)) };
   };
   // Skill and profile switches, All off, the duplicate fix and Restore go on for everything else while an agent's own
@@ -1013,7 +1013,7 @@ export function openEngine(options: EngineOptions) {
     const folder = closedRoot(packId);
     if (folder) throw new PackdeckError(`${couldNotOpen(folder)}, so it cannot switch the skills in it`);
   };
-  const leftOutFolders = () => closedAgentFolders(options.homes).filter((folder) => isLeftOut(folder.path));
+  const leftOutFolders = () => foldersToLeaveOut(options.home, options.homes).filter((folder) => isLeftOut(folder.path));
   const unseen = () => leftOutFolders().map((folder) => `; ${couldNotOpen(folder)}`).join("");
   const notFound = (harness: HarnessId) => {
     const spec = HARNESSES.find((item) => item.id === harness);
@@ -2747,7 +2747,7 @@ export function openEngine(options: EngineOptions) {
           const leftOut: string[] = [];
           try {
             // apply() wrote the profiles back while the folders were still moved.
-            leavingOut(closedAgentFolders(options.homes), () => {
+            leavingOut(foldersToLeaveOut(options.home, options.homes), () => {
               scanInstalled(options.homes, options.home);
               writeProfilePlugins(options.home, loadApprovals(options.home), undefined, undefined, undefined, options.homes, { only: changed, leftOut });
             });
@@ -4438,7 +4438,7 @@ function reapply(options: EngineOptions, packId: string, approvals: Approval[]):
       const leftOut: string[] = [];
       try {
         // An agent's folder that closed during the write would stop this too, and leave the part in the other agents' plugins.
-        leavingOut(closedAgentFolders(options.homes), () => {
+        leavingOut(foldersToLeaveOut(options.home, options.homes), () => {
           const plugins = { only: changed, leftOut };
           if (holds) apply(options.home, options, { approvals: previous, plugins });
           else writeProfilePlugins(options.home, previous, undefined, undefined, undefined, options.homes, plugins);

@@ -12,6 +12,7 @@ import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
+import { settingsAclOps } from "../src/settings-access.ts";
 import { agentFiles, agentFolders, filesOf, inside, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
 
@@ -166,22 +167,35 @@ for (const { name, how, refuse, folders = agents } of closes) {
 // Grok Build's two lists of plugins stand in the order they were first written.
 const sorted = (files: Map<string, string>) => new Map([...files].map(([file, text]) => [file, text.split("\n").sort().join("\n")]));
 
-test("the same change set goes through for the other agents while the folder that stopped it is still closed", { skip }, (t) => {
+for (const [how, close] of Object.entries(ways)) test(`change sets, single switches and Restore go on for the other agents while the folder that stopped a set ${how}`, { skip }, (t) => {
   const clean = prepared(t);
   apply(clean);
   const switched = shown(clean);
   for (const [folder, file] of [[".claude", ".claude/settings.json"], [".codex", ".codex/config.toml"], [".gemini", ".gemini/config/config.json"], [".grok", ".grok/plugins/pd-release"]]) {
-    const world = prepared(t);
-    const { refused, open } = closing(t, world, folder, denyRead, written(world, file));
-    assert.ok(refused, folder);
-    apply(world);
-    assert.deepEqual(without(filesOf(world.home, [folder]), folder), without(switched.files, folder), folder);
-    assert.deepEqual(on(world), ["Release"], folder);
-    open();
-    world.engine.on("Release");
-    assert.deepEqual(sorted(filesOf(world.home)), sorted(switched.files), `${folder} once open`);
-    world.engine.restore();
-    assert.deepEqual([agentFiles(world.home), owed(world)], [world.original, []], folder);
+    for (const restores of [false, true]) {
+      const world = prepared(t);
+      const { refused, open } = closing(t, world, folder, close, written(world, file));
+      assert.ok(refused, folder);
+      const others = () => sorted(without(filesOf(world.home, [folder]), folder));
+      const { effects } = apply(world);
+      assert.ok(effects.some((line) => line.includes(path.join(world.home, folder))), `${folder} is named: ${effects.join("\n")}`);
+      assert.deepEqual([others(), on(world)], [sorted(without(switched.files, folder)), ["Release"]], folder);
+      if (restores) {
+        world.engine.restore();
+        assert.deepEqual(without(agentFiles(world.home, [folder]), folder), without(world.original, folder), folder);
+        open();
+      } else {
+        world.engine.off("Release");
+        assert.deepEqual(on(world), [], folder);
+        world.engine.on("Release");
+        assert.deepEqual([others(), on(world)], [sorted(without(switched.files, folder)), ["Release"]], folder);
+        open();
+        world.engine.on("Release");
+        assert.deepEqual(sorted(filesOf(world.home)), sorted(switched.files), `${folder} once open`);
+      }
+      world.engine.restore();
+      assert.deepEqual([agentFiles(world.home), owed(world)], [world.original, []], folder);
+    }
   }
 });
 
@@ -237,19 +251,80 @@ test("Undo of a change set that took effect as a folder closed says so, and the 
   assert.deepEqual([shown(world), owed(world)], [before, []]);
 });
 
-test("settings edited before Packdeck could put them back keep the edit, are named, and lose only Packdeck's entries on Restore", { skip }, (t) => {
+// Each way to come to the edited file: at the app's next refresh, beside another agent's closed folder, and as Packdeck undoes
+// another set that failed after the folder opened.
+const comesBack: Record<string, (t: TestContext, world: World, edit: () => void) => string> = {
+  "at the next refresh": (_t, world, edit) => {
+    edit();
+    world.snapshot();
+    return world.engine.recoveryNotices().join("\n");
+  },
+  "while another agent's folder is closed": (_t, world, edit) => {
+    edit();
+    const open = denyRead(path.join(world.home, ".gemini"));
+    try { world.snapshot(); } finally { open(); }
+    return world.engine.recoveryNotices().join("\n");
+  },
+  "as another change set fails": (t, world, edit) => {
+    let edited = false;
+    const { refused, said } = watching(t, world, () => apply(world), (record) => {
+      if (edited || !written(world, ".claude/settings.json")(record)) return;
+      edited = true;
+      edit();
+    }, true);
+    assert.ok(refused && /^ENOSPC/.test(said) && !said.includes("pending"), said);
+    return said;
+  },
+};
+for (const [when, settle] of Object.entries(comesBack)) test(`settings edited before Packdeck could put them back, ${when}, keep the edit, are named, and lose only Packdeck's entries on Restore`, { skip }, (t) => {
   const world = prepared(t);
   const settings = path.join(world.home, ".codex/config.toml");
   const { open } = closing(t, world, ".codex", denyRead, written(world, ".codex/config.toml"));
-  open();
-  fs.appendFileSync(settings, '\n[mcp_servers.search]\ncommand = "search-server"\n');
-  const edited = fs.readFileSync(settings, "utf8");
-  world.snapshot();
+  let edited = "";
+  const said = settle(t, world, () => {
+    open();
+    fs.appendFileSync(settings, '\n[mcp_servers.search]\ncommand = "search-server"\n');
+    edited = fs.readFileSync(settings, "utf8");
+  });
   assert.equal(fs.readFileSync(settings, "utf8"), edited);
-  assert.match(world.engine.recoveryNotices().join("\n"), new RegExp(`kept ${settings}, which changed before Packdeck could put back`));
+  assert.match(said, new RegExp(`kept ${settings}, which changed before Packdeck could put back`));
   assert.deepEqual([owed(world), [...filesOf(world.home).keys()].filter((file) => COPY.test(file))], [[], []]);
+  assert.deepEqual(on(world), ["Daily"]);
   world.engine.restore();
   assert.deepEqual(fs.readFileSync(settings, "utf8").split("\n").filter(Boolean), ["[mcp_servers.docs]", 'command = "docs-server"', "[mcp_servers.search]", 'command = "search-server"']);
+});
+
+test("a check of the access rules that times out once the folder opens is made again at the next change, and nothing reads as edited", { skip }, (t) => {
+  const world = prepared(t);
+  const before = shown(world);
+  const { open } = closing(t, world, ".codex", denyRead, written(world, ".codex/config.toml"));
+  open();
+  const left = filesOf(world.home);
+  const { mock } = t.mock.method(settingsAclOps, "readAcl", (file: string) => { throw new Error(`Packdeck timed out reading access rules for ${file}`); });
+  assert.deepEqual([on(world), filesOf(world.home), world.engine.recoveryNotices()], [before.on, left, []]);
+  mock.restore();
+  assert.notEqual(left.get(".codex/config.toml"), before.files.get(".codex/config.toml"));
+  assert.deepEqual([shown(world), owed(world), world.engine.recoveryNotices()], [before, [], []]);
+});
+
+// A drive mounted again can get another device number, and every identity Packdeck recorded there starts with the old one.
+test("a drive that is mounted again under another device number gets its files back, and nothing reads as edited", { skip }, (t) => {
+  for (const [folder, file] of [[".codex", ".codex/config.toml"], [".grok", ".grok/plugins/pd-release"]]) {
+    const world = prepared(t);
+    const before = shown(world);
+    const { open } = closing(t, world, folder, ways["is empty"], written(world, file));
+    open();
+    const lstat = fs.lstatSync;
+    const { mock } = t.mock.method(fs, "lstatSync", ((at: string, options?: fs.StatSyncOptions) => {
+      const info = lstat(at, options);
+      return info && options?.bigint && inside(String(at), [path.join(world.home, folder)]) ? Object.defineProperty(info, "dev", { value: (info as fs.BigIntStats).dev + 1n }) : info;
+    }) as typeof fs.lstatSync);
+    const remounted = shown(world);
+    mock.restore();
+    assert.deepEqual([remounted, owed(world), world.engine.recoveryNotices()], [before, [], []], folder);
+    world.engine.restore();
+    assert.deepEqual(agentFiles(world.home), world.original, folder);
+  }
 });
 
 test("a plugin folder someone added to before Packdeck could take it back stays as it is and is named", { skip }, (t) => {

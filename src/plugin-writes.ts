@@ -6,6 +6,7 @@ import { removeLink, removeTree } from "./remove-tree.ts";
 import {
   applySettingsAccess,
   assertPlainWritableSettingsTarget,
+  ChangedOutside,
   createPrivateOwnedFile,
   verifySettingsAclExternalMany,
   verifySettingsFastStat,
@@ -28,7 +29,7 @@ function readTree(file: string, readChild: (file: string) => Tree = readTree): T
   const hash = createHash("sha256");
   if (info.isSymbolicLink()) return `l:${hash.update(fs.readlinkSync(file)).digest("hex")}`;
   if (info.isFile()) return `f:${hash.update(fs.readFileSync(file)).digest("hex")}`;
-  if (!info.isDirectory()) throw new Error(`Packdeck cannot verify the file type at ${file}`);
+  if (!info.isDirectory()) throw new ChangedOutside(`Packdeck cannot verify the file type at ${file}`);
   return new Map(fs.readdirSync(file).map((name) => [name, readChild(path.join(file, name))]));
 }
 
@@ -86,7 +87,7 @@ export function checkWriteRoute(file: string): void {
     const info = stat(parent);
     if (!info) continue;
     if (info.isDirectory() && !info.isSymbolicLink() && samePath(fs.realpathSync.native(parent), parent)) return;
-    throw new Error(`${file} is not reached through a plain directory`);
+    throw new ChangedOutside(`${file} is not reached through a plain directory`);
   }
 }
 
@@ -110,9 +111,9 @@ type Pending = { version: 1; id?: string; phase: "writing" | "committed"; steps:
 const pendingPath = (home: string) => path.join(home, ".plugin-write.json");
 export const pluginRecoveryPending = (home: string) => stat(pendingPath(home)) !== undefined;
 // What a set still owes in an agent's folder that stopped opening while Packdeck undid the set or cleaned up after it. The
-// pending record stops every later write; this one stops none: each write first looks whether a folder opens again, and moves
-// what is owed there back to the pending record to finish it.
-const waitingPath = (home: string) => path.join(home, ".plugin-waiting.json");
+// pending record stops every later write; this one stops only a write to a file it names: each write first looks whether a
+// folder opens again, and moves what is owed there back to the pending record to finish it.
+export const waitingPath = (home: string) => path.join(home, ".plugin-waiting.json");
 
 let current: { home: string; pending: Pending; expected: Map<string, Tree>; afterCommit: Map<string, () => void>; recovering?: true; wrote?: Map<string, string> } | undefined;
 export const pluginWriteActive = () => current !== undefined;
@@ -417,13 +418,13 @@ function removePrepared(home: string, pending: Pending): { error: unknown } | un
       }
       const found = stat(copy.path);
       if (!found) continue;
-      if (!isPrepared(copy)) throw new Error(`Packdeck left ${copy.path}, which it could not show is the copy it made there; move it elsewhere, and the next change lets Packdeck finish`);
+      if (!isPrepared(copy)) throw new ChangedOutside(`Packdeck left ${copy.path}, which it could not show is the copy it made there; move it elsewhere, and the next change lets Packdeck finish`);
       if (found.isDirectory()) removeTree(copy.path, true);
       else if (found.isSymbolicLink()) removeLink(copy.path);
       else fs.unlinkSync(copy.path);
     } catch (error) {
-      if (isShut(home, copy.path, error)) wait(home, pending, { copy });
-      else if (pending.waited) note(home, `Packdeck kept ${copy.path}, which it could not show is the copy it made there.`);
+      if (isShut(home, copy.path, error) || (pending.waited && couldNotCheck(error))) wait(home, pending, { copy });
+      else if (pending.waited && error instanceof ChangedOutside) note(home, `Packdeck kept ${copy.path}, which it could not show is the copy it made there.`);
       else {
         stuck ??= { error };
         kept.push(copy);
@@ -467,6 +468,10 @@ function isShut(home: string, file: string, error: unknown): boolean {
   return !opens(folder) || (typeof code === "string" && [from, dest].some((at) => typeof at === "string" && (samePath(at, folder) || inside(folder, at))));
 }
 
+// Whether error came from a check that could not be made, such as one of the access rules that timed out, rather than from what
+// the check found or from the system refusing a file.
+const couldNotCheck = (error: unknown): boolean => !(error instanceof ChangedOutside) && (error as NodeJS.ErrnoException).code === undefined;
+
 const overlaps = (a: string, b: string) => samePath(a, b) || inside(a, b) || inside(b, a);
 
 function readWaiting(home: string): Pending[] {
@@ -475,7 +480,24 @@ function readWaiting(home: string): Pending[] {
   let sets: unknown;
   try { sets = (JSON.parse(fs.readFileSync(file, "utf8")) as { sets?: unknown }).sets; } catch { /* reported below */ }
   if (!Array.isArray(sets) || !sets.every((set) => Array.isArray(set?.steps) && Array.isArray(set?.prepared))) throw new Error(`Packdeck cannot read ${file}, where it keeps what it could not put back in an agent's folder; move that file elsewhere to go on without it`);
+  for (const set of sets as Pending[]) followDevice(home, set);
   return sets as Pending[];
+}
+
+// A drive that is mounted again can get another device number, so what a set recorded in an agent's folder there is read under
+// the number the folder has now. A folder with another inode or birth time is another folder and keeps none of it.
+function followDevice(home: string, { steps, prepared = [] }: Pending): void {
+  const follow = (item: object, file: string, was: string | null | undefined) => {
+    if (!was || inside(home, file)) return;
+    let now: string | null;
+    try { now = node(path.dirname(file)); } catch { return; }
+    const device = (id: string) => id.slice(0, id.indexOf(":") + 1);
+    if (!now || device(now) === device(was) || now.slice(device(now).length) !== was.slice(device(was).length)) return;
+    Object.assign(item, JSON.parse(JSON.stringify(item), (_key, value: unknown) =>
+      typeof value === "string" && value.startsWith(device(was)) && /^\d+:\d+:\d+$/.test(value) ? device(now) + value.slice(device(was).length) : value));
+  };
+  for (const step of steps) follow(step, step.file, step.folderNode);
+  for (const copy of prepared) follow(copy, copy.path, copy.parent);
 }
 
 function saveWaiting(home: string, sets: Pending[]): void {
@@ -512,9 +534,25 @@ const unrestored = new Map<string, string[]>();
 // A folder can open again just after recovery looked. A write there would then build on what the stopped set left, and one that
 // found nothing to change would be undone with it.
 export function refuseWaiting(file: string): void {
-  if (unrestored.size === 0) return;
   const place = path.resolve(file);
-  if ([...unrestored.values()].flat().some((item) => overlaps(item, place))) throw new Error(`${file} still waits for Packdeck to put back what a stopped change wrote there. Try again now that Packdeck can open it`);
+  for (const [home, files] of unrestored) {
+    if (!files.some((item) => overlaps(item, place))) continue;
+    const next = filesInLostFolders(home).some((item) => overlaps(item, place))
+      ? `That folder is gone or is another one now: try again once it is back or, if it will not come back, move ${waitingPath(home)} elsewhere, and Packdeck goes on without it`
+      : "Try again once Packdeck can open and change it";
+    throw new Error(`${file} still waits for Packdeck to put back what a stopped change wrote there. ${next}`);
+  }
+}
+
+// The files a stopped set still has to put back in a folder that is gone or another one now.
+export function filesInLostFolders(home: string): string[] {
+  try {
+    home = fs.realpathSync.native(home);
+    return filesLeftWritten(home, (_set, step) => isAway(home, step.file, step.folderNode, step.backup));
+  } catch {
+    // The next write reports a record that cannot be read.
+    return [];
+  }
 }
 
 // The folders where Packdeck still has to remove the recovery copies of a set that finished.
@@ -680,8 +718,8 @@ function restore(step: Step, record: () => void): void {
   if (now === old && (identity === step.oldNode || (!parked && savedNode === null))) return;
   const sameBackup = old !== ABSENT && writeDigest(backup) === old && (!parked || savedNode === step.oldNode);
   const inTransit = now === ABSENT && parked && sameBackup && step.phase !== "applied";
-  if ((now !== next || identity !== step.nextNode) && !inTransit) throw new Error(`${file} changed outside Packdeck; its recovery copy was kept`);
-  if (old !== ABSENT && !sameBackup) throw new Error(`the recovery copy for ${file} is missing or changed`);
+  if ((now !== next || identity !== step.nextNode) && !inTransit) throw new ChangedOutside(`${file} changed outside Packdeck; its recovery copy was kept`);
+  if (old !== ABSENT && !sameBackup) throw new ChangedOutside(`the recovery copy for ${file} is missing or changed`);
   const verifySettingsRecovery = (liveStat?: fs.BigIntStats, backupStat?: fs.BigIntStats) => {
     const access = step.settingsAccess;
     if (!access || old === ABSENT) return;
@@ -692,17 +730,17 @@ function restore(step: Step, record: () => void): void {
     verifySettingsAclExternalMany(aclChecks);
     const curBackup = fs.lstatSync(backup, { bigint: true, throwIfNoEntry: false });
     if (!curBackup?.isFile() || (step.backupNode && fileNode(backup) !== step.backupNode)) {
-      throw new Error(`the recovery copy for ${file} is missing or changed`);
+      throw new ChangedOutside(`the recovery copy for ${file} is missing or changed`);
     }
     verifySettingsFastStat(backup, access, backupStat, curBackup);
-    if (writeDigest(backup) !== old) throw new Error(`the recovery copy for ${file} is missing or changed`);
+    if (writeDigest(backup) !== old) throw new ChangedOutside(`the recovery copy for ${file} is missing or changed`);
     let curLive: fs.BigIntStats | undefined;
     if (now !== ABSENT) {
       curLive = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
       assertPlainWritableSettingsTarget(file, curLive);
-      if (step.publishedNode && fileNode(file) !== step.publishedNode) throw new Error(`${file} was replaced after Packdeck wrote it; its recovery copy was kept`);
-      try { verifySettingsFastStat(file, access, liveStat, curLive); } catch { throw new Error(accessChanged); }
-      if (writeDigest(file) !== next) throw new Error(`${file} changed outside Packdeck; its recovery copy was kept`);
+      if (step.publishedNode && fileNode(file) !== step.publishedNode) throw new ChangedOutside(`${file} was replaced after Packdeck wrote it; its recovery copy was kept`);
+      try { verifySettingsFastStat(file, access, liveStat, curLive); } catch { throw new ChangedOutside(accessChanged); }
+      if (writeDigest(file) !== next) throw new ChangedOutside(`${file} changed outside Packdeck; its recovery copy was kept`);
     }
     return { curLive, curBackup };
   };
@@ -714,7 +752,7 @@ function restore(step: Step, record: () => void): void {
   if (now !== ABSENT && (parked || old === ABSENT)) {
     const retired = step.returnTo ?? `${backup}.discard`;
     checkWriteRoute(retired);
-    if (stat(retired)) throw new Error(`the recovery location for replacement ${file} is occupied`);
+    if (stat(retired)) throw new ChangedOutside(`the recovery location for replacement ${file} is occupied`);
     fs.renameSync(file, retired);
   }
   if (old !== ABSENT) fs.renameSync(backup, file);
@@ -731,7 +769,7 @@ function withholdStep(step: Step, record: () => void): void {
   const identity = node(file);
   // The earlier folder is accepted as Packdeck's only with the identity it had before the set, not by its bytes alone.
   const putBackEarlier = old !== ABSENT && now === old && (identity === step.oldNode || (step.oldNode === null && !step.parked));
-  if (!putBackEarlier && (now !== next || identity !== step.nextNode)) throw new Error(`${file} changed outside Packdeck; its recovery copy was kept`);
+  if (!putBackEarlier && (now !== next || identity !== step.nextNode)) throw new ChangedOutside(`${file} changed outside Packdeck; its recovery copy was kept`);
   step.phase = "restoring";
   if (putBackEarlier) {
     step.next = now;
@@ -740,7 +778,7 @@ function withholdStep(step: Step, record: () => void): void {
   record();
   const retired = `${backup}.discard`;
   checkWriteRoute(retired);
-  if (stat(retired)) throw new Error(`the recovery location for replacement ${file} is occupied`);
+  if (stat(retired)) throw new ChangedOutside(`the recovery location for replacement ${file} is occupied`);
   fs.renameSync(file, retired);
 }
 
@@ -753,7 +791,7 @@ function dispose(step: Step, kind: "backup" | "discard", record: () => void): vo
   const expected = kind === "backup" ? step.old : step.next;
   const expectedNode = kind === "backup" ? step.oldNode : step.nextNode;
   if (checked !== undefined ? identity !== checked : writeDigest(place) !== expected || identity !== expectedNode) {
-    throw new Error(`Packdeck cannot verify the retired ${kind} for ${step.file}`);
+    throw new ChangedOutside(`Packdeck cannot verify the retired ${kind} for ${step.file}`);
   }
   // Once recursive deletion starts, only the root's identity can still be checked on a retry.
   if (checked === undefined && identity !== null && stat(place)?.isDirectory()) {
@@ -1082,9 +1120,9 @@ function finishEachStep(home: string, pending: Pending, hold: boolean): boolean 
       waits = mustWait(home, pending, step);
       if (!waits && finishStep(home, pending, step, hold, record)) withdrew = true;
     } catch (error) {
-      waits = isShut(home, step.file, error);
+      waits = isShut(home, step.file, error) || (pending.waited === true && couldNotCheck(error));
       // Only what Packdeck found changed is left; a disk that fails in Packdeck's own folder keeps the step for the next write.
-      if (!waits && pending.waited && (error as NodeJS.ErrnoException).code === undefined) {
+      if (!waits && pending.waited && error instanceof ChangedOutside) {
         leaveChanged(home, pending, step, record);
         continue;
       }
@@ -1215,8 +1253,8 @@ export function recoverPluginWrites(home: string): boolean {
   return rebuilt || more;
 }
 
-const filesLeftWritten = (home: string, id?: string): string[] =>
-  [...new Set(readWaiting(home).filter((set) => set.phase === "writing" && (id === undefined || set.id === id)).flatMap((set) => set.steps.filter((step) => step.phase !== "unwritten").map((step) => step.file)))];
+const filesLeftWritten = (home: string, which: (set: Pending, step: Step) => boolean = () => true): string[] =>
+  [...new Set(readWaiting(home).filter((set) => set.phase === "writing").flatMap((set) => set.steps.filter((step) => step.phase !== "unwritten" && which(set, step)).map((step) => step.file)))];
 
 // Goes on with each set that waits for a folder, as far as its folders open again. Each goes through the pending record, so a stop
 // on the way is recovered like any other. A folder that still does not open changes nothing.
@@ -1253,6 +1291,7 @@ function finishPending(home: string): boolean {
   if (!info.isFile()) throw new Error("the pending plugin write record is not a plain file");
   const pending = JSON.parse(fs.readFileSync(file, "utf8")) as Pending;
   if (pending.version !== 1 || !["writing", "committed"].includes(pending.phase) || !Array.isArray(pending.steps)) throw new Error("Packdeck cannot read its pending plugin writes");
+  followDevice(home, pending);
   // A stop between the two records leaves what moved from one to the other in both.
   const waiting = readWaiting(home);
   const twin = waiting.find((set) => sameSet(set, pending));
@@ -1345,12 +1384,14 @@ export function withPluginWrites<T>(home: string, action: () => T, expected: Ite
     result = action();
     save(home, { ...pending, phase: "committed" });
   } catch (error) {
+    // What recovery itself writes, such as the record of an edited file that waited, is no part of the set it undoes.
+    current = undefined;
     try {
       recoverPluginWrites(home);
     } catch (recovery) {
       throw new AggregateError([error, recovery], `${String(error)}; plugin recovery is pending: ${String(recovery)}`);
     }
-    const left = filesLeftWritten(home, id);
+    const left = filesLeftWritten(home, (set) => set.id === id);
     if (left.length > 0 && error instanceof Error) error.message += `. Still as this change wrote it: ${left.join(", ")}. Packdeck puts it back at your next change or Restore once it can open and change it`;
     throw error;
   } finally {
