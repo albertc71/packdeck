@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
+import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -2825,6 +2825,7 @@ export function openEngine(options: EngineOptions) {
       }
       return { state, source, badges };
     },
+    profileOmissions: (profile: Profile, present: Set<HarnessId>) => profileOmissions(options.home, profile, present),
     closedAgentFolders() {
       return closedAgentFolders(registry().homes);
     },

@@ -36,6 +36,7 @@ import { CoverageMatrixView } from "./coverage-matrix-view"
 import { HooksView } from "./hooks-view"
 import { InstructionsView } from "./instructions-view"
 import { Library } from "./library"
+import { omissionLabel } from "./hub-shared"
 import { McpView } from "./mcp-view"
 import { ThirdPartyPluginsView } from "./third-party-plugins-view"
 import { ClosedAgentFolders, UnreadNotices } from "./unread-notices"
@@ -604,7 +605,7 @@ function SkillSwitch({ item, latestActions }: SkillProps) {
   const kept = item.installed && keptByLink(item.installed)
   return (
     <div className="ml-auto flex shrink-0 items-center gap-1.5">
-      <span className={`text-xs font-medium ${item.isOn && (item.installed || item.activeInProfile) ? "text-success-foreground" : "text-muted-foreground"}`}>
+      <span title={item.omissions?.map(omissionLabel).join("; ")} className={`text-xs font-medium ${item.omissions ? "text-warning-foreground" : item.isOn && (item.installed || item.activeInProfile) ? "text-success-foreground" : "text-muted-foreground"}`}>
         {skillSwitchText(item)}
       </span>
       <PanelSwitch

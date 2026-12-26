@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Table, TableBody, TableCell, TableRow } from "@/components/ui/table"
 
-import { isUpdatablePack } from "./hub-shared"
+import { isUpdatablePack, omissionLabel, omissionReason, profileActivity } from "./hub-shared"
 import { agentName } from "../../../src/harness-registry"
 import { agentList, count, grokOnly, inProfile, installedPackInfo, isWholePackMember, keptWhy, NO_READER_NOTE, packSearchHaystack, packSwitchState, packTitle, readerless, request, skillIn, switchedCopies, type Pack, type Skill } from "./model"
 import { useDescription, useKeepShown, usePanel, type Filter } from "./panel-state"
@@ -103,7 +103,7 @@ export function Library() {
 function PackDetail({ pack: p, skills, switchInfo }: {
   pack: Pack
   skills: Skill[]
-  switchInfo: { total: number; onCount: number; activeCount: number; systemCount: number; checked: boolean; statusText: string }
+  switchInfo: ReturnType<typeof packSwitchState>
 }) {
   const { state, set, run, profiles, target, memberSkills, enabled, installed, wantMany, generation, actions, hooks, subagents, mcpServers, commands, parts, partsError } = usePanel()
   const busy = state.busy
@@ -169,7 +169,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
           ) : null}
           <PackBadge pack={p} />
           {switchInfo.total > 0 ? (
-            <Badge variant={switchInfo.checked && (p.id.startsWith("installed:") || activePack) ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
+            <Badge className="h-auto max-w-full whitespace-normal" variant={switchInfo.leftOut ? "warning" : switchInfo.checked && (p.id.startsWith("installed:") || activePack) ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
           ) : null}
           {switchInfo.total > 0 ? (
             <PanelSwitch checked={switchInfo.checked} allowedOnly={!p.id.startsWith("installed:") && switchInfo.checked && !activePack} label={`Switch ${title}`} disabled={busy} onChange={() => actions.togglePack(p.id, !switchInfo.checked)} />
@@ -206,7 +206,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                 const grokSettings = library ? enabled.grokSettingsOff(p.id, s.name) : undefined
                 const elsewhere = library ? enabled.offElsewhere(p.id, s.name, s.relativePath) : []
                 const isOn = enabled(p.id, s.name, undefined, s.relativePath)
-                const activeSkill = isOn && profiles.some((profile) => profile.on && inProfile(profile, p.id, s.name))
+                const { activeInProfile: activeSkill, omissions } = profileActivity(profiles, s)
                 const reach = library && !p.libraryOnly ? enabled.reach(p.id, s.name, enabled.agents, !isOn) : []
                 const offWhy = [
                   ...elsewhere.map((where) => `the switch of ${skillIn(where)} for ${agentList(where.agents)}`),
@@ -219,6 +219,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                       {s.system ? <Badge variant="secondary" className="ml-1.5">system</Badge> : null}
                       {noReader ? <Badge variant="secondary" className="ml-1.5" title={NO_READER_NOTE}>No agent</Badge> : null}
                       {!isOn ? <Badge variant="secondary" className="ml-1.5">{library ? "Excluded" : "off"}</Badge> : library && activeSkill ? <Badge variant="success" className="ml-1.5">Active in profile</Badge> : library ? <Badge variant="secondary" className="ml-1.5">In library</Badge> : null}
+                      {omissions?.map((row) => <Badge key={row.profile} variant="warning" className="ml-1.5 h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]" title={omissionReason(row)}>{omissionLabel(row)}</Badge>)}
                       {isOn && offFor.length ? (
                         <Badge variant="secondary" className="ml-1.5" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
                       ) : null}
@@ -227,7 +228,7 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                     </TableCell>
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">
                       {grokOnly(p) || !target ? null : inside ? (
-                        <Badge variant="success" className="h-auto w-max max-w-32 text-left max-[680px]:max-w-20 whitespace-normal [overflow-wrap:anywhere]">{`In ${target.name}`}</Badge>
+                        <Badge variant={omissions?.some((row) => row.profile === target.name) ? "secondary" : "success"} className="h-auto w-max max-w-32 text-left max-[680px]:max-w-20 whitespace-normal [overflow-wrap:anywhere]">{`In ${target.name}`}</Badge>
                       ) : taken ? (
                         <Badge variant="warning" title="This profile already holds a skill with this name">Name taken</Badge>
                       ) : (

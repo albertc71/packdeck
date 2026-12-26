@@ -1,0 +1,96 @@
+// A pack's active count excludes skills left out of its profiles' copies. The first same-name skill wins per agent
+// (docs/plugin-parts.md); an enabled switch and another source with the same name are not evidence of publication.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { packSwitchState, profileActivity } from "../desktop/src/panel/hub-shared.ts";
+import type { Pack, Profile, Skill } from "../desktop/src/panel/model.ts";
+import { fixtures, openProfile, setup } from "./panel-setup.ts";
+
+test("bounded: each enabled skill counts once if any on profile supplies it, with omissions attributed to the exact source", () => {
+  const skills = ["tdd", "grill-with-docs"].map((name) => ({ name, packId: "matt", directory: path.join(fixtures, "matt", "skills", name) }));
+  const pack: Pack = { id: "matt", author: "matt", source: path.join(fixtures, "matt"), skills };
+  const cases = ["not held", "left out", "partial", "supplied"] as const;
+  const other = { ...skills[0], packId: "installed:claude", directory: path.join(fixtures, "claude", "skills", "tdd") };
+  const omission = (skill: Skill & { directory: string }, all: boolean) => ({ ...skill, reason: "same-name" as const, missing: all ? ["claude", "codex"] : ["codex"], all });
+  const profiles = (name: string) => [false, true].flatMap((on) => cases.flatMap((first) => cases.map((second) => {
+    const pair = [first, second];
+    const profile: Profile = {
+      name, on,
+      members: [{ packId: other.packId }, ...skills.flatMap((skill, i) => pair[i] === "not held" ? [] : [{ packId: pack.id, skillName: skill.name }])],
+      leftOut: [omission(other, true), ...skills.flatMap((skill, i) => pair[i] === "partial" || pair[i] === "left out" ? [omission(skill, pair[i] === "left out")] : [])],
+    };
+    return { profile, pair };
+  })));
+  const daily = profiles("Daily"), review = profiles("Review");
+  for (const a of daily) for (const b of review) for (let switches = 0; switches < 4; switches++) {
+    const enabled = (_pack: string, name: string) => Boolean(switches & (name === "tdd" ? 1 : 2));
+    const both = [a.profile, b.profile];
+    const expected = skills.map((_, i) => [a, b].some(({ profile, pair }) => profile.on && (pair[i] === "partial" || pair[i] === "supplied")));
+    const state = packSwitchState(pack, [], enabled, both);
+    const context = JSON.stringify({ a: a.pair, b: b.pair, on: both.map((p) => p.on), switches });
+    assert.equal(state.activeCount, skills.filter((skill, i) => enabled(pack.id, skill.name) && expected[i]).length, context);
+    for (const [i, skill] of skills.entries()) {
+      const activity = profileActivity(both, skill);
+      const held = [a, b].filter(({ profile, pair }) => profile.on && pair[i] !== "not held");
+      const missing = !held.length || held.some(({ pair }) => pair[i] === "supplied") ? [] : expected[i] ? ["codex"] : ["claude", "codex"];
+      assert.equal(activity.activeInProfile, expected[i], context);
+      assert.deepEqual(activity.missingFor ?? [], missing, context);
+      assert.deepEqual(activity.omissions?.map((row) => row.profile) ?? [], held.filter(({ pair }) => pair[i] !== "supplied").map(({ profile }) => profile.name), context);
+    }
+  }
+});
+
+test("Library and profile rows keep the last switch's omissions after a repair, and show only the agents that got each copy", async (t) => {
+  const { service, doc, dir, nav, button, refresh, tick, until } = await setup(t, undefined, (root) => {
+    const claude = path.join(root, "claude");
+    const skills = path.join(claude, "skills");
+    fs.cpSync(path.join(fixtures, "pstack", "skills", "blast-radius"), path.join(skills, "blast-radius"), { recursive: true });
+    return { homes: { packdeck: path.join(root, "packdeck"), claude, codex: path.join(root, "codex"), gemini: path.join(root, "gemini"), grok: path.join(root, "grok"),
+      skillRoots: [{ id: "claude", path: skills, harnesses: ["claude", "grok"], configHarnesses: ["claude", "grok"] }] } };
+  });
+  service.scan();
+  service.createProfile("Daily");
+  service.addToProfile("Daily", "installed:claude");
+  service.addToProfile("Daily", "matt");
+  const installed = path.join(dir, "claude", "skills", "tdd");
+  fs.mkdirSync(installed);
+  fs.writeFileSync(path.join(installed, "SKILL.md"), "---\nname: tdd\ndescription: The team's testing guide\n---\n\nRun the focused tests first.\n");
+  service.scan();
+  const file = path.join(dir, "packdeck", "library", "matt", "files", "skills", "grill-with-docs", "SKILL.md");
+  const original = fs.readFileSync(file);
+  fs.unlinkSync(file);
+  service.on("Daily");
+  fs.writeFileSync(file, original);
+  nav("skills");
+  await until("the library opens", () => doc.querySelector('[data-focus-key="skills-mode:packs"]'));
+  refresh();
+  await tick();
+  await until("the profile arrives", () => doc.querySelector('#app[aria-busy=false]'));
+  button("By agent / pack").click();
+  const matt = () => doc.querySelector<HTMLButtonElement>('[data-focus-key="pack:matt"]');
+  await until("the pack is listed", matt);
+  matt()!.click();
+  const row = (name: string) => doc.querySelector(`[data-focus-key="library-reader:matt:${name}"]`)?.closest("tr");
+  await until("the pack opens", () => row("tdd"));
+  assert.match(doc.querySelector(".detail-head")!.textContent!, /1 active · 2\/2 in library · 1 left out/);
+  assert.match(row("grill-with-docs")!.textContent!, /In libraryLeft out of Daily/);
+  assert.match(row("tdd")!.textContent!, /Left out of Daily’s copy for Codex and Antigravity/);
+  await openProfile(doc, "Daily");
+  const member = (name: string) => doc.querySelector(`[data-focus-key="profile-reader:Daily:matt:${name}"]`)!.closest("li")!;
+  assert.match(member("grill-with-docs").textContent!, /Left out.*couldn’t read SKILL.md/);
+  assert.ok(!member("grill-with-docs").querySelector('[role="img"]'));
+  assert.equal(member("tdd").querySelector('[role="img"]')?.getAttribute("aria-label"), "Claude Code, Grok Build terminal");
+  assert.match(member("tdd").textContent!, /Left out for Codex and Antigravity/);
+  service.off("Daily");
+  service.on("Daily");
+  nav("skills");
+  await tick();
+  refresh();
+  await tick();
+  await until("the repair refresh finishes", () => doc.querySelector('#app[aria-busy=false]'));
+  await openProfile(doc, "Daily");
+  assert.ok(member("grill-with-docs").querySelector('[role="img"]'));
+  assert.doesNotMatch(member("grill-with-docs").textContent!, /Left out/);
+});

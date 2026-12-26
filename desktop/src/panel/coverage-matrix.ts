@@ -12,6 +12,7 @@ import type {
   SnapshotDrift,
 } from "../../../src/types.ts"
 import type { CatalogSkill, HarnessSkillState } from "./model.ts"
+import { omissionLabel } from "./hub-shared.ts"
 
 export type MatrixItemKind = "skill" | "hook" | "agent" | "mcp" | "command"
 export type MatrixKindFilter = "all" | MatrixItemKind
@@ -470,12 +471,12 @@ function skillRow(
       rawStatus: s.status,
       canToggle: Boolean(item.installed && (s.canToggle || s.offAnyway)),
       mode: s.mode,
-      detail: s.detail,
+      detail: s.detail ?? item.omissions?.filter((row) => row.missing.includes(s.harness)).map(omissionLabel).join("; "),
       duplicateStatus: duplicate,
       drifted: isDrifted,
       driftDetail: isDrifted ? driftEntry!.detail : undefined,
       inLibrary: !item.installed,
-      activeInProfile: item.activeInProfile,
+      activeInProfile: item.activeInProfile && !item.missingFor?.includes(s.harness),
       quarantined: item.quarantined && s.status === "quarantined",
     })
   }
