@@ -720,19 +720,20 @@ test("bounded check: hook and agent profile members never falsely satisfy skill 
   assert.equal(cases, 24);
 });
 
-// User request (fewer controls on Skills; VISION.md keeps Hooks visible): only an empty Subagents, MCP or Commands
-// section that is not open and has no failure to report loses its tab.
-test("bounded check: only an empty Subagents, MCP or Commands section, not open and with no failure to report, has no tab (238 cases)", () => {
+// User request (fewer controls on Skills; VISION.md keeps Hooks visible) and its approved plan (one button for each type
+// the person has): only an empty type other than Skills and Hooks, not open and with no failure to report, has no button.
+// How many plugins and instruction files there are can be unknown, and an unknown number is not an empty type.
+test("bounded check: only an empty type other than Skills and Hooks, not open and with no failure to report, has no button (322 cases)", () => {
   const tabs: HubTab[] = ["skills", "hooks", "agents", "mcp", "commands", "native-plugins", "instructions"];
   let cases = 0;
   const hidden = new Set<string>();
-  for (const id of tabs) for (const open of tabs) for (const entries of id === "native-plugins" || id === "instructions" ? [null] : [0, 1, 40]) for (const failed of [false, true]) {
+  for (const id of tabs) for (const open of tabs) for (const entries of id === "native-plugins" || id === "instructions" ? [null, 0, 1, 40] : [0, 1, 40]) for (const failed of [false, true]) {
     cases++;
     if (!hubTabShown(id, entries, open, failed)) hidden.add(`${id} ${entries} while ${open}${failed ? ", failed" : ""}`);
   }
-  const expected = ["agents", "mcp", "commands"].flatMap((id) => tabs.filter((open) => open !== id).map((open) => `${id} 0 while ${open}`));
+  const expected = ["agents", "mcp", "commands", "native-plugins", "instructions"].flatMap((id) => tabs.filter((open) => open !== id).map((open) => `${id} 0 while ${open}`));
   assert.deepEqual([...hidden].sort(), expected.sort());
-  assert.equal(cases, 238);
+  assert.equal(cases, 322);
 });
 
 // User request (fewer controls on Skills): a skill's agent buttons leave its card, so the card itself must name every

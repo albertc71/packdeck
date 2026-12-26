@@ -740,7 +740,6 @@ test("Library names a failed read on open and Refresh, then clears the alert onc
     await waitForDom(doc, `Refresh recovers after fixing ${relative}`, () => idle() && !alert());
   }
 });
-
 // Library can show these rows before their state is known, but Off requires a confirmed exclusion.
 for (const [tab, label, item] of [["hooks", "Filter hooks by status", "npm run verify"], ["agents", "Filter agents by status", "reviewer"]]) {
   test(`Library excludes unknown ${tab} from Off and includes confirmed exclusions`, { skip: readsEverything }, async (t) => {
@@ -786,4 +785,42 @@ test("Library keeps a readable system skill switch in By agent / pack", async (t
   const control = button("Switch review");
   assert.equal(control.disabled, false);
   assert.equal(control.getAttribute("aria-checked"), "true");
+});
+
+// VISION.md: a file Packdeck cannot read is left alone "and says so". A type the person has none of has no button, so
+// Instructions has to stay while it holds the only notice about a rules folder Packdeck could not open.
+test("the Instructions button stays with no instruction file while a rules folder is closed, names the folder, and goes once it opens", { skip: readsEverything }, async (t) => {
+  let reopen = () => {};
+  try {
+    const { doc, nav, refresh } = await setup(t, undefined, (dir) => {
+      const homes = {
+        packdeck: path.join(dir, "packdeck"),
+        claude: path.join(dir, "claude"),
+        codex: path.join(dir, "codex"),
+        gemini: path.join(dir, "gemini"),
+        grok: path.join(dir, "grok"),
+        copilot: path.join(dir, "copilot"),
+        cursor: path.join(dir, "cursor"),
+        userHome: dir,
+        skillRoots: [],
+      };
+      const rules = path.join(homes.claude, "rules");
+      fs.mkdirSync(rules, { recursive: true });
+      reopen = denyRead(rules);
+      return { homes };
+    });
+    const typeButton = (id: string) => doc.querySelector<HTMLButtonElement>(`[data-focus-key="hub-tab:${id}"]`);
+    nav("skills");
+    await waitForDom(doc, "the Instructions button", () => typeButton("instructions"));
+    typeButton("instructions")!.click();
+    await waitForDom(doc, "the notice", () =>
+      /Could not list rules folder: ~\/claude\/rules \((EACCES|EPERM)\)/.test(doc.querySelector('.skills-hub [role="alert"]')?.textContent ?? ""));
+
+    reopen();
+    await refresh();
+    typeButton("skills")!.click();
+    await waitForDom(doc, "no Instructions button once the empty folder opens", () => !typeButton("instructions"));
+  } finally {
+    reopen();
+  }
 });
