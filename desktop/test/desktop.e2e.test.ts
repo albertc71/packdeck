@@ -1573,6 +1573,9 @@ journey("beside a closed folder of subagents, a skill switch, a profile switch, 
   const reviewer = path.join(subagents, "reviewer");
   let reopen = denyRead(reviewer);
   try {
+    // The folder notice moves the switch down. Let it appear before a click can land on the row above instead.
+    await click(page, "Refresh");
+    await closedNotice(page, "Subagent").getByText(`${reviewer} (`).waitFor();
     const skill = page.locator("[data-skill-key]").getByRole("switch", { name: /^Toggle deploy-checks/ });
     await skill.click();
     await goesOn(reviewer, "changed", "a skill switch", "skill");
