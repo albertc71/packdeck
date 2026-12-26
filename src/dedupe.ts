@@ -2899,6 +2899,11 @@ function codexCopy(codexHome: string, slug: string, warnings?: DedupeWarning[]):
   }
 }
 
+export function antigravityPluginEnabled(plugins: unknown, slug: string): boolean {
+  const setting = (plugins as Record<string, unknown> | undefined)?.[slug];
+  return setting !== false && (setting as { enabled?: unknown } | undefined)?.enabled !== false;
+}
+
 // The plugin folders each agent loads for the profiles. Claude Code is given Packdeck's own. Codex runs the copy it
 // installed, which falls behind Packdeck's own when an install fails, so its copy counts wherever it holds one. Grok Build
 // loads the copy in its plugins folder unless its config disables it. Packdeck delivers no plugin to Antigravity, so what
@@ -2917,14 +2922,12 @@ export function loadedPlugins(
   const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
   const config = path.join(homes.gemini, "config.json");
-  const agyConfig = readingLibrary() ? readJsonSettings(config) : readJsonSafe(config, [], "antigravity", homes.userHome ?? "");
-  const agySettings = (agyConfig?.plugins ?? {}) as Record<string, unknown>;
-  const agyDisabled = (slug: string) => agySettings[slug] === false || (agySettings[slug] as { enabled?: unknown } | undefined)?.enabled === false;
+  const agySettings = (readingLibrary() ? readJsonSettings(config) : readJsonSafe(config, [], "antigravity", homes.userHome ?? ""))?.plugins;
   const generated = path.join(home, "generated", "marketplace", "plugins");
   const places: Record<CopyHarness, { root: string; loads: (slug: string, on: boolean) => boolean }> = {
     claude: { root: generated, loads: (_, on) => on },
     codex: { root: generated, loads: (_, on) => on },
-    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && !agyDisabled(slug) },
+    antigravity: { root: path.join(homes.gemini, "plugins"), loads: (slug) => !unreadInLibrary(config) && antigravityPluginEnabled(agySettings, slug) },
     grok: { root: grokPluginsDir, loads: (slug, on) => on && inGrok.has(slug) },
   };
   const plugins = COPY_HARNESSES

@@ -18,6 +18,7 @@ import {
 import { programKind } from "./checks.ts";
 import { closedBy, folderEntries, outermostClosed, refuseLeftOut, reportClosedEntry } from "./closed-folders.ts";
 import {
+  antigravityPluginEnabled,
   canonicalHookIdentity,
   comparableMatcher,
   enabledAntigravityGroup,
@@ -44,7 +45,7 @@ import { normalizePath, type SettingsReader } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
 import { isPlainFile, readHookHome, readShHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { HOOK_MATCHER_MAX } from "./hook-trigger-preview.ts";
-import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes, skillLinkName } from "./paths.ts";
+import { entityAllowRoots, insideRoot, packFilesRoot, reachedThroughLink, resolveHarnessHomes, skillLinkName } from "./paths.ts";
 import { ANTIGRAVITY_EVENTS, antigravityHookGrouped, antigravityMatcher, askedProgram, DECLARATION_FILES, gateFrontMatter, MANIFESTS, packParts, ROOT_WORD, SOURCE_LIMITS, targetEntry, type ExecPart, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import { scriptWordIndex } from "./script-word.ts";
@@ -1567,7 +1568,12 @@ interface LoadedPackHooks {
   held: Map<HarnessId, { slug: string; identity: CanonicalIdentity }[]>;
 }
 
-// The agents that load a plugin holding each pack hook. A yes alone loads nothing: a profile leaves out a hook
+function pluginJson(file: string): Record<string, unknown> {
+  const value = parseJsonOrJsonc(safeReadText(file) ?? "")?.value;
+  return isRecord(value) ? value : {};
+}
+
+// The agents that load a plugin holding each approved pack hook. A yes alone loads nothing: a profile leaves out a hook
 // for an agent that already has it from its settings, and a skill's hook together with the skill. Two hooks with the
 // same words give the same text, so each text found is counted once, in the order the profile wrote its parts.
 function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>): LoadedPackHooks {
@@ -1576,15 +1582,11 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
   const profiles = loadProfiles(home);
   // Antigravity can load an installed copy even when every profile is off.
   if (profiles.length === 0) return { loaded, held };
-  const json = (file: string): Record<string, unknown> => {
-    const value = parseJsonOrJsonc(safeReadText(file) ?? "")?.value;
-    return isRecord(value) ? value : {};
-  };
   for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, profiles).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const hooksFile = path.join(folder, config);
-    const installed = installedInCodex || harness === "antigravity" ? json(hooksFile) : undefined;
+    const installed = installedInCodex || harness === "antigravity" ? pluginJson(hooksFile) : undefined;
     if (installed) {
       const copies = held.get(harness) ?? [];
       for (const { identity, asksFirst } of pluginHooks(installed, hooksFile, folder, harness, slug, true)) {
@@ -1600,13 +1602,13 @@ function loadedPackHooks(home: string, homes: Homes, hooks: ReadonlyMap<string, 
       const known = uncounted.get(file);
       if (known) return known;
       const full = path.join(folder, file);
-      const value = file === config ? installed ?? json(full) : { hooks: gateFrontMatter(Buffer.from(safeReadText(full) ?? ""))?.values.get("hooks") };
+      const value = file === config ? installed ?? pluginJson(full) : { hooks: gateFrontMatter(Buffer.from(safeReadText(full) ?? ""))?.values.get("hooks") };
       const events = isRecord(value.hooks) ? value.hooks : {};
       const read = new Map(Object.entries(events).map(([key, groups]): [string, string[]] => [key, Array.isArray(groups) ? groups.map((group) => JSON.stringify(group)) : []]));
       uncounted.set(file, read);
       return read;
     };
-    const written = json(path.join(folder, PARTS_RECORD)).parts;
+    const written = pluginJson(path.join(folder, PARTS_RECORD)).parts;
     for (const row of Array.isArray(written) ? written : []) {
       const hook = isRecord(row) && typeof row.id === "string" ? hooks.get(row.id) : undefined;
       if (!hook || row.hash !== hook.part.hash) continue;
@@ -1639,7 +1641,7 @@ export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", 
 // Returns each hook as its pack declares it and what the agents load of them.
 function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
-  const tracked = new Map<string, { part: ExecPart; skill?: string }>();
+  const approved = new Map<string, { part: ExecPart; skill?: string }>();
   const packs = loadPacks(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
@@ -1674,10 +1676,10 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
         const normEvent = displayHookEvent(hook.event ?? "Hook");
         const matcher = entry?.matcher ?? hook.matcher ?? "";
         const argv = hook.launch ?? (command ? splitShellWords(command) : []);
-        if (on || activeFor.includes("antigravity")) {
+        if (on) {
           const declaredIn = path.resolve(parts.root, hook.config);
           const skill = hook.inText && pack.skills.find((item) => path.resolve(item.directory, "SKILL.md") === declaredIn);
-          tracked.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
+          approved.set(hook.id, { part: hook, ...(skill ? { skill: skillLinkName(skill.name) } : {}) });
         }
         const harnesses = [...LIBRARY_HOOK_HARNESSES];
         const files = hook.named.length > 0 ? [...hook.named] : [...hook.support.keys()];
@@ -1730,7 +1732,22 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       }
     }
   }
-  return { parts: declared, ...loadedPackHooks(home, homes, tracked) };
+  const { loaded, held } = loadedPackHooks(home, homes, approved);
+  // The audit can find an older hash or a profile's former name. Check the switches at that copy, not at the current name.
+  const files = new Map<string, Record<string, unknown>>();
+  const auditedJson = (file: string, within: string) => {
+    if (!files.has(file)) files.set(file, reachedThroughLink(file, within) ? {} : pluginJson(file));
+    return files.get(file)!;
+  };
+  for (const { id, where, reader } of audited) {
+    if (reader !== "antigravity" || !declared.has(id) || approved.has(id) || loaded.has(id)) continue;
+    const agentHome = path.dirname(path.dirname(where));
+    const settings = auditedJson(path.join(agentHome, "config.json"), agentHome);
+    if (!antigravityPluginEnabled(settings.plugins, path.basename(where))) continue;
+    const groups = auditedJson(path.join(where, "hooks.json"), agentHome);
+    if (enabledAntigravityGroup(groups[id])) loaded.set(id, [{ harness: "antigravity" }]);
+  }
+  return { parts: declared, loaded, held };
 }
 
 function appendQuarantinedAndStashedHooks(home: string, records: HookRecord[]): void {
