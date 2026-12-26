@@ -65,7 +65,7 @@ import {
 } from "./terminal-launch.ts";
 import { approvedNow, loadApprovals, saveApprovals, type Approval } from "./approvals.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
-import { couldNotRead, gateFrontMatter, lostWith, packParts, shownEntries, unlistedFolder, unreadMayHold, type ExecPart, type Inventory } from "./plugin-parts.ts";
+import { couldNotRead, gateFrontMatter, lostWith, packParts, PART_WORDS, shownEntries, unlistedFolder, unreadMayBe, unreadMayHold, type ExecPart, type Inventory, type UnreadPart } from "./plugin-parts.ts";
 import { fingerprint, frontmatter, linkedInsideDetail, linkedParentDetail, linksBefore, listSkillFiles, readSkillFile, skillTextFile, unopenedInsideDetail, unreadableDetail, type DiscoverOptions } from "./skills.ts";
 import {
   parseSource,
@@ -3417,7 +3417,7 @@ export function openEngine(options: EngineOptions) {
       const takeovers = discoverTakeovers({ ...options.homes, inactiveAgents: [] }, packs);
       const listed = new Set<string>();
       const allowPackageRunners = packageRunnersAllowed(options.home);
-      // The picked commands and subagents the list shows.
+      // The picked commands and subagents the list shows, or names as ones it cannot show.
       const met = new Set<ProfileMember>();
       const picks = (members: ProfileMember[], matches: (member: ProfileMember) => boolean): boolean => {
         const picked = members.filter(matches);
@@ -3432,35 +3432,35 @@ export function openEngine(options: EngineOptions) {
         const read = packParts(filesRoot, pack, inventory, { allowPackageRunners });
         // A folder Packdeck could not list may hold a plugin it cannot show, so the folder is listed in its place.
         const unsearched = read.unsearched.map((folder) => ({ kind: "unsearched" as const, packId: pack.id, folder, reason: `${unlistedFolder(folder)}, so what it holds cannot be shown` }));
+        // The files picked here, or all of a whole pack's, that hold a command or subagent but could not be read or used.
+        const ownUnread = new Set<UnreadPart>();
         const partRows = read.flatMap((parts) => {
           const root = path.relative(filesRoot, parts.root).split(path.sep).join("/") || ".";
           const hooks = isWhole ? parts.hooks : parts.hooks.filter((part) => profileFilter!.selectedHookIds.has(part.id));
           const servers = isWhole ? parts.servers : parts.servers.filter((part) => profileFilter!.selectedMcpIds.has(part.id));
-          const commands = isWhole
-            ? parts.commands
-            : parts.commands.filter((part) => {
-                const cmdName = part.name.replace(/\.md$/i, "");
-                const cmdId = libraryCommandId(pack.id, root, part.file);
-                return picks(
-                  profileFilter!.selectedCommands,
-                  (member) =>
-                    member.packId === pack.id &&
-                    (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
-                );
-              });
-          const agents = isWhole
-            ? parts.agents
-            : parts.agents.filter((part) => {
-                const agentName = frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "");
-                return picks(
-                  profileFilter!.selectedAgents,
-                  (member) =>
-                    member.packId === pack.id &&
-                    (member.memberId === `library:${pack.id}:agent:${part.name}` ||
-                      member.memberId === part.name ||
-                      member.memberName?.toLowerCase() === agentName.toLowerCase()),
-                );
-              });
+          const commandShown = (part: { name: string; file: string }) => {
+            const cmdName = part.name.replace(/\.md$/i, "");
+            const cmdId = libraryCommandId(pack.id, root, part.file);
+            return isWhole || picks(
+              profileFilter!.selectedCommands,
+              (member) =>
+                member.packId === pack.id &&
+                (member.memberId ? member.memberId === cmdId : member.memberName?.toLowerCase() === cmdName.toLowerCase()),
+            );
+          };
+          const agentShown = (part: { name: string }, agentName: string) => isWhole || picks(
+            profileFilter!.selectedAgents,
+            (member) =>
+              member.packId === pack.id &&
+              (member.memberId === `library:${pack.id}:agent:${part.name}` ||
+                member.memberId === part.name ||
+                member.memberName?.toLowerCase() === agentName.toLowerCase()),
+          );
+          const commands = parts.commands.filter(commandShown);
+          const agents = isWhole ? parts.agents : parts.agents.filter((part) => agentShown(part, frontmatter(part.bytes.toString("utf8"), "name") ?? part.name.replace(/\.md$/i, "")));
+          for (const part of parts.unread) {
+            if (part.kind === "command" ? commandShown(part) : agentShown(part, part.name.replace(/\.md$/i, ""))) ownUnread.add(part);
+          }
           for (const part of [...hooks, ...servers]) listed.add(part.id);
           const text = [...commands, ...agents].map((part) => ({
             kind: part.kind,
@@ -3474,7 +3474,8 @@ export function openEngine(options: EngineOptions) {
           }));
           return [...text, ...[...hooks, ...servers].map((part) => describePart(part, approvals, active, native, opts?.summary === true))];
         });
-        // A manifest, config or linked folder it could not read is listed too, unless every part picked that it may hold is shown.
+        // A manifest, config or linked folder it could not read is listed too, unless every part picked that it may hold is
+        // shown, or named as one the list cannot show.
         const missing = profileFilter?.members.filter((member) => member.packId === pack.id && !met.has(member) && !listed.has(member.memberId ?? "")) ?? [];
         const unread = read.unreadConfigs
           .map((found) => ({
@@ -3486,7 +3487,13 @@ export function openEngine(options: EngineOptions) {
             ...(found.is === "folder" || found.is === "part-folder" ? { kind: "unsearched" as const, packId: pack.id, folder: found.place } : { kind: "unread" as const, packId: pack.id, file: found.place }),
             reason: `${lostWith(found)} cannot be shown; Packdeck ${couldNotRead(found)}`,
           }));
-        return [...partRows, ...unsearched, ...unread];
+        const unreadTexts = read.flatMap((parts) => parts.unread
+          .filter((part) => ownUnread.has(part) || missing.some((member) => unreadMayBe(part, member)))
+          .map((part) => {
+            const file = path.relative(filesRoot, path.join(parts.root, part.file)).split(path.sep).join("/");
+            return { kind: "unread" as const, packId: pack.id, file, reason: `the ${PART_WORDS[part.kind]} ${part.name} cannot be shown; Packdeck ${couldNotRead({ place: file, error: part.error })}` };
+          }));
+        return [...partRows, ...unsearched, ...unread, ...unreadTexts];
       });
       // A copy can still hold a part whose pack or entry is gone, or one Packdeck cannot name; each is listed too, so
       // nothing an agent may run is missing from the list. A profile's list names only copies of that profile's plugin.
