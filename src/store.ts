@@ -878,6 +878,14 @@ function packRelative(root: string, directory: string): string {
   return path.relative(root, directory).split(path.sep).join("/") || ".";
 }
 
+// The folder that --skills must name, inside root, to list this skill at relativePath again.
+function folderToName(root: string, skill: SkillRecord, relativePath: string | undefined): string {
+  const folder = packRelative(root, skill.directory);
+  if (!relativePath) return folder;
+  const candidate = packRelative(root, path.join(skill.directory, path.posix.relative(relativePath, ".")));
+  return candidate === ".." || candidate.startsWith("../") || path.isAbsolute(candidate) ? folder : candidate;
+}
+
 // Every switch resolves the skills each profile holds by name, so a second, different copy of one would stop them all, a
 // skill gone from the path its profile recorded would stop that profile, and leaving out the held skill's folder for a
 // different copy of the same name would swap it silently. A path the pack already lacked, as an imported profile can hold,
@@ -910,14 +918,8 @@ function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord, fi
         }
         if (resolved.some((prev) => sameSkillFolder(prev.directory, next.directory) || sameSkillCopy(filesRoot, prev, next))) continue;
         const to = packRelative(root, next.directory);
-        const keepFolder = (skill: SkillRecord) => {
-          const folder = packRelative(root, skill.directory);
-          if (!relativePath) return folder;
-          const candidate = packRelative(root, path.join(skill.directory, path.posix.relative(relativePath, ".")));
-          return candidate === ".." || candidate.startsWith("../") || path.isAbsolute(candidate) ? folder : candidate;
-        };
         const froms = [...new Set(resolved.map((skill) => packRelative(root, skill.directory)))].join(" or ");
-        const keeps = [...new Set(resolved.map(keepFolder))].join(" or ");
+        const keeps = [...new Set(resolved.map((skill) => folderToName(root, skill, relativePath)))].join(" or ");
         throw new PackdeckError(`${profile.name} holds ${skillName} from ${froms}, not ${to}; keep ${keeps} with --skills, or remove ${skillName} from ${profile.name} first`);
       }
       const lost = before.skills.find(held);
@@ -1147,11 +1149,28 @@ function restorePackFiles(
     const from = packDir(staging, candidate.id);
     const fromFiles = path.join(from, "files");
     const to = packDir(home, existing.id);
-    const candidatePairs = candidate.skills.flatMap((skill) => {
+    const pairsIn = (skills: SkillRecord[]) => skills.flatMap((skill) => {
       const folder = skillRelFolder(fromFiles, skill.directory);
       return folder === null ? [] : [{ name: skill.name, folder }];
     });
-    assertRestoredSkills(home, existing, candidatePairs, fromFiles);
+    const candidatePairs = pairsIn(candidate.skills);
+    const files = packFilesRoot(home, existing.id);
+    const root = path.join(files, candidate.sourceSubpath ?? "");
+    const toName = (skills: SkillRecord[]) => [...new Set(skills.map((skill) => folderToName(root, skill, skill.relativePath)))];
+    const leftOut = skillFolders.length === 0 ? [] : existing.skills.filter((skill) => {
+      const folder = skillRelFolder(files, skill.directory);
+      return folder !== null && !candidatePairs.some((pair) => pair.name === skill.name && pair.folder === folder);
+    });
+    // Staging copied the whole source, whichever folders were named, so a skill they only left out is still there and one
+    // the source lost is not. Reading the recorded folders, not every skill, also shows that naming them brings it back.
+    // A folder that became a link in the source is not read, since it can lead outside the staged copy.
+    const sourcePairs = leftOut.length === 0 ? [] : pairsIn(readNamedSkillFolders(fromFiles, existing.id, existing.author,
+      foldersFor(toName(leftOut), candidate.sourceSubpath || null).filter((folder) => routeLeaf(insidePack(fromFiles, folder), fromFiles)?.isDirectory())));
+    assertRestoredSkills(home, existing, [...candidatePairs, ...sourcePairs], fromFiles);
+    if (leftOut.length > 0) {
+      const skills = [...new Set(leftOut.map((skill) => `${skill.name} in ${packRelative(root, skill.directory)}`))].join(", ");
+      throw new PackdeckError(`${existing.id} cannot be restored because the folders named with --skills leave out ${skills}, so Packdeck left the library copy alone; name ${toName(existing.skills).join(" and ")} with --skills instead`);
+    }
     const stagedPack: PackRecord = {
       ...candidate,
       id: existing.id,
