@@ -1608,12 +1608,14 @@ function extractHooksFromObject(
   }
 }
 
-// A fallback cannot run beside the matching direct start. Stripping its guard for comparison would mark the
-// settings hook as running twice even after Codex installed the replacement.
-export function pluginHookIdentities(declared: Record<string, unknown>, file: string, pluginRoot: string): CanonicalIdentity[] {
+// Antigravity keeps a separate event map under each hook id. The other plugins share one under "hooks".
+export function pluginHooks(
+  declared: Record<string, unknown>, file: string, pluginRoot: string, harness: CopyHarness, slug: string, anyLauncher = false,
+): DedupeItem[] {
   const items: DedupeItem[] = [];
-  extractHooksFromObject(declared, "", file, items, path.dirname(file), undefined, pluginRoot, true, true);
-  return items.filter((item) => !item.asksFirst).map(({ identity }) => identity);
+  const maps = harness === "antigravity" ? Object.values(declared) : [declared.hooks];
+  for (const hooks of maps) extractHooksFromObject({ hooks }, `published:${slug}`, file, items, path.dirname(file), undefined, pluginRoot, true, anyLauncher);
+  return items;
 }
 
 type LocalScript = { bytes: Buffer; args: string; argv: string[]; launcher: string[]; file: string; fileName?: string };
@@ -2999,38 +3001,13 @@ function scanPublishedPluginForHarness(
   }
 
   // 2. Published hooks for this harness.
-  if (harness === "antigravity") {
-    const agyHooksFile = path.join(pluginDir, "hooks.json");
-    const parsed = readJsonSafe(agyHooksFile, warnings, harness);
-    if (parsed) {
-      const before = items.length;
-      for (const value of Object.values(parsed)) {
-        if (value && typeof value === "object" && !Array.isArray(value)) {
-          extractHooksFromObject({ hooks: value }, `published:${slug}`, agyHooksFile, items, pluginDir, undefined, pluginDir);
-        }
-      }
-      for (let i = before; i < items.length; i++) {
-        items[i].sourceKind = "profile";
-        items[i].profileName = profile.name;
-        items[i].slug = slug;
-        items[i].targetHarnesses = [harness];
-      }
-    }
-  } else {
-    const hooksRel = harness === "codex" && typeof manifest?.hooks === "string"
-      ? manifest.hooks
-      : "hooks/hooks.json";
-    const hooksFile = path.resolve(pluginDir, hooksRel);
-    const parsed = readJsonSafe(hooksFile, warnings, harness);
-    if (parsed) {
-      const before = items.length;
-      extractHooksFromObject(parsed, `published:${slug}`, hooksFile, items, path.dirname(hooksFile), undefined, pluginDir);
-      for (let i = before; i < items.length; i++) {
-        items[i].sourceKind = "profile";
-        items[i].profileName = profile.name;
-        items[i].slug = slug;
-        items[i].targetHarnesses = [harness];
-      }
+  const hooksRel = harness === "antigravity" ? "hooks.json"
+    : harness === "codex" && typeof manifest?.hooks === "string" ? manifest.hooks : "hooks/hooks.json";
+  const hooksFile = path.resolve(pluginDir, hooksRel);
+  const parsed = readJsonSafe(hooksFile, warnings, harness);
+  if (parsed) {
+    for (const hook of pluginHooks(parsed, hooksFile, pluginDir, harness, slug)) {
+      items.push({ ...hook, sourceKind: "profile", profileName: profile.name, slug, targetHarnesses: [harness] });
     }
   }
 
