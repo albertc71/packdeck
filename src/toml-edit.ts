@@ -1075,7 +1075,7 @@ export function readTomlMcpServerTrees(text: string): Array<{ name: string; valu
     const into = target ?? (header.length === 0 && statement.keys[0] === "mcp_servers" ? root : null);
     if (!into) continue;
     const keys = target ? statement.keys : statement.keys.slice(1);
-    const value = parseTomlValueAt(text, statement.valueStart);
+    const value = parseTomlValueAt(text, statement.valueStart, true, true);
     if (value === undefined) return null;
     if (keys.length === 0) {
       if (isTable(value)) for (const [name, inner] of Object.entries(value)) put(root, name, inner);
@@ -1601,7 +1601,9 @@ function splitTomlTopLevel(inner: string): string[] {
   return parts;
 }
 
-function parseTomlScalar(raw: string, allowDottedInline = false): unknown {
+// whole is for a reader that must judge every value: the answer is undefined when any part inside the value does not
+// parse, where the loose reading leaves that part out, and a number or date in a form only TOML has counts as parsed.
+function parseTomlScalar(raw: string, allowDottedInline = false, whole = false): unknown {
   const trimmed = stripTomlCommentsMultiline(raw).trim();
   if (!trimmed) return undefined;
   if (trimmed === "true") return true;
@@ -1611,31 +1613,31 @@ function parseTomlScalar(raw: string, allowDottedInline = false): unknown {
     try { return unquote(trimmed); } catch { return undefined; }
   }
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    return allowDottedInline ? parseTomlInlineTableObject(trimmed) : Object.fromEntries(parseTomlInlineTable(trimmed));
+    return allowDottedInline ? parseTomlInlineTableObject(trimmed, whole) : Object.fromEntries(parseTomlInlineTable(trimmed));
   }
   if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
-    return splitTomlTopLevel(trimmed.slice(1, -1))
-      .map((item) => parseTomlScalar(item, allowDottedInline))
-      .filter((item) => item !== undefined);
+    const items = splitTomlTopLevel(trimmed.slice(1, -1)).map((item) => parseTomlScalar(item, allowDottedInline, whole));
+    return whole && items.includes(undefined) ? undefined : items.filter((item) => item !== undefined);
   }
-  return undefined;
+  if (!whole || !tomlBareValue.test(trimmed)) return undefined;
+  const number = Number(trimmed.replaceAll("_", ""));
+  return Number.isNaN(number) ? trimmed : number;
 }
 
 const inlineEntryLine = new RegExp(
   String.raw`^\s*(${headerKey.source}(?:[ \t]*\.[ \t]*${headerKey.source})*)[ \t]*=[ \t]*([\s\S]*)$`,
 );
 
-function parseTomlInlineTableObject(raw: string): Record<string, unknown> {
+function parseTomlInlineTableObject(raw: string, whole = false): Record<string, unknown> | undefined {
   const trimmed = raw.trim();
   const out: Record<string, unknown> = {};
   if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return out;
   for (const part of splitTomlTopLevel(trimmed.slice(1, -1))) {
     const match = inlineEntryLine.exec(part);
-    if (!match) continue;
-    const keys = Array.from(match[1].matchAll(headerKey), ([token]) => keyName(token));
-    if (keys.length === 0 || keys.some((key) => key === null)) continue;
-    const v = parseTomlScalar(match[2], true);
+    const keys = Array.from(match?.[1].matchAll(headerKey) ?? [], ([token]) => keyName(token));
+    const v = match && keys.length > 0 && !keys.includes(null) ? parseTomlScalar(match[2], true, whole) : undefined;
     if (v !== undefined) setOwnPath(out, keys as string[], v);
+    else if (whole) return undefined;
   }
   return out;
 }
@@ -1655,7 +1657,7 @@ function parseTomlInlineTable(raw: string): Array<[string, unknown]> {
   return entries;
 }
 
-function parseTomlValueAt(text: string, start: number, allowDottedInline = false): unknown {
+function parseTomlValueAt(text: string, start: number, allowDottedInline = false, whole = false): unknown {
   let i = start;
   while (i < text.length && (text[i] === " " || text[i] === "\t")) i += 1;
   const rest = text.slice(i);
@@ -1672,15 +1674,15 @@ function parseTomlValueAt(text: string, start: number, allowDottedInline = false
   }
   if (rest.startsWith("[")) {
     const balanced = sliceTomlBalanced(text, i, "[", "]");
-    return balanced ? parseTomlScalar(balanced, allowDottedInline) : undefined;
+    return balanced ? parseTomlScalar(balanced, allowDottedInline, whole) : undefined;
   }
   if (rest.startsWith("{")) {
     const balanced = sliceTomlBalanced(text, i, "{", "}");
-    return balanced ? parseTomlScalar(balanced, allowDottedInline) : undefined;
+    return balanced ? parseTomlScalar(balanced, allowDottedInline, whole) : undefined;
   }
   const lineEnd = text.indexOf("\n", i);
   const line = text.slice(i, lineEnd < 0 ? text.length : lineEnd);
-  return parseTomlScalar(line, allowDottedInline);
+  return parseTomlScalar(line, allowDottedInline, whole);
 }
 
 // Every key a table's body sets, by its path. A value or a whole line this file cannot read is undefined.
