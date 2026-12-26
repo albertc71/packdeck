@@ -1088,7 +1088,7 @@ export async function stageImport(home: string, source: string, started?: (id: s
       };
       controller.signal.addEventListener("abort", stop, { once: true });
     });
-    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile }, ...(chosen ? { origin: chosen.origin, parser: true } : {}), ...(options.entry === undefined ? {} : { entry: options.entry }), received: 0, git, cleanups };
+    const context: StageContext = { home, id, dir, files, source: options.entry === undefined ? source : `${source.split("#", 1)[0]}#${options.entry}`, network, signal: controller.signal, abort, totals: { files: 0, bytes: 0, deadline: begun + FETCH_TIMEOUT_MS, signal: controller.signal, cancelFile }, ...(chosen ? { origin: chosen.origin, parser: true } : {}), ...(options.entry === undefined ? {} : { entry: options.entry }), received: 0, git, cleanups };
     const draft = await resolveStage(context, parsed, options.entry);
     if (chosen) draft.parserSource = true;
     if (options.entry !== undefined) draft.catalogEntry = options.entry;

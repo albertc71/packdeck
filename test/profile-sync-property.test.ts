@@ -28,10 +28,9 @@ import type { PackRecord, Profile, ProfileMember } from "../src/types.ts";
 //         imported profiles, and flags every unapproved executable part as requiring fresh local approval.
 // Rule 4: Round-tripping export -> import into an empty home (with matching portable packs) -> export
 //         preserves identical portable packs, profiles, and tags (excluding source-machine omitted counts).
-// Rule 5: Every supported remote pack source (owner/repo, owner/repo@<ref-or-skill>, GitHub/Git HTTPS
-//         URLs, archive #sha256/#@skill, well-known #@skill, marketplace #<entry>) exports as a non-null
-//         remote source that survives parsePortableProfileBundle unchanged and parses back in parseLink to
-//         the same target, pin, and skill selector (or retains the marketplace entry).
+// Rule 5 (profile export goal): Every supported remote pack source exports as a link that names the
+//         same repository, ref, archive pin, skill selector or marketplace entry, and re-import keeps
+//         that link. For packdeck add, this means the source it actually fetched, not an ignored # suffix.
 // Rule 6: URL credentials, query strings, arbitrary/malformed fragments, local machine paths, traversal
 //         segments, and local-only state markers never survive sanitizeRemoteSource, even with @ or #.
 
@@ -335,11 +334,11 @@ test(`property: remote source preservation, parseLink equivalence, idempotence, 
     const sha64 = hex(64);
     const secret = `CANARY_${i}_${rng.int(1_000_000)}`;
     const host = `${token(3, 7)}.example.org`;
-    const kind = i % 6;
+    const kind = i % 7;
 
     if (kind === 0) {
       // GitHub owner/repo and owner/repo@<ref-or-skill>
-      const at = rng.pick([undefined, skill, `v${rng.int(9)}.${rng.int(9)}`, refSegs, `refs/tags/v${rng.int(9)}`, sha40]);
+      const at = rng.pick([undefined, skill, `v${rng.int(9)}.${rng.int(9)}`, refSegs, `refs/tags/v${rng.int(9)}`, sha40, `${refSegs}.zip`]);
       const raw = `${owner}/${repo}${rng.chance(0.2) ? ".git" : ""}${at ? `@${at}` : ""}`;
       const sanitized = sanitizeRemoteSource(raw);
       assert.ok(sanitized, `case ${i}: shorthand ${raw} returned null`);
@@ -428,15 +427,23 @@ test(`property: remote source preservation, parseLink equivalence, idempotence, 
       const leaky = sanitizeRemoteSource(`${base}#token=${secret}`);
       assert.ok(leaky);
       assert.equal(leaky.source, base);
+    } else if (kind === 5) {
+      const repoName = `${owner}/${repo}`;
+      const tree = `github.com/${repoName}/tree/${refSegs}`;
+      const [stored, expected] = rng.pick([
+        [tree, `https://${tree}`],
+        [`${repoName}#v${rng.int(9)}`, repoName],
+        [`${repoName}/`, repoName],
+        [`${repoName}?token=${secret}`, repoName],
+      ]);
+      assert.deepEqual(sanitizeRemoteSource(stored), { source: expected, sourceKind: "github" });
     } else {
-      // Unsafe shorthand / local paths / state markers must always be rejected as null
       const bad = rng.pick([
         `${owner}/${repo}@/home/alice/${secret}`,
         `${owner}/${repo}@../${secret}`,
         `${owner}/${repo}@C:/Users/${secret}`,
         `${owner}/${repo}@-${token(2, 5)}`,
         `${owner}/${repo}@approvals.json`,
-        `${owner}/${repo}#v${rng.int(9)}`,
         `${owner}/${repo}@${token(2, 5)}//${token(2, 5)}`,
         `../${repo}`,
         `${owner}/..`,

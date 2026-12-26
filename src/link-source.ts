@@ -187,6 +187,10 @@ export function marketplaceRepository(url: URL, entry: string): GitSource | null
   return root ? githubRepo(root.owner, root.repo, { refpath: root.filePath, fileDepth: root.fileDepth, catalog: { link: url.href, entry } }) : null;
 }
 
+export function isMarketplaceEntryName(name: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(name);
+}
+
 export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[] {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new PackdeckError("invalid marketplace file");
   const data = value as { plugins?: unknown; metadata?: { pluginRoot?: unknown } };
@@ -196,7 +200,7 @@ export function marketplaceEntries(url: URL, value: unknown): MarketplaceEntry[]
   const names = new Set<string>();
   return data.plugins.map((raw): MarketplaceEntry => {
     const item = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-    const name = typeof item.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(item.name) ? item.name : null;
+    const name = typeof item.name === "string" && isMarketplaceEntryName(item.name) ? item.name : null;
     const description = typeof item.description === "string" ? item.description.slice(0, 1024) : "";
     const refuse = (source: string, reason: string): MarketplaceEntry => ({ name: name ?? "(unnamed)", description, source, stage: null, refused: reason });
     if (!name) return refuse("", "entry has no valid name");

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
+import { isMarketplaceEntryName, parseLink, type LinkSource } from "./link-source.ts";
 import { packFilesRoot, pluginSlug } from "./paths.ts";
 import { canonical, couldNotRead, lostWith, namedFilesDigests, onePerPlace, packParts, readUnderAnyManifest, unreadConfigHides, unreadFor, unreadManifestAdds, unreadMayBe, unreadMayHold, unsearchedFolders, unsearchedHides, within, type ExecPart, type PartKind, type PluginParts, type TextPart, type UnreadConfig, type UnreadPart, type UnreadSettings } from "./plugin-parts.ts";
 import { frontmatter } from "./skills.ts";
@@ -408,65 +409,37 @@ function portableFolderProblem(folder: string, machinePaths: readonly string[] =
   return null;
 }
 
-const ARCHIVE_PATH_RE = /\.(zip|tar\.gz|tgz)$/i;
-const WELL_KNOWN_PATH_RE = /\/\.well-known\/(agent-)?skills\/index\.json$/;
-const ARCHIVE_SHA256_RE = /^sha256[=:]([0-9a-fA-F]{64})$/;
-const FRAGMENT_SKILL_RE = /^@[A-Za-z0-9_.:-]+$/;
-const MARKETPLACE_ENTRY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const GITHUB_SHORTHAND_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:@([A-Za-z0-9_.:/-]+))?$/;
 
-// Keep only the https fragments that Packdeck's importer reads as integrity pins, single-skill filters or marketplace
-// entries, dropping every other fragment so OAuth tokens or arbitrary hashes never leave this computer.
-function sanitizeUrlFragment(parsed: URL, rawHash: string, machinePaths: readonly string[]): string {
-  if (parsed.protocol !== "https:" || !rawHash || rawHash === "#") return "";
-  const fragment = rawHash.slice(1);
-  if (ARCHIVE_PATH_RE.test(parsed.pathname)) {
-    let sha256: string | undefined;
-    let skill: string | undefined;
-    for (const piece of fragment.split("&")) {
-      const pin = ARCHIVE_SHA256_RE.exec(piece);
-      if (pin && sha256 === undefined) {
-        sha256 = pin[1].toLowerCase();
-      } else if (!pin && FRAGMENT_SKILL_RE.test(piece) && skill === undefined) {
-        const name = piece.slice(1);
-        if (name === "." || name === ".." || isUnsafePortableText(name, machinePaths)) return "";
-        skill = name;
-      } else {
-        return "";
-      }
-    }
-    const kept = [
-      ...(sha256 !== undefined ? [`sha256=${sha256}`] : []),
-      ...(skill !== undefined ? [`@${skill}`] : []),
-    ];
-    return kept.length > 0 ? `#${kept.join("&")}` : "";
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (
-    WELL_KNOWN_PATH_RE.test(parsed.pathname) ||
-    ((parsed.pathname === "/" || parsed.pathname === "") && host !== "github.com" && host !== "skills.sh" && host !== "www.skills.sh")
-  ) {
-    if (FRAGMENT_SKILL_RE.test(fragment) && fragment !== "@." && fragment !== "@.." && !isUnsafePortableText(fragment.slice(1), machinePaths)) {
-      return `#${fragment}`;
-    }
+function portableLinkFragment(url: URL, machinePaths: readonly string[]): string {
+  if (url.protocol !== "https:" || !url.hash) return "";
+  let link: LinkSource;
+  try {
+    link = parseLink(url.href);
+  } catch (error) {
+    if (!(error instanceof PackdeckError)) throw error;
     return "";
   }
-  const segments = parsed.pathname.split("/").filter(Boolean);
-  let lastSegment = "";
-  if (segments.length > 0) {
-    try {
-      lastSegment = decodeURIComponent(segments.at(-1)!).toLowerCase();
-    } catch {
-      lastSegment = "";
-    }
+  if (link.kind === "marketplace") {
+    const entry = url.hash.slice(1);
+    return isMarketplaceEntryName(entry) && !isUnsafePortableText(entry, machinePaths) ? url.hash : "";
   }
-  if (lastSegment === "marketplace.json") {
-    if (MARKETPLACE_ENTRY_RE.test(fragment) && !isUnsafePortableText(fragment, machinePaths)) {
-      return `#${fragment}`;
-    }
-    return "";
-  }
-  return "";
+  if (link.kind !== "archive" && link.kind !== "well-known") return "";
+  const { skill } = link;
+  if (skill && (skill === "." || skill === ".." || isUnsafePortableText(skill, machinePaths))) return "";
+  const pieces = [];
+  if (link.kind === "archive" && link.sha256) pieces.push(`sha256=${link.sha256}`);
+  if (skill) pieces.push(`@${skill}`);
+  return pieces.length ? `#${pieces.join("&")}` : "";
+}
+
+function githubSelectorLink(owner: string, repo: string, at: string): string {
+  // 0.3.0 accepts only full links with a selector. Keep slash-bearing refs inside one
+  // path segment: a tree link could resolve a shorter ref followed by a folder.
+  const base = `https://github.com/${owner}/${repo}@`;
+  const selector = encodeURIComponent(at);
+  // A tag can end in an archive extension. Escape the last dot so Add link treats it as Git.
+  return parseLink(base + selector).kind === "archive" ? base + selector.replace(/\.([^.]+)$/, "%2E$1") : base + selector;
 }
 
 export function sanitizeRemoteSource(
@@ -476,19 +449,20 @@ export function sanitizeRemoteSource(
   const trimmed = raw.trim();
   if (!trimmed || isUnsafePortableText(trimmed, machinePaths)) return null;
 
-  if (/^(?:https?|git|ssh):\/\//i.test(trimmed)) {
+  const urlText = /^github\.com\/[^/]+\/[^/]/i.test(trimmed) ? `https://${trimmed}` : trimmed;
+  if (/^(?:https?|git|ssh):\/\//i.test(urlText)) {
     let parsed: URL;
     try {
-      parsed = new URL(trimmed);
+      parsed = new URL(urlText);
     } catch {
       return null;
     }
     if (parsed.protocol === "file:") return null;
-    const preservedHash = sanitizeUrlFragment(parsed, parsed.hash, machinePaths);
     // Strip embedded credentials, queries, and unrecognized hash tokens so secrets never leave this computer.
     parsed.username = "";
     parsed.password = "";
     parsed.search = "";
+    const preservedHash = portableLinkFragment(parsed, machinePaths);
     parsed.hash = "";
     const cleanedBase = parsed.toString().replace(/\/+$/, "");
     const cleaned = `${cleanedBase}${preservedHash}`;
@@ -505,8 +479,9 @@ export function sanitizeRemoteSource(
     return { source: cleaned, sourceKind: scp[1].toLowerCase() === "github.com" ? "github" : "git" };
   }
 
-  // GitHub owner/repo shorthand, including @<ref-or-skill> as accepted by stageImport.
-  const shorthand = trimmed.match(GITHUB_SHORTHAND_RE);
+  // The CLI add command ignores queries, fragments and trailing slashes in plain shorthands.
+  const beforeSuffix = trimmed.split(/[?#]/, 1)[0];
+  const shorthand = GITHUB_SHORTHAND_RE.exec(beforeSuffix.includes("@") ? beforeSuffix : beforeSuffix.replace(/\/+$/, ""));
   if (shorthand) {
     const [, owner, repo, at] = shorthand;
     if (owner === "." || owner === ".." || repo === "." || repo === "..") return null;
@@ -519,7 +494,7 @@ export function sanitizeRemoteSource(
         return null;
       }
     }
-    return { source: trimmed, sourceKind: "github" };
+    return { source: at === undefined ? `${owner}/${repo}` : githubSelectorLink(owner, repo, at), sourceKind: "github" };
   }
 
   return null;

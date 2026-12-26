@@ -396,13 +396,17 @@ test("sanitizeRemoteSource keeps owner/repo@skill, pinned refs, archive pins, we
   const commitSha = "0123456789abcdef0123456789abcdef01234567";
 
   for (const [input, expected] of [
-    ["acme/skills@tdd", { source: "acme/skills@tdd", sourceKind: "github" }],
-    ["acme/skills@v1.2.3", { source: "acme/skills@v1.2.3", sourceKind: "github" }],
-    ["acme/skills@release/v1.2", { source: "acme/skills@release/v1.2", sourceKind: "github" }],
-    ["acme/skills@refs/tags/v1.2", { source: "acme/skills@refs/tags/v1.2", sourceKind: "github" }],
-    [`acme/skills@${commitSha}`, { source: `acme/skills@${commitSha}`, sourceKind: "github" }],
-    ["acme/skills.git@v1.2", { source: "acme/skills.git@v1.2", sourceKind: "github" }],
-    ["acme/skills@skill:v1", { source: "acme/skills@skill:v1", sourceKind: "github" }],
+    ["acme/skills@tdd", { source: "https://github.com/acme/skills@tdd", sourceKind: "github" }],
+    ["acme/skills@v1.2.3", { source: "https://github.com/acme/skills@v1.2.3", sourceKind: "github" }],
+    ["acme/skills@release/v1.2", { source: "https://github.com/acme/skills@release%2Fv1.2", sourceKind: "github" }],
+    ["acme/skills@refs/tags/v1.2", { source: "https://github.com/acme/skills@refs%2Ftags%2Fv1.2", sourceKind: "github" }],
+    [`acme/skills@${commitSha}`, { source: `https://github.com/acme/skills@${commitSha}`, sourceKind: "github" }],
+    ["acme/skills.git@v1.2", { source: "https://github.com/acme/skills.git@v1.2", sourceKind: "github" }],
+    ["acme/skills@skill:v1", { source: "https://github.com/acme/skills@skill%3Av1", sourceKind: "github" }],
+    ["acme/skills@release.zip", { source: "https://github.com/acme/skills@release%2Ezip", sourceKind: "github" }],
+    ["github.com/acme/skills/tree/v1.2", { source: "https://github.com/acme/skills/tree/v1.2", sourceKind: "github" }],
+    ["acme/skills#v1.2", { source: "acme/skills", sourceKind: "github" }],
+    ["acme/skills/", { source: "acme/skills", sourceKind: "github" }],
     ["https://github.com/acme/skills@tdd", { source: "https://github.com/acme/skills@tdd", sourceKind: "github" }],
     ["https://gitlab.com/group/skills@v1.2", { source: "https://gitlab.com/group/skills@v1.2", sourceKind: "git" }],
     [`https://example.com/skills.zip#sha256=${upperDigest}`, { source: `https://example.com/skills.zip#sha256=${digest}`, sourceKind: "git" }],
@@ -436,7 +440,6 @@ test("sanitizeRemoteSource keeps owner/repo@skill, pinned refs, archive pins, we
   }
 
   for (const rejected of [
-    "acme/skills#v1.2",
     "acme/skills@",
     "acme/skills@a@b",
     "acme/skills@-v1",
@@ -493,15 +496,15 @@ test("exported profile keeps owner/repo@skill, owner/repo@ref, pinned archives, 
 
     try {
       for (const tc of [
-        { source: "example/skills@tdd", commit: mainCommit, skills: ["tdd"] },
-        { source: "example/skills@v1.0", commit: v1Commit, skills: ["grill-with-docs", "tdd"] },
-        { source: `example/skills@${v1Commit}`, commit: v1Commit, skills: ["grill-with-docs", "tdd"] },
-        { source: "example/skills@release/1.0", commit: v1Commit, skills: ["grill-with-docs", "tdd"] },
+        { input: "example/skills@tdd", source: "https://github.com/example/skills@tdd", commit: mainCommit, skills: ["tdd"] },
+        { input: "example/skills@v1.0", source: "https://github.com/example/skills@v1.0", commit: v1Commit, skills: ["grill-with-docs", "tdd"] },
+        { input: `example/skills@${v1Commit}`, source: `https://github.com/example/skills@${v1Commit}`, commit: v1Commit, skills: ["grill-with-docs", "tdd"] },
+        { input: "example/skills@release/1.0", source: "https://github.com/example/skills@release%2F1.0", commit: v1Commit, skills: ["grill-with-docs", "tdd"] },
       ]) {
         const homeA = makeTempEnv("packdeck-e2e-git-a-");
         const homeB = makeTempEnv("packdeck-e2e-git-b-");
         try {
-          const packA = await stageAndConfirm(homeA.packdeckHome, tc.source, gitNetwork);
+          const packA = await stageAndConfirm(homeA.packdeckHome, tc.input, gitNetwork);
           assert.equal(packA.commit, tc.commit);
           saveProfiles(homeA.packdeckHome, [{ name: "Daily", on: false, members: [{ packId: packA.id }] }]);
 
@@ -621,6 +624,18 @@ test("exported profile keeps owner/repo@skill, owner/repo@ref, pinned archives, 
       assert.deepEqual(bWkSite.skills.map((s) => s.name), ["tdd"]);
       const bWkIdx = await stageAndConfirm(homeB.packdeckHome, missingById.get(pWkIdx.id)!.source!, linkNetwork);
       assert.deepEqual(bWkIdx.skills.map((s) => s.name), ["grill-with-docs"]);
+
+      const catalog = await stageImport(homeB.packdeckHome, missingById.get(pCat.id)!.source!, undefined, { network: linkNetwork });
+      assert.equal(catalog.kind, "catalog");
+      const bCat = await stageAndConfirm(homeB.packdeckHome, catalog.source, linkNetwork, "tools-a");
+      assert.equal(bCat.id, pCat.id);
+      assert.equal(bCat.version, `sha256:${v1ZipSha}`);
+      saveProfiles(homeB.packdeckHome, [{ name: "Marketplace", on: false, members: [{ packId: bCat.id }] }]);
+      const secondExport = homeB.engine.exportProfiles();
+      assert.equal(
+        secondExport.bundle.packs.find((pack) => pack.id === pCat.id)?.source,
+        exported.bundle.packs.find((pack) => pack.id === pCat.id)?.source,
+      );
     } finally {
       homeA.cleanup();
       homeB.cleanup();
