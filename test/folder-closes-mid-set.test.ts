@@ -15,12 +15,15 @@ import { createPanelRequests } from "../src/panel-requests.ts";
 import { settingsAclOps } from "../src/settings-access.ts";
 import { agentFiles, agentFolders, filesOf, inside, passesThrough } from "./agent-folders.ts";
 import { denyRead, readsEverything } from "./deny-read.ts";
+import { scopeExecutableSearch, writeExecutableStandIn } from "./executable-stand-in.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 
 const skip = readsEverything || passesThrough;
 const JOURNAL = ".plugin-write.json";
 const WAITING = ".plugin-waiting.json";
 
-// Daily is on. With a hook, Daily's pack runs one after each edit, which has its yes.
+const FORMATTER = "prettier@3.4.2";
+// Daily is on. With a hook, Daily's pack runs one after each edit through a package runner, and it has its yes.
 function prepared(t: TestContext, hook = false) {
   let onWrite = (_file: string) => {};
   const world = agentFolders(t, { beforeWrite: (file) => onWrite(file) });
@@ -32,7 +35,11 @@ function prepared(t: TestContext, hook = false) {
   write(".gemini/config/mcp_config.json", `${JSON.stringify({ mcpServers: { tickets: { command: "tickets-server" } } }, null, 2)}\n`);
   if (hook) {
     write("team/.claude-plugin/plugin.json", `${JSON.stringify({ name: "team", version: "1.0.0", description: "The team's skills" }, null, 2)}\n`);
-    write("team/hooks/hooks.json", `${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: "git diff --stat" }] }] } }, null, 2)}\n`);
+    write("team/hooks/hooks.json", `${JSON.stringify({ hooks: { PostToolUse: [{ matcher: "Edit", hooks: [{ type: "command", command: `npx --yes ${FORMATTER} --check .` }] }] } }, null, 2)}\n`);
+    const bin = scratchFolder(t, "packdeck-runner-");
+    writeExecutableStandIn(bin, "npx");
+    t.after(scopeExecutableSearch([bin, process.env.PATH].join(path.delimiter)));
+    engine.setPackageRunners(true);
   }
   const original = agentFiles(home);
   for (const [profile, folder] of [["Daily", "team"], ["Release", "bugs"]]) {
@@ -243,34 +250,54 @@ for (const [how, close] of Object.entries(ways)) test(`change sets, single switc
   }
 });
 
-// A finding of the review of this change: the result of taking a pack's hook back read as complete, although Grok Build's own
-// copy of the plugin still had the hook.
-for (const how of ["is gone", "is empty"]) test(`switching another agent's item or a pack's hook goes through beside a folder that ${how}, and says that folder was left out`, { skip }, (t) => {
-  const world = prepared(t, true);
-  const { home, engine } = world;
-  const items = itemsOf(world);
-  const hook = world.snapshot().hooks.find((item) => item.sourceKind === "library")!;
-  // Every copy of the hook but the pack's own, which agents do not load.
-  const copies = (...shut: string[]) => [...filesOf(home, ["team", ...shut])].filter(([, text]) => text.includes("git diff --stat")).map(([file]) => file);
-  assert.ok(copies().some((file) => inside(file, [".grok"])));
+// Findings of the review of this change: a hook of a pack that was switched off, or whose yes was taken back, read as gone
+// everywhere, although Grok Build's own copy of the plugin still had it. Where another folder stood in, Packdeck wrote a new
+// copy there and lost track of its own, so the hook stayed once the folder was back.
+const beside = (t: TestContext, world: World, how: string) => {
   const { open } = closing(t, world, ".grok", ways[how], written(world, ".grok/plugins/pd-release"));
-  const saysSo = ({ effects }: Switched, what: string) => assert.equal(effects.filter((line) => line.includes(path.join(home, ".grok")) && line.includes(WAITING)).length, 1, `${what}: ${effects.join("\n")}`);
+  const saysSo = ({ effects }: Switched, what: string) => assert.equal(effects.filter((line) => line.includes(path.join(world.home, ".grok")) && line.includes(WAITING)).length, 1, `${what}: ${effects.join("\n")}`);
+  return { open, saysSo };
+};
+for (const how of ["is gone", "is empty"]) test(`switching another agent's item goes through beside a folder that ${how}, and says that folder was left out`, { skip }, (t) => {
+  const world = prepared(t);
+  const items = itemsOf(world);
+  const { saysSo } = beside(t, world, how);
   for (const { name, to, many } of items) {
     for (const [at, change] of [to, many].entries()) {
       for (const enabled of [false, true]) {
-        const before = filesOf(home);
+        const before = filesOf(world.home);
         saysSo(change(enabled), `${name} ${enabled ? "on" : "off"}${at ? " with others" : ""}`);
-        assert.notDeepEqual(filesOf(home), before, name);
+        assert.notDeepEqual(filesOf(world.home), before, name);
       }
     }
   }
-  saysSo(engine.toggleHook(hook.id, false), "the pack's hook");
-  assert.deepEqual(copies(".grok.away"), []);
+});
+
+const yeses: Record<string, (engine: World["engine"], hook: { id: string; approvalHash?: string }) => Switched> = {
+  "switched off": (engine, { id }) => engine.toggleHook(id, false),
+  "switched off with others": (engine, { id }) => engine.toggleHooksMany([{ id, enabled: false }]),
+  "whose yes is taken back": (engine, { id }) => engine.denyPart(id),
+  "whose yes goes with package runners": (engine) => engine.setPackageRunners(false),
+  "given its yes": (engine, { id, approvalHash }) => engine.allowPart(id, approvalHash!),
+};
+for (const how of ["is gone", "is empty"]) for (const [what, change] of Object.entries(yeses)) test(`a pack's hook ${what} beside a folder that ${how} leaves that folder out, says so, and is right there once it is back`, { skip }, (t) => {
+  const world = prepared(t, true);
+  const { home, engine } = world;
+  const hook = world.snapshot().hooks.find((item) => item.sourceKind === "library")!;
+  // The folders with a copy of the hook, but for the pack's own, which agents do not load.
+  const copies = () => [...new Set([...filesOf(home, ["team"])].filter(([, text]) => text.includes(FORMATTER)).map(([file]) => file.split("/")[0]))].sort();
+  assert.deepEqual(copies(), [".grok", ".packdeck"]);
+  const given = what === "given its yes";
+  if (given) engine.denyPart(hook.id);
+  const { open, saysSo } = beside(t, world, how);
+  saysSo(change(engine, hook), what);
+  assert.deepEqual([...filesOf(home).keys()].filter((file) => inside(file, [".grok"])), []);
+  assert.deepEqual(copies(), given ? [".packdeck"] : [".grok.away"]);
   open();
   // What the line asks for.
   engine.off("Daily");
   engine.on("Daily");
-  assert.deepEqual([copies(), owed(world)], [[], []]);
+  assert.deepEqual([copies(), owed(world)], [given ? [".grok", ".packdeck"] : [], []]);
 });
 
 test("two folders that close during one change set each get their files back once they open, in whichever order", { skip }, (t) => {

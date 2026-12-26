@@ -986,8 +986,12 @@ export function openEngine(options: EngineOptions) {
   };
   const named = <T extends { effects: string[] },>(report: T, lines: string[]): T => ({ ...report, effects: [...report.effects, ...lines] });
   const switching = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named);
-  // A hook, subagent, command or tool server switch leaves out only a folder that is gone or replaced. A closed one refuses by itself.
-  const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named, undefined, undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record), subagents: [] });
+  // A hook, subagent, command or tool server switch, and a yes given or taken back, leave out only a folder that is gone or
+  // replaced: a closed one stops the work with an error that names it. A yes cannot be taken back twice, so the line says
+  // what refreshes a pack's part instead.
+  const besideLost = <T extends { effects: string[] },>(run: () => T): T => leavingClosed(run, named,
+    "it changed nothing there and kept its record of what it wrote there. Once you can open that folder, switch again or, for a pack's hook or tool server, switch its profile off and on.",
+    undefined, { agents: foldersToLeaveOut(options.home, registry().homes).filter((folder) => folder.record), subagents: [] });
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
@@ -3161,12 +3165,12 @@ export function openEngine(options: EngineOptions) {
           ((member.kind === "hook" || member.kind === "mcp") && member.memberId !== undefined && removedIds.has(member.memberId)),
         ),
       );
-      const refreshed = refreshWithdrawnApprovals(
+      const refreshed = besideLost(() => refreshWithdrawnApprovals(
         options,
         kept,
         holds,
         `Packdeck turned off package runners and withdrew ${removed.length} approval(s), but could not refresh the agents' copies`,
-      );
+      ));
       return { packageRunners: next, ...refreshed };
     },
     setTags(key: string, tags: string[]) {
@@ -3872,10 +3876,10 @@ export function openEngine(options: EngineOptions) {
       apply: (...args: Parameters<typeof engine.plugins.apply>) => locked(() => engine.plugins.apply(...args)),
       undo: (...args: Parameters<typeof engine.plugins.undo>) => locked(() => engine.plugins.undo(...args)),
     },
-    allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => engine.allowPart(...args)),
+    allowPart: (...args: Parameters<typeof engine.allowPart>) => locked(() => besideLost(() => engine.allowPart(...args))),
     denyPart: (...args: Parameters<typeof engine.denyPart>) => {
       let trouble: string | null = null;
-      const result = locked(() => engine.denyPart(...args), (error) => { trouble = error instanceof Error ? error.message : String(error); });
+      const result = locked(() => besideLost(() => engine.denyPart(...args)), (error) => { trouble = error instanceof Error ? error.message : String(error); });
       return trouble === null ? result : { ...result, effects: [...result.effects, `Packdeck could not finish an interrupted plugin write first, so it kept its recovery copies for a later write: ${trouble}`] };
     },
     toggleHook: (...args: Parameters<typeof engine.toggleHook>) => locked(() => {
