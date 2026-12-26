@@ -203,6 +203,31 @@ test("Plugins, Ask and staged previews name a clash from a profile switch before
   assert.deepEqual(files(homes.packdeck, homes.claude), before);
 });
 
+// Intent: the preview names the clash before anything is written. A clash that comes or goes after the check refuses the
+// press and is named, so none is written that the preview did not show.
+test("a clash that came or went since the preview refuses the press and is named", async (t) => {
+  const { api, home, agents } = library(t);
+  make({ api, name: "Daily", pack: "matt" });
+  make({ api, name: "Review", pack: "mattb" });
+  api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const set = { operations: [{ op: "switch", id: "profile:Review", enabled: true }] };
+  for (const { given, says } of [
+    { given: true, says: "Daily and Review would now both have tdd" },
+    { given: false, says: "Daily and Review would no longer both have tdd" },
+  ]) {
+    api["packdeck.skill.switch"]({ name: "tdd", pack: "mattb", enabled: !given });
+    const shown = await api["packdeck.plugins.check"]({ set });
+    assert.equal(shown.ok, true);
+    assert.deepEqual(shown.clashes, given ? [] : [{ name: "tdd", profiles: ["Daily", "Review"] }]);
+    api["packdeck.skill.switch"]({ name: "tdd", pack: "mattb", enabled: given });
+    const before = files(home, ...agents);
+    assert.throws(() => api["packdeck.plugins.apply"]({ set, digest: shown.digest }), {
+      message: new RegExp(`differs from what was shown, so nothing changed: ${says}[;.]`),
+    });
+    assert.deepEqual(files(home, ...agents), before);
+  }
+});
+
 // A change preview names each clash once, for the profiles and skills left on by the whole set.
 const reviewOn = { op: "switch", id: "profile:Review", enabled: true };
 for (const { scenario, dailyOn, reviewHasSkill, operations, expected } of [

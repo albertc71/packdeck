@@ -180,6 +180,14 @@ function packChanges(was: Bound, now: Bound): string[] {
   });
 }
 
+// A library skill's own switch can add or end a clash, and no other line here names that switch.
+function clashChanges(was: Bound, now: Bound): string[] {
+  const still = (clash: Clash) => now.clashes.some((item) => item.name === clash.name && item.kind === clash.kind);
+  return comings(was.clashes, now.clashes,
+    ({ name, profiles }) => [`${list.format(profiles)} would now ${profiles.length === 2 ? "both" : "all"} have ${name}`],
+    (clash) => (still(clash) ? [] : [`${list.format(clash.profiles)} would no longer ${clash.profiles.length === 2 ? "both" : "all"} have ${clash.name}`])).flat();
+}
+
 function changesBetween(was: Bound, now: Bound): string[] {
   if (!same([was.title, was.operations], [now.title, now.operations])) return ["this is another set than the one shown"];
   const agentsOf = (bound: Bound) => new Set(bound.destinations.flatMap((item) => item.agents));
@@ -191,6 +199,7 @@ function changesBetween(was: Bound, now: Bound): string[] {
     ...skillChanges(was, now),
     ...ownFileChanges(was, now),
     ...packChanges(was, now),
+    ...clashChanges(was, now),
     ...(sameWrites ? [...settingsChanges(was, now, agents), ...copyChanges(was, now, agents)] : []),
     ...now.agents.flatMap((agent, index) => (same(was.agents[index], agent) ? [] : [`the settings, folders or skills of ${agent.record.name} changed`])),
     ...now.drafts.flatMap(({ id, stamp }) => (was.drafts.some((item) => item.id === id && item.stamp === stamp) ? [] : [`the import draft ${id} changed`])),
