@@ -1535,6 +1535,15 @@ type GrokPluginOverrides = {
 // Antigravity no profile's plugin, so neither is ever listed.
 type SubagentReaders = Map<string, string[]>;
 
+type RestoreHelper = { folder: string; from: string; skill: SkillRecord };
+function unreadReason(failed: Map<string, unknown>, off = ""): string {
+  const files = [...failed].map(([file, error]) => `${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`);
+  return `${off}Packdeck could not read ${files.join(", ")}. The next skill or profile switch tries ${files.length === 1 ? "it" : "them"} again`;
+}
+function unreadSkillFilesWhat(skill: SkillRecord, count: number): string {
+  return `${count === 1 ? "a file" : `${count} files`} of the skill ${skill.name}`;
+}
+
 // One folder serves every agent, and each reads its own manifest and the folders it knows: Claude Code reads
 // .claude-plugin/plugin.json with commands/, agents/, hooks/hooks.json and .mcp.json; Codex reads
 // .codex-plugin/plugin.json, whose skills list adds command-skills/, whose hooks entry names hooks/codex-hooks.json and
@@ -1544,15 +1553,16 @@ type SubagentReaders = Map<string, string[]>;
 // in dry by its place in the plugin instead, which is what a copy of this plugin may hold, and skillFolders, when given,
 // receives the folder of each skill it would hold. unread, when given, receives the notice of each skill left out because
 // it is gone or because another has its name, of each skill, file or folder of a skill, subagent or command left out
-// because it could not be read, of each pack manifest, config or linked command or subagent folder that could not be read
-// or used, and of each of the person's own subagents and commands left out while it is switched off; in helpers, by its
-// place in the plugin, each readable plain helper file of a skill it still holds; and in switchedOff, by its place in the
-// plugin, each file made from a switched-off subagent or command, with its name.
+// because it could not be read, of each link skipped in a skill, of each pack manifest, config or linked command or
+// subagent folder that could not be read or used, and of each of the person's own subagents and commands left out
+// while it is switched off; in places, the place
+// in the plugin of each unreadable file or folder of a skill it still holds; in helpers, by its place in the plugin, each
+// readable plain helper file of a skill it still holds; and in switchedOff, by its place in the plugin, each file made
+// from a switched-off subagent or command, with its name.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
-type RestoreHelper = { folder: string; from: string; skill: SkillRecord };
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; switchedOff: Map<string, string>; helpers: Map<string, RestoreHelper> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff: Map<string, string>; helpers: Map<string, RestoreHelper> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
   const notices: string[] = [];
   const leaveOut = (what: string, from: string | null, why: string, inRestore = true) => {
     const line = `${profile.name}: left out ${what}${from === null ? "" : ` from ${from}`}; ${why}`;
@@ -1805,15 +1815,14 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     // Every skill or profile switch and Restore works through every profile, so refusing a file that cannot be read would
     // block them all.
     const leaveOutUnread = (what: string, from: string, failed: Map<string, unknown>, off = "") => {
-      const files = [...failed].map(([file, error]) => `${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`);
-      leaveOut(what, from, `${off}Packdeck could not read ${files.join(", ")}. The next skill or profile switch tries ${files.length === 1 ? "it" : "them"} again`);
+      leaveOut(what, from, unreadReason(failed, off));
     };
     // Each skill's files that could not be read, by full path. A write that is not dry finds them only once it compares or
     // copies the files.
     const unreadFiles: { skill: SkillRecord; failed: Map<string, unknown>; closed: Map<string, unknown> }[] = [];
     const leaveOutUnreadFiles = () => {
       for (const { skill, failed, closed } of unreadFiles) {
-        if (failed.size > 0) leaveOutUnread(`${failed.size === 1 ? "a file" : `${failed.size} files`} of the skill ${skill.name}`, skill.packId, failed);
+        if (failed.size > 0) leaveOutUnread(unreadSkillFilesWhat(skill, failed.size), skill.packId, failed);
         if (closed.size > 0) leaveOutUnread(`${closed.has(skill.directory) ? "the files beside SKILL.md" : closed.size === 1 ? "a folder" : `${closed.size} folders`} of the skill ${skill.name}`, skill.packId, closed);
       }
     };
@@ -1883,7 +1892,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       // The list passes over links, and a SKILL.md can be one. Its text was read above, through the link, and is what is written.
       if (!files.includes("SKILL.md")) files.push("SKILL.md");
       const leftOut = links.filter((link) => link !== "SKILL.md").sort();
-      if (leftOut.length > 0) notices.push(`${profile.name}: left out ${leftOut.join(", ")} of the skill ${skill.name} from ${skill.packId}; ${leftOut.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`);
+      if (leftOut.length > 0) leaveOut(`${leftOut.join(", ")} of the skill ${skill.name}`, skill.packId, `${leftOut.length === 1 ? "it is a link" : "they are links"}, and in a skill's folder Packdeck follows no link but SKILL.md`);
       const failed = new Map<string, unknown>();
       unreadFiles.push({ skill, failed, closed });
       // A dry write copies none of a skill's other files; for Restore each is opened to find those to leave out and record its source.
@@ -1892,15 +1901,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         if (file === "SKILL.md") continue;
         const source = path.join(skill.directory, file);
         try {
-          const named = fs.lstatSync(source, { bigint: true });
-          if (!named.isFile() && !named.isSymbolicLink()) continue;
-          const fd = fs.openSync(source, OPEN_PLAIN);
-          try {
-            const opened = fs.fstatSync(fd, { bigint: true });
-            if (!opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) continue;
-          } finally {
-            fs.closeSync(fd);
-          }
+          fs.closeSync(fs.openSync(source, OPEN_PLAIN));
           readableHelpers.push(file);
         } catch (error) {
           failed.set(source, error);
@@ -1924,6 +1925,10 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
           const relativeName = `${folder}/${file.split(path.sep).join("/")}`;
           entries.push(file === "SKILL.md" ? { name: relativeName, bytes: text, mode: null } : { name: relativeName, from: path.join(skill.directory, file), unread: failed });
         }
+      }
+      for (const source of [...failed.keys(), ...closed.keys()]) {
+        const place = path.relative(skill.directory, source).split(path.sep).join("/");
+        for (const root of roots) unread?.places.push(path.posix.join(root, skillLinkName(skill.name), place));
       }
     }
     let sharedCommandSkills = false;
@@ -2347,37 +2352,42 @@ function alreadyPublished(output: string, name: string, directory: string, entri
   }
 }
 
-function readPackFile(from: string): { bytes: Buffer; mode: number } {
+type PackFile = { bytes: Buffer; mode: number };
+type CompareHelper = { remaining: number; published?: Wrote; mode?: bigint };
+// Restore has already verified the published bytes. Compare a possible match in chunks, and keep only replacements
+// in memory. Both passes use the same handle and explicit offsets, so a changed file is copied from its first byte.
+function readPackFile(from: string): PackFile;
+function readPackFile(from: string, compare: CompareHelper): PackFile | null;
+function readPackFile(from: string, compare?: CompareHelper): PackFile | null {
   const named = readingSource(() => fs.lstatSync(from, { bigint: true }));
   const fd = readingSource(() => fs.openSync(from, OPEN_PLAIN));
   try {
-    const opened = fs.fstatSync(fd, { bigint: true });
-    if (!named.isFile() || !opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) throw new PackdeckError(`${from} is not a plain file`);
-    return { bytes: readingSource(() => fs.readFileSync(fd)), mode: Number(opened.mode & 0o7777n) };
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function readPackFileBounded(from: string, maxBytes: number): { bytes: Buffer; sum: string; mode: number } {
-  const named = readingSource(() => fs.lstatSync(from, { bigint: true }));
-  const fd = readingSource(() => fs.openSync(from, OPEN_PLAIN));
-  try {
-    const opened = fs.fstatSync(fd, { bigint: true });
-    if (!named.isFile() || !opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) throw new PackdeckError(`${from} is not a plain file`);
-    if (opened.size > BigInt(maxBytes)) throw new OverBudget(`${from} holds more than Packdeck checks`);
-    const hash = createHash("sha256");
-    const chunks: Buffer[] = [];
-    const chunk = Buffer.alloc(1 << 16);
-    let got = 0;
-    for (let n = readingSource(() => fs.readSync(fd, chunk, 0, chunk.length, null)); n > 0; n = readingSource(() => fs.readSync(fd, chunk, 0, chunk.length, null))) {
-      got += n;
-      if (got > maxBytes) throw new OverBudget(`${from} holds more than Packdeck checks`);
-      const copy = Buffer.from(chunk.subarray(0, n));
-      hash.update(copy);
-      chunks.push(copy);
+    const opened = readingSource(() => fs.fstatSync(fd, { bigint: true }));
+    if (!named.isFile() || !opened.isFile() || opened.ino !== named.ino || opened.dev !== named.dev) {
+      const error = new PackdeckError(`${from} is not a plain file`);
+      throw compare ? new SourceUnread(error) : error;
     }
-    return { bytes: Buffer.concat(chunks), sum: hash.digest("hex"), mode: Number(opened.mode & 0o7777n) };
+    const mode = Number(opened.mode & 0o7777n);
+    if (!compare) return { bytes: readingSource(() => fs.readFileSync(fd)), mode };
+    if (opened.size > BigInt(compare.remaining)) throw new OverBudget(`${from} holds more than Packdeck checks`);
+    const length = Number(opened.size);
+    const read = (buffer: Buffer, hash?: ReturnType<typeof createHash>) => readingSource(() => {
+      for (let at = 0; at < length; ) {
+        const n = fs.readSync(fd, buffer, hash ? 0 : at, Math.min(buffer.length, length - at), at);
+        if (!n) throw new PackdeckError(`${from} changed while it was read`);
+        hash?.update(buffer.subarray(0, n));
+        at += n;
+      }
+      if (mark(fs.fstatSync(fd, { bigint: true })) !== mark(opened)) throw new PackdeckError(`${from} changed while it was read`);
+    });
+    if (compare.published?.len === length && compare.mode === permissionsOf(mode)) {
+      const hash = createHash("sha256");
+      read(Buffer.alloc(Math.min(length, 1 << 16)), hash);
+      if (hash.digest("hex") === compare.published.sum) return null;
+    }
+    const bytes = Buffer.alloc(length);
+    read(bytes);
+    return { bytes, mode };
   } finally {
     fs.closeSync(fd);
   }
@@ -2431,7 +2441,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
   const skillFolders = new Set<string>();
   const notices: string[] = [];
   const helpers = new Map<string, RestoreHelper>();
-  const unread = { notices, switchedOff: new Map<string, string>(), helpers };
+  const unread = { notices, places: [] as string[], switchedOff: new Map<string, string>(), helpers };
   writeProfilePlugin(home, { ...profile, on: false }, packs, [], inventory, target, undefined, skillFolders, home, undefined, switches, undefined, dedupe, undefined, homes, undefined, unread);
   const sight = look(directory).places?.get(path.resolve(directory)) ?? [];
   const seenFolder = folderOf(sight);
@@ -2498,63 +2508,54 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         throw new RouteChanged(name, "foreign");
       }
     };
-    const isSkillHelper = (file: string) => {
-      const skill = /^((?:(?:claude|codex|antigravity|grok)-)?skills\/[^/]+)\/(.+)$/.exec(file);
-      return skill !== null && skill[2] !== "SKILL.md" && skillFolders.has(skill[1]);
-    };
-    // Only skill copies already published in this plugin have their helper files updated; a brand-new skill stays in added.
+    // A skill gained since publication waits for the next switch, including all its helpers.
     const liveSkillFolders = new Set([...skillFolders].filter((folder) => actual.has(`${folder}/SKILL.md`)));
-    const liveHelperEntries = [...helpers].filter(([, entry]) => liveSkillFolders.has(entry.folder));
-    if (liveHelperEntries.length > OWNERSHIP_LIMITS.entries) throw new RouteChanged(name, "budget");
-    const desiredHelpers = new Map<string, { bytes: Buffer; sum: string; mode: number }>();
-    const helperCache = new Map<string, { bytes: Buffer; sum: string; mode: number } | "unread">();
-    const lateUnread = new Map<SkillRecord, Map<string, unknown>>();
-    let helperBytes = 0;
-    for (const [file, entry] of liveHelperEntries) {
-      let loaded = helperCache.get(entry.from);
-      if (loaded === undefined) {
-        try {
-          loaded = readPackFileBounded(entry.from, OWNERSHIP_LIMITS.bytes);
-        } catch (error) {
-          if (error instanceof OverBudget) throw new RouteChanged(name, "budget");
-          if (error instanceof SourceUnread) {
-            loaded = "unread";
-            const map = lateUnread.get(entry.skill) ?? new Map<string, unknown>();
-            map.set(entry.from, error.cause);
-            lateUnread.set(entry.skill, map);
-          } else throw error;
-        }
-        helperCache.set(entry.from, loaded);
-      }
-      if (loaded === "unread") continue;
-      helperBytes += loaded.bytes.length;
-      if (helperBytes > OWNERSHIP_LIMITS.bytes) throw new RouteChanged(name, "budget");
-      desiredHelpers.set(file, loaded);
-    }
-    for (const [skill, failed] of lateUnread) {
-      const files = [...failed].map(([file, error]) => `${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`);
-      notices.push(`${profile.name}: left out ${failed.size === 1 ? "a file" : `${failed.size} files`} of the skill ${skill.name} from ${skill.packId}; Packdeck could not read ${files.join(", ")}. The next skill or profile switch tries ${files.length === 1 ? "it" : "them"} again`);
-    }
+    const skillFolderOf = (file: string) => file.split("/", 2).join("/");
+    const isSkillHelper = (file: string) => skillFolders.has(skillFolderOf(file)) && !target.has(file);
     type Replacement = { bytes: Buffer; mode?: number };
-    const remove: string[] = [];
-    const replace = new Map<string, Replacement>();
+    const cleanRemove: string[] = [];
+    const cleanReplace = new Map<string, Replacement>();
+    const helperRemove: string[] = [];
+    const helperReplace = new Map<string, Replacement>();
+    const helperAdd = new Map<string, Replacement>();
+    const liveHelperEntries = [...helpers].filter(([, entry]) => liveSkillFolders.has(entry.folder));
+    let helpersOverLimit = liveHelperEntries.length > OWNERSHIP_LIMITS.entries;
+    let remaining = OWNERSHIP_LIMITS.bytes;
+    const unreadHelpers = new Map<SkillRecord, Map<string, unknown>>();
+    for (const [file, entry] of liveHelperEntries) {
+      if (helpersOverLimit) break;
+      const published = actual.get(file);
+      try {
+        const helper = readPackFile(entry.from, { remaining, published, mode: fileModes.get(file) });
+        remaining -= helper === null ? published!.len : helper.bytes.length;
+        if (helper !== null) (published ? helperReplace : helperAdd).set(file, helper);
+      } catch (error) {
+        if (error instanceof OverBudget) {
+          helpersOverLimit = true;
+          break;
+        }
+        if (!(error instanceof SourceUnread)) throw error;
+        const failed = unreadHelpers.get(entry.skill) ?? new Map<string, unknown>();
+        failed.set(entry.from, error.cause);
+        unreadHelpers.set(entry.skill, failed);
+        unread.places.push(file);
+        helpers.delete(file);
+      }
+    }
+    for (const [skill, failed] of unreadHelpers) {
+      notices.push(`${profile.name}: left out ${unreadSkillFilesWhat(skill, failed.size)} from ${skill.packId}; ${unreadReason(failed)}`);
+    }
     for (const [file, wrote] of actual) {
       if (file === CODEX_MANIFEST) continue;
       const want = target.get(file);
       if (want !== undefined) {
-        if (want.length !== wrote.len || digest(want) !== wrote.sum) replace.set(file, { bytes: want });
-        continue;
+        if (want.length !== wrote.len || digest(want) !== wrote.sum) cleanReplace.set(file, { bytes: want });
+      } else if (!isSkillHelper(file) || unread.places.some((place) => file === place || file.startsWith(`${place}/`))) {
+        // Unreadable files must go even if the helper update cannot fit.
+        cleanRemove.push(file);
+      } else if (liveSkillFolders.has(skillFolderOf(file)) && !helpers.has(file)) {
+        helperRemove.push(file);
       }
-      const helper = desiredHelpers.get(file);
-      if (helper === undefined) {
-        remove.push(file);
-      } else if (helper.bytes.length !== wrote.len || helper.sum !== wrote.sum || (fileModes.get(file)! & 0o7777n) !== permissionsOf(helper.mode)) {
-        replace.set(file, { bytes: helper.bytes, mode: helper.mode });
-      }
-    }
-    const addHelpers = new Map<string, Replacement>();
-    for (const [file, helper] of desiredHelpers) {
-      if (!actual.has(file) && !target.has(file)) addHelpers.set(file, { bytes: helper.bytes, mode: helper.mode });
     }
     const added = [...target.keys()].filter((file) => file !== CODEX_MANIFEST && !actual.has(file));
     // From here the record says what is there: each name with the file found there alone, and each file left by a stopped
@@ -2565,27 +2566,18 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       const made = folders.get(placeOf(dir));
       if (made !== undefined) dirs.set(dir, [made]);
     }
-    const underLiveSkill = (dir: string) => [...liveSkillFolders].some((folder) => dir.startsWith(`${folder}/`));
-    const neededSkillDirs = new Set<string>();
-    // Leftover files stay on disk, so their ancestor subfolders stay in record.dirs too.
-    for (const file of [...desiredHelpers.keys(), ...leftovers]) {
+    const underLiveSkill = (dir: string) => dir !== skillFolderOf(dir) && liveSkillFolders.has(skillFolderOf(dir));
+    // Subfolders containing a file an earlier Restore could not verify must stay, even after its source disappears.
+    const needed = new Set<string>();
+    for (const file of [...helpers.keys(), ...leftovers]) {
       for (let slash = file.lastIndexOf("/"); slash > 0; slash = file.lastIndexOf("/", slash - 1)) {
         const dir = file.slice(0, slash);
         if (!underLiveSkill(dir)) break;
-        neededSkillDirs.add(dir);
+        needed.add(dir);
       }
     }
-    const removeDirs = [...dirs.keys()]
-      .filter((dir) => underLiveSkill(dir) && !neededSkillDirs.has(dir))
-      .sort((a, b) => b.split("/").length - a.split("/").length || (a < b ? -1 : a > b ? 1 : 0));
-    const addDirs = [...neededSkillDirs]
-      .filter((dir) => !dirs.has(dir))
-      .sort((a, b) => a.split("/").length - b.split("/").length || (a < b ? -1 : a > b ? 1 : 0));
-    const recordNeedsCleanup =
-      record.dirs.size !== dirs.size ||
-      [...record.dirs].some(([dir, alternatives]) => !isSteadyDir(alternatives) || !dirs.has(dir)) ||
-      record.files.size !== actual.size + leftovers.length ||
-      [...record.files].some(([file, alternatives]) => actual.has(file) && alternatives.length !== 1);
+    const removeDirs = [...dirs.keys()].filter((dir) => underLiveSkill(dir) && !needed.has(dir)).sort().reverse();
+    const addDirs = [...needed].filter((dir) => !dirs.has(dir)).sort();
     const now: Published = { instance: record.instance, files: new Map<string, (Wrote | null | "maybe")[]>([...[...actual].map(([file, wrote]): [string, Wrote[]] => [file, [wrote]]), ...leftovers.map((file): [string, "maybe"[]] => [file, ["maybe"]])]), dirs };
     if (leftovers.length > 0) {
       leftNotice = `Packdeck's generated plugin ${name}: Restore left ${leftovers.join(", ")} as ${leftovers.length === 1 ? "it is, a file" : "they are, files"} an earlier Restore was stopped from recording, so Packdeck cannot show ${leftovers.length === 1 ? "it is" : "they are"} its own`;
@@ -2616,35 +2608,73 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     // after it recorded the file but before it put it in place leaves a file this Restore removes, kept in the record until
     // it is gone. So each changing file is given room for two fresh names, less those earlier Restores already left for it,
     // recorded or not, and never less than its own: after one stopped Restore the next still fits. Past the reader's limits
-    // nothing is changed.
-    const allReplacements = new Map<string, Replacement>([...replace, ...addHelpers]);
-    if (remove.length > 0 || allReplacements.size > 0 || removeDirs.length > 0 || addDirs.length > 0 || codexTarget !== undefined || recordNeedsCleanup) {
-      const most = 10n ** 20n - 1n;
-      const placeholderMade: Made = { dev: most, ino: most, birth: most };
-      const placeholder = (len: number): Wrote => ({ sum: "f".repeat(64), len, made: placeholderMade });
-      const largestDirs = new Map<string, DirAlternative[]>(dirs);
-      for (const dir of removeDirs) largestDirs.set(dir, [placeholderMade, "absent"]);
-      for (const dir of addDirs) largestDirs.set(dir, [placeholderMade, "absent"]);
-      const largest: Published = { instance: record.instance, files: new Map(now.files), dirs: largestDirs };
-      for (const file of remove) largest.files.set(file, [actual.get(file)!, null]);
-      // Codex's manifest differs from the one a dry write gives only in its version, which grows by at most a few letters.
-      const lengths = new Map([...[...allReplacements].map(([file, item]): [string, number] => [file, item.bytes.length]), ...(codexTarget === undefined ? [] : [[CODEX_MANIFEST, codexTarget.length + 64] as [string, number]])]);
-      // Fresh names earlier Restores left, by the file each was to replace, counted in one pass.
-      const earlierFor = new Map<string, number>();
-      for (const left of [...leftovers, ...actual.keys()]) {
-        const fresh = /^(.+)\.[0-9a-f]{16}\.restore$/.exec(left);
-        if (fresh !== null) earlierFor.set(fresh[1], (earlierFor.get(fresh[1]) ?? 0) + 1);
-      }
+    // the helper update waits for the next switch, or the plugin is refused if even cleaning it cannot fit.
+    const most = 10n ** 20n - 1n;
+    const placeholderMade: Made = { dev: most, ino: most, birth: most };
+    const placeholder = (len: number): Wrote => ({ sum: "f".repeat(64), len, made: placeholderMade });
+    // Fresh names earlier Restores left, by the file each was to replace, counted in one pass.
+    const earlierFor = new Map<string, number>();
+    for (const left of [...leftovers, ...actual.keys()]) {
+      const fresh = /^(.+)\.[0-9a-f]{16}\.restore$/.exec(left);
+      if (fresh !== null) earlierFor.set(fresh[1], (earlierFor.get(fresh[1]) ?? 0) + 1);
+    }
+    const fitsRecord = (
+      baseFiles: Map<string, (Wrote | null | "maybe")[]>,
+      baseDirs: Map<string, DirAlternative[]>,
+      removals: readonly string[],
+      lengths: Map<string, number>,
+      changingDirs: readonly string[] = [],
+    ): boolean => {
+      const largestDirs = new Map<string, DirAlternative[]>(baseDirs);
+      for (const dir of changingDirs) largestDirs.set(dir, [placeholderMade, "absent"]);
+      const largest: Published = { instance: record.instance, files: new Map(baseFiles), dirs: largestDirs };
+      for (const file of removals) largest.files.set(file, [actual.get(file)!, null]);
       for (const [file, len] of lengths) {
         const earlier = earlierFor.get(file) ?? 0;
         for (let slot = 0; slot < Math.max(1, 2 - earlier); slot += 1) largest.files.set(`${file}.${String(slot).padStart(16, "f")}.restore`, [placeholder(len), null]);
-        largest.files.set(file, [actual.get(file) ?? null, placeholder(len)]);
+        largest.files.set(file, [largest.files.get(file)?.find(isWrote) ?? null, placeholder(len)]);
       }
       let bytes = 0;
       for (const alternatives of largest.files.values()) bytes += Math.max(0, ...alternatives.map((one) => (isWrote(one) ? one.len : 0)));
-      if (largest.files.size + largest.dirs.size > OWNERSHIP_LIMITS.entries || bytes > OWNERSHIP_LIMITS.bytes || Buffer.byteLength(recordText(largest, record.instance)) > RECORD_LIMIT) throw new RouteChanged(name, "budget");
+      return largest.files.size + largest.dirs.size <= OWNERSHIP_LIMITS.entries && bytes <= OWNERSHIP_LIMITS.bytes && Buffer.byteLength(recordText(largest, record.instance)) <= RECORD_LIMIT;
+    };
+    const lengthsOf = (changes: Map<string, Replacement>) => new Map([...changes].map(([file, item]): [string, number] => [file, item.bytes.length]));
+    // Codex's manifest differs from the one a dry write gives only in its version, which grows by at most a few letters.
+    const cleanLengths = lengthsOf(cleanReplace);
+    const codexLengths = codexTarget === undefined ? new Map<string, number>() : new Map([[CODEX_MANIFEST, codexTarget.length + 64]]);
+    if (!fitsRecord(now.files, dirs, cleanRemove, new Map([...cleanLengths, ...codexLengths]))) throw new RouteChanged(name, "budget");
+    // Check each intermediate record before touching the plugin. File and folder names can trade places, so removals
+    // and replacements precede folder changes, and additions follow them. A helper limit must never prevent cleaning.
+    const helpersFit = () => {
+      if (helpersOverLimit) return false;
+      if (!helperRemove.length && !helperReplace.size && !helperAdd.size && !removeDirs.length && !addDirs.length) return true;
+      const files = new Map(now.files);
+      const folders = new Map(dirs);
+      const plan = (remove: string[], lengths: Map<string, number>) => {
+        for (const file of remove) files.delete(file);
+        for (const [file, len] of lengths) files.set(file, [placeholder(len)]);
+      };
+      plan(cleanRemove, cleanLengths);
+      const replacements = lengthsOf(helperReplace);
+      if (!fitsRecord(files, folders, helperRemove, replacements)) return false;
+      plan(helperRemove, replacements);
+      if (!fitsRecord(files, folders, [], new Map(), removeDirs)) return false;
+      for (const dir of removeDirs) folders.delete(dir);
+      if (!fitsRecord(files, folders, [], new Map(), addDirs)) return false;
+      for (const dir of addDirs) folders.set(dir, [placeholderMade]);
+      const additions = lengthsOf(helperAdd);
+      if (!fitsRecord(files, folders, [], additions)) return false;
+      plan([], additions);
+      return fitsRecord(files, folders, [], codexLengths);
+    };
+    const updateHelpers = helpersFit();
+    for (const file of [...cleanRemove, ...cleanReplace.keys()]) todo.add(file);
+    if (updateHelpers) {
+      for (const file of [...helperRemove, ...helperReplace.keys(), ...helperAdd.keys()]) todo.add(file);
+      for (const dir of [...removeDirs, ...addDirs]) todo.add(`${dir}/`);
+    } else {
+      notices.push(`Packdeck's generated plugin ${name}: Restore kept the published helper files apart from unreadable ones because updating them would exceed Packdeck's check limit. The next switch writes them`);
     }
-    for (const file of [...remove, ...replace.keys(), ...removeDirs.map((dir) => `${dir}/`), ...addDirs.map((dir) => `${dir}/`), ...addHelpers.keys()]) todo.add(file);
     // Every entry still as the full check saw it, just before anything is changed.
     if (!unchangedSince(observed, check)) throw new RouteChanged(name, "foreign");
     // One change of files: each removal, and each replacement written first under a fresh name beside its file. The fresh
@@ -2783,17 +2813,10 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       }
       save();
     };
-    let savedClean = false;
-    if (removeDirs.length === 0 && addDirs.length === 0) {
-      if (remove.length > 0 || allReplacements.size > 0) {
-        change(remove, allReplacements);
-        savedClean = true;
-      }
-    } else {
-      if (remove.length > 0 || replace.size > 0) {
-        change(remove, replace);
-        savedClean = true;
-      }
+    // Clean hooks, tool servers, manifests and SKILL.md first so a later helper failure cannot leave them behind.
+    if (cleanRemove.length > 0 || cleanReplace.size > 0) change(cleanRemove, cleanReplace);
+    if (updateHelpers) {
+      if (helperRemove.length > 0 || helperReplace.size > 0) change(helperRemove, helperReplace);
       if (removeDirs.length > 0) {
         for (const dir of removeDirs) now.dirs.set(dir, [folders.get(placeOf(dir))!, "absent"]);
         save();
@@ -2817,7 +2840,6 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
           observed.delete(place);
         }
         save();
-        savedClean = true;
       }
       if (addDirs.length > 0) {
         for (const dir of addDirs) now.dirs.set(dir, ["absent", null]);
@@ -2847,12 +2869,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
           now.dirs.set(dir, [created]);
         }
         save();
-        savedClean = true;
       }
-      if (addHelpers.size > 0) {
-        change([], addHelpers);
-        savedClean = true;
-      }
+      if (helperAdd.size > 0) change([], helperAdd);
     }
     // Codex's manifest last, with the version over everything else as it now stands, each file read as the very file the
     // record lists in the folders checked.
@@ -2863,10 +2881,8 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       if (before === undefined || before.len !== bytes.length || before.sum !== digest(bytes)) {
         todo.add(CODEX_MANIFEST);
         change([], new Map([[CODEX_MANIFEST, { bytes }]]));
-        savedClean = true;
       }
     }
-    if (recordNeedsCleanup && !savedClean) save();
     const notAdded = (files: string[], why: string) => {
       if (files.length > 0) notices.push(`Packdeck's generated plugin ${name}: Restore did not add ${files.length === 1 ? "the file" : "the files"} ${files.join(", ")}, ${why}`);
     };
@@ -4338,7 +4354,7 @@ function checkPublished(directory: string, record: Published, check: (place: str
       if (mark(fs.fstatSync(fd, { bigint: true })) !== version || !after.isFile() || !isMade(wrote.made, after) || mark(after) !== version) throw new PackdeckError(`${place} changed while it was read`);
       observed.set(place, version);
       actual.set(name, wrote);
-      fileModes?.set(name, opened.mode);
+      fileModes?.set(name, opened.mode & 0o7777n);
     } finally {
       fs.closeSync(fd);
     }
