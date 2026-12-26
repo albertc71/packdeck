@@ -349,7 +349,7 @@ export function hookClashName(hook: { event?: string; matcher?: string; command:
   return `${normalizeHookEvent(hook.event ?? "")}:${(hook.matcher ?? "").trim() || "*"}:${hook.command.trim()}`;
 }
 
-// Agents read "*" and no matcher alike, as every tool. A persisted id keeps the two apart, since saved tags hold it.
+// Agents read "*" and no matcher alike, as every tool. A saved hook reference keeps the two apart.
 export function comparableMatcher(matcher: string): string {
   return matcher.trim() === "*" ? "" : matcher.trim();
 }
@@ -560,8 +560,7 @@ function explicitComparisonWords(argv: readonly string[]): string {
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
 }
 
-// A hook's identity as written. Installed hook ids are built from it and key saved tags and CLI references, so its
-// spelling of a program path never changes.
+// Installed hook ids are built from this identity. CLI references and older tags depend on its spelling of a program path.
 export function canonicalHookIdentity(
   event: string,
   matcher: string,

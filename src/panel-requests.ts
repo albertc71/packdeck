@@ -310,7 +310,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     };
     // Outside the shared reads, because taking the write lock can first finish an interrupted write.
     const installed = engine.installed(undefined, named({}));
-    return reads.during(() => {
+    const snapshot = reads.during(() => {
       const subagents = engine.agents(undefined, named({ subagentFolder: true }));
       const hooks = engine.hooks(undefined, named({ hookFolder: true }));
       const commands = engine.commands(undefined, named({ commandFolder: true }));
@@ -362,6 +362,9 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
         grokSkillsOff,
       };
     });
+    // A first read of older hook tags may need the write lock. Use fresh reads under it, not the snapshot cache.
+    snapshot.tags = engine.bindSettingsHookTags(snapshot.hooks, snapshot.tags);
+    return snapshot;
   };
   return {
     // With since, the version the caller holds or null, the answer is stamped and may carry only what changed after it.

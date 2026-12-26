@@ -195,6 +195,21 @@ function mergeTags(existing: string[], add: string[], remove: Set<string> = new 
   return normalizeTags([...existing.filter((item) => !remove.has(item.toLowerCase())), ...add]);
 }
 
+// An older tag holds only the id, so keep the association visible at the first matching scan. Never fall back to
+// that id on later reads: a different command can take it, even while the tagged command is still in the file.
+function bindHookTags(tags: Record<string, string[]>, hooks: HookRecord[]): Map<string, string> {
+  const keys = new Map<string, string>();
+  for (const { id, tagKey } of hooks) {
+    if (!tagKey) continue;
+    const legacy = `hook:${id}`;
+    keys.set(legacy, tagKey);
+    if (!tags[legacy]) continue;
+    tags[tagKey] = mergeTags(tags[tagKey] ?? [], tags[legacy]);
+    delete tags[legacy];
+  }
+  return keys;
+}
+
 function sha256(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
@@ -586,6 +601,13 @@ export function openEngine(options: EngineOptions) {
     refreshAgents();
     return run();
   }, onTrouble, beforeRecovery);
+  // A caller with an old hook reference can still set or batch-edit its tags. The panel sends the key of the
+  // displayed declaration directly, so a settings change between display and save cannot redirect the edit.
+  const tagKeys = (keys: string[], tags: Record<string, string[]>) => {
+    if (!keys.some((key) => /^hook:[^:]+:/.test(key) && !key.startsWith("hook:settings:"))) return keys;
+    const bound = bindHookTags(tags, scanHooks(options.homes, options.home));
+    return keys.map((key) => bound.get(key) ?? key);
+  };
   const shownDraft = <T,>(result: T): T => mutedReport(result, pluginEffects(options.home).off);
   // A pasted reply and a sent one meet these same steps; only a Send passes the record the draft keeps of it.
   const checkDraft = (id: string, review?: { kind: "security" | "compatibility"; reply: unknown }, send?: SendRecord) => {
@@ -3146,11 +3168,20 @@ export function openEngine(options: EngineOptions) {
       );
       return { packageRunners: next, ...refreshed };
     },
+    bindSettingsHookTags(hooks: HookRecord[], tags: Record<string, string[]>) {
+      if (!hooks.some((hook) => hook.tagKey && tags[`hook:${hook.id}`])) return tags;
+      return locked(() => {
+        const current = loadTags(options.home);
+        bindHookTags(current, hooks);
+        saveTags(options.home, current);
+        return current;
+      });
+    },
     setTags(key: string, tags: string[]) {
-      const k = key.trim();
-      if (!k || k !== key) throw new PackdeckError("invalid skill key");
+      if (!key || key.trim() !== key) throw new PackdeckError("invalid skill key");
       if (!Array.isArray(tags)) throw new PackdeckError("tags must be a list");
       const current = loadTags(options.home);
+      const [k] = tagKeys([key], current);
       const normalized = normalizeTags(tags);
       if (normalized.length > 0) current[k] = normalized;
       else delete current[k];
@@ -3161,9 +3192,9 @@ export function openEngine(options: EngineOptions) {
     batchTags(keys: string[], ops: { add?: string[]; remove?: string[]; set?: string[] }) {
       if (!Array.isArray(keys)) throw new PackdeckError("keys must be a list");
       if (keys.some((key) => typeof key !== "string" || !key || key.trim() !== key)) throw new PackdeckError("invalid skill key");
-      const uniqueKeys = [...new Set(keys)];
-      if (uniqueKeys.length === 0) throw new PackdeckError("select at least one skill");
+      if (keys.length === 0) throw new PackdeckError("select at least one skill");
       const current = loadTags(options.home);
+      const uniqueKeys = [...new Set(tagKeys(keys, current))];
       if (ops.set !== undefined) {
         if (!Array.isArray(ops.set)) throw new PackdeckError("tags must be a list");
         const normalized = normalizeTags(ops.set);

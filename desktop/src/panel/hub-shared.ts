@@ -60,7 +60,7 @@ export function harnessCapabilities(agent: Pick<AgentIdentity, "roots" | "profil
 }
 
 // Prefix entity tag keys so hook, agent, MCP, and command ids never collide with skill keys in tags.json.
-export const hookTagKey = (id: string) => `hook:${id}`
+export const hookTagKey = (hook: HookRecord) => hook.tagKey ?? `hook:${hook.id}`
 export const agentTagKey = (id: string) => `agent:${id}`
 export const mcpTagKey = (id: string) => `mcp:${id}`
 export const commandTagKey = (id: string) => `command:${id}`
