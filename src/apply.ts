@@ -1362,6 +1362,8 @@ export interface ProfileOutcome {
   skills: { profile: string; skills: { packId: string; name: string; files: string; shownAt: string }[]; own: { kind: "subagent" | "command"; packId: string; at: string; name: string; files: string }[]; trouble?: string }[];
   // What a profile's plugin leaves out for an agent that loads a copy of its own.
   omitted: { profile: string; agent: string; kind: "skill" | "hook" | "agent"; name: string }[];
+  // The hook stays in the plugin in both cases, but the fallback writes a different command.
+  standby?: { profile: string; agent: string; hook: string }[];
   // The lines the saved skill switches would put in an agent's settings file or take out of it.
   switched: { file: string; put: string[]; taken: string[] }[];
 }
@@ -1428,18 +1430,20 @@ export function profileOutcome(home: string, base: ApplyOptions, homes: Homes, p
     return put.length || taken.length ? [{ file, put, taken }] : [];
   });
   const omitted: ProfileOutcome["omitted"] = [];
+  const standby: NonNullable<ProfileOutcome["standby"]> = [];
   // A profile whose skills could not be told stops the switch itself, with that reason.
   if (skills.some(({ trouble }) => trouble !== undefined)) return { skills, omitted, switched };
   const { bySlug } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, new Map(), switches, mode, next);
   for (const profile of profiles) {
     const plan = bySlug.get(pluginSlug(profile.name));
     if (!plan) continue;
+    for (const [hook, agents] of plan.askHooks) for (const agent of agents) standby.push({ profile: profile.name, agent, hook });
     for (const [kind, found] of [["skill", plan.omitSkills], ["hook", plan.omitHooks], ["agent", plan.omitAgents]] as const) {
       for (const [key, agents] of found) for (const agent of agents) omitted.push({ profile: profile.name, agent, kind, name: names.get(key) ?? key });
     }
   }
   const order = (item: ProfileOutcome["omitted"][number]) => JSON.stringify([item.profile, item.agent, item.kind, item.name]);
-  return { skills, omitted: omitted.sort((a, b) => (order(a) < order(b) ? -1 : 1)), switched };
+  return { skills, omitted: omitted.sort((a, b) => (order(a) < order(b) ? -1 : 1)), ...(standby.length ? { standby } : {}), switched };
 }
 
 export function checkProfileOwnership(home: string, options: ApplyOptions, profiles: Profile[], state = loadState(home)): void {

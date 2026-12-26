@@ -1717,11 +1717,15 @@ const shellWord = (word: string) => (PLAIN_WORD.test(word) ? word : `'${word.rep
 // read a first line only up to a length, keep a carriage return in its last word, and split it at spaces and tabs alone.
 // Only then does a settings hook that starts the script directly run wherever a shell finds the program. Null for any
 // other hook, and on Windows, where the agent's own shell picks the program. The name needs no quoting.
-export function askedProgram(part: ExecPart): string | null {
-  if (process.platform === "win32" || part.kind !== "hook" || !part.runWith || part.entryPoints.length !== 1) return null;
-  const head = (part.support.get(part.entryPoints[0]) ?? Buffer.alloc(0)).subarray(0, 127).toString("latin1");
+export function envProgram(bytes: Buffer | undefined): string | null {
+  if (!bytes || process.platform === "win32") return null;
+  const head = bytes.subarray(0, 127).toString("latin1");
   const line = /^#![ \t]*((?:\/usr)?\/bin\/env)[ \t]+([\w/][\w.+/-]*)[ \t]*\n/.exec(head);
   return line && installedAt(line[1]) ? line[2] : null;
+}
+
+export function askedProgram(part: ExecPart): string | null {
+  return part.kind === "hook" && part.runWith && part.entryPoints.length === 1 ? envProgram(part.support.get(part.entryPoints[0])) : null;
 }
 
 // Beside a settings hook that starts the same script directly, the pack's copy ends here when env finds the script's

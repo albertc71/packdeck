@@ -12,7 +12,7 @@ import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, readJsonSettings, unknownSetting, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
-import { antigravityHookGrouped, askedProgram, COMMANDS_RECORD, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
+import { antigravityHookGrouped, askedProgram, COMMANDS_RECORD, envProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
@@ -33,6 +33,8 @@ export interface CanonicalIdentity {
   // A settings hook that starts that script directly, by its full path and with nothing beside the command that could
   // change whether or where it runs, so it runs whenever the agent's shell finds the program its first line names.
   starts?: true;
+  // A plugin can still run a script from a removed pack. Its own bytes and pinned program must then identify a direct start.
+  startedDirectly?: string;
   isSymlink: boolean;
   symlinkTarget?: string;
 }
@@ -1723,6 +1725,20 @@ export function writtenHookIdentity(
     hook.argv,
     options?.anyLauncher ? null : script?.launcher ?? null,
   );
+  // Packdeck pins the program named after env, even one outside the list of known interpreters. Only a plugin's
+  // own script whose first line agrees with that program can be read as a direct start this way.
+  if (options?.within && hook.hookType === "command" && !hook.argv && script?.launcher.length !== 0 && process.platform !== "win32") {
+    const [program, file, ...argv] = splitShellWords(target, { posixBlanks: true });
+    if (program && file && path.isAbsolute(program) && path.isAbsolute(file)) {
+      const bytes = script?.bytes ?? resolveLocalScriptBytesFromTokens([file], null, options.within)?.bytes;
+      const name = envProgram(bytes);
+      if (name && (name === path.basename(program) || (path.isAbsolute(name) && normalizeProgramPath(name) === normalizeProgramPath(program)))) {
+        const direct = comparableHookIdentity(hook.event, hook.matcher, hook.hookType, target, null, bytes, argv.join(" "), argv, null, options.anyLauncher ? null : []);
+        if (options.anyLauncher) return direct;
+        identity.startedDirectly = direct.sha256;
+      }
+    }
+  }
   // A relative path is read from whatever folder the agent works in, not from the settings' own, and words the shell
   // still changes may start another script or give it other arguments.
   const starts = options?.plain && script?.launcher.length === 0 && path.isAbsolute(script.file) && process.platform !== "win32" && posixComparisonWords(target) !== null && canStart(script.file);
@@ -3143,13 +3159,15 @@ export function runDedupeCheck(
         const source = pub.kind === "hook" && !pub.declaredBySkill
           ? profileItems.find(({ slug, asks, hookMeta }) => slug === pub.slug && asks?.plain[copyHarness] === pub.hookMeta!.target && hookMeta!.event === pub.hookMeta!.event && hookMeta!.matcher === pub.hookMeta!.matcher)
           : undefined;
-        const planned = source && selection.standbys.find(({ slug, partId }) => slug === source.slug && partId === source.partId);
+        const installed = mine.some(({ slug, installedInCodex }) => installedInCodex && slug === pub.slug);
+        const planned = source && (!installed || source.asks?.startedDirectly === pub.identity.startedDirectly)
+          ? selection.standbys.find(({ slug, partId }) => slug === source.slug && partId === source.partId) : undefined;
         if (planned && pub.asksFirst) standbys.push(planned);
         const standby = pub.asksFirst ? undefined : planned;
+        const matches = (item: DedupeItem) => sameContentIn(copyHarness, item, pub) || item.id === standby?.coveredBy ||
+          (installed && !pub.asksFirst && item.identity.starts === true && item.identity.sha256 === pub.identity.startedDirectly);
         const rootMatch = selection.activeItems.find(
-          (active) =>
-            active.kind === pub.kind &&
-            (sameRealPath(active.identity.realPath, pub.identity.realPath) || sameContentIn(copyHarness, active, pub) || active.id === standby?.coveredBy),
+          (active) => active.kind === pub.kind && (sameRealPath(active.identity.realPath, pub.identity.realPath) || matches(active)),
         );
         // Two plugins that hold one pack's hook write it alike, though a pack file among its words has two paths.
         const loadedMatch = pub.kind === "hook"
@@ -3165,9 +3183,9 @@ export function runDedupeCheck(
           name: pub.name,
           items: [twin, pub],
           ...(standby ? { standbyPartId: standby.partId } : {}),
-          sameContent: sameContentIn(copyHarness, twin, pub) || twin.id === standby?.coveredBy,
+          sameContent: matches(twin),
           sameRealPath: sameRealPath(twin.identity.realPath, pub.identity.realPath),
-          detail: publishedTwinDetail(copyHarness, twin, pub, mine.some(({ slug, installedInCodex }) => installedInCodex && slug === pub.slug)),
+          detail: publishedTwinDetail(copyHarness, twin, pub, installed),
         });
       }
     }

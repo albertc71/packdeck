@@ -1585,8 +1585,8 @@ test("a hook the settings start directly is listed as running twice until --fix 
 
 // A failed Codex install left the plain command running twice while the Hooks list said standby. The installed copy
 // decides which command runs, regardless of the one Packdeck offers. Without a cached copy, the offered one counts.
-test("bounded check: direct script status follows the copy Codex runs (2 offered commands, 3 installed states)", DIRECT, (t) => {
-  const { root, homes, plugin, panel, add, allowAll, profileOn, list } = open(t, SPACED);
+test("bounded check: direct script status follows the copy Codex runs even after removing the pack (3 offered states, 3 installed states)", DIRECT, (t) => {
+  const { root, homes, bin, plugin, panel, add, allowAll, profileOn, list } = open(t, SPACED);
   const text = "#!/usr/bin/env node\nconsole.log('checked')\n";
   write(path.join(homes.userHome!, "check.mjs"), text);
   add("guard", [{ matcher: "Bash", command: `"${ROOT}/check.mjs"` }], { "check.mjs": text });
@@ -1594,22 +1594,43 @@ test("bounded check: direct script status follows the copy Codex runs (2 offered
   profileOn();
   const copies = { plain: path.join(root, "plain"), standby: path.join(root, "standby") };
   fs.cpSync(plugin, copies.plain, { recursive: true });
-  settingsOf({ homes }, "codex")([{ matcher: "Bash", command: "~/check.mjs" }]);
+  const settings = settingsOf({ homes }, "codex");
+  settings([{ matcher: "Bash", command: "~/check.mjs" }]);
   panel["packdeck.dedupe"]({ fix: true });
   fs.cpSync(plugin, copies.standby, { recursive: true });
   const installed = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", "local");
-  for (const offered of ["standby", "plain"] as const) {
-    fs.rmSync(plugin, { recursive: true });
-    fs.cpSync(copies[offered], plugin, { recursive: true });
+  for (const offered of ["plain", "standby", "gone"] as const) {
+    if (offered === "gone") {
+      panel["packdeck.profile.remove"]({ name: "Work", pack: "guard" });
+      panel["packdeck.pack.remove"]({ pack: "guard" });
+    } else {
+      fs.rmSync(plugin, { recursive: true });
+      fs.cpSync(copies[offered], plugin, { recursive: true });
+    }
     for (const held of ["plain", "standby", undefined] as const) {
       fs.rmSync(installed, { recursive: true, force: true });
       if (held) fs.cpSync(copies[held], installed, { recursive: true });
       const { activeDuplicates, standbys } = panel["packdeck.dedupe"]({});
-      const [pack, own] = [...list("library"), ...list("installed")].map((hook) => hook.duplicateStatus.status);
+      const pack = list("library")[0]?.duplicateStatus.status;
+      const own = list("installed")[0].duplicateStatus.status;
       const agents = (items: { harness: string }[]) => items.map(({ harness }) => harness);
-      assert.deepEqual([pack, own, agents(activeDuplicates), agents(standbys)], (held ?? offered) === "plain"
-        ? ["active-duplicate", "active-duplicate", ["codex"], []]
-        : ["standby-duplicate", "unique", [], ["codex"]], `offered ${offered}, installed ${held ?? "none"}`);
+      const twice = (held ?? offered) === "plain";
+      const packStatus = offered === "gone" ? undefined : twice ? "active-duplicate" : "standby-duplicate";
+      assert.deepEqual([pack, own, agents(activeDuplicates), agents(standbys)], [
+        packStatus, twice ? "active-duplicate" : "unique", twice ? ["codex"] : [], packStatus === "standby-duplicate" ? ["codex"] : [],
+      ], `offered ${offered}, installed ${held ?? "none"}`);
     }
   }
+  // With the pack gone, the cached script alone must not make a different call a duplicate.
+  fs.cpSync(copies.plain, installed, { recursive: true });
+  settings([{ matcher: "Bash", command: "~/check.mjs --dry-run" }]);
+  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
+  settings([{ matcher: "Bash", command: "~/check.mjs" }]);
+  const file = path.join(installed, "hooks", "codex-hooks.json");
+  const original = fs.readFileSync(file, "utf8");
+  write(file, original.replace(path.join(bin, "node"), path.join(bin, "sh")));
+  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
+  write(file, original);
+  write(path.join(homes.userHome!, "check.mjs"), text.replace("checked", "changed"));
+  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
 });
