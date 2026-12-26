@@ -1123,8 +1123,8 @@ function scanClaudePlugins(
           continue;
         }
       }
-      const name = safeString(manifest?.name, 100) ?? entry.name;
-      const pluginId = `${name}@skills-dir`;
+      const manifestName = typeof manifest?.name === "string" ? manifest.name.trim() : "";
+      const pluginId = `${manifestName || entry.name}@skills-dir`;
       if (catalogEntries.has(pluginId)) continue;
       remainingIds.delete(pluginId);
       const explicitSetting = Object.hasOwn(enabledMap, pluginId) ? enabledMap[pluginId] : undefined;
@@ -1147,7 +1147,7 @@ function scanClaudePlugins(
         agent: "claude",
         agentLabel: AGENT_LABELS.claude,
         pluginId,
-        name,
+        name: safeString(manifestName, 100) ?? entry.name,
         marketplace: "skills-dir",
         ...(safeString(manifest?.version, 64) ? { version: safeString(manifest?.version, 64) } : {}),
         ...(safeString(manifest?.description, 240) ? { description: safeString(manifest?.description, 240) } : {}),
@@ -1666,7 +1666,8 @@ export function skillsKeptByPlugins(homes: Homes, packs: PackRecord[], switches:
   ].filter((plugin) => plugin.state === "on");
   return off.flatMap(({ agent, pluginId, skill }) => {
     const folder = skill.folderName ?? path.basename(skill.directory);
-    const plugin = plugins.find((item) => item.agent === agent && item.pluginId === pluginId);
-    return plugin?.parts.skills.some((name) => name === folder || name === skill.name) ? [{ harness: agent, pluginId, packId: skill.packId, name: skill.name }] : [];
+    const kept = plugins.some((plugin) => plugin.agent === agent && plugin.pluginId === pluginId
+      && plugin.parts.skills.some((name) => name === folder || name === skill.name));
+    return kept ? [{ harness: agent, pluginId, packId: skill.packId, name: skill.name }] : [];
   });
 }
