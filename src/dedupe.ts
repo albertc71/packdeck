@@ -4030,15 +4030,17 @@ export function runDedupeCheck(
   const grokConfig = path.join(homes.grok, "config.toml");
   if (grokMode === "disable-compat" && isOpenFolder(homes.grok) && !homes.inactiveAgents?.includes("grok") && !grokCompat.dottedConflict && !unreadInLibrary(grokConfig)) {
     const configText = readGrokConfigText(grokConfig);
-    const resolveRealPath = (target: string): string => {
+    // The journal names a file by its folder's real path, which still leads to it after the file itself is deleted.
+    const journalPlace = (target: string): string => {
+      const file = path.resolve(target);
       try {
-        return normalizePath(resolveLinks(target));
+        return normalizePath(path.join(fs.realpathSync.native(path.dirname(file)), path.basename(file)));
       } catch {
-        return normalizePath(path.resolve(target));
+        return normalizePath(file);
       }
     };
-    const resolvedGrokConfig = resolveRealPath(grokConfig);
-    const book = Object.values(state.files ?? {}).find((item) => resolveRealPath(item.path) === resolvedGrokConfig);
+    const place = journalPlace(grokConfig);
+    const book = Object.values(state.files ?? {}).find((item) => journalPlace(item.path) === place);
     const missingDisable: string[] = [];
     for (const section of GROK_COMPAT_SECTIONS) {
       const header = `[${section}]`;

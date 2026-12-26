@@ -9,7 +9,11 @@ import { setup, waitForDom } from "./panel-setup.ts";
 // The README promises that Deduplicate leaves a person's own files in place. Each offer is checked against the warning
 // left after a real regeneration.
 test("bounded check: the Agent Inspector offers Deduplicate only for a warning that regeneration changes", async (t) => {
-  const { dir, doc, button, nav, requests, until } = await setup(t);
+  const { dir, doc, button, nav, requests, until } = await setup(t, undefined, (scratch) => {
+    fs.renameSync(path.join(scratch, "grok"), path.join(scratch, "grok-elsewhere"));
+    fs.symlinkSync(path.join(scratch, "grok-elsewhere"), path.join(scratch, "grok"), "junction");
+    return {};
+  });
   const home = path.join(dir, "packdeck");
   const config = path.join(dir, "grok/config.toml");
   const put = (root: string, name: string, body: string) => {
@@ -54,6 +58,7 @@ test("bounded check: the Agent Inspector offers Deduplicate only for a warning t
     }],
     ["not yet written", () => fs.writeFileSync(config, "[compat.cursor]\nagents = true\n")],
     ["edited by hand since", () => fs.writeFileSync(config, fs.readFileSync(config, "utf8").replace(/(\[compat\.cursor\][^[]*agents = )false/, "$1true"))],
+    ["deleted since, in a Grok home reached through a link", () => fs.rmSync(config)],
   ];
   for (const [stage, arrange] of stages) {
     arrange();
