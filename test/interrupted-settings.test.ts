@@ -31,11 +31,11 @@ function setup(t: TestContext) {
   engine.addToProfile("Daily", "matt", "tdd");
   const move = () => fs.renameSync(folder, `${folder}.away`);
   const reopen = () => fs.renameSync(`${folder}.away`, folder);
-  const staged = () => {
+  const staged = (expected = pending) => {
     const names = fs.readdirSync(folder).filter((name) => name.endsWith(".tmp"));
     assert.equal(names.length, 1);
     const copy = path.join(folder, names[0]);
-    assert.equal(fs.readFileSync(copy, "utf8"), pending);
+    assert.equal(fs.readFileSync(copy, "utf8"), expected);
     return copy;
   };
   const closeDuringWrite = () => {
@@ -47,12 +47,14 @@ function setup(t: TestContext) {
 }
 
 // Stop at a filesystem boundary, without unwinding the writer's cleanup or racing a polling loop.
-function killWriter(world: ReturnType<typeof setup>, when: "staged" | "published" | "finished") {
+function killWriter(world: ReturnType<typeof setup>, when: "empty" | "staged" | "published" | "finished") {
   const script = `
     import fs from 'node:fs';
+    import { settingsAclOps } from ${JSON.stringify(new URL("../src/settings-access.ts", import.meta.url).href)};
     import { atomicWriteSettings, withWriteLock } from ${JSON.stringify(new URL("../src/transaction.ts", import.meta.url).href)};
     const [home, file, pending, when] = process.argv.slice(1);
     const stop = () => process.platform === 'win32' ? process.exit(87) : process.kill(process.pid, 'SIGKILL');
+    if (when === 'empty') settingsAclOps.ensurePrivateStaging = stop;
     const write = fs.writeFileSync;
     fs.writeFileSync = (target, ...args) => {
       write(target, ...args);
@@ -75,18 +77,22 @@ function killWriter(world: ReturnType<typeof setup>, when: "staged" | "published
 }
 
 test("a switch or Restore removes an unpublished settings copy even after a retry while the folder is gone", (t) => {
-  for (const stop of ["close", "staged", "published", "finished"] as const) for (const retry of [false, true]) for (const action of ["switch", "Restore"]) {
+  const stops = ["close", "empty", "staged", "published", "finished"] as const;
+  for (const stop of stops) for (const retry of ["none", "missing", "recreated"]) for (const action of ["switch", "Restore"]) {
     const world = setup(t);
     const { file, home, folder } = world;
     if (stop !== "close") killWriter(world, stop);
-    const copy = stop === "close" ? world.closeDuringWrite() : stop === "staged" ? world.staged() : undefined;
+    const copy = stop === "close" ? world.closeDuringWrite() : stop === "empty" ? world.staged("") : stop === "staged" ? world.staged() : undefined;
     const before = copy ? original : pending;
     assert.equal(fs.readFileSync(file, "utf8"), before);
     const other = path.join(folder, `.settings.json.${randomUUID()}.tmp`);
     fs.writeFileSync(other, pending);
-    if (retry) {
+    if (retry !== "none") {
       world.move();
+      if (retry === "recreated") fs.mkdirSync(folder);
       withWriteLock(home, () => {});
+      assert.deepEqual(world.open().recoveryNotices(), [], `no copy in the ${retry} folder`);
+      if (retry === "recreated") fs.rmdirSync(folder);
       world.reopen();
     }
     const engine = world.open();

@@ -5,7 +5,8 @@ import { readPlain, sameEntry } from "./paths.ts";
 import { cleanupOwnedFile, sameParentDirectory, type OwnedFileHandle } from "./settings-access.ts";
 
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
-const identity = (stat: fs.BigIntStats) => stat.ino === 0n ? null : `${stat.dev}:${stat.ino}:${stat.birthtimeNs}`;
+// A drive may get a different device number when it reconnects. Only the checks within one run compare it.
+const identity = (stat: fs.BigIntStats) => stat.ino === 0n ? null : `${stat.ino}:${stat.birthtimeNs}`;
 const recordName = (text: string) => `.settings-write-${digest(text)}.json`;
 
 // A switch may leave several copies, including one from rollback. Each gets its own record, outside the
@@ -50,18 +51,25 @@ export function recoverSettingsCopy(home: string, entry: fs.Dirent): string | un
     place = copy;
     const parent = path.dirname(copy);
     const directory = fs.statSync(parent, { bigint: true });
-    if (!folder || identity(directory) !== folder || !sameParentDirectory(parent, directory, real)) throw new Error("the folder changed");
     const found = fs.lstatSync(copy, { bigint: true, throwIfNoEntry: false });
+    if (!folder || identity(directory) !== folder || !sameParentDirectory(parent, directory, real)) {
+      if (!found) return;
+      throw new Error("the folder changed");
+    }
     if (found) {
       const changed = "the staged settings file changed";
-      if (!file || identity(found) !== file || !found.isFile() || found.nlink !== 1n || Number(found.size) !== size) throw new Error(changed);
-      if (readPlain(copy, copy, found, (fd) => digest(fs.readFileSync(fd))) !== expected) throw new Error(changed);
+      if (!file || identity(found) !== file || !found.isFile() || found.nlink !== 1n) throw new Error(changed);
+      // A stop during the private access check leaves the recorded file empty.
+      if (found.size !== 0n && Number(found.size) !== size) throw new Error(changed);
+      const bytes = readPlain(copy, copy, found, (fd) => fs.readFileSync(fd));
+      if (bytes.length !== 0 && digest(bytes) !== expected) throw new Error(changed);
       cleanupOwnedFile(parent, copy, directory, real, found);
-    } else if (!sameParentDirectory(parent, directory, real)) throw new Error("the folder changed");
+    }
     place = record;
     retire(record, saved);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return;
     return `Packdeck kept ${place}, which it could not verify or remove${code ? ` (${code})` : ""}. It will check again on the next write.`;
   }
 }

@@ -473,8 +473,8 @@ export function createPrivateOwnedFile(
     },
   };
   try {
-    settingsAclOps.ensurePrivateStaging(sourceFile, targetPath, identity);
     owned.forget = remember?.(owned);
+    settingsAclOps.ensurePrivateStaging(sourceFile, targetPath, identity);
     assertOwnedTemp(targetPath, identity, `Packdeck's private staging file for ${sourceFile} changed before writing bytes`, { expectZero: true });
     if (writeVia === "path") {
       fs.writeFileSync(targetPath, contents, { flag: "r+", flush: true });
