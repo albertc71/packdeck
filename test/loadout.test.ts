@@ -14,6 +14,7 @@ import { defaultHomes, packFilesRoot } from "../src/paths.ts";
 import { packParts } from "../src/plugin-parts.ts";
 import { loadPacks } from "../src/store.ts";
 import type { HarnessId, Homes } from "../src/types.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -231,6 +232,8 @@ function makeFixture(t: test.TestContext) {
   return { tmp, packdeck, homes, workspace, engine, addedAlpha, alphaHook };
 }
 
+// Intent: commit 9ec4b74 — Loadout is a read-only view of what each agent loads. It follows the rules a profile switch applies,
+// keeps prompt and config-only bytes apart, redacts secrets and previews one profile's switch.
 test("loadout matches apply/dedupe rules, redacts secrets including URL paths, moves hooks on profile flip, and never writes", (t) => {
   const { tmp, packdeck, homes, workspace, engine } = makeFixture(t);
   const before = treeDigest(tmp);
@@ -355,6 +358,8 @@ test("loadout matches apply/dedupe rules, redacts secrets including URL paths, m
   assert.equal(treeDigest(tmp), before, "packdeck.loadout IPC must never modify any file");
 });
 
+// Intent: commit 9ec4b74 — packdeck loadout takes --workspace, --agent and --json, names a project setting it cannot read and
+// changes no file.
 test("loadout reports malformed workspace config warnings, handles missing path, and filters CLI --json with --agent", (t) => {
   const { tmp, packdeck, homes, workspace } = makeFixture(t);
   writeFile(path.join(workspace, ".cursor", "mcp.json"), "{ invalid json");
@@ -369,7 +374,7 @@ test("loadout reports malformed workspace config warnings, handles missing path,
   assert.ok(missingReport.warnings.some((w) => w.scope === "workspace" && /does not exist/i.test(w.message)));
 
   const cliEnv: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...stripAgentEnv(),
     HOME: tmp,
     USERPROFILE: tmp,
     PACKDECK_HOME: packdeck,
@@ -413,6 +418,7 @@ test("loadout reports malformed workspace config warnings, handles missing path,
   assert.equal(estimateTokens(5), 2);
 });
 
+// Intent: commit 9ec4b74 — a part a profile holds twice is claimed once, as in the plugin a switch writes.
 test("loadout deduplicates duplicate skill folders, servers, commands, and subagents within a single profile", (t) => {
   const { tmp, packdeck, homes, engine } = makeFixture(t);
   const packOne = path.join(tmp, "dup-one");
@@ -571,6 +577,7 @@ test("loadout counts what Codex lists for a skill from its own folder, a project
   }
 });
 
+// Intent: README.md — Loadout is hidden until the person enables it under Settings → Display → Loadout view.
 test("loadoutView setting defaults off, persists on, and clears back to omitted default", (t) => {
   const { packdeck, engine } = makeFixture(t);
   const requests = createPanelRequests(engine);
