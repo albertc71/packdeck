@@ -364,33 +364,99 @@ function insideBoundary(target: string, boundary: string | string[]): boolean {
   return insideRoot(realTarget, realBoundaries);
 }
 
-function safeReadText(file: string, boundary: string | string[], maxBytes: number, warnings: string[], label: string): string | null {
+function settingsReadReason(error: NodeJS.ErrnoException): string {
+  switch (error.code) {
+    case "ENOENT": return "target not found, ENOENT";
+    case "ENOTDIR": return "part of the target path is not a folder, ENOTDIR";
+    case "ELOOP": return "too many symbolic links, ELOOP";
+    default: return errorReason(error);
+  }
+}
+
+// A failed lookup can still reach a known outside folder. Walk back to a canonical parent and follow any
+// unresolved link there for the diagnosis only; a partial path must never authorize a content read.
+function failedSettingsLinkLeadsOutside(file: string, roots: string[]): boolean {
+  const separator = process.platform === "win32" ? /[\\/]/ : "/";
+  let unresolved = file;
+  for (let hops = 0; hops < MAX_SYMLINK_HOPS; hops++) {
+    let first = unresolved;
+    while (true) {
+      const parent = path.dirname(first);
+      if (parent === first) return false;
+      let realParent: string;
+      try { realParent = fs.realpathSync.native(parent); }
+      catch { first = parent; continue; }
+
+      const tail = unresolved.slice(first.length);
+      let dest: string;
+      try { dest = fs.readlinkSync(first); }
+      catch {
+        // A remaining `..` may return to an allowed folder, but cannot be resolved across an unknown entry.
+        const remaining = path.basename(first) + tail;
+        if (remaining.split(separator).includes("..")) return false;
+        return !insideRoot(realParent, roots) && !insideRoot(path.resolve(realParent, remaining), roots);
+      }
+      const prefix = realParent.endsWith(path.sep) ? realParent : realParent + path.sep;
+      const next = (path.isAbsolute(dest) ? dest : prefix + dest) + tail;
+      // A trailing separator makes readlink follow the folder link. Drop empty segments but leave `..` for realpath.
+      const root = path.parse(next).root;
+      unresolved = root + next.slice(root.length).split(separator).filter(Boolean).join(path.sep);
+      break;
+    }
+  }
+  return false;
+}
+
+function linkedSettingsPath(file: string, boundary: string | string[], warnings: string[], label: string): string | null {
+  const roots = (Array.isArray(boundary) ? boundary : [boundary]).flatMap((folder) => {
+    try { return [fs.realpathSync.native(folder)]; } catch { return []; }
+  });
+  const outside = () => warnings.push(`Skipped symlink outside boundary: ${label}`);
+  try {
+    const realPath = fs.realpathSync.native(file);
+    if (insideRoot(realPath, roots)) return realPath;
+    if (roots.length > 0) outside();
+    else warnings.push(`Could not read ${label} (could not resolve the allowed folders)`);
+  } catch (error) {
+    if (roots.length > 0 && failedSettingsLinkLeadsOutside(file, roots)) outside();
+    else warnings.push(`Could not read ${label} (${settingsReadReason(error as NodeJS.ErrnoException)})`);
+  }
+  return null;
+}
+
+function safeReadText(file: string, boundary: string | string[], maxBytes: number, warnings: string[], label: string, source?: "agent-settings"): string | null {
   const stat = safeLstat(file);
   if (!stat) return null;
-  if (stat.isSymbolicLink() && !insideBoundary(file, boundary)) {
-    warnings.push(`Skipped symlink outside boundary: ${label}`);
-    return null;
-  }
-  if (!insideBoundary(file, boundary)) {
-    warnings.push(`Skipped path outside boundary: ${label}`);
+  const linkedSetting = source === "agent-settings" && stat.isSymbolicLink();
+  let target = file;
+  if (linkedSetting) {
+    const resolved = linkedSettingsPath(file, boundary, warnings, label);
+    if (!resolved) return null;
+    target = resolved;
+  } else if (!insideBoundary(file, boundary)) {
+    warnings.push(`Skipped ${stat.isSymbolicLink() ? "symlink" : "path"} outside boundary: ${label}`);
     return null;
   }
   try {
-    const fileStat = fs.statSync(file);
-    if (!fileStat.isFile()) return null;
+    const fileStat = fs.statSync(target);
+    if (!fileStat.isFile()) {
+      if (linkedSetting) warnings.push(`Could not read ${label} (target is not a regular file)`);
+      return null;
+    }
     if (fileStat.size > maxBytes) {
       warnings.push(`Skipped oversized file (${fileStat.size} bytes): ${label}`);
       return null;
     }
-    return fs.readFileSync(file, "utf8");
-  } catch {
-    warnings.push(`Could not read ${label}`);
+    return fs.readFileSync(target, "utf8");
+  } catch (error) {
+    const reason = linkedSetting ? ` (${settingsReadReason(error as NodeJS.ErrnoException)})` : "";
+    warnings.push(`Could not read ${label}${reason}`);
     return null;
   }
 }
 
-function safeReadJson(file: string, boundary: string | string[], warnings: string[], label: string): Record<string, unknown> | null {
-  const text = safeReadText(file, boundary, MAX_JSON_BYTES, warnings, label);
+function safeReadJson(file: string, boundary: string | string[], warnings: string[], label: string, source?: "agent-settings"): Record<string, unknown> | null {
+  const text = safeReadText(file, boundary, MAX_JSON_BYTES, warnings, label, source);
   if (text === null) return null;
   try {
     const parsed: unknown = JSON.parse(text);
@@ -406,7 +472,7 @@ function safeReadJson(file: string, boundary: string | string[], warnings: strin
 }
 
 function safeReadToml(file: string, boundary: string | string[], warnings: string[], label: string): string | null {
-  return safeReadText(file, boundary, MAX_TOML_BYTES, warnings, label);
+  return safeReadText(file, boundary, MAX_TOML_BYTES, warnings, label, "agent-settings");
 }
 
 function safeString(value: unknown, maxLen = 200): string | undefined {
@@ -951,7 +1017,7 @@ function scanClaudePlugins(
   const settingsBoundary = userHome ? [claudeHome, userHome] : [claudeHome];
   const settingsFile = path.join(claudeHome, "settings.json");
   const settingsWarnings: string[] = [];
-  const settingsJson = safeLstat(settingsFile) ? safeReadJson(settingsFile, settingsBoundary, settingsWarnings, "settings.json") : null;
+  const settingsJson = safeReadJson(settingsFile, settingsBoundary, settingsWarnings, "settings.json", "agent-settings");
   globalWarnings.push(...settingsWarnings.map((w) => `Claude Code: ${w}`));
   const enabledMap = isRecord(settingsJson?.enabledPlugins) ? settingsJson.enabledPlugins : {};
   const extraMarketplaces = isRecord(settingsJson?.extraKnownMarketplaces) ? settingsJson.extraKnownMarketplaces : {};
@@ -961,7 +1027,7 @@ function scanClaudePlugins(
   const installedFile = path.join(pluginsDir, "installed_plugins.json");
   const installedWarnings: string[] = [];
   const installedJson = folders.hasChild(installedFile, settingsBoundary, "skipped plugins symlink outside boundary")
-    ? safeReadJson(installedFile, settingsBoundary, installedWarnings, "plugins/installed_plugins.json") : null;
+    ? safeReadJson(installedFile, settingsBoundary, installedWarnings, "plugins/installed_plugins.json", "agent-settings") : null;
   globalWarnings.push(...installedWarnings.map((w) => `Claude Code: ${w}`));
 
   const catalogEntries = new Map<string, NativePluginScopeEntry[]>();
@@ -1155,7 +1221,7 @@ function scanCodexPlugins(
   const settingsBoundary = userHome ? [codexHome, userHome] : [codexHome];
   const configFile = path.join(codexHome, "config.toml");
   const configWarnings: string[] = [];
-  const toml = safeLstat(configFile) ? safeReadToml(configFile, settingsBoundary, configWarnings, "config.toml") : null;
+  const toml = safeReadToml(configFile, settingsBoundary, configWarnings, "config.toml");
   globalWarnings.push(...configWarnings.map((w) => `Codex: ${w}`));
   const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
 
@@ -1313,7 +1379,7 @@ function scanGrokPlugins(
   const settingsBoundary = userHome ? [grokHome, userHome] : [grokHome];
   const configFile = path.join(grokHome, "config.toml");
   const configWarnings: string[] = [];
-  const toml = safeLstat(configFile) ? safeReadToml(configFile, settingsBoundary, configWarnings, "config.toml") : null;
+  const toml = safeReadToml(configFile, settingsBoundary, configWarnings, "config.toml");
   globalWarnings.push(...configWarnings.map((w) => `${AGENT_LABELS.grok}: ${w}`));
   const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
   const disabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "disabled").map((item) => item.value) : []);
@@ -1397,7 +1463,7 @@ function scanAntigravityPlugins(
   const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
   const configWarnings: string[] = [];
-  const configJson = safeLstat(configFile) ? safeReadJson(configFile, settingsBoundary, configWarnings, "config.json") : null;
+  const configJson = safeReadJson(configFile, settingsBoundary, configWarnings, "config.json", "agent-settings");
   globalWarnings.push(...configWarnings.map((w) => `Antigravity: ${w}`));
   const configPlugins = isRecord(configJson?.plugins) ? configJson.plugins : {};
 
