@@ -7,10 +7,8 @@ import { fileURLToPath } from "node:url";
 import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { recoverPluginWrites, writeDigest } from "../src/plugin-writes.ts";
-import { applyFileSet } from "../src/plugins.ts";
 import { parseLinuxPosixAcl, settingsAclOps } from "../src/settings-access.ts";
 import { putBack } from "../src/snapshot.ts";
-import { atomicRemoveSettings, atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
 import { only, scratch as harnessScratch } from "./harness-fixture.ts";
 import { canLinkFiles } from "./link-swap.ts";
@@ -557,7 +555,7 @@ test("bounded check: registered-harness switch Undo preserves permissions, secon
   }
 });
 
-test("bounded check: Undo refuses untouched across links, read-only, foreign owner/group, unpreservable/default ACLs, late mutations, durable rollback tightening, removed-file recreation, and platform hook failures", (t) => {
+test("bounded check: Undo refuses untouched across links, read-only, foreign owner/group, unpreservable/default ACLs, late mutations, durable rollback tightening, missing settings, and platform hook failures", (t) => {
   const primaryGid = process.getgid?.();
   const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
 
@@ -898,51 +896,19 @@ test("bounded check: Undo refuses untouched across links, read-only, foreign own
     assert.equal(fs.lstatSync(files.claude).mode & 0o777, 0o600);
   }
 
-  // 9. Set that removes an existing settings file (before !== "-" && after === "-"): beforeAccess recreates it with
-  // original mode/gid/ACL on Undo, and missing beforeAccess refuses untouched.
+  // A damaged history entry can agree with a missing file, but it cannot supply the original access rules.
   {
-    const { root, homes, files, init, engine } = makeWorkspace(t, true);
-    const hasAcl = linuxPosixAclAvailable(root);
-    if (secondaryGid !== undefined) fs.chownSync(files.claude, -1, secondaryGid);
-    fs.chmodSync(files.claude, 0o600);
-    const expectedAcl = hasAcl ? setNamedUserAcl(files.claude) : null;
-    const setId = applyFileSet(homes.packdeck, "Remove test settings file", [{ path: files.claude, settingsFile: true }], () => {
-      atomicRemoveSettings(files.claude);
-    });
-    assert.equal(fs.existsSync(files.claude), false);
-
-    // Strip or corrupt beforeAccess to verify missing/invalid saved access refuses untouched instead of recreating with default umask.
+    const { homes, files, engine } = makeWorkspace(t);
+    const set = engine.plugins.apply({ operations: [{ op: "switch", id: "profile:Daily", enabled: true }] });
     const historyPath = path.join(homes.packdeck, "plugin-history.json");
-    const savedHistory = fs.readFileSync(historyPath, "utf8");
-    for (const mutated of [undefined, {}, { acl: null }]) {
-      const broken = JSON.parse(savedHistory) as { sets: Array<{ targets: Array<Record<string, unknown>> }> };
-      if (mutated === undefined) delete broken.sets[0].targets[0].beforeAccess;
-      else broken.sets[0].targets[0].beforeAccess = mutated;
-      fs.writeFileSync(historyPath, JSON.stringify(broken, null, 2) + "\n");
-      assert.throws(() => engine.plugins.undo(setId), /missing saved access rules to recreate/);
-      assert.equal(fs.existsSync(files.claude), false);
-    }
-
-    // Restore beforeAccess and confirm Undo recreates with exact bytes, mode, gid, and POSIX ACL.
-    fs.writeFileSync(historyPath, savedHistory);
-    engine.plugins.undo(setId);
-    assert.equal(fs.readFileSync(files.claude, "utf8"), init.claude);
-    if (secondaryGid !== undefined) assert.equal(fs.lstatSync(files.claude).gid, secondaryGid);
-    if (hasAcl) assert.equal(readLinuxAclRaw(files.claude), expectedAcl);
-    else assert.equal(fs.lstatSync(files.claude).mode & 0o777, 0o600);
-
-    // Multi-step remove -> recreate (0o644, primary gid) -> remove must preserve the ORIGINAL pre-set access (0o600 + gid + ACL), not the degraded later step.
-    const multiId = applyFileSet(homes.packdeck, "Remove, recreate, remove settings file", [{ path: files.claude, settingsFile: true }], () => {
-      atomicRemoveSettings(files.claude);
-      atomicWriteSettings(files.claude, '{"temp":true}\n', { createMode: 0o644 });
-      atomicRemoveSettings(files.claude);
-    });
+    const history = JSON.parse(fs.readFileSync(historyPath, "utf8"));
+    fs.unlinkSync(files.claude);
+    history.sets[0].targets.find((item: { path: string }) => item.path === files.claude).after = "-";
+    const damaged = JSON.stringify(history);
+    fs.writeFileSync(historyPath, damaged);
+    assert.throws(() => engine.plugins.undo(set.id), /cannot preserve access rules for missing settings file/);
     assert.equal(fs.existsSync(files.claude), false);
-    engine.plugins.undo(multiId);
-    assert.equal(fs.readFileSync(files.claude, "utf8"), init.claude);
-    if (secondaryGid !== undefined) assert.equal(fs.lstatSync(files.claude).gid, secondaryGid);
-    if (hasAcl) assert.equal(readLinuxAclRaw(files.claude), expectedAcl);
-    else assert.equal(fs.lstatSync(files.claude).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(historyPath, "utf8"), damaged);
   }
 });
 

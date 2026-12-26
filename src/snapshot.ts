@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { checkWriteRoute, ensurePluginDirectory, heldIn, heldLink, preparePluginCopy, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
-import { createPrivateOwnedFile, type SettingsAccess } from "./settings-access.ts";
+import { createPrivateOwnedFile } from "./settings-access.ts";
 import { atomicRemoveSettings, atomicWriteSettings } from "./transaction.ts";
 
 export interface Target {
@@ -30,7 +30,6 @@ export interface Saved extends Target {
   after?: string;
   beforeJournal?: string;
   afterJournal?: string;
-  beforeAccess?: SettingsAccess;
   link?: string;
 }
 
@@ -38,19 +37,6 @@ const ABSENT = "-";
 export const digest = writeDigest;
 export const savedCopy = (folder: string, item: Target, index: number) => path.join(folder, item.consent ? "generated" : String(index));
 const bytesDigest = (bytes: Buffer) => `f:${createHash("sha256").update(bytes).digest("hex")}`;
-const HOST_PLATFORM = process.platform;
-
-function isValidSettingsAccess(access: unknown): access is SettingsAccess {
-  if (typeof access !== "object" || access === null) return false;
-  const candidate = access as Partial<SettingsAccess>;
-  if (candidate.acl !== null && typeof candidate.acl !== "string") return false;
-  if (candidate.uid !== undefined && !Number.isSafeInteger(candidate.uid)) return false;
-  if (candidate.gid !== undefined && !Number.isSafeInteger(candidate.gid)) return false;
-  if (candidate.mode !== undefined && (!Number.isSafeInteger(candidate.mode) || candidate.mode < 0 || candidate.mode > 0o777)) return false;
-  if (candidate.winOwner !== undefined && typeof candidate.winOwner !== "string") return false;
-  if (HOST_PLATFORM === "win32") return typeof candidate.acl === "string" && typeof candidate.winOwner === "string";
-  return candidate.uid !== undefined && candidate.gid !== undefined && candidate.mode !== undefined;
-}
 
 function isUnder(base: string, target: string): boolean {
   const rel = process.platform === "win32"
@@ -154,6 +140,8 @@ export function putBackSettings(
       if (digest(item.path) !== item.after) throw new Error(`${item.path} changed after this set`);
     };
     check();
+    // A history copy holds only bytes. Without a live file, Undo cannot infer who should have access.
+    if (item.after === ABSENT) throw new Error(`Packdeck cannot preserve access rules for missing settings file ${item.path}`);
     checkWriteRoute(copy);
     let copyBytes: Buffer | undefined;
     if (item.before !== ABSENT) {
@@ -179,14 +167,6 @@ export function putBackSettings(
       confirmTarget();
       return;
     }
-    if (item.after === ABSENT && !isValidSettingsAccess(item.beforeAccess)) {
-      throw new Error(`Packdeck is missing saved access rules to recreate ${item.path}`);
-    }
-    ensurePluginDirectory(path.dirname(item.path));
-    atomicWriteSettings(item.path, replacement, {
-      expected: item.after,
-      confirm: confirmTarget,
-      ...(item.after === ABSENT ? { restoreAccess: item.beforeAccess } : {}),
-    });
+    atomicWriteSettings(item.path, replacement, { expected: item.after, confirm: confirmTarget });
   });
 }

@@ -11,7 +11,7 @@ import { HARNESSES, agentName, reloadLine } from "./harness-registry.ts";
 import { withPresentAgents } from "./harnesses.ts";
 import { packDir, pluginSlug } from "./paths.ts";
 import { forgetInstalls } from "./agent-installs.ts";
-import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, pluginRemovedSettingsAccess, preparePluginCopy, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
+import { checkWriteRoute, heldFile, heldFolder, heldIn, onPluginRebound, onPluginReturned, pluginExpectedDigest, preparePluginCopy, treeDigests, pluginRecoveryPending, replacePluginPath, watchPluginCopy, withPluginWrites } from "./plugin-writes.ts";
 import { removeTree } from "./remove-tree.ts";
 import { listPrompts, getPrompt, promptPlaceholders, UNTRUSTED_SENTENCE } from "./prompts.ts";
 import { normalizePath } from "./harness-state.ts";
@@ -1071,12 +1071,10 @@ export function applyChangeSet(home: string, host: Host, set: ChangeSet, library
       summary: checked.steps.map((step) => step.text),
       targets: saved.map((item, index) => {
         const after = pluginExpectedDigest(item.path);
-        const beforeAccess = isSettingsTarget(item) && item.before !== "-" && after === "-" ? pluginRemovedSettingsAccess(item.path) : undefined;
-        const withAccess = beforeAccess ? { ...item, after, beforeAccess } : { ...item, after };
-        if (!item.journal || item.before === after) return withAccess;
+        if (!item.journal || item.before === after) return { ...item, after };
         const beforeJournal = journalView(savedCopy(path.join(folder, "before"), item, index));
         const afterJournal = journalView(item.path);
-        return { ...withAccess, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
+        return { ...item, after, ...(beforeJournal?.digest === item.before ? { beforeJournal: beforeJournal.reversible } : {}),
           ...(afterJournal?.digest === after ? { afterJournal: afterJournal.reversible } : {}) };
       }),
       ...(checked.note ? { note: checked.note } : {}),
@@ -1159,11 +1157,7 @@ export function applyFileSet(home: string, summary: string, files: Array<string 
     withPluginWrites(home, () => {
       write();
       const entry: HistoryEntry = { id, at: now.toISOString(), summary: [summary], touchesSettings: false,
-        targets: saved.map((item) => {
-          const after = pluginExpectedDigest(item.path);
-          const beforeAccess = isSettingsTarget(item) && item.before !== "-" && after === "-" ? pluginRemovedSettingsAccess(item.path) : undefined;
-          return beforeAccess ? { ...item, after, beforeAccess } : { ...item, after };
-        }) };
+        targets: saved.map((item) => ({ ...item, after: pluginExpectedDigest(item.path) })) };
       atomicWrite(historyPath, JSON.stringify({ ...history, sets: [...history.sets, entry].slice(-history.keep) }, null, 2) + "\n", () => {
         if (readText(historyPath) !== historyText) throw new PackdeckError("History changed while this set ran");
       });

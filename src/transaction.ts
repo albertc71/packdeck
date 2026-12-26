@@ -391,18 +391,11 @@ export function atomicWriteSettings(file: string, contents: string | Buffer, opt
   } catch (error) { refuse(error); }
 }
 
-export interface AtomicRemoveSettingsOptions {
-  confirm?: () => void;
-  checkFolder?: () => void;
-  expected?: string;
-}
-
-// Removes a Packdeck-created agent settings file after checking plain-file writability and access rules, passing
-// settingsAccess to replacePluginPath so durable rollback preserves permissions, owner, group, and ACLs.
-export function atomicRemoveSettings(file: string, options: AtomicRemoveSettingsOptions = {}): SettingsAccess {
-  options.checkFolder?.();
+// Undo can park a file for durable rollback; Restore needs the same access record for its in-memory rollback.
+export function atomicRemoveSettings(file: string, options: { confirm: () => void; expected?: string }): SettingsAccess {
   const inPluginWrite = pluginWriteActive();
   if (inPluginWrite) checkWriteRoute(file);
+  options.confirm();
   const initial = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
   assertPlainWritableSettingsTarget(file, initial);
   if (!initial) throw new Error(`${file} disappeared while Packdeck was preparing to remove it`);
@@ -411,14 +404,11 @@ export function atomicRemoveSettings(file: string, options: AtomicRemoveSettings
   const finalRemoveGuard = () => {
     assertPlainWritableSettingsTarget(file, fs.lstatSync(file, { bigint: true, throwIfNoEntry: false }));
     verifySettingsAclExternal(file, access);
-    options.confirm?.();
-    options.checkFolder?.();
+    options.confirm();
     const now = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
     verifySettingsFastStat(file, access, initial, now);
   };
   if (inPluginWrite) {
-    options.confirm?.();
-    options.checkFolder?.();
     replacePluginPath(file, undefined, {
       ...(options.expected !== undefined ? { expected: options.expected } : {}),
       confirm: finalRemoveGuard,
