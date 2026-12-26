@@ -1086,6 +1086,30 @@ function scanStandardJsonHookFile(
   }
 }
 
+// An installed plugin uses the same event groups as settings. Loadout needs the actual handlers, not the
+// group names or the list of parts that an older version recorded when it generated the plugin.
+export function* antigravityGroupHooks(groupVal: Record<string, unknown>) {
+  for (const [rawEvent, eventVal] of Object.entries(groupVal)) {
+    if (rawEvent === "enabled" || !Array.isArray(eventVal)) continue;
+    const normEvent = displayHookEvent(rawEvent);
+    for (let groupIndex = 0; groupIndex < eventVal.length; groupIndex += 1) {
+      const item = eventVal[groupIndex];
+      if (!isRecord(item)) continue;
+      const matcher = typeof item.matcher === "string" ? item.matcher : "";
+      const innerList: Array<{ rec: Record<string, unknown>; hookIndex: number; flatEntry: boolean }> = Array.isArray(item.hooks)
+        ? item.hooks
+            .map((rec, hookIndex) => (isRecord(rec) ? { rec, hookIndex, flatEntry: false } : null))
+            .filter((x): x is { rec: Record<string, unknown>; hookIndex: number; flatEntry: boolean } => x !== null)
+        : [{ rec: item, hookIndex: 0, flatEntry: true }];
+      for (const { rec, hookIndex, flatEntry } of innerList) {
+        const details = extractHookDetails(rec);
+        if (!details) continue;
+        yield { rawEvent, normEvent, matcher, groupIndex, hookIndex, flatEntry, details };
+      }
+    }
+  }
+}
+
 function scanAntigravityHooksJson(
   filePath: string,
   geminiHome: string,
@@ -1123,75 +1147,59 @@ function scanAntigravityHooksJson(
     const enabled = groupVal.enabled !== false;
     const byPackdeck = !enabled && journalHasPointer(state, filePath, `jsonu:${encodeURIComponent(groupName)}/enabled`);
     const status: EntityStateStatus = enabled ? "on" : byPackdeck ? "off-packdeck" : "off-external";
-    for (const [rawEvent, eventVal] of Object.entries(groupVal)) {
-      if (rawEvent === "enabled" || !Array.isArray(eventVal)) continue;
-      const normEvent = displayHookEvent(rawEvent);
-      for (let groupIndex = 0; groupIndex < eventVal.length; groupIndex += 1) {
-        const item = eventVal[groupIndex];
-        if (!isRecord(item)) continue;
-        const matcher = typeof item.matcher === "string" ? item.matcher : "";
-        const innerList: Array<{ rec: Record<string, unknown>; hookIndex: number; flatEntry: boolean }> = Array.isArray(item.hooks)
-          ? item.hooks
-              .map((rec, hookIndex) => (isRecord(rec) ? { rec, hookIndex, flatEntry: false } : null))
-              .filter((x): x is { rec: Record<string, unknown>; hookIndex: number; flatEntry: boolean } => x !== null)
-          : [{ rec: item, hookIndex: 0, flatEntry: true }];
-        for (const { rec, hookIndex, flatEntry } of innerList) {
-          const details = extractHookDetails(rec);
-          if (!details) continue;
-          if (!Array.isArray(records)) {
-            records.inSettings.push({ ...details, sourceFile: filePath });
-            continue;
-          }
-          const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir, details.explicitArgv ? details.argv : undefined);
-          const id = makeStableInlineId(
-            "antigravity",
-            groupName,
-            rawEvent,
-            identity.idHash.slice(0, 8),
-            seenIds,
-          );
-          const name = `${groupName} (${normEvent}:${matcher || "*"})`;
-          records.push({
-            id,
-            name,
-            kind: details.kind,
-            storage: "inline-json",
-            sourceKind: "installed",
-            rootId: "gemini",
-            packId: "installed:gemini",
-            event: normEvent,
-            rawEvent,
-            matcher,
-            ...(details.command !== undefined ? { command: details.command } : {}),
-            ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
-            ...(details.explicitArgv ? { explicitArgv: true } : {}),
-            ...(details.prompt ? { prompt: true } : {}),
-            ...(details.shell !== undefined ? { shell: details.shell } : {}),
-            ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
-            ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
-            ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
-            ...(details.env ? { env: details.env } : {}),
-            groupName,
-            groupIndex,
-            hookIndex,
-            ...(flatEntry ? { flatEntry: true } : {}),
-            sourceFile: filePath,
-            relativePath: relPath,
-            harnesses: ["antigravity"],
-            states: [
-              {
-                harness: "antigravity",
-                status,
-                ...(parsed.hasComments
-                  ? { detail: "JSONC file has comments; edit by hand to preserve them", canToggle: false, mode: "read-only" as const }
-                  : { canToggle: true, mode: "config" as const }),
-              },
-            ],
-            sha256: identity.sha256,
-            duplicateStatus: { status: "unique" },
-          });
-        }
+    for (const { rawEvent, normEvent, matcher, groupIndex, hookIndex, flatEntry, details } of antigravityGroupHooks(groupVal)) {
+      if (!Array.isArray(records)) {
+        records.inSettings.push({ ...details, sourceFile: filePath });
+        continue;
       }
+      const identity = buildHookIdentity(rawEvent, matcher, details.kind, details.command, details.url, baseDir, details.explicitArgv ? details.argv : undefined);
+      const id = makeStableInlineId(
+        "antigravity",
+        groupName,
+        rawEvent,
+        identity.idHash.slice(0, 8),
+        seenIds,
+      );
+      const name = `${groupName} (${normEvent}:${matcher || "*"})`;
+      records.push({
+        id,
+        name,
+        kind: details.kind,
+        storage: "inline-json",
+        sourceKind: "installed",
+        rootId: "gemini",
+        packId: "installed:gemini",
+        event: normEvent,
+        rawEvent,
+        matcher,
+        ...(details.command !== undefined ? { command: details.command } : {}),
+        ...(details.argv ?? identity.argv ? { argv: details.argv ?? identity.argv } : {}),
+        ...(details.explicitArgv ? { explicitArgv: true } : {}),
+        ...(details.prompt ? { prompt: true } : {}),
+        ...(details.shell !== undefined ? { shell: details.shell } : {}),
+        ...(details.url !== undefined ? { url: details.url, host: parseHost(details.url) } : {}),
+        ...(details.timeout !== undefined ? { timeout: details.timeout } : {}),
+        ...(details.failClosed !== undefined ? { failClosed: details.failClosed } : {}),
+        ...(details.env ? { env: details.env } : {}),
+        groupName,
+        groupIndex,
+        hookIndex,
+        ...(flatEntry ? { flatEntry: true } : {}),
+        sourceFile: filePath,
+        relativePath: relPath,
+        harnesses: ["antigravity"],
+        states: [
+          {
+            harness: "antigravity",
+            status,
+            ...(parsed.hasComments
+              ? { detail: "JSONC file has comments; edit by hand to preserve them", canToggle: false, mode: "read-only" as const }
+              : { canToggle: true, mode: "config" as const }),
+          },
+        ],
+        sha256: identity.sha256,
+        duplicateStatus: { status: "unique" },
+      });
     }
   }
 }
