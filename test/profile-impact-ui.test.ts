@@ -82,7 +82,7 @@ async function preview(t: import('node:test').TestContext, answer?: Answer) {
   const { requests, doc, until, refresh } = panel;
   requests['packdeck.profile.create']({ name: 'Daily' });
   requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
-  refresh();
+  await refresh();
   await until('profile is ready', () => doc.querySelector('[data-focus-key="profile-switch:Daily"]') && doc.querySelector('#app[aria-busy=false]'));
   profileSwitch(doc, 'Daily').click();
   const confirm = () => confirmButton(doc);

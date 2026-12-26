@@ -101,7 +101,7 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   // Agent commands are off here, so what Codex installed stays as it is, as when it cannot install.
   fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "codex", "plugins", "cache", "packdeck", "pd-work", "1.0.0"), { recursive: true });
   write(path.join(dir, "codex", "hooks.json"), declared);
-  refresh();
+  await refresh();
   const press = async (key: string) => {
     await waitForDom(doc, `${key}, to press`, () => doc.querySelector(`[data-focus-key="${key}"]:not(:disabled)`));
     doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();
