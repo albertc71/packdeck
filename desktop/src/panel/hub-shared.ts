@@ -713,7 +713,7 @@ export const keptByLink = (item: Pick<InstalledSkill, "states">, harness?: Harne
 
 // An empty type gets no button, except Hooks, which VISION.md keeps visible, the type already on screen, which the
 // command palette can open while it is empty, and one that could not be read, whose notice shows only inside it. A null
-// count is a type that is never counted.
+// count is a type whose number is not known.
 export const hubTabShown = (id: HubTab, entries: number | null, open: HubTab, failed: boolean) =>
   id === "skills" || id === "hooks" || id === open || failed || entries !== 0
 
