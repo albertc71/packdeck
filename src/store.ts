@@ -731,8 +731,7 @@ function insidePack(directory: string, folder: string): string {
   return root;
 }
 
-// A missing optional manifest is normal. A link on the way to it must stop the add before even an existence
-// check can reach its target. Name the link inside the pack, not the location it points to.
+// Even an existence check can reach outside the pack. Name the link in the requested path, not its target.
 function packEntry(directory: string, file: string): fs.BigIntStats | null {
   let link: string | undefined;
   const leaf = routeLeaf(file, directory, (place, stat) => {
@@ -757,14 +756,13 @@ type Attribution = { name?: string; author?: string };
 
 // One scan's manifests, read once by file however many folders share them and kept only as the
 // fields attribution reads, and the scan's own check, called at every folder level walked.
-interface PluginScan { manifests: Map<string, Attribution | null>; named?: boolean; check?: () => void }
+interface PluginScan { manifests: Map<string, Attribution | null>; check?: () => void }
 
 function manifestAt(directory: string, file: string, scan: PluginScan): Attribution | null {
   if (scan.manifests.has(file)) return scan.manifests.get(file)!;
   let manifest: Attribution | null = null;
-  // Whole-pack discovery skips linked entries. An explicit selection refuses them instead.
-  const entry = scan.named ? packEntry(directory, file) : routeLeaf(file, directory);
-  if (entry?.isFile()) {
+  // Attribution is optional: a linked manifest must not hide another plain one or block a plain skill folder.
+  if (routeLeaf(file, directory)?.isFile()) {
     try {
       const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as { name?: string; author?: { name?: string } } | null;
       if (parsed && typeof parsed === "object") manifest = { name: parsed.name, author: parsed.author?.name };
@@ -796,7 +794,7 @@ function pluginAt(directory: string, folder: string, scan: PluginScan): { name?:
 function authorFromFolders(directory: string, fallback: string, folders: string[], check?: () => void): { author: string; pluginNames: string[] } {
   const names: string[] = [];
   let author = fallback;
-  const scan: PluginScan = { manifests: new Map(), named: true, check };
+  const scan: PluginScan = { manifests: new Map(), check };
   for (const folder of folders) {
     const plugin = pluginAt(directory, folder, scan);
     if (!plugin) continue;

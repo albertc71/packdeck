@@ -10,14 +10,14 @@ import { fixtureGitEnv, localGithubFixture, runGit } from "./local-git.ts";
 import { localGitTransport } from "./local-git-transport.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
-// README Adding packs: an explicit selection refuses links, and whole-pack discovery ignores linked manifests.
+// README Adding packs: add refuses links on a selected path but skips linked manifests without dropping skills.
 // A late refusal is not enough: even asking whether a file exists through the link probes its target.
 test("bounded check: add does not look through links on named skill and plugin paths", (t) => {
   const root = scratchFolder(t, "packdeck-add-paths-");
   const fileLinks = canLinkFiles(t, root);
   const through: string[] = [];
   let link: string | undefined;
-  for (const op of ["existsSync", "statSync", "lstatSync", "readFileSync", "openSync", "readdirSync"] as const) {
+  for (const op of ["existsSync", "statSync", "lstatSync", "realpathSync", "readFileSync", "openSync", "readdirSync"] as const) {
     const original = fs[op];
     t.mock.method(fs, op, (...args: unknown[]) => {
       const file = String(args[0]);
@@ -48,19 +48,20 @@ test("bounded check: add does not look through links on named skill and plugin p
           fs.renameSync(place, moved);
           fs.symlinkSync(moved, place, position === manifest ? "file" : "junction");
         }
-        const checks = position && pluginLinks.includes(position) ? [...routes, { folders: [], subpath: null }] : routes;
+        const linkedManifest = position !== null && pluginLinks.includes(position);
+        const checks = linkedManifest ? [...routes, { folders: [], subpath: null }] : routes;
         for (const { folders, subpath } of checks) {
           const context = JSON.stringify({ folders, subpath, manifest, position });
           const describe = () => describePack(files, "handbook", "handbook", "Fallback", null, null, null, folders, subpath);
           link = place ?? undefined;
-          if (place && (folders.length || subpath)) {
+          if (place && !linkedManifest) {
             assert.throws(describe, (error) => error instanceof PackdeckError && /link/.test(error.message), context);
           } else {
             const pack = describe();
-            const author = place ? "Fallback" : "Docs team";
+            const author = linkedManifest ? "Fallback" : "Docs team";
             assert.equal(pack.author, author, context);
             assert.deepEqual(pack.skills.map((skill) => [skill.name, skill.author]), [["runbooks", author]], context);
-            assert.deepEqual(pack.installedPluginNames, place ? [] : ["handbook"], context);
+            assert.deepEqual(pack.installedPluginNames, linkedManifest ? [] : ["handbook"], context);
           }
           link = undefined;
           assert.deepEqual(through, [], context);
