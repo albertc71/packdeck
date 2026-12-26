@@ -444,7 +444,7 @@ function isAway(home: string, file: string, folderNode: string | null | undefine
   if (inside(home, file)) return false;
   const folder = path.dirname(file);
   try {
-    return !stat(folder) || (folderNode && node(folder) !== folderNode && !stat(file) && !(backup && stat(backup)));
+    return !stat(folder) || (!!folderNode && node(folder) !== folderNode && !stat(file) && !(backup && stat(backup)));
   } catch {
     return true;
   }
