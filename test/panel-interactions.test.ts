@@ -482,25 +482,25 @@ test('a library switch names the skills it reaches in other packs, and a switch 
   assert.match(card('pstack').textContent!, new RegExp(`${GROK} off`));
 });
 
-// An installed Claude skill's switch writes Claude's settings by the skill's name, as a library switch does, so it holds
-// matt's tdd off for Claude. A batch that selects both clears the installed folder's switch in the same Enable, so it
-// promises nothing stays off and counts the installed tdd as selected, not as another skill it reaches.
+// An installed Antigravity skill's switch writes Antigravity's settings by its folder's name, as a library switch does, so it
+// holds matt's tdd off for Antigravity. A batch that selects both clears the installed folder's switch in the same Enable, so
+// it promises nothing stays off and counts the installed tdd as selected, not as another skill it reaches.
 test('a batch Enable that also selects the installed skill holding a library skill off says nothing stays off', async t => {
   const { dir, doc, button, nav, until, tick, refresh } = await setup(t, undefined, dir => {
-    const root = path.join(dir, 'claude', 'skills');
+    const root = path.join(dir, 'gemini', 'skills');
     fs.mkdirSync(path.join(root, 'tdd'), { recursive: true });
     fs.writeFileSync(path.join(root, 'tdd', 'SKILL.md'), '---\nname: tdd\ndescription: A tdd skill of its own, not from Packdeck.\n---\n');
     return { homes: {
       packdeck: path.join(dir, 'packdeck'), claude: path.join(dir, 'claude'), codex: path.join(dir, 'codex'),
       gemini: path.join(dir, 'gemini'), grok: path.join(dir, 'grok'),
-      skillRoots: [{ id: 'claude', path: root, harnesses: ['claude' as const], configHarnesses: ['claude' as const] }],
+      skillRoots: [{ id: 'gemini', path: root, harnesses: ['antigravity' as const], configHarnesses: ['antigravity' as const] }],
     } };
   });
-  const claudeOff = () => JSON.parse(fs.readFileSync(path.join(dir, 'claude', 'settings.json'), 'utf8')).skillOverrides?.tdd;
+  const excluded = () => (JSON.parse(fs.readFileSync(path.join(dir, 'gemini', 'skills.json'), 'utf8')).exclude as string[]).includes('tdd');
   refresh();
   await until('Refresh finished', () => doc.querySelector('#app[aria-busy=false]'));
   nav('installed');
-  await until('the installed tdd is listed', () => doc.querySelector('.skill-card[data-skill-key="installed:claude:tdd"]'));
+  await until('the installed tdd is listed', () => doc.querySelector('.skill-card[data-skill-key="installed:gemini:tdd"]'));
   const card = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!;
   const select = (keys: string[]) => {
     for (const key of keys) card(key).querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
@@ -510,21 +510,78 @@ test('a batch Enable that also selects the installed skill holding a library ski
     [...doc.querySelectorAll<HTMLButtonElement>('.batch-toolbar button')].find(node => node.textContent?.trim() === action)!.click(); await tick();
     button('Clear').click();
   };
-  await chooseFilter(doc, 'Filter by agent', 'claude');
-  select(['installed:claude:tdd']);
+  await chooseFilter(doc, 'Filter by agent', 'antigravity');
+  select(['installed:gemini:tdd']);
   await press('Disable');
-  assert.equal(claudeOff(), 'off');
-  assert.match(card('matt:skills/tdd').textContent!, /Claude off/);
+  assert.equal(excluded(), true);
+  assert.match(card('matt:skills/tdd').textContent!, /Antigravity off/);
   const alone = select(['matt:skills/tdd']);
-  assert.match(alone, /1 selected skill stays off for Claude after Enable: a switch saved for another skill keeps it off\./, alone);
+  assert.match(alone, /1 selected skill stays off for Antigravity after Enable: a switch saved for another skill keeps it off\./, alone);
   button('Clear').click();
-  const both = select(['installed:claude:tdd', 'matt:skills/tdd']);
+  const both = select(['installed:gemini:tdd', 'matt:skills/tdd']);
   assert.doesNotMatch(both, /stays? off/, `the toolbar promised tdd stays off: ${both}`);
   // The installed tdd is selected, so of the skills matt's tdd reaches only pstack's tdd is another.
-  assert.match(both, /Also switches 1 other skill for Claude, which switch by skill name or folder\./, both);
+  assert.match(both, /Also switches 1 other skill for Antigravity, which switch by skill name or folder\./, both);
   await press('Enable');
-  assert.equal(claudeOff(), undefined, "Claude's settings no longer switch tdd off");
-  assert.doesNotMatch(card('matt:skills/tdd').textContent!, /Claude off/);
+  assert.equal(excluded(), false, "Antigravity's settings no longer switch tdd off");
+  assert.doesNotMatch(card('matt:skills/tdd').textContent!, /Antigravity off/);
+});
+
+// Intent: README.md says that while a profile that is on holds a skill, switching off your own copy leaves Claude Code with
+// the profile's, so the Library shows the library skill on there and names no switch as holding it off.
+test('a library skill a profile gives Claude Code reads on there while only the own copy of its name is switched off', async t => {
+  const { dir, requests, doc, button, nav, row, until, refresh } = await setup(t, undefined, dir => {
+    const homes = { ...defaultHomes(path.join(dir, 'home')), packdeck: path.join(dir, 'packdeck') };
+    fs.mkdirSync(homes.codex, { recursive: true });
+    fs.mkdirSync(path.join(homes.claude, 'skills', 'tdd'), { recursive: true });
+    fs.writeFileSync(path.join(homes.claude, 'skills', 'tdd', 'SKILL.md'), '---\nname: tdd\ndescription: A tdd skill of its own, not from Packdeck.\n---\n');
+    return { homes };
+  });
+  requests['packdeck.profile.create']({ name: 'Daily' });
+  requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt', skill: 'tdd' });
+  requests['packdeck.profile.switch']({ name: 'Daily', enabled: true });
+  refresh();
+  nav('installed');
+  const idle = (what: string, ready: () => unknown) => until(what, () => doc.querySelector('#app[aria-busy=false]') && ready());
+  const card = (key: string) => doc.querySelector<HTMLElement>(`.skill-card[data-skill-key="${key}"]`)!;
+  const library = () => card('matt:skills/tdd').textContent!;
+  await idle('both tdd skills are listed', () => card('installed:claude:tdd') && card('matt:skills/tdd'));
+  card('installed:claude:tdd').querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  await idle('the own copy is off', () => card('installed:claude:tdd').querySelector('button[role="switch"][aria-checked="false"]'));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'home', '.claude', 'settings.json'), 'utf8')).skillOverrides.tdd, 'off');
+  assert.ok(requests['packdeck.snapshot']().skillsLoaded.claude?.includes('tdd'), 'Claude Code has the copy Daily gives');
+
+  assert.match(library(), /Active in profile/);
+  assert.doesNotMatch(library(), /Claude off|\d\/\d on/);
+  await chooseFilter(doc, 'Filter by agent', 'claude');
+  await chooseFilter(doc, 'Filter by status', 'off');
+  await until('the own copy alone is listed under Off', () => card('installed:claude:tdd') && !card('matt:skills/tdd'));
+  await chooseFilter(doc, 'Filter by status', 'all');
+  card('matt:skills/tdd').querySelector<HTMLButtonElement>('[role="checkbox"]')!.click();
+  assert.doesNotMatch(doc.querySelector('.batch-toolbar')!.textContent!, /stays? off/);
+  button('Clear').click();
+  await chooseFilter(doc, 'Filter by agent', 'all');
+  card('matt:skills/tdd').querySelector<HTMLButtonElement>('[data-focus-key^="skill-inspect:"]')!.click();
+  await idle("the skill's panel", () => doc.querySelector('.inspector-drawer'));
+  button('Agents & Security').click();
+  assert.equal(doc.querySelector('.inspector-override-status')!.textContent, 'No Packdeck switch: profiles decide');
+  assert.ok(!doc.querySelector('.inspector-switch-notes'), 'no switch is named as holding it off');
+  button('Close inspector').click();
+  nav('library');
+  await chooseFilter(doc, 'Filter packs', 'overrides');
+  assert.deepEqual([...doc.querySelectorAll('.list .row-main b')].map(node => node.textContent).filter(name => name === 'matt'), [], 'Overrides does not list its pack');
+  await chooseFilter(doc, 'Filter packs', 'all');
+
+  // Its own switch still takes it from Claude Code, and since every agent had it, Undo is offered.
+  row('matt').click();
+  const line = () => [...doc.querySelectorAll('tr')].find(node => node.querySelector('button')?.textContent === 'tdd')!;
+  await idle("matt's tdd row", line);
+  assert.doesNotMatch(line().textContent!, /agents? off/);
+  line().querySelector<HTMLButtonElement>('button[role="switch"]')!.click();
+  await idle('the library skill is off', () => line().querySelector('button[role="switch"][aria-checked="false"]'));
+  assert.match(line().textContent!, /Excluded/);
+  assert.equal(requests['packdeck.snapshot']().skillsLoaded.claude?.includes('tdd'), false);
+  assert.equal(doc.querySelector('[data-testid="undo-message"]')?.textContent, 'tdd is offUndo');
 });
 
 // Claude switches by skill name and Antigravity by folder name, so kit's lint-first reaches both installed folders that
