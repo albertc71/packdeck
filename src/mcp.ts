@@ -6,6 +6,7 @@ import { approvedNow, loadApprovals } from "./approvals.ts";
 import { libraryCommandId } from "./commands.ts";
 import { PACKDECK_WRITES, PACKDECK_WRITES_IN_TEXT } from "./compatibility.ts";
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
+import type { SettingsReader } from "./harness-state.ts";
 import { isSensitiveEnvVar } from "./hook-runner.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { insideRoot, packFilesRoot, pluginSlug, resolveHarnessHomes } from "./paths.ts";
@@ -984,21 +985,24 @@ export interface McpAuditContext {
   takeovers: ReturnType<typeof discoverTakeovers>;
 }
 
-export function createMcpAuditContext(homes: Homes, home: string): McpAuditContext {
+export function createMcpAuditContext(homes: Homes, home: string, readSettings?: SettingsReader): McpAuditContext {
   const packs = loadPacks(home);
   const profiles = loadProfiles(home);
   const approvals = loadApprovals(home);
   const inventory: Inventory = new Map();
-  const audited = activeCopies(home, homes, approvals, inventory);
-  const takeovers = discoverTakeovers({ ...homes, inactiveAgents: [] }, packs);
+  const audited = activeCopies(home, homes, approvals, inventory, undefined, readSettings);
+  const takeovers = discoverTakeovers({ ...homes, inactiveAgents: [] }, packs, readSettings);
   return { packs, profiles, approvals, inventory, audited, takeovers };
 }
+
+type UnreadableMcpSettings = (file: string) => void;
 
 export function scanMcpAndPartSummaries(
   homes: Homes,
   home: string,
   ctx?: McpAuditContext,
   includeSummaries = true,
+  unreadableSettings?: UnreadableMcpSettings,
 ): { mcpServers: McpServerRecord[]; partSummaries: RedactedPartSummary[]; stashError?: string } {
   const audit = ctx ?? createMcpAuditContext(homes, home);
   const records: McpServerRecord[] = [];
@@ -1088,7 +1092,14 @@ export function scanMcpAndPartSummaries(
   for (const source of tomlSources) {
     const raw = safeReadText(source.filePath);
     if (!raw) continue;
-    const parsed = parseTomlMcpServers(raw);
+    let parsed: ReturnType<typeof parseTomlMcpServers>;
+    try {
+      parsed = parseTomlMcpServers(raw);
+    } catch (error) {
+      if (!unreadableSettings) throw error;
+      unreadableSettings(source.filePath);
+      continue;
+    }
     for (const server of parsed) {
       const id = `${source.idPrefix}:mcp:${server.name}`;
       seenIds.add(id);
@@ -1299,8 +1310,8 @@ export function readRawInstalledMcpEntries(homes: Homes): { entries: RawMcpEntry
   return { entries, unreadable };
 }
 
-export function scanMcpServers(homes: Homes, home: string, ctx?: McpAuditContext): McpServerRecord[] {
-  return scanMcpAndPartSummaries(homes, home, ctx, false).mcpServers;
+export function scanMcpServers(homes: Homes, home: string, ctx?: McpAuditContext, unreadableSettings?: UnreadableMcpSettings): McpServerRecord[] {
+  return scanMcpAndPartSummaries(homes, home, ctx, false, unreadableSettings).mcpServers;
 }
 
 // --- Comment- and trailing-comma-aware JSON/JSONC span helpers (preserves comments & unrelated bytes verbatim). ---

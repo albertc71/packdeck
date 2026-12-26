@@ -3,10 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { HARNESSES, loadsSkillAt } from "./harness-registry.ts";
 import { blockedSettingsAgents } from "./harnesses.ts";
-import { skillLinkName, skillRootMeta } from "./paths.ts";
+import { readBoundedFile, skillLinkName, skillRootMeta } from "./paths.ts";
 import { linkedInsideDetail, linkedParentDetail, unopenedInsideDetail, unreadableDetail } from "./skills.ts";
 import { loadQuarantine, readSwitches } from "./store.ts";
-import { CodexSkillConfigError, readTomlTableBooleans, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
+import { CodexSkillConfigError, readCodexOmitSkillDescriptions, skillsConfigValue, tomlStringArrayItems } from "./toml-edit.ts";
 import type {
   HarnessId,
   HarnessSkillState,
@@ -419,42 +419,42 @@ export interface CodexSkillDescriptionSetting {
 }
 
 export function codexShowsSkillDescriptions(text: string): boolean {
-  const features = readTomlTableBooleans(text, ["features"]);
-  return Object.hasOwn(features, "omit_skill_descriptions") && features.omit_skill_descriptions === false;
+  return readCodexOmitSkillDescriptions(text) === false;
+}
+
+// The audits name failures through readCodexSkillDescriptions; inventory must not stop before that check runs.
+export function auditSettingsReader(homes: Homes): SettingsReader {
+  const codexConfig = path.join(homes.codex, "config.toml");
+  return (file) => {
+    if (file !== codexConfig) return readIf(file);
+    try {
+      const text = decodeCodexConfig(readBoundedFile(file, CODEX_CONFIG_MAX_BYTES));
+      codexShowsSkillDescriptions(text);
+      return text;
+    } catch {
+      return "";
+    }
+  };
+}
+
+function decodeCodexConfig(bytes: Buffer): string {
+  return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 }
 
 export function readCodexSkillDescriptions(codexHome: string): CodexSkillDescriptionSetting {
   const file = path.join(codexHome, "config.toml");
   const fail = (message: string): CodexSkillDescriptionSetting => ({ showDescriptions: false, warning: { path: file, message } });
-  let fd: number | undefined;
   let bytes: Buffer;
   try {
-    // O_NONBLOCK keeps a FIFO at config.toml from hanging a read-only audit; Windows has no such flag.
-    fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile()) return fail("Could not read config.toml: not a regular file");
-    if (stat.size > CODEX_CONFIG_MAX_BYTES) return fail("Could not read config.toml: larger than 1 MiB");
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const chunk = Buffer.allocUnsafe(Math.min(Math.max(stat.size, 4096), 65536));
-    for (;;) {
-      const read = fs.readSync(fd, chunk, 0, chunk.length, total);
-      if (read === 0) break;
-      total += read;
-      if (total > CODEX_CONFIG_MAX_BYTES) return fail("Could not read config.toml: larger than 1 MiB");
-      chunks.push(Buffer.from(chunk.subarray(0, read)));
-    }
-    bytes = Buffer.concat(chunks, total);
+    bytes = readBoundedFile(file, CODEX_CONFIG_MAX_BYTES);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") return { showDescriptions: false };
-    return fail(`Could not read config.toml: ${code ?? String(error)}`);
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
+    return fail(`Could not read config.toml: ${code ?? (error instanceof Error ? error.message : String(error))}`);
   }
   let text: string;
   try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    text = decodeCodexConfig(bytes);
   } catch {
     return fail("Could not read config.toml: not valid UTF-8");
   }

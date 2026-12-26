@@ -3,10 +3,10 @@ import path from "node:path";
 import { whileShowing } from "./closed-folders.ts";
 import { computeLoadout, entryTextFile, type AgentLoadout, type LoadoutEntry, type LoadoutWarning } from "./loadout.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
-import { readCodexSkillDescriptions } from "./harness-state.ts";
+import { auditSettingsReader, readCodexSkillDescriptions } from "./harness-state.ts";
 import { parseJsonOrJsonc } from "./hooks.ts";
 import { createMcpAuditContext, redactMcpArgs, redactMcpUrl, scanMcpServers, type McpAuditContext } from "./mcp.ts";
-import { packFilesRoot, pluginSlug, skillLinkName } from "./paths.ts";
+import { packFilesRoot, pluginSlug, readPlain, routeLeaf, skillLinkName } from "./paths.ts";
 import { packParts } from "./plugin-parts.ts";
 import { packageRunnersAllowed } from "./store.ts";
 import type { HarnessId, Homes, McpServerRecord } from "./types.ts";
@@ -184,11 +184,81 @@ function findSkippedFolders(agents: AgentLoadout[], homes: Homes): SkippedSkillF
     .sort((a, b) => a.display.localeCompare(b.display) || a.rootId.localeCompare(b.rootId));
 }
 
+const FALLBACK_CODEX_PLUGIN_VERSION = "0.0.0-h000000000000";
+
+interface CodexProfilePluginInfo {
+  version: string;
+  cacheRoot: string | null;
+  generatedRoot: string;
+}
+
+function readCodexProfilePluginInfo(
+  slug: string,
+  homes: Pick<Homes, "codex">,
+  home: string,
+  cache: Map<string, CodexProfilePluginInfo>,
+): CodexProfilePluginInfo {
+  const existing = cache.get(slug);
+  if (existing) return existing;
+  const cachePluginDir = path.join(homes.codex, "plugins", "cache", "packdeck", slug);
+  const generatedRoot = path.join(home, "generated", "marketplace", "plugins", slug);
+  let version = FALLBACK_CODEX_PLUGIN_VERSION;
+  let cacheRoot: string | null = null;
+  try {
+    const versions = fs.readdirSync(cachePluginDir, { withFileTypes: true })
+      .filter((entry) => !entry.name.startsWith(".") && (entry.isDirectory() || entry.isSymbolicLink()))
+      .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }));
+    if (versions.length > 0) {
+      version = versions[versions.length - 1].name;
+      cacheRoot = path.join(cachePluginDir, version);
+    }
+  } catch {
+    // A generated plugin can be present before Codex has cached it.
+  }
+  if (cacheRoot === null) {
+    const manifest = path.join(generatedRoot, ".codex-plugin", "plugin.json");
+    const leaf = routeLeaf(manifest, home);
+    if (leaf?.isFile() && leaf.size <= 65536n) {
+      try {
+        const bytes = Buffer.alloc(Number(leaf.size));
+        const size = readPlain(manifest, home, leaf, (fd) => fs.readSync(fd, bytes));
+        const parsed = JSON.parse(bytes.toString("utf8", 0, size)) as { version?: unknown };
+        if (typeof parsed?.version === "string" && /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(parsed.version)) version = parsed.version;
+      } catch {
+        version = FALLBACK_CODEX_PLUGIN_VERSION;
+      }
+    }
+  }
+  const info: CodexProfilePluginInfo = { version, cacheRoot, generatedRoot };
+  cache.set(slug, info);
+  return info;
+}
+
+function codexProfileSkillSubfolder(info: CodexProfilePluginInfo, folderName: string): "skills" | "codex-skills" {
+  for (const base of [info.cacheRoot, info.generatedRoot]) {
+    if (!base) continue;
+    for (const sub of ["codex-skills", "skills"] as const) {
+      if (fs.existsSync(path.join(base, sub, folderName, "SKILL.md"))) return sub;
+    }
+  }
+  return "skills";
+}
+
 // The SKILL.md path Codex puts in its initial skill list for a skill. Profile skills load from Codex's plugin cache
-// rather than Packdeck's library or quarantine folders.
-function codexListedLocation(entry: Pick<LoadoutEntry, "scope" | "profileName" | "sourcePath" | "name">, homes: Pick<Homes, "codex">): string {
+// (<codex>/plugins/cache/packdeck/<slug>/<version>/<skills|codex-skills>/<name>/SKILL.md) rather than Packdeck's library
+// or quarantine folders.
+function codexListedLocation(
+  entry: Pick<LoadoutEntry, "scope" | "profileName" | "sourcePath" | "name">,
+  homes: Pick<Homes, "codex">,
+  home: string,
+  profileCache: Map<string, CodexProfilePluginInfo>,
+): string {
   if (entry.scope === "profile" && entry.profileName) {
-    return path.join(homes.codex, "plugins", "cache", "packdeck", pluginSlug(entry.profileName), "codex-skills", skillLinkName(entry.name), "SKILL.md");
+    const slug = pluginSlug(entry.profileName);
+    const folderName = skillLinkName(entry.name);
+    const info = readCodexProfilePluginInfo(slug, homes, home, profileCache);
+    const subfolder = codexProfileSkillSubfolder(info, folderName);
+    return path.join(homes.codex, "plugins", "cache", "packdeck", slug, info.version, subfolder, folderName, "SKILL.md");
   }
   return path.join(entry.sourcePath, "SKILL.md");
 }
@@ -196,11 +266,13 @@ function codexListedLocation(entry: Pick<LoadoutEntry, "scope" | "profileName" |
 function findClipping(
   agents: AgentLoadout[],
   homes: Homes,
+  home: string,
   contextWindowTokens: number | undefined,
   codexShowsDescriptions: boolean,
 ): { clipped: ClippedDescription[]; budgets: ListingBudget[] } {
   const clipped: ClippedDescription[] = [];
   const budgets: ListingBudget[] = [];
+  const profileCache = new Map<string, CodexProfilePluginInfo>();
   for (const agent of agents) {
     const limits = SKILL_LISTING_LIMITS[agent.harness];
     if (!limits || !agent.folderFound || agent.paused) continue;
@@ -211,7 +283,7 @@ function findClipping(
       if (!entry.activeOnSession) continue;
       const text = readHead(entryTextFile(entry), SKILL_MD_BYTES);
       if (text === null) continue;
-      const locationChars = agent.harness === "codex" ? charLength(codexListedLocation(entry, homes)) : 0;
+      const locationChars = agent.harness === "codex" ? charLength(codexListedLocation(entry, homes, home, profileCache)) : 0;
       let descriptionChars = 0;
       if (!omitDescriptions) {
         const matter = readFrontMatter(text);
@@ -384,18 +456,20 @@ export function computeBlindSpots(homes: Homes, home: string, options: BlindSpot
 }
 
 function audit(homes: Homes, home: string, options: BlindSpotOptions): BlindSpotAudit {
-  const loadout = computeLoadout(homes, home, options.workspaceDir ? { workspaceDir: options.workspaceDir } : {});
-  const mcp = createMcpAuditContext(homes, home);
-  const records = scanMcpServers(homes, home, mcp);
+  const readSettings = auditSettingsReader(homes);
+  const loadout = computeLoadout(homes, home, { workspaceDir: options.workspaceDir, readSettings });
+  const mcp = createMcpAuditContext(homes, home, readSettings);
   const skippedFolders = findSkippedFolders(loadout.agents, homes);
   const codexAgent = loadout.agents.find((agent) => agent.harness === "codex");
   const codexSetting = codexAgent && codexAgent.folderFound && !codexAgent.paused
     ? readCodexSkillDescriptions(homes.codex)
     : { showDescriptions: false };
-  const warnings = codexSetting.warning
-    ? [...loadout.warnings, { path: codexSetting.warning.path, scope: "user" as const, message: codexSetting.warning.message }]
-    : loadout.warnings;
-  const { clipped, budgets } = findClipping(loadout.agents, homes, options.contextWindowTokens, codexSetting.showDescriptions);
+  const warnings = [...loadout.warnings];
+  if (codexSetting.warning) warnings.push({ ...codexSetting.warning, scope: "user" });
+  const records = scanMcpServers(homes, home, mcp, (file) => {
+    if (codexSetting.warning?.path !== file) warnings.push({ path: file, scope: "user", message: "Could not parse tool server settings" });
+  });
+  const { clipped, budgets } = findClipping(loadout.agents, homes, home, options.contextWindowTokens, codexSetting.showDescriptions);
   const bundledSkills = findBundled(home, mcp);
   const competingServers = findCompeting(loadout.agents, records);
   return {

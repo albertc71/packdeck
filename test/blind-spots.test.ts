@@ -10,6 +10,8 @@ import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
 import { SKILL_MD_BYTES } from "../src/front-matter.ts";
 import type { Homes } from "../src/types.ts";
+import { computeTriggerTest } from "../src/trigger-test.ts";
+import { stripAgentEnv } from "./agent-env.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
 const bin = fileURLToPath(new URL("../src/bin.js", import.meta.url));
@@ -229,14 +231,108 @@ test("Codex budgets names and locations by default, and adds descriptions when C
   );
 });
 
-test("blind-spots warns instead of failing when Codex config.toml is not valid UTF-8", (t) => {
-  const { homes } = makeFixture(t);
-  writeSkill(path.join(homes.agents, "skills", "review"), "review", "x".repeat(1500));
-  fs.writeFileSync(path.join(homes.codex, "config.toml"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("\n[features]\nomit_skill_descriptions = false\n")]));
+// PACK-1050: include the location Codex sees, not the library copy.
+test("Codex profile skill location uses the cached or generated plugin version and actual skills subfolder", (t) => {
+  const { homes, tmp } = makeFixture(t);
+  const packDir = path.join(tmp, "pack");
+  writeSkill(path.join(packDir, "skills", "shared-skill"), "shared-skill", "A shared profile skill");
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [tmp], registerWithCli: false });
+  const pack = engine.add(packDir, []);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  engine.on("Work");
 
-  const audit = computeBlindSpots(homes, homes.packdeck);
-  assert.equal(audit.clippedDescriptions.length, 0);
-  assert.ok(audit.warnings.some((warning) => warning.path === path.join(homes.codex, "config.toml") && /not valid UTF-8/.test(warning.message)));
+  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
+  const generatedVersion = (JSON.parse(fs.readFileSync(path.join(generated, ".codex-plugin", "plugin.json"), "utf8")) as { version: string }).version;
+  assert.equal(fs.existsSync(path.join(generated, "skills", "shared-skill", "SKILL.md")), true);
+
+  // Without a Codex cache copy, blind-spots resolves the generated plugin version and shared skills/ folder.
+  const fromGenerated = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 500 }).listingBudgets.find((item) => item.harness === "codex");
+  const expectedGeneratedPath = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", generatedVersion, "skills", "shared-skill", "SKILL.md");
+  assert.equal(fromGenerated?.totalChars, "shared-skill".length + expectedGeneratedPath.length);
+
+  // When Codex has a cached plugin copy (e.g. under codex-skills/), blind-spots uses the cached version and subfolder.
+  const cachedVersion = "0.0.0-hcafe12345678";
+  writeSkill(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", cachedVersion, "codex-skills", "shared-skill"), "shared-skill", "A shared profile skill");
+  const fromCache = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 500 }).listingBudgets.find((item) => item.harness === "codex");
+  const expectedCachedPath = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", cachedVersion, "codex-skills", "shared-skill", "SKILL.md");
+  assert.equal(fromCache?.totalChars, "shared-skill".length + expectedCachedPath.length);
+});
+
+// PACK-1050 and VISION.md: both estimates name unreadable settings instead of treating them as known.
+test("both audits name an unreadable, malformed, or non-UTF-8 Codex config.toml", (t) => {
+  const cases: Array<{ label: string; setup: (configPath: string) => void; cleanup?: (configPath: string) => void; skip?: boolean; pattern: RegExp }> = [
+    {
+      label: "non-UTF-8",
+      setup: (file) => fs.writeFileSync(file, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("\n[features]\nomit_skill_descriptions = false\n")])),
+      pattern: /not valid UTF-8/,
+    },
+    {
+      label: "directory",
+      setup: (file) => fs.mkdirSync(file, { recursive: true }),
+      pattern: /Could not read config\.toml/,
+    },
+    {
+      label: "bad TOML header escape",
+      setup: (file) => fs.writeFileSync(file, '["\\q"]\nomit_skill_descriptions = false\n'),
+      pattern: /Could not parse config\.toml/,
+    },
+    {
+      label: "unclosed table header",
+      setup: (file) => fs.writeFileSync(file, "[features\nomit_skill_descriptions = false\n"),
+      pattern: /Could not parse config\.toml/,
+    },
+    {
+      label: "unreadable EACCES",
+      skip: process.platform === "win32" || process.getuid?.() === 0,
+      setup: (file) => {
+        fs.writeFileSync(file, "[features]\nomit_skill_descriptions = false\n");
+        fs.chmodSync(file, 0);
+      },
+      cleanup: (file) => fs.chmodSync(file, 0o600),
+      pattern: /Could not read config\.toml: EACCES/,
+    },
+  ];
+  for (const item of cases) {
+    if (item.skip) continue;
+    const { homes } = makeFixture(t);
+    writeSkill(path.join(homes.agents, "skills", "review"), "review", "Review changes for bugs and missing tests. ".repeat(40).trimEnd());
+    const configFile = path.join(homes.codex, "config.toml");
+    item.setup(configFile);
+    try {
+      const audit = computeBlindSpots(homes, homes.packdeck);
+      assert.equal(audit.clippedDescriptions.length, 0, item.label);
+      assert.ok(
+        audit.warnings.some((warning) => warning.path === configFile && item.pattern.test(warning.message)),
+        `${item.label}: ${JSON.stringify(audit.warnings)}`,
+      );
+      const trigger = computeTriggerTest(homes, homes.packdeck, "review the changes", { agent: "codex", expect: "review" });
+      assert.deepEqual(trigger.agents[0]?.unread, ["config.toml"], item.label);
+      assert.equal(trigger.expected?.passed, false, item.label);
+      assert.ok(trigger.warnings.some((warning) => warning.includes(configFile) && item.pattern.test(warning)), item.label);
+    } finally {
+      item.cleanup?.(configFile);
+    }
+  }
+});
+
+// A regression blocks in a synchronous read; run the commands out of process so the failure has a deadline.
+test("both audits return when Codex config.toml is a named pipe", (t) => {
+  if (process.platform === "win32") return;
+  const { homes, tmp } = makeFixture(t);
+  const config = path.join(homes.codex, "config.toml");
+  const fifo = spawnSync("mkfifo", [config], { encoding: "utf8" });
+  assert.equal(fifo.status, 0, fifo.stderr);
+  writeSkill(path.join(homes.agents, "skills", "review"), "review", "Review changes for bugs and missing tests.");
+  for (const [command, expectedExit] of [
+    [["blind-spots"], 0],
+    [["trigger", "test", "review the changes", "--agent", "codex", "--expect", "review"], 2],
+  ] as const) {
+    const result = spawnSync(process.execPath, [bin, ...command], { env: fixtureEnv(homes, tmp), encoding: "utf8", timeout: 30_000 });
+    assert.ifError(result.error);
+    assert.equal(result.status, expectedExit, `${command[0]}: ${result.stderr}`);
+    assert.match(result.stdout, /Could not read config\.toml: not a regular file/);
+  }
 });
 
 test("a SKILL.md longer than the read limit is still measured by its front matter", (t) => {
@@ -415,7 +511,7 @@ test("library servers that reach Grok Build only through its generated plugin co
 
 // The platform check exports PACKDECK_*_SKILLS for the whole suite, and the spawned audit would read those folders instead of this fixture's.
 function fixtureEnv(homes: Homes, tmp: string): NodeJS.ProcessEnv {
-  const inherited = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^PACKDECK_.+_SKILLS$/.test(key)));
+  const inherited = stripAgentEnv();
   return {
     ...inherited,
     ...Object.fromEntries(homes.skillRoots.map((root) => [`PACKDECK_${root.id.toUpperCase().replace(/-/g, "_")}_SKILLS`, root.path])),

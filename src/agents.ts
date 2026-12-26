@@ -13,7 +13,7 @@ import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter
 import { HARNESSES, reloadLine } from "./harness-registry.ts";
 import { normalizePath } from "./harness-state.ts";
 import { isOpenFolder, sharedFolderAgents } from "./harnesses.ts";
-import { entityAllowRoots, insideRoot, packFilesRoot, resolveHarnessHomes } from "./paths.ts";
+import { entityAllowRoots, insideRoot, packFilesRoot, readBoundedFile, resolveHarnessHomes } from "./paths.ts";
 import { packParts, SOURCE_LIMITS, type Inventory } from "./plugin-parts.ts";
 import { quarantineEntity, restoreQuarantinedEntity } from "./quarantine.ts";
 import type { DiscoverOptions } from "./skills.ts";
@@ -270,16 +270,14 @@ function scanAgentDir(
 
 function scanCodexInlineAgents(codexHome: string, records: AgentRecord[]): void {
   const configFile = path.join(codexHome, "config.toml");
-  let text: string;
+  let headers: string[];
   try {
-    const stat = fs.statSync(configFile);
-    if (!stat.isFile() || stat.size > MAX_SCAN_FILE_BYTES) return;
-    text = fs.readFileSync(configFile, "utf8");
+    headers = [...tomlTableHeaders(readBoundedFile(configFile, MAX_SCAN_FILE_BYTES).toString("utf8"))];
   } catch {
     return;
   }
   const seen = new Set<string>();
-  for (const header of tomlTableHeaders(text)) {
+  for (const header of headers) {
     const match = /^\[agents\.([^.\]]+)\]$/.exec(header);
     if (!match) continue;
     const rawName = match[1].replace(/^["']|["']$/g, "");

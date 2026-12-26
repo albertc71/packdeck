@@ -415,6 +415,29 @@ export function sameEntry(before: fs.BigIntStats, after: fs.BigIntStats | null):
     before.nlink === after.nlink && before.ctimeNs === after.ctimeNs && before.mtimeNs === after.mtimeNs && before.size === after.size;
 }
 
+// Check the opened file, not the pathname, so replacing it with a pipe cannot block the read.
+export function readBoundedFile(file: string, maxBytes: number): Buffer {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error("not a regular file");
+    const tooLarge = () => new Error(`larger than ${maxBytes / (1024 * 1024)} MiB`);
+    if (stat.size > maxBytes) throw tooLarge();
+    const chunks: Buffer[] = [];
+    const chunk = Buffer.allocUnsafe(Math.min(Math.max(stat.size, 4096), 65536));
+    let total = 0;
+    for (;;) {
+      const count = fs.readSync(fd, chunk, 0, chunk.length, total);
+      if (count === 0) return Buffer.concat(chunks, total);
+      total += count;
+      if (total > maxBytes) throw tooLarge();
+      chunks.push(Buffer.from(chunk.subarray(0, count)));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 const OPEN_PLAIN = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
 
 function plainReader(file: string, boundary: string, seen: fs.BigIntStats) {

@@ -3353,7 +3353,7 @@ export function refreshUndoPlugins(home: string, output: string, managedOnly = f
 // reader, on a row for a part, is the agent that loads the folder holding it.
 // Without the saved switches, a copy for a profile they decide is unverified and everything it holds is named; every other
 // profile is audited in full.
-export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[]): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
+export function activeCopies(home: string, homes: Homes, approvals: Approval[], inventory: Inventory = new Map(), written?: Profile[], readSettings?: SettingsReader): { id: string; where: string; copy?: string; unverified?: true; kept?: true; unchecked?: true; slug?: string; antigravity?: true; claude?: true; reader?: HarnessId }[] {
   const found: ReturnType<typeof activeCopies> = [];
   const mark = <T>(agent: "antigravity" | "claude", read: () => T): T => {
     const start = found.length;
@@ -3478,7 +3478,7 @@ export function activeCopies(home: string, homes: Homes, approvals: Approval[], 
   const packs = loadPacks(home);
   const { switches, error: switchesError } = readSwitches(home);
   const grokMode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
-  const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode);
+  const dedupePlan = buildApplyDedupePlan(home, homes, profiles, packs, approvals, inventory, switches, grokMode, readSettings);
   const eligible = new Set<string>();
   const agreed = new Set<string>();
   for (const pack of packs) {

@@ -681,7 +681,7 @@ If doctor cannot read or parse a settings file, skill, subagent file, command fi
 
 Skills that are switched off or replaced by another folder's copy are never picked. A skill set to run only when you type its name is picked only when the request calls it the way that agent documents: `/release-notes` in Claude Code, Antigravity, both Grok Build apps and Copilot, `$release-notes` in Codex, and `/skill:release-notes` in Pi and Kimi Code. Equal matches are reported as a tie.
 
-To check a description from a script or CI after you edit it, add `--expect <skill>`. The command then exits with 2 unless at least one agent loads that skill and every agent that loads it picks it alone. `--agent` limits the test to one agent, such as `claude`. If any skill folder of a tested agent cannot be read, the check fails and says so.
+To check a description from a script or CI after you edit it, add `--expect <skill>`. The command then exits with 2 unless at least one agent loads that skill and every agent that loads it picks it alone. `--agent` limits the test to one agent, such as `claude`. If any skill folder of a tested agent cannot be read, the check fails and says so. It also fails if Codex is tested and Packdeck cannot read its `config.toml`.
 
 The test does not include skills in a project folder, skills from plugins you installed in the agent itself, or agents added to Packdeck from a manifest. Packdeck does not read the switches in Kimi Code's `config.toml` or OpenCode's skill permissions, so it can still name a skill that is turned off there.
 

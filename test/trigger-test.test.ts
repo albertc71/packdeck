@@ -133,17 +133,17 @@ test("Codex skips the unreadable-YAML description warning while descriptions are
   ]);
 });
 
-test("an unreadable or non-UTF-8 Codex config.toml is named in warnings and fails --expect for Codex", (t) => {
+// PACK-1050: a failed settings read must not let a Codex expectation pass in CI.
+test("trigger test --expect exits 2 and names a malformed Codex config.toml", (t) => {
   const home = scratch(t);
   fs.mkdirSync(path.join(home, ".codex"));
   skill(home, ".agents", "release-notes", RELEASE_NOTES);
-  fs.writeFileSync(path.join(home, ".codex", "config.toml"), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("\n[features]\nomit_skill_descriptions = false\n")]));
-
+  fs.writeFileSync(path.join(home, ".codex", "config.toml"), "[features\nomit_skill_descriptions = false\n");
   const result = run(home, ["test", "draft the release notes", "--agent", "codex", "--expect", "release-notes"]);
   assert.equal(result.status, 2);
   assert.match(result.stdout, /^Codex: .*\n  not compared, because it could not be read: config\.toml$/m);
   assert.match(result.stdout, /^Expected release-notes: no; Codex could not be checked, because config\.toml could not be read$/m);
-  assert.match(result.stdout, /^warning: \S+config\.toml: Could not read config\.toml: not valid UTF-8$/m);
+  assert.match(result.stdout, /^warning: \S+config\.toml: Could not parse config\.toml:/m);
 });
 
 test("--expect exits 0 only when the skill is the route, and names what was found instead", (t) => {
