@@ -39,3 +39,15 @@ export function scopeExecutableSearch(pathValue: string): () => void {
     }
   };
 }
+
+// Make this the home folder of the process, then restore the one before. Windows shells read four variables for it.
+export function scopeHomeFolder(home: string): () => void {
+  const names = process.platform === "win32" ? ["USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH"] : ["HOME"];
+  const previous = names.map((name) => process.env[name]);
+  for (const name of names) delete process.env[name];
+  process.env[names[0]] = home;
+  return () => names.forEach((name, index) => {
+    if (previous[index] === undefined) delete process.env[name];
+    else process.env[name] = previous[index];
+  });
+}
