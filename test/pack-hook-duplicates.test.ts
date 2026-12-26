@@ -25,8 +25,11 @@ import { scratchFolder } from "./scratch-folder.ts";
 const ROOT = "${CLAUDE_PLUGIN_ROOT}";
 type Hook = { event?: string; matcher?: string; command: string };
 type Agent = "claude" | "codex" | "antigravity" | "grok";
-// The events Packdeck knows Codex has.
-const codexSupported = new Set(["PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "SessionStart", "SessionEnd"]);
+// Independent of the writer and duplicate matcher: HOOK_EVENT_NAMES in the Codex source (codex-rs/hooks/src/lib.rs).
+const codexSupported = new Set([
+  "PreModelRequest", "PostModelRequest", "PreToolUse", "PermissionRequest", "PostToolUse", "PreCompact", "PostCompact",
+  "SessionStart", "SessionEnd", "UserPromptSubmit", "SubagentStart", "SubagentStop", "Stop", "Interrupt",
+]);
 
 function write(file: string, text: string): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1601,18 +1604,20 @@ test("bounded check: the Hooks list and packdeck hooks mark a pack's hook as act
   assert.equal(checked, 2 * 3 * events.length + 2 * events.length);
 });
 
-// Intent: the Hooks list, the Inspector and packdeck hooks never say a pack's hook is already active in Codex when its
-// event is one Packdeck knows Codex does not have.
-// Rule: beside the same active hook in settings Codex loads, an approved pack hook is marked as a duplicate in Codex, and
-// its mark names Codex's own hook, exactly when Codex has the pack hook's event. Other agents keep their marks.
-test("bounded check: a pack's hook is marked as active in Codex exactly on the events Codex has (19 events, 3 places for the settings hooks, profile on and off)", (t) => {
+// Intent (docs/plugin-parts.md and README.md): only approved hooks on Codex events go in its plugin. The duplicate
+// mark must agree with that event list and name the matching settings hook, without dropping other agents' matches.
+test("bounded check: a pack's hook is written and marked as a duplicate in Codex exactly on the events Codex has (3 places for the settings hooks, profile on and off)", (t) => {
   // BeforeTool and AfterTool are shown as PreToolUse and PostToolUse, and Pretooluse is compared as PreToolUse, so each
   // reads like an event Codex has, though Packdeck writes none of them for Codex.
   const events = [...codexSupported, "Notification", "PostToolUseFailure", "PreInvocation", "PostInvocation", "CustomEvent", "BeforeTool", "AfterTool", "Pretooluse"];
-  const { homes, panel, add, allowAll, profileOn, list } = open(t);
+  const { homes, panel, plugin, add, allowAll, profileOn, list } = open(t);
   add("guard", events.map((event) => ({ event, command: `echo on-${event}` })));
-  allowAll();
+  const file = path.join(plugin, "hooks", "codex-hooks.json");
+  const written = () => fs.existsSync(file) ? Object.keys(JSON.parse(fs.readFileSync(file, "utf8")).hooks).sort() : [];
   profileOn();
+  assert.deepEqual(written(), [], "no Codex hooks before approval");
+  allowAll();
+  assert.deepEqual(written(), [...codexSupported].sort(), "Codex plugin events after approval");
   const settings = declared(events.map((event) => ({ event: event === "Pretooluse" ? "PreToolUse" : event, command: `echo on-${event}` })));
   const claude = path.join(homes.claude, "settings.json"), codex = path.join(homes.codex, "hooks.json"), shared = path.join(homes.userHome!, ".agents", "hooks.json");
   const places: Record<string, { files: string[]; others: Agent[] }> = {
@@ -1650,7 +1655,7 @@ test("bounded check: a pack's hook is marked as active in Codex exactly on the e
       for (const file of files) fs.rmSync(file);
     }
   }
-  assert.equal(checked, 19 * 3 * 2);
+  assert.equal(checked, events.length * 3 * 2);
 });
 
 test("packdeck dedupe --fix leaves a pack's hook out of the plugin whichever way the settings name its program or every tool, and nothing is listed after it", (t) => {
