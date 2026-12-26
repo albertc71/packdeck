@@ -30,8 +30,8 @@ export function DedupeDetails() {
             {labels[overlap.harness] ?? overlap.harness}
           </Badge>
           <Badge variant="outline" className="text-xs">{overlap.kind}</Badge>
-          <b className="font-semibold">{overlap.name}</b>
-          <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{overlap.detail}</span>
+          <b className="font-semibold [overflow-wrap:anywhere]">{overlap.name}</b>
+          <span className="min-w-0 flex-auto text-muted-foreground [overflow-wrap:anywhere]">{overlap.detail}</span>
         </div>
       ))}
 
@@ -57,8 +57,8 @@ export function DedupeDetails() {
             {labels[overlap.harness] ?? overlap.harness}
           </Badge>
           <Badge variant="outline" className="text-xs">{overlap.kind}</Badge>
-          <b className="font-semibold">{overlap.name}</b>
-          <span className="min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]">{overlap.detail}</span>
+          <b className="font-semibold [overflow-wrap:anywhere]">{overlap.name}</b>
+          <span className="min-w-0 flex-auto text-muted-foreground [overflow-wrap:anywhere]">{overlap.detail}</span>
         </div>
       ))}
 
