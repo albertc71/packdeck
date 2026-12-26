@@ -1033,20 +1033,14 @@ function scanClaudePlugins(
 
   const settingsBoundary = userHome ? [claudeHome, userHome] : [claudeHome];
   const settingsFile = path.join(claudeHome, "settings.json");
-  const settingsRead = readAgentSettings("claude", scan, (warnings) =>
-    safeReadJson(settingsFile, settingsBoundary, warnings, "settings.json", "agent-settings"));
-  const settingsJson = settingsRead.value;
-  let settingsUnread = settingsRead.unread;
-  let enabledMap: Record<string, unknown> = {};
-  if (settingsJson) {
-    if (isRecord(settingsJson.enabledPlugins)) {
-      enabledMap = settingsJson.enabledPlugins;
-    } else if (settingsJson.enabledPlugins !== undefined) {
-      settingsUnread = true;
-      scan.incomplete = true;
-      globalWarnings.push("Claude Code: settings.json has an unrecognized enabledPlugins field");
+  const { value: settingsJson, unread: settingsUnread } = readAgentSettings("claude", scan, (warnings) => {
+    const parsed = safeReadJson(settingsFile, settingsBoundary, warnings, "settings.json", "agent-settings");
+    if (parsed && parsed.enabledPlugins !== undefined && !isRecord(parsed.enabledPlugins)) {
+      warnings.push("settings.json has an unrecognized enabledPlugins field");
     }
-  }
+    return parsed;
+  });
+  const enabledMap = isRecord(settingsJson?.enabledPlugins) ? settingsJson.enabledPlugins : {};
   const unreadSettingsDetail = settingsJson ? "Could not read settings.json enabledPlugins" : "Could not read settings.json";
   const extraMarketplaces = isRecord(settingsJson?.extraKnownMarketplaces) ? settingsJson.extraKnownMarketplaces : {};
   const hasPackdeckMarketplace = Object.hasOwn(extraMarketplaces, "packdeck");
@@ -1054,12 +1048,11 @@ function scanClaudePlugins(
   const pluginsDir = path.join(claudeHome, "plugins");
   const installedFile = path.join(pluginsDir, "installed_plugins.json");
   const installedPresent = folders.hasChild(installedFile, settingsBoundary, "skipped plugins symlink outside boundary");
-  const installedRead = installedPresent
+  const { value: installedJson, unread: installedReadUnread } = installedPresent
     ? readAgentSettings("claude", scan, (warnings) =>
       safeReadJson(installedFile, settingsBoundary, warnings, "plugins/installed_plugins.json", "agent-settings"))
     : { value: null, unread: false };
-  const installedJson = installedRead.value;
-  let installedUnread = folders.blocked.has(pluginsDir) || installedRead.unread;
+  let installedUnread = folders.blocked.has(pluginsDir) || installedReadUnread;
 
   const catalogEntries = new Map<string, NativePluginScopeEntry[]>();
   if (installedJson) {
@@ -1126,7 +1119,6 @@ function scanClaudePlugins(
     let state: NativePluginState = "unknown";
     let stateDetail = "Installed without an explicit enabledPlugins entry";
     if (settingsUnread) {
-      state = "unknown";
       stateDetail = unreadSettingsDetail;
     } else if (explicitSetting === true) {
       state = "on";
@@ -1258,10 +1250,8 @@ function scanCodexPlugins(
 
   const settingsBoundary = userHome ? [codexHome, userHome] : [codexHome];
   const configFile = path.join(codexHome, "config.toml");
-  const tomlRead = readAgentSettings("codex", scan, (warnings) =>
+  const { value: toml, unread: configUnread } = readAgentSettings("codex", scan, (warnings) =>
     safeReadText(configFile, settingsBoundary, MAX_TOML_BYTES, warnings, "config.toml", "agent-settings"));
-  const toml = tomlRead.value;
-  const configUnread = tomlRead.unread;
   const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
 
   const ownedInstalls = new Set<string>();
@@ -1364,7 +1354,6 @@ function scanCodexPlugins(
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Cached without an explicit config.toml entry";
     if (configUnread) {
-      stateKind = "unknown";
       stateDetail = "Could not read config.toml";
     } else if (configEntry?.enabled === true) {
       stateKind = "on";
@@ -1419,10 +1408,8 @@ function scanGrokPlugins(
 
   const settingsBoundary = userHome ? [grokHome, userHome] : [grokHome];
   const configFile = path.join(grokHome, "config.toml");
-  const tomlRead = readAgentSettings("grok", scan, (warnings) =>
+  const { value: toml, unread: configUnread } = readAgentSettings("grok", scan, (warnings) =>
     safeReadText(configFile, settingsBoundary, MAX_TOML_BYTES, warnings, "config.toml", "agent-settings"));
-  const toml = tomlRead.value;
-  const configUnread = tomlRead.unread;
   const configPlugins = toml ? parseTomlPluginTables(toml) : new Map<string, { enabled?: boolean }>();
   const disabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "disabled").map((item) => item.value) : []);
   const enabledList = new Set(toml ? tomlStringArrayItems(toml, "plugins", "enabled").map((item) => item.value) : []);
@@ -1451,7 +1438,6 @@ function scanGrokPlugins(
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Listed in $GROK_HOME/plugins";
     if (configUnread) {
-      stateKind = "unknown";
       stateDetail = "Could not read config.toml";
     } else if (disabledList.has(pluginId) || configEntry?.enabled === false) {
       stateKind = "off";
@@ -1506,20 +1492,14 @@ function scanAntigravityPlugins(
 
   const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
-  const configRead = readAgentSettings("antigravity", scan, (warnings) =>
-    safeReadJson(configFile, settingsBoundary, warnings, "config.json", "agent-settings"));
-  const configJson = configRead.value;
-  let configUnread = configRead.unread;
-  let configPlugins: Record<string, unknown> = {};
-  if (configJson) {
-    if (isRecord(configJson.plugins)) {
-      configPlugins = configJson.plugins;
-    } else if (configJson.plugins !== undefined) {
-      configUnread = true;
-      scan.incomplete = true;
-      scan.warnings.push("Antigravity: config.json has an unrecognized plugins field");
+  const { value: configJson, unread: configUnread } = readAgentSettings("antigravity", scan, (warnings) => {
+    const parsed = safeReadJson(configFile, settingsBoundary, warnings, "config.json", "agent-settings");
+    if (parsed && parsed.plugins !== undefined && !isRecord(parsed.plugins)) {
+      warnings.push("config.json has an unrecognized plugins field");
     }
-  }
+    return parsed;
+  });
+  const configPlugins = isRecord(configJson?.plugins) ? configJson.plugins : {};
 
   const ownedCopies = new Set(Object.keys(state.antigravityCopies ?? {}).map(normalizeKeyPath));
   const pluginsDir = path.join(geminiHome, "plugins");
@@ -1545,7 +1525,6 @@ function scanAntigravityPlugins(
     let stateKind: NativePluginState = "unknown";
     let stateDetail = "Present in Antigravity plugins folder";
     if (configUnread) {
-      stateKind = "unknown";
       stateDetail = configJson ? "Could not read config.json plugins" : "Could not read config.json";
     } else if (rawSetting === true || (isRecord(rawSetting) && rawSetting.enabled === true)) {
       stateKind = "on";
