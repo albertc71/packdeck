@@ -2799,7 +2799,7 @@ test("CLI profile import preview prints not-compared rows, not-read status and u
     reopen();
     reopen = null;
     assert.equal(localPreview.status, 0, localPreview.stderr);
-    assert.match(localPreview.stdout, /^      not checked, a settings file could not be read: acme\/cli-unread hook on PostToolUse matching Write$/m);
+    assert.match(localPreview.stdout, /^      not checked, a file or folder could not be read: acme\/cli-unread hook on PostToolUse matching Write$/m);
     assert.doesNotMatch(localPreview.stdout, /missing parts:/);
     assert.match(localPreview.stdout, /^  - acme\/cli-unread not compared hook on PostToolUse matching Write: this computer could not read hooks\/hooks\.json \((?:EACCES|EPERM)\)$/m);
     assert.match(localPreview.stdout, /hook on PostToolUse matching Write \[not-read\]/);

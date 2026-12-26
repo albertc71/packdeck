@@ -87,11 +87,24 @@ do {
 } | ConvertTo-Json -Compress
 `;
 
-export function defaultUserData(productName = 'Packdeck') {
-  if (process.platform !== 'win32') return path.join(process.env.APPDATA || process.env.HOME, productName);
-  const roaming = powershell("[Environment]::GetFolderPath('ApplicationData')");
-  assert.ok(roaming, 'roaming ApplicationData path missing');
-  return path.join(roaming, productName);
+export function defaultUserData(productName = 'Packdeck', options = {}) {
+  const targetPlatform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  if (targetPlatform === 'win32') {
+    const roaming = powershell("[Environment]::GetFolderPath('ApplicationData')");
+    assert.ok(roaming, 'roaming ApplicationData path missing');
+    return path.win32.join(roaming, productName);
+  }
+  if (targetPlatform === 'darwin') {
+    assert.ok(typeof env.HOME === 'string' && path.posix.isAbsolute(env.HOME), 'HOME path missing');
+    return path.posix.join(env.HOME, 'Library', 'Application Support', productName);
+  }
+  // Per the XDG spec, non-absolute XDG_CONFIG_HOME is ignored so defaultUserData always returns an absolute path.
+  if (typeof env.XDG_CONFIG_HOME === 'string' && path.posix.isAbsolute(env.XDG_CONFIG_HOME)) {
+    return path.posix.join(env.XDG_CONFIG_HOME, productName);
+  }
+  assert.ok(typeof env.HOME === 'string' && path.posix.isAbsolute(env.HOME), 'HOME path missing');
+  return path.posix.join(env.HOME, '.config', productName);
 }
 
 export function nsisState(target) {

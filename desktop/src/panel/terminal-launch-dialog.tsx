@@ -365,7 +365,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                 <div className="flex items-center justify-between gap-2">
                   <Label className="text-xs font-semibold">Harness CLI</Label>
                   <span className="text-[11px] text-muted-foreground tabular-nums">
-                    {detectedCount} of {harnesses.length} detected on PATH
+                    {detectedCount} of {harnesses.length} detected
                   </span>
                 </div>
                 <div
@@ -383,7 +383,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                         aria-checked={selected}
                         data-testid={`terminal-harness:${item.id}`}
                         data-detected={item.detected ? "true" : "false"}
-                        title={item.detected ? `${item.label} (${item.binaryPath})` : `${item.label} (${item.binary}) — not found on PATH`}
+                        title={item.detected ? `${item.label} (${item.binaryPath})` : `${item.label} (${item.binary}) — not found`}
                         onClick={() => selectHarness(item.id)}
                         className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-2 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-brand ${
                           selected
@@ -428,7 +428,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                     >
                       <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" />
                       <span>
-                        <strong>{activeHarness.label}</strong> (<code className="font-mono">{activeHarness.binary}</code>) was not found on PATH. Install it to launch directly, or use <strong>Copy command</strong> below.
+                        <strong>{activeHarness.label}</strong> (<code className="font-mono">{activeHarness.binary}</code>) was not found on PATH or in standard install folders. Install it to launch directly, or use <strong>Copy command</strong> below.
                       </span>
                     </div>
                   )

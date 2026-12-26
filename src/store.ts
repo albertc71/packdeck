@@ -4,7 +4,7 @@ import path from "node:path";
 import { isLeftOut } from "./closed-folders.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { assertCanRecoverPack, assertRecoveredGitRef, assertRestoredSkills, bindLostCopySlot, commitRecoveredPack, copyFilesProblem, inspectCopyFiles, sameFolderIdentity, sameLocalSource, skillRelFolder, type PackSlotBinding } from "./pack-recovery.ts";
-import { encodePackId, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
+import { encodePackId, envValue, folderSpelling, harnessesForRoot, insideSource, libraryRoot, missingPlainly, packDir, packFilesRoot, pathsOverlap, reachedThroughLink, realPath, routeLeaf, sameFolderSpelledPlainly, skillLinkName, skillNameKey, skillQuarantineRoots } from "./paths.ts";
 import { discoverSkills, isDeletedSkill, isGone, linksBefore, listSkillFiles, readHead, skillTextFile, type DiscoverOptions, type ParsedMatter } from "./skills.ts";
 import { ensurePluginDirectory, pluginWriteActive, replacePluginPath, writeDigest } from "./plugin-writes.ts";
 import { atomicWrite, atomicWriteYielding } from "./transaction.ts";
@@ -633,8 +633,8 @@ export function parseSource(source: string): {
 // A synchronous call cannot send SIGTERM and later escalate: it sends one signal at the timeout and then waits
 // for the command to exit, so a command that ignores SIGTERM would still hang. SIGKILL ends only that command;
 // the engine process survives and reports the failure.
-export function commandLimit(env: NodeJS.ProcessEnv = process.env): { timeout: number; killSignal: "SIGKILL" } {
-  const text = env.PACKDECK_COMMAND_TIMEOUT_MS;
+export function commandLimit(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): { timeout: number; killSignal: "SIGKILL" } {
+  const text = envValue(env, "PACKDECK_COMMAND_TIMEOUT_MS", platform);
   if (text === undefined || text === "") return { timeout: 5 * 60 * 1000, killSignal: "SIGKILL" };
   const timeout = Number(text);
   if (!/^[1-9][0-9]*$/.test(text) || !Number.isSafeInteger(timeout)) {
@@ -878,6 +878,14 @@ function packRelative(root: string, directory: string): string {
   return path.relative(root, directory).split(path.sep).join("/") || ".";
 }
 
+// The folder that --skills must name, inside root, to list this skill at relativePath again.
+function folderToName(root: string, skill: SkillRecord, relativePath: string | undefined): string {
+  const folder = packRelative(root, skill.directory);
+  if (!relativePath) return folder;
+  const candidate = packRelative(root, path.join(skill.directory, path.posix.relative(relativePath, ".")));
+  return candidate === ".." || candidate.startsWith("../") || path.isAbsolute(candidate) ? folder : candidate;
+}
+
 // Every switch resolves the skills each profile holds by name, so a second, different copy of one would stop them all, a
 // skill gone from the path its profile recorded would stop that profile, and leaving out the held skill's folder for a
 // different copy of the same name would swap it silently. A path the pack already lacked, as an imported profile can hold,
@@ -910,14 +918,8 @@ function keepsHeldSkills(home: string, before: PackRecord, after: PackRecord, fi
         }
         if (resolved.some((prev) => sameSkillFolder(prev.directory, next.directory) || sameSkillCopy(filesRoot, prev, next))) continue;
         const to = packRelative(root, next.directory);
-        const keepFolder = (skill: SkillRecord) => {
-          const folder = packRelative(root, skill.directory);
-          if (!relativePath) return folder;
-          const candidate = packRelative(root, path.join(skill.directory, path.posix.relative(relativePath, ".")));
-          return candidate === ".." || candidate.startsWith("../") || path.isAbsolute(candidate) ? folder : candidate;
-        };
         const froms = [...new Set(resolved.map((skill) => packRelative(root, skill.directory)))].join(" or ");
-        const keeps = [...new Set(resolved.map(keepFolder))].join(" or ");
+        const keeps = [...new Set(resolved.map((skill) => folderToName(root, skill, relativePath)))].join(" or ");
         throw new PackdeckError(`${profile.name} holds ${skillName} from ${froms}, not ${to}; keep ${keeps} with --skills, or remove ${skillName} from ${profile.name} first`);
       }
       const lost = before.skills.find(held);
@@ -1147,11 +1149,28 @@ function restorePackFiles(
     const from = packDir(staging, candidate.id);
     const fromFiles = path.join(from, "files");
     const to = packDir(home, existing.id);
-    const candidatePairs = candidate.skills.flatMap((skill) => {
+    const pairsIn = (skills: SkillRecord[]) => skills.flatMap((skill) => {
       const folder = skillRelFolder(fromFiles, skill.directory);
       return folder === null ? [] : [{ name: skill.name, folder }];
     });
-    assertRestoredSkills(home, existing, candidatePairs, fromFiles);
+    const candidatePairs = pairsIn(candidate.skills);
+    const files = packFilesRoot(home, existing.id);
+    const root = path.join(files, candidate.sourceSubpath ?? "");
+    const toName = (skills: SkillRecord[]) => [...new Set(skills.map((skill) => folderToName(root, skill, skill.relativePath)))];
+    const leftOut = skillFolders.length === 0 ? [] : existing.skills.filter((skill) => {
+      const folder = skillRelFolder(files, skill.directory);
+      return folder !== null && !candidatePairs.some((pair) => pair.name === skill.name && pair.folder === folder);
+    });
+    // Staging copied the whole source, whichever folders were named, so a skill they only left out is still there and one
+    // the source lost is not. Reading the recorded folders, not every skill, also shows that naming them brings it back.
+    // A folder that became a link in the source is not read, since it can lead outside the staged copy.
+    const sourcePairs = leftOut.length === 0 ? [] : pairsIn(readNamedSkillFolders(fromFiles, existing.id, existing.author,
+      foldersFor(toName(leftOut), candidate.sourceSubpath || null).filter((folder) => routeLeaf(insidePack(fromFiles, folder), fromFiles)?.isDirectory())));
+    assertRestoredSkills(home, existing, [...candidatePairs, ...sourcePairs], fromFiles);
+    if (leftOut.length > 0) {
+      const skills = [...new Set(leftOut.map((skill) => `${skill.name} in ${packRelative(root, skill.directory)}`))].join(", ");
+      throw new PackdeckError(`${existing.id} cannot be restored because the folders named with --skills leave out ${skills}, so Packdeck left the library copy alone; name ${toName(existing.skills).join(" and ")} with --skills instead`);
+    }
     const stagedPack: PackRecord = {
       ...candidate,
       id: existing.id,

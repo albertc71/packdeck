@@ -325,7 +325,7 @@ export function evaluateTerminalLaunchGate(input: LaunchGateInput): LaunchGateVe
     return { allowed: false, reason: "Choose an existing workspace directory before launching." };
   }
   if (!input.cliDetected) {
-    return { allowed: false, reason: "Selected harness CLI was not found on PATH; use Copy command or choose a detected CLI." };
+    return { allowed: false, reason: "Selected harness CLI was not found on PATH or in standard install folders; use Copy command or choose a detected CLI." };
   }
   if (!input.terminalDetected) {
     return { allowed: false, reason: "No native OS terminal was detected; copy the command to run it manually." };

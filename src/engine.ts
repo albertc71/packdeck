@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -31,7 +31,7 @@ import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
-import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
@@ -144,6 +144,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
+import { createShownChecks } from "./shown-checks.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
 import { onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
@@ -607,6 +608,7 @@ export function openEngine(options: EngineOptions) {
     const quarantine = loadQuarantine(options.home);
     const { switches } = saved;
     const packs = loadPacks(options.home);
+    const approvals = loadApprovals(options.home);
     const byId = new Map(packs.map((pack) => [pack.id, pack]));
     return {
       homes: baseHomes, held: quarantine,
@@ -615,12 +617,13 @@ export function openEngine(options: EngineOptions) {
       heldNames: loadHeldNames(options.home),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
       switched: new Set(switches.filter((item) => !isSavedCopy(byId.get(item.packId), item.name)).map((item) => item.packId)),
-      approved: loadApprovals(options.home).reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
+      approved: approvals.reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
       offKnown: saved.error === undefined,
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
+      profileOutcome: (homes, profiles, worldPacks) => profileOutcome(options.home, options, homes, profiles, worldPacks, approvals, switches),
       checkQuarantine: (id, only) => {
         const held = orderQuarantineRestores(quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))));
         return held.map((entry) => {
@@ -635,8 +638,12 @@ export function openEngine(options: EngineOptions) {
       packStamp: (id, removed) => {
         const folder = packDir(options.home, id);
         if (removed) return digest(folder);
+        const pack = byId.get(id);
+        const skills = pack?.skills ?? [];
+        // A scan rewrites this list whenever any skill in the agent's folder comes, goes or closes; profileOutcome binds the
+        // skills of it that a profile holds.
+        if (pack?.origin === "installed") return sha256(JSON.stringify({ ...pack, skills: [] }));
         // The places a profile's writer opens by name, so below a folder that refuses its listing the stamp still covers them.
-        const skills = byId.get(id)?.skills ?? [];
         return readDigest(folder, [path.join(folder, "pack.json"), packFilesRoot(options.home, id), ...skills.map((skill) => path.join(skill.directory, "SKILL.md"))]);
       },
     };
@@ -972,15 +979,16 @@ export function openEngine(options: EngineOptions) {
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
+  const shownChecks = createShownChecks();
   const checkSet = (set: ChangeSet): Checked => {
     refreshAgents();
-    const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary());
+    const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary(), shownChecks);
     if (!onlySwitches(set)) return check();
     return leavingClosed(check, (checked, lines) => ({ ...checked, note: [checked.note, ...lines].filter(Boolean).join("\n") }),
       "this changes nothing there and keeps its record of what it wrote there. Once you can open that folder, switch again.");
   };
   const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
-    const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest);
+    const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest, shownChecks);
     try { return watch(() => onlySwitches(set) ? switching(apply) : apply()); }
     finally { refreshAgents(); }
   };
@@ -1026,7 +1034,7 @@ export function openEngine(options: EngineOptions) {
   // A system skill's folder never moves, so an agent that switches skills by moving folders always loads it, though its
   // state there is read-only.
   const isAsAsked = (item: InstalledSkillView, state: HarnessSkillState, enabled: boolean) => enabled
-    ? state.status === "on" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
+    ? state.status === "on" || state.status === "custom-external" || (state.status === "read-only" && item.system && !item.unreadable && !skillRootMeta(item).configHarnesses.includes(state.harness))
     : state.status === "off-packdeck" || state.status === "off-external" || state.status === "quarantined";
   const refusal = (state: HarnessSkillState | undefined, reason: string) =>
     state?.offAnyway ? new LinkedSkillKept(`${reason}. ${state.offAnyway}`) : new PackdeckError(reason);
@@ -1038,6 +1046,19 @@ export function openEngine(options: EngineOptions) {
     }
     return lines;
   };
+  // Quarantined skills mask external config locks (such as Grok's ignore list) until the folder is put back.
+  const restoredLeft = (restored: InstalledSkillView[]) => {
+    if (!restored.length) return [];
+    const keys = new Set(restored.map((item) => item.key));
+    const fresh = loadPacks(options.home).filter((pack) => pack.id.startsWith("installed:")).flatMap((pack) => pack.skills);
+    const byName = new Map<string, HarnessSkillState[]>();
+    for (const item of buildInstalledInventory(options.homes, options.home, fresh, absentAgents(options.homes))) {
+      if (!keys.has(item.key)) continue;
+      const states = item.states.filter((state) => !isAsAsked(item, state, true));
+      if (states.length) byName.set(item.name, [...(byName.get(item.name) ?? []), ...states]);
+    }
+    return [...byName].flatMap(([name, states]) => notSwitched(name, states));
+  };
   const refuseNotSwitched = (name: string, states: HarnessSkillState[]) => {
     const reason = notSwitched(name, states).map((line) => line.replace(/\.$/, "")).join("; ");
     const warnings = [...new Set(states.flatMap((state) => state.offAnyway ? [state.offAnyway] : []))];
@@ -1047,10 +1068,8 @@ export function openEngine(options: EngineOptions) {
   // LinkedSkillKept or blames an already-on link when another agent keeps the skill off.
   const readOnly = (item: InstalledSkillView, enabled: boolean) => {
     const left = item.states.filter((state) => !isAsAsked(item, state, enabled));
-    // When switching off, refuse with every agent still loading the skill and its reason, ignoring agents already off externally.
-    if (!enabled && left.length) return refuseNotSwitched(item.name, left);
-    const blocked = left.length ? left : item.states;
-    return refusal(blocked.find((state) => state.offAnyway), heldBy(item, blocked) ?? blocked[0]?.detail ?? `${item.name} is read-only`);
+    if (left.length) return refuseNotSwitched(item.name, left);
+    return refusal(item.states.find((state) => state.offAnyway), heldBy(item) ?? item.states[0]?.detail ?? `${item.name} is read-only`);
   };
   // anyway says that the person asked for this switch knowing what offAnyway says. No switch of a whole pack or of
   // every skill passes it.
@@ -1111,8 +1130,7 @@ export function openEngine(options: EngineOptions) {
       const stops: string[] = [];
       if (left.length && (agent || left.length === asked.length)) {
         if (!agent && !alsoIn.size && input.names.length === 1) {
-          if (copies.length === 1) throw readOnly(copies[0], input.enabled);
-          if (!input.enabled) throw refuseNotSwitched(name, left.map(({ state }) => state));
+          throw refuseNotSwitched(name, left.map(({ state }) => state));
         }
         if (left.every(({ state }) => state.offAnyway)) warnings.push([...new Set(left.map(({ state }) => state.offAnyway))].join(" "));
         stops.push(`${name} cannot be switched${agent ? ` for ${agent}` : ""}: ${left[0].state.detail}`);
@@ -2491,7 +2509,13 @@ export function openEngine(options: EngineOptions) {
       const libraryPackIds = new Set(libraryTargets.map((skill) => skill.packId));
       const report = switchLibrary(packs, (item) => item.name === name && libraryPackIds.has(item.packId),
         [...libraryPackIds].map((id) => ({ name, packId: id, enabled })));
-      if (!installedReport) return report;
+      if (enabled && !absentAgents(options.homes).has("grok")) {
+        const off = grokSkillsOff(options.home, options);
+        if (off.some((entry) => !entry.packdeck && (entry.name === name || entry.name === skillLinkName(name)))) {
+          report.effects.push(...notSwitched(name, [{ harness: "grok", status: "off-external", detail: "Disabled in ~/.grok/config.toml", canToggle: false }]));
+        }
+      }
+      if (!installedReport) return { ...report, effects: [...new Set(report.effects)] };
       return {
         clashes: report.clashes,
         effects: [...new Set([...installedReport.effects, ...report.effects])],
@@ -2853,8 +2877,10 @@ export function openEngine(options: EngineOptions) {
         toggleable.map((s) => ({ packId: item.packId, relativePath: item.relativePath, name: item.name, harness: s.harness, enabled: input.enabled, anyway: input.anyway })),
         lookup,
       );
-      const left = item.states.filter((s) => !toggleable.includes(s) && !isAsAsked(item, s, input.enabled));
-      return { ...report, effects: [...report.effects, ...notSwitched(item.name, left)] };
+      const left = item.quarantined && input.enabled
+        ? restoredLeft([item])
+        : notSwitched(item.name, item.states.filter((s) => !toggleable.includes(s) && !isAsAsked(item, s, input.enabled)));
+      return { ...report, effects: [...new Set([...report.effects, ...left])] };
     },
     toggleInstalledMany(input:
       | { items: Array<{ packId: string; relativePath: string; harness?: HarnessId | "all" }>; enabled: boolean; anyway?: boolean }
@@ -2873,10 +2899,13 @@ export function openEngine(options: EngineOptions) {
       for (const req of items) if (req.harness && req.harness !== "all" && missing.has(req.harness)) throw notFound(req.harness);
       const ops: Array<{ packId: string; relativePath: string; name: string; harness?: HarnessId; enabled: boolean; anyway?: boolean }> = [];
       const asked: Array<{ item: InstalledSkillView; states: HarnessSkillState[] }> = [];
+      const restored: InstalledSkillView[] = [];
+      const reportRestored = input.enabled && (("names" in input && !oneAgent(input)) || Boolean(singleName));
       for (const req of items) {
         const item = inventory.find((entry) => entry.packId === req.packId && entry.relativePath === req.relativePath);
         if (!item) continue;
         if (!input.enabled && item.system && !req.harness) continue;
+        if (reportRestored && item.quarantined && (!req.harness || req.harness === "all")) restored.push(item);
         if (!item.states.length && item.quarantined && input.enabled && (!req.harness || req.harness === "all")) {
           ops.push({ packId: item.packId, relativePath: item.relativePath, name: item.name, enabled: true });
           continue;
@@ -2895,7 +2924,7 @@ export function openEngine(options: EngineOptions) {
           : leftOut(asked, input.enabled);
       if (ops.length === 0) {
         // checkNamed has stopped a name that no agent can switch, so one that comes this far is as asked for each that can.
-        if ("items" in input && requested.length === 1 && items[0]?.harness === "all") {
+        if ("items" in input && !hasLibrary && requested.length === 1 && items[0]?.harness === "all") {
           const single = inventory.find((entry) => entry.packId === items[0].packId && entry.relativePath === items[0].relativePath);
           if (single && !single.states.length) throw noReader(single.name);
           if (single && !(input.enabled && single.states.every((s) => isAsAsked(single, s, true)))) throw readOnly(single, input.enabled);
@@ -2912,7 +2941,7 @@ export function openEngine(options: EngineOptions) {
         if (!(error instanceof SkillStaysOnError) || ("names" in input && requested.length === 1)) throw error;
         report = { clashes: clashes(options.home), effects: error.reasons.map((reason) => `${reason}.`), commands: [] };
       }
-      return { ...report, effects: [...report.effects, ...left] };
+      return { ...report, effects: [...new Set([...report.effects, ...left, ...restoredLeft(restored)])] };
     },
     addCustomSkillRoot(folderPath: string) {
       const resolved = path.resolve(folderPath);
@@ -3986,16 +4015,16 @@ export function triggerTestFromEnv(request: string, opts: { agent?: string; expe
 }
 
 // worker is where approved code runs; the default is the one npm run build:runner makes in this checkout.
-export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions, worker = packagedWorker(path.resolve(import.meta.dirname, "../desktop/dist-runner"))) {
-  commandLimit(env);
-  const baseHomes = homesFromEnv(env);
+export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions, worker = packagedWorker(path.resolve(import.meta.dirname, "../desktop/dist-runner")), platform: NodeJS.Platform = process.platform) {
+  commandLimit(env, platform);
+  const baseHomes = homesFromEnv(env, undefined, platform);
   let settings: ReturnType<typeof loadSettings>;
   try {
     settings = loadSettings(baseHomes.packdeck);
   } catch {
-    return settingsUnread(env, baseHomes.packdeck, network, worker);
+    return settingsUnread(env, baseHomes.packdeck, network, worker, platform);
   }
-  return openEngine(envOptions(env, baseHomes, settings, network, worker));
+  return openEngine(envOptions(env, baseHomes, settings, network, worker, platform));
 }
 
 // The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
@@ -4003,10 +4032,11 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
 export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network: NetworkOptions | undefined, worker: () => Promise<Invoke>, platform: NodeJS.Platform = process.platform): EngineOptions {
   const allowRootsOf = (homes: Homes) => [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((root) => root.path)])];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
+  const registerWithCli = envValue(env, "PACKDECK_REGISTER_CLI", platform) !== "0";
   return {
     home: homes.packdeck,
     crewEnv: env,
-    accountsHome: accountsHomeFromEnv(env),
+    accountsHome: accountsHomeFromEnv(env, platform),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
     claude: installedClaude(env, envValue(env, "PACKDECK_CLAUDE_HOME", platform) ? path.resolve(homes.claude) : undefined),
     agy: () => findAgy(env),
@@ -4016,8 +4046,8 @@ export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: P
       const now = withCustomSkillRoots(baseHomes, current.customSkillRoots ?? []);
       return { homes: now, allowRoots: allowRootsOf(now) };
     },
-    registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
-    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes, platform),
+    registerWithCli,
+    runner: registerWithCli ? commandRunner(env, homes, platform) : undefined,
     ...(network ? { network } : {}),
     worker,
   };
@@ -4031,15 +4061,15 @@ export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: P
 // Packdeck opened that way is kept: work it started, such as an import and its thread notes, Cancel and the quit's
 // stop, goes on with it even if the file becomes unreadable again, as it does in a worker that opened as usual,
 // whose own steps read the settings when they need them.
-function settingsUnread(env: NodeJS.ProcessEnv, home: string, network: NetworkOptions | undefined, worker: () => Promise<Invoke>): ReturnType<typeof openEngine> {
+function settingsUnread(env: NodeJS.ProcessEnv, home: string, network: NetworkOptions | undefined, worker: () => Promise<Invoke>, platform: NodeJS.Platform = process.platform): ReturnType<typeof openEngine> {
   let engine: ReturnType<typeof openEngine> | undefined;
   const opened = () => {
     if (engine) return engine;
     const settings = loadSettings(home);
-    return (engine = openEngine(envOptions(env, homesFromEnv(env), settings, network, worker)));
+    return (engine = openEngine(envOptions(env, homesFromEnv(env, undefined, platform), settings, network, worker, platform)));
   };
   // Opened with no skill folders of the settings' own: Restore takes the ones it may write from its own read.
-  const restore = (includeReloads = false) => (engine ?? openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" }, network, worker))).restore(includeReloads);
+  const restore = (includeReloads = false) => (engine ?? openEngine(envOptions(env, homesFromEnv(env, undefined, platform), { singleSkillSwitch: "off" }, network, worker, platform))).restore(includeReloads);
   // A member that is an object, such as threads, is the opened engine's own, so its methods keep their shape.
   const member = (key: PropertyKey) => {
     const found = opened();
@@ -4250,17 +4280,6 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 
-// On Windows, a copied environment keeps each variable's original spelling, while Windows treats names without
-// case and passes a child the first spelling in sorted order when two differ only in case.
-function envValue(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform = process.platform): string | undefined {
-  if (platform !== "win32") return Object.hasOwn(env, name) ? env[name] : undefined;
-  const target = name.toUpperCase();
-  for (const key of Object.keys(env).sort()) {
-    if (key.toUpperCase() === target && env[key] !== undefined) return env[key];
-  }
-  return undefined;
-}
-
 // Windows keeps only one of two variables whose names differ only in case, so every spelling of an overridden
 // or stripped variable is removed before the canonical uppercase key is set.
 function replaceEnv(env: NodeJS.ProcessEnv, native: string, value: string, alsoStrip: readonly string[] = []): NodeJS.ProcessEnv {
@@ -4298,7 +4317,7 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes, platform: No
       // A Codex command given the home Packdeck checked is pointed at that place, so a home spelling that leads
       // elsewhere by now cannot send it to another home, and a command left running is known by that place.
       const agentEnv = commandEnv(env, homes, command, home, platform);
-      return run(command, args, agentEnv, commandLimit(env), (command === "codex" && home) || (agentHomes.get(command) ?? homes.gemini), homes.packdeck);
+      return run(command, args, agentEnv, commandLimit(env, platform), (command === "codex" && home) || (agentHomes.get(command) ?? homes.gemini), homes.packdeck);
     },
   };
 }
