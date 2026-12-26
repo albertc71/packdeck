@@ -592,6 +592,7 @@ function pluginFolders(t: TestContext) {
     },
   };
   for (const folder of PLUGIN_FOLDERS) fs.mkdirSync(at(folder), { recursive: true });
+  write(".claude/commands/changes.md", "List each merged change.\n");
   return { home, homes, engine, at, write, skill, snapshot, lists };
 }
 const PLUGIN_FOLDERS = [".claude/plugins", ".codex/plugins", ".grok/plugins", ".gemini/config/plugins"];
@@ -609,11 +610,11 @@ test("whichever agents' plugins folders cannot be opened and wherever a profile'
     for (const way of ways) lists[way]();
     const shows = ({ installed, hooks, subagents, mcpServers, commands, profiles }: ReturnType<typeof snapshot>) => ({
       skills: installed.map((item) => item.name).sort(), hooks: hooks.map((hook) => hook.command).sort(), subagents: subagents.map((agent) => agent.name).sort(),
-      servers: mcpServers.map((server) => server.name).sort(), commands: commands.length, profiles: profiles.map((profile) => [profile.name, profile.on]),
+      servers: mcpServers.map((server) => server.name).sort(), commands: commands.map((command) => command.name), profiles: profiles.map((profile) => [profile.name, profile.on]),
     });
     const everything = {
       skills: ["benchmarks", "changelog", "code-review", "deploy-checks", "house-style", "issue-triage", "migrations", "onboarding", "refactor", "release-notes", "screenshots", "translate"],
-      hooks: [at(".agents/hooks/notify.sh"), "npm run check-command", "npm run format", "npm run lint"], subagents: ["planner", "researcher", "reviewer"], servers: ["docs", "tracker"], commands: 0,
+      hooks: [at(".agents/hooks/notify.sh"), "npm run check-command", "npm run format", "npm run lint"], subagents: ["planner", "researcher", "reviewer"], servers: ["docs", "tracker"], commands: ["changes"],
       profiles: ways.includes("profile on") ? [["Daily", true]] : ways.includes("profile off") ? [["Daily", false]] : [],
     };
     for (let step = 2 ** PLUGIN_FOLDERS.length - 1; step >= 0; step -= 1) {
@@ -672,8 +673,8 @@ test("Grok Build's plugins folder is named by its link and when something else i
 });
 
 // Bounded check of one rule on the real engine: while Grok Build's plugins folder cannot be opened, switching a profile on,
-// or an agent's hook off while a profile is on, is refused by that folder's name and changes no agent's file, wherever a
-// profile's plugin is listed. The app now shows these switches beside that folder, so it is opened before each one.
+// or a skill or an agent's hook off while a profile is on, is refused by that folder's name and changes no agent's file,
+// wherever a profile's plugin is listed. The app now shows these switches beside that folder, so it is opened before each one.
 test("with Grok Build's plugins folder closed, a switch that has to look in it is refused and changes no agent's file, wherever a profile's plugin is listed", { skip: readsEverything || passesThrough }, (t) => {
   for (const ways of [[], ["catalog"], ["settings"], ["profile off"], ["profile on"], ["catalog", "settings", "profile off"]] as const) {
     const { home, engine, at, snapshot, lists } = pluginFolders(t);
@@ -686,10 +687,15 @@ test("with Grok Build's plugins folder closed, a switch that has to look in it i
     const on = () => snapshot().profiles.map((profile) => [profile.name, profile.on]);
     const before = { files: files(), on: on() };
     closed([at(".grok/plugins")], () => {
-      const lint = snapshot().hooks.find((hook) => hook.command === "npm run lint")!;
+      const { hooks, installed } = snapshot();
+      const lint = hooks.find((hook) => hook.command === "npm run lint")!;
+      const { packId, relativePath } = installed.find((item) => item.name === "deploy-checks")!;
       for (const [name, turn] of Object.entries({
         "a profile on": () => engine.on("Release"),
-        ...((ways as readonly string[]).includes("profile on") ? { "a hook off": () => engine.toggleHook(lint.id, false) } : {}),
+        ...((ways as readonly string[]).includes("profile on") ? {
+          "a skill off": () => engine.toggleInstalledSkill({ packId, relativePath, enabled: false }),
+          "a hook off": () => engine.toggleHook(lint.id, false),
+        } : {}),
       })) {
         assert.throws(turn, (error: Error) => error.message.includes(at(".grok/plugins")), `${name}, ${label}`);
       }
