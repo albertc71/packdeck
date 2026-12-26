@@ -579,7 +579,8 @@ test("reload steps wait in Needs you until Done, and the sidebar's count follows
 
 // The approved plan for health problems on Home gives the tests below: Needs you says what the doctor and the blind
 // spots find, each row with one next step, without a value on screen and without slowing the opening. The review of it
-// asked that skills an agent cannot see wait for the first profile, and that a list of unread files has a next step too.
+// asked that skills an agent cannot see wait for the first profile, that a list of unread files has a next step too, and
+// that open details close once the row's button no longer hides them.
 async function withProblems(t: TestContext, { answer, profile = true, damaged = {} }: { answer?: Answer; profile?: boolean; damaged?: Record<string, string> } = {}) {
   const asked: string[] = [];
   const panel = await setup(t, (name, result, input) => {
@@ -663,7 +664,7 @@ test("a failed look for problems says so, and Check again asks once more", async
   assert.equal(asked.filter((name) => name === "packdeck.doctor").length, 2);
 });
 
-test("the first screen lists every problem but skills an agent cannot see, and a list of unread files says to fix them and check again", async (t) => {
+test("the first screen lists every problem but skills an agent cannot see, a list of unread files says to fix them and check again, and a list left with one entry closes", async (t) => {
   const { dir, doc, rows, press, count } = await withProblems(t, { profile: false, damaged: {
     ".codex/config.toml": '[mcp_servers.search]\ncommand = "search"\nargs = ["--api-key" "offline-example-7741"]\n',
     ".copilot/mcp-config.json": '{ "mcpServers": ',
@@ -679,11 +680,26 @@ test("the first screen lists every problem but skills an agent cannot see, and a
   assert.match(text, /Fix that, then check again\./);
   assert.ok(!doc.documentElement.outerHTML.includes("offline-example-"));
 
-  fs.writeFileSync(path.join(dir, "home", ".codex/config.toml"), '[mcp_servers.search]\ncommand = "search"\n');
+  const settings = (args: string) => fs.writeFileSync(path.join(dir, "home", ".codex/config.toml"), `[mcp_servers.search]\ncommand = "search"\nargs = [${args}]\n`);
+  const words = (kind: string) => doc.querySelector(`[data-need="${kind}"]`)!.textContent!;
+  const buttons = (kind: string) => [...doc.querySelectorAll(`[data-need="${kind}"] button`)].map((node) => node.textContent);
+  settings('"--api-key", "offline-example-7741"');
+  await press("unread", "Check again");
+  await waitForDom(doc, "one file left", () => words("unread").startsWith("Packdeck could not read ~/.copilot/mcp-config.json"));
+  assert.equal(words("unread").split("mcp-config.json").length, 2, "the file is named once");
+  assert.deepEqual(buttons("unread"), ["Check again"]);
+
+  // The repaired file can be checked now, and it holds a key of its own.
+  await press("secret", "Show");
+  assert.match(words("secret"), /github and search tool servers/);
+  assert.ok(buttons("secret").length > 1);
+  settings('"--region", "eu"');
   fs.writeFileSync(path.join(dir, "home", ".copilot/mcp-config.json"), '{ "mcpServers": {} }');
   await press("unread", "Check again");
   await waitForDom(doc, "the files read", () => !rows().includes("unread"));
   assert.deepEqual(rows(), ["secret", "clipped"]);
+  assert.deepEqual(buttons("secret"), ["Open"]);
+  assert.ok(!doc.documentElement.outerHTML.includes("offline-example-"));
 });
 
 test("Restore says settings are back only when nothing was left undone", async (t) => {
