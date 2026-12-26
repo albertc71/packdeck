@@ -19,6 +19,7 @@ export {
   FolderOpenIcon,
   GitCompareIcon,
   GlobeIcon,
+  HouseIcon,
   InfoIcon,
   LayersIcon,
   LayoutGridIcon,
