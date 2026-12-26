@@ -85,7 +85,7 @@ export function installStandIns(...names: string[]): string | undefined {
 
 // Agent, Packdeck folder/skill, and OS config/data/home overrides that redirect Packdeck, an agent CLI, or Electron
 // outside the caller's scratch HOME. Matched case-insensitively because Windows variable names ignore case.
-const AGENT_OVERRIDE_ENV = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|GEMINI_CLI_HOME|XDG_(?:CONFIG|STATE|DATA|CACHE)_HOME|LOCALAPPDATA|APPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|PACKDECK_(?:HOME|.*_(?:HOME|SKILLS)|GROK_SYSTEM_DIR|WIN_PATH_FILE))$/i;
+const AGENT_OVERRIDE_ENV = /^(?:CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR|CODEX_HOME|GROK_HOME|PI_CODING_AGENT_DIR|GEMINI_CLI_HOME|XDG_(?:CONFIG|STATE|DATA|CACHE)_HOME|LOCALAPPDATA|APPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|PACKDECK_(?:HOME|.*_(?:HOME|SKILLS)|GROK_SYSTEM_DIR|CLI_SYSTEM_DIRS|WIN_PATH_FILE))$/i;
 
 // Drop variables that point Packdeck, an agent CLI, or Electron outside HOME while preserving unrelated and
 // test-control variables.

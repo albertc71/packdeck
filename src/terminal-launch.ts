@@ -1,5 +1,5 @@
-// Engine-side native terminal detection, PATH-only CLI detection (read-only, no credential access),
-// preview hash binding, and detached OS terminal launching for Windows, macOS, and Linux.
+// Engine-side native terminal detection, read-only CLI detection across PATH and standard install folders
+// (no credential access), preview hash binding, and detached OS terminal launching for Windows, macOS, and Linux.
 
 import { spawn, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -125,9 +125,19 @@ function windowsPathExts(env: NodeJS.ProcessEnv): string[] {
   return exts.length > 0 ? exts : [".COM", ".EXE", ".BAT", ".CMD"];
 }
 
+const MACOS_HOMEBREW_BIN_DIRS: readonly string[] = ["/opt/homebrew/bin", "/usr/local/bin"];
+const LINUX_SYSTEM_BIN_DIRS: readonly string[] = ["/opt/homebrew/bin", "/home/linuxbrew/.linuxbrew/bin", "/usr/local/bin"];
+
+function posixHarnessFallbackDirs(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  // Tests override the fixed system folders so an installed host agent cannot satisfy a missing-agent check.
+  const systemDirs = env.PACKDECK_CLI_SYSTEM_DIRS?.split(":").map((dir) => dir.trim())
+    ?? (platform === "darwin" ? MACOS_HOMEBREW_BIN_DIRS : LINUX_SYSTEM_BIN_DIRS);
+  return [path.posix.join((env.HOME ?? os.homedir()).trim(), ".local", "bin"), ...systemDirs];
+}
+
 export function findBinaryOnPath(
   binary: string,
-  opts: TerminalDetectOptions & { extraDirs?: string[] } = {},
+  opts: TerminalDetectOptions & { extraDirs?: string[]; fallbackDirs?: string[] } = {},
 ): string | null {
   const platform = opts.platform ?? process.platform;
   const windows = platform === "win32";
@@ -139,7 +149,7 @@ export function findBinaryOnPath(
     return check(binary) ? binary : null;
   }
 
-  const dirs = [...(opts.extraDirs ?? []), ...pathEntries(env, windows)];
+  const dirs = [...(opts.extraDirs ?? []), ...pathEntries(env, windows), ...(opts.fallbackDirs ?? [])];
   const hasExt = windows && /\.[A-Za-z0-9]+$/.test(binary);
   const candidates = windows
     ? hasExt
@@ -148,7 +158,7 @@ export function findBinaryOnPath(
     : [binary];
 
   for (const dir of dirs) {
-    if (!dir || !pathLib.isAbsolute(dir)) continue;
+    if (!pathLib.isAbsolute(dir)) continue;
     for (const fileName of candidates) {
       const candidate = pathLib.join(dir, fileName);
       if (check(candidate)) return candidate;
@@ -161,20 +171,21 @@ export function findBinaryOnPath(
   return null;
 }
 
-// Read-only filesystem PATH probe for the 8 Infinitary harness CLIs.
+// Read-only filesystem probe for the 8 Infinitary harness CLIs across PATH and standard install folders.
 // Never spawns any harness binary and never inspects credential stores or accounts.
 export function detectHarnessClis(opts: TerminalDetectOptions = {}): HarnessCliStatus[] {
   const platform = opts.platform ?? process.platform;
   const windows = platform === "win32";
   const env = opts.env ?? process.env;
   const localAppData = windows ? envLookup(env, "LOCALAPPDATA", true) : undefined;
+  const fallbackDirs = windows ? [] : posixHarnessFallbackDirs(env, platform);
 
   return TERMINAL_HARNESSES.map((spec) => {
     const extraDirs: string[] = [];
     if (spec.id === "antigravity" && windows && localAppData && path.win32.isAbsolute(localAppData)) {
       extraDirs.push(path.win32.join(localAppData, "agy", "bin"));
     }
-    const found = findBinaryOnPath(spec.binary, { ...opts, env, platform, extraDirs });
+    const found = findBinaryOnPath(spec.binary, { ...opts, env, platform, extraDirs, fallbackDirs });
     return {
       id: spec.id,
       binary: spec.binary,
@@ -388,6 +399,7 @@ export function buildNativeTerminalSpawnPlan(
     env?: NodeJS.ProcessEnv;
     terminals?: readonly NativeTerminalInfo[];
     isExecutable?: (filePath: string) => boolean;
+    fallbackBinDir?: string;
   } = {},
 ): NativeTerminalSpawnPlan {
   const platform = opts.platform ?? terminal.platform;
@@ -431,12 +443,13 @@ export function buildNativeTerminalSpawnPlan(
     };
   }
 
+  // AppleScript and terminal servers may open the shell in an existing process, not inherit Packdeck's PATH.
+  // Export there, and avoid introducing a current-directory entry if that shell starts with an empty PATH.
+  const fallbackDir = opts.fallbackBinDir && quotePosixArg(opts.fallbackBinDir);
+  const shellSetup = fallbackDir ? `test -n "$PATH" && export PATH="$PATH":${fallbackDir} || export PATH=${fallbackDir}; ` : "";
   if (platform === "darwin") {
-    // Pass the shell line strictly via osascript `on run argv` so cwd and command never interpolate
-    // into AppleScript source code.
-    const shellLine = /[\r\n]/.test(command)
-      ? `cd -- ${quotePosixArg(cwd)} && eval ${quotePosixArg(command)}`
-      : `cd -- ${quotePosixArg(cwd)} && ${command}`;
+    // Pass cwd and command through AppleScript argv, never through its source code.
+    const shellLine = `${shellSetup}cd -- ${quotePosixArg(cwd)} && ${/[\r\n]/.test(command) ? `eval ${quotePosixArg(command)}` : command}`;
 
     if (terminal.id === "iterm2") {
       return {
@@ -488,7 +501,7 @@ export function buildNativeTerminalSpawnPlan(
     ? userShellRaw
     : posixShell;
   const wrapper = 'cd -- "$1" && eval "$2"; status=$?; printf "\\n[Packdeck] Command exited with status %s.\\n" "$status"; exec "$3"';
-  const shellCmd = [posixShell, "-c", wrapper, "_", cwd, command, interactiveShell];
+  const shellCmd = [posixShell, "-c", shellSetup + wrapper, "_", cwd, command, interactiveShell];
 
   const baseName = path.posix.basename(terminal.executable);
   const kind = terminal.id === "packdeck-terminal" || terminal.id === "env-terminal" ? baseName : terminal.id;
@@ -609,7 +622,7 @@ export function buildTerminalLaunchPreview(opts: BuildPreviewOptions): TerminalL
   const inactiveHint = opts.inactiveHintForHarness?.(selectedId) ?? opts.targetInfo.inactiveHint ?? null;
   const warnings: string[] = [];
   if (!harness.detected) {
-    warnings.push(`${harness.label} (${harness.binary}) was not found on PATH. Install it to launch directly, or use Copy command.`);
+    warnings.push(`${harness.label} (${harness.binary}) was not found on PATH or in standard install folders. Install it to launch directly, or use Copy command.`);
   }
   if (!terminal) {
     warnings.push("No native OS terminal was detected. Copy the command and run it in your preferred terminal.");
@@ -671,6 +684,13 @@ export interface ExecuteLaunchOptions extends BuildPreviewOptions {
   spawnFn?: TerminalSpawnFn;
 }
 
+function fallbackBinDir(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, binaryPath: string | null): string | undefined {
+  if (platform === "win32" || !binaryPath) return;
+  const dir = path.posix.dirname(binaryPath);
+  if (dir.includes(":") || pathEntries(env, false).some((entry) => path.posix.resolve(entry) === dir)) return;
+  return dir;
+}
+
 // Launches the native OS terminal detached with the exact previewed command and cwd.
 // Never creates an embedded PTY, never reads credentials, and never writes agent settings.
 export async function executeTerminalLaunch(opts: ExecuteLaunchOptions): Promise<TerminalLaunchResult> {
@@ -697,6 +717,7 @@ export async function executeTerminalLaunch(opts: ExecuteLaunchOptions): Promise
     env,
     terminals: preview.terminals,
     isExecutable: opts.isExecutable,
+    fallbackBinDir: fallbackBinDir(env, preview.platform, preview.harness.binaryPath),
   });
 
   const runSpawn: TerminalSpawnFn = opts.spawnFn ?? ((exe, args, spawnOpts) => spawn(exe, args, spawnOpts));
