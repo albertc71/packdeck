@@ -228,11 +228,12 @@ export function hasStatus(entry: LibraryEntry, agent: string, status: string): b
   const states = (entry.record.states as Array<{ harness: HarnessId; status: string }>).filter((s) => agent === "all" || s.harness === agent)
   if (status === "duplicate") return entry.kind === "skills" ? entry.duplicate?.status === "active-duplicate" : Boolean(entry.duplicate && entry.duplicate.status !== "unique")
   if (entry.kind === "skills") {
-    const { quarantined } = entry.record
+    const { quarantined, kept } = entry.record
     // A moved folder is itself off, including when no agent Packdeck found reads it. One agent may still load the skill
     // from another folder, so it is asked for its own state.
     if (quarantined && (status === "quarantined" || (status === "off" && agent === "all"))) return true
-    if (status === "on") return (entry.on && states.some((s) => isOnState(s.status))) || (agent !== "all" && states.some((s) => s.status === "on-elsewhere"))
+    // An agent that kept the skill has it, though the row's switch is off.
+    if (status === "on") return states.some((s) => (isOnState(s.status) && (entry.on || kept.includes(s.harness))) || (agent !== "all" && s.status === "on-elsewhere"))
     if (status === "idle") return entry.control.type === "switch" && entry.control.idle
     if (status === "off") return states.some((s) => isOffState(s.status)) || (agent === "all" && Boolean(entry.record.savedOff))
     return states.some((s) => s.status === (status === "external-off" ? "off-external" : "quarantined"))
