@@ -228,6 +228,24 @@ test("a clash that came or went since the preview refuses the press and is named
   }
 });
 
+// Intent: a refusal names what changed since the check. A profile someone else has switched on by then still clashes, so
+// the refusal names that switch and never says the clash ended.
+test("a clashing profile switched on elsewhere since the preview is told as that switch alone", async (t) => {
+  const { api, home, agents } = library(t);
+  make({ api, name: "Daily", pack: "matt" });
+  make({ api, name: "Review", pack: "mattb" });
+  api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  const set = { operations: [{ op: "switch", id: "profile:Review", enabled: true }] };
+  const shown = await api["packdeck.plugins.check"]({ set });
+  assert.deepEqual(shown.clashes, [{ name: "tdd", profiles: ["Daily", "Review"] }]);
+  api["packdeck.profile.switch"]({ name: "Review", enabled: true });
+  const before = files(home, ...agents);
+  assert.throws(() => api["packdeck.plugins.apply"]({ set, digest: shown.digest }), {
+    message: /differs from what was shown, so nothing changed: Review was switched on\./,
+  });
+  assert.deepEqual(files(home, ...agents), before);
+});
+
 // A change preview names each clash once, for the profiles and skills left on by the whole set.
 const reviewOn = { op: "switch", id: "profile:Review", enabled: true };
 for (const { scenario, dailyOn, reviewHasSkill, operations, expected } of [

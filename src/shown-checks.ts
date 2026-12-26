@@ -192,15 +192,14 @@ function changesBetween(was: Bound, now: Bound): string[] {
   if (!same([was.title, was.operations], [now.title, now.operations])) return ["this is another set than the one shown"];
   const agentsOf = (bound: Bound) => new Set(bound.destinations.flatMap((item) => item.agents));
   const agents = { was: agentsOf(was), now: agentsOf(now) };
-  // An operation someone already did writes no settings, and who did it is told as the profile's or pack's change.
+  // An operation someone already did writes no settings and names no clash, and who did it is told as the profile's or pack's change.
   const sameWrites = same(was.destinations.map(({ n }) => n), now.destinations.map(({ n }) => n));
   const changes = [
     ...profileChanges(was, now),
     ...skillChanges(was, now),
     ...ownFileChanges(was, now),
     ...packChanges(was, now),
-    ...clashChanges(was, now),
-    ...(sameWrites ? [...settingsChanges(was, now, agents), ...copyChanges(was, now, agents)] : []),
+    ...(sameWrites ? [...clashChanges(was, now), ...settingsChanges(was, now, agents), ...copyChanges(was, now, agents)] : []),
     ...now.agents.flatMap((agent, index) => (same(was.agents[index], agent) ? [] : [`the settings, folders or skills of ${agent.record.name} changed`])),
     ...now.drafts.flatMap(({ id, stamp }) => (was.drafts.some((item) => item.id === id && item.stamp === stamp) ? [] : [`the import draft ${id} changed`])),
     ...(same(was.restores, now.restores) ? [] : ["the quarantined skills that would go back changed"]),
