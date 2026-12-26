@@ -273,10 +273,10 @@ const subfolderStates: SubfolderCase[] = [
   },
 ];
 
-// Formal verification bounded check: all 50 combinations of the 2 rules roots (.claude/rules, .cursor/rules),
+// Formal verification bounded check: all 52 combinations of the 2 rules roots (.claude/rules, .cursor/rules),
 // direct and nested placements, all 10 failure/guard states (40 cases), depth-5 plain/linked folders (6 cases),
-// duplicate links to a closed folder (2 cases) and a linked folder past the 200 rule file limit (2 cases).
-test("bounded check: every excluded linked subfolder state names the folder and exact reason across both rules roots and placements (50 cases)", { skip: posixSkip }, (t) => {
+// duplicate links to a closed folder (2 cases) and a linked folder past the 200 rule file limit, direct and nested (4 cases).
+test("bounded check: every excluded linked subfolder state names the folder and exact reason across both rules roots and placements (52 cases)", { skip: posixSkip }, (t) => {
   const roots = [
     { prefix: "claude", agentRel: ".claude", rulesRel: ".claude/rules", ext: ".md" },
     { prefix: "cursor", agentRel: ".cursor", rulesRel: ".cursor/rules", ext: ".mdc" },
@@ -370,8 +370,8 @@ test("bounded check: every excluded linked subfolder state names the folder and 
       checked += 1;
     }
 
-    // At exactly 200 rule files nothing is left out; a linked folder after them is named.
-    {
+    // At exactly 200 rule files nothing is left out; a linked folder after them is named, also inside a plain folder.
+    for (const at of ["shared", "team/shared"]) {
       const root = scratchFolder(t, "packdeck-linked-cap-");
       const homes = defaultHomes(root);
       const rulesDir = path.join(root, spec.rulesRel);
@@ -381,12 +381,12 @@ test("bounded check: every excluded linked subfolder state names the folder and 
       assert.deepEqual(full.warnings, [], `${spec.prefix} exactly 200 rule files`);
       assert.equal(full.summary.rulesFound, 200);
       writeText(path.join(root, "shared", `late${spec.ext}`), "# Past the limit\n");
-      linkAny(path.join(root, "shared"), path.join(rulesDir, "shared"));
+      linkAny(path.join(root, "shared"), path.join(rulesDir, at));
       const report = scanInstructionsAndRules(homes);
       assert.deepEqual(report.warnings, [
         `Stopped scanning ~/${spec.rulesRel} at 200 rule files`,
-        `Skipped rules folder past the 200 rule file limit: ~/${spec.rulesRel}/shared`,
-      ], `${spec.prefix} linked folder past the file limit`);
+        `Skipped rules folder past the 200 rule file limit: ~/${spec.rulesRel}/${at}`,
+      ], `${spec.prefix} linked folder ${at} past the file limit`);
       assert.equal(report.summary.rulesFound, 200);
       checked += 1;
     }
@@ -414,7 +414,7 @@ test("bounded check: every excluded linked subfolder state names the folder and 
     }
   }
 
-  assert.equal(checked, 50);
+  assert.equal(checked, 52);
 });
 
 // Formal verification property test: across random directory/symlink graphs with readable targets, chained links,

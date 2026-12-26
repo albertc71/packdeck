@@ -424,9 +424,10 @@ function collectRuleFiles(
       return;
     }
 
-    if (found.length >= MAX_RULE_FILES) {
+    // Plain folders are still opened past the limit, so a linked folder inside one is named.
+    if (linked && found.length >= MAX_RULE_FILES) {
       noteFileCap();
-      if (linked) globalWarnings.push(`Skipped rules folder past the ${MAX_RULE_FILES} rule file limit: ${shown}`);
+      globalWarnings.push(`Skipped rules folder past the ${MAX_RULE_FILES} rule file limit: ${shown}`);
       return;
     }
 
