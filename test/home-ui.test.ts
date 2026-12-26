@@ -517,6 +517,23 @@ test("a profile that brings a hook and a tool server names both as waiting, on e
   assert.equal(requests["packdeck.snapshot"]().profiles[0].on, true, "nothing is switched before the person confirms");
 });
 
+// The approved Home design distinguishes the page from a profile even when the sidebar hides its labels.
+test("Home shows a house in the sidebar and a profile keeps its layers in search", async (t) => {
+  const { doc, button, requests, refresh, type } = await setup(t);
+  requests["packdeck.profile.create"]({ name: "Daily" });
+  refresh();
+  await waitForDom(doc, "Daily on Home", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
+  assert.ok(button("Home").querySelector("svg.lucide-house"));
+
+  button("Search or ask").click();
+  const search = () => doc.querySelector<HTMLInputElement>('[aria-label="Command palette search"]');
+  await waitForDom(doc, "search opens", search);
+  type(search()!, "Daily");
+  const daily = () => [...doc.querySelectorAll('[role="option"]')].find(row => row.textContent?.startsWith("Daily"));
+  await waitForDom(doc, "Daily in search", daily);
+  assert.ok(daily()!.querySelector("svg.lucide-layers"));
+});
+
 test("Hooks and approvals and Restore agent settings are in the sidebar on every screen and open what they name", async (t) => {
   const { doc, button, nav, requests, refresh } = await setup(t);
   const both = async (where: string) => {
