@@ -42,19 +42,21 @@ export function profileScope(home: string, name: string, homes: Homes, allowRoot
   return createHash("sha256").update(JSON.stringify([members, contents, ...(own.length > 0 ? [own] : [])])).digest("hex");
 }
 
+export const LEFT_OUT = "left out";
+
 // A switch leaves out a subagent or command it finds no plain file for, finds too large or cannot read (and a
 // switched-off command whose moved copy no longer matches Packdeck's record), and names it. Failing here instead would
 // bring up the preview at every press, also after the person confirmed one that names it.
-function ownFileText(kind: "agent" | "command", home: string, homes: Homes, packId: string, relativePath: string, allowRoots: string[]): string {
+export function ownFileText(kind: "agent" | "command", home: string, homes: Homes, packId: string, relativePath: string, allowRoots: string[]): string {
   const found = profileOwnFile(kind, home, homes, packId, relativePath, allowRoots);
-  if (!("file" in found)) return "left out";
+  if (!("file" in found)) return LEFT_OUT;
   try {
     const stat = fs.lstatSync(found.file);
-    if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) return "left out";
+    if (!stat.isFile() || stat.size > SOURCE_LIMITS.bytes) return LEFT_OUT;
     const digest = writeDigest(found.file);
-    return kind === "command" && found.movedSha256 !== undefined && digest !== `f:${found.movedSha256}` ? "left out" : digest;
+    return kind === "command" && found.movedSha256 !== undefined && digest !== `f:${found.movedSha256}` ? LEFT_OUT : digest;
   } catch {
-    return "left out";
+    return LEFT_OUT;
   }
 }
 

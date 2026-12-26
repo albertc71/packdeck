@@ -10,7 +10,7 @@ import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
 import { needsPreview } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
-import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
+import { savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
 import { jobLauncher, launcherEnv, POWERSHELL_LIMITED, powershellLimitedNote } from "./windows-job.ts";
 import { isSavedCopy } from "./copy-switches.ts";
@@ -144,6 +144,7 @@ import { accountsHomeFromEnv, isRoute, openAccounts, type AccountStore } from ".
 import { connectCodex, connectGrok, stopReason, type Endpoints, type SignInOptions } from "./sign-in.ts";
 import { createRunner } from "./ai-runner.ts";
 import { applyChangeSet, checkChangeSet, describeHistory, isOff, linkSourceId, listAll, loadPlugins, mutedReport, parseChangeSet, pluginEffects, undoNewest, type Applied, type ChangeSet, type Checked, type Host, type Library, type Operation, type Plugin } from "./plugins.ts";
+import { createShownChecks } from "./shown-checks.ts";
 import { assertPersonApply, assertStageRoom, closeStaged, decideStaged, listStaged, readStaged, stageSet, undoStaged } from "./staged-sets.ts";
 import { onWithdrawnRecovery, readDigest, releasePluginRecovery, peekRecoveryNotes, takeRecoveryNotes } from "./plugin-writes.ts";
 import { digest, type Target } from "./snapshot.ts";
@@ -607,6 +608,7 @@ export function openEngine(options: EngineOptions) {
     const quarantine = loadQuarantine(options.home);
     const { switches } = saved;
     const packs = loadPacks(options.home);
+    const approvals = loadApprovals(options.home);
     const byId = new Map(packs.map((pack) => [pack.id, pack]));
     return {
       homes: baseHomes, held: quarantine,
@@ -615,12 +617,13 @@ export function openEngine(options: EngineOptions) {
       heldNames: loadHeldNames(options.home),
       quarantined: new Set(quarantine.map((entry) => entry.packId)),
       switched: new Set(switches.filter((item) => !isSavedCopy(byId.get(item.packId), item.name)).map((item) => item.packId)),
-      approved: loadApprovals(options.home).reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
+      approved: approvals.reduce((map, approval) => map.set(approval.packId, [...(map.get(approval.packId) ?? []), approval.id]), new Map<string, string[]>()),
       withdrawFirst: loadSettings(options.home).withdrawBeforeRemoval !== "off",
       off: new Set([...switches.filter((item) => !item.enabled && !item.harness), ...quarantine].map((item) => `${item.packId}\0${item.name}`)),
       offKnown: saved.error === undefined,
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
+      profileOutcome: (homes, profiles, worldPacks) => profileOutcome(options.home, options, homes, profiles, worldPacks, approvals, switches),
       checkQuarantine: (id, only) => {
         const held = orderQuarantineRestores(quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))));
         return held.map((entry) => {
@@ -635,8 +638,12 @@ export function openEngine(options: EngineOptions) {
       packStamp: (id, removed) => {
         const folder = packDir(options.home, id);
         if (removed) return digest(folder);
+        const pack = byId.get(id);
+        const skills = pack?.skills ?? [];
+        // A scan rewrites this list whenever any skill in the agent's folder comes, goes or closes; profileOutcome binds the
+        // skills of it that a profile holds.
+        if (pack?.origin === "installed") return sha256(JSON.stringify({ ...pack, skills: [] }));
         // The places a profile's writer opens by name, so below a folder that refuses its listing the stamp still covers them.
-        const skills = byId.get(id)?.skills ?? [];
         return readDigest(folder, [path.join(folder, "pack.json"), packFilesRoot(options.home, id), ...skills.map((skill) => path.join(skill.directory, "SKILL.md"))]);
       },
     };
@@ -972,15 +979,16 @@ export function openEngine(options: EngineOptions) {
   // A set that only switches profiles goes on like a direct switch. Any other set also edits agents, packs or members, and
   // is refused while a folder it needs is closed.
   const onlySwitches = (set: ChangeSet) => set.operations.every((op) => op.op === "switch" && op.id.startsWith("profile:"));
+  const shownChecks = createShownChecks();
   const checkSet = (set: ChangeSet): Checked => {
     refreshAgents();
-    const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary());
+    const check = () => checkChangeSet(set, loadPlugins(options.home).plugins, pluginLibrary(), shownChecks);
     if (!onlySwitches(set)) return check();
     return leavingClosed(check, (checked, lines) => ({ ...checked, note: [checked.note, ...lines].filter(Boolean).join("\n") }),
       "this changes nothing there and keeps its record of what it wrote there. Once you can open that folder, switch again.");
   };
   const applySet = (set: ChangeSet, digest?: string, watch = (run: () => Applied) => run()): Applied => {
-    const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest);
+    const apply = () => applyChangeSet(options.home, pluginHost(), set, pluginLibrary(), digest, shownChecks);
     try { return watch(() => onlySwitches(set) ? switching(apply) : apply()); }
     finally { refreshAgents(); }
   };

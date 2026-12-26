@@ -1319,6 +1319,17 @@ function usePanelState() {
     openThread: (id: string) => set({ view: "studio", thread: id, reader: null }),
     // Staging a link and cancelling it run beside other requests, so the list is read again on their own answers.
     refreshDrafts: async () => { try { set({ drafts: await request("packdeck.draft.list") }) } catch { /* the next request reads it again */ } },
+    // For a dialog whose request was refused: run reads the library again only after one that succeeds. Answers whether what
+    // is shown is current, so a failed read does not replace the refusal.
+    readAfterRefusal: async (): Promise<boolean> => {
+      try {
+        const data = await requestSnapshot()
+        setState((s) => applySnapshotPatch(s, { data, ...(data.partSummaries ? { parts: data.partSummaries, partsError: "" } : {}) }))
+        return true
+      } catch {
+        return false
+      }
+    },
     loadRoutes,
     updateAsk,
     refreshAsk,
