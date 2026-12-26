@@ -6809,6 +6809,22 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
     await page.close();
     await becomes(() => context.pages().length, 0, "the window closed to the tray");
   };
+  // A Playwright click would scroll a hidden choice into view. Check the actual scrollport before any press.
+  const onArrival = async (item: Locator, name: string) => {
+    const visible = await item.evaluate((node) => new Promise<boolean>((resolve) => {
+      const observer = new IntersectionObserver(([entry]) => {
+        observer.disconnect();
+        resolve(entry.intersectionRatio === 1);
+      });
+      observer.observe(node);
+    }));
+    assert.ok(visible, `${name} must be fully visible on arrival without scrolling`);
+  };
+  const questionOnArrival = async (question: Locator) => {
+    for (const name of ["Allow", "Reject"]) await onArrival(question.getByRole("button", { name, exact: true }), name);
+    await onArrival(question, "The permission question and its detail");
+    assert.equal(await question.locator("button:focus").count(), 0, "no permission choice takes focus");
+  };
 
   await stageMixInWindow(app.page);
   const send1 = app.page.locator("[aria-label=Request]").getByRole("button", { name: "Send to Antigravity" });
@@ -6837,8 +6853,8 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   assert.equal(await question1.locator('[aria-label="What it asks to do"]').textContent(), "command: ls ~/Documents");
   assert.equal(await page2.locator('[aria-label="Live reply"]').textContent(), '{"selection":["S1"],');
   await page2.locator('[aria-label="Send progress"]').getByText(/Waiting for your answer/).waitFor();
-  assert.equal(await question1.locator("button:focus").count(), 0, "no permission choice takes focus");
   await settled(page2);
+  await questionOnArrival(question1);
   await shot(page2, "tray-reopened-permission");
 
   await question1.getByRole("button", { name: "Reject" }).click();
@@ -6870,6 +6886,9 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   const question2 = page3.locator('[aria-label="Antigravity permission"]');
   await question2.waitFor({ timeout: 30_000 });
   assert.match((await question2.textContent())!, /Antigravity asks: Edit skill file/);
+  await settled(page3);
+  await questionOnArrival(question2);
+  await shot(page3, "tray-notification-permission");
   await question2.getByRole("button", { name: "Allow" }).click();
   await page3.getByRole("button", { name: "Save profile", exact: true }).and(page3.locator(":not([disabled])")).waitFor({ timeout: 30_000 });
 
@@ -6890,6 +6909,8 @@ journey("staying in the tray tells of a waiting Antigravity permission question,
   await page4.locator('[aria-label="Send progress"]').waitFor({ timeout: 30_000 });
   assert.equal(await page4.locator('[aria-label="Live reply"]').textContent(), '{"selection":["S1"],');
   await settled(page4);
+  await onArrival(page4.locator('[aria-label="Send progress"]'), "Send progress");
+  await onArrival(page4.locator('[aria-label="Live reply"]'), "The streamed reply");
   await shot(page4, "tray-reopened-running-send");
 
   await page4.locator('[aria-label="Send progress"]').getByRole("button", { name: "Cancel" }).click();

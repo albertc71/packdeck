@@ -178,6 +178,7 @@ export type State = {
   routesError: string
   // The Sends running now, by draft: a Send runs beside other work, so it keeps its own state, not the busy flag.
   sending: Record<string, Sending>
+  revealSend?: string
   // How each draft's newest Send ended, for the card that sent it: whether the reply was checked, or why not.
   sent: Record<string, SentOutcome>
   // A Codex or Grok Build sign-in in progress, kept here so leaving Settings keeps its link, code and Cancel. event is
@@ -793,8 +794,8 @@ function usePanelState() {
     catch (error) { updatePlan({ list: [], current: null, shown: null, refused: (error as Error)?.message || String(error) }) }
   }, [updatePlan])
 
-  const sendViewPatch = (target: string, scope: SendScope, data: Snapshot | null, drafts: DraftSummary[], current: State): Partial<State> => {
-    const clear = { reader: null, confirmPack: "", confirmRestore: false, focusConnections: false, focusAgents: false }
+  const sendViewPatch = ({ target, scope, send }: Pick<ActiveSend, "target" | "scope" | "send">, data: Snapshot | null, drafts: DraftSummary[], current: State): Partial<State> => {
+    const clear = { reader: null, confirmPack: "", confirmRestore: false, focusConnections: false, focusAgents: false, revealSend: send }
     if (scope === "draft") {
       if (viewOn(data, "studio")) {
         const known = drafts.some((d) => d.id === target) || Boolean(current.sending[target])
@@ -811,7 +812,7 @@ function usePanelState() {
     if (scope === "ask") return { ...clear, view: "studio", thread: "", compose: "ask", addOpen: false, addThread: "" }
     if (scope === "plan") {
       if (data?.askPanel === "studio") return { ...clear, view: "studio", thread: "", compose: "plan", addOpen: false, addThread: "" }
-      if (viewOn(data, "ask-packdeck")) return { askDock: true }
+      if (viewOn(data, "ask-packdeck")) return { askDock: true, revealSend: send }
       return {}
     }
     return { ...clear, view: "studio", thread: "", compose: "organize", addOpen: false, addThread: "" }
@@ -819,11 +820,11 @@ function usePanelState() {
 
   const initialSendViewPatch = (active: ActiveSend[], data: Snapshot | null, drafts: DraftSummary[], current: State): Partial<State> => {
     const asking = active.find((item) => item.permission !== null)
-    if (asking) return sendViewPatch(asking.target, asking.scope, data, drafts, current)
+    if (asking) return sendViewPatch(asking, data, drafts, current)
     const draft = active.find((item) => item.scope === "draft")
-    if (draft && data?.liveReply === "tab" && viewOn(data, "live")) return { view: "live", reader: null, confirmPack: "", confirmRestore: false }
+    if (draft && data?.liveReply === "tab" && viewOn(data, "live")) return { view: "live", reader: null, confirmPack: "", confirmRestore: false, revealSend: draft.send }
     const first = active[0]
-    return first ? sendViewPatch(first.target, first.scope, data, drafts, current) : {}
+    return first ? sendViewPatch(first, data, drafts, current) : {}
   }
 
   const stopSendPoll = (send: string) => {
@@ -1715,7 +1716,7 @@ function usePanelState() {
     } else if (command.kind === "failed") {
       set((s) => ({ ...s, error: command.message, notice: joinNotices(command.notes?.join("\n"), s.notice) }))
     } else if (command.kind === "openSend") {
-      set((s) => sendViewPatch(command.target, command.scope, s.data, s.drafts, s))
+      set((s) => sendViewPatch(command, s.data, s.drafts, s))
     } else if (command.kind === "toggle") {
       latestActions.current.toggleProfile(command.name, command.enabled, command.preview, command.notes)
     } else {
