@@ -2987,7 +2987,7 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
       }
     }
   }
-  return { dedupe: { omitHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills } };
+  return { dedupe: { omitHooks: new Map(), askHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills } };
 }
 
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
