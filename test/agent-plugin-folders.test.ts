@@ -73,6 +73,50 @@ test("bounded check: every combination of four open, closed or absent agent plug
   }
 });
 
+// A closed parent can hide the agent home itself, including Antigravity's default .gemini/config location.
+test("a closed parent of any agent home names the inaccessible plugins path, not an absent agent", {
+  skip: readsEverything || (process.platform === "win32" && "Windows permits lookup through a folder that denies listing"),
+}, (t) => {
+  const root = scratch(t);
+  const homes = defaultHomes(root);
+  for (const key of ["claude", "codex", "grok"] as const) homes[key] = path.join(root, key, "config");
+  for (const [home, label] of [[homes.gemini, "Antigravity"], [homes.claude, "Claude Code"], [homes.codex, "Codex"], [homes.grok!, agentName("grok")]]) {
+    const folder = path.join(home, "plugins");
+    fs.mkdirSync(folder, { recursive: true });
+    const open = denyRead(path.dirname(home));
+    try {
+      const report = scanNativePlugins(homes);
+      assert.equal(report.incomplete, true, home);
+      assert.equal(report.warnings.length, 1);
+      assert.ok(report.warnings[0].includes(label) && report.warnings[0].includes(folder));
+      assert.match(report.warnings[0], /permission denied/);
+    } finally {
+      open();
+    }
+  }
+  assert.deepEqual(scanNativePlugins(homes).warnings, []);
+});
+
+// Claude Code also discovers plugins under skills/ without a catalog or settings entry.
+test("a closed Claude skills folder reports the hidden plugin source and reopens without a stale warning", { skip: readsEverything }, (t) => {
+  const homes = defaultHomes(scratch(t));
+  const skills = path.join(homes.claude, "skills");
+  write(path.join(skills, "review", ".claude-plugin", "plugin.json"), JSON.stringify({ name: "review", version: "1.0.0" }));
+  const open = denyRead(skills);
+  try {
+    const report = scanNativePlugins(homes);
+    assert.equal(report.warnings.length, 1);
+    assert.ok(report.warnings[0].includes(skills));
+    assert.match(report.warnings[0], /Claude Code: .*permission denied/);
+    assert.equal(report.incomplete, true);
+  } finally {
+    open();
+  }
+  const restored = scanNativePlugins(homes);
+  assert.deepEqual(restored.warnings, []);
+  assert.deepEqual(restored.plugins.map((p) => p.pluginId), ["review@skills-dir"]);
+});
+
 // The closed-folder report applies even when listing and opening a known name have different permissions.
 test("unlistable agent plugins folders preserve directly readable catalogs and caches, but not when entry is denied", { skip: readsEverything }, (t) => {
   const homes = defaultHomes(scratch(t));

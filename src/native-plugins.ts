@@ -167,14 +167,6 @@ function unopenedWarningText(folder: string, error: NodeJS.ErrnoException, pathL
   return `Could not open ${target} (${errorReason(error)}); anything inside it is missing here`;
 }
 
-function safeReadDir(dir: string): fs.Dirent[] {
-  try {
-    return fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)).slice(0, MAX_DIR_ENTRIES);
-  } catch {
-    return [];
-  }
-}
-
 type UnopenedRecorder = (folder: string, error: NodeJS.ErrnoException) => void;
 
 type PluginPathResolution =
@@ -271,7 +263,7 @@ function readPluginDir(dir: string, recordUnopened: UnopenedRecorder): fs.Dirent
 }
 
 // A failure before we know a plugin's name belongs to the scan, not to a made-up plugin record.
-function discoveryFolders(agent: NativePluginAgent, scan: PluginDiscovery) {
+function discoveryFolders(agent: NativePluginAgent, home: string, scan: PluginDiscovery) {
   const label = AGENT_LABELS[agent];
   const blocked = new Set<string>();
   const record = (folder: string, error: NodeJS.ErrnoException, blocksLookup = true) => {
@@ -281,11 +273,17 @@ function discoveryFolders(agent: NativePluginAgent, scan: PluginDiscovery) {
     scan.warnings.push(`${label}: Could not open plugins folder ${folder} (${errorReason(error)})`);
   };
 
-  function inside(folder: string, boundaries: string[], outside: string): boolean {
+  const homeProbe = probeLstat(home);
+  if (!homeProbe.ok) {
+    if (!homeProbe.gone) record(path.join(home, "plugins"), homeProbe.error);
+    return null;
+  }
+
+  function inside(folder: string, boundaries: string[], outside?: string): boolean {
     const roots = boundaryRoots(boundaries);
     if (!roots.length) return false;
     const resolved = resolveWithinRoots(folder, roots);
-    if (resolved.status === "outside") scan.warnings.push(`${label}: ${outside}`);
+    if (resolved.status === "outside" && outside) scan.warnings.push(`${label}: ${outside}`);
     if (resolved.status === "closed") record(folder, resolved.error);
     return resolved.status === "inside";
   }
@@ -946,9 +944,9 @@ function scanClaudePlugins(
   scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
-  if (!safeLstat(claudeHome)) return results;
+  const folders = discoveryFolders("claude", claudeHome, scan);
+  if (!folders) return results;
   const globalWarnings = scan.warnings;
-  const folders = discoveryFolders("claude", scan);
 
   const settingsBoundary = userHome ? [claudeHome, userHome] : [claudeHome];
   const settingsFile = path.join(claudeHome, "settings.json");
@@ -1071,8 +1069,8 @@ function scanClaudePlugins(
 
   // Also detect Claude skills-dir plugins (folders with .claude-plugin/plugin.json and no SKILL.md).
   const skillsDir = path.join(claudeHome, "skills");
-  if (safeLstat(skillsDir) && insideBoundary(skillsDir, claudeHome)) {
-    for (const entry of safeReadDir(skillsDir)) {
+  if (folders.inside(skillsDir, [claudeHome])) {
+    for (const entry of readPluginDir(skillsDir, folders.record) ?? []) {
       if (entry.name.startsWith(".") || (!entry.isDirectory() && !entry.isSymbolicLink())) continue;
       const folder = path.join(skillsDir, entry.name);
       if (entry.isSymbolicLink() && !insideBoundary(folder, skillsDir)) {
@@ -1150,9 +1148,9 @@ function scanCodexPlugins(
   scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
-  if (!safeLstat(codexHome)) return results;
+  const folders = discoveryFolders("codex", codexHome, scan);
+  if (!folders) return results;
   const globalWarnings = scan.warnings;
-  const folders = discoveryFolders("codex", scan);
 
   const settingsBoundary = userHome ? [codexHome, userHome] : [codexHome];
   const configFile = path.join(codexHome, "config.toml");
@@ -1308,9 +1306,9 @@ function scanGrokPlugins(
   scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
-  if (!safeLstat(grokHome)) return results;
+  const folders = discoveryFolders("grok", grokHome, scan);
+  if (!folders) return results;
   const globalWarnings = scan.warnings;
-  const folders = discoveryFolders("grok", scan);
 
   const settingsBoundary = userHome ? [grokHome, userHome] : [grokHome];
   const configFile = path.join(grokHome, "config.toml");
@@ -1392,9 +1390,9 @@ function scanAntigravityPlugins(
   scan: PluginDiscovery,
 ): Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] {
   const results: Omit<NativePluginRecord, "overlaps" | "packdeckTakeover" | "packdeckPackId">[] = [];
-  if (!safeLstat(geminiHome)) return results;
+  const folders = discoveryFolders("antigravity", geminiHome, scan);
+  if (!folders) return results;
   const globalWarnings = scan.warnings;
-  const folders = discoveryFolders("antigravity", scan);
 
   const settingsBoundary = userHome ? [geminiHome, userHome] : [geminiHome];
   const configFile = path.join(geminiHome, "config.json");
