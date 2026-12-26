@@ -205,6 +205,21 @@ test("a refused change to a profile that holds a skill from the folder that clos
   assert.deepEqual(filesOf(home), before.files);
 });
 
+// Only Restore puts the switched-off file back. A rollback notice must not use Restore's past tense.
+test("a refused profile edit says the subagent it cannot publish is still switched off", { skip }, (t) => {
+  const world = prepared(t);
+  const { home, engine, bugs } = world;
+  const memberId = "claude:agent:agents/reviewer.md";
+  engine.addToProfile("Daily", "", undefined, undefined, { kind: "agent", memberId });
+  const file = path.join(home, ".claude/agents/reviewer.md");
+  fs.writeFileSync(file, "---\nname: reviewer\n\nReport each problem with its line.\n");
+  engine.toggleAgent(memberId, false);
+  const { refused, said } = closingAt(t, world, ".codex", denyRead, 0, () => engine.addToProfile("Daily", bugs).report!.effects);
+  assert.ok(refused, said);
+  assert.equal(fs.existsSync(file), false);
+  assert.match(said, /left out the subagent reviewer[^;]*; it is switched off/);
+});
+
 // The skill's folder is moved away before any settings are written, and meanwhile the profile's plugin gives the skill to
 // Claude Code too. Once the folder is back, Claude Code would load it twice.
 test("a refused switch of an installed skill takes the skill out of the profile's plugin for Claude Code again though another agent's folder closed", { skip }, (t) => {

@@ -345,7 +345,7 @@ export function apply(
       ...profiles.flatMap((profile) => {
         const slug = pluginSlug(profile.name);
         const dry = only?.has(slug) === false;
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, dry ? new Map() : undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots, leftOut && !dry ? { notices: leftOut, places: [], switchedOff: new Map() } : undefined, true, subagents);
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, dry ? new Map() : undefined, undefined, undefined, home, undefined, switches, changedPlugins, dedupePlan.bySlug.get(slug), grokOverrides, options.homes, options.allowRoots, leftOut && !dry ? { notices: leftOut, places: [] } : undefined, true, subagents);
       }),
       ...dedupePlan.notices,
     ];
@@ -392,7 +392,7 @@ export function apply(
           // Written while a folder is away, a plugin loses the skills kept there, so one the switch never changed stays as
           // it is. A write that failed between taking the old plugin away and placing the new one leaves none.
           if (!changedPlugins.has(slug) && pathExists(path.join(home, "generated", "marketplace", "plugins", slug))) continue;
-          writeProfilePlugin(home, profile, packs, savedApprovals, new Map(), undefined, undefined, undefined, home, undefined, savedSwitches, undefined, savedDedupe.bySlug.get(slug), undefined, options.homes, options.allowRoots, { notices: retained, places: [], switchedOff: new Map() });
+          writeProfilePlugin(home, profile, packs, savedApprovals, new Map(), undefined, undefined, undefined, home, undefined, savedSwitches, undefined, savedDedupe.bySlug.get(slug), undefined, options.homes, options.allowRoots, { notices: retained, places: [] });
         }
       });
     } catch (rebuildError) {
@@ -1579,12 +1579,12 @@ type SubagentReaders = Map<string, string[]>;
 // it is gone or because another has its name, of each skill, file or folder of a skill, subagent or command left out
 // because it could not be read, of each pack manifest, config or linked command or subagent folder that could not be read
 // or used, and of each of the person's own subagents and commands left out while it is switched off; the place in the
-// plugin of each such file or folder of a skill it still holds; and in switchedOff, by its place in the plugin, each file
-// made from a switched-off subagent or command, with its name.
+// plugin of each such file or folder of a skill it still holds. Restore also needs switchedOff to name the switched-off
+// subagent or command behind each file it cannot add to the published plugin.
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff: Map<string, string> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff?: Map<string, string> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
   const notices: string[] = [];
   const leaveOut = (what: string, from: string | null, why: string, inRestore = true) => {
     const line = `${profile.name}: left out ${what}${from === null ? "" : ` from ${from}`}; ${why}`;
@@ -2061,10 +2061,9 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         if (failed.size > 0) leaveOutUnread(`the ${what}`, pack.id, failed);
       }
     }
-    // How a notice about one of the person's own files starts while that file is switched off. Restore repeats only these
-    // notices, since it would otherwise take the published copy out without a word, and says was, since it tries to put the
-    // file itself back next.
-    const switchedOff = (own: { movedSha256?: string }) => own.movedSha256 !== undefined ? `it ${unread ? "was" : "is"} switched off, and ` : "";
+    // Only Restore collects switchedOff and tries to put the file back next. A rollback collects notices too, but
+    // leaves the file switched off.
+    const switchedOff = (own: { movedSha256?: string }) => own.movedSha256 !== undefined ? `it ${unread?.switchedOff ? "was" : "is"} switched off, and ` : "";
     for (const member of selectedAgentMembers) {
       if (!member.packId.startsWith("installed:") || !member.relativePath) continue;
       const what = `the subagent ${member.memberName ?? member.relativePath}`;
@@ -2101,7 +2100,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       const bytes = textFor(null, null, rawBytes, `the subagent ${partName}`, member.packId, false, off);
       if (!bytes) continue;
       taken.agent.set(partName.toLowerCase(), member.packId);
-      if (off) unread?.switchedOff.set(`agents/${partName}`, what);
+      if (off) unread?.switchedOff?.set(`agents/${partName}`, what);
       const rendered = toolsAsList(bytes);
       const omitted = dedupe?.omitAgents.get(partName);
       const forClaude = !omitted?.has("claude");
@@ -2160,7 +2159,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       taken.command.set(partName.toLowerCase(), member.packId);
       const fileRel = `commands/${partName}`;
       write(fileRel, bytes);
-      if (off) for (const file of [fileRel, COMMANDS_RECORD]) unread?.switchedOff.set(file, what);
+      if (off) for (const file of [fileRel, COMMANDS_RECORD]) unread?.switchedOff?.set(file, what);
       const cmdRec: { id: string; file: string; sha256: string; skillFile?: string; skillSha256?: string } = { id: member.memberId ?? member.packId, file: fileRel, sha256: digest(bytes) };
       writtenCommands.push(cmdRec);
       const offered = commandSkill({ file: fileRel, written: bytes, embedded: [], unreadable: [], references: [], serverList: false, kind: "command", packId: member.packId, name: partName, bytes });
@@ -2169,7 +2168,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
         sharedCommandSkills = true;
         const skillRel = `command-skills/${offered.name}/SKILL.md`;
         write(skillRel, offered.text);
-        if (off) unread?.switchedOff.set(skillRel, what);
+        if (off) unread?.switchedOff?.set(skillRel, what);
         cmdRec.skillFile = skillRel;
         cmdRec.skillSha256 = digest(offered.text);
       }
@@ -3069,7 +3068,7 @@ export function writeProfilePlugins(home: string, approvals: Approval[], invento
           route.notices.push(...said);
           return [];
         }
-        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, writes?.changed, dedupe, undefined, homes, undefined, writes?.leftOut && { notices: writes.leftOut, places: [], switchedOff: new Map() });
+        return writeProfilePlugin(home, profile, packs, approvals, inventory, undefined, files, undefined, home, undefined, switches, writes?.changed, dedupe, undefined, homes, undefined, writes?.leftOut && { notices: writes.leftOut, places: [] });
       } catch (error) {
         // Any other failure stops the rewrite part way through this plugin; Restore then names the whole generated
         // plugins folder as not finished, so this plugin is not said to be left as it was.
