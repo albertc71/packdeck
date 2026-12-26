@@ -122,7 +122,7 @@ It also records whether each kind runs code. An import draft counts the kinds Sa
 - Send, the system prompt of a Send through Codex, Grok Build or Claude Code
 - Send to an agent, the text added after the request of a Send through Antigravity
 
-`packdeck prompts <prompt-id>` prints one in full.
+`packdeck prompts <prompt-id>` prints one in full. [The prompts Packdeck sends](prompts.md) lists every built-in template with its id, version, purpose, values and exact text.
 
 Which versions are recorded:
 
