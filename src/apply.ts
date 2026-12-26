@@ -19,6 +19,7 @@ import { discoverSkills, frontmatter, listSkillFiles, skillTextFile } from "./sk
 import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
+import { ownFileText } from "./profile-previews.ts";
 import { PATH_REFUSED, profileOwnFile } from "./quarantine.ts";
 import { skillsKeptByPlugins } from "./native-plugins.ts";
 import { assertPlainWritableSettingsTarget, captureSettingsAccess, verifySettingsAclExternal, verifySettingsFastStat, type SettingsAccess } from "./settings-access.ts";
@@ -1276,8 +1277,8 @@ function draftSettings(options: ApplyOptions, texts = new Map<string, string>())
 
 // The agents' settings with these skill switches in them, made by the code that writes them, with nothing written. It is
 // given no profile or published plugin, whose settings do not change which skills an agent loads from its own folders.
-function settingsAfterSwitches(home: string, options: ApplyOptions, state: StateFile, packs: PackRecord[], switches: SkillSwitch[], grokMode: GrokDedupeMode): SettingsReader {
-  const { read, edit } = draftSettings(options);
+function settingsAfterSwitches(home: string, options: ApplyOptions, state: StateFile, packs: PackRecord[], switches: SkillSwitch[], grokMode: GrokDedupeMode, texts = new Map<string, string>()): SettingsReader {
+  const { read, edit } = draftSettings(options, texts);
   const draft: EditAgentSettings = (file, mutate) => {
     try { return edit(file, mutate); }
     // The write that follows meets the same text with the same edit, so it refuses the file and puts the plugins back.
@@ -1321,6 +1322,93 @@ export function profileSettingsChecker(home: string, base: ApplyOptions, switche
     texts = draft;
     return { files: [...destinations].map(([file, agentSettings]) => ({ path: file, ...(agentSettings ? { agentSettings } : {}) })), grokCopies };
   };
+}
+
+export interface ProfileOutcome {
+  // The installed skills each profile's plugin is written from, or why they could not be told. files names what would be
+  // copied; shownAt is only for telling a change, since two folders can hold the same skill.
+  // own is the same for the person's own subagents and commands a profile holds, each read from the agent's folder.
+  skills: { profile: string; skills: { packId: string; name: string; files: string; shownAt: string }[]; own: { kind: "subagent" | "command"; packId: string; at: string; name: string; files: string }[]; trouble?: string }[];
+  // What a profile's plugin leaves out for an agent that loads a copy of its own.
+  omitted: { profile: string; agent: string; kind: "skill" | "hook" | "agent"; name: string }[];
+  // The lines the saved skill switches would put in an agent's settings file or take out of it.
+  switched: { file: string; put: string[]; taken: string[] }[];
+}
+
+export const UNREAD_SKILL = "unreadable";
+
+// Names what writeProfilePlugin would copy of an installed skill: SKILL.md's text, wherever that file leads, and each
+// other file it can read with its permissions, since a script keeps its own.
+function skillFilesDigest(skill: SkillRecord): string {
+  const hash = createHash("sha256");
+  try { hash.update(digest(fs.readFileSync(skillTextFile(skill)))); }
+  catch { return UNREAD_SKILL; }
+  for (const file of listSkillFiles(skill.directory, undefined, () => {})) {
+    if (file === "SKILL.md") continue;
+    let copied: ReturnType<typeof readPackFile>;
+    try { copied = readPackFile(path.join(skill.directory, file)); }
+    catch { continue; }
+    hash.update(`\0${file}\0${copied.mode}\0${digest(copied.bytes)}`);
+  }
+  return hash.digest("hex");
+}
+
+function linesOnlyIn(text: string, other: string): string[] {
+  const left = new Map<string, number>();
+  for (const line of other.split(/\r?\n/)) left.set(line, (left.get(line) ?? 0) + 1);
+  return text.split(/\r?\n/).filter((line) => {
+    const count = left.get(line) ?? 0;
+    if (count > 0) left.set(line, count - 1);
+    return count === 0;
+  });
+}
+
+// What a switch would make of these profiles, worked out by the code that writes them, with nothing written. A change-set
+// check binds this instead of a scan's list of an agent's folder, which also changes with skills no profile holds.
+export function profileOutcome(home: string, base: ApplyOptions, homes: Homes, profiles: Profile[], packs: PackRecord[], approvals: Approval[], switches: SkillSwitch[]): ProfileOutcome {
+  const installed = new Set(packs.filter((pack) => pack.origin === "installed").map((pack) => pack.id));
+  const contents = new Map<string, string>();
+  const names = new Map<string, string>();
+  const skills = profiles.map((profile): ProfileOutcome["skills"][number] => {
+    try {
+      const present = writable(profile, packs);
+      const held = profileSkills(present.profile, present.packs);
+      for (const skill of held) names.set(path.resolve(skill.directory), skill.name);
+      return { profile: profile.name, skills: held.filter((skill) => installed.has(skill.packId)).map((skill) => {
+        const files = contents.get(skill.directory) ?? skillFilesDigest(skill);
+        contents.set(skill.directory, files);
+        return { packId: skill.packId, name: skill.name, files, shownAt: skill.directory };
+      }), own: present.profile.members.flatMap(({ kind, packId, relativePath: at, memberName }) =>
+        (kind === "agent" || kind === "command") && at && packId.startsWith("installed:")
+          ? [{ kind: kind === "agent" ? "subagent" as const : kind, packId, at, name: memberName ?? at, files: ownFileText(kind, home, homes, packId, at, base.allowRoots) }] : []) };
+    } catch (error) { return { profile: profile.name, skills: [], own: [], trouble: errorMessage(error) }; }
+  });
+  const options = { ...base, homes };
+  const state = loadState(home);
+  const mode: GrokDedupeMode = loadSettings(home).grokDedupeMode ?? "smart-omission";
+  const [on, off] = [new Map<string, string>(), new Map<string, string>()];
+  const next = settingsAfterSwitches(home, options, state, packs, switches, mode, on);
+  // Both texts start from the same file, so what an agent wrote in it meanwhile is in neither list. Only a file one of them
+  // edits is read: a settings place nothing would write may hold a folder.
+  if (switches.length) settingsAfterSwitches(home, options, state, packs, [], mode, off);
+  const switched = !switches.length ? [] : [...new Set([...on.keys(), ...off.keys()])].sort().flatMap((file) => {
+    const [withThem, without] = [on, off].map((texts) => texts.get(file) ?? readIf(file));
+    const [put, taken] = [linesOnlyIn(withThem, without), linesOnlyIn(without, withThem)];
+    return put.length || taken.length ? [{ file, put, taken }] : [];
+  });
+  const omitted: ProfileOutcome["omitted"] = [];
+  // A profile whose skills could not be told stops the switch itself, with that reason.
+  if (skills.some(({ trouble }) => trouble !== undefined)) return { skills, omitted, switched };
+  const { bySlug } = buildApplyDedupePlan(home, homes, profiles, packs, approvals, new Map(), switches, mode, next);
+  for (const profile of profiles) {
+    const plan = bySlug.get(pluginSlug(profile.name));
+    if (!plan) continue;
+    for (const [kind, found] of [["skill", plan.omitSkills], ["hook", plan.omitHooks], ["agent", plan.omitAgents]] as const) {
+      for (const [key, agents] of found) for (const agent of agents) omitted.push({ profile: profile.name, agent, kind, name: names.get(key) ?? key });
+    }
+  }
+  const order = (item: ProfileOutcome["omitted"][number]) => JSON.stringify([item.profile, item.agent, item.kind, item.name]);
+  return { skills, omitted: omitted.sort((a, b) => (order(a) < order(b) ? -1 : 1)), switched };
 }
 
 export function checkProfileOwnership(home: string, options: ApplyOptions, profiles: Profile[], state = loadState(home)): void {
