@@ -2618,16 +2618,9 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       const fresh = /^(.+)\.[0-9a-f]{16}\.restore$/.exec(left);
       if (fresh !== null) earlierFor.set(fresh[1], (earlierFor.get(fresh[1]) ?? 0) + 1);
     }
-    const fitsRecord = (
-      baseFiles: Map<string, (Wrote | null | "maybe")[]>,
-      baseDirs: Map<string, DirAlternative[]>,
-      removals: readonly string[],
-      lengths: Map<string, number>,
-      changingDirs: readonly string[] = [],
-    ): boolean => {
-      const largestDirs = new Map<string, DirAlternative[]>(baseDirs);
-      for (const dir of changingDirs) largestDirs.set(dir, [placeholderMade, "absent"]);
-      const largest: Published = { instance: record.instance, files: new Map(baseFiles), dirs: largestDirs };
+    const fitsRecord = (removals: string[], lengths: Map<string, number>, changingDirs: string[] = []): boolean => {
+      const largest: Published = { instance: record.instance, files: new Map(now.files), dirs: new Map(dirs) };
+      for (const dir of changingDirs) largest.dirs.set(dir, [placeholderMade, "absent"]);
       for (const file of removals) largest.files.set(file, [actual.get(file)!, null]);
       for (const [file, len] of lengths) {
         const earlier = earlierFor.get(file) ?? 0;
@@ -2641,33 +2634,14 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     const lengthsOf = (changes: Map<string, Replacement>) => new Map([...changes].map(([file, item]): [string, number] => [file, item.bytes.length]));
     // Codex's manifest differs from the one a dry write gives only in its version, which grows by at most a few letters.
     const cleanLengths = lengthsOf(cleanReplace);
-    const codexLengths = codexTarget === undefined ? new Map<string, number>() : new Map([[CODEX_MANIFEST, codexTarget.length + 64]]);
-    if (!fitsRecord(now.files, dirs, cleanRemove, new Map([...cleanLengths, ...codexLengths]))) throw new RouteChanged(name, "budget");
-    // Check each intermediate record before touching the plugin. File and folder names can trade places, so removals
-    // and replacements precede folder changes, and additions follow them. A helper limit must never prevent cleaning.
-    const helpersFit = () => {
-      if (helpersOverLimit) return false;
-      if (!helperRemove.length && !helperReplace.size && !helperAdd.size && !removeDirs.length && !addDirs.length) return true;
-      const files = new Map(now.files);
-      const folders = new Map(dirs);
-      const plan = (remove: string[], lengths: Map<string, number>) => {
-        for (const file of remove) files.delete(file);
-        for (const [file, len] of lengths) files.set(file, [placeholder(len)]);
-      };
-      plan(cleanRemove, cleanLengths);
-      const replacements = lengthsOf(helperReplace);
-      if (!fitsRecord(files, folders, helperRemove, replacements)) return false;
-      plan(helperRemove, replacements);
-      if (!fitsRecord(files, folders, [], new Map(), removeDirs)) return false;
-      for (const dir of removeDirs) folders.delete(dir);
-      if (!fitsRecord(files, folders, [], new Map(), addDirs)) return false;
-      for (const dir of addDirs) folders.set(dir, [placeholderMade]);
-      const additions = lengthsOf(helperAdd);
-      if (!fitsRecord(files, folders, [], additions)) return false;
-      plan([], additions);
-      return fitsRecord(files, folders, [], codexLengths);
-    };
-    const updateHelpers = helpersFit();
+    if (codexTarget !== undefined) cleanLengths.set(CODEX_MANIFEST, codexTarget.length + 64);
+    // Counting all changes together bounds every intermediate record, even when a file and a folder trade names.
+    const updateHelpers = !helpersOverLimit && fitsRecord(
+      [...cleanRemove, ...helperRemove],
+      new Map([...cleanLengths, ...lengthsOf(helperReplace), ...lengthsOf(helperAdd)]),
+      [...removeDirs, ...addDirs],
+    );
+    if (!updateHelpers && !fitsRecord(cleanRemove, cleanLengths)) throw new RouteChanged(name, "budget");
     for (const file of [...cleanRemove, ...cleanReplace.keys()]) todo.add(file);
     if (updateHelpers) {
       for (const file of [...helperRemove, ...helperReplace.keys(), ...helperAdd.keys()]) todo.add(file);
@@ -2813,9 +2787,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       }
       save();
     };
-    // Clean hooks, tool servers, manifests and SKILL.md first so a later helper failure cannot leave them behind.
-    if (cleanRemove.length > 0 || cleanReplace.size > 0) change(cleanRemove, cleanReplace);
-    if (updateHelpers) {
+    const changeHelpers = () => {
       if (helperRemove.length > 0 || helperReplace.size > 0) change(helperRemove, helperReplace);
       if (removeDirs.length > 0) {
         for (const dir of removeDirs) now.dirs.set(dir, [folders.get(placeOf(dir))!, "absent"]);
@@ -2871,6 +2843,17 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
         save();
       }
       if (helperAdd.size > 0) change([], helperAdd);
+    };
+    // A helper write must not prevent cleaning this plugin, later profiles or the agents' settings. Only continue
+    // while the route is still trusted and the last saved record accounts for any partial changes.
+    if (cleanRemove.length > 0 || cleanReplace.size > 0) change(cleanRemove, cleanReplace);
+    if (updateHelpers) {
+      try {
+        changeHelpers();
+      } catch (error) {
+        if (error instanceof RouteChanged || !recordKept) throw error;
+        notices.push(`Packdeck's generated plugin ${name}: Restore could not finish updating the skill helper files: ${errorMessage(error)}. The next switch writes them`);
+      }
     }
     // Codex's manifest last, with the version over everything else as it now stands, each file read as the very file the
     // record lists in the folders checked.
