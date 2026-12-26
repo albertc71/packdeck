@@ -5,7 +5,7 @@ import { agentName } from "./harness-registry.ts";
 import type { AgentStep, Checked, Operation } from "./plugins.ts";
 import { LEFT_OUT } from "./profile-previews.ts";
 import { isSkillMember, type HeldNames } from "./store.ts";
-import type { Profile, ProfileMember } from "./types.ts";
+import type { Clash, Profile, ProfileMember } from "./types.ts";
 
 // Everything a change set's check binds. Apply works it out again and refuses when any of it is no longer the same.
 export interface Bound {
@@ -24,6 +24,8 @@ export interface Bound {
   kept: HeldNames[];
   // As the set would leave them. Absent from a set that is refused or writes no agent's settings.
   outcome?: ProfileOutcome;
+  // The clashes the preview named, which are those the whole set would leave.
+  clashes: Clash[];
 }
 
 export function boundDigest(bound: Bound): string {

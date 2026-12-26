@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setImmediate as yieldTurn } from "node:timers/promises";
-import { needsPreview } from "./profile-preview-rule.ts";
+import { needsPreview, switchClashes } from "./profile-preview-rule.ts";
 import { forgetPreviewed, markPreviewed, previewedUnchanged, profileScope } from "./profile-previews.ts";
 import { profileOmissions, savedPluginPublished, savedPluginUnsafe, activeCopies, activeLine, allProfileClashes, placesOf, removeOrphanPlugins, unlistedParts, apply, applyAfterMove, clashes, codexSkillAvailability, switchOffCodexSkill, grokCopies, grokCustodyOf, confirmUndoAntigravitySettings, discoverTakeovers, grokSkillsOff, keepStoppedWrite, settingsReloads, profileOutcome, profileSettingsChecker, pluginOutput, refreshAfterWithdrawal, refreshUndoPlugins, restore, safeUndoAgentSettings, stillActive, undoNativeOwnership, writeProfilePlugins, writtenSkillOffs, type ApplyOptions, type PluginWrites } from "./apply.ts";
 import { newCommandRecord, recordOrigin, removeCommandRecord } from "./command-records.ts";
@@ -667,6 +667,7 @@ export function openEngine(options: EngineOptions) {
       draft: (id) => (findDraftKind(options.home, id) === "import" ? previewImport(options.home, id) : "there is no such import draft; stage the link in AI Studio or with packdeck stage import first"),
       checkProfileSettings: profileSettingsChecker(options.home, options, switches),
       profileOutcome: (homes, profiles, worldPacks) => profileOutcome(options.home, options, homes, profiles, worldPacks, approvals, switches),
+      profileClashes: (profiles, packs) => clashes(options.home, profiles, switches, packs),
       checkQuarantine: (id, only) => {
         const held = orderQuarantineRestores(quarantine.filter((entry) => entry.packId === id && (!only || only.includes(entry.id))));
         return held.map((entry) => {
@@ -3764,10 +3765,8 @@ export function openEngine(options: EngineOptions) {
     try {
       const { profiles, clashes: active, switches, singleSkillSwitch } = engine.status();
       const { partSummaries, stashError } = engine.mcpSnapshot();
-      // Project clashes as if the target profile were on so an off profile clashing with an active one opens the preview.
-      const relevantClashes = !exclusive && enabled
-        ? clashes(options.home, profiles.map((profile) => (profile.name === name ? { ...profile, on: true } : profile)), switches).filter((clash) => clash.profiles.includes(name))
-        : active;
+      const potential = !exclusive && enabled ? allProfileClashes(options.home, profiles, switches) : [];
+      const relevantClashes = switchClashes(profiles, [{ name, enabled }], potential, active, exclusive);
       const quiet = (profile: Profile | undefined) => {
         return profile !== undefined && !declaresParts(profile) && !needsPreview({ confirmed: previewedUnchanged(options.home, profile.name, options.homes, options.allowRoots), profile, clashes: relevantClashes, parts: partSummaries, partsUnknown: stashError !== undefined, singleSkillSwitch, exclusive });
       };
@@ -3816,35 +3815,6 @@ export function openEngine(options: EngineOptions) {
       const list = profiles ?? loadProfiles(options.home);
       const sw = skillSwitches ?? readSwitches(options.home).switches;
       return allProfileClashes(options.home, list, sw);
-    },
-    switchClashes: (operations: ReadonlyArray<{ op: string; id?: string; enabled?: boolean }>): Clash[] => {
-      const planned = operations.flatMap((op) =>
-        op.op === "switch" && typeof op.id === "string" && op.id.startsWith("profile:") && typeof op.enabled === "boolean"
-          ? [{ name: op.id.slice("profile:".length), enabled: op.enabled }]
-          : [],
-      );
-      if (planned.length === 0) return [];
-      const profiles = loadProfiles(options.home);
-      const { switches: skillSwitches } = readSwitches(options.home);
-      const turningOn = new Set<string>();
-      const turningOff = new Set<string>();
-      for (const item of planned) {
-        if (item.enabled) {
-          turningOn.add(item.name);
-          turningOff.delete(item.name);
-        } else {
-          turningOff.add(item.name);
-          turningOn.delete(item.name);
-        }
-      }
-      if (turningOn.size > 0) {
-        const after = profiles.map((profile) => {
-          const next = planned.findLast((item) => item.name === profile.name);
-          return next ? { ...profile, on: next.enabled } : profile;
-        });
-        return clashes(options.home, after, skillSwitches).filter((clash) => clash.profiles.some((name) => turningOn.has(name)));
-      }
-      return clashes(options.home, profiles, skillSwitches).filter((clash) => clash.profiles.some((name) => turningOff.has(name)));
     },
     profileScope: (name: string) => profileScope(options.home, name, options.homes, options.allowRoots),
     markProfilePreviewed: (name: string, scope: string) => locked(() => markPreviewed(options.home, name, scope)),

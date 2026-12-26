@@ -16,7 +16,7 @@ import { antigravityHookGrouped, COMMANDS_RECORD, gateFrontMatter, installedAt, 
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
 import { discoverSkills, isGone, linksBefore } from "./skills.ts";
-import { isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, profileSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
+import { inventorySkills, isWholePackMember, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { GrokDedupeMode, HarnessId, Homes, PackRecord, Profile, QuarantineEntry, SkillSwitch } from "./types.ts";
 
@@ -2181,10 +2181,12 @@ export function buildProfileItems(
           skill.name === member.skillName && (!member.relativePath || skill.relativePath === member.relativePath));
       }),
     };
+    const skills = inventorySkills(profile, [...packs]);
+    if (!skills) continue;
     const slug = pluginSlug(profile.name);
     const seenSkills = new Set<string>();
 
-    for (const skill of profileSkills(profile, [...packs])) {
+    for (const skill of skills) {
       const key = path.resolve(skill.directory);
       if (seenSkills.has(key)) continue;
       seenSkills.add(key);

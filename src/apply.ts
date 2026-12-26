@@ -16,7 +16,7 @@ import { absentAgents, blockedSettingsAgents, isFolder, readersOfRoot, withPrese
 import { normalizePath, readGrokDisabled, type SettingsReader } from "./harness-state.ts";
 import { antigravityHookGrouped, byName, COMMANDS_RECORD, commandSkill, MANIFESTS, declareIn, eachEntry, filesSource, folderSource, SOURCE_LIMITS, gateFrontMatter, lostWith, packParts, PART_WORDS, readPayload, targetEntry, toolsAsList, unexpectedPayload, unreadMayBe, unreadMayHold, unsearchedFolders, type Inventory, type Payload, type Target, type TextFile } from "./plugin-parts.ts";
 import { discoverSkills, frontmatter, listSkillFiles, readSkillText, skillTextFile } from "./skills.ts";
-import { CommandStillRunning, PackdeckError, availableMembers, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
+import { CommandStillRunning, PackdeckError, availableMembers, inventorySkills, isSkillMember, isWholePackMember, loadPacks, loadProfiles, loadQuarantine, loadSettings, loadState, packageRunnersAllowed, presentSkills, readProfiles, readSwitches, loadSwitches, profileSkills, recordedName, removeTree, saveState, saveSwitches, scanInstalled, settingsRead, settingsText, skillPlace, type LeaveOut, type PackdeckSettings } from "./store.ts";
 import { claudeInstalls, forgetInstall, forgetInstalls, installsDone, rememberInstall } from "./agent-installs.ts";
 import { afterPluginCommit, changeForUndo, checkWriteRoute, ensurePluginDirectory, heldFile, heldFolder, isPluginTracked, keepWithWrite, leavePluginCopy, pluginExpectedDigest, pluginWriteActive, preparePluginCopy, refuseWaiting, replacePluginPath, writeDigest, writeNode } from "./plugin-writes.ts";
 import { ownFileText } from "./profile-previews.ts";
@@ -75,8 +75,7 @@ export interface ApplyOptions {
   runner?: CommandRunner;
 }
 
-export function clashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
-  const packs = loadPacks(home);
+export function clashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home), packs = loadPacks(home), includeOff = false): Clash[] {
   const packsById = new Map(packs.map((pack) => [pack.id, pack]));
   const given = givenHarnesses(packs, switches);
   const approvals = loadApprovals(home);
@@ -91,7 +90,8 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
     if (!entry.profiles.includes(profileName)) entry.profiles.push(profileName);
     map.set(key, entry);
   };
-  for (const profile of profiles.filter((item) => item.on)) {
+  for (const profile of profiles) {
+    if (!profile.on && !includeOff) continue;
     // The app reads this to open, so a skill whose folder is gone or closed must not throw here and hide every screen.
     // It still counts under its recorded name for as long as an agent would get it back: the profile holds it, and loads
     // it again when it is back.
@@ -99,7 +99,9 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
     const avail = availableMembers(kept, packs, true);
     const gone = kept.members.flatMap((member) =>
       isSkillMember(member) && member.skillName && !avail.members.includes(member) ? [{ packId: member.packId, name: member.skillName, relativePath: member.relativePath }] : []);
-    for (const skill of [...profileSkills(avail, packs), ...gone]) {
+    const skills = inventorySkills(avail, packs);
+    if (!skills) continue;
+    for (const skill of [...skills, ...gone]) {
       if (given(skill).length === 0) continue;
       const holders = names.get(skill.name) ?? [];
       if (!holders.includes(profile.name)) holders.push(profile.name);
@@ -213,7 +215,7 @@ export function clashes(home: string, profiles = loadProfiles(home), switches = 
 // Clashes across every profile as if all were on, so previews can project a switch's clashes before writing anything.
 export function allProfileClashes(home: string, profiles = loadProfiles(home), switches = loadSwitches(home)): Clash[] {
   if (profiles.length < 2) return [];
-  return clashes(home, profiles.map((profile) => (profile.on ? profile : { ...profile, on: true })), switches);
+  return clashes(home, profiles, switches, loadPacks(home), true);
 }
 
 function codexSkillSettings(options: ApplyOptions): string {

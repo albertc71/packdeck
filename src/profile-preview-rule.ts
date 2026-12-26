@@ -42,11 +42,9 @@ export function switchClashes<T extends ClashLike>(
     if (item.enabled) {
       on.add(item.name);
       turningOn.add(item.name);
-      turningOff.delete(item.name);
     } else {
       on.delete(item.name);
       turningOff.add(item.name);
-      turningOn.delete(item.name);
     }
   }
   if (turningOn.size > 0) {

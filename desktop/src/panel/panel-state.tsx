@@ -851,26 +851,7 @@ function usePanelState() {
     }
   }, [dedupe, getCatalog, profiles])
   const clashes = state.data?.clashes ?? []
-  const allClashes = React.useMemo<Clash[]>(() => {
-    if (state.data?.allClashes !== undefined) return state.data.allClashes
-    // Older saved libraries or minimal snapshots omit allClashes; derive skill overlaps so turning on a clashing profile still previews.
-    const names = new Map<string, string[]>()
-    for (const profile of profiles) {
-      for (const skill of memberSkills(profile)) {
-        const holders = names.get(skill.name) ?? []
-        if (!holders.includes(profile.name)) holders.push(profile.name)
-        names.set(skill.name, holders)
-      }
-    }
-    for (const clash of clashes) {
-      if (clash.kind && clash.kind !== "skill") continue
-      const holders = names.get(clash.name) ?? []
-      for (const name of clash.profiles) if (!holders.includes(name)) holders.push(name)
-      names.set(clash.name, holders)
-    }
-    const derived: Clash[] = [...names.entries()].filter(([, holders]) => holders.length > 1).map(([name, holders]) => ({ name, profiles: holders }))
-    return [...clashes.filter((clash) => clash.kind && clash.kind !== "skill"), ...derived]
-  }, [state.data?.allClashes, profiles, packMap, clashes])
+  const allClashes = state.data?.allClashes ?? []
 
   const needsProfilePreview = (name: string, profile: Profile | undefined, exclusive = false, previewClashes = clashes) =>
     needsPreview({ confirmed: hasConfirmedProfileScope(name, profile), profile, clashes: previewClashes, parts, partsUnknown: Boolean(partsError), singleSkillSwitch: state.data?.singleSkillSwitch, exclusive })

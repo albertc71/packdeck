@@ -158,7 +158,7 @@ test('turning on a clashing off profile opens the preview and names the clash be
   const beforeFirst = readState();
   profileSwitch(doc, 'Review').click();
   await until('first clashing preview is ready', () => confirmButton(doc)?.disabled === false);
-  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\. Agents use only one\./);
+  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\./);
   assert.deepEqual(readState(), beforeFirst, 'first clashing preview writes nothing before Turn on');
   button('Cancel').click();
   await until('dialog closes after Cancel', () => !doc.querySelector('[role="dialog"]'));
@@ -184,7 +184,7 @@ test('turning on a clashing off profile opens the preview and names the clash be
   profileSwitch(doc, 'Review').click();
   await until('repeat clashing preview opens', () => confirmButton(doc)?.disabled === false);
   assert.match(doc.querySelector('[role="dialog"] h2')?.textContent ?? '', /Turn on Review\?/);
-  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\. Agents use only one\./);
+  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\./);
   assert.deepEqual(readState(), beforeRepeat, 'repeat clashing preview writes nothing before Turn on');
 
   // Cancel writes nothing and keeps Review off.
@@ -196,7 +196,7 @@ test('turning on a clashing off profile opens the preview and names the clash be
   // Confirming turns Review on and Home shows the clash.
   profileSwitch(doc, 'Review').click();
   await until('repeat clashing preview opens again', () => confirmButton(doc)?.disabled === false);
-  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\. Agents use only one\./);
+  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\./);
   await confirmProfileImpact(doc, until);
   assert.equal(requests['packdeck.snapshot']().profiles.find(p => p.name === 'Review')?.on, true);
   await waitForDom(doc, 'Home shows clash after confirm', () => doc.querySelector('[data-need="clash"]'));
@@ -217,7 +217,7 @@ test('turning on a clashing off profile opens the preview and names the clash be
   await waitForDom(doc, 'Undo button appears', () => doc.querySelector('[data-focus-key="undo"]'));
   doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
   await until('Undo restoring clashing Daily + Review opens preview', () => confirmButton(doc)?.disabled === false);
-  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /tdd\. Agents use only one\./);
+  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /tdd\./);
   assert.deepEqual(readState(), beforeUndo, 'Undo clash preview writes nothing before confirm');
   button('Cancel').click();
   await until('Undo dialog closes', () => !doc.querySelector('[role="dialog"]'));
@@ -232,32 +232,4 @@ test('turning on a clashing off profile opens the preview and names the clash be
   await waitForDom(doc, 'Undo button for exclusive Review', () => doc.querySelector('[data-focus-key="undo"]'));
   doc.querySelector<HTMLButtonElement>('[data-focus-key="undo"]')!.click();
   await until('Undo back to Daily alone finishes quietly', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Daily')?.on === true && !doc.querySelector('[role="dialog"]'));
-});
-
-// Intent: snapshots without allClashes (e.g. from an older saved library) still preview and name skill clashes before writing.
-test('clashing repeat switch still previews when snapshot omits allClashes', async t => {
-  const { requests, doc, until, refresh } = await setup(t, (name, result) => {
-    if (name === 'packdeck.snapshot' && result && typeof result === 'object' && 'allClashes' in result) {
-      const { allClashes: _, ...withoutAll } = result;
-      return withoutAll;
-    }
-    return result;
-  });
-  requests['packdeck.profile.create']({ name: 'Daily' });
-  requests['packdeck.profile.add']({ name: 'Daily', pack: 'matt' });
-  requests['packdeck.profile.create']({ name: 'Review' });
-  requests['packdeck.profile.add']({ name: 'Review', pack: 'pstack', skill: 'tdd' });
-  refresh();
-  await until('profiles ready', () => doc.querySelector('[data-focus-key="profile-switch:Review"]') && doc.querySelector('#app[aria-busy=false]'));
-
-  profileSwitch(doc, 'Review').click();
-  await confirmProfileImpact(doc, until);
-  profileSwitch(doc, 'Review').click();
-  await until('Review off', () => doc.querySelector('#app[aria-busy=false]') && requests['packdeck.snapshot']().profiles.find(p => p.name === 'Review')?.on === false);
-  profileSwitch(doc, 'Daily').click();
-  await confirmProfileImpact(doc, until);
-
-  profileSwitch(doc, 'Review').click();
-  await until('fallback clashing preview opens', () => confirmButton(doc)?.disabled === false);
-  assert.match(doc.querySelector('[role="dialog"]')?.textContent ?? '', /Daily also has tdd\. Agents use only one\./);
 });

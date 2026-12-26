@@ -6694,7 +6694,7 @@ journey("turning on a clashing profile opens the preview and names the clash bef
   const preview = page.getByTestId("switch-preview");
   await preview.waitFor();
   await preview.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
-  assert.match(await preview.innerText(), /Daily also has tdd\. Agents use only one\./);
+  assert.match(await preview.innerText(), /Daily also has tdd\./);
   assert.deepEqual(watched(), beforeFirst, "first clashing preview writes nothing before Turn on");
   await preview.getByRole("button", { name: "Cancel", exact: true }).click();
   await preview.waitFor({ state: "detached" });
@@ -6718,7 +6718,7 @@ journey("turning on a clashing profile opens the preview and names the clash bef
   await preview.waitFor();
   await preview.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
   assert.match(await preview.innerText(), /Turn on Review\?/);
-  assert.match(await preview.innerText(), /Daily also has tdd\. Agents use only one\./);
+  assert.match(await preview.innerText(), /Daily also has tdd\./);
   assert.deepEqual(watched(), beforeRepeat, "repeat clashing preview writes nothing before Turn on");
   await settled(page);
   await shot(page, "clashing-repeat-switch-preview");
@@ -6732,7 +6732,7 @@ journey("turning on a clashing profile opens the preview and names the clash bef
   await profileSwitch(page, "Review").click();
   await preview.waitFor();
   await preview.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
-  assert.match(await preview.innerText(), /Daily also has tdd\. Agents use only one\./);
+  assert.match(await preview.innerText(), /Daily also has tdd\./);
   await preview.locator('[data-focus-key="confirm-switch"]').click();
   await preview.waitFor({ state: "detached" });
   await idle(page);
@@ -6751,7 +6751,7 @@ journey("turning on a clashing profile opens the preview and names the clash bef
   await page.locator('[data-focus-key="undo"]').click();
   await preview.waitFor();
   await preview.locator('[data-focus-key="confirm-switch"]:not([disabled])').waitFor();
-  assert.match(await preview.innerText(), /tdd\. Agents use only one\./);
+  assert.match(await preview.innerText(), /tdd\./);
   assert.deepEqual(watched(), beforeUndo, "Undo clash preview writes nothing before confirm");
   await preview.getByRole("button", { name: "Cancel", exact: true }).click();
   await preview.waitFor({ state: "detached" });

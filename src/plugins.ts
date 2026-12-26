@@ -22,7 +22,8 @@ import { atomicWrite } from "./transaction.ts";
 import type { ProfileOutcome } from "./apply.ts";
 import { boundDigest, type Bound, type ShownChecks } from "./shown-checks.ts";
 import { CREW_ID, CREW_LABEL, CREW_DETAIL } from "./crew-reader-contract.ts";
-import type { Homes, QuarantineEntry, ApplyReport, PackRecord, Profile, ProfileMember, SkillRecord, SkillRoot, StateFile } from "./types.ts";
+import { switchClashes } from "./profile-preview-rule.ts";
+import type { Homes, QuarantineEntry, ApplyReport, Clash, PackRecord, Profile, ProfileMember, SkillRecord, SkillRoot, StateFile } from "./types.ts";
 
 // One list of everything Packdeck is made of, kept in plugins.json. Built-in parts register from the tables below
 // every time the list is read, so a part this version adds appears with its default and a part the file names that this
@@ -333,6 +334,7 @@ export interface Library {
   draft(id: string): DraftView | string;
   checkProfileSettings(homes: Homes, profiles: Profile[], packs: PackRecord[], previousProfiles?: Profile[]): { files: Array<{ path: string; agentSettings?: "codex" | "antigravity" }>; grokCopies: string[] };
   profileOutcome(homes: Homes, profiles: Profile[], packs: PackRecord[]): ProfileOutcome;
+  profileClashes(profiles: Profile[], packs: PackRecord[]): Clash[];
   checkQuarantine(packId: string, only?: string[]): { destination: string; stamp: string; nestedIn?: string[] }[];
   packStamp(packId: string, removed: boolean): string;
 }
@@ -362,6 +364,7 @@ export interface Checked {
   dependents: Array<{ id: string; heldBy: string[] }>;
   // What Undo will not give back.
   note?: string;
+  clashes?: Clash[];
   // True when the set changes what an agent reads: it switches a profile or changes the members of one that is on.
   touchesSettings: boolean;
   destinations: Array<{ n: number; agents: string[]; files: string[] }>;
@@ -486,6 +489,7 @@ function inspectChangeSet(
   const affectedProfiles = new Set<string>();
   const affectedPacks = new Set<string>();
   const withdrawals: Array<{ pack: string; parts: string[] }> = [];
+  let previewClashes: Map<string, Clash> | undefined;
   let touchesSettings = false;
   // What the last settings write makes every plugin from. A later step that changes a profile that is off, or removes a pack
   // or an agent, writes none, so its change is not in them.
@@ -730,6 +734,15 @@ function inspectChangeSet(
           if (trouble) return refuse(n, `${id} cannot be switched on: ${trouble}`);
           profile.on = op.enabled;
           settings(n, op);
+          if (op.enabled && refusals.length === 0) {
+            // Apply writes the steps in order; a later step can end a clash introduced by this one.
+            const profiles = [...world.profiles.values()];
+            const active = library.profileClashes(profiles, packs);
+            previewClashes ??= new Map();
+            for (const clash of switchClashes(profiles, [{ name, enabled: true }], active, [])) {
+              previewClashes.set(JSON.stringify(clash), clash);
+            }
+          }
         }
         return step(`Switch ${id} ${op.enabled ? "on" : "off"}`);
       }
@@ -782,11 +795,12 @@ function inspectChangeSet(
   // Only kept names this set itself frees, among the profiles bound above: a switch writes no kept names.
   const kept = library.heldNames.filter((entry) => !heldNames.includes(entry) && profiles.some((profile) => profile.name === entry.profile));
   const outcome = refusals.length || !written ? undefined : library.profileOutcome(written.homes, written.profiles, written.packs);
+  const clashes = previewClashes ? [...previewClashes.values()] : undefined;
   const bound: Bound = {
     operations: set.operations, title: set.title ?? "", steps: steps.map((step) => step.text), touchesSettings, destinations, agents: steps.flatMap((step) => step.agent ? [step.agent] : []),
-    withdrawals, drafts: [...drafts].map(([id, stamp]) => ({ id, stamp })), restores: [...restores.values()], profiles, packs, kept, outcome,
+    withdrawals, drafts: [...drafts].map(([id, stamp]) => ({ id, stamp })), restores: [...restores.values()], profiles, packs, kept, outcome, clashes: clashes ?? [],
   };
-  return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, digest: boundDigest(bound), bound, ...(note ? { note } : {}) };
+  return { ok: refusals.length === 0, steps, refusals, dependents, touchesSettings, destinations, ...(clashes ? { clashes } : {}), digest: boundDigest(bound), bound, ...(note ? { note } : {}) };
 }
 
 // Which placeholders sit inside a data block and which outside, or null when the block marks do not pair up.

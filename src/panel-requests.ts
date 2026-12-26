@@ -20,6 +20,16 @@ import type { HarnessId, PermissionAsk, ProfileMemberKind, UnopenedFolder } from
 
 type Engine = ReturnType<typeof engineFromEnv>;
 
+// The profile dialog draws the individual clashes itself. The three change-set previews share the check's note.
+function withClashNote(checked: ReturnType<Engine["plugins"]["check"]>) {
+  if (!checked.clashes?.length) return checked;
+  const warnings = checked.clashes.map(({ name, profiles }) => {
+    const holders = `${profiles.slice(0, -1).join(", ")} and ${profiles.at(-1)}`;
+    return `${holders} ${profiles.length === 2 ? "both" : "all"} have ${name}.`;
+  });
+  return { ...checked, note: [checked.note, ...warnings].filter(Boolean).join("\n") };
+}
+
 function withSkillDetails<T extends { text?: string }>(result: T, file?: string) {
   return file && /(?:^|\/)SKILL\.md$/.test(file) && result.text !== undefined
     ? { ...result, skillDetails: skillDetails(result.text, file) }
@@ -401,15 +411,10 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
       try {
         const prepared = await engine.plugins.prepare(set);
         const checked = engine.plugins.check(prepared);
-        let previewClashes: ReturnType<typeof engine.switchClashes> | undefined;
-        if (profile !== undefined) {
-          try { previewClashes = engine.switchClashes(prepared.operations); } catch { /* snapshot clashes still cover the preview */ }
-        }
         return {
-          ...checked,
+          ...(profile === undefined ? withClashNote(checked) : checked),
           prepared,
           ...(scope === undefined ? {} : { scope }),
-          ...(previewClashes === undefined ? {} : { clashes: previewClashes }),
         };
       } catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
     },
@@ -421,7 +426,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     // Sets a coding agent staged with packdeck plugins stage. Only this Apply, the person's in the app, applies one.
     "packdeck.plugins.staged": () => engine.stagedSets.list(),
     "packdeck.plugins.staged.check": ({ id }: { id: string }) => {
-      try { return engine.stagedSets.check({ id }); }
+      try { return withClashNote(engine.stagedSets.check({ id })); }
       catch (error) { return { ok: false, steps: [], refusals: [{ n: 0, text: failure(error) }], dependents: [], touchesSettings: false, digest: "" }; }
     },
     "packdeck.plugins.staged.decide": ({ id, decision, digest }: { id: string; decision: "apply" | "discard"; digest?: string }) => engine.stagedSets.decide({ id, decision, digest, person: true }),
@@ -746,7 +751,7 @@ export function createPanelRequests(engine = engineFromEnv(), options: { program
     "packdeck.plan.send": async ({ agent, request, model, send, ...input }: { conversation?: string | null; text: string; agent: string; request: string; model?: string; send?: string }) =>
       checkAskPreview(() => tracked("packdeck.plan.send", { agent }, (signal) => engine.changePlanSend({ ...planInput(input), agent, sha256: request, model, signal, onStage: (stage) => { if (send !== undefined) stages.set(send, stage); } }), send))
         .finally(() => { if (send !== undefined) stages.delete(send); }),
-    "packdeck.plan.check": (input: { conversation: string; message: number }) => engine.changePlanCheck(input),
+    "packdeck.plan.check": async (input: { conversation: string; message: number }) => withClashNote(await engine.changePlanCheck(input)),
     "packdeck.plan.decide": (input: { conversation: string; message: number; decision: "apply" | "discard"; digest?: string }) => engine.changePlanDecide(input),
     "packdeck.plan.undo": (input: { conversation: string; message: number }) => engine.changePlanUndo(input),
     "packdeck.organize.apply": ({ picks, request, page, snapshot }: { picks: Array<{ key: string; add: string[] }>; request: string; page?: number; snapshot: string }) => engine.organizerApply(picks, request, page ?? 0, needSnapshot(snapshot)),

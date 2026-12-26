@@ -143,6 +143,62 @@ test("a change made while the preview is open is not confirmed with it", async (
   assert.deepEqual(api["packdeck.profile.switchPreviewed"]({ name: "Daily", enabled: true }), { switched: false });
 });
 
+// A scan can make an installed skill ambiguous. Reading other profiles must still work without guessing which copy to enable.
+test("an ambiguous skill in an off profile leaves the snapshot and other clash previews available", async (t) => {
+  const root = scratchFolder(t, "packdeck-ambiguous-preview-");
+  const homes = defaultHomes(root);
+  const api = createPanelRequests(openEngine({ home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false }));
+  const install = (pack: string) => fs.cpSync(path.join(fixtures, pack, "skills", "tdd"), path.join(homes.claude, "skills", pack), { recursive: true });
+  install("matt");
+  api["packdeck.scan"]();
+  make({ api, name: "Unresolved", pack: "installed:claude" });
+  for (const [name, pack] of [["Daily", "matt"], ["Review", "pstack"]]) {
+    api["packdeck.add"]({ source: path.join(fixtures, pack), folders: [] });
+    make({ api, name, pack });
+  }
+  api["packdeck.profile.switch"]({ name: "Daily", enabled: true });
+  install("pstack");
+  api["packdeck.scan"]();
+  const snapshot = api["packdeck.snapshot"]();
+  assert.deepEqual(snapshot.profiles.map(({ name }) => name).sort(), ["Daily", "Review", "Unresolved"]);
+  assert.deepEqual(snapshot.clashes, []);
+  assert.deepEqual(snapshot.allClashes, [{ name: "tdd", profiles: ["Daily", "Review"] }]);
+  const refused = await api["packdeck.plugins.check"]({ set: { operations: [{ op: "switch", id: "profile:Unresolved", enabled: true }] } });
+  assert.equal(refused.ok, false);
+  assert.match(refused.refusals[0].text, /name the folder/);
+});
+
+// A profile can also be switched on by a change set. Each preview must name the clash before the person presses Apply.
+test("Plugins, Ask and staged previews name a clash from a profile switch before Apply", async (t) => {
+  const root = scratchFolder(t, "packdeck-change-preview-");
+  const homes = defaultHomes(root);
+  fs.mkdirSync(homes.claude);
+  const engine = openEngine({ home: homes.packdeck, homes, accountsHome: path.join(root, "accounts"), allowRoots: [root], registerWithCli: false });
+  const api = createPanelRequests(engine);
+  for (const pack of ["matt", "pstack"]) api["packdeck.add"]({ source: path.join(fixtures, pack), folders: [] });
+  make({ api, name: "Daily", pack: "matt" });
+  engine.on("Daily");
+  const set = { title: "Turn on Review", operations: [
+    { op: "add", id: "profile:Review" },
+    { op: "add-member", profile: "profile:Review", pack: "pack:pstack", skill: "tdd" },
+    { op: "switch", id: "profile:Review", enabled: true },
+  ] };
+  const staged = await engine.stagedSets.stage({ name: "review.json", text: JSON.stringify(set) });
+  const input = { conversation: null, text: "Make a Review profile for tdd and turn it on" };
+  const shown = await engine.changePlanRequest(input);
+  const kept = await engine.changePlanReply({ ...input, sha256: shown.sha256, reply: JSON.stringify({ answer: "Review can run alongside Daily.", changeSet: set }) });
+  const before = files(homes.packdeck, homes.claude);
+  for (const check of [
+    await api["packdeck.plugins.check"]({ set }),
+    await api["packdeck.plan.check"]({ conversation: kept.id, message: 1 }),
+    api["packdeck.plugins.staged.check"]({ id: staged.id }),
+  ]) {
+    assert.equal(check.ok, true);
+    assert.match(check.note ?? "", /Daily and Review both have tdd/);
+  }
+  assert.deepEqual(files(homes.packdeck, homes.claude), before);
+});
+
 test("a confirmed profile whose skill clashes with another profile's previews, unless the press turns that other one off", async (t) => {
   const { api, home, agents } = library(t);
   for (const world of [{ api, name: "Daily", pack: "matt" }, { api, name: "Other", pack: "mattb" }]) {
