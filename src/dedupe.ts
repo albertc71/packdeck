@@ -637,14 +637,24 @@ function posixWrittenWords(target: string): string {
   return JSON.stringify([normalizeProgramPath(first), ...rest]);
 }
 
-// The links of a program's folder are followed, since /bin and /usr/bin are one folder on many systems, but not the
-// program's own link, since one file can be many programs told apart by the name that starts it. Windows paths are only
-// respelled: looking up a share that is away can take minutes there. Windows ignores letter case, and installedAt ends a
-// bare name as PATHEXT does, echo.EXE, where a person writes echo.exe.
+// One file can be many programs told apart by the name that starts it. On POSIX only the folder's links are followed,
+// since /bin and /usr/bin are one folder on many systems.
 function normalizeProgramPath(token: string): string {
   const resolved = !token.includes("/") && !token.includes("\\") ? installedAt(token) : null;
   const program = resolved ?? token;
-  if (process.platform === "win32") return program.replaceAll("\\", "/").toLowerCase();
+  if (process.platform === "win32") {
+    const spelled = program.replaceAll("\\", "/");
+    // Looking up an unavailable share can take minutes. For a local file use the disk's spelling, not PATHEXT's
+    // echo.EXE or a blanket case fold: even on NTFS two different files can have names that lowercase alike.
+    if (!path.isAbsolute(program) || spelled.startsWith("//")) return spelled;
+    try {
+      if (!fs.lstatSync(program).isFile()) return spelled;
+      const disk = fs.realpathSync.native(program).replaceAll("\\", "/");
+      return disk.toLowerCase() === spelled.toLowerCase() ? disk : spelled;
+    } catch {
+      return spelled;
+    }
+  }
   if (!path.isAbsolute(program)) return program;
   try {
     return path.join(resolveLinks(path.dirname(program)), path.basename(program));
