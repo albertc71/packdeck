@@ -11,6 +11,7 @@ import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { hubTabShown, unreadPackFilesForTab, unreadPackTitle } from "../desktop/src/panel/hub-shared.ts";
 import type { HubTab } from "../desktop/src/panel/panel-state.tsx";
+import { LIMITS } from "../src/checks.ts";
 import { openEngine } from "../src/engine.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, packFilesRoot } from "../src/paths.ts";
@@ -556,6 +557,16 @@ test("other pack shapes, closed folders, custom subagent names, broken JSON and 
     } finally {
       reopenReview();
     }
+    // Under a closed manifest that file is still known to be the one picked, so its closed sibling is not named beside it.
+    const reopen = [".claude-plugin/plugin.json", "agents/review.md", "agents/tester.md"].map((file) => denyRead(at(file)));
+    try {
+      assert.deepEqual(
+        unreadRows(engine.parts("Reviewer") as PartsRow[]).map((r) => r.file),
+        [".claude-plugin/plugin.json", "agents/review.md"],
+      );
+    } finally {
+      for (const allow of reopen) allow();
+    }
   }
 
   // Closed commands/ and agents/ folders, and a skill-less pack with closed .claude-plugin folder.
@@ -626,11 +637,13 @@ test("other pack shapes, closed folders, custom subagent names, broken JSON and 
   }
 });
 
-// Bounded check of the same rule for what Packdeck leaves unread because it is a link: whichever of a pack's command file or
-// commands folder, subagent file or agents folder, and manifest folder are links, the Commands and Subagents lists, the
-// app's tabs and the parts list name each one that takes a part away, and a profile names only what its own picked part may
-// need. All 3 x 3 x 2 = 18 states are tried, or the 8 without linked files where this computer cannot make those.
-test("bounded check: whichever of a pack's command files, subagent files, their folders and its manifest are links, the lists, app tabs and parts name each that takes a part away", (t) => {
+// Bounded check of the same rule for what Packdeck leaves unread because it is a link or, as docs/plugin-parts.md says of a
+// command or subagent file, "larger than 5 MB": whichever of a pack's command file or commands folder, subagent file or
+// agents folder, and manifest folder are links, and whichever of the two files are too large, the Commands and Subagents
+// lists, the app's tabs and the parts list name each one that takes a part away, and a profile names only what its own
+// picked part may need. All 4 x 4 x 2 = 32 states are tried, or the 18 without linked files where this computer cannot make
+// those.
+test("bounded check: whichever of a pack's command files, subagent files, their folders and its manifest are links, and whichever of those files are over 5 MB, the lists, app tabs and parts name each that takes a part away", (t) => {
   const { root, engine, pack, at, snapshot } = setupLibrary(t, EVERY_PART);
   for (const [profile, kind, memberName] of [["One command", "command", "deploy"], ["One agent", "agent", "tester"], ["One hook", "hook", "hook on PreToolUse matching Bash"]] as const) {
     engine.createProfile(profile);
@@ -639,18 +652,19 @@ test("bounded check: whichever of a pack's command files, subagent files, their 
   const outside = path.join(root, "outside");
   fs.mkdirSync(outside);
   const LINKED = "it is a link, which Packdeck does not follow";
+  const TOO_LARGE = "it is larger than 5 MB";
   const manifest = ".claude-plugin/plugin.json";
   const manifestRow = (words: string) => ({
     kind: "unread", packId: "team-pack", file: manifest,
     reason: `any ${words} that need ${manifest} cannot be shown; Packdeck could not read ${manifest} (its folder .claude-plugin is a link, which Packdeck does not follow)`,
   });
-  const fileRow = (word: string, file: string) => ({ kind: "unread", packId: "team-pack", file, reason: `the ${word} ${path.posix.basename(file)} cannot be shown; Packdeck could not read ${file} (${LINKED})` });
+  const fileRow = (word: string, file: string, why = LINKED) => ({ kind: "unread", packId: "team-pack", file, reason: `the ${word} ${path.posix.basename(file)} cannot be shown; Packdeck could not read ${file} (${why})` });
   const folderRow = (words: string, folder: string) => ({ kind: "unsearched", packId: "team-pack", folder, reason: `any ${words} in ${folder} cannot be shown; Packdeck could not read ${folder} (${LINKED})` });
   const lists = [
-    { kind: "command", tab: "commands", file: "commands/deploy.md", folder: "commands", profile: "One command", rows: { file: fileRow("command", "commands/deploy.md"), folder: folderRow("commands", "commands") }, manifestRow: manifestRow("commands") },
-    { kind: "agent", tab: "agents", file: "agents/tester.md", folder: "agents", profile: "One agent", rows: { file: fileRow("subagent", "agents/tester.md"), folder: folderRow("subagents", "agents") }, manifestRow: manifestRow("subagents") },
+    { kind: "command", tab: "commands", file: "commands/deploy.md", folder: "commands", profile: "One command", rows: { file: fileRow("command", "commands/deploy.md"), large: fileRow("command", "commands/deploy.md", TOO_LARGE), folder: folderRow("commands", "commands") }, manifestRow: manifestRow("commands") },
+    { kind: "agent", tab: "agents", file: "agents/tester.md", folder: "agents", profile: "One agent", rows: { file: fileRow("subagent", "agents/tester.md"), large: fileRow("subagent", "agents/tester.md", TOO_LARGE), folder: folderRow("subagents", "agents") }, manifestRow: manifestRow("subagents") },
   ] as const;
-  const modes = canLinkFiles(t, outside) ? (["plain", "file", "folder"] as const) : (["plain", "folder"] as const);
+  const modes = canLinkFiles(t, outside) ? (["plain", "large", "file", "folder"] as const) : (["plain", "large", "folder"] as const);
   const byPlace = (rows: PartsRow[]) => rows.toSorted((a, b) => (a.file ?? a.folder ?? "").localeCompare(b.file ?? b.folder ?? ""));
 
   let tried = 0;
@@ -658,18 +672,20 @@ test("bounded check: whichever of a pack's command files, subagent files, their 
     const label = `command ${commandMode}, subagent ${agentMode}, manifest ${manifestLinked ? "linked" : "plain"}`;
     const modeOf = { command: commandMode, agent: agentMode };
     const linked = [
-      ...lists.flatMap(({ kind, file, folder }) => (modeOf[kind] === "plain" ? [] : [modeOf[kind] === "file" ? file : folder])),
+      ...lists.flatMap(({ kind, file, folder }) => (modeOf[kind] === "file" ? [file] : modeOf[kind] === "folder" ? [folder] : [])),
       ...(manifestLinked ? [".claude-plugin"] : []),
     ];
+    const large = lists.filter(({ kind }) => modeOf[kind] === "large").map(({ file }) => file);
     const moved = linked.map((place) => ({ place: at(place), to: linkOutside(at(place), outside) }));
     try {
+      for (const file of large) fs.truncateSync(at(file), LIMITS.fileBytes + 1);
       const own = lists.flatMap(({ kind, rows }) => { const mode = modeOf[kind]; return mode === "plain" ? [] : [{ kind, row: rows[mode] }]; });
       assert.deepEqual(unreadRows(engine.parts() as PartsRow[]), byPlace([...(manifestLinked ? [manifestRow(EVERY_KIND)] : []), ...own.map(({ row }) => row)]), `parts, ${label}`);
       const { unreadPackFiles } = snapshot();
       for (const { kind, tab, file, folder, profile, manifestRow: needing } of lists) {
         const rows = [...(manifestLinked ? [needing] : []), ...own.filter((item) => item.kind === kind).map(({ row }) => row)];
         assert.deepEqual(unreadRows(engine.parts(profile) as PartsRow[]), byPlace(rows), `${profile}, ${label}`);
-        const named = [...(manifestLinked ? [manifest] : []), ...(modeOf[kind] === "plain" ? [] : [modeOf[kind] === "file" ? file : folder])].sort();
+        const named = [...(manifestLinked ? [manifest] : []), ...(modeOf[kind] === "plain" ? [] : [modeOf[kind] === "folder" ? folder : file])].sort();
         const shown = engine[kind === "command" ? "commands" : "agents"]().length;
         assert.equal(shown, named.length === 0 ? 1 : 0, `${kind} count, ${label}`);
         assert.deepEqual(engine.unreadPackFiles({ kind }).map((item) => item.file), named, `${kind} list, ${label}`);
@@ -684,9 +700,10 @@ test("bounded check: whichever of a pack's command files, subagent files, their 
         fs.rmSync(place);
         fs.renameSync(to, place);
       }
+      for (const file of large) fs.writeFileSync(at(file), EVERY_PART[file]);
     }
   }
-  assert.equal(tried, modes.length ** 2 * 2);
+  assert.equal(tried, modes.length === 4 ? 32 : 18);
   assert.deepEqual(snapshot().unreadPackFiles, []);
 });
 
