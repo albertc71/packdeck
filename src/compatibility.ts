@@ -2,7 +2,7 @@ import { agentName } from "./harness-registry.ts";
 import type { AgentId } from "./types.ts";
 
 // Bump when a rule below changes, so a stored draft says which rules it was judged by.
-export const COMPATIBILITY_VERSION = 6;
+export const COMPATIBILITY_VERSION = 7;
 
 export type PartKind = "skills" | "commands" | "agents" | "hooks" | "mcpServers" | "lspServers";
 export type Support = "loads" | "as-skill" | "desktop-only" | "unconfirmed" | "no";
@@ -19,11 +19,12 @@ export const AGENTS: { id: AgentId; label: string; manifest: string }[] = [
   { id: "claude", label: "Claude Code", manifest: "Reads .claude-plugin/plugin.json." },
   { id: "codex", label: "Codex", manifest: "Reads .codex-plugin/plugin.json before a root plugin.json." },
   { id: "antigravity", label: "Antigravity", manifest: "Reads a root plugin.json, agents/, hooks.json and mcp_config.json." },
-  { id: "grok", label: agentName("grok"), manifest: "Loads the Claude Code plugin Packdeck publishes to its plugins folder; its own manifest path is unconfirmed." },
+  { id: "grok", label: agentName("grok"), manifest: "Uses the first manifest it finds: root plugin.json, then .grok-plugin/plugin.json, then .claude-plugin/plugin.json. Loads the Claude Code-compatible plugin Packdeck publishes to Grok Build's plugins folder." },
 ];
 
 // Sources: Agent Skills specification and each agent's plugin documentation, read 2026-12-04; Antigravity's rows
 // and Codex's manifest order as agy plugin validate 1.5 and codex 0.174 read a plugin.
+// Grok Build's manifest order follows MANIFEST_PATHS in xai-grok-agent/src/plugins/manifest.rs (xai-org/grok-build).
 // "unconfirmed" marks what the documentation does not settle; it is never treated as loading.
 export const RULES: Record<AgentId, Record<PartKind, Rule>> = {
   claude: {
