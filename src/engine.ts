@@ -31,7 +31,7 @@ import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
 import { closedAgentFolders, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
-import { configHarnessesForRoot, defaultHomes, entityAllowRoots, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
+import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
 import { agentRegistry, prepareLogos } from "./agent-plugins.ts";
 import { reloadLine } from "./harness-registry.ts";
@@ -4007,16 +4007,16 @@ export function triggerTestFromEnv(request: string, opts: { agent?: string; expe
 }
 
 // worker is where approved code runs; the default is the one npm run build:runner makes in this checkout.
-export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions, worker = packagedWorker(path.resolve(import.meta.dirname, "../desktop/dist-runner"))) {
-  commandLimit(env);
-  const baseHomes = homesFromEnv(env);
+export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: NetworkOptions, worker = packagedWorker(path.resolve(import.meta.dirname, "../desktop/dist-runner")), platform: NodeJS.Platform = process.platform) {
+  commandLimit(env, platform);
+  const baseHomes = homesFromEnv(env, undefined, platform);
   let settings: ReturnType<typeof loadSettings>;
   try {
     settings = loadSettings(baseHomes.packdeck);
   } catch {
-    return settingsUnread(env, baseHomes.packdeck, network, worker);
+    return settingsUnread(env, baseHomes.packdeck, network, worker, platform);
   }
-  return openEngine(envOptions(env, baseHomes, settings, network, worker));
+  return openEngine(envOptions(env, baseHomes, settings, network, worker, platform));
 }
 
 // The engine options the environment and the settings give. settingsRoots keeps the homes before the settings' own
@@ -4024,10 +4024,11 @@ export function engineFromEnv(env: NodeJS.ProcessEnv = process.env, network?: Ne
 export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: PackdeckSettings, network: NetworkOptions | undefined, worker: () => Promise<Invoke>, platform: NodeJS.Platform = process.platform): EngineOptions {
   const allowRootsOf = (homes: Homes) => [...new Set([...entityAllowRoots(homes), ...homes.skillRoots.map((root) => root.path)])];
   const homes = withCustomSkillRoots(baseHomes, settings.customSkillRoots ?? []);
+  const registerWithCli = envValue(env, "PACKDECK_REGISTER_CLI", platform) !== "0";
   return {
     home: homes.packdeck,
     crewEnv: env,
-    accountsHome: accountsHomeFromEnv(env),
+    accountsHome: accountsHomeFromEnv(env, platform),
     // The same Claude home Packdeck's claude plugin commands use: the person's own, or PACKDECK_CLAUDE_HOME's.
     claude: installedClaude(env, envValue(env, "PACKDECK_CLAUDE_HOME", platform) ? path.resolve(homes.claude) : undefined),
     agy: () => findAgy(env),
@@ -4037,8 +4038,8 @@ export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: P
       const now = withCustomSkillRoots(baseHomes, current.customSkillRoots ?? []);
       return { homes: now, allowRoots: allowRootsOf(now) };
     },
-    registerWithCli: env.PACKDECK_REGISTER_CLI !== "0",
-    runner: env.PACKDECK_REGISTER_CLI === "0" ? undefined : commandRunner(env, homes, platform),
+    registerWithCli,
+    runner: registerWithCli ? commandRunner(env, homes, platform) : undefined,
     ...(network ? { network } : {}),
     worker,
   };
@@ -4052,15 +4053,15 @@ export function envOptions(env: NodeJS.ProcessEnv, baseHomes: Homes, settings: P
 // Packdeck opened that way is kept: work it started, such as an import and its thread notes, Cancel and the quit's
 // stop, goes on with it even if the file becomes unreadable again, as it does in a worker that opened as usual,
 // whose own steps read the settings when they need them.
-function settingsUnread(env: NodeJS.ProcessEnv, home: string, network: NetworkOptions | undefined, worker: () => Promise<Invoke>): ReturnType<typeof openEngine> {
+function settingsUnread(env: NodeJS.ProcessEnv, home: string, network: NetworkOptions | undefined, worker: () => Promise<Invoke>, platform: NodeJS.Platform = process.platform): ReturnType<typeof openEngine> {
   let engine: ReturnType<typeof openEngine> | undefined;
   const opened = () => {
     if (engine) return engine;
     const settings = loadSettings(home);
-    return (engine = openEngine(envOptions(env, homesFromEnv(env), settings, network, worker)));
+    return (engine = openEngine(envOptions(env, homesFromEnv(env, undefined, platform), settings, network, worker, platform)));
   };
   // Opened with no skill folders of the settings' own: Restore takes the ones it may write from its own read.
-  const restore = (includeReloads = false) => (engine ?? openEngine(envOptions(env, homesFromEnv(env), { singleSkillSwitch: "off" }, network, worker))).restore(includeReloads);
+  const restore = (includeReloads = false) => (engine ?? openEngine(envOptions(env, homesFromEnv(env, undefined, platform), { singleSkillSwitch: "off" }, network, worker, platform))).restore(includeReloads);
   // A member that is an object, such as threads, is the opened engine's own, so its methods keep their shape.
   const member = (key: PropertyKey) => {
     const found = opened();
@@ -4271,17 +4272,6 @@ function runInJob(command: string, args: string[], env: NodeJS.ProcessEnv, limit
   return outcome === "stopped" ? timedOut(command, run.stdout ?? "") : resultOf(command, run);
 }
 
-// On Windows, a copied environment keeps each variable's original spelling, while Windows treats names without
-// case and passes a child the first spelling in sorted order when two differ only in case.
-function envValue(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform = process.platform): string | undefined {
-  if (platform !== "win32") return Object.hasOwn(env, name) ? env[name] : undefined;
-  const target = name.toUpperCase();
-  for (const key of Object.keys(env).sort()) {
-    if (key.toUpperCase() === target && env[key] !== undefined) return env[key];
-  }
-  return undefined;
-}
-
 // Windows keeps only one of two variables whose names differ only in case, so every spelling of an overridden
 // or stripped variable is removed before the canonical uppercase key is set.
 function replaceEnv(env: NodeJS.ProcessEnv, native: string, value: string, alsoStrip: readonly string[] = []): NodeJS.ProcessEnv {
@@ -4319,7 +4309,7 @@ export function commandRunner(env: NodeJS.ProcessEnv, homes: Homes, platform: No
       // A Codex command given the home Packdeck checked is pointed at that place, so a home spelling that leads
       // elsewhere by now cannot send it to another home, and a command left running is known by that place.
       const agentEnv = commandEnv(env, homes, command, home, platform);
-      return run(command, args, agentEnv, commandLimit(env), (command === "codex" && home) || (agentHomes.get(command) ?? homes.gemini), homes.packdeck);
+      return run(command, args, agentEnv, commandLimit(env, platform), (command === "codex" && home) || (agentHomes.get(command) ?? homes.gemini), homes.packdeck);
     },
   };
 }
