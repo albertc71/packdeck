@@ -77,7 +77,7 @@ const local = localViews(runner);
 // so git and the agents' commands would not be found. The login shell has the user's PATH.
 // Its startup files may print text of their own, so the value travels between markers,
 // and the shell runs asynchronously so a slow startup does not hold the window.
-// All but the initial library and draft reads wait for this lookup, so it gives up at its own deadline:
+// Requests other than the initial library, draft and running Send reads wait for this lookup, so it has its own deadline:
 // a shell that ignores signals, or leaves a program holding its output open, never ends the lookup by itself.
 // A read answered before the lookup lets a person quit while the shell still runs, so the quit stops it, and only the
 // app that holds the single-instance lock starts one.
@@ -175,7 +175,11 @@ function notify(title: string, body: string, onClick?: () => void): (() => void)
     if (process.platform === "win32") {
       balloonClick = onClick ?? null;
       tray?.displayBalloon({ title, content: body || "Switched from the tray." });
-      return onClick ? () => { if (balloonClick === onClick) balloonClick = null; } : undefined;
+      return onClick ? () => {
+        if (balloonClick !== onClick) return;
+        balloonClick = null;
+        tray?.removeBalloon();
+      } : undefined;
     } else if (Notification.isSupported()) {
       const notice = new Notification({ title, body, silent: !onClick });
       if (onClick) {
