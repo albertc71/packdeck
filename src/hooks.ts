@@ -1785,6 +1785,7 @@ function loadedPackHooks(
   homes: Homes,
   hooks: ReadonlyMap<string, { part: ExecPart; skill?: string }>,
   declared: ReadonlyMap<string, { part: ExecPart; record: HookRecord }>,
+  unopenedPlugins: DiscoverOptions["unopened"],
 ): LoadedPackHooks {
   const loaded: LoadedPackHooks["loaded"] = new Map();
   const held: LoadedPackHooks["held"] = new Map();
@@ -1823,7 +1824,7 @@ function loadedPackHooks(
     return { file: hooksFile, config: declared.value };
   };
   // Antigravity can load an installed copy even when every profile is off or deleted.
-  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home)).plugins) {
+  for (const { harness, folder, slug, installedInCodex } of loadedPlugins(home, homes, loadProfiles(home), undefined, unopenedPlugins).plugins) {
     const form = harness === "grok" ? "claude" : harness;
     const config = DECLARATION_FILES.find((item) => item.kind === "hook" && item.form === form)!.file;
     const installed = installedInCodex ? codexHooks(folder, slug) : undefined;
@@ -1926,7 +1927,7 @@ function loadedPackHooks(
 export const LIBRARY_HOOK_HARNESSES: readonly HarnessId[] = ["claude", "codex", "antigravity", "grok"];
 
 // Returns each hook as its pack declares it and what the agents load of them.
-function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader): LoadedPackHooks & { parts: Map<string, ExecPart> } {
+function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], readSettings?: SettingsReader, unopenedPlugins?: DiscoverOptions["unopened"]): LoadedPackHooks & { parts: Map<string, ExecPart> } {
   const declared = new Map<string, ExecPart>();
   const declaredEntries = new Map<string, { part: ExecPart; record: HookRecord }>();
   const approved = new Map<string, { part: ExecPart; skill?: string }>();
@@ -2022,7 +2023,7 @@ function scanLibraryHooks(homes: Homes, home: string, records: HookRecord[], rea
       }
     }
   }
-  const { loaded, held } = loadedPackHooks(home, homes, approved, declaredEntries);
+  const { loaded, held } = loadedPackHooks(home, homes, approved, declaredEntries, unopenedPlugins);
   // The audit can find an older hash or a profile's former name. Check the switches and script at that copy, not at the current name.
   const files = new Map<string, Record<string, unknown>>();
   const auditedJson = (file: string, read = pluginJson) => {
@@ -2315,9 +2316,11 @@ function assignSettingsTagKeys(records: HookRecord[]): void {
 }
 
 // unopened hears of each folder of hooks, or folder inside one that holds a hook, that Packdeck cannot look inside.
-export function scanHooks(homes: Homes, home: string, { unopened, readSettings }: Pick<DiscoverOptions, "unopened"> & { readSettings?: SettingsReader } = {}): HookRecord[] {
+// unopenedPlugins hears of an agent's plugins folder that could not be checked for the profiles' plugins. The duplicate
+// check asks about the same folder, so whoever shows that check too names the folder from there.
+export function scanHooks(homes: Homes, home: string, { unopened, unopenedPlugins, readSettings }: Pick<DiscoverOptions, "unopened"> & { unopenedPlugins?: DiscoverOptions["unopened"]; readSettings?: SettingsReader } = {}): HookRecord[] {
   const records = scanInstalledHooks(homes, home, [], unopened);
-  const library = scanLibraryHooks(homes, home, records, readSettings);
+  const library = scanLibraryHooks(homes, home, records, readSettings, unopenedPlugins);
   appendQuarantinedAndStashedHooks(home, records);
   assignSettingsTagKeys(records);
   annotateHookDuplicates(records, library, homes);

@@ -41,7 +41,10 @@ export function ClosedAgentFolders() {
   const subagents = unopened.filter((folder) => folder.subagentFolder)
   const hooks = unopened.filter((folder) => folder.hookFolder)
   const commands = unopened.filter((folder) => folder.commandFolder)
+  // The Third-party plugins tab lists what is in this folder and names it itself.
+  const plugins = state.hubTab === "native-plugins" ? [] : unopened.filter((folder) => folder.pluginFolder)
   const goesOn = (it: string, what: string, until = `you can open ${it} again`) => `Skill and profile switches, All off and Restore still work for ${what} and change nothing in ${it} until ${until}.`
+  const refuses = (it: string) => `Packdeck may refuse to switch skills and profiles until you can open ${it} again.`
   const them = (folders: unknown[]) => (folders.length === 1 ? "it" : "them")
   return (
     <>
@@ -85,13 +88,21 @@ export function ClosedAgentFolders() {
           items={commands.map((folder) => ({ key: folder.path, ...folder }))}
         />
       ) : null}
+      {plugins.length ? (
+        <UnreadNotice
+          label="Plugins folders Packdeck could not open"
+          title={`${count(plugins.length, "plugins folder")} could not be opened.`}
+          detail={`Any profile's plugin inside ${them(plugins)} could not be checked, and ${refuses(them(plugins))}`}
+          items={plugins.map((folder) => ({ key: folder.path, ...folder }))}
+        />
+      ) : null}
     </>
   )
 }
 
 export function UnreadNotices() {
   const { state, installed } = usePanel()
-  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder && !folder.subagentFolder && !folder.hookFolder && !folder.commandFolder)
+  const folders = (state.data?.unopenedFolders ?? []).filter((folder) => !folder.agentFolder && !folder.subagentFolder && !folder.hookFolder && !folder.commandFolder && !folder.pluginFolder)
   const skills = installed.filter((skill) => skill.unreadable)
   const held = installed.filter((skill) => keptInPlace(skill))
   return (

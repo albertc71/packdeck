@@ -18,6 +18,7 @@ import { computeLoadout, formatLoadoutText } from "../src/loadout.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { defaultHomes, withCustomSkillRoots } from "../src/paths.ts";
 import { agentFolders, closed, emptied, passesThrough } from "./agent-folders.ts";
+import { tree } from "./build-draft-fixture.ts";
 import { denyEntry, readsEverything } from "./deny-read.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 import { switchOffWays } from "./switch-off-ways.ts";
@@ -566,6 +567,136 @@ test("a hook or command folder is named by its link, inside a closed agent's fol
     } finally {
       fs.chmodSync(at(folder), 0o755);
     }
+  }
+});
+
+// Intent: a report that the app showed only an error and no skill when Grok Build's plugins folder was closed while any
+// agent still listed a plugin that Packdeck wrote for a profile. The app must keep showing everything it can read and name
+// what it could not check, and a write beside that folder must refuse as before.
+function pluginFolders(t: TestContext) {
+  const { home, homes, engine, write, skill, snapshot } = agentFolders(t);
+  const at = (file: string) => path.join(home, file);
+  const settings = JSON.parse(fs.readFileSync(at(".claude/settings.json"), "utf8"));
+  // Each way a profile's plugin is listed. pd-daily@packdeck is the name Packdeck gives the plugin of a profile Daily.
+  const lists = {
+    catalog: () => write(".claude/plugins/installed_plugins.json", JSON.stringify({ version: 2, plugins: { "pd-daily@packdeck": [{ scope: "user", installPath: at(".claude/plugins/cache/packdeck/pd-daily/1.0.0"), version: "1.0.0" }] } })),
+    settings: () => write(".claude/settings.json", JSON.stringify({ ...settings, enabledPlugins: { "pd-daily@packdeck": true } })),
+    "profile off": () => {
+      snapshot();
+      engine.createProfile("Daily");
+      engine.addToProfile("Daily", "installed:claude", "code-review");
+    },
+    "profile on": () => {
+      lists["profile off"]();
+      engine.on("Daily");
+    },
+  };
+  for (const folder of PLUGIN_FOLDERS) fs.mkdirSync(at(folder), { recursive: true });
+  return { home, homes, engine, at, write, skill, snapshot, lists };
+}
+const PLUGIN_FOLDERS = [".claude/plugins", ".codex/plugins", ".grok/plugins", ".gemini/config/plugins"];
+const GROK_PLUGINS = { path: ".grok/plugins", code: "EACCES", pluginFolder: true };
+
+// Bounded check of one rule on the real scans: whichever agents' plugins folders cannot be opened and wherever a profile's
+// plugin is listed, the app shows every skill, hook, subagent, tool server and command that it shows with all of them open,
+// names Grok Build's plugins folder exactly when it is closed and may hold such a plugin, and claims nothing about a plugin
+// there that it could not look up. Every set of the four folders is tried with each of six lists.
+test("whichever agents' plugins folders cannot be opened and wherever a profile's plugin is listed, the app shows everything else and names Grok Build's folder when it could not look for that plugin", { skip: readsEverything || passesThrough }, (t) => {
+  const listed: Array<Array<keyof ReturnType<typeof pluginFolders>["lists"]>> = [[], ["catalog"], ["settings"], ["profile off"], ["profile on"], ["catalog", "settings", "profile off"]];
+  let tried = 0;
+  for (const ways of listed) {
+    const { home, homes, at, snapshot, lists } = pluginFolders(t);
+    for (const way of ways) lists[way]();
+    const shows = ({ installed, hooks, subagents, mcpServers, commands, profiles }: ReturnType<typeof snapshot>) => ({
+      skills: installed.map((item) => item.name).sort(), hooks: hooks.map((hook) => hook.command).sort(), subagents: subagents.map((agent) => agent.name).sort(),
+      servers: mcpServers.map((server) => server.name).sort(), commands: commands.length, profiles: profiles.map((profile) => [profile.name, profile.on]),
+    });
+    const everything = {
+      skills: ["benchmarks", "changelog", "code-review", "deploy-checks", "house-style", "issue-triage", "migrations", "onboarding", "refactor", "release-notes", "screenshots", "translate"],
+      hooks: [at(".agents/hooks/notify.sh"), "npm run check-command", "npm run format", "npm run lint"], subagents: ["planner", "researcher", "reviewer"], servers: ["docs", "tracker"], commands: 0,
+      profiles: ways.includes("profile on") ? [["Daily", true]] : ways.includes("profile off") ? [["Daily", false]] : [],
+    };
+    for (let step = 2 ** PLUGIN_FOLDERS.length - 1; step >= 0; step -= 1) {
+      const shut = PLUGIN_FOLDERS.filter((_, index) => step & (1 << index));
+      const label = `listed by: ${ways.join(", ") || "none"}; closed: ${shut.join(", ") || "none"}`;
+      // Claude Code's catalog lies in its own plugins folder, so with that one closed nothing says a plugin is listed there.
+      const known = ways.filter((way) => way !== "catalog" || !shut.includes(".claude/plugins"));
+      const grokShut = shut.includes(".grok/plugins");
+      closed(shut.map(at), () => {
+        const app = snapshot();
+        assert.deepEqual(shows(app), everything, `everything else, ${label}`);
+        assert.deepEqual(app.unopenedFolders.map((folder) => ({ ...folder, path: path.relative(home, folder.path) })), grokShut && known.length ? [GROK_PLUGINS] : [], `named, ${label}`);
+        const claims = app.dedupe.warnings.filter(({ code }) => code === "grok-foreign-plugin" || code === "claude-fallback-plugin").map(({ code }) => code);
+        // Grok Build also loads what Claude Code has installed, so one of a profile that is off shows as a leak.
+        const leaks = !grokShut && known.some((way) => way === "catalog" || way === "settings");
+        assert.deepEqual(claims, leaks ? ["claude-fallback-plugin"] : [], `claimed of Grok Build, ${label}`);
+        // The loadout looks for a profile's plugin only while a profile is on.
+        const warned = computeBlindSpots(homes, homes.packdeck).warnings.filter(({ path: folder, message }) => folder === at(".grok/plugins") || /scan hooks/.test(message));
+        assert.deepEqual(warned.map(({ message }) => message), grokShut && ways.includes("profile on") ? ["Could not open a plugins folder: EACCES: permission denied"] : [], `blind-spots, ${label}`);
+      });
+      tried += 1;
+    }
+  }
+  assert.equal(tried, 96);
+});
+
+test("Grok Build's plugins folder is named by its link and when something else is in its place, not when a plugin can still be looked up or when Grok Build's own folder is closed", { skip: readsEverything || passesThrough }, (t) => {
+  const { home, at, lists, snapshot } = pluginFolders(t);
+  lists["profile off"]();
+  const grok = at(".grok/plugins");
+  const named = () => snapshot().unopenedFolders.map((folder) => ({ ...folder, path: path.relative(home, folder.path) }));
+  // Entering a folder is enough to look up a name in it, and listing it is not.
+  for (const [mode, expected] of [[0o111, []], [0o444, [GROK_PLUGINS]]] as const) {
+    fs.chmodSync(grok, mode);
+    try {
+      assert.deepEqual(named(), expected, `mode ${mode.toString(8)}`);
+    } finally {
+      fs.chmodSync(grok, 0o755);
+    }
+  }
+  closed([at(".grok"), grok], () => assert.deepEqual(named(), [{ path: ".grok", code: "EACCES", agentFolder: true }]));
+
+  fs.rmdirSync(grok);
+  fs.mkdirSync(at("team/plugins"), { recursive: true });
+  fs.symlinkSync(at("team/plugins"), grok);
+  closed([at("team")], () => assert.deepEqual(named(), [GROK_PLUGINS], "a link into a closed folder"));
+  assert.deepEqual(named(), [], "a link that can be followed");
+  fs.rmSync(at("team"), { recursive: true });
+  assert.deepEqual(named(), [], "a link that leads nowhere");
+  fs.unlinkSync(grok);
+  fs.symlinkSync(grok, grok);
+  assert.deepEqual(named(), [{ ...GROK_PLUGINS, code: "ELOOP" }], "a link to itself");
+  fs.unlinkSync(grok);
+  fs.writeFileSync(grok, "");
+  assert.deepEqual(named(), [{ ...GROK_PLUGINS, code: "ENOTDIR" }], "a file in its place");
+});
+
+// Bounded check of one rule on the real engine: while Grok Build's plugins folder cannot be opened, switching a profile on,
+// or an agent's hook off while a profile is on, is refused by that folder's name and changes no agent's file, wherever a
+// profile's plugin is listed. The app now shows these switches beside that folder, so it is opened before each one.
+test("with Grok Build's plugins folder closed, a switch that has to look in it is refused and changes no agent's file, wherever a profile's plugin is listed", { skip: readsEverything || passesThrough }, (t) => {
+  for (const ways of [[], ["catalog"], ["settings"], ["profile off"], ["profile on"], ["catalog", "settings", "profile off"]] as const) {
+    const { home, engine, at, snapshot, lists } = pluginFolders(t);
+    for (const way of ways) lists[way]();
+    const label = `listed by: ${ways.join(", ") || "none"}`;
+    snapshot();
+    engine.createProfile("Release");
+    engine.addToProfile("Release", "installed:grok", "release-notes");
+    const files = () => [...tree(home, ".packdeck")];
+    const on = () => snapshot().profiles.map((profile) => [profile.name, profile.on]);
+    const before = { files: files(), on: on() };
+    closed([at(".grok/plugins")], () => {
+      const lint = snapshot().hooks.find((hook) => hook.command === "npm run lint")!;
+      for (const [name, turn] of Object.entries({
+        "a profile on": () => engine.on("Release"),
+        ...((ways as readonly string[]).includes("profile on") ? { "a hook off": () => engine.toggleHook(lint.id, false) } : {}),
+      })) {
+        assert.throws(turn, (error: Error) => error.message.includes(at(".grok/plugins")), `${name}, ${label}`);
+      }
+    });
+    assert.deepEqual({ files: files(), on: on() }, before, `opened again, ${label}`);
+    engine.on("Release");
+    assert.ok(on().some(([name, active]) => name === "Release" && active), `switched on once the folder opens, ${label}`);
   }
 });
 
