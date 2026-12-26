@@ -588,11 +588,9 @@ export function omissionLabel(row: SkillOmission & { profile: string }) {
 }
 
 export function omissionReason(omission: SkillOmission) {
-  switch (omission.reason) {
-    case "unreadable": return "Packdeck couldn’t read SKILL.md."
-    case "front-matter": return "Packdeck couldn’t read the front matter in SKILL.md."
-    case "same-name": return "Another skill in this profile has the same name."
-  }
+  if (omission.reason === "same-name") return "Another skill has this name. Rename one to load both."
+  const what = omission.reason === "front-matter" ? "the front matter in SKILL.md" : "SKILL.md"
+  return `Packdeck couldn’t read ${what}. The next skill or profile switch tries again.`
 }
 
 // The library switch is permission to include a skill, not evidence that any profile supplied it.
@@ -666,15 +664,21 @@ export function packSwitchState(
   }
 }
 
+export function librarySkillText({ isOn, activeInProfile, missingFor }: Pick<CatalogSkill, "isOn" | "activeInProfile" | "missingFor">) {
+  if (!isOn) return "Excluded"
+  if (missingFor?.length) return activeInProfile ? "Partly active" : "Left out"
+  return activeInProfile ? "Active in profile" : "In library"
+}
+
 // Row sizing and rendering must agree on the exact labels that take up space.
-export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" | "canToggle" | "isOn" | "activeInProfile" | "omissions">) {
+export function skillSwitchText(item: Pick<CatalogSkill, "installed" | "states" | "canToggle" | "isOn" | "activeInProfile" | "missingFor">) {
   if (item.installed && readerless(item)) return item.isOn ? "No agent" : "Off"
   if (!item.canToggle) return "Locked"
-  if (!item.installed && item.isOn && item.omissions?.length) return item.activeInProfile ? "Partly active" : "Left out"
+  if (!item.installed && item.isOn && item.missingFor?.length) return librarySkillText(item)
   const toggleable = item.states.filter((s) => s.canToggle)
   const on = toggleable.filter((s) => s.status === "on" || s.status === "custom-external").length
   if (on > 0 && on < toggleable.length) return `${on}/${toggleable.length} on`
-  if (!item.installed) return item.isOn ? (item.activeInProfile ? "Active in profile" : "In library") : "Excluded"
+  if (!item.installed) return librarySkillText(item)
   return item.isOn ? "On" : "Off"
 }
 

@@ -19,7 +19,7 @@ import { SwitchOffAnyway } from "./switch-off-anyway"
 import { TerminalLaunchDialog } from "./terminal-launch-dialog"
 
 import { agentName } from "../../../src/harness-registry"
-import { omissionLabel, profileActivity } from "./hub-shared"
+import { librarySkillText, omissionLabel, profileActivity } from "./hub-shared"
 import {
   frontMatter,
   grokOnly,
@@ -292,8 +292,11 @@ function SkillReader({ r }: { r: Extract<ReaderTarget, { skill: string }> }) {
           </div>
           <div className="flex shrink-0 items-center gap-2">
             {r.draft ? null : <SharedSwitchBadge pack={r.pack} name={r.skill} copies={switchedCopies(p, r.skill)} reach={reach} />}
-            {activity?.omissions ? <Badge variant="warning" title={activity.omissions.map(omissionLabel).join("; ")}>{activeInProfile ? "Partly active" : "Left out"}</Badge>
-              : librarySkill ? <Badge variant={activeInProfile ? "success" : "secondary"}>{skillEnabled ? (activeInProfile ? "Active in profile" : "In library") : "Excluded"}</Badge> : null}
+            {librarySkill ? (
+              <Badge variant={activity?.missingFor?.length ? "warning" : activeInProfile ? "success" : "secondary"} title={activity?.omissions?.map(omissionLabel).join("; ")}>
+                {librarySkillText({ isOn: skillEnabled, ...activity })}
+              </Badge>
+            ) : null}
             {r.draft ? null : <PanelSwitch
               checked={installedMatch && locked.length ? installedOn(installedMatch) : skillEnabled}
               allowedOnly={librarySkill && skillEnabled && !activeInProfile}

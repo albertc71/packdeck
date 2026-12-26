@@ -4,7 +4,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { packSwitchState, profileActivity } from "../desktop/src/panel/hub-shared.ts";
+import { packSwitchState, profileActivity, skillSwitchText } from "../desktop/src/panel/hub-shared.ts";
+import { restore, writeProfilePlugins } from "../src/apply.ts";
+import { openEngine } from "../src/engine.ts";
+import { createPanelRequests } from "../src/panel-requests.ts";
+import { defaultHomes } from "../src/paths.ts";
+import { scratchFolder } from "./scratch-folder.ts";
 import type { Pack, Profile, Skill } from "../desktop/src/panel/model.ts";
 import { fixtures, openProfile, setup } from "./panel-setup.ts";
 
@@ -37,6 +42,10 @@ test("bounded: each enabled skill counts once if any on profile supplies it, wit
       const missing = !held.length || held.some(({ pair }) => pair[i] === "supplied") ? [] : expected[i] ? ["codex"] : ["claude", "codex"];
       assert.equal(activity.activeInProfile, expected[i], context);
       assert.deepEqual(activity.missingFor ?? [], missing, context);
+      const isOn = enabled(pack.id, skill.name);
+      const label = skillSwitchText({ ...activity, isOn, canToggle: true, states: [] });
+      const included = !held.length ? "In library" : !expected[i] ? "Left out" : missing.length ? "Partly active" : "Active in profile";
+      assert.equal(label, isOn ? included : "Excluded", context);
       assert.deepEqual(activity.omissions?.map((row) => row.profile) ?? [], held.filter(({ pair }) => pair[i] !== "supplied").map(({ profile }) => profile.name), context);
     }
   }
@@ -79,10 +88,10 @@ test("Library and profile rows keep the last switch's omissions after a repair, 
   assert.match(row("tdd")!.textContent!, /Left out of Daily’s copy for Codex and Antigravity/);
   await openProfile(doc, "Daily");
   const member = (name: string) => doc.querySelector(`[data-focus-key="profile-reader:Daily:matt:${name}"]`)!.closest("li")!;
-  assert.match(member("grill-with-docs").textContent!, /Left out.*couldn’t read SKILL.md/);
+  assert.match(member("grill-with-docs").textContent!, /Left out.*couldn’t read SKILL.md.*next skill or profile switch/i);
   assert.ok(!member("grill-with-docs").querySelector('[role="img"]'));
   assert.equal(member("tdd").querySelector('[role="img"]')?.getAttribute("aria-label"), "Claude Code, Grok Build terminal");
-  assert.match(member("tdd").textContent!, /Left out for Codex and Antigravity/);
+  assert.match(member("tdd").textContent!, /Left out for Codex and Antigravity.*rename/i);
   service.off("Daily");
   service.on("Daily");
   nav("skills");
@@ -94,3 +103,45 @@ test("Library and profile rows keep the last switch's omissions after a repair, 
   assert.ok(member("grill-with-docs").querySelector('[role="img"]'));
   assert.doesNotMatch(member("grill-with-docs").textContent!, /Left out/);
 });
+
+// A rewrite that leaves a skill out must not bring back the false active count, even when only the record changes.
+for (const rewrite of ["upgrading an older record", "Restore cleanup", "rewriting with damaged switches"]) {
+  test(`an omitted skill stays out of the active count after ${rewrite}`, (t) => {
+    const root = scratchFolder(t, "packdeck-omissions-");
+    const homes = defaultHomes(root);
+    fs.mkdirSync(homes.claude, { recursive: true });
+    const options = { home: homes.packdeck, homes, allowRoots: [root], registerWithCli: false };
+    const engine = openEngine(options);
+    const source = path.join(root, "matt");
+    fs.cpSync(path.join(fixtures, "matt"), source, { recursive: true });
+    engine.add(source);
+    engine.createProfile("Daily");
+    engine.addToProfile("Daily", "matt");
+    const library = path.join(homes.packdeck, "library", "matt", "files", "skills");
+    const published = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-daily", "skills");
+    fs.unlinkSync(path.join(library, "grill-with-docs", "SKILL.md"));
+    engine.on("Daily");
+    if (rewrite === "upgrading an older record") {
+      const file = path.join(homes.packdeck, "generated", "published", "pd-daily.json");
+      const record = JSON.parse(fs.readFileSync(file, "utf8"));
+      delete record.leftOut;
+      fs.writeFileSync(file, JSON.stringify(record));
+      engine.on("Daily");
+    } else {
+      fs.appendFileSync(path.join(library, "tdd", "SKILL.md"), "\nRun the whole suite before committing.\n");
+      if (rewrite === "Restore cleanup") {
+        // Observe the actual cleanup before the engine switches profiles off, a step a later failure can prevent.
+        restore(homes.packdeck, () => options);
+      } else {
+        fs.writeFileSync(path.join(homes.packdeck, "switches.json"), "{}");
+        writeProfilePlugins(homes.packdeck, [], undefined, undefined, undefined, homes);
+      }
+      assert.match(fs.readFileSync(path.join(published, "tdd", "SKILL.md"), "utf8"), /Run the whole suite before committing/);
+    }
+    assert.equal(fs.existsSync(path.join(published, "grill-with-docs", "SKILL.md")), false);
+    const snapshot = createPanelRequests(engine)["packdeck.snapshot"]();
+    const count = packSwitchState(snapshot.packs.find((pack) => pack.id === "matt")!, [], () => true, snapshot.profiles);
+    assert.equal(count.activeCount, 1);
+    assert.equal(count.leftOut, 1);
+  });
+}

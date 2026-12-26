@@ -1623,6 +1623,10 @@ type GrokPluginOverrides = {
 // Antigravity no profile's plugin, so neither is ever listed.
 type SubagentReaders = Map<string, string[]>;
 
+// When switches are unreadable, withoutSwitches also withholds skills missing from the published copy. Those
+// omissions retain their original reason rather than becoming indistinguishable from identical copies.
+type WriteDedupe = ProfilePluginDedupe & { previousOmissions?: Map<string, SkillOmission> };
+
 type RestoreHelper = { folder: string; from: string; skill: SkillRecord };
 function unreadReason(failed: Map<string, unknown>, off = ""): string {
   const files = [...failed].map(([file, error]) => `${file} (${(error as NodeJS.ErrnoException).code ?? errorMessage(error)})`);
@@ -1650,7 +1654,7 @@ function unreadSkillFilesWhat(skill: SkillRecord, count: number): string {
 // With keepUnchanged given, which only apply() gives, a published plugin that already is what this write would make stays
 // as it is, its record included. apply() runs for switches, yeses given or taken back and settings and profile edits.
 // subagentsOut, when given, receives the agents that load each of the person's own subagents the plugin holds.
-function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: ProfilePluginDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff: Map<string, string>; helpers: Map<string, RestoreHelper> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
+function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[], approvals: Approval[], inventory: Inventory = new Map(), dry?: Map<string, Buffer>, kept?: Map<string, Buffer | string>, skillFolders?: Set<string>, output = home, replacing?: { digest: string; node: string | null }, switches = loadSwitches(home), changedPlugins?: Set<string>, dedupe?: WriteDedupe, grokOverridesOut?: Map<string, GrokPluginOverrides>, homes?: Homes, allowRoots?: string[], unread?: { notices: string[]; places: string[]; switchedOff: Map<string, string>; helpers: Map<string, RestoreHelper> }, keepUnchanged = false, subagentsOut?: SubagentReaders): string[] {
   const notices: string[] = [];
   const leaveOut = (what: string, from: string | null, why: string, inRestore = true) => {
     const line = `${profile.name}: left out ${what}${from === null ? "" : ` from ${from}`}; ${why}`;
@@ -1919,10 +1923,12 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
     for (const { roots } of whole) for (const parts of roots) for (const text of parts.skills) skillTexts.set(path.resolve(parts.root, text.file), { text, root: parts.root });
     // A later scan cannot recover which source lost a name, or whether an unreadable file has since been repaired.
     // An identical copy covered by dedupe still counts toward coverage, but an agent excluded by a switch does not.
-    const leftOut: SkillOmission[] = [];
+    const omissions = new Map<string, SkillOmission>();
     const omit = (skill: SkillRecord, missing: readonly HarnessId[], reason: SkillOmission["reason"]) => {
       const { packId, name, directory } = skill;
-      leftOut.push({ packId, name, directory, eligible: given(skill), missing, reason });
+      const prior = omissions.get(directory);
+      omissions.set(directory, { packId, name, directory, eligible: prior?.eligible ?? given(skill),
+        missing: prior ? [...new Set([...prior.missing, ...missing])] : missing, reason });
     };
     // A profile can list one pack twice; each skill folder is written once, since every file in the plugin is created afresh.
     const listed = new Set<string>();
@@ -1932,6 +1938,8 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       listed.add(key);
       const baseHarnesses = given(skill);
       const omitted = dedupe?.omitSkills.get(key);
+      const prior = dedupe?.previousOmissions?.get(skill.directory);
+      if (prior && prior.packId === skill.packId && prior.name === skill.name) omissions.set(skill.directory, prior);
       const harnesses = omitted?.size ? baseHarnesses.filter((harness) => !omitted.has(harness)) : baseHarnesses;
       if (harnesses.length === 0) return [];
       const file = skillTextFile(skill);
@@ -2301,6 +2309,7 @@ function writeProfilePlugin(home: string, profile: Profile, packs: PackRecord[],
       leaveOutUnreadFiles();
       return notices;
     }
+    const leftOut = [...omissions.values()];
     if (keepUnchanged && alreadyPublished(output, name, directory, entries, leftOut, (hash) => Buffer.from(codexManifest(hash)))) {
       leaveOutUnreadFiles();
       return notices;
@@ -2680,7 +2689,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
     }
     const removeDirs = [...dirs.keys()].filter((dir) => underLiveSkill(dir) && !needed.has(dir)).sort().reverse();
     const addDirs = [...needed].filter((dir) => !dirs.has(dir)).sort();
-    const now: Published = { instance: record.instance, files: new Map<string, (Wrote | null | "maybe")[]>([...[...actual].map(([file, wrote]): [string, Wrote[]] => [file, [wrote]]), ...leftovers.map((file): [string, "maybe"[]] => [file, ["maybe"]])]), dirs };
+    const now: Published = { ...record, files: new Map<string, (Wrote | null | "maybe")[]>([...[...actual].map(([file, wrote]): [string, Wrote[]] => [file, [wrote]]), ...leftovers.map((file): [string, "maybe"[]] => [file, ["maybe"]])]), dirs };
     if (leftovers.length > 0) {
       leftNotice = `Packdeck's generated plugin ${name}: Restore left ${leftovers.join(", ")} as ${leftovers.length === 1 ? "it is, a file" : "they are, files"} an earlier Restore was stopped from recording, so Packdeck cannot show ${leftovers.length === 1 ? "it is" : "they are"} its own`;
       notices.push(leftNotice);
@@ -2721,7 +2730,7 @@ function restorePlugin(home: string, profile: Profile, packs: PackRecord[], inve
       if (fresh !== null) earlierFor.set(fresh[1], (earlierFor.get(fresh[1]) ?? 0) + 1);
     }
     const fitsRecord = (removals: string[], lengths: Map<string, number>, changingDirs: string[] = []): boolean => {
-      const largest: Published = { instance: record.instance, files: new Map(now.files), dirs: new Map(dirs) };
+      const largest: Published = { ...now, files: new Map(now.files), dirs: new Map(dirs) };
       for (const dir of changingDirs) largest.dirs.set(dir, [placeholderMade, "absent"]);
       for (const file of removals) largest.files.set(file, [actual.get(file)!, null]);
       for (const [file, len] of lengths) {
@@ -3105,7 +3114,7 @@ class RouteChanged extends PackdeckError {
 // back does not bring a switched-off skill back. unknown is the error when Packdeck cannot work that out: the profile holds a
 // saved copy, whose agents only the switches choose, there is no record (which unrecorded says), or a recorded skill file
 // cannot be matched back to one skill in the profile.
-function withoutSwitches(home: string, profile: Profile | undefined, packs: PackRecord[], error: string | undefined, plan: ProfilePluginDedupe | undefined, inventory?: Inventory): { dedupe?: ProfilePluginDedupe; unknown?: string; unrecorded?: true } {
+function withoutSwitches(home: string, profile: Profile | undefined, packs: PackRecord[], error: string | undefined, plan: ProfilePluginDedupe | undefined, inventory?: Inventory): { dedupe?: WriteDedupe; unknown?: string; unrecorded?: true } {
   if (profile === undefined || error === undefined) return { dedupe: plan };
   const active = profile.on ? profile : availableMembers(profile, packs, true);
   const skills: SkillRecord[] = [];
@@ -3277,7 +3286,8 @@ function withoutSwitches(home: string, profile: Profile | undefined, packs: Pack
       }
     }
   }
-  return { dedupe: { omitHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills } };
+  const previousOmissions = new Map(record.leftOut?.map((item) => [item.directory, item]));
+  return { dedupe: { omitHooks: new Map(), omitAgents: new Map(), ...plan, omitSkills, previousOmissions } };
 }
 
 // Rewrites each generated plugin already written with these yeses, without touching agent settings.
