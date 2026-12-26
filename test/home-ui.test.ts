@@ -549,7 +549,7 @@ test("a profile that brings a hook and a tool server names both as waiting, on e
 test("Home shows a house in the sidebar and a profile keeps its layers in search", async (t) => {
   const { doc, button, requests, refresh, type } = await setup(t);
   requests["packdeck.profile.create"]({ name: "Daily" });
-  refresh();
+  await refresh();
   await waitForDom(doc, "Daily on Home", () => doc.querySelector('[data-focus-key="profile:Daily"]'));
   assert.ok(button("Home").querySelector("svg.lucide-house"));
 

@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { installStandIns } from "./agent-env.ts";
-import { closePanel, openItem, setup, showDetails } from "./panel-setup.ts";
+import { closePanel, openItem, setup, showDetails, waitForDom } from "./panel-setup.ts";
 
 installStandIns("sh", "echo");
 const echo = process.env.PATH!.split(path.delimiter).map((folder) => path.join(folder, process.platform === "win32" ? "echo.exe" : "echo")).find((file) => fs.existsSync(file));
@@ -87,7 +87,7 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   // Agent commands are off here, so what Codex installed stays as it is, as when it cannot install.
   fs.cpSync(path.join(dir, "packdeck", "generated", "marketplace", "plugins", "pd-work"), path.join(dir, "codex", "plugins", "cache", "packdeck", "pd-work", "1.0.0"), { recursive: true });
   write(path.join(dir, "codex", "hooks.json"), declared);
-  refresh();
+  await refresh();
   const press = async (key: string) => {
     await waitForDom(doc, `${key}, to press`, () => doc.querySelector(`[data-focus-key="${key}"]:not(:disabled)`));
     doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();

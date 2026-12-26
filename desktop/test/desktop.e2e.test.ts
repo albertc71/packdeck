@@ -1519,9 +1519,9 @@ journey("Third-party plugins names a closed agent plugins folder instead of show
 });
 
 // Intent: a report that closing a folder inside a third-party plugin, such as commands, agents, skills or hooks,
-// left the Third-party plugins tab showing fewer parts without a word. The tab must name each closed folder with the
-// reason while keeping readable parts shown, and clear the warning once the folder opens again.
-journey("a closed folder inside a third-party plugin is named on the Third-party plugins tab while readable parts stay shown, and clears on Refresh", {
+// left the list of plugins showing fewer parts without a word. The Library's Plugins must name each closed folder with
+// the reason while keeping readable parts shown, and clear the warning once the folder opens again.
+journey("a closed folder inside a plugin that came with an agent is named under Plugins while readable parts stay shown, and clears on Refresh", {
   skip: readsEverything || (windows && "Windows lets a path pass through a folder it may not list"), timeout: 90_000 + 3 * SHOT_ROOM_MS,
 }, async (t) => {
   const root = scratchRoot(t);
@@ -1549,7 +1549,7 @@ journey("a closed folder inside a third-party plugin is named on the Third-party
   write(path.join(env.PACKDECK_CLAUDE_HOME!, "settings.json"), JSON.stringify({
     enabledPlugins: { "review-tools@tools": true, "only-skills@tools": true },
   }));
-  // The scratch settings name plugins that have no folder. Each carries a warning, which would join the tab's count.
+  // The scratch settings name plugins that have no folder. Each carries a warning, which would join those counted here.
   write(path.join(env.PACKDECK_CODEX_HOME!, "config.toml"), "");
   write(path.join(env.PACKDECK_GEMINI_HOME!, "config.json"), "{}");
 
@@ -1580,8 +1580,9 @@ journey("a closed folder inside a third-party plugin is named on the Third-party
     const reviewCard = page.locator('[data-native-plugin="claude:review-tools@tools"]');
     const onlyCard = page.locator('[data-native-plugin="claude:only-skills@tools"]');
     await reviewCard.waitFor();
+    const warned = page.locator("[data-native-plugin]").getByRole("region", { name: /^Warnings for / });
     const refreshPlugins = async () => {
-      await click(page, "Refresh");
+      await rescan(page);
       await settled(page);
       await page.evaluate(() => (window as unknown as { packdeckRequest: (name: string) => Promise<unknown> }).packdeckRequest("packdeck.nativePlugins.list"));
       await settled(page);
@@ -1592,13 +1593,13 @@ journey("a closed folder inside a third-party plugin is named on the Third-party
     assert.match(reviewText1, /1 skill/);
     assert.match(reviewText1, /1 hook/);
     assert.match(reviewText1, /1 agent/);
-    assert.match(await page.locator("#content").innerText(), /\b1 warning\b/);
+    assert.equal(await warned.count(), 1);
     await reviewCard.locator("details summary").first().click();
     assert.ok((await reviewCard.locator("details").innerText()).includes(commandsDir), "Details names the full commands path");
     await reviewCard.locator("details summary").first().click();
     await shot(page, "closed-plugin-commands-folder");
 
-    // 0o444 on agents/ must name agents/ (not a bogus symlink outside plugin root), and closing only-skills/skills/ must omit "No contributed parts detected."
+    // 0o444 on agents/ must name agents/ (not a bogus symlink outside plugin root), and closing only-skills/skills/ must not call that plugin empty.
     reopenAll();
     close(agentsDir, 0o444);
     close(onlySkillsDir);
@@ -1609,8 +1610,8 @@ journey("a closed folder inside a third-party plugin is named on the Third-party
     assert.match(reviewText2, /1 command/);
     const onlyText2 = await onlyCard.innerText();
     assert.match(onlyText2, /Could not open skills\/ \(permission denied, EACCES\)/);
-    assert.doesNotMatch(onlyText2, /No contributed parts detected\./);
-    assert.match(await page.locator("#content").innerText(), /\b2 warnings\b/);
+    assert.doesNotMatch(onlyText2, /Packdeck found nothing inside it\./);
+    assert.equal(await warned.count(), 2);
     await shot(page, "closed-plugin-agents-0444-and-skills");
 
     // Closing the plugin root together with commands/ inside it names only the plugin folder.
@@ -1621,7 +1622,7 @@ journey("a closed folder inside a third-party plugin is named on the Third-party
     const reviewText3 = await reviewCard.innerText();
     assert.match(reviewText3, /Could not open plugin folder \(permission denied, EACCES\)/);
     assert.doesNotMatch(reviewText3, /commands\//);
-    assert.doesNotMatch(reviewText3, /No contributed parts detected\./);
+    assert.doesNotMatch(reviewText3, /Packdeck found nothing inside it\./);
 
     reopenAll();
     await refreshPlugins();
@@ -4653,9 +4654,12 @@ journey("a tool server's panel keeps its state on disk separate from Connection 
   assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
 
   // 4. Same-name sources across ~/.claude.json, settings.json, and ~/.codex/config.toml.
-  assert.match(await page.locator('[data-mcp-id="claude-json:mcp:shared-tool"]').innerText(), /Duplicate load/);
-  assert.match(await page.locator('[data-mcp-id="claude-settings:mcp:shared-tool"]').innerText(), /Duplicate load/);
-  assert.doesNotMatch(await page.locator('[data-mcp-id="codex:mcp:shared-tool"]').innerText(), /Shadowed|Duplicate load/);
+  await closeInspector(page);
+  for (const [id, twice] of [["claude-json", true], ["claude-settings", true], ["codex", false]] as const) {
+    const row = page.locator(`[data-mcp-id="${id}:mcp:shared-tool"]`);
+    await reveal(page, row);
+    assert.equal((await row.innerText()).includes("Loads twice"), twice, `${id} in the list`);
+  }
 
   await openMcp("claude-json:mcp:shared-tool");
   assert.match(await page.getByTestId("mcp-config-scope").innerText(), /User scope \(~\/\.claude\.json\)/);
@@ -4670,7 +4674,7 @@ journey("a tool server's panel keeps its state on disk separate from Connection 
   assert.match(await page.getByTestId("mcp-cli-list-note").innerText(), /codex mcp list/);
   assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /User scope \(~\/\.claude\.json\)/);
   assert.match(await page.getByTestId("mcp-same-name-sources").innerText(), /Scope not established \(settings\.json\)/);
-  assert.doesNotMatch(await page.getByTestId("mcp-overview").innerText(), /Same server name also appears in/);
+  assert.doesNotMatch(await panelOf(page).innerText(), /Hidden by another copy|Same server name also appears in/);
   await settled(page);
   await assertNoHorizontalOverflow("light 760x560 codex same-name");
   await shot(page, "after-mcp-same-name-codex-light-760x560");

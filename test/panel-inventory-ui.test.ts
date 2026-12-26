@@ -139,10 +139,10 @@ test("Plugins says so when the only ones there were made by Packdeck", async (t)
   await waitForDom(doc, "Revealed Packdeck-generated card", () => doc.querySelector('[data-native-plugin="claude:pd-only@packdeck"]'));
 });
 
-// Intent: when a folder inside a third-party plugin cannot be opened, the Third-party plugins tab names that folder
-// with the reason, keeps other parts visible, omits the misleading "No contributed parts detected." when all parts
-// are behind closed folders, lists full paths in Details, and clears the warning after Refresh.
-test("Third-party plugins tab names closed plugin folders and clears warnings after reopen and Refresh", { skip: readsEverything }, async (t) => {
+// Intent: when a folder inside an agent's plugin cannot be opened, the Library's Plugins name that folder with the reason,
+// keep the other parts visible, do not say that nothing was found inside when all parts are behind closed folders, list the
+// full paths in Details, and clear the warning after Refresh.
+test("Plugins names the closed folders of a plugin and clears the warnings after they open again and Refresh", { skip: readsEverything }, async (t) => {
   let commandsDir = "";
   let onlySkillsDir = "";
   let reopenCommands: (() => void) | undefined;
@@ -156,7 +156,7 @@ test("Third-party plugins tab names closed plugin folders and clears warnings af
   t.after(reopenAll);
 
   try {
-    const { doc, nav, button } = await setup(
+    const { doc, nav, refresh } = await setup(
       t,
       (_name, result) => result,
       (dir) => {
@@ -211,7 +211,7 @@ test("Third-party plugins tab names closed plugin folders and clears warnings af
     );
 
     nav("skills");
-    await waitForDom(doc, "Third-party plugins tab", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
+    await waitForDom(doc, "the Plugins button", () => doc.querySelector('[data-focus-key="hub-tab:native-plugins"]'));
     doc.querySelector<HTMLButtonElement>('[data-focus-key="hub-tab:native-plugins"]')!.click();
 
     await waitForDom(doc, "review-tools warning rendered", () =>
@@ -226,11 +226,11 @@ test("Third-party plugins tab names closed plugin folders and clears warnings af
     const onlyCard = doc.querySelector('[data-native-plugin="claude:only-skills@tools"]')!;
     const onlyText = onlyCard.textContent ?? "";
     assert.match(onlyText, /Could not open skills\/ \(permission denied, (EACCES|EPERM)\)/);
-    assert.equal(onlyText.includes("No contributed parts detected."), false, "must not say No contributed parts detected when folders are unopened");
-    assert.match(doc.body.textContent ?? "", /2 warnings/);
+    assert.equal(onlyText.includes("Packdeck found nothing inside it."), false, "a plugin whose folders are closed is not called empty");
+    assert.equal(doc.querySelectorAll('[data-native-plugin] [role="region"][aria-label^="Warnings for "]').length, 2);
 
     reopenAll();
-    button("Refresh").click();
+    await refresh();
 
     await waitForDom(doc, "warnings clear after reopen and Refresh", () => {
       const rev = doc.querySelector('[data-native-plugin="claude:review-tools@tools"]')?.textContent ?? "";
