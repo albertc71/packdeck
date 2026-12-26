@@ -1629,7 +1629,7 @@ test("after importing a profile with missing packs or skills, other profiles sti
   }
 });
 
-test("a profile's MCP server and slash command travel with it, without a false skill clash, while installed servers' and commands' tags stay on this computer", () => {
+test("a profile's MCP server and slash command travel with it, without a false skill clash, while installed servers', commands', hooks' and subagents' tags stay on this computer", () => {
   // Intent: export carries every profile membership; profiles can hold a library pack's MCP servers and slash
   // commands, and installed items, like installed skills, hooks and agents, belong to this computer alone.
   const source = makeTempEnv("packdeck-mcp-src-");
@@ -1647,11 +1647,19 @@ test("a profile's MCP server and slash command travel with it, without a false s
     fs.mkdirSync(path.join(source.homes.claude, "commands"), { recursive: true });
     fs.writeFileSync(path.join(source.homes.claude, "commands", "deploy-local.md"), "---\ndescription: Deploy from this computer\n---\nDeploy.\n");
     fs.writeFileSync(path.join(source.userHome, ".claude.json"), JSON.stringify({ mcpServers: { "local-db": { command: "node", args: ["db.js"] } } }, null, 2) + "\n");
+    fs.writeFileSync(path.join(source.homes.claude, "settings.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: "command", command: "npm test" }] }] } }));
+    fs.mkdirSync(path.join(source.homes.claude, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(source.homes.claude, "agents", "release-local.md"), "---\nname: release-local\ndescription: Releases from this computer\n---\nRelease.\n");
+    fs.mkdirSync(path.join(packFilesRoot(source.packdeckHome, "acme/tools"), "agents"), { recursive: true });
+    fs.writeFileSync(path.join(packFilesRoot(source.packdeckHome, "acme/tools"), "agents", "reviewer.md"), "---\nname: reviewer\ndescription: Reviews a change\n---\nReview the change.\n");
 
     const server = source.engine.mcpServers().find((item) => item.sourceKind === "library" && item.name === "issues")!;
     const command = source.engine.commands().find((item) => item.sourceKind === "library" && item.name === "triage")!;
     const localServer = source.engine.mcpServers().find((item) => item.sourceKind === "installed" && item.name === "local-db")!;
     const localCommand = source.engine.commands().find((item) => item.sourceKind === "installed" && item.name === "deploy-local")!;
+    const localHook = source.engine.hooks().find((item) => item.command === "npm test")!;
+    const agent = source.engine.agents().find((item) => item.sourceKind === "library" && item.name === "reviewer")!;
+    const localAgent = source.engine.agents().find((item) => item.sourceKind === "installed" && item.name === "release-local")!;
     source.engine.createProfile("Work");
     source.engine.addToProfile("Work", "acme/base");
     source.engine.addToProfile("Work", "acme/tools", undefined, undefined, { kind: "mcp", memberId: server.id, memberName: server.name });
@@ -1662,6 +1670,11 @@ test("a profile's MCP server and slash command travel with it, without a false s
       [`command:${command.id}`]: ["triage"],
       [`mcp:${localServer.id}`]: ["local-only"],
       [`command:${localCommand.id}`]: ["local-only"],
+      [`agent:${agent.id}`]: ["review"],
+      [`agent:${localAgent.id}`]: ["local-only"],
+      [localHook.tagKey!]: ["local-only"],
+      // An older version saved a settings hook's tag under its id.
+      [`hook:${localHook.id}`]: ["local-only"],
     });
 
     const exported = source.engine.exportProfiles();
@@ -1671,10 +1684,10 @@ test("a profile's MCP server and slash command travel with it, without a false s
       { packId: "acme/tools", kind: "command", memberId: "library:acme/tools:.:commands/triage.md", memberName: "triage" },
       { packId: "acme/tools", kind: "mcp", memberId: server.id, memberName: "issues" },
     ]);
-    assert.deepEqual(bundle.tags, { [`command:${command.id}`]: ["triage"], [`mcp:${server.id}`]: ["issues"] });
+    assert.deepEqual(bundle.tags, { [`agent:${agent.id}`]: ["review"], [`command:${command.id}`]: ["triage"], [`mcp:${server.id}`]: ["issues"] });
     assert.equal(bundle.omitted?.installedMembers, 1);
-    assert.equal(bundle.omitted?.localTagKeys, 2);
-    assert.doesNotMatch(exported.json, /local-db|deploy-local|local-only/);
+    assert.equal(bundle.omitted?.localTagKeys, 5);
+    assert.doesNotMatch(exported.json, /local-db|deploy-local|release-local|local-only/);
 
     writePacks(target.packdeckHome);
     const preview = target.engine.previewProfileImport(exported.json);
@@ -1687,7 +1700,7 @@ test("a profile's MCP server and slash command travel with it, without a false s
       { packId: "acme/tools", kind: "command", memberId: "library:acme/tools:.:commands/triage.md", memberName: "triage" },
       { packId: "acme/tools", kind: "mcp", memberId: server.id, memberName: "issues" },
     ]);
-    assert.deepEqual(loadTags(target.packdeckHome), { [`command:${command.id}`]: ["triage"], [`mcp:${server.id}`]: ["issues"] });
+    assert.deepEqual(loadTags(target.packdeckHome), { [`agent:${agent.id}`]: ["review"], [`command:${command.id}`]: ["triage"], [`mcp:${server.id}`]: ["issues"] });
   } finally {
     source.cleanup();
     target.cleanup();

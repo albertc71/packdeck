@@ -98,6 +98,27 @@ test("bounded check: old tags stay with their original commands and saved refere
   for (const [key, labels] of Object.entries(unrelated)) assert.deepEqual(saved[key], labels);
 });
 
+test("editing a settings hook's tags before the panel has read an older version's tag leaves nothing for the next read to bring back", (t) => {
+  // The settings file can be missing when the panel opens, so the older tag is still saved under the hook's id.
+  const { open, write, homes } = library(t);
+  write(quoted);
+  const panel = open();
+  const [hook] = panel["packdeck.hooks.list"]();
+  const key = hookTagKey(hook);
+  const edits: [() => unknown, string[] | undefined][] = [
+    [() => panel["packdeck.tags.set"]({ key, tags: [] }), undefined],
+    [() => panel["packdeck.tags.set"]({ key, tags: ["review"] }), ["review"]],
+    [() => panel["packdeck.tags.batch"]({ keys: [key], set: [] }), undefined],
+    [() => panel["packdeck.tags.batch"]({ keys: [key], remove: ["team rule"] }), undefined],
+    [() => panel["packdeck.tags.batch"]({ keys: [key], add: ["review"] }), ["team rule", "review"]],
+  ];
+  for (const [index, [edit, expected]] of edits.entries()) {
+    saveTags(homes.packdeck, { [`hook:${hook.id}`]: ["team rule"] });
+    edit();
+    assert.deepEqual(open()["packdeck.snapshot"]().tags[key], expected, `edit ${index}`);
+  }
+});
+
 test("tags saved by a Grok hook reference do not move to a command taking that position", (t) => {
   const { open, homes } = library(t);
   const panel = open();

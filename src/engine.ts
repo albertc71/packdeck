@@ -602,9 +602,11 @@ export function openEngine(options: EngineOptions) {
     return run();
   }, onTrouble, beforeRecovery);
   // A caller with an old hook reference can still set or batch-edit its tags. The panel sends the key of the
-  // displayed declaration directly, so a settings change between display and save cannot redirect the edit.
+  // displayed declaration directly, so a settings change between display and save cannot redirect the edit. An older tag
+  // no snapshot has bound yet is bound before either edit, or the next snapshot would bring back what the edit cleared.
   const tagKeys = (keys: string[], tags: Record<string, string[]>) => {
-    if (!keys.some((key) => /^hook:[^:]+:/.test(key) && !key.startsWith("hook:settings:"))) return keys;
+    const older = (key: string) => /^hook:(?!settings:)[^:]+:/.test(key);
+    if (!keys.some(older) && !(keys.some((key) => key.startsWith("hook:settings:")) && Object.keys(tags).some(older))) return keys;
     const bound = bindHookTags(tags, scanHooks(options.homes, options.home));
     return keys.map((key) => bound.get(key) ?? key);
   };

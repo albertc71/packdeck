@@ -454,16 +454,12 @@ function isInstalledPackId(id: string): boolean {
   return id.startsWith("installed:");
 }
 
-// A library MCP server is tagged by its part id, which holds no colon, and a library slash command by its
-// library: id; an installed server or command is tagged by the agent folder it sits in, which no other computer shares.
+// A library hook or MCP server is tagged by its part id, which holds no colon, and a library subagent or slash command by
+// its library: id. An installed one is tagged by the agent folder or settings it sits in, which no other computer shares.
 function isInstalledTagKey(key: string): boolean {
-  if (key.startsWith("mcp:")) return key.slice("mcp:".length).includes(":");
+  if (/^(?:hook|mcp|agent):/.test(key)) return key.split(":").length > 2 && !key.startsWith("agent:library:");
   if (key.startsWith("command:")) return !key.startsWith("command:library:");
-  return (
-    key.startsWith("installed:") ||
-    key.startsWith("hook:installed:") ||
-    key.startsWith("agent:installed:")
-  );
+  return key.startsWith("installed:");
 }
 
 function normalizeRelativePosix(value: string | undefined, machinePaths: readonly string[]): string | undefined {
