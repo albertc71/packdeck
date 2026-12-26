@@ -10,21 +10,23 @@ import { openEngine } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { recoverPluginWrites, replacePluginPath, withPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import {
-  formatWindowsIcaclsRestore,
+  encodeWindowsSecurityRequest,
   isWindowsOwnerOnlyProtectedSddl,
   parseDarwinLsAcl,
   parseLinuxLsMarker,
   parseLinuxPosixAcl,
-  parseWindowsIcaclsDacl,
+  parseWindowsDacl,
   parseWindowsSecuritySddl,
   planDarwinAclApply,
+  sameWindowsDacl,
   sameWindowsPrincipal,
   settingsAclOps,
   settingsAccessEqual,
+  windowsApplyDaclPlan,
   windowsPrivateLockArgs,
+  windowsPrivateLockDacl,
   windowsResetAclArgs,
-  windowsRestoreAclArgs,
-  windowsSecurityCommand,
+  windowsSecurityBackendCommand,
 } from "../src/settings-access.ts";
 import { atomicWrite, atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
@@ -858,16 +860,26 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     assert.deepEqual(planDarwinAclApply(stagingInheritedDeny, null), { action: "reset-then-insert", rules: [] });
     assert.deepEqual(planDarwinAclApply(darwinPlain, darwinMixed.canonical), { action: "refuse" });
 
-    // Windows CLM-safe Get-Acl SDDL parsing (full SID, well-known LA alias, trailing SACL stripped),
-    // principal comparison, protected owner-only SDDL verification, and non-shell icacls /L arguments.
+    // Windows SDDL parsing (full SID, well-known LA alias, trailing SACL stripped), DACL normalization and equality,
+    // apply planning, principal comparison, protected owner-only verification, and non-shell backend commands.
     const win1 = parseWindowsSecuritySddl("O:S-1-5-21-100-200-300-1001G:S-1-5-21-100-200-300-513D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)")!;
     const win2 = parseWindowsSecuritySddl("O:S-1-5-21-100-200-300-1001G:S-1-5-21-100-200-300-513D:AI(A;ID;FA;;;SY)(A;ID;FR;;;BU)")!;
+    const winNoAi = parseWindowsSecuritySddl("O:S-1-5-21-100-200-300-1001G:S-1-5-21-100-200-300-513D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)")!;
     const winAdmin = parseWindowsSecuritySddl("O:LAG:S-1-5-21-100-200-300-513D:P(A;;FA;;;LA)S:AI(ML;;NW;;;ME)")!;
     assert.deepEqual(win1, { owner: "S-1-5-21-100-200-300-1001", dacl: "D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)" });
     assert.deepEqual(winAdmin, { owner: "LA", dacl: "D:P(A;;FA;;;LA)" });
-    assert.equal(parseWindowsIcaclsDacl("\uFEFFsettings.json\r\nD:P(A;;FA;;;LA)S:AI(ML;;NW;;;ME)\r\n"), "D:P(A;;FA;;;LA)");
     assert.equal(parseWindowsSecuritySddl("D:P(A;;FA;;;LA)"), null);
     assert.equal(parseWindowsSecuritySddl("O:LAG:SYD:P(A;;FA;;;LA"), null);
+
+    assert.equal(sameWindowsDacl(win1.dacl, winNoAi.dacl), true);
+    assert.equal(sameWindowsDacl("D:P(A;;FA;;;LA)", "D:PAI(A;;FA;;;LA)"), true);
+    assert.equal(sameWindowsDacl("D:P(A;;FA;;;LA)", "D:AI(A;;FA;;;LA)"), false);
+    assert.equal(sameWindowsDacl("D:NO_ACCESS_CONTROL", "D:"), false);
+    assert.equal(parseWindowsDacl("D:X(A;;FA;;;LA)"), null);
+    assert.deepEqual(windowsApplyDaclPlan(winNoAi.dacl), { sddl: "D:", mode: "unprotected", pureInherited: true });
+    assert.deepEqual(windowsApplyDaclPlan("D:AI(A;;FR;;;BU)(A;ID;FA;;;SY)"), { sddl: "D:(A;;FR;;;BU)", mode: "unprotected", pureInherited: false });
+    assert.deepEqual(windowsApplyDaclPlan("D:PAI(A;;FR;;;BU)(A;;FA;;;LA)"), { sddl: "D:P(A;;FR;;;BU)(A;;FA;;;LA)", mode: "protected", pureInherited: false });
+    assert.equal(windowsPrivateLockDacl("S-1-5-21-1-1001"), "D:P(A;;FA;;;S-1-5-21-1-1001)");
 
     assert.equal(sameWindowsPrincipal("LA", "S-1-5-21-100-200-300-500"), true);
     assert.equal(sameWindowsPrincipal("S-1-5-21-100-200-300-500", "LA"), true);
@@ -876,6 +888,7 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     assert.equal(sameWindowsPrincipal("BA", "S-1-5-32-544"), true);
 
     assert.equal(settingsAccessEqual({ acl: win1.dacl, winOwner: win1.owner }, { acl: win2.dacl, winOwner: win2.owner }), false);
+    assert.equal(settingsAccessEqual({ acl: win1.dacl, winOwner: win1.owner }, { acl: winNoAi.dacl, winOwner: winNoAi.owner }), true);
     assert.equal(settingsAccessEqual({ acl: winAdmin.dacl, winOwner: "LA" }, { acl: winAdmin.dacl, winOwner: "S-1-5-21-100-200-300-500" }), true);
     assert.equal(settingsAccessEqual({ acl: win1.dacl, winOwner: win1.owner }, { acl: win1.dacl, winOwner: "S-1-5-21-100-200-300-1002" }), false);
 
@@ -885,16 +898,15 @@ test("bounded check: private pre-write staging, ownership, real Linux POSIX ACLs
     assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;LA)(A;;FR;;;BU)", "S-1-5-21-100-200-300-500"), false);
     assert.equal(isWindowsOwnerOnlyProtectedSddl("D:P(A;;FA;;;LA)EXTRA", "S-1-5-21-100-200-300-500"), false);
 
-    const trickyPath = "C:\\Users\\A & B %TEMP% | ^test\\settings.json";
-    const winCmd = windowsSecurityCommand([trickyPath]);
-    assert.match(winCmd.file, /powershell\.exe$/i);
-    assert.equal(winCmd.args.some((arg) => arg.includes(trickyPath)), false, "Windows path must travel via env, never command line");
-    assert.equal(winCmd.env.PACKDECK_SECURITY_PATHS, trickyPath);
-    assert.ok(windowsPrivateLockArgs(trickyPath, "S-1-5-21-1-1001").includes("/L"));
-    assert.ok(windowsResetAclArgs(trickyPath).includes("/L"));
+    const trickyPath = "C:\\Users\\A & B %TEMP% | ^test [café]\\settings.json";
+    const psCmd = windowsSecurityBackendCommand("powershell");
+    assert.match(psCmd.file, /powershell\.exe$/i);
+    assert.equal(psCmd.args.some((arg) => arg.includes(trickyPath)), false, "Windows path must travel via stdin JSON, never command line");
+    assert.equal("PSModulePath" in psCmd.env, false);
+    assert.match(encodeWindowsSecurityRequest({ op: "read", targets: [trickyPath] }), /\\u00e9/);
+    assert.equal(windowsPrivateLockArgs(trickyPath, "S-1-5-21-1-1001").includes("/L"), false);
+    assert.equal(windowsResetAclArgs(trickyPath).includes("/L"), false);
     assert.ok(windowsResetAclArgs(trickyPath).includes("/reset"));
-    assert.ok(windowsRestoreAclArgs("C:\\Users\\A & B", "C:\\temp\\a.sddl").includes("/L"));
-    assert.equal(formatWindowsIcaclsRestore(".tmp", "D:P(A;;FA;;;SY)").toString("utf16le"), "\uFEFF.tmp\r\nD:P(A;;FA;;;SY)\r\n");
   }
 
   // Private pre-write staging verifies 0 bytes and 0o600 BEFORE any bytes are written, and refusal writes 0 bytes.
