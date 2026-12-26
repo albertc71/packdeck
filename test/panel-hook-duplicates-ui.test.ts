@@ -109,7 +109,7 @@ test("Deduplicate says how many duplicate loads remain when Codex's old copy sti
   requests["packdeck.profile.switch"]({ name: "Work", enabled: true });
   refused.agent = "codex";
   write(path.join(dir, "codex", "hooks.json"), declared);
-  refresh();
+  await refresh();
   const press = async (key: string) => {
     await waitForDom(doc, `${key}, to press`, () => doc.querySelector(`[data-focus-key="${key}"]:not(:disabled)`));
     doc.querySelector<HTMLButtonElement>(`[data-focus-key="${key}"]`)!.click();
