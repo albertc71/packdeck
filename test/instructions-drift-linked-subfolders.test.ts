@@ -424,6 +424,7 @@ test("bounded check: every excluded linked subfolder state names the folder and 
 test("property check: linked subfolder graphs terminate, stay inside home, never double-count, and account for every linked folder (seed 0x1074a, 120 cases)", { skip: posixSkip }, (t) => {
   const rand = mulberry32(0x1074a);
   const cases = Number(process.env.PACKDECK_LINKED_RULES_CASES ?? 120);
+  let innerChecked = 0;
 
   for (let c = 0; c < cases; c += 1) {
     const root = scratchFolder(t, "packdeck-linked-prop-");
@@ -448,7 +449,7 @@ test("property check: linked subfolder graphs terminate, stay inside home, never
     writeText(path.join(root, "notes.txt"), "not a rule\n");
 
     const targetCount = 2 + Math.floor(rand() * 3);
-    const targets: Array<{ dir: string; ruleName: string; canonicalRule: string }> = [];
+    const targets: Array<{ dir: string; ruleName: string; canonicalRule: string; inner?: { name: string; mustWarn: boolean } }> = [];
     for (let i = 0; i < targetCount; i += 1) {
       const dir = path.join(root, `shared-${i}`);
       const ruleName = `r${i}${ext}`;
@@ -461,10 +462,13 @@ test("property check: linked subfolder graphs terminate, stay inside home, never
       if (roll < 0.35) {
         const dest = targets[Math.floor(rand() * targets.length)];
         linkAny(dest.dir, path.join(targets[i].dir, "hop"));
+        targets[i].inner = { name: "hop", mustWarn: false };
       } else if (roll < 0.5) {
         linkAny(rulesDir, path.join(targets[i].dir, "back-to-rules"));
+        targets[i].inner = { name: "back-to-rules", mustWarn: true };
       } else if (roll < 0.6) {
         linkAny(outside, path.join(targets[i].dir, "to-outside"));
+        targets[i].inner = { name: "to-outside", mustWarn: true };
       }
     }
 
@@ -570,25 +574,37 @@ test("property check: linked subfolder graphs terminate, stay inside home, never
         );
       }
 
+      const listedUnder = (shown: string) => rules.some((r) => r.displayPath.startsWith(`${shown}/`));
+      // The folder a warning is about, not one it mentions in brackets.
+      const named = (shown: string) => report.warnings.some((w) => w.endsWith(`: ${shown}`) || w.includes(`: ${shown} (`));
+
       for (const entry of topFolderLinks) {
-        const listedUnderLink = rules.some((r) => r.displayPath.startsWith(`${entry.shown}/`));
-        const warnedByPath = report.warnings.some((w) => w.includes(entry.shown));
         if (entry.kind === "must-warn") {
-          assert.equal(listedUnderLink, false, `case ${c}: ${entry.shown} should not have listed rules`);
-          assert.equal(warnedByPath, true, `case ${c}: ${entry.shown} left out without naming it in warnings: ${JSON.stringify(report.warnings)}`);
+          assert.equal(listedUnder(entry.shown), false, `case ${c}: ${entry.shown} should not have listed rules`);
+          assert.equal(named(entry.shown), true, `case ${c}: ${entry.shown} left out without naming it in warnings: ${JSON.stringify(report.warnings)}`);
         } else if (entry.kind === "valid") {
-          assert.equal(
-            listedUnderLink || warnedByPath,
-            true,
-            `case ${c}: valid link ${entry.shown} neither listed rules nor warned`,
-          );
+          assert.equal(listedUnder(entry.shown) || named(entry.shown), true, `case ${c}: valid link ${entry.shown} neither listed rules nor warned`);
         } else {
-          assert.equal(listedUnderLink, false, `case ${c}: non-rule file link ${entry.shown} should not list rules`);
-          assert.equal(warnedByPath, false, `case ${c}: non-rule file link ${entry.shown} should not warn`);
+          assert.equal(listedUnder(entry.shown), false, `case ${c}: non-rule file link ${entry.shown} should not list rules`);
+          assert.equal(named(entry.shown), false, `case ${c}: non-rule file link ${entry.shown} should not warn`);
         }
+      }
+
+      for (const target of targets) {
+        const listed = rules.find((r) => r.canonicalPath === target.canonicalRule);
+        if (!listed || !target.inner) continue;
+        const shown = `${path.posix.dirname(listed.displayPath)}/${target.inner.name}`;
+        if (target.inner.mustWarn) {
+          assert.equal(listedUnder(shown), false, `case ${c}: ${shown} should not have listed rules`);
+          assert.equal(named(shown), true, `case ${c}: ${shown} left out without naming it in warnings: ${JSON.stringify(report.warnings)}`);
+        } else {
+          assert.equal(listedUnder(shown) || named(shown), true, `case ${c}: ${shown} neither listed rules nor warned`);
+        }
+        innerChecked += 1;
       }
     } finally {
       while (reopen.length > 0) reopen.pop()!();
     }
   }
+  assert.ok(innerChecked >= cases / 2, `only ${innerChecked} links inside linked folders were checked in ${cases} cases`);
 });
