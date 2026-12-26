@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { descriptorReader } from "./descriptor-reader.ts";
-import { realPath } from "./paths.ts";
+import { envValue, realPath } from "./paths.ts";
 import { PackdeckError } from "./store.ts";
 
 export type RouteId = "codex" | "grok";
@@ -41,14 +41,14 @@ const LOCK_POLL_MS = 50;
 // Packdeck's own sign-ins live here, never in the library: the library is shared with agents and copied into
 // profile plugins, and a token must never travel with it. Only Packdeck's own variable moves the folder.
 export function accountsHomeFromEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform = process.platform, home = os.homedir()): string {
-  const override = env.PACKDECK_ACCOUNTS_HOME;
+  const override = envValue(env, "PACKDECK_ACCOUNTS_HOME", platform);
   if (override !== undefined) {
     if (!override.trim()) throw new PackdeckError("PACKDECK_ACCOUNTS_HOME is set but empty");
     return path.resolve(override);
   }
-  if (platform === "win32") return path.join(env.LOCALAPPDATA || path.join(home, "AppData", "Local"), "Packdeck", "accounts");
+  if (platform === "win32") return path.join(envValue(env, "LOCALAPPDATA", platform) || path.join(home, "AppData", "Local"), "Packdeck", "accounts");
   if (platform === "darwin") return path.join(home, "Library", "Application Support", "Packdeck", "accounts");
-  return path.join(env.XDG_STATE_HOME || path.join(home, ".local", "state"), "packdeck", "accounts");
+  return path.join(envValue(env, "XDG_STATE_HOME", platform) || path.join(home, ".local", "state"), "packdeck", "accounts");
 }
 
 export function overlaps(a: string, b: string): boolean {

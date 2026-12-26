@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { commandEnv, commandRunner, engineFromEnv, envOptions } from "../src/engine.ts";
 import { defaultHomes } from "../src/paths.ts";
 import { launcherEnv } from "../src/windows-job.ts";
-import { standInPath, stripAgentEnv, useStandInPath, watcherTools } from "./agent-env.ts";
+import { standInPath, stripAgentEnv, useStandInPath, watcherTools, writePosixStandIns } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -66,39 +66,6 @@ const SECURE_CASES: readonly { label: string; entries: (canary: string) => NodeJ
 
 function keysMatching(env: NodeJS.ProcessEnv, upperName: string): string[] {
   return Object.keys(env).filter((key) => key.toUpperCase() === upperName);
-}
-
-// Uses /bin/sh + a separate .cjs script so spaces in process.execPath and OS shebang length limits never break
-// execution, while keeping PATH empty of system utilities.
-function writePosixStandIns(root: string, names: readonly string[]): { bin: string; outDir: string; readCalls: (name: string) => { args: string[]; env: Record<string, string> }[] } {
-  const bin = path.join(root, "bin");
-  const outDir = path.join(root, "calls");
-  fs.mkdirSync(bin, { recursive: true });
-  fs.mkdirSync(outDir, { recursive: true });
-  const recorder = path.join(root, "record-env.cjs");
-  fs.writeFileSync(
-    recorder,
-    [
-      'const fs = require("node:fs");',
-      'const path = require("node:path");',
-      "const [name, outDir, ...args] = process.argv.slice(2);",
-      "const file = path.join(outDir, `${name}.jsonl`);",
-      'fs.appendFileSync(file, JSON.stringify({ args, env: process.env }) + "\\n");',
-    ].join("\n") + "\n",
-  );
-  for (const name of names) {
-    fs.writeFileSync(
-      path.join(bin, name),
-      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(recorder)} ${JSON.stringify(name)} ${JSON.stringify(outDir)} "$@"\n`,
-      { mode: 0o755 },
-    );
-  }
-  const readCalls = (name: string) => {
-    const file = path.join(outDir, `${name}.jsonl`);
-    if (!fs.existsSync(file)) return [];
-    return fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { args: string[]; env: Record<string, string> });
-  };
-  return { bin, outDir, readCalls };
 }
 
 function makeScratchHomes(t: TestContext, prefix: string) {

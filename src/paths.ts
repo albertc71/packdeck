@@ -95,7 +95,7 @@ export function pathsOverlap(a: string, b: string): boolean {
   }
 }
 
-export function defaultHomes(home = os.homedir()): Homes {
+export function defaultHomes(home = os.homedir(), platform: NodeJS.Platform = process.platform): Homes {
   const isRealHome = path.resolve(home) === path.resolve(os.homedir());
   return {
     userHome: home,
@@ -105,7 +105,7 @@ export function defaultHomes(home = os.homedir()): Homes {
     gemini: path.join(home, ".gemini", "config"),
     geminiCli: path.join(home, ".gemini"),
     grok: path.join(home, ".grok"),
-    ...(process.platform !== "win32" && isRealHome ? { grokSystem: "/etc/grok" } : {}),
+    ...(platform !== "win32" && isRealHome ? { grokSystem: "/etc/grok" } : {}),
     pi: path.join(home, ".pi", "agent"),
     copilot: path.join(home, ".copilot"),
     kimi: path.join(home, ".kimi"),
@@ -123,19 +123,31 @@ export function defaultHomes(home = os.homedir()): Homes {
   };
 }
 
-export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): Homes {
-  const base = defaultHomes(fallback);
-  const claude = env.PACKDECK_CLAUDE_HOME || env.CLAUDE_CONFIG_DIR || base.claude;
-  const codex = env.PACKDECK_CODEX_HOME || env.CODEX_HOME || base.codex;
-  const grok = env.PACKDECK_GROK_HOME || env.GROK_HOME || base.grok;
-  const pi = env.PACKDECK_PI_HOME || env.PI_CODING_AGENT_DIR || base.pi!;
-  const copilot = env.PACKDECK_COPILOT_HOME || base.copilot!;
-  const kimi = env.PACKDECK_KIMI_HOME || base.kimi!;
-  const kimiCode = env.PACKDECK_KIMI_CODE_HOME || base.kimiCode!;
-  const opencode = env.PACKDECK_OPENCODE_HOME || base.opencode!;
-  const cursor = env.PACKDECK_CURSOR_HOME || base.cursor!;
-  const agents = env.PACKDECK_AGENTS_HOME || base.agents!;
-  const grokSystem = env.PACKDECK_GROK_SYSTEM_DIR !== undefined ? env.PACKDECK_GROK_SYSTEM_DIR : base.grokSystem;
+// On Windows, a copied environment keeps each variable's original spelling, while Windows treats names without
+// case and passes a child the first spelling in sorted order when two differ only in case.
+export function envValue(env: NodeJS.ProcessEnv, name: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  if (platform !== "win32") return Object.hasOwn(env, name) ? env[name] : undefined;
+  const target = name.toUpperCase();
+  for (const key of Object.keys(env).sort()) {
+    if (key.toUpperCase() === target && env[key] !== undefined) return env[key];
+  }
+  return undefined;
+}
+
+export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir(), platform: NodeJS.Platform = process.platform): Homes {
+  const base = defaultHomes(fallback, platform);
+  const read = (name: string) => envValue(env, name, platform);
+  const claude = read("PACKDECK_CLAUDE_HOME") || read("CLAUDE_CONFIG_DIR") || base.claude;
+  const codex = read("PACKDECK_CODEX_HOME") || read("CODEX_HOME") || base.codex;
+  const grok = read("PACKDECK_GROK_HOME") || read("GROK_HOME") || base.grok;
+  const pi = read("PACKDECK_PI_HOME") || read("PI_CODING_AGENT_DIR") || base.pi!;
+  const copilot = read("PACKDECK_COPILOT_HOME") || base.copilot!;
+  const kimi = read("PACKDECK_KIMI_HOME") || base.kimi!;
+  const kimiCode = read("PACKDECK_KIMI_CODE_HOME") || base.kimiCode!;
+  const opencode = read("PACKDECK_OPENCODE_HOME") || base.opencode!;
+  const cursor = read("PACKDECK_CURSOR_HOME") || base.cursor!;
+  const agents = read("PACKDECK_AGENTS_HOME") || base.agents!;
+  const grokSystem = read("PACKDECK_GROK_SYSTEM_DIR") ?? base.grokSystem;
   const derivedPath = (id: string, fallbackPath: string): string => {
     if (id === "claude") return path.join(claude, "skills");
     if (id === "codex") return path.join(codex, "skills");
@@ -152,11 +164,11 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
   return {
     userHome: fallback,
     ...(process.platform === "win32" ? { windowsEnv: shellVariables(env) } : {}),
-    packdeck: env.PACKDECK_HOME ?? base.packdeck,
+    packdeck: read("PACKDECK_HOME") ?? base.packdeck,
     claude,
     codex,
-    gemini: env.PACKDECK_GEMINI_HOME ?? base.gemini,
-    geminiCli: env.PACKDECK_GEMINI_CLI_HOME ?? path.join(env.GEMINI_CLI_HOME || fallback, ".gemini"),
+    gemini: read("PACKDECK_GEMINI_HOME") ?? base.gemini,
+    geminiCli: read("PACKDECK_GEMINI_CLI_HOME") ?? path.join(read("GEMINI_CLI_HOME") || fallback, ".gemini"),
     grok,
     ...(grokSystem ? { grokSystem } : {}),
     pi,
@@ -168,7 +180,7 @@ export function homesFromEnv(env: NodeJS.ProcessEnv, fallback = os.homedir()): H
     agents,
     skillRoots: SKILL_ROOT_SPECS.map((spec, index) => ({
       id: spec.id,
-      path: env[spec.envVar] ?? derivedPath(spec.id, base.skillRoots[index].path),
+      path: read(spec.envVar) ?? derivedPath(spec.id, base.skillRoots[index].path),
       harnesses: rootHarnesses(spec.id),
       configHarnesses: rootConfigHarnesses(spec.id),
       ...(spec.system ? { system: true } : {}),
