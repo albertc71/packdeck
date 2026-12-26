@@ -291,6 +291,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
     short: spec.short,
     detected: false,
     binaryPath: null,
+    inactiveHint: null,
   }))
   const activeHarness = harnesses.find((h) => h.id === harness) ?? preview?.harness ?? null
   const previewFresh = Boolean(preview && currentSig === previewSig && !loading)
@@ -350,14 +351,14 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                 </Alert>
               ) : null}
 
-              {preview?.target.inactiveHint ? (
+              {activeHarness?.inactiveHint ? (
                 <div
                   role="status"
                   data-testid="terminal-inactive-hint"
                   className="flex items-start gap-2 rounded-lg border border-warning-border bg-warning-soft px-3 py-2 text-xs text-warning-foreground"
                 >
                   <InfoIcon className="mt-0.5 size-3.5 shrink-0" />
-                  <span>{preview.target.inactiveHint}</span>
+                  <span>{activeHarness.inactiveHint}</span>
                 </div>
               ) : null}
 
