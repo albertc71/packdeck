@@ -4,7 +4,7 @@ import path from "node:path";
 import { scanAgents } from "./agents.ts";
 import { approvedNow, loadApprovals, type Approval } from "./approvals.ts";
 import { givenHarnesses } from "./copy-switches.ts";
-import { AGENT_ROOTS, HOOK_ROOTS, normalizeHookEvent } from "./dedupe.ts";
+import { AGENT_ROOTS, HOOK_ROOTS, isInterpreterName, normalizeHookEvent } from "./dedupe.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, harnessSpec, isAgentNamed, loadsSkillAt, reloadLine } from "./harness-registry.ts";
 import { buildInstalledInventory, profileCopiesHeldOff } from "./harness-state.ts";
@@ -775,8 +775,12 @@ function extractHookCommandTarget(command: string): string {
 const READS_AS_LINE = /^[^\\/]*$|(?:^|\s)(?:["']|[a-z_]\w*=)|\s(?:--?\w|[~$]|\.{0,2}[\\/]|[a-z]+:[\\/])/i;
 
 function listedProgramTarget(program: string): string {
+  if (READS_AS_LINE.test(program)) return extractHookCommandTarget(program);
   // The Windows form also splits at /, so a project's settings written on Windows show no folder on another system.
-  return READS_AS_LINE.test(program) ? extractHookCommandTarget(program) : path.win32.basename(program);
+  const name = path.win32.basename(program);
+  // Words after an interpreter are a line too, whether it opens the text or comes after its own folder.
+  const interpreted = [program, name].map((text) => text.split(/\s+/)).find(([word, ...more]) => more.length > 0 && !/[\\/]/.test(word) && isInterpreterName(word));
+  return interpreted ? interpreted[0] : name;
 }
 
 function safeHookDisplay(hook: { kind: string; event: string; matcher?: string; command?: string; url?: string; host?: string | null; argv?: string[]; explicitArgv?: boolean }): { name: string; summary: string } {

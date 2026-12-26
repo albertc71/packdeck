@@ -20,9 +20,14 @@ const PROGRAMS: Array<[program: string, shown: string]> = [
   ["team tools/guard.sh", "guard.sh"],
   ["${CLAUDE_PROJECT_DIR}/team tools/guard.sh", "guard.sh"],
   ["C:\\team tools\\nodejs\\node.exe", "node.exe"],
+  ["/opt/node team tools/guard.sh", "guard.sh"],
   // An agent that does not know the argument list runs each of these as a command line, whose later words can be secret.
   ["node /opt/checks/guard.js s3cret", "node"],
   ["/usr/bin/node ./checks/guard.js --token s3cret", "node"],
+  ["bash checks/guard.sh s3cret", "bash"],
+  ["/usr/bin/python3 run.py s3cret", "python3"],
+  ["/opt/team tools/node run.js s3cret", "node"],
+  ["echo s3cret", "echo"],
   ["/usr/bin/curl https://hooks.example.com/T0/s3cret", "curl"],
   ["/usr/bin/env TOKEN=s3cret node guard.js", "env"],
   ["TOKEN=dev/s3cret node guard.js", "node"],
@@ -58,7 +63,7 @@ const PLACES = [
   ...PROJECT.map((place) => ({ place, state: "in a project", lists: ARGUMENTS })),
 ];
 
-test("bounded check: Loadout names a hook given with separate arguments by its program's own name, never by its folder or arguments (16 programs with 4 argument lists in 5 personal settings files and 3 project ones, and with one list switched off)", (t) => {
+test("bounded check: Loadout names a hook given with separate arguments by its program's own name, never by its folder or arguments (21 programs with 4 argument lists in 5 personal settings files and 3 project ones, and with one list switched off)", (t) => {
   let tried = 0;
   for (const { place: [agent, file, write], state, lists } of PLACES) {
     const home = scratchFolder(t, "packdeck-hook-names-");
@@ -83,5 +88,5 @@ test("bounded check: Loadout names a hook given with separate arguments by its p
     assert.doesNotMatch(formatLoadoutText(report), HIDDEN, label);
     tried += listed.length;
   }
-  assert.equal(tried, 16 * (4 * 5 + 5 + 4 * 3));
+  assert.equal(tried, 21 * (4 * 5 + 5 + 4 * 3));
 });
