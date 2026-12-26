@@ -604,17 +604,30 @@ test("other pack shapes, closed folders, custom subagent names, broken JSON and 
       }
     }
 
-    // A profile's one command is known by its own file, so a closed folder beside that file is no reason it is missing.
+    // A profile's one command or subagent is known by its own file, so a closed folder beside that file is no reason it is
+    // missing.
     {
-      const { engine, pack, at } = setupLibrary(t, { ...EVERY_PART, "commands/db/migrate.md": DEPLOY });
+      const { engine, pack, at } = setupLibrary(t, { ...EVERY_PART, "commands/db/migrate.md": DEPLOY, "agents/db/migrator.md": "---\nname: migrator\ndescription: Writes database migrations\n---\n\nWrite the migration.\n" });
       engine.createProfile("One command");
       engine.addToProfile("One command", pack.id, undefined, undefined, { kind: "command", memberName: "deploy" });
-      const reopen = [denyRead(at("commands/deploy.md")), denyRead(at("commands/db"))];
+      engine.createProfile("One agent");
+      engine.addToProfile("One agent", pack.id, undefined, undefined, { kind: "agent", memberName: "tester" });
+      const reopen = ["commands/deploy.md", "commands/db", "agents/tester.md", "agents/db"].map((place) => denyRead(at(place)));
       try {
-        assert.deepEqual(unreadRows(engine.parts() as PartsRow[]).map((r) => r.file ?? r.folder), ["commands/db", "commands/deploy.md"]);
+        assert.deepEqual(unreadRows(engine.parts() as PartsRow[]).map((r) => r.file ?? r.folder), ["agents/db", "agents/tester.md", "commands/db", "commands/deploy.md"]);
         assert.deepEqual(unreadRows(engine.parts("One command") as PartsRow[]).map((r) => r.file ?? r.folder), ["commands/deploy.md"]);
+        assert.deepEqual(unreadRows(engine.parts("One agent") as PartsRow[]).map((r) => r.file ?? r.folder), ["agents/tester.md"]);
       } finally {
         for (const allow of reopen) allow();
+      }
+      // With both files gone, the closed folder may hold a subagent of that name, but not a command saved by its own path.
+      for (const file of ["commands/deploy.md", "agents/tester.md"]) fs.rmSync(at(file));
+      const reopenFolders = ["commands/db", "agents/db"].map((place) => denyRead(at(place)));
+      try {
+        assert.deepEqual(unreadRows(engine.parts("One command") as PartsRow[]), []);
+        assert.deepEqual(unreadRows(engine.parts("One agent") as PartsRow[]).map((r) => r.folder), ["agents/db"]);
+      } finally {
+        for (const allow of reopenFolders) allow();
       }
     }
 
