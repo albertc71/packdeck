@@ -1528,7 +1528,7 @@ journey("Grok Build's plugins folder closed while Claude Code lists a profile's 
     assert.equal(await closedNotice(page, "Plugins").count(), 0, "the Third-party plugins tab names the folder in its own warning only");
 
     reopen();
-    await tab(page, "Installed");
+    await hubTab(page, "skills").click();
     await click(page, "Refresh");
     await closedNotice(page, "Plugins").waitFor({ state: "detached" });
     await everySkill("Refresh with the folder open");
@@ -1540,10 +1540,13 @@ journey("Grok Build's plugins folder closed while Claude Code lists a profile's 
 
     await tab(page, "Home");
     await profileSwitch(page, "Release").click();
-    await confirmImpactIfOpen(page);
-    await page.locator("#messages .error").waitFor();
-    assert.ok((await page.locator("#messages").innerText()).includes(plugins), "the refusal names the folder");
+    const preview = page.getByTestId("switch-preview");
+    await preview.getByRole("alert").waitFor();
+    assert.ok((await preview.getByRole("alert").innerText()).includes(plugins), "the refusal names the folder");
+    assert.ok(await preview.getByRole("button", { name: "Turn on", exact: true }).isDisabled(), "the refused switch cannot be confirmed");
     await shot(page, "closed-grok-plugins-folder-switch");
+    await preview.getByRole("button", { name: "Cancel", exact: true }).click();
+    await preview.waitFor({ state: "detached" });
     assert.equal(await profileSwitch(page, "Release").getAttribute("aria-checked"), "false");
     assert.deepEqual(settings.map((file) => fs.readFileSync(file, "utf8")), original, "no agent's settings changed");
   } finally {
