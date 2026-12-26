@@ -13,7 +13,7 @@ import { commandRunner, engineFromEnv, envOptions } from "../src/engine.ts";
 import { defaultHomes, homesFromEnv } from "../src/paths.ts";
 import { commandLimit, PackdeckError } from "../src/store.ts";
 import type { Homes } from "../src/types.ts";
-import { standInPath, stripAgentEnv, writePosixStandIns } from "./agent-env.ts";
+import { standInPath, writePosixStandIns } from "./agent-env.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 const toolkit = fileURLToPath(new URL("fixtures/toolkit/", import.meta.url));
@@ -491,8 +491,8 @@ test("engineFromEnv with copied lowercase Windows env uses custom homes, account
   fs.mkdirSync(customCodex, { recursive: true });
 
   const { bin, readCalls } = writePosixStandIns(root, ["claude", "codex"]);
+  // The platform check sets PACKDECK_REGISTER_CLI=0, which would win over the lowercase key on Windows.
   const baseEnv: NodeJS.ProcessEnv = {
-    ...stripAgentEnv(process.env),
     HOME: fallbackHome,
     USERPROFILE: fallbackHome,
     PATH: standInPath(bin),
@@ -603,7 +603,6 @@ test("commandLimit and commandRunner enforce lowercase packdeck_command_timeout_
   const quickBin = writePosixSleepStandIn(root, "quick", 50);
 
   const baseEnv: NodeJS.ProcessEnv = {
-    ...stripAgentEnv(process.env),
     HOME: root,
     USERPROFILE: root,
     PACKDECK_GROK_SYSTEM_DIR: "",
