@@ -1,14 +1,13 @@
 // Intent: a tool server of the same name set up in different agents, with no agent loading it twice, shows no Shadowed
-// warning, while same-agent duplicate loads, same-agent shadowed pairs, and symlinked config aliases keep their exact
-// classification and name only matching sources.
+// warning; an unused library pack shows Shadowed on its own row only, leaving healthy installed servers unique; and
+// same-agent duplicate loads, same-agent shadowed pairs, and linked config aliases name only matching sources.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
-import { assignDuplicateStatuses } from "../src/mcp.ts";
 import { defaultHomes, entityAllowRoots } from "../src/paths.ts";
-import type { HarnessId, McpServerRecord } from "../src/types.ts";
+import type { DuplicateStatusKind, HarnessId } from "../src/types.ts";
 import { scratchFolder } from "./scratch-folder.ts";
 
 function writeFile(filePath: string, content: string): void {
@@ -16,180 +15,178 @@ function writeFile(filePath: string, content: string): void {
   fs.writeFileSync(filePath, content, "utf8");
 }
 
-interface Template {
-  key: string;
-  sourceKind: "installed" | "library";
-  rootId: string;
-  packId: string;
-  relativePath: string;
-  harnesses: HarnessId[];
-  loads: HarnessId[];
-  fileKey: string;
-  approvalStatus?: McpServerRecord["approvalStatus"];
-  activeInProfiles?: string[];
-  stillActiveHarnesses?: HarnessId[];
+function writeLibraryPack(packdeckHome: string, packId: string, servers: Record<string, unknown>): void {
+  const packRoot = path.join(packdeckHome, "library", packId);
+  const filesRoot = path.join(packRoot, "files");
+  writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: packId }));
+  writeFile(path.join(filesRoot, "scripts", "srv.mjs"), "export const ok = true;\n");
+  writeFile(path.join(filesRoot, ".mcp.json"), JSON.stringify({ mcpServers: servers }, null, 2) + "\n");
+  writeFile(path.join(packRoot, "pack.json"), JSON.stringify({
+    id: packId,
+    source: filesRoot,
+    author: "test",
+    commit: null,
+    branch: null,
+    defaultBranch: null,
+    skills: [],
+    installedPluginNames: [],
+  }));
 }
 
-function makeRecord(tpl: Template, files: Record<string, string>, nameVariant: string): McpServerRecord {
-  const effectiveActive = tpl.loads.length > 0;
-  const states = tpl.harnesses.map((harness) => {
-    if (tpl.sourceKind === "installed") {
-      return { harness, status: effectiveActive ? ("on" as const) : ("off-external" as const), canToggle: true, mode: "stash" as const };
-    }
-    const status = tpl.stillActiveHarnesses?.includes(harness)
-      ? ("still-active" as const)
-      : (tpl.approvalStatus === "still-active" ? ("needs-yes" as const) : (tpl.approvalStatus ?? "needs-yes"));
-    return { harness, status, canToggle: false, mode: "approval" as const };
-  });
-  return {
-    id: `${tpl.key}:mcp:shared`,
-    name: nameVariant,
-    transport: "stdio",
-    storage: tpl.sourceKind === "library" ? "library-part" : "json-mcp-servers",
-    sourceKind: tpl.sourceKind,
-    rootId: tpl.rootId,
-    packId: tpl.packId,
-    sourceFile: files[tpl.fileKey],
-    relativePath: tpl.relativePath,
-    harnesses: [...tpl.harnesses],
-    states,
-    enabled: effectiveActive,
-    effectiveActive,
-    ...(tpl.approvalStatus ? { approvalStatus: tpl.approvalStatus } : {}),
-    ...(tpl.activeInProfiles ? { activeInProfiles: [...tpl.activeInProfiles] } : {}),
-    sha256: "a".repeat(64),
-    duplicateStatus: { status: "unique" },
-  };
+type FileState = "absent" | "on" | "off";
+type PackState = "absent" | "needs-yes" | "allowed-off" | "active";
+
+// Each Claude file has one possible sibling; Codex has none. Only a running pack adds a source to either agent.
+const EXPECTED_CLAUDE_FILE: Record<"on" | "off", Record<FileState, Record<"pack-off" | "pack-on", DuplicateStatusKind>>> = {
+  on: {
+    absent: { "pack-off": "unique", "pack-on": "active-duplicate" },
+    on: { "pack-off": "active-duplicate", "pack-on": "active-duplicate" },
+    off: { "pack-off": "shadowed", "pack-on": "active-duplicate" },
+  },
+  off: {
+    absent: { "pack-off": "unique", "pack-on": "shadowed" },
+    on: { "pack-off": "shadowed", "pack-on": "shadowed" },
+    off: { "pack-off": "shadowed", "pack-on": "shadowed" },
+  },
+};
+
+const EXPECTED_CODEX: Record<"on" | "off", Record<PackState, DuplicateStatusKind>> = {
+  on: { absent: "unique", "needs-yes": "unique", "allowed-off": "unique", active: "active-duplicate" },
+  off: { absent: "unique", "needs-yes": "unique", "allowed-off": "unique", active: "shadowed" },
+};
+
+const EXPECTED_PACK: Record<Exclude<PackState, "absent">, Record<FileState, Record<FileState, DuplicateStatusKind>>> = {
+  "needs-yes": {
+    absent: { absent: "unique", off: "shadowed", on: "shadowed" },
+    off: { absent: "shadowed", off: "shadowed", on: "shadowed" },
+    on: { absent: "shadowed", off: "shadowed", on: "shadowed" },
+  },
+  "allowed-off": {
+    absent: { absent: "unique", off: "shadowed", on: "shadowed" },
+    off: { absent: "shadowed", off: "shadowed", on: "shadowed" },
+    on: { absent: "shadowed", off: "shadowed", on: "shadowed" },
+  },
+  active: {
+    absent: { absent: "unique", off: "shadowed", on: "active-duplicate" },
+    off: { absent: "shadowed", off: "shadowed", on: "active-duplicate" },
+    on: { absent: "active-duplicate", off: "active-duplicate", on: "active-duplicate" },
+  },
+};
+
+function summarizeClaude(cj: FileState, cs: FileState): FileState {
+  if (cj === "on" || cs === "on") return "on";
+  if (cj === "off" || cs === "off") return "off";
+  return "absent";
 }
 
-// Rule (bounded check across all 1,452 ordered 2- and 3-record combinations of 12 distinct templates using real files
-// and a real symlinked directory on disk): for any combination of same-name MCP server records, a record is marked
-// unique whenever no other installed record in a different root resolves to the same config file and no agent targets
-// both records; symlink-alias when another installed record in a different root resolves to the same file (naming
-// only linked files); active-duplicate when no linked alias exists and at least one agent loads both records (naming
-// only overlapping loading agents); and shadowed only when another record shares at least one agent without any agent
-// loading both (naming only overlapping agents and sources).
-test("bounded check: assignDuplicateStatuses classifies all 1,452 ordered 2- and 3-record same-name combinations across agents, states, and links", (t) => {
+// The pack targets Claude Code and Codex but not Antigravity, so the latter must stay independent in every case.
+test("bounded check: engine.mcpServers() matches the written per-agent table across all 216 real-config and library-pack states", (t) => {
   const root = scratchFolder(t, "packdeck-mcp-dup-bounded-");
-  const realDir = path.join(root, "real");
-  const claudeMain = path.join(realDir, "claude.json");
-  const claudeSettings = path.join(realDir, "claude-settings.json");
-  const codexMain = path.join(realDir, "codex.toml");
-  const codexAlt = path.join(realDir, "codex-alt.toml");
-  const agMain = path.join(realDir, "ag.json");
-  const packA = path.join(realDir, "pack-a.mcp.json");
-  const packB = path.join(realDir, "pack-b.mcp.json");
-  for (const file of [claudeMain, claudeSettings, codexMain, codexAlt, agMain, packA, packB]) {
-    writeFile(file, "{}\n");
+  const homes = { ...defaultHomes(root), grokSystem: path.join(root, "grok-system") };
+  for (const dir of [homes.packdeck, homes.claude, homes.codex, homes.grok, homes.gemini]) {
+    fs.mkdirSync(dir, { recursive: true });
   }
+  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
+  const claudeJson = path.join(root, ".claude.json");
+  const claudeSettings = path.join(homes.claude, "settings.json");
+  const codexToml = path.join(homes.codex, "config.toml");
+  const agJson = path.join(homes.gemini, "mcp_config.json");
 
-  const linkDir = path.join(root, "linked-dir");
-  fs.symlinkSync(realDir, linkDir, "junction");
-  const linkedFile = path.join(linkDir, "claude.json");
+  const packStates: PackState[] = ["absent", "needs-yes", "allowed-off", "active"];
+  const fileStates: FileState[] = ["absent", "on", "off"];
+  const agStates: Array<"absent" | "on"> = ["absent", "on"];
+  let checked = 0;
 
-  const files: Record<string, string> = {
-    claudeMain,
-    claudeSettings,
-    codexMain,
-    codexAlt,
-    agMain,
-    agLinked: linkedFile,
-    packA,
-    packB,
-  };
-  const canonicalKey = (tpl: Template): string | null => {
-    if (tpl.sourceKind !== "installed") return null;
-    if (tpl.fileKey === "agLinked") return "claudeMain";
-    return tpl.fileKey;
-  };
+  for (const packState of packStates) {
+    if (packState === "needs-yes") {
+      writeLibraryPack(homes.packdeck, "shared-pack", {
+        shared: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/srv.mjs"] },
+      });
+    } else if (packState === "allowed-off") {
+      const lib = engine.mcpServers().find((s) => s.sourceKind === "library" && s.name === "shared")!;
+      engine.allowPart(lib.id, lib.approvalHash!);
+    } else if (packState === "active") {
+      const lib = engine.mcpServers().find((s) => s.sourceKind === "library" && s.name === "shared")!;
+      engine.createProfile("Work");
+      engine.addToProfile("Work", "shared-pack", undefined, undefined, { kind: "mcp", memberId: lib.id, memberName: lib.name });
+      engine.on("Work");
+    }
 
-  const templates: Template[] = [
-    { key: "claude-on", sourceKind: "installed", rootId: "claude", packId: "installed:claude", relativePath: ".claude.json", harnesses: ["claude"], loads: ["claude"], fileKey: "claudeMain" },
-    { key: "claude-off", sourceKind: "installed", rootId: "claude", packId: "installed:claude", relativePath: "settings.json", harnesses: ["claude"], loads: [], fileKey: "claudeSettings" },
-    { key: "codex-on", sourceKind: "installed", rootId: "codex", packId: "installed:codex", relativePath: "config.toml", harnesses: ["codex"], loads: ["codex"], fileKey: "codexMain" },
-    { key: "codex-off", sourceKind: "installed", rootId: "codex", packId: "installed:codex", relativePath: "config-alt.toml", harnesses: ["codex"], loads: [], fileKey: "codexAlt" },
-    { key: "ag-on", sourceKind: "installed", rootId: "gemini", packId: "installed:gemini", relativePath: "mcp_config.json", harnesses: ["antigravity"], loads: ["antigravity"], fileKey: "agMain" },
-    { key: "ag-linked", sourceKind: "installed", rootId: "gemini", packId: "installed:gemini", relativePath: "linked_mcp.json", harnesses: ["antigravity"], loads: ["antigravity"], fileKey: "agLinked" },
-    { key: "lib-needs", sourceKind: "library", rootId: "pack-a", packId: "pack-a", relativePath: ".mcp.json", harnesses: ["claude", "codex"], loads: [], fileKey: "packA", approvalStatus: "needs-yes" },
-    { key: "lib-approved-off", sourceKind: "library", rootId: "pack-a", packId: "pack-a", relativePath: "inactive.mcp.json", harnesses: ["claude", "codex"], loads: [], fileKey: "packA", approvalStatus: "allowed" },
-    { key: "lib-approved-on", sourceKind: "library", rootId: "pack-b", packId: "pack-b", relativePath: "active.mcp.json", harnesses: ["claude", "codex"], loads: ["claude", "codex"], fileKey: "packB", approvalStatus: "allowed", activeInProfiles: ["Work"] },
-    { key: "lib-still-claude", sourceKind: "library", rootId: "pack-a", packId: "pack-a", relativePath: "still-cl.mcp.json", harnesses: ["claude", "codex"], loads: ["claude"], fileKey: "packA", approvalStatus: "still-active", stillActiveHarnesses: ["claude"] },
-    { key: "lib-still-codex", sourceKind: "library", rootId: "pack-b", packId: "pack-b", relativePath: "still-cx.mcp.json", harnesses: ["claude", "codex"], loads: ["codex"], fileKey: "packB", approvalStatus: "still-active", stillActiveHarnesses: ["codex"] },
-    { key: "lib-codex-only", sourceKind: "library", rootId: "pack-b", packId: "pack-b", relativePath: "codex-only.mcp.json", harnesses: ["codex"], loads: ["codex"], fileKey: "packB", approvalStatus: "allowed", activeInProfiles: ["Work"] },
-  ];
+    for (const cj of fileStates) {
+      if (cj === "absent") fs.rmSync(claudeJson, { force: true });
+      else writeFile(claudeJson, JSON.stringify({ mcpServers: { shared: { command: "echo", args: ["cj"], ...(cj === "off" ? { disabled: true } : {}) } } }, null, 2) + "\n");
 
-  const nameVariants = ["shared", "Shared", "SHARED"];
-  const tuples: Template[][] = [];
-  for (let i = 0; i < templates.length; i++) {
-    for (let j = 0; j < templates.length; j++) {
-      if (j === i) continue;
-      tuples.push([templates[i], templates[j]]);
-      for (let k = 0; k < templates.length; k++) {
-        if (k === i || k === j) continue;
-        tuples.push([templates[i], templates[j], templates[k]]);
+      for (const cs of fileStates) {
+        if (cs === "absent") fs.rmSync(claudeSettings, { force: true });
+        else writeFile(claudeSettings, JSON.stringify({ mcpServers: { Shared: { command: "echo", args: ["cs"], ...(cs === "off" ? { disabled: true } : {}) } } }, null, 2) + "\n");
+
+        for (const cx of fileStates) {
+          if (cx === "absent") fs.rmSync(codexToml, { force: true });
+          else writeFile(codexToml, `[mcp_servers.SHARED]\ncommand = "echo"\nargs = ["cx"]\n${cx === "off" ? "enabled = false\n" : ""}`);
+
+          for (const ag of agStates) {
+            if (ag === "absent") fs.rmSync(agJson, { force: true });
+            else writeFile(agJson, JSON.stringify({ mcpServers: { shared: { command: "echo", args: ["ag"] } } }, null, 2) + "\n");
+
+            const servers = engine.mcpServers().filter((s) => s.name.toLowerCase() === "shared");
+            const label = `pack=${packState} cj=${cj} cs=${cs} cx=${cx} ag=${ag}`;
+            const packKey = packState === "active" ? "pack-on" : "pack-off";
+
+            function checkInstalled(id: string, agent: HarnessId, expected: DuplicateStatusKind) {
+              const { duplicateStatus } = servers.find((s) => s.id === id)!;
+              const context = label + " -> " + id;
+              if (expected === "unique") {
+                assert.deepEqual(duplicateStatus, { status: "unique" }, context);
+                return;
+              }
+              assert.equal(duplicateStatus.status, expected, context);
+              assert.deepEqual(duplicateStatus.harnesses, [agent], context);
+              const unrelated = agent === "claude" ? /config\.toml|mcp_config\.json/ : /\.claude\.json|settings\.json|mcp_config\.json/;
+              assert.doesNotMatch(duplicateStatus.detail!, unrelated, context);
+              if (packState !== "active") assert.doesNotMatch(duplicateStatus.detail!, /shared-pack/, context);
+            }
+            if (cj !== "absent") checkInstalled("claude-json:mcp:shared", "claude", EXPECTED_CLAUDE_FILE[cj][cs][packKey]);
+            if (cs !== "absent") checkInstalled("claude-settings:mcp:Shared", "claude", EXPECTED_CLAUDE_FILE[cs][cj][packKey]);
+            if (cx !== "absent") checkInstalled("codex:mcp:SHARED", "codex", EXPECTED_CODEX[cx][packState]);
+            if (ag === "on") checkInstalled("gemini:mcp:shared", "antigravity", "unique");
+
+            if (packState !== "absent") {
+              const rec = servers.find((s) => s.sourceKind === "library")!;
+              const claudeSum = summarizeClaude(cj, cs);
+              const want = EXPECTED_PACK[packState][claudeSum][cx];
+              assert.equal(rec.duplicateStatus.status, want, `${label} -> pack`);
+              if (want === "unique") {
+                assert.deepEqual(rec.duplicateStatus, { status: "unique" }, `${label} -> pack unique`);
+              } else {
+                const wantAgents: HarnessId[] = [];
+                if (want === "active-duplicate") {
+                  if (claudeSum === "on") wantAgents.push("claude");
+                  if (cx === "on") wantAgents.push("codex");
+                } else {
+                  if (claudeSum !== "absent") wantAgents.push("claude");
+                  if (cx !== "absent") wantAgents.push("codex");
+                }
+                assert.deepEqual(rec.duplicateStatus.harnesses, wantAgents, `${label} -> pack harnesses`);
+                const detail = rec.duplicateStatus.detail ?? "";
+                assert.equal(detail.includes("mcp_config.json"), false, `${label} -> pack must not cite antigravity`);
+                if (want === "shadowed") {
+                  assert.equal(
+                    detail.startsWith("Approved in library (not active in any running profile);"),
+                    packState === "allowed-off",
+                    `${label} -> pack approved-inactive wording`,
+                  );
+                }
+              }
+            }
+
+            checked++;
+          }
+        }
       }
     }
   }
-  assert.equal(tuples.length, 1452);
 
-  for (const tuple of tuples) {
-    const records = tuple.map((tpl, idx) => makeRecord(tpl, files, nameVariants[idx]));
-    assignDuplicateStatuses(records);
-    const label = tuple.map((tpl) => tpl.key).join(" + ");
-
-    for (let i = 0; i < tuple.length; i++) {
-      const cur = tuple[i];
-      const rec = records[i];
-      const others = tuple.filter((_, idx) => idx !== i);
-      const curCanon = canonicalKey(cur);
-      const expectedLinked = curCanon !== null
-        ? others.filter((o) => canonicalKey(o) === curCanon && o.rootId !== cur.rootId)
-        : [];
-      const expectedLoadedAgents = new Set<HarnessId>();
-      for (const o of others) {
-        for (const h of o.loads) {
-          if (cur.loads.includes(h)) expectedLoadedAgents.add(h);
-        }
-      }
-      const expectedOverlappingOthers = others.filter((o) => o.harnesses.some((h) => cur.harnesses.includes(h)));
-      const expectedOverlappingAgents = new Set<HarnessId>();
-      for (const o of expectedOverlappingOthers) {
-        for (const h of o.harnesses) {
-          if (cur.harnesses.includes(h)) expectedOverlappingAgents.add(h);
-        }
-      }
-
-      if (expectedLinked.length > 0) {
-        assert.equal(rec.duplicateStatus.status, "symlink-alias", `${label} -> ${cur.key}`);
-        const linkedAgents = new Set(expectedLinked.flatMap((o) => o.harnesses.filter((h) => cur.harnesses.includes(h))));
-        assert.deepEqual(new Set(rec.duplicateStatus.harnesses ?? []), linkedAgents, `${label} -> ${cur.key} linked harnesses`);
-        for (const o of others) {
-          const mentioned = (rec.duplicateStatus.detail ?? "").includes(o.relativePath);
-          assert.equal(mentioned, expectedLinked.includes(o), `${label} -> ${cur.key} linked detail ${o.relativePath}`);
-        }
-      } else if (expectedLoadedAgents.size > 0) {
-        assert.equal(rec.duplicateStatus.status, "active-duplicate", `${label} -> ${cur.key}`);
-        assert.deepEqual(new Set(rec.duplicateStatus.harnesses ?? []), expectedLoadedAgents, `${label} -> ${cur.key} active harnesses`);
-      } else if (expectedOverlappingAgents.size > 0) {
-        assert.equal(rec.duplicateStatus.status, "shadowed", `${label} -> ${cur.key}`);
-        assert.deepEqual(new Set(rec.duplicateStatus.harnesses ?? []), expectedOverlappingAgents, `${label} -> ${cur.key} shadowed harnesses`);
-        const detail = rec.duplicateStatus.detail ?? "";
-        const wantApprovedPrefix = cur.sourceKind === "library" && cur.approvalStatus === "allowed" && cur.loads.length === 0;
-        assert.equal(detail.startsWith("Approved in library (not active in any running profile);"), wantApprovedPrefix, `${label} -> ${cur.key} approvedInactive wording`);
-        for (const o of others) {
-          const ref = `${o.packId}/${o.relativePath}`;
-          assert.equal(detail.includes(ref), expectedOverlappingOthers.includes(o), `${label} -> ${cur.key} shadowed detail ${ref}`);
-        }
-      } else {
-        assert.deepEqual(rec.duplicateStatus, { status: "unique" }, `${label} -> ${cur.key} must stay unique when no agent overlaps`);
-      }
-    }
-
-    // Re-running assignDuplicateStatuses on a reduced set resets prior status cleanly.
-    const single = [records[0]];
-    assignDuplicateStatuses(single);
-    assert.deepEqual(single[0].duplicateStatus, { status: "unique" }, `${label} -> single reset`);
-  }
+  assert.equal(checked, 216);
 });
 
 test("same-name MCP server configured once per agent across all 9 agents shows no Shadowed warning, including when stashed", (t) => {
@@ -213,7 +210,6 @@ test("same-name MCP server configured once per agent across all 9 agents shows n
     assert.deepEqual(srv.duplicateStatus, { status: "unique" }, `${srv.id} must be unique across disjoint agents`);
   }
 
-  // Disabling Claude's copy (stashed) keeps all 9 unique.
   engine.toggleMcpServer("claude-json:mcp:Context7", false);
   const afterStash = engine.mcpServers().filter((s) => s.name.toLowerCase() === "context7");
   assert.equal(afterStash.length, 9);
@@ -223,90 +219,74 @@ test("same-name MCP server configured once per agent across all 9 agents shows n
   }
 });
 
-test("same-agent overlap warns only on the overlapping agent and never leaks onto a third agent or unrelated detail", (t) => {
-  const root = scratchFolder(t, "packdeck-mcp-same-agent-");
+test("refused, partial still-active, and omitted library pack copies never mark a healthy Codex or winning pack server Shadowed", (t) => {
+  const root = scratchFolder(t, "packdeck-mcp-pack-row-only-");
   const homes = { ...defaultHomes(root), grokSystem: path.join(root, "grok-system") };
+  for (const dir of [homes.packdeck, homes.claude, homes.codex, homes.grok, homes.gemini]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
 
-  const claudeJson = path.join(root, ".claude.json");
-  const claudeSettings = path.join(homes.claude, "settings.json");
-  const codexToml = path.join(homes.codex, "config.toml");
-
-  writeFile(claudeJson, JSON.stringify({ mcpServers: { shared: { command: "echo", args: ["a"] } } }, null, 2) + "\n");
-  writeFile(claudeSettings, JSON.stringify({ mcpServers: { shared: { command: "echo", args: ["b"] } } }, null, 2) + "\n");
-  writeFile(codexToml, '[mcp_servers.shared]\ncommand = "echo"\nargs = ["c"]\n');
-
+  writeFile(path.join(homes.codex, "config.toml"), '[mcp_servers.remote]\nurl = "https://remote.example/mcp"\n');
+  writeLibraryPack(homes.packdeck, "refused-pack", {
+    remote: { command: "npx", args: ["-y", "remote-srv"] },
+  });
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
-
-  // Both Claude files active -> Claude copies are active-duplicate, Codex is unique.
-  const bothActive = engine.mcpServers().filter((s) => s.name === "shared");
-  assert.equal(bothActive.find((s) => s.id === "claude-json:mcp:shared")!.duplicateStatus.status, "active-duplicate");
-  assert.equal(bothActive.find((s) => s.id === "claude-settings:mcp:shared")!.duplicateStatus.status, "active-duplicate");
-  assert.deepEqual(bothActive.find((s) => s.id === "codex:mcp:shared")!.duplicateStatus, { status: "unique" });
-
-  // Disable Claude settings.json copy -> Claude copies are shadowed naming only Claude, Codex stays unique.
-  writeFile(claudeSettings, JSON.stringify({ mcpServers: { shared: { command: "echo", args: ["b"], disabled: true } } }, null, 2) + "\n");
-  const oneDisabled = engine.mcpServers().filter((s) => s.name === "shared");
-  const claudeJsonRec = oneDisabled.find((s) => s.id === "claude-json:mcp:shared")!;
-  const claudeSettingsRec = oneDisabled.find((s) => s.id === "claude-settings:mcp:shared")!;
-  const codexRec = oneDisabled.find((s) => s.id === "codex:mcp:shared")!;
-  assert.deepEqual(claudeJsonRec.duplicateStatus, {
+  const remoteRecords = engine.mcpServers().filter((s) => s.name === "remote");
+  assert.deepEqual(remoteRecords.find((s) => s.id === "codex:mcp:remote")!.duplicateStatus, { status: "unique" });
+  assert.deepEqual(remoteRecords.find((s) => s.sourceKind === "library")!.duplicateStatus, {
     status: "shadowed",
-    harnesses: ["claude"],
-    detail: "Same server name also appears in installed:claude/settings.json",
+    harnesses: ["codex"],
+    detail: "Same server name also appears in installed:codex/config.toml",
   });
-  assert.deepEqual(claudeSettingsRec.duplicateStatus, {
-    status: "shadowed",
-    harnesses: ["claude"],
-    detail: "Same server name also appears in installed:claude/.claude.json",
+
+  // Only Claude Code reads the old marketplace copy after approval is withdrawn.
+  writeFile(path.join(homes.codex, "config.toml"), '[mcp_servers.notes]\ncommand = "echo"\nargs = ["codex"]\n');
+  writeLibraryPack(homes.packdeck, "notes-pack", {
+    notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/srv.mjs"] },
   });
-  assert.deepEqual(codexRec.duplicateStatus, { status: "unique" });
-});
+  const notesLib = engine.mcpServers().find((s) => s.sourceKind === "library" && s.name === "notes")!;
+  engine.allowPart(notesLib.id, notesLib.approvalHash!);
+  engine.createProfile("Notes");
+  engine.addToProfile("Notes", "notes-pack");
+  engine.on("Notes");
+  const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-notes");
+  const savedCopy = path.join(root, "saved-notes-copy");
+  fs.cpSync(generated, savedCopy, { recursive: true });
+  engine.denyPart(notesLib.id);
+  fs.rmSync(generated, { recursive: true, force: true });
+  fs.cpSync(savedCopy, generated, { recursive: true });
 
-test("inactive library server overlaps only its target agents while Antigravity stays unique", (t) => {
-  const root = scratchFolder(t, "packdeck-mcp-lib-disjoint-");
-  const homes = { ...defaultHomes(root), grokSystem: path.join(root, "grok-system") };
+  const notesRecords = engine.mcpServers().filter((s) => s.name === "notes");
+  const notesPackRec = notesRecords.find((s) => s.sourceKind === "library")!;
+  assert.equal(notesPackRec.approvalStatus, "still-active");
+  assert.deepEqual(notesRecords.find((s) => s.id === "codex:mcp:notes")!.duplicateStatus, { status: "unique" });
+  assert.deepEqual(notesPackRec.states.filter((state) => state.status === "still-active").map((state) => state.harness), ["claude"]);
+  assert.deepEqual(notesPackRec.duplicateStatus, { status: "unique" }, "Claude-only copy does not overlap Codex");
 
-  writeFile(path.join(root, ".claude.json"), JSON.stringify({ mcpServers: { notes: { command: "echo", args: ["claude"] } } }, null, 2) + "\n");
-  writeFile(path.join(homes.gemini, "mcp_config.json"), JSON.stringify({ mcpServers: { notes: { command: "echo", args: ["ag"] } } }, null, 2) + "\n");
-
-  const packRoot = path.join(homes.packdeck, "library", "notes-pack");
-  const filesRoot = path.join(packRoot, "files");
-  writeFile(path.join(filesRoot, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "notes-pack" }));
-  writeFile(path.join(filesRoot, "scripts", "notes.mjs"), "export const ok = true;\n");
-  writeFile(path.join(filesRoot, ".mcp.json"), JSON.stringify({
-    mcpServers: { notes: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/notes.mjs"] } },
-  }, null, 2) + "\n");
-  writeFile(path.join(packRoot, "pack.json"), JSON.stringify({
-    id: "notes-pack",
-    source: filesRoot,
-    author: "test",
-    commit: null,
-    branch: null,
-    defaultBranch: null,
-    skills: [],
-    installedPluginNames: [],
-  }));
-
-  const engine = openEngine({ home: homes.packdeck, homes, allowRoots: entityAllowRoots(homes), registerWithCli: false });
-  const lib = engine.mcpServers().find((s) => s.sourceKind === "library" && s.name === "notes")!;
-  engine.allowPart(lib.id, lib.approvalHash!);
-
-  const servers = engine.mcpServers().filter((s) => s.name === "notes");
-  const agRec = servers.find((s) => s.id === "gemini:mcp:notes")!;
-  const claudeRec = servers.find((s) => s.id === "claude-json:mcp:notes")!;
-  const libRec = servers.find((s) => s.sourceKind === "library")!;
-
-  assert.deepEqual(agRec.duplicateStatus, { status: "unique" });
-  assert.deepEqual(claudeRec.duplicateStatus, {
-    status: "shadowed",
-    harnesses: ["claude"],
-    detail: "Same server name also appears in notes-pack/.mcp.json",
+  // The inactive copy must not count as a second load when the profile emits only one of two matching parts.
+  writeLibraryPack(homes.packdeck, "pack-a", {
+    winner: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/srv.mjs"] },
   });
-  assert.deepEqual(libRec.duplicateStatus, {
-    status: "shadowed",
-    harnesses: ["claude"],
-    detail: "Approved in library (not active in any running profile); same name also appears in installed:claude/.claude.json",
+  writeLibraryPack(homes.packdeck, "pack-b", {
+    winner: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/srv.mjs"] },
   });
+  for (const s of engine.mcpServers().filter((m) => m.name === "winner")) {
+    engine.allowPart(s.id, s.approvalHash!);
+  }
+  engine.createProfile("Dual");
+  engine.addToProfile("Dual", "pack-a");
+  engine.addToProfile("Dual", "pack-b");
+  engine.on("Dual");
+  const winnerRecords = engine.mcpServers().filter((s) => s.name === "winner");
+  const activeWin = winnerRecords.find((s) => s.effectiveActive)!;
+  const omittedLose = winnerRecords.find((s) => !s.effectiveActive)!;
+  assert.deepEqual(activeWin.duplicateStatus, { status: "unique" });
+  assert.equal(omittedLose.duplicateStatus.status, "shadowed");
+  assert.deepEqual([...(omittedLose.duplicateStatus.harnesses ?? [])].sort(), ["claude", "codex", "grok"]);
+  assert.equal(
+    omittedLose.duplicateStatus.detail,
+    `Approved in library (not active in any running profile); same name also appears in ${activeWin.packId}/.mcp.json`,
+  );
 });
 
 test("symlinked config folder marks only the linked pair as symlink-alias and leaves a third agent unique", (t) => {
