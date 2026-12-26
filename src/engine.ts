@@ -29,7 +29,7 @@ import {
 import { computeSnapshotDrift } from "./doctor.ts";
 import { computeTriggerTest } from "./trigger-test.ts";
 import { computeBlindSpots, type BlindSpotOptions } from "./blind-spots.ts";
-import { closedAgentFolders, couldNotOpen, foldersToLeaveOut, insideClosed, isLeftOut, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
+import { closedAgentFolders, couldNotOpen, foldersToLeaveOut, insideClosed, isLeftOut, isShowing, leavingOut, leftOutAt, whileShowing, type ClosedFolder } from "./closed-folders.ts";
 import { computeLoadout, type LoadoutReport } from "./loadout.ts";
 import { configHarnessesForRoot, defaultHomes, entityAllowRoots, envValue, harnessRootForInstalledPack, harnessesForRoot, homesFromEnv, libraryRoot, packDir, packFilesRoot, pathsOverlap, pluginSlug, readPlain, resolveInstalledAgentFile, resolveInstalledCommandFile, routeLeaf, sameEntry, skillLinkName, skillNameKey, skillRootMeta, withCustomSkillRoots } from "./paths.ts";
 import { antigravityExcludes, buildInstalledInventory, normalizePath, type InstalledSkillView } from "./harness-state.ts";
@@ -3094,7 +3094,8 @@ export function openEngine(options: EngineOptions) {
         const before = loadSettings(options.home);
         saveSettings(options.home, { ...before, grokDedupeMode: mode });
         try {
-          return apply(options.home, options);
+          return leavingClosed(() => apply(options.home, options), named,
+            "it saved the setting but changed nothing there. Once you can open that folder, run packdeck dedupe --fix.");
         } catch (error) {
           saveSettings(options.home, before);
           throw error;
@@ -3103,6 +3104,19 @@ export function openEngine(options: EngineOptions) {
     },
     dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
       const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
+      // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
+      // A standalone report needs its own warnings, not a clean bill of health for a partial scan.
+      if (!opts?.fix && !isShowing()) {
+        const { agents, subagents } = closedFolders();
+        const closed = [...agents, ...subagents];
+        if (closed.length) {
+          const report = leavingOut(closed, () => check(registry().homes));
+          for (const folder of closed) report.warnings.push({
+            code: "unreadable-path", path: folder.path, message: `${couldNotOpen(folder)}, so it left that folder out of the duplicate check.`,
+          });
+          return { ...report, clean: false };
+        }
+      }
       if (!opts?.fix) return check(registry().homes);
       let left: ClosedFolder[] = [];
       const applied = locked(() => leavingClosed((closed) => {
