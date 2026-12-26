@@ -3066,7 +3066,7 @@ export function openEngine(options: EngineOptions) {
       // The check leaves out the folders the fix named and no others, so one that closed since then stops it by name. It
       // looks only at the agents the fix looked at: the plugin of any other still holds each skill ~/.agents/skills gives
       // that agent too, and running the fix again would not take those out.
-      return { ...leavingOut(left, () => check(withPresentAgents(registry().homes))), applied };
+      return { ...leavingOut(left, () => check(registry().homes)), applied };
     },
     loadout(opts?: { workspaceDir?: string; pendingReloads?: string[] }): LoadoutReport {
       const expanded = auditWorkspace(opts?.workspaceDir, os.homedir());

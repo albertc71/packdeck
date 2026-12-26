@@ -4774,7 +4774,11 @@ if (payload.includes("rm -rf")) {
   await grokDedupeSelect.selectOption("smart-omission");
   await idle(page);
 
-  // 2. Home names the skill the Grok Build desktop app loads twice and offers Deduplicate, then the Library's Hooks tab
+  // Only the Grok Build desktop app loads both copies. Its terminal reads just the first.
+  await tab(page, "Home");
+  assert.doesNotMatch(await page.locator("#content").innerText(), /may load twice/);
+  fs.mkdirSync(env.PACKDECK_CURSOR_HOME);
+  await rescan(page);
   await tab(page, "Home");
   assert.match(await page.locator('[data-need="duplicates"]').innerText(), /^1 thing may load twice/);
   await page.locator('[data-focus-key="dedupe-details-toggle"]').click();

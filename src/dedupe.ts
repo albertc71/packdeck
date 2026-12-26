@@ -8,7 +8,7 @@ import { COPY_HARNESSES, givenHarnesses } from "./copy-switches.ts";
 import { frontMatterText, readFrontMatter, SKILL_MD_BYTES } from "./front-matter.ts";
 import { HARNESSES, agentName, harnessSpec, loadsSkillAt } from "./harness-registry.ts";
 import { closedBy, isLeftOut, isShowing, whileShowing, type ClosedFolder } from "./closed-folders.ts";
-import { isOpenFolder } from "./harnesses.ts";
+import { isOpenFolder, withPresentAgents } from "./harnesses.ts";
 import { buildInstalledInventory, normalizePath, type SettingsReader } from "./harness-state.ts";
 import { readHookHome, type HomeReader, type HookHome } from "./hook-home.ts";
 import { insideRoot, isPluginSlug, lstatOrAbsent, packFilesRoot, pluginSlug, resolveHarnessHomes, skillLinkName, skillNameKey } from "./paths.ts";
@@ -2901,9 +2901,10 @@ function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: Dedupe
 
 export function runDedupeCheck(
   home: string,
-  homes: Homes,
+  registered: Homes,
   options?: { verifyGrok?: boolean; grokBin?: string },
 ): DedupeReport {
+  const homes = withPresentAgents(registered);
   const settings = loadSettings(home);
   const grokMode: GrokDedupeMode = settings.grokDedupeMode ?? "smart-omission";
   const profiles = loadProfiles(home);
@@ -2913,7 +2914,9 @@ export function runDedupeCheck(
   const state = loadState(home);
   const inventory: Inventory = new Map();
 
-  const { items: rootItems, warnings, grokCompat } = scanRootItems(homes, home, grokMode);
+  // The scan takes every agent, as the panel's hook and server checks do: they share one scan only while they ask for it
+  // with the same homes, and an absent agent has no settings that could change what it finds.
+  const { items: rootItems, warnings, grokCompat } = scanRootItems(registered, home, grokMode);
   if (switchesError) warnings.push({ code: "unreadable-path", path: path.join(home, SWITCHES_FILE), message: switchesError });
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes);
 
