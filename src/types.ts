@@ -45,6 +45,8 @@ export interface UnopenedFolder {
   hookFolder?: true;
   // A folder of commands, such as ~/.claude/commands, or one inside it.
   commandFolder?: true;
+  // An agent's plugins folder that Packdeck looks in for the profiles' plugins: ~/.grok/plugins.
+  pluginFolder?: true;
 }
 
 export type GitRefKind = "branch" | "tag" | "commit";

@@ -3116,8 +3116,8 @@ export function openEngine(options: EngineOptions) {
         }
       });
     },
-    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string }): DedupeReport & { applied?: ApplyReport } {
-      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin });
+    dedupe(opts?: { fix?: boolean; verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"] }): DedupeReport & { applied?: ApplyReport } {
+      const check = (homes: Homes) => runDedupeCheck(options.home, homes, { verifyGrok: opts?.verifyGrok, grokBin: opts?.grokBin, unopened: opts?.unopened });
       // The desktop snapshot already names unopened folders and shares its scan with the rest of the Library.
       // A standalone report needs its own warnings, not a clean bill of health for a partial scan; runDedupeCheck leaves
       // out absent agents, including any whose own folder is closed, while leavingOut skips the closed folders themselves.

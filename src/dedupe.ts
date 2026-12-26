@@ -16,7 +16,7 @@ import { insideRoot, insideSource, isPluginSlug, lstatOrAbsent, packFilesRoot, p
 import { ANTIGRAVITY_EVENTS, askedProgram, COMMANDS_RECORD, envProgram, gateFrontMatter, installedAt, packParts, PLAIN_WORD, targetEntry, withoutQuestion, type Inventory } from "./plugin-parts.ts";
 import { parkedNames } from "./plugin-writes.ts";
 import { profileOwnFile } from "./quarantine.ts";
-import { discoverSkills, isGone, linksBefore } from "./skills.ts";
+import { discoverSkills, isGone, linksBefore, type DiscoverOptions } from "./skills.ts";
 import { type inventorySkills, isWholePackMember, loadEntityQuarantine, loadPacks, loadProfiles, loadSettings, loadState, packageRunnersAllowed, pluginSkills, readableQuarantine, readingLibrary, readSwitches, settingsRead, unreadInLibrary, unreadSetting, SWITCHES_FILE } from "./store.ts";
 import { assignmentValue, parseTomlHooks, readTomlTableBooleans, tomlStatements, tomlStringArrayItems } from "./toml-edit.ts";
 import type { EntityQuarantineEntry, GrokDedupeMode, HarnessId, Homes, InstalledCopy, PackRecord, Profile, QuarantineEntry, SkillRecord, SkillSwitch } from "./types.ts";
@@ -2807,6 +2807,7 @@ export function evaluateGrokFallbacks(
   profiles: readonly Profile[],
   recordedSlugs: readonly string[],
   warnings?: DedupeWarning[],
+  unopened?: DiscoverOptions["unopened"],
 ): GrokFallbackStatus[] {
   const homeScope = homes.userHome ?? "";
   if (!isOpenFolder(homes.grok) || homes.inactiveAgents?.includes("grok")) return [];
@@ -2845,17 +2846,31 @@ export function evaluateGrokFallbacks(
   for (const slug of claudePd.installed) addSource(slug, "claude-installed");
 
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
+  // Whether something lies under a plugin's name. While only showing, a folder that keeps Packdeck from telling is named
+  // and the answer is undefined; anywhere else the work stops, because a write has to know whose plugin it would touch.
+  const lookUp = (slug: string): boolean | undefined => {
+    try {
+      return fs.lstatSync(path.join(grokPluginsDir, slug), { throwIfNoEntry: false }) !== undefined;
+    } catch (error) {
+      if (!isShowing()) throw error;
+      unopened?.(path.join(homes.grok, "plugins"), error as NodeJS.ErrnoException);
+      return undefined;
+    }
+  };
   const out: GrokFallbackStatus[] = [];
   for (const [slug, sources] of [...sourcesBySlug].sort(([a], [b]) => a.localeCompare(b))) {
     const desired = activeProfileSlugs.has(slug) ? "enabled" : "disabled";
     const inGrokEnabled = grokEnabled.has(slug);
     const inGrokDisabled = grokDisabled.has(slug);
-    const grokFolder = path.join(grokPluginsDir, slug);
-    const foreign = !recordedSet.has(slug) && fs.lstatSync(grokFolder, { throwIfNoEntry: false }) !== undefined;
+    // A recorded plugin is Packdeck's own, so only showing looks for it, to name a folder that hides it.
+    const recorded = recordedSet.has(slug);
+    const found = recorded && !isShowing() ? true : lookUp(slug);
+    const foreign = !recorded && found === true;
     // An unmanaged folder remains a confirmed finding, independent of the fallback lists.
     if (settingsUnknown && !foreign) continue;
     const claudeCouldLeak = sources.has("claude-enabled") || (!unknownOverrides && sources.has("claude-installed"));
-    const leaked = !foreign && (
+    // One that could not be looked up may be someone else's, so it is not called a leak that the fix would end.
+    const leaked = (recorded || found === false) && (
       (desired === "disabled" && claudeCouldLeak && !inGrokDisabled) ||
       (inGrokEnabled && inGrokDisabled) ||
       (desired === "disabled" && inGrokEnabled)
@@ -3117,12 +3132,13 @@ export function loadedPlugins(
   homes: Homes,
   profiles: readonly Profile[],
   warnings?: DedupeWarning[],
+  unopened?: DiscoverOptions["unopened"],
 ): { plugins: { harness: CopyHarness; profile: Profile; slug: string; folder: string; installedInCodex: boolean }[]; grokFallbacks: GrokFallbackStatus[] } {
   const grokPluginsDir = resolveGrokPluginsDir(homes.grok);
   const recordedGrokSlugs = Object.keys(loadState(home).grokPlugins ?? {})
     .filter((dest) => normalizePath(path.dirname(dest)) === normalizePath(grokPluginsDir))
     .map((dest) => path.basename(dest));
-  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings);
+  const grokFallbacks = evaluateGrokFallbacks(homes, profiles, recordedGrokSlugs, warnings, unopened);
   const inGrok = new Set(grokFallbacks.filter((item) => !item.inGrokDisabled && (item.inGrokEnabled || item.sources.includes("recorded"))).map((item) => item.slug));
   const config = path.join(homes.gemini, "config.json");
   const agySettings = (readingLibrary() ? readJsonSettings(config) : readJsonSafe(config, [], "antigravity", homes.userHome ?? ""))?.plugins;
@@ -3256,7 +3272,7 @@ function publishedTwinDetail(harness: CopyHarness, twin: DedupeItem, pub: Dedupe
 export function runDedupeCheck(
   home: string,
   registered: Homes,
-  options?: { verifyGrok?: boolean; grokBin?: string },
+  options?: { verifyGrok?: boolean; grokBin?: string; unopened?: DiscoverOptions["unopened"] },
 ): DedupeReport {
   // A skill folder that cannot be opened must not stop a report that writes nothing. Only this look passes over it: the
   // scan below names it, and still stops at an agent's own closed folder unless the caller is showing.
@@ -3276,7 +3292,7 @@ export function runDedupeCheck(
   if (switchesError) warnings.push({ code: "unreadable-path", path: path.join(home, SWITCHES_FILE), message: switchesError });
   const profileItems = buildProfileItems(home, profiles, packs, approvals, switches, inventory, warnings, false, homes);
 
-  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings);
+  const { plugins, grokFallbacks } = loadedPlugins(home, homes, profiles, warnings, options?.unopened);
 
   const harnesses: HarnessDedupeSelection[] = [];
   const activeDuplicates: DedupeOverlap[] = [];
