@@ -265,7 +265,7 @@ export function codeViews(folder: string, environment: () => Homes = () => homes
             const records = readRecords(home);
             if (records.length >= 256) throw new PackdeckError("Run Restore before switching more skills; the record of switches is full");
             const record = path.join(home, RECORD_FILE);
-            const set = applyFileSet(home, `Switch ${row.name} ${enabled ? "on" : "off"} for ${binding.name} in ${binding.file}`, [record, binding.file], () => {
+            const set = applyFileSet(home, `Switch ${row.name} ${enabled ? "on" : "off"} for ${binding.name} in ${binding.file}`, [record, { path: binding.file, settingsFile: true }], () => {
               atomicWrite(record, recordText([...records, switchRecord(binding, row.name, enabled, settings.text, next)]));
               atomicWriteSettings(binding.file, next, { confirm: unchanged });
             });
