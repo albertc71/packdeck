@@ -10,9 +10,10 @@ import { recoverPluginWrites, writeDigest } from "../src/plugin-writes.ts";
 import { parseLinuxPosixAcl, settingsAclOps } from "../src/settings-access.ts";
 import { putBack } from "../src/snapshot.ts";
 import type { Homes } from "../src/types.ts";
+import { assignableSecondaryGid } from "./assignable-gid.ts";
 import { only, scratch as harnessScratch } from "./harness-fixture.ts";
 import { canLinkFiles } from "./link-swap.ts";
-import { plainFolder } from "./scratch-folder.ts";
+import { plainFolder, scratchFolder } from "./scratch-folder.ts";
 
 // Intent: Undoing a plugin change set that modified an agent settings file preserves its permissions, owner, secondary
 // group, and custom access rules, or refuses untouched when they cannot be preserved.
@@ -114,8 +115,7 @@ function stripSettingsFileFlag(packdeckHome: string): void {
 }
 
 test("bounded check: plugins.apply and plugins.undo preserve modes, secondary group, Linux POSIX ACLs, private capture, post-Apply tightening, legacy history, and bounded ACL probes", (t) => {
-  const primaryGid = process.getgid?.();
-  const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
+  const secondaryGid = assignableSecondaryGid(scratchFolder(t, "packdeck-undo-gid-"));
 
   // 1. Exhaustive POSIX mode matrix with secondary group across built-in settings files.
   if (posix) {
@@ -231,8 +231,7 @@ test("bounded check: plugins.apply and plugins.undo preserve modes, secondary gr
 });
 
 test("bounded check: held Codex and Antigravity safeUndoAgentSettings writes and Packdeck-created settings removal preserve access rules across Undo and rollback", (t) => {
-  const primaryGid = process.getgid?.();
-  const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
+  const secondaryGid = assignableSecondaryGid(scratchFolder(t, "packdeck-undo-gid-"));
 
   // 1. Mixed Codex Undo where safeUndoAgentSettings writes checked.text (holding a stale cached plugin disabled)
   // over both an existing config.toml and a Packdeck-created config.toml.
@@ -466,8 +465,7 @@ test("bounded check: held Codex and Antigravity safeUndoAgentSettings writes and
 });
 
 test("bounded check: registered-harness switch Undo preserves permissions, secondary group, and POSIX ACLs on JSON and TOML and refuses untouched on unpreservable access", only, async (t) => {
-  const primaryGid = process.getgid?.();
-  const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
+  const secondaryGid = assignableSecondaryGid(scratchFolder(t, "packdeck-undo-gid-"));
   const templates = [
     ["json-disabled-list", '{"skills":{"disabled":["beta"]}}\n'],
     ["toml-disabled-list", '[skills]\ndisabled = ["beta"]\n'],
@@ -556,8 +554,7 @@ test("bounded check: registered-harness switch Undo preserves permissions, secon
 });
 
 test("bounded check: Undo refuses untouched across links, read-only, foreign owner/group, unpreservable/default ACLs, late mutations, durable rollback tightening, missing settings, and platform hook failures", (t) => {
-  const primaryGid = process.getgid?.();
-  const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
+  const secondaryGid = assignableSecondaryGid(scratchFolder(t, "packdeck-undo-gid-"));
 
   // 1. Direct putBack() refuses any settingsFile target rather than falling through to fs.cpSync.
   {
@@ -914,8 +911,7 @@ test("bounded check: Undo refuses untouched across links, read-only, foreign own
 
 test("real two-process concurrent reads during plugins.apply and plugins.undo observe only exact complete byte versions and preserve ACLs", async (t) => {
   const { root, homes, files, init, engine } = makeWorkspace(t, true);
-  const primaryGid = process.getgid?.();
-  const secondaryGid = process.getgroups?.().find((gid) => gid !== primaryGid);
+  const secondaryGid = assignableSecondaryGid(root);
   const hasAcl = linuxPosixAclAvailable(root);
   if (posix) {
     for (const file of [files.claude, files.codex]) {
