@@ -256,7 +256,7 @@ for (const { what, why, from = "", before, after, left, on, stays, skip } of unu
   });
 }
 
-// An earlier version published the profiles without a switched-off command. Restore adds no file to a published plugin
+// An earlier version published the profiles without a switched-off command. Restore adds no command to a published plugin
 // (docs/plugin-parts.md), so it says what is missing and why, never that the profile gained a command it always held.
 test("Restore names a switched-off command the published profile was already without, and the next switch adds it back", (t) => {
   const { engine, own, ids, moved, published, switchSkill } = setup(t);

@@ -369,7 +369,7 @@ function switchBesideUnreadable({ homes, engine, rootPath, skill }: ReturnType<t
         const items = held.filter((item) => item.profile === profile);
         const readable = items.filter((item) => !isOff(item, now) && !unreadable.includes(item.file)).map((item) => item.copy).sort();
         const copies = published(profile);
-        // Restore adds nothing to a published plugin, so a copy for an agent that lacked one waits for the next switch.
+        // Restore updates existing skill copies; adding a copy for an agent that lacked one waits for the next switch.
         if (what === "restore") assert.deepEqual(copies.filter((copy) => !readable.includes(copy)), [], `${profile}, ${label}`);
         else assert.deepEqual(copies, readable, `${profile}, ${label}`);
         for (const item of items) {
