@@ -5,10 +5,11 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { directoryKey } from "./bindings.ts";
 import { closedBy } from "./closed-folders.ts";
 import { agentName } from "./harness-registry.ts";
 import { lineDiff, splitLines, type DiffRow } from "./line-diff.ts";
-import { insideRoot, insideSource, resolveHarnessHomes } from "./paths.ts";
+import { insideRoot, resolveHarnessHomes } from "./paths.ts";
 import { isGone } from "./skills.ts";
 import type { HarnessId, Homes } from "./types.ts";
 
@@ -320,10 +321,6 @@ function readInstructionFile(spec: {
   return { record: base, rawText };
 }
 
-function folderKey(real: string): string {
-  return process.platform === "win32" || process.platform === "darwin" ? real.toLowerCase() : real;
-}
-
 function collectRuleFiles(
   rulesDir: string,
   opts: {
@@ -404,9 +401,9 @@ function collectRuleFiles(
 
   const walk = (dir: string, real: string, depth: number, ancestors: AncestorDir[], linked = false) => {
     const shown = compactPath(dir, opts.userHome);
-    const key = folderKey(real);
+    const key = directoryKey(real);
 
-    const loopOrigin = ancestors.find((anc) => insideSource(anc.key, key));
+    const loopOrigin = ancestors.find((anc) => insideRoot(anc.key, [key]));
     if (loopOrigin) {
       globalWarnings.push(
         loopOrigin.key === key
@@ -443,7 +440,7 @@ function collectRuleFiles(
     // A folder without search permission can still be listed, but nothing inside it can be opened.
     const closed = closedBy(dir);
     if (closed) {
-      globalWarnings.push(`Could not read rules folder: ${compactPath(dir, opts.userHome)} (${errorCode(closed)})`);
+      globalWarnings.push(`Could not read rules folder: ${shown} (${errorCode(closed)})`);
       return;
     }
 
@@ -468,29 +465,13 @@ function collectRuleFiles(
 
       const linkShown = compactPath(full, opts.userHome);
       let realTarget: string;
-      try {
-        realTarget = fs.realpathSync(full);
-      } catch (error) {
-        if (isRuleExt) {
-          readRule(full);
-        } else {
-          globalWarnings.push(
-            isGone(error)
-              ? `Broken symlink for rules folder: ${linkShown}`
-              : `Could not read rules folder: ${linkShown} (${errorCode(error)})`,
-          );
-        }
-        continue;
-      }
-
       let targetStat: fs.Stats;
       try {
+        realTarget = fs.realpathSync(full);
         targetStat = fs.statSync(realTarget);
       } catch (error) {
         if (isRuleExt) {
           readRule(full);
-        } else if (!isAllowedTarget(realTarget, opts.boundaries)) {
-          globalWarnings.push(`Skipped rules folder outside home directories: ${linkShown}`);
         } else {
           globalWarnings.push(
             isGone(error)
