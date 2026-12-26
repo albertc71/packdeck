@@ -1378,9 +1378,10 @@ const pluginOf = ({ homes, plugin }: Pick<ReturnType<typeof open>, "homes" | "pl
   return { folder, file, command: (matcher?: string, event = "PreToolUse") => groups[event].find((group) => group.matcher === matcher)!.hooks[0].command };
 };
 
-test("bounded check: a hook that an agent's settings and a pack both start directly runs exactly once, whichever program env finds for its first line, or none (3 agents, 12 searches, 10 hooks)", DIRECT, async (t) => {
+test("bounded check: a hook that an agent's settings and a pack both start directly runs exactly once, whichever program env finds for its first line, or none (3 agents, 12 searches, 11 hooks)", DIRECT, async (t) => {
   const opened = open(t, SPACED);
-  const { root, homes, add, allowAll, profileOn } = opened;
+  const { root, home, homes, add, allowAll, profileOn } = opened;
+  t.after(scopeHomeFolder(home));
   const at = (folder: string) => path.join(root, folder);
   // Names some shells take for something else: a function's name may hold no dash or dot, and test is a shell's own.
   const names = ["checker", "ts-node", "python3.12", "test"], full = path.join(at("other"), "checker");
@@ -1393,9 +1394,11 @@ test("bounded check: a hook that an agent's settings and a pack both start direc
   }
   const scripts = Object.fromEntries([...names, full].map((name, index) => [`check${index}`, `#!/usr/bin/env ${name}\n`]));
   for (const [file, text] of Object.entries(scripts)) write(path.join(homes.userHome!, file), text);
-  const loose = ' --branch "release 1"';
+  const loose = ' --branch "release 1"', notes = " ~/notes";
+  const given: Record<string, string[]> = { "": [], [loose]: ["--branch", "release 1"], [notes]: [path.join(home, "notes")] };
   const hooks = [
     ...[(file: string) => `"${file}"`, () => "~/check0", () => '"$HOME/check0"'].flatMap((spell) => ["", loose].map((words) => ({ name: names[0], file: "check0", spell, words }))),
+    { name: names[0], file: "check0", spell: () => "~/check0", words: notes },
     ...[...names.slice(1), full].map((name, index) => ({ name, file: `check${index + 1}`, spell: (file: string) => `"${file}"`, words: loose })),
   ].map((hook) => ({ ...hook, own: path.join(homes.userHome!, hook.file) }));
   add("guard", hooks.map(({ file, words }, index) => ({ matcher: `Tool${index}`, command: `"${ROOT}/${file}"${words}` })), scripts);
@@ -1427,14 +1430,14 @@ test("bounded check: a hook that an agent's settings and a pack both start direc
         const env = { PATH: [at("empty"), ...search].join(path.delimiter), HOME: homes.userHome, RUNS: runs, CLAUDE_PLUGIN_ROOT: folder, PLUGIN_ROOT: folder, ...(shellFunction ? { [`BASH_FUNC_${name}%%`]: "() { :; }" } : {}) };
         await Promise.all([`${spell(own)}${words}`, command(`Tool${index}`)].map((line) => once(spawn("/bin/sh", ["-c", line], { cwd: at(from), env, stdio: "ignore" }), "close")));
         const ran = fs.readFileSync(runs, "utf8").split("\n").filter(Boolean).map((line) => line.split("|").slice(0, -1));
-        const started = ran.map(([by, script, ...given]) => [path.basename(path.dirname(path.resolve(at(from), by))), script === own ? "settings" : script.startsWith(folder + path.sep) ? "pack" : script, given]);
+        const started = ran.map(([by, script, ...rest]) => [path.basename(path.dirname(path.resolve(at(from), by))), script === own ? "settings" : script.startsWith(folder + path.sep) ? "pack" : script, rest]);
         // env starts a program named by its full path wherever PATH leads.
-        assert.deepEqual(started, [[...(name === full ? ["other", "settings"] : [program, copy]), words ? ["--branch", "release 1"] : []]], `${agent}, ${label}: ${name} for ${spell(own)}${words}`);
+        assert.deepEqual(started, [[...(name === full ? ["other", "settings"] : [program, copy]), given[words]]], `${agent}, ${label}: ${name} for ${spell(own)}${words}`);
         checked++;
       }));
     }
   }
-  assert.equal(checked, 3 * 12 * 10);
+  assert.equal(checked, 3 * 12 * 11);
 });
 
 test("a pack's hook asks for its program first only beside a settings hook that starts the same script and leaves nothing open", DIRECT, (t) => {
@@ -1585,52 +1588,55 @@ test("a hook the settings start directly is listed as running twice until --fix 
 
 // A failed Codex install left the plain command running twice while the Hooks list said standby. The installed copy
 // decides which command runs, regardless of the one Packdeck offers. Without a cached copy, the offered one counts.
-test("bounded check: direct script status follows the copy Codex runs even after removing the pack (3 offered states, 3 installed states)", DIRECT, (t) => {
-  const { root, homes, bin, plugin, panel, add, allowAll, profileOn, list } = open(t, SPACED);
-  const text = "#!/usr/bin/env node\nconsole.log('checked')\n";
-  write(path.join(homes.userHome!, "check.mjs"), text);
-  add("guard", [{ matcher: "Bash", command: `"${ROOT}/check.mjs"` }], { "check.mjs": text });
-  allowAll();
-  profileOn();
-  const copies = { plain: path.join(root, "plain"), standby: path.join(root, "standby") };
-  fs.cpSync(plugin, copies.plain, { recursive: true });
-  const settings = settingsOf({ homes }, "codex");
-  settings([{ matcher: "Bash", command: "~/check.mjs" }]);
-  panel["packdeck.dedupe"]({ fix: true });
-  fs.cpSync(plugin, copies.standby, { recursive: true });
-  const installed = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", "local");
-  for (const offered of ["plain", "standby", "gone"] as const) {
-    if (offered === "gone") {
-      panel["packdeck.profile.remove"]({ name: "Work", pack: "guard" });
-      panel["packdeck.pack.remove"]({ pack: "guard" });
-    } else {
-      fs.rmSync(plugin, { recursive: true });
-      fs.cpSync(copies[offered], plugin, { recursive: true });
+test("bounded check: direct script status follows the copy Codex runs even after removing the pack (3 offered states, 3 installed states, 3 ways to write the argument)", DIRECT, (t) => {
+  // The words after the pack's script, then after the settings' own. Packdeck writes the apostrophe the second way.
+  for (const [packed, words] of [["", ""], [` --message "it's"`, ` --message "it's"`], [` --message "it's"`, String.raw` --message 'it'\''s'`]]) {
+    const { root, homes, bin, plugin, panel, add, allowAll, profileOn, list } = open(t, SPACED);
+    const text = "#!/usr/bin/env node\nconsole.log('checked')\n";
+    write(path.join(homes.userHome!, "check.mjs"), text);
+    add("guard", [{ matcher: "Bash", command: `"${ROOT}/check.mjs"${packed}` }], { "check.mjs": text });
+    allowAll();
+    profileOn();
+    const copies = { plain: path.join(root, "plain"), standby: path.join(root, "standby") };
+    fs.cpSync(plugin, copies.plain, { recursive: true });
+    const settings = settingsOf({ homes }, "codex");
+    settings([{ matcher: "Bash", command: `~/check.mjs${words}` }]);
+    panel["packdeck.dedupe"]({ fix: true });
+    fs.cpSync(plugin, copies.standby, { recursive: true });
+    const installed = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", "local");
+    for (const offered of ["plain", "standby", "gone"] as const) {
+      if (offered === "gone") {
+        panel["packdeck.profile.remove"]({ name: "Work", pack: "guard" });
+        panel["packdeck.pack.remove"]({ pack: "guard" });
+      } else {
+        fs.rmSync(plugin, { recursive: true });
+        fs.cpSync(copies[offered], plugin, { recursive: true });
+      }
+      for (const held of ["plain", "standby", undefined] as const) {
+        fs.rmSync(installed, { recursive: true, force: true });
+        if (held) fs.cpSync(copies[held], installed, { recursive: true });
+        const { activeDuplicates, standbys } = panel["packdeck.dedupe"]({});
+        const pack = list("library")[0]?.duplicateStatus.status;
+        const own = list("installed")[0].duplicateStatus.status;
+        const agents = (items: { harness: string }[]) => items.map(({ harness }) => harness);
+        const twice = (held ?? offered) === "plain";
+        const packStatus = offered === "gone" ? undefined : twice ? "active-duplicate" : "standby-duplicate";
+        assert.deepEqual([pack, own, agents(activeDuplicates), agents(standbys)], [
+          packStatus, twice ? "active-duplicate" : "unique", twice ? ["codex"] : [], packStatus === "standby-duplicate" ? ["codex"] : [],
+        ], `offered ${offered}, installed ${held ?? "none"}${words}`);
+      }
     }
-    for (const held of ["plain", "standby", undefined] as const) {
-      fs.rmSync(installed, { recursive: true, force: true });
-      if (held) fs.cpSync(copies[held], installed, { recursive: true });
-      const { activeDuplicates, standbys } = panel["packdeck.dedupe"]({});
-      const pack = list("library")[0]?.duplicateStatus.status;
-      const own = list("installed")[0].duplicateStatus.status;
-      const agents = (items: { harness: string }[]) => items.map(({ harness }) => harness);
-      const twice = (held ?? offered) === "plain";
-      const packStatus = offered === "gone" ? undefined : twice ? "active-duplicate" : "standby-duplicate";
-      assert.deepEqual([pack, own, agents(activeDuplicates), agents(standbys)], [
-        packStatus, twice ? "active-duplicate" : "unique", twice ? ["codex"] : [], packStatus === "standby-duplicate" ? ["codex"] : [],
-      ], `offered ${offered}, installed ${held ?? "none"}`);
-    }
+    // With the pack gone, the cached script alone must not make a different call a duplicate.
+    fs.cpSync(copies.plain, installed, { recursive: true });
+    settings([{ matcher: "Bash", command: `~/check.mjs${words} --dry-run` }]);
+    assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
+    settings([{ matcher: "Bash", command: `~/check.mjs${words}` }]);
+    const file = path.join(installed, "hooks", "codex-hooks.json");
+    const original = fs.readFileSync(file, "utf8");
+    write(file, original.replace(path.join(bin, "node"), path.join(bin, "sh")));
+    assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
+    write(file, original);
+    write(path.join(homes.userHome!, "check.mjs"), text.replace("checked", "changed"));
+    assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
   }
-  // With the pack gone, the cached script alone must not make a different call a duplicate.
-  fs.cpSync(copies.plain, installed, { recursive: true });
-  settings([{ matcher: "Bash", command: "~/check.mjs --dry-run" }]);
-  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
-  settings([{ matcher: "Bash", command: "~/check.mjs" }]);
-  const file = path.join(installed, "hooks", "codex-hooks.json");
-  const original = fs.readFileSync(file, "utf8");
-  write(file, original.replace(path.join(bin, "node"), path.join(bin, "sh")));
-  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
-  write(file, original);
-  write(path.join(homes.userHome!, "check.mjs"), text.replace("checked", "changed"));
-  assert.deepEqual(panel["packdeck.dedupe"]({}).activeDuplicates, []);
 });
