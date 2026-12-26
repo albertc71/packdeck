@@ -10,6 +10,11 @@
 //     and parse back to the exact cwd and argv under an independent PowerShell literal lexer;
 //     and macOS osascript never interpolates cwd or command into AppleScript source.
 
+//   Rule 3 (bounded check): on macOS and Linux, harness CLI detection ignores relative PATH and
+//     HOME entries, prefers an executable on PATH in PATH order, and otherwise returns the first
+//     executable found across ~/.local/bin and that platform's Homebrew/local bin folders (never
+//     probing Linuxbrew on macOS or POSIX fallback folders on Windows).
+
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -22,6 +27,7 @@ import {
   buildNativeTerminalSpawnPlan,
   buildTerminalLaunchPreview,
   computeLaunchPreviewHash,
+  detectHarnessClis,
   evaluateTerminalLaunchGate,
   executeTerminalLaunch,
   formatShellCommand,
@@ -443,4 +449,97 @@ test("Formal Rule 2 (seeded property test): quoting and cross-platform spawn pla
     assert.deepEqual(cdArgs, ["CD", "--", roundTripCases[i].cwd], `POSIX cd cwd round-trip mismatch at case ${i}`);
     assert.deepEqual(actualArgv, roundTripCases[i].argv, `POSIX harness argv round-trip mismatch at case ${i}`);
   }
+});
+
+// Intent: exhaustive bounded check of harness CLI lookup precedence and relative-entry rejection.
+test("Formal Rule 3 (bounded check): POSIX fallback lookup precedence and relative-entry rejection across all 400 combinations", () => {
+  const pathA = "/custom/first";
+  const pathB = "/custom/second";
+  const homeDir = "/users/alice";
+  const localBin = "/users/alice/.local/bin";
+  const optHomebrew = "/opt/homebrew/bin";
+  const linuxbrew = "/home/linuxbrew/.linuxbrew/bin";
+  const usrLocal = "/usr/local/bin";
+  const slots = [pathA, pathB, localBin, optHomebrew, linuxbrew, usrLocal] as const;
+
+  let cases = 0;
+  for (const platform of ["darwin", "linux"] as const) {
+    for (const homeKind of ["absolute", "relative", "empty"] as const) {
+      const envHome = homeKind === "absolute" ? homeDir : homeKind === "relative" ? "rel/home" : "";
+      for (let mask = 0; mask < (1 << slots.length); mask += 1) {
+        const present = new Set<string>();
+        for (let bit = 0; bit < slots.length; bit += 1) {
+          if (mask & (1 << bit)) present.add(`${slots[bit]}/agy`);
+        }
+        // Relative entries in PATH/HOME must never match even if the probe callback accepts them.
+        present.add("./agy");
+        present.add("relative/bin/agy");
+        present.add("rel/home/.local/bin/agy");
+
+        const probed: string[] = [];
+        const results = detectHarnessClis({
+          platform,
+          env: {
+            HOME: envHome,
+            PATH: `.:relative/bin:${pathA}:${pathB}`,
+          },
+          isExecutable: (filePath) => {
+            probed.push(filePath);
+            return present.has(filePath);
+          },
+        });
+
+        for (const p of probed) {
+          assert.ok(p.startsWith("/"), `relative path probed on ${platform}: ${p}`);
+          if (platform === "darwin") {
+            assert.ok(!p.startsWith(`${linuxbrew}/`), `darwin must never probe Linuxbrew: ${p}`);
+          }
+          if (homeKind !== "absolute") {
+            assert.ok(!p.includes(".local/bin/"), `non-absolute HOME (${homeKind}) must not probe .local/bin: ${p}`);
+          }
+        }
+
+        // Independent oracle derived directly from the rule:
+        // PATH[0] > PATH[1] > (~/.local/bin when HOME is absolute) > /opt/homebrew/bin > (Linuxbrew on linux) > /usr/local/bin.
+        const oracleOrder = [
+          pathA,
+          pathB,
+          ...(homeKind === "absolute" ? [localBin] : []),
+          optHomebrew,
+          ...(platform === "linux" ? [linuxbrew] : []),
+          usrLocal,
+        ];
+        const expectedDir = oracleOrder.find((dir) => present.has(`${dir}/agy`)) ?? null;
+        const expectedPath = expectedDir ? `${expectedDir}/agy` : null;
+
+        const agy = results.find((h) => h.id === "antigravity")!;
+        assert.equal(agy.detected, expectedPath !== null, `detected mismatch platform=${platform} home=${homeKind} mask=${mask}`);
+        assert.equal(agy.binaryPath, expectedPath, `path mismatch platform=${platform} home=${homeKind} mask=${mask}`);
+        cases += 1;
+      }
+    }
+  }
+  assert.equal(cases, 384);
+
+  // Windows: POSIX fallback folders must never be probed across all 16 presence subsets.
+  const posixFallbacks = [localBin, optHomebrew, linuxbrew, usrLocal];
+  for (let mask = 0; mask < (1 << posixFallbacks.length); mask += 1) {
+    const present = new Set<string>();
+    for (let bit = 0; bit < posixFallbacks.length; bit += 1) {
+      if (mask & (1 << bit)) present.add(`${posixFallbacks[bit]}/agy.exe`);
+    }
+    const probed: string[] = [];
+    const results = detectHarnessClis({
+      platform: "win32",
+      env: { HOME: homeDir, USERPROFILE: "C:\\Users\\alice", PATH: "C:\\empty" },
+      isExecutable: (filePath) => {
+        probed.push(filePath);
+        return present.has(filePath);
+      },
+    });
+    assert.equal(results.find((h) => h.id === "antigravity")!.detected, false);
+    assert.ok(probed.every((p) => !p.includes("/opt/homebrew") && !p.includes("/usr/local") && !p.includes("linuxbrew") && !p.includes(".local/bin")));
+    cases += 1;
+  }
+  assert.equal(cases, 400);
 });
