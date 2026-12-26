@@ -2227,8 +2227,8 @@ journey("a closed skills folder in Grok Build's copy of a profile's plugin is na
   }
 });
 
-// An unreadable agent plugins folder used to leave the tab claiming the inventory was empty.
-journey("Third-party plugins names a closed agent plugins folder instead of showing the empty state and recovers on Refresh", {
+// Intent: a report that a closed agent plugins folder left the list of plugins claiming there were none.
+journey("an agent's closed plugins folder is named under Plugins instead of an empty list, and clears on Refresh", {
   skip: readsEverything, timeout: 90_000,
 }, async (t) => {
   const root = scratchRoot(t);
@@ -2252,11 +2252,11 @@ journey("Third-party plugins names a closed agent plugins folder instead of show
     const text = await panel.innerText();
     assert.ok(text.includes(plugins));
     assert.match(text, /permission denied/);
-    assert.doesNotMatch(text, /No (native agent|third-party) plugins found/);
+    assert.doesNotMatch(text, /No plugins/);
   } finally {
     reopen();
   }
-  await click(page, "Refresh");
+  await rescan(page);
   await page.locator('[data-native-plugin="grok:repo-health"]').waitFor();
   assert.doesNotMatch(await page.locator("#content").innerText(), /permission denied/);
 });
