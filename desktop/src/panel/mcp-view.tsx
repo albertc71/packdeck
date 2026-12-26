@@ -331,7 +331,7 @@ export function McpView({ search, setSearch }: { search: string; setSearch: (val
                 {active
                   ? "Adjust your search or filters to see installed or library MCP servers."
                   : unreadPack.length
-                    ? "Packdeck could not read the library pack files listed above, so any MCP servers inside are not shown. Restore access or fix those files, then click Re-scan."
+                    ? "Restore access or fix those files, then click Re-scan."
                     : `Packdeck scans Claude, Codex, ${agentName("grok")}, ${agentName("cursor")}, Antigravity, Gemini CLI, OpenCode, Copilot, and Pi configs plus library packs without running any server.`}
               </EmptyDescription>
             </EmptyHeader>
