@@ -437,7 +437,12 @@ test("bounded check: held Codex and Antigravity safeUndoAgentSettings writes and
         }
         return out;
       });
-      assert.throws(() => engine.plugins.undo(set.id), /recovery copy for .* is missing or changed/);
+      // With a named rule the chmod rewrites the ACL mask, so the ACL comparison refuses. Without one, as in a container that
+      // has no setfacl, only the mode differs and the later mode comparison refuses.
+      const refusal = hasAcl
+        ? /recovery copy for .* is missing or changed/
+        : /\.plugin-backup-\S+ changed permissions, owner, or access rules/;
+      assert.throws(() => engine.plugins.undo(set.id), refusal);
       t.mock.restoreAll();
       assert.equal(tamperedBackup, true);
       // Restore backup mode to original so pending recovery finishes cleanly before continuing.
