@@ -904,8 +904,7 @@ function loadingAgents(record: McpServerRecord): HarnessId[] {
   return record.states.filter((state) => state.status === "still-active").map((state) => state.harness);
 }
 
-export function assignDuplicateStatuses(records: McpServerRecord[]): void {
-  for (const rec of records) rec.duplicateStatus = { status: "unique" };
+function assignDuplicateStatuses(records: McpServerRecord[]): void {
   const byName = new Map<string, McpServerRecord[]>();
   for (const rec of records) {
     const key = rec.name.toLowerCase();
@@ -915,28 +914,29 @@ export function assignDuplicateStatuses(records: McpServerRecord[]): void {
   }
   for (const group of byName.values()) {
     if (group.length < 2) continue;
-    const realPaths = group.map((item) => (item.sourceKind === "installed" ? safeRealPath(item.sourceFile) : null));
-    for (let i = 0; i < group.length; i++) {
-      const current = group[i];
-      const others = group.filter((_, idx) => idx !== i);
-      const linkedOthers = realPaths[i] !== null
-        ? group.filter((other, idx) => idx !== i && other.sourceKind === "installed" && realPaths[idx] === realPaths[i] && other.rootId !== current.rootId)
+    const realPaths = new Map(group.map((item) => [item, item.sourceKind === "installed" ? safeRealPath(item.sourceFile) : null]));
+    for (const current of group) {
+      const others = group.filter((other) => other !== current);
+      const currentReal = realPaths.get(current);
+      const linkedOthers = currentReal
+        ? others.filter((other) => realPaths.get(other) === currentReal && other.rootId !== current.rootId)
         : [];
-      const overlappingOthers = others.filter((other) => other.harnesses.some((h) => current.harnesses.includes(h)));
-      const overlappingHarnesses = [...new Set(
-        overlappingOthers.flatMap((other) => other.harnesses.filter((h) => current.harnesses.includes(h))),
-      )];
       const loading = loadingAgents(current);
+      // An unused pack can warn about a potential clash on its own row, but not on the installed server.
+      // An old copy still loading in one agent counts only there, not in every agent the pack targets.
+      const targets = current.effectiveActive ? loading : current.harnesses;
+      const sharedAgents = (other: McpServerRecord) => {
+        const configured = other.sourceKind === "installed" ? other.harnesses : loadingAgents(other);
+        return configured.filter((h) => targets.includes(h));
+      };
+      const overlappingOthers = others.filter((other) => sharedAgents(other).length > 0);
       const loadedToo = others
         .map((other) => ({ file: other.relativePath, agents: loadingAgents(other).filter((h) => loading.includes(h)) }))
         .filter(({ agents }) => agents.length > 0);
       if (linkedOthers.length > 0) {
-        const linkedHarnesses = [...new Set(
-          linkedOthers.flatMap((other) => other.harnesses.filter((h) => current.harnesses.includes(h))),
-        )];
         current.duplicateStatus = {
           status: "symlink-alias",
-          harnesses: linkedHarnesses,
+          harnesses: [...new Set(linkedOthers.flatMap(sharedAgents))],
           detail: `Also reached through a linked config file (${linkedOthers.map((o) => o.relativePath).join(", ")})`,
         };
       } else if (loadedToo.length > 0) {
@@ -945,12 +945,11 @@ export function assignDuplicateStatuses(records: McpServerRecord[]): void {
           harnesses: [...new Set(loadedToo.flatMap(({ agents }) => agents))],
           detail: `Active in ${loadedToo.length + 1} sources for overlapping agents (${loadedToo.map(({ agents, file }) => `${agents.join("/")}: ${file}`).join("; ")})`,
         };
-      } else if (overlappingHarnesses.length > 0) {
-        // Same-name servers in disjoint agents do not hide each other, so shadowed applies only to overlapping agents.
+      } else if (overlappingOthers.length > 0) {
         const approvedInactive = current.sourceKind === "library" && current.approvalStatus === "allowed" && !current.effectiveActive;
         current.duplicateStatus = {
           status: "shadowed",
-          harnesses: overlappingHarnesses,
+          harnesses: [...new Set(overlappingOthers.flatMap(sharedAgents))],
           detail: approvedInactive
             ? `Approved in library (not active in any running profile); same name also appears in ${overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`
             : `Same server name also appears in ${overlappingOthers.map((o) => `${o.packId}/${o.relativePath}`).join(", ")}`,

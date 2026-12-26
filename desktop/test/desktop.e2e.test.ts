@@ -4246,11 +4246,6 @@ journey("MCP Inspector Check in agent keeps config state separate from Connectio
   assert.equal((await page.getByTestId("mcp-connection-status").innerText()).trim(), "Connection not checked");
 
   // 4. Same-name sources across ~/.claude.json, settings.json, and ~/.codex/config.toml.
-  const closeBeforeSameName = page.getByRole("button", { name: "Close inspector" });
-  if (await closeBeforeSameName.count()) {
-    await closeBeforeSameName.click();
-    await closeBeforeSameName.waitFor({ state: "detached" });
-  }
   assert.match(await page.locator('[data-mcp-id="claude-json:mcp:shared-tool"]').innerText(), /Duplicate load/);
   assert.match(await page.locator('[data-mcp-id="claude-settings:mcp:shared-tool"]').innerText(), /Duplicate load/);
   assert.doesNotMatch(await page.locator('[data-mcp-id="codex:mcp:shared-tool"]').innerText(), /Shadowed|Duplicate load/);
