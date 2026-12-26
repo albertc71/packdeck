@@ -68,7 +68,10 @@ function bySkill<T extends Holder>(entries: Array<{ skill: T; agent: HarnessId; 
 // A Packdeck disable or quarantine in any of them wins over the saved switch.
 // A library skill shows each agent's switch the way the engine writes it (routeSwitches in src/apply.ts), where a saved
 // switch that is off wins over any that is on:
-// - Claude and Grok switch by skill name, so a switch off for them in any pack reaches every skill of that name;
+// - Claude and Grok switch by skill name, so a library switch off for them in any pack reaches every skill of that name.
+//   Of the two, only Grok also lets a switch of an installed skill reach them: Claude gets library skills from a profile's
+//   plugin, which its own setting does not reach and the engine takes nothing out of for that switch (givenHarnesses in
+//   src/copy-switches.ts);
 // - Codex switches one SKILL.md, so a switch saved with a relative path reaches only the copy at that path, and one
 //   saved without a path reaches every copy of that name in its pack;
 // - Antigravity excludes by folder name, so a switch reaches every copy, in any pack and under any name, whose folder has
@@ -133,7 +136,7 @@ export function indexSkillSwitches(data: Snapshot | null, packs?: ReadonlyMap<st
     if (!library && !item.harness) installedOff.set(key, [...(installedOff.get(key) ?? []), item.relativePath])
     if (item.harness && data?.pluginsOff?.includes(`agent:${item.harness}`)) continue
     const targets = item.harness ? [item.harness] : library ? active : [...(settingsAgents.get(item.packId) ?? [])]
-    if (targets.includes("claude")) addHolder(offBy.claude, item.name, holder)
+    if (targets.includes("claude") && library) addHolder(offBy.claude, item.name, holder)
     if (targets.includes("grok")) {
       if (library && grokReads.has(item.name)) heldGrok.add(item.name)
       else addHolder(offBy.grok, item.name, holder)
