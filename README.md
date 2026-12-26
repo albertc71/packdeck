@@ -257,6 +257,8 @@ If Packdeck cannot open an agent's folder or a folder of subagents, `packdeck de
 
 An active duplicate is an item that an agent loads more than once. Like `--fix`, `packdeck dedupe` and `packdeck dedupe --check` look for duplicates only among agents Packdeck detects on this computer. A profile's plugin counts only for agents that load it. For example, a skill in both a profile and `~/.agents/skills` does not count as a Codex duplicate when Packdeck finds no Codex folder.
 
+For Codex, Packdeck compares only pack hooks whose event names match its Codex list exactly. Even if your Codex settings contain the same `Notification` hook, switching profiles says `Codex has no Notification event` rather than reporting a duplicate. A pack hook on `Pretooluse` cannot displace an approved hook on `PreToolUse`.
+
 For Codex, Packdeck reads the copy of the plugin that Codex installed. If Codex could not install a profile again and its old copy still holds a skill or hook you also have yourself, `--check` lists it, and `--fix` tries the install again.
 
 A hook that starts an installed program is the same hook whether your settings give the program's name, its full path or, on macOS and Linux, a path through a linked folder. Two hooks of your own that start files with different names are two hooks, even when the files are identical, as the ones pyenv writes for its programs are. A copy of your own script therefore counts as the same script only while it keeps its name, while your copy of a pack's script counts as that script under any name. A matcher of `*` counts as no matcher. `--fix` leaves these as they are:
