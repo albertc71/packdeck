@@ -169,10 +169,10 @@ function PackDetail({ pack: p, skills, switchInfo }: {
           ) : null}
           <PackBadge pack={p} />
           {switchInfo.total > 0 ? (
-            <Badge className="h-auto max-w-full whitespace-normal" variant={switchInfo.leftOut ? "warning" : switchInfo.checked && (p.id.startsWith("installed:") || activePack) ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
-          ) : null}
-          {switchInfo.total > 0 ? (
-            <PanelSwitch checked={switchInfo.checked} allowedOnly={!p.id.startsWith("installed:") && switchInfo.checked && !activePack} label={`Switch ${title}`} disabled={busy} onChange={() => actions.togglePack(p.id, !switchInfo.checked)} />
+            <div className="flex max-w-full items-center gap-2">
+              <Badge className="h-auto min-w-0 shrink whitespace-normal" variant={switchInfo.leftOut ? "warning" : switchInfo.checked && (p.id.startsWith("installed:") || activePack) ? "success" : "secondary"}>{switchInfo.statusText}</Badge>
+              <PanelSwitch checked={switchInfo.checked} allowedOnly={!p.id.startsWith("installed:") && switchInfo.checked && !activePack} label={`Switch ${title}`} disabled={busy} onChange={() => actions.togglePack(p.id, !switchInfo.checked)} />
+            </div>
           ) : null}
         </div>
       </div>
@@ -215,15 +215,17 @@ function PackDetail({ pack: p, skills, switchInfo }: {
                 return (
                   <TableRow key={s.studioKey ?? `${s.packId}:${s.relativePath ?? s.name}`} className="hover:bg-transparent">
                     <TableCell className="px-3 whitespace-normal max-[680px]:px-1.5">
-                      <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} onClick={() => actions.openReader(p.id, s.name, s.relativePath, "rendered", undefined, s.studioKey)}>{s.name}</Button>
-                      {s.system ? <Badge variant="secondary" className="ml-1.5">system</Badge> : null}
-                      {noReader ? <Badge variant="secondary" className="ml-1.5" title={NO_READER_NOTE}>No agent</Badge> : null}
-                      {!isOn ? <Badge variant="secondary" className="ml-1.5">{library ? "Excluded" : "off"}</Badge> : library && activeSkill ? <Badge variant="success" className="ml-1.5">Active in profile</Badge> : library ? <Badge variant="secondary" className="ml-1.5">In library</Badge> : null}
-                      {omissions?.map((row) => <Badge key={row.profile} variant="warning" className="ml-1.5 h-auto max-w-full whitespace-normal [overflow-wrap:anywhere]" title={omissionReason(row)}>{omissionLabel(row)}</Badge>)}
-                      {isOn && offFor.length ? (
-                        <Badge variant="secondary" className="ml-1.5" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
-                      ) : null}
-                      {kept.length ? <Badge variant="secondary" className="ml-1.5" title={`Kept on: ${kept.map((agent) => keptWhy(s.name, agentList([agent]), enabled.keptPlugin(p.id, s.name, agent))).join("; ")}.`}>{`${agentList(kept)} kept on`}</Badge> : null}
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+                        <Button variant="link" className="link h-auto max-w-full shrink p-0 text-left font-semibold text-foreground [overflow-wrap:anywhere] whitespace-normal" data-focus-key={`library-reader:${p.id}:${s.name}`} onClick={() => actions.openReader(p.id, s.name, s.relativePath, "rendered", undefined, s.studioKey)}>{s.name}</Button>
+                        {s.system ? <Badge variant="secondary">system</Badge> : null}
+                        {noReader ? <Badge variant="secondary" title={NO_READER_NOTE}>No agent</Badge> : null}
+                        {!isOn ? <Badge variant="secondary">{library ? "Excluded" : "off"}</Badge> : library && activeSkill ? <Badge variant="success">Active in profile</Badge> : library ? <Badge variant="secondary">In library</Badge> : null}
+                        {omissions?.map((row) => <Badge key={row.profile} variant="warning" className="h-auto max-w-full rounded-lg whitespace-normal [overflow-wrap:anywhere]" title={omissionReason(row)}>{omissionLabel(row)}</Badge>)}
+                        {isOn && offFor.length ? (
+                          <Badge variant="secondary" title={offWhy.length ? `Off by ${offWhy.join("; ")}.${elsewhere.length ? ` Switching ${s.name} on here leaves those agents off.` : ""}` : undefined}>{count(offFor.length, "agent")} off</Badge>
+                        ) : null}
+                        {kept.length ? <Badge variant="secondary" title={`Kept on: ${kept.map((agent) => keptWhy(s.name, agentList([agent]), enabled.keptPlugin(p.id, s.name, agent))).join("; ")}.`}>{`${agentList(kept)} kept on`}</Badge> : null}
+                      </div>
                       <SkillDescription pack={p.id} skill={s.name} relativePath={s.relativePath} studioKey={s.studioKey} />
                     </TableCell>
                     <TableCell className="w-px px-2 text-right max-[680px]:px-1">
