@@ -22,13 +22,14 @@ import {
   windowsPrivateLockDacl,
   windowsResetAclArgs,
   windowsSecurityBackendCommand,
+  windowsSecurityClmReadCommand,
   type WindowsSecurityBackendKind,
 } from "../src/settings-access.ts";
 import { atomicWriteSettings } from "../src/transaction.ts";
 import type { Homes } from "../src/types.ts";
 import { plainFolder } from "./scratch-folder.ts";
 
-// Intent (PACK-1244): On Windows, a standard user can turn a profile on and off when Claude Code and Codex settings
+// Intent: On Windows, a standard user can turn a profile on and off when Claude Code and Codex settings
 // files already exist, in the installed app and the Microsoft Store app, and each file keeps its access rules.
 //
 // Rule: For every valid Windows DACL SDDL, applying the planned DACL mode and ACE list onto a privately locked file
@@ -97,13 +98,14 @@ test("property test (seed 20261226, 500 cases): Windows DACL plan round-trips pr
   for (let i = 0; i < cases; i++) {
     const kind = i % 20 === 0 ? "null" : rng() < 0.45 ? "protected" : "unprotected";
     if (kind === "null") {
-      const plan = windowsApplyDaclPlan("D:NO_ACCESS_CONTROL")!;
+      const nullSddl = i % 40 === 0 ? "D:NO_ACCESS_CONTROL" : "D:PNO_ACCESS_CONTROL";
+      const plan = windowsApplyDaclPlan(nullSddl)!;
       assert.deepEqual(plan, { sddl: "D:NO_ACCESS_CONTROL", mode: "null", pureInherited: false });
       const applied = simulateNtfsApply(plan, ["(A;ID;FA;;;SY)"]);
-      assert.equal(sameWindowsDacl(applied, "D:NO_ACCESS_CONTROL"), true);
+      assert.equal(sameWindowsDacl(applied, nullSddl), true);
       assert.equal(sameWindowsDacl(applied, "D:"), false);
       assert.equal(sameWindowsDacl(applied, "D:P"), false);
-      assert.equal(isWindowsOwnerOnlyProtectedSddl("D:NO_ACCESS_CONTROL", USER_SID), false);
+      assert.equal(isWindowsOwnerOnlyProtectedSddl(nullSddl, USER_SID), false);
       continue;
     }
 
@@ -194,8 +196,14 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
     const psCmd = windowsSecurityBackendCommand("powershell");
     assert.equal(psCmd.kind, "powershell");
     assert.equal("PSModulePath" in psCmd.env, false);
+    assert.ok(psCmd.args.includes("-InputFormat") && psCmd.args.includes("None"), "persistent PowerShell helper must pass -InputFormat None to avoid EOF stdin hang");
+    assert.match(psCmd.args.join(" "), /\[Console\]::In\.ReadLine\(\)/);
     assert.match(psCmd.args.join(" "), /AccessControlSections\]::Access/);
     assert.doesNotMatch(psCmd.args.join(" "), /Set-Acl/);
+    assert.doesNotMatch(psCmd.args.join(" "), /\$input\s*\|/);
+    const clmReadCmd = windowsSecurityClmReadCommand(["C:\\Users\\t\\.claude\\settings.json"]);
+    assert.equal(clmReadCmd.env.PACKDECK_SECURITY_PATHS, "C:\\Users\\t\\.claude\\settings.json");
+    assert.equal(clmReadCmd.args.some((arg) => arg.includes("settings.json")), false);
     assert.equal(windowsPrivateLockArgs("C:\\Users\\t\\.claude\\a.tmp", USER_SID).includes("/L"), false);
     assert.equal(windowsResetAclArgs("C:\\Users\\t\\.claude\\a.tmp").includes("/L"), false);
     assert.equal(encodeWindowsSecurityRequest({ op: "read", targets: ["C:\\café\\settings.json"] }), '{"op":"read","targets":["C:\\\\caf\\u00e9\\\\settings.json"]}');
@@ -226,6 +234,7 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
     const st0 = readState();
     if (st0.pidFile) fs.writeFileSync(st0.pidFile, String(process.pid));
     if (st0.mode === "ffi-crash" && kind === "ffi") process.exit(42);
+    if (st0.mode === "clm" && kind === "powershell") { process.stdout.write("CLM\\n"); process.exit(0); }
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
     rl.on("line", (line) => {
       if (!line.trim()) return;
@@ -266,12 +275,14 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
   `);
 
   const origHelper = settingsAclOps.windowsHelper;
+  const origClmRead = settingsAclOps.windowsClmRead;
   const origBackend = settingsAclOps.windowsBackend;
   const origTimeout = settingsAclOps.timeoutMs;
   const origSid = settingsAclOps.currentWindowsSid;
   const origPath = process.env.PATH;
   t.after(() => {
     settingsAclOps.windowsHelper = origHelper;
+    settingsAclOps.windowsClmRead = origClmRead;
     settingsAclOps.windowsBackend = origBackend;
     settingsAclOps.timeoutMs = origTimeout;
     settingsAclOps.currentWindowsSid = origSid;
@@ -332,12 +343,23 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
   const readAfterFallback = settingsAclOps.readWindowsSecurity([target])[0];
   assert.equal(readAfterFallback.owner, USER_SID);
 
-  // 5. Constrained Language Mode (CLM): lock, reset, pure-inherited restore, and owner-only work via icacls without /L;
-  // custom explicit ACLs refuse cleanly naming Constrained Language Mode.
+  // 5. Constrained Language Mode (CLM): persistent PowerShell emits CLM and exits immediately, switching reads to
+  // the CLM-safe one-shot Get-Acl reader and lock/reset/pure-inherited writes to icacls without /L while refusing
+  // custom explicit ACLs with a clear Constrained Language Mode message.
   if (process.platform !== "win32") {
     const fakeBin = path.join(dir, "fake-icacls-bin");
     const icaclsLog = path.join(dir, "icacls-calls.jsonl");
+    const clmReadScript = path.join(dir, "fake-clm-read.cjs");
     fs.mkdirSync(fakeBin);
+    fs.writeFileSync(clmReadScript, `
+      const fs = require("node:fs");
+      const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, "utf8"));
+      for (const t of (process.env.PACKDECK_SECURITY_PATHS || "").split("\\n").filter(Boolean)) {
+        const entry = st.map[t];
+        if (!entry) process.exit(1);
+        process.stdout.write("O:" + entry.owner + "G:S-1-5-21-1-513" + entry.dacl + "\\n");
+      }
+    `);
     const fakeIcacls = path.join(fakeBin, "icacls");
     fs.writeFileSync(fakeIcacls, `#!${process.execPath}
       const fs = require("node:fs");
@@ -353,6 +375,11 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
     process.env.PATH = `${fakeBin}:${origPath ?? ""}`;
     settingsAclOps.closeWindowsHelper();
     settingsAclOps.windowsBackend = "powershell";
+    settingsAclOps.windowsClmRead = (targets: string[]) => ({
+      file: process.execPath,
+      args: [clmReadScript],
+      env: { ...process.env, PACKDECK_SECURITY_PATHS: targets.join("\n") },
+    });
 
     writeState({ [target]: { owner: USER_SID, dacl: `D:${parentInherited}` } }, "clm");
     ensureWindowsPrivateStaging(targetWithUnicode, target);
@@ -371,6 +398,7 @@ test("bounded check: Windows security helper bridge handles ffi/powershell backe
     const recordedCalls = fs.readFileSync(icaclsLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as string[]);
     assert.ok(recordedCalls.length >= 4);
     for (const call of recordedCalls) assert.equal(call.includes("/L"), false, `CLM icacls call passed /L: ${JSON.stringify(call)}`);
+    settingsAclOps.windowsClmRead = undefined;
   }
 
   // 6. Protocol mismatch tears down the helper cleanly, and hung helper times out and kills its child PID.

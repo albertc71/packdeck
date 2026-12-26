@@ -273,7 +273,7 @@ export function parseWindowsDacl(dacl: string): ParsedWindowsDacl | null {
   const trimmed = dacl.trim();
   if (!trimmed.startsWith("D:")) return null;
   const body = trimmed.slice(2);
-  if (body === "NO_ACCESS_CONTROL") {
+  if (/^(?:P|AI|AR)*NO_ACCESS_CONTROL$/.test(body)) {
     return { isNull: true, isProtected: false, aces: [], explicitAces: [], inheritedAces: [], normalized: "D:NO_ACCESS_CONTROL" };
   }
   const aceStart = body.indexOf("(");
@@ -415,7 +415,8 @@ const readHandleSddl = (h) => {
 };
 const setHandleDacl = (h, sddl, mode) => {
   if (mode === "null") {
-    const rc = a.SetSecurityInfo(h, 1, 4, null, null, null, null);
+    // Pass PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION (0x80000004) so parent ACEs cannot re-inherit onto a null DACL.
+    const rc = a.SetSecurityInfo(h, 1, 0x80000004, null, null, null, null);
     if (rc !== 0) throw winErr("SetSecurityInfo", rc);
     return;
   }
@@ -471,9 +472,10 @@ rl.on("line", (line) => {
 rl.on("close", () => process.exit(0));
 `;
 
-// Fallback for Node 22/24 without node:ffi: Get-Acl works under Constrained Language Mode, while writes scope
-// FileSecurity to AccessControlSections.Access (DACL only, avoiding SeSecurityPrivilege) and report CLM when limited.
-const WINDOWS_PS_SECURITY_SCRIPT = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; $clm = $ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage'; $input | ForEach-Object { if ($_.Trim() -eq '') { return }; $req = $_ | ConvertFrom-Json; $id = $req.id; try { if ($req.op -eq 'read') { $out = @(); foreach ($target in $req.targets) { $t = [string]$target; if (-not $clm) { $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' } }; $out += (Get-Acl -LiteralPath $t).Sddl }; "OK $id " + ($out -join "\`t") } elseif ($req.op -eq 'set') { if ($clm) { "CLM $id" } else { $t = [string]$req.target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm([string]$req.sddl, [System.Security.AccessControl.AccessControlSections]::Access); [System.IO.File]::SetAccessControl($t, $acl); "OK $id " + (Get-Acl -LiteralPath $t).Sddl } } else { "ERR $id unknown op" } } catch { $msg = ("$_" -replace "[\\r\\n]+", ' ').Trim(); "ERR $id $msg" } }`;
+// Fallback for Node 22/24 without node:ffi: uses -InputFormat None with [Console]::In.ReadLine() so stdin streams
+// line-by-line without waiting for EOF; under Constrained Language Mode it emits CLM and exits immediately so callers
+// switch to CLM-safe one-shot Get-Acl reads and icacls (without /L) for locks, resets, and pure-inherited restores.
+const WINDOWS_PS_SECURITY_SCRIPT = `$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { 'CLM'; exit 0 }; while ($null -ne ($line = [Console]::In.ReadLine())) { if ($line.Trim() -eq '') { continue }; $req = $line | ConvertFrom-Json; $id = $req.id; try { if ($req.op -eq 'read') { $out = @(); foreach ($target in $req.targets) { $t = [string]$target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $out += (Get-Acl -LiteralPath $t).Sddl }; [Console]::Out.WriteLine("OK $id " + ($out -join "\`t")) } elseif ($req.op -eq 'set') { $t = [string]$req.target; $attrs = [System.IO.File]::GetAttributes($t); if (($attrs -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'target is a symbolic link or reparse point' }; if (($attrs -band [System.IO.FileAttributes]::Directory) -ne 0) { throw 'target is a directory' }; $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm([string]$req.sddl, [System.Security.AccessControl.AccessControlSections]::Access); [System.IO.File]::SetAccessControl($t, $acl); [Console]::Out.WriteLine("OK $id " + (Get-Acl -LiteralPath $t).Sddl) } else { [Console]::Out.WriteLine("ERR $id unknown op") } } catch { $msg = ("$_" -replace "[\\r\\n]+", ' ').Trim(); [Console]::Out.WriteLine("ERR $id $msg") }; [Console]::Out.Flush() }`;
 
 const withoutNodeEnv = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
   Object.fromEntries(Object.entries(env).filter(([name]) => !/^(NODE_|OPENSSL_)/i.test(name)));
@@ -492,8 +494,19 @@ export function windowsSecurityBackendCommand(kind: WindowsSecurityBackendKind, 
   return {
     kind: "powershell",
     file: path.join(systemRoot, "System32", "WindowsPowerShell\\v1.0\\powershell.exe"),
-    args: ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PS_SECURITY_SCRIPT],
+    args: ["-NoProfile", "-NonInteractive", "-InputFormat", "None", "-Command", WINDOWS_PS_SECURITY_SCRIPT],
     env: { SystemRoot: systemRoot },
+  };
+}
+
+// One-shot CLM-safe Get-Acl reader used only when PowerShell reports Constrained Language Mode without node:ffi.
+export function windowsSecurityClmReadCommand(targets: string[]): { file: string; args: string[]; env: NodeJS.ProcessEnv } {
+  const systemRoot = process.env.SystemRoot ?? "C:\\Windows";
+  const script = "$ErrorActionPreference = 'Stop'; foreach ($target in $env:PACKDECK_SECURITY_PATHS -split \"`n\") { (Get-Acl -LiteralPath $target).Sddl }";
+  return {
+    file: path.join(systemRoot, "System32", "WindowsPowerShell\\v1.0\\powershell.exe"),
+    args: ["-NoProfile", "-NonInteractive", "-Command", script],
+    env: { SystemRoot: systemRoot, PACKDECK_SECURITY_PATHS: targets.join("\n") },
   };
 }
 
@@ -704,6 +717,11 @@ function ensureChild() {
     for (const raw of lines) {
       const line = raw.replace(/\\r$/, "");
       if (!line || !pending) continue;
+      if (line === "CLM") {
+        finish({ ok: false, clm: true, payload: "" });
+        killChild("clm");
+        return;
+      }
       const match = /^(OK|ERR|CLM) (\\d+)(?: (.*))?$/.exec(line);
       if (!match || Number(match[2]) !== pending.id) {
         killChild("protocol mismatch: " + line.slice(0, 200));
@@ -712,7 +730,10 @@ function ensureChild() {
       finish({ ok: match[1] === "OK", clm: match[1] === "CLM", payload: match[3] || "" });
     }
   });
-  c.on("error", (err) => { if (child === c) killChild(err.message); });
+  c.on("error", (err) => {
+    if (child === c) killChild(err.message);
+    if (Atomics.load(ctrl, 0) !== 0) process.exit(0);
+  });
   c.on("exit", (code, sig) => {
     if (child === c) killChild(stderr.trim() || ("exit " + (code ?? sig ?? "unknown")));
     if (Atomics.load(ctrl, 0) !== 0) process.exit(0);
@@ -748,12 +769,14 @@ let winExitHookRegistered = false;
 let winRequestSeq = 0;
 let winFfiConfirmed = false;
 let winFfiUnavailable = false;
+let winPsClm = false;
 
 function closeWindowsSecurityHelper(): void {
   const bridge = activeWinBridge;
   activeWinBridge = undefined;
   winFfiConfirmed = false;
   winFfiUnavailable = false;
+  winPsClm = false;
   if (!bridge) return;
   // Sequentially consistent cancel flag pairs with ensureChild() so a spawn racing timeout cannot survive.
   Atomics.store(bridge.ctrl, 0, 1);
@@ -785,6 +808,7 @@ function parseWindowsHelperLine(stdout: string, id: number): WindowsHelperReply 
   for (const raw of stdout.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
+    if (line === "CLM") return { ok: false, clm: true, payload: "" };
     const match = /^(OK|ERR|CLM) (\d+)(?: (.*))?$/.exec(line);
     if (match && Number(match[2]) === id) {
       return { ok: match[1] === "OK", clm: match[1] === "CLM", payload: match[3] ?? "" };
@@ -849,6 +873,7 @@ function runWindowsHelper(cmd: WindowsSecurityBackendCommand, payload: Record<st
 function invokeWindowsSecurity(payload: Record<string, unknown>, action: string, file: string): WindowsHelperReply {
   const pref = settingsAclOps.windowsBackend;
   const primary = resolveWindowsBackend(pref);
+  if (primary.kind === "powershell" && winPsClm) return { ok: false, clm: true };
   const reply = runWindowsHelper(primary, payload, action, file);
   if (primary.kind === "ffi") {
     if (!reply.transport) {
@@ -859,16 +884,37 @@ function invokeWindowsSecurity(payload: Record<string, unknown>, action: string,
       closeWindowsSecurityHelper();
       winFfiUnavailable = true;
       const fallback = settingsAclOps.windowsHelper ? settingsAclOps.windowsHelper("powershell") : windowsSecurityBackendCommand("powershell");
-      return runWindowsHelper(fallback, payload, action, file);
+      const psReply = runWindowsHelper(fallback, payload, action, file);
+      if (psReply.clm) winPsClm = true;
+      return psReply;
     }
+  } else if (reply.clm) {
+    winPsClm = true;
   }
   return reply;
+}
+
+function readWindowsSecurityClmOneShot(targets: string[]): { owner: string; dacl: string }[] {
+  for (const target of targets) {
+    const st = fs.lstatSync(target, { bigint: true, throwIfNoEntry: false });
+    if (!st || !st.isFile()) throw new Error(`Packdeck could not read access rules for ${target}: target is not a plain file`);
+  }
+  const cmd = settingsAclOps.windowsClmRead ? settingsAclOps.windowsClmRead(targets) : windowsSecurityClmReadCommand(targets);
+  const stdout = execTool("powershell-clm", [cmd.file], cmd.args, "reading access rules", targets[0], undefined, cmd.env);
+  const lines = stdout.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.startsWith("O:"));
+  if (lines.length !== targets.length) throw new Error(`Packdeck could not read access rules for ${targets[0]}`);
+  return lines.map((line, i) => {
+    const parsed = parseWindowsSecuritySddl(line);
+    if (!parsed) throw new Error(`Packdeck could not read access rules for ${targets[i]}`);
+    return parsed;
+  });
 }
 
 function readWindowsSecurityMany(targets: string[]): { owner: string; dacl: string }[] {
   if (targets.length === 0) return [];
   const file = targets[0];
   const reply = invokeWindowsSecurity({ op: "read", targets }, "reading access rules", file);
+  if (reply.clm) return readWindowsSecurityClmOneShot(targets);
   if (!reply.ok) {
     const detail = (reply.payload || reply.error || "").trim();
     throw new Error(`Packdeck could not read access rules for ${file}${detail ? `: ${detail}` : ""}`);
@@ -976,6 +1022,7 @@ export const settingsAclOps = {
   timeoutMs: ACL_HELPER_TIMEOUT_MS,
   windowsBackend: "auto" as WindowsSecurityBackendPreference,
   windowsHelper: undefined as ((kind: WindowsSecurityBackendKind) => WindowsSecurityBackendCommand) | undefined,
+  windowsClmRead: undefined as ((targets: string[]) => { file: string; args: string[]; env: NodeJS.ProcessEnv }) | undefined,
   closeWindowsHelper: closeWindowsSecurityHelper,
   readAcl: (file: string): string | null =>
     HOST_PLATFORM === "linux" ? readLinuxAcl(file) :
