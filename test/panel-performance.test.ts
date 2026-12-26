@@ -182,12 +182,13 @@ test("every arrangement of two packs' folders, renamed copies and links up to th
 });
 
 // Rule: a library skill shows off for an agent exactly when a saved switch that is off reaches it the way the engine
-// writes that agent's setting, whatever switches are on: Claude and Grok by skill name, from any pack or installed
-// folder; Codex by pack, name and copy path, where a switch without a path reaches every copy; Antigravity by the folder
-// name of any copy the switch matched. While a folder Grok reads holds an installed skill of that name, the engine leaves
-// a library switch off for Grok unwritten, so Grok's settings decide the name in every pack: off while they list it, as
-// Packdeck's entry or another, and otherwise kept on where a switch asked for off, unless a switch saved for that
-// installed folder writes it off. Its main switch stays on while any agent has it on that no switch asked to turn off.
+// writes that agent's setting, whatever switches are on: Claude and Grok by skill name, from any pack, and Grok also from
+// an installed folder, whose switch leaves Claude the copy a profile gives; Codex by pack, name and copy path, where a
+// switch without a path reaches every copy; Antigravity by the folder name of any copy the switch matched. While a folder
+// Grok reads holds an installed skill of that name, the engine leaves a library switch off for Grok unwritten, so Grok's
+// settings decide the name in every pack: off while they list it, as Packdeck's entry or another, and otherwise kept on
+// where a switch asked for off, unless a switch saved for that installed folder writes it off. Its main switch stays on
+// while any agent has it on that no switch asked to turn off.
 test("every combination of per-agent, whole-skill, other-pack and installed switches, with and without a Grok-read copy and Grok entry, for every copy: a library skill shows off exactly where the engine switches it off", () => {
   const packId = "example-team/everyday-skills", otherPack = "example-labs/review-kit", name = "plan-first";
   const agents: HarnessId[] = ["claude", "codex", "antigravity", "grok"];
@@ -269,8 +270,8 @@ test("every combination of per-agent, whole-skill, other-pack and installed swit
             if (other === "other-pack-off") excluded.add("plan-first");
             const installedOff = other === "installed-off";
             // Grok: a library switch off is written only while no folder Grok reads holds the name, and Grok's settings
-            // decide it otherwise; the installed folder's switch is always written, and reaches Claude and Grok only from
-            // Claude's folder.
+            // decide it otherwise; the installed folder's switch is always written, and reaches Grok only from Claude's
+            // folder.
             const grokAsked = isOff(whole) || isOff(scopeOf("grok")) || other === "other-pack-off";
             const settingsDecide = grokReads && !installedOff;
             const grokOff = grokReads ? installedOff || grokEntry !== "none" : grokAsked;
@@ -280,7 +281,7 @@ test("every combination of per-agent, whole-skill, other-pack and installed swit
               const inPack = copy.pack === packId;
               const codexReaches = (scope: Scope) => inPack && (scope === "off" || (scope === "off-first-copy" && copy.same === first));
               const off: Record<string, boolean> = {
-                claude: isOff(whole) || isOff(scopeOf("claude")) || other === "other-pack-claude-off" || other === "other-pack-off" || (installedOff && grokReads),
+                claude: isOff(whole) || isOff(scopeOf("claude")) || other === "other-pack-claude-off" || other === "other-pack-off",
                 grok: grokOff,
                 codex: inPack ? codexReaches(whole) || codexReaches(scopeOf("codex")) : other === "other-pack-off",
                 antigravity: excluded.has(copy.folder),
