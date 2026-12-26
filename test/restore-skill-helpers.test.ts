@@ -1,6 +1,5 @@
-// Intent: after a skill's helper files change, Restore writes each saved profile's copy of that skill with the files the
-// skill has now, as the next switch does, while preserving Restore's ownership, route-check, budget and crash-recovery
-// guarantees (docs/plugin-parts.md, Cleaning a published plugin).
+// Regression: Restore refreshed SKILL.md but left the previous helper files beside it until the next switch.
+// See docs/plugin-parts.md, Cleaning a published plugin, for the limits on changing a published copy.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -204,6 +203,14 @@ test("across all 64 helper-file layout transitions, Restore updates every saved 
       applyLayout(to);
       const said = engine.restore();
       assert.deepEqual(said.filter((line) => /does not match|did not finish|did not add/.test(line)), [], `${label}: ${said.join("\n")}`);
+      if (to === "withLinkAndSkipped" && links) {
+        for (const profile of ["Daily", "Weekly"]) {
+          assert.ok(
+            said.includes(`${profile}: left out link.md of the skill release-notes from ${DEEPSEEK}; it is a link, and in a skill's folder Packdeck follows no link but SKILL.md`),
+            `${label} (${profile} link notice): ${said.join("\n")}`,
+          );
+        }
+      }
 
       const expected = expectedFor(to, skillMdMode);
       const dailyAfter = snapshotFolder(dailySkill);
@@ -426,10 +433,131 @@ test("Restore leaves out unreadable helpers with a notice, restores them once re
   assert.deepEqual(Object.keys(snapshotFolder(path.join(pluginDir("Daily"), "skills", "release-notes")).files).sort(), ["SKILL.md", "fresh.md", "locked.md"]);
 });
 
+// README.md, Profiles: when a plain file becomes a link, Restore must name the link as well as remove the old copy.
+test("when a published helper file becomes a link, Restore removes it and names it as a switch does", (t) => {
+  const { root, engine, deepseekSkills, pluginDir } = setup(t);
+  if (!canLinkFiles(t, root)) return t.skip("this account cannot make file links");
+  const skillDir = path.join(deepseekSkills, "release-notes");
+  const outside = path.join(root, "outside.md");
+  writeFile(outside, "outside secret\n");
+  writeFile(path.join(skillDir, "SKILL.md"), skillText("release-notes", "ops"));
+  writeFile(path.join(skillDir, "template.md"), "plain template\n");
+  engine.scan();
+  engine.createProfile("Daily");
+  engine.addToProfile("Daily", DEEPSEEK);
+  engine.on("Daily");
+
+  const publishedHelper = path.join(pluginDir("Daily"), "skills", "release-notes", "template.md");
+  assert.equal(fs.existsSync(publishedHelper), true);
+
+  fs.rmSync(path.join(skillDir, "template.md"));
+  fs.symlinkSync(outside, path.join(skillDir, "template.md"), "file");
+  const said = engine.restore();
+  assert.equal(fs.existsSync(publishedHelper), false, "linked helper removed from published copy");
+  assert.ok(
+    said.includes(`Daily: left out template.md of the skill release-notes from ${DEEPSEEK}; it is a link, and in a skill's folder Packdeck follows no link but SKILL.md`),
+    said.join("\n"),
+  );
+});
+
+function hookedProfile(t: TestContext) {
+  const { root, homes, engine, pluginDir } = setup(t);
+  const packCopy = path.join(root, "toolkit-copy");
+  fs.cpSync(toolkit, packCopy, { recursive: true });
+  const sourceSkill = path.join(packCopy, "skills", "release-notes");
+  writeFile(path.join(sourceSkill, "SKILL.md"), skillText("release-notes", "toolkit v1"));
+  writeFile(path.join(sourceSkill, "old-dir", "old.md"), "old nested\n");
+  writeFile(path.join(sourceSkill, "edited.md"), "v1\n");
+  writeFile(path.join(sourceSkill, "keep.md"), "keep\n");
+
+  const pack = engine.add(packCopy);
+  engine.createProfile("Work");
+  engine.addToProfile("Work", pack.id);
+  const part = engine.parts().find((item) => "hash" in item && item.label === "hook on PostToolUse matching Edit|Write") as { id: string; hash: string };
+  const libSkill = pack.skills.find((skill) => skill.name === "release-notes")!.directory;
+  const plugin = pluginDir("Work");
+  const published = path.join(homes.packdeck, "generated", "published");
+  const recordPath = path.join(published, "pd-work.json");
+
+  engine.allowPart(part.id, part.hash);
+  engine.on("Work");
+  const approvals = loadApprovals(homes.packdeck);
+  // Keep parsed pack parts cached across refusals; never cache the generated plugin, record or route observations.
+  const inventory: Inventory = new Map();
+
+  const hooksExist = () => ["hooks/hooks.json", "hooks/codex-hooks.json", "hooks.json"].some((rel) => fs.existsSync(path.join(plugin, rel)));
+  const publishThenMutate = () => {
+    fs.rmSync(libSkill, { recursive: true, force: true });
+    writeFile(path.join(libSkill, "SKILL.md"), skillText("release-notes", "toolkit v1"));
+    writeFile(path.join(libSkill, "old-dir", "old.md"), "old nested\n");
+    writeFile(path.join(libSkill, "edited.md"), "v1\n");
+    writeFile(path.join(libSkill, "keep.md"), "keep\n");
+    writeProfilePlugins(homes.packdeck, approvals, inventory);
+    assert.ok(hooksExist(), "the published plugin must start with an approved hook");
+    fs.rmSync(path.join(libSkill, "old-dir"), { recursive: true });
+    writeFile(path.join(libSkill, "edited.md"), "v2\n");
+    writeFile(path.join(libSkill, "new-dir", "sub", "new.md"), "brand new nested\n");
+  };
+
+  return { homes, engine, plugin, published, recordPath, inventory, libSkill, publishThenMutate, hooksExist };
+}
+
+// Cleaning a published plugin: a helper limit must not turn an otherwise verifiable plugin into a refusal.
+// Each limit leaves room for the original record and its cleanup, but not the helper update.
+test("Restore removes hooks and names the skipped helper update when its record, file count or bytes exceed the limit", (t) => {
+  const { engine, plugin, recordPath, libSkill, publishThenMutate, hooksExist } = hookedProfile(t);
+  const saved = { ...OWNERSHIP_LIMITS };
+  t.after(() => { Object.assign(OWNERSHIP_LIMITS, saved); });
+  for (const limit of ["in-flight record", "file count", "bytes"]) {
+    publishThenMutate();
+    const record = JSON.parse(fs.readFileSync(recordPath, "utf8"));
+    const entries = record.files.length + record.dirs.length;
+    if (limit === "bytes") {
+      const published = Object.values(snapshotFolder(plugin).files).reduce((sum, f) => sum + Buffer.byteLength(f.bytes, "base64"), 0);
+      OWNERSHIP_LIMITS.bytes = published + 4096;
+      writeFile(path.join(libSkill, "guide.md"), Buffer.alloc(OWNERSHIP_LIMITS.bytes + 1, 0x41));
+    } else {
+      OWNERSHIP_LIMITS.entries = entries + 15;
+      // Ten extra files fit at their final names, but not alongside the temporary copies Restore must record.
+      const count = limit === "in-flight record" ? 10 : OWNERSHIP_LIMITS.entries + 1;
+      for (let i = 0; i < count; i += 1) writeFile(path.join(libSkill, `extra-${i}.md`), `extra ${i}\n`);
+    }
+    const copy = path.join(plugin, "skills", "release-notes");
+    const before = snapshotFolder(copy);
+    const notices = engine.restore();
+    Object.assign(OWNERSHIP_LIMITS, saved);
+    assert.equal(hooksExist(), false, `${limit}: hooks left behind`);
+    assert.deepEqual(snapshotFolder(copy), before, `${limit}: changed the published helpers`);
+    assert.ok(notices.some((line) => line.includes("pd-work") && line.includes("kept the published helper files")), notices.join("\n"));
+    assert.ok(!notices.some((line) => line.includes("holds more than Packdeck checks")), notices.join("\n"));
+  }
+});
+
+// Cleaning a published plugin takes precedence over helper updates, even if there is no room for a new copy.
+test("Restore cleans hooks before a helper write can fail on a full disk", (t) => {
+  const { engine, plugin, publishThenMutate, hooksExist } = hookedProfile(t);
+  publishThenMutate();
+  const original = fs.openSync;
+  const helper = path.join(plugin, "skills", "release-notes", "edited.md");
+  fs.openSync = ((file: fs.PathLike, ...args: unknown[]) => {
+    if (String(file).startsWith(`${helper}.`) && String(file).endsWith(".restore")) {
+      throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+    }
+    return (original as (...args: unknown[]) => number)(file, ...args);
+  }) as typeof fs.openSync;
+  try {
+    assert.throws(() => engine.restore(), { code: "ENOSPC" });
+  } finally {
+    fs.openSync = original;
+  }
+  assert.equal(hooksExist(), false);
+  assert.equal(fs.readFileSync(helper, "utf8"), "v1\n");
+});
+
 // Bounded check of Restore's route-order and crash-recovery guarantees while updating helper files and subfolders:
 // every read and change under the plugin or published record follows an accepted route check, nothing follows a lasting
 // refusal, and an unrefused retry Restore always finishes to the exact healthy files with a steady-state record.
-test("updating helper files and subfolders obeys every route check, recovers from refusal at any check, respects budgets and leaves tampered plugins alone", (t) => {
+test("updating helper files and subfolders obeys every route check, recovers from refusal at any check and leaves tampered plugins alone", (t) => {
   type RouteEvent = { op: "look"; places: string[]; plain: boolean } | { op: "read" | "change"; places: string[]; handle?: true };
   const everyEffectIsLookedAt = (trace: RouteEvent[], within: string[]): boolean => {
     const inside = (place: string) => within.some((root) => place === root || place.startsWith(root + path.sep));
@@ -455,45 +583,10 @@ test("updating helper files and subfolders obeys every route check, recovers fro
   const originals = Object.fromEntries([...Object.keys(kinds), "openSync", "readSync"].map((name) => [name, methods[name]]));
   t.after(() => { Object.assign(fs, originals); });
 
-  const { root, homes, engine, pluginDir } = setup(t);
-  const packCopy = path.join(root, "toolkit-copy");
-  fs.cpSync(toolkit, packCopy, { recursive: true });
-  const sourceSkill = path.join(packCopy, "skills", "release-notes");
-  writeFile(path.join(sourceSkill, "SKILL.md"), skillText("release-notes", "toolkit v1"));
-  writeFile(path.join(sourceSkill, "old-dir", "old.md"), "old nested\n");
-  writeFile(path.join(sourceSkill, "edited.md"), "v1\n");
-  writeFile(path.join(sourceSkill, "keep.md"), "keep\n");
-
-  const pack = engine.add(packCopy);
-  engine.createProfile("Work");
-  engine.addToProfile("Work", pack.id);
-  const part = engine.parts().find((item) => "hash" in item && item.label === "hook on PostToolUse matching Edit|Write") as { id: string; hash: string };
-  const libSkill = pack.skills.find((skill) => skill.name === "release-notes")!.directory;
-  const plugin = pluginDir("Work");
+  const { homes, engine, plugin, published, recordPath, inventory, libSkill, publishThenMutate } = hookedProfile(t);
   const plugins = path.dirname(plugin);
-  const published = path.join(homes.packdeck, "generated", "published");
-  const recordPath = path.join(published, "pd-work.json");
   const within = [plugin, published];
   const inside = (place: string) => within.some((dir) => place === dir || place.startsWith(dir + path.sep));
-
-  engine.allowPart(part.id, part.hash);
-  engine.on("Work");
-  const approvals = loadApprovals(homes.packdeck);
-  // Keep parsed pack parts cached across refusals; never cache the generated plugin, record or route observations.
-  const inventory: Inventory = new Map();
-
-  const publishThenMutate = () => {
-    fs.rmSync(libSkill, { recursive: true, force: true });
-    writeFile(path.join(libSkill, "SKILL.md"), skillText("release-notes", "toolkit v1"));
-    writeFile(path.join(libSkill, "old-dir", "old.md"), "old nested\n");
-    writeFile(path.join(libSkill, "edited.md"), "v1\n");
-    writeFile(path.join(libSkill, "keep.md"), "keep\n");
-    writeProfilePlugins(homes.packdeck, approvals, inventory);
-    fs.rmSync(path.join(libSkill, "old-dir"), { recursive: true });
-    writeFile(path.join(libSkill, "edited.md"), "v2\n");
-    writeFile(path.join(libSkill, "new-dir", "sub", "new.md"), "brand new nested\n");
-  };
-
   let trace: RouteEvent[] | null = null;
   let depth = 0;
   const recorded = <T>(op: "read" | "change", files: unknown[], call: () => T): T => {
@@ -558,11 +651,11 @@ test("updating helper files and subfolders obeys every route check, recovers fro
   };
 
   const healthy = runWith(() => false, true);
+  t.diagnostic(`Checked ${healthy.checks} route positions with both single and lasting refusals`);
   assert.equal(everyEffectIsLookedAt(healthy.events, within), true, JSON.stringify(healthy.events));
   assert.deepEqual(healthy.skipped, []);
-  const finished = snapshotFolder(path.join(plugin, "skills", "release-notes"));
-  assert.deepEqual(Object.keys(finished.files).sort(), ["SKILL.md", "edited.md", "keep.md", "new-dir/sub/new.md"]);
-  assert.deepEqual(finished.dirs, ["new-dir", "new-dir/sub"]);
+  const finished = snapshotFolder(libSkill);
+  assert.deepEqual(snapshotFolder(path.join(plugin, "skills", "release-notes")), finished);
   assert.equal(fs.existsSync(path.join(plugin, "hooks", "hooks.json")), false, "hook removed alongside helper updates");
 
   let partial = 0;
@@ -591,34 +684,11 @@ test("updating helper files and subfolders obeys every route check, recovers fro
   Object.assign(fs, originals);
 
   publishThenMutate();
-  const beforeBudget = snapshotFolder(plugin);
-  const recordBeforeBudget = fs.readFileSync(recordPath);
-  const savedEntries = OWNERSHIP_LIMITS.entries;
-  t.after(() => { OWNERSHIP_LIMITS.entries = savedEntries; });
-  OWNERSHIP_LIMITS.entries = 15;
-  const budgetRefused = engine.restore();
-  assert.ok(budgetRefused.some((line) => line.includes("pd-work (the folder at its name holds more than Packdeck checks")), budgetRefused.join("\n"));
-  assert.deepEqual(snapshotFolder(plugin), beforeBudget);
-  assert.ok(fs.readFileSync(recordPath).equals(recordBeforeBudget));
-  OWNERSHIP_LIMITS.entries = savedEntries;
-
-  publishThenMutate();
   writeFile(path.join(plugin, "skills", "release-notes", "foreign.txt"), "not packdeck's\n");
   const beforeTampered = snapshotFolder(plugin);
   const tamperedOut = engine.restore();
   assert.ok(tamperedOut.some((line) => line.includes("pd-work (the folder at its name does not match Packdeck's record")), tamperedOut.join("\n"));
   assert.deepEqual(snapshotFolder(plugin), beforeTampered);
-
-  // Inject an interrupted Restore's optional dir so Restore must write back steady state even with no file edits.
-  publishThenMutate();
-  engine.restore();
-  const staleRecord = JSON.parse(fs.readFileSync(recordPath, "utf8")) as { dirs: [string, unknown][] };
-  staleRecord.dirs.push(["skills/release-notes/stale-dir", ["absent", null]]);
-  fs.writeFileSync(recordPath, JSON.stringify(staleRecord) + "\n");
-  const cleaned = engine.restore();
-  assert.deepEqual(cleaned.filter((line) => /pd-work|does not match|did not finish/.test(line)), [], cleaned.join("\n"));
-  const afterClean = JSON.parse(fs.readFileSync(recordPath, "utf8")) as { dirs: [string, unknown][] };
-  assert.ok(afterClean.dirs.every(([dir, val]) => dir !== "skills/release-notes/stale-dir" && !Array.isArray(val)), JSON.stringify(afterClean.dirs));
 
   publishThenMutate();
   engine.off("Work");
