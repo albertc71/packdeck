@@ -7,8 +7,10 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { openEngine } from "../src/engine.ts";
+import { readersOfRoot } from "../src/harness-registry.ts";
 import { createPanelRequests } from "../src/panel-requests.ts";
 import { homesFromEnv } from "../src/paths.ts";
+import { TERMINAL_HARNESSES } from "../src/terminal-command.ts";
 import { panelWindow, tick, waitForDom } from "./panel-setup.ts";
 import { assertLaunch, launchFolder, macos, makeCli, standInTerminal, windows } from "./terminal-stand-ins.ts";
 
@@ -303,6 +305,34 @@ test("Zero detected CLIs and zero detected terminals still allow preview, edit, 
   doc.querySelector<HTMLButtonElement>('[data-testid="terminal-copy-command"]')!.click();
   await tick();
   assert.equal(copied.at(-1), cmdInput.value);
+});
+
+// Intent: the first render after a Test in terminal switch must not pair Copilot with “not Antigravity” or another agent’s hint.
+test("Skill installation hints never describe the previous terminal agent", async (t) => {
+  const { doc } = await setupTerminalPanel(t);
+  doc.querySelector<HTMLButtonElement>('[data-focus-key^="skill-terminal:"]')!.click();
+  await waitForDom(doc, "terminal agent choices", () => doc.querySelector('[data-testid="terminal-command-input"]'));
+
+  const hint = () => doc.querySelector('[data-testid="terminal-inactive-hint"]')?.textContent;
+  const select = async (id: string) => {
+    const button = doc.querySelector<HTMLButtonElement>(`[data-testid="terminal-harness:${id}"]`)!;
+    button.click();
+    await waitForDom(doc, `${id} selected`, () => button.getAttribute("aria-checked") === "true");
+  };
+
+  // Start each switch with a real installation hint: the skill is in Claude’s folder, outside the source agent’s search roots.
+  const readers = readersOfRoot("claude");
+  for (const from of TERMINAL_HARNESSES) {
+    if (readers.includes(from.id)) continue;
+    for (const to of TERMINAL_HARNESSES) {
+      if (from.id === to.id) continue;
+      await select(from.id);
+      await waitForDom(doc, `${from.label} installation hint`, () => hint()?.endsWith(`not ${from.label}.`));
+      await select(to.id);
+      const shown = hint();
+      assert.ok(!shown || shown.endsWith(`not ${to.label}.`), `${from.id} to ${to.id}: ${shown}`);
+    }
+  }
 });
 
 // Intent: Test in terminal dialog detects an agent installed in ~/.local/bin even when PATH omits it.

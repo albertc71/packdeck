@@ -350,7 +350,7 @@ export function TerminalLaunchDialog({ target }: { target: TerminalTestTarget })
                 </Alert>
               ) : null}
 
-              {preview?.target.inactiveHint ? (
+              {preview?.harness.id === harness && preview.target.inactiveHint ? (
                 <div
                   role="status"
                   data-testid="terminal-inactive-hint"
