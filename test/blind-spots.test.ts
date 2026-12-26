@@ -5,10 +5,12 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { scanAgents } from "../src/agents.ts";
 import { agentName } from "../src/harness-registry.ts";
 import { computeBlindSpots } from "../src/blind-spots.ts";
 import { openEngine } from "../src/engine.ts";
 import { SKILL_MD_BYTES } from "../src/front-matter.ts";
+import { computeLoadout } from "../src/loadout.ts";
 import type { Homes } from "../src/types.ts";
 import { computeTriggerTest } from "../src/trigger-test.ts";
 import { stripAgentEnv } from "./agent-env.ts";
@@ -231,11 +233,12 @@ test("Codex budgets names and locations by default, and adds descriptions when C
   );
 });
 
-// PACK-1050: include the location Codex sees, not the library copy.
-test("Codex profile skill location uses the cached or generated plugin version and actual skills subfolder", (t) => {
+// Codex sees the versioned cache path, not the library copy. A duplicate in Claude makes only that skill agent-specific.
+test("Codex profile skill locations count both shared and agent-specific subfolders", (t) => {
   const { homes, tmp } = makeFixture(t);
   const packDir = path.join(tmp, "pack");
-  writeSkill(path.join(packDir, "skills", "shared-skill"), "shared-skill", "A shared profile skill");
+  writeSkill(path.join(packDir, "skills", "changelog"), "changelog", "Draft release notes");
+  for (const root of [packDir, homes.claude]) writeSkill(path.join(root, "skills", "review"), "review", "Review changes");
   const engine = openEngine({ home: homes.packdeck, homes, allowRoots: [tmp], registerWithCli: false });
   const pack = engine.add(packDir, []);
   engine.createProfile("Work");
@@ -243,20 +246,39 @@ test("Codex profile skill location uses the cached or generated plugin version a
   engine.on("Work");
 
   const generated = path.join(homes.packdeck, "generated", "marketplace", "plugins", "pd-work");
-  const generatedVersion = (JSON.parse(fs.readFileSync(path.join(generated, ".codex-plugin", "plugin.json"), "utf8")) as { version: string }).version;
-  assert.equal(fs.existsSync(path.join(generated, "skills", "shared-skill", "SKILL.md")), true);
+  const { version } = JSON.parse(fs.readFileSync(path.join(generated, ".codex-plugin", "plugin.json"), "utf8"));
+  const listing = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 500 }).listingBudgets.find((item) => item.harness === "codex");
+  for (const [folder, name] of [["skills", "changelog"], ["codex-skills", "review"]]) {
+    const file = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", version, folder, name, "SKILL.md");
+    assert.equal(listing?.largest.find((item) => item.skill === name)?.chars, name.length + Array.from(file).length, folder);
+  }
+});
 
-  // Without a Codex cache copy, blind-spots resolves the generated plugin version and shared skills/ folder.
-  const fromGenerated = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 500 }).listingBudgets.find((item) => item.harness === "codex");
-  const expectedGeneratedPath = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", generatedVersion, "skills", "shared-skill", "SKILL.md");
-  assert.equal(fromGenerated?.totalChars, "shared-skill".length + expectedGeneratedPath.length);
+// README: switched-off skills are never picked, even when another setting cannot be parsed.
+test("both audits keep a Codex skill switched off beside a malformed setting", (t) => {
+  const { homes } = makeFixture(t);
+  const review = path.join(homes.agents, "skills", "review");
+  writeSkill(review, "review", "Review changes");
+  writeSkill(path.join(homes.agents, "skills", "changelog"), "changelog", "Draft release notes");
+  const config = path.join(homes.codex, "config.toml");
+  writeFile(config, `model = gpt-5\n[[skills.config]]\npath = ${JSON.stringify(path.join(review, "SKILL.md"))}\nenabled = false\n`);
+  const trigger = computeTriggerTest(homes, homes.packdeck, "review", { agent: "codex", expect: "review" });
+  const audit = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 100 });
+  const listed = audit.listingBudgets.find((item) => item.harness === "codex")?.largest.map((item) => item.skill);
+  assert.deepEqual({ picked: trigger.agents[0].skills, listed }, { picked: [], listed: ["changelog"] });
+  assert.deepEqual(trigger.agents[0].unread, ["config.toml"]);
+  assert.equal(trigger.expected?.passed, false);
+  assert.ok(audit.warnings.some((warning) => warning.path === config && warning.message.includes("Could not parse")));
+});
 
-  // When Codex has a cached plugin copy (e.g. under codex-skills/), blind-spots uses the cached version and subfolder.
-  const cachedVersion = "0.0.0-hcafe12345678";
-  writeSkill(path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", cachedVersion, "codex-skills", "shared-skill"), "shared-skill", "A shared profile skill");
-  const fromCache = computeBlindSpots(homes, homes.packdeck, { contextWindowTokens: 500 }).listingBudgets.find((item) => item.harness === "codex");
-  const expectedCachedPath = path.join(homes.codex, "plugins", "cache", "packdeck", "pd-work", cachedVersion, "codex-skills", "shared-skill", "SKILL.md");
-  assert.equal(fromCache?.totalChars, "shared-skill".length + expectedCachedPath.length);
+// VISION.md: the inline agent scan must not silently drop agents on a malformed header.
+test("loadout warns when a Codex inline agent header cannot be decoded", (t) => {
+  const { homes } = makeFixture(t);
+  const config = path.join(homes.codex, "config.toml");
+  writeFile(config, '[agents."review\\q"]\n');
+  const loadout = computeLoadout(homes, homes.packdeck);
+  assert.ok(loadout.warnings.some(({ message }) => message.includes(config) && message.includes("invalid TOML escape")));
+  assert.throws(() => scanAgents(homes, homes.packdeck), /invalid TOML escape/);
 });
 
 // PACK-1050 and VISION.md: both estimates name unreadable settings instead of treating them as known.

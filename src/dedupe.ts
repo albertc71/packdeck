@@ -1838,7 +1838,7 @@ function extractTomlHooks(
   }
 }
 
-// readSettings is given by apply before it writes the agents' settings, and gives what they will hold.
+// Apply checks duplicates against pending settings; the audits supply bounded reads of the current Codex config.
 export function scanRootItems(homes: Homes, home: string, grokMode: GrokDedupeMode, readSettings?: SettingsReader): RootScan {
   if (!sharedReads || readSettings) return readRootItems(homes, home, grokMode, readSettings);
   const key = JSON.stringify([homes, home, grokMode]);
